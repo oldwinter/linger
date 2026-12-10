@@ -118,7 +118,7 @@ func TestRunnerWireContractFixtures(t *testing.T) {
 		for _, kind := range []string{protocol.CommandRunnerWelcome, protocol.CommandRunnerReconciled, protocol.CommandRegistrationSnapshot,
 			protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove, protocol.CommandAgentCLICredentialPut,
 			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
-			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalModelsKit, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
+			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalModelsKit, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilityAntigravityVault, protocol.CommandCapabilityGoogleDirect, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
 			protocol.CommandOperationCancel, protocol.CommandOperationAck, protocol.CommandProviderPrepare,
 			protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
 			protocol.CommandComputerToolCall} {
@@ -293,52 +293,36 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	capability(protocol.EventCapabilitySystemTelemetryFailed, "system_telemetry", "failed", map[string]any{"action": "snapshot", "error": failure})
 	capability(protocol.EventCapabilityLocalAiControlSucceeded, "local_ai_control", "succeeded", map[string]any{"action": "mesh_status", "result": map[string]any{"online": true}})
 	capability(protocol.EventCapabilityLocalAiControlFailed, "local_ai_control", "failed", map[string]any{"action": "mesh_status", "error": failure})
-	subscriptionProfileRuntime := map[string]any{
-		"id":      "sub-1",
-		"runtime": "claude",
-		"status":  "ready",
-		"usage": map[string]any{
-			"input_tokens":      1200,
-			"output_tokens":     350,
-			"cache_read_tokens": 100,
-			"requests":          2,
-		},
-	}
-	capability(protocol.EventCapabilitySubscriptionPoolSyncSucceeded, "subscription_pool_sync", "succeeded", map[string]any{"profiles": []any{subscriptionProfileRuntime}})
-	capability(protocol.EventCapabilitySubscriptionPoolSyncFailed, "subscription_pool_sync", "failed", map[string]any{"error": failure})
 	antigravityVaultSnapshot := map[string]any{
-		"storage_mode": "keychain",
-		"revision":     "rev-fixture-1",
+		"source":         "orca",
+		"orca_installed": true,
+		"storage_mode":   "orca",
 		"current_account": map[string]any{
-			"present":          true,
-			"saved":            true,
-			"account_id":       "agvacct_0123456789abcdef01234567",
-			"email":            "owner@example.test",
-			"display_name":     "Owner Primary",
-			"subject":          "sub-1",
-			"auth_method":      "oauth",
-			"account_key_hash": "hash-1",
-			"storage_mode":     "keychain",
-			"revision":         "rev-fixture-1",
+			"present":      true,
+			"account_id":   "agvacct_0123456789abcdef01234567",
+			"email":        "owner@example.test",
+			"display_name": "owner@example.test",
+			"subject":      "sub-1",
+			"auth_method":  "consumer",
+			"storage_mode": "orca",
 		},
 		"accounts": []any{
 			map[string]any{
-				"id":               "agvacct_0123456789abcdef01234567",
-				"email":            "owner@example.test",
-				"display_name":     "Owner Primary",
-				"subject":          "sub-1",
-				"auth_method":      "oauth",
-				"account_key_hash": "hash-1",
-				"is_active":        true,
-				"storage_mode":     "keychain",
-				"priority":         1,
-				"enabled":          true,
-				"status":           "ready",
-				"bucket_cooldowns": map[string]any{"gemini": "2026-11-01T01:00:00Z"},
-				"usage": map[string]any{
-					"input_tokens":  100,
-					"output_tokens": 25,
-					"requests":      1,
+				"id":           "agvacct_0123456789abcdef01234567",
+				"email":        "owner@example.test",
+				"display_name": "owner@example.test",
+				"subject":      "sub-1",
+				"auth_method":  "consumer",
+				"is_active":    true,
+				"is_selected":  true,
+				"quota_buckets": []any{
+					map[string]any{
+						"id":           "gemini-5h",
+						"bucket":       "gemini",
+						"window":       "5h",
+						"used_percent": 15,
+						"resets_at":    "2026-11-01T01:00:00Z",
+					},
 				},
 				"created_at": "2026-11-01T00:00:00Z",
 				"updated_at": "2026-11-01T00:00:00Z",
@@ -366,7 +350,6 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	appendEvent(protocol.EventLocalModelsKit, map[string]any{"type": "runner.local_models_kit", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "observed_at": "2026-10-28T00:00:00Z", "status": map[string]any{"state": "available", "channel": "stable", "current_version": "0.1.0", "current_origin": "bundled", "available_version": "0.2.0", "available_engines": map[string]any{"llama.cpp": "b5000"}, "release_notes": map[string]any{"en": []string{"Improved inference speed"}}, "download_bytes": 1024, "auto_check_enabled": true}})
 	appendEvent(protocol.EventLocalSpeech, map[string]any{"type": "runner.local_speech", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_speech": map[string]any{"available": false, "reason": map[string]any{"code": "SPEECH_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
 	appendEvent(protocol.EventLocalTts, map[string]any{"type": "runner.local_tts", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_tts": map[string]any{"available": false, "reason": map[string]any{"code": "TTS_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
-	appendEvent(protocol.EventSubscriptionPool, map[string]any{"type": "runner.subscription_pool", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "profiles": []any{subscriptionProfileRuntime}})
 	appendEvent(protocol.EventOperationPrepared, map[string]any{"prepare_command_id": "prepare-1", "prepared": true, "outcome": "ready", "duration_ms": 1})
 	appendEvent(protocol.EventOperationAccepted, map[string]any{"runner_pid": 123})
 	appendEvent(protocol.EventOperationEvent, map[string]any{"type": "status.changed", "status": "working"})

@@ -184,17 +184,17 @@ afterEach(() => {
 });
 
 describe("SubscriptionPanel batch refactor", () => {
-  it("separates Batch Agent Runtime & Model and Multi-subscription Account Pool sections with live counts and pending queue", () => {
+  it("renders Batch Agent Runtime & Model and read-only Antigravity account card with live counts and pending queue", () => {
     const { container } = renderPanel();
 
     const batchSection = container.querySelector(
       '[data-subscription-section="batch"]',
     ) as HTMLElement;
-    const poolSection = container.querySelector(
-      '[data-subscription-section="pool"]',
+    const antigravitySection = container.querySelector(
+      "[data-antigravity-accounts]",
     ) as HTMLElement;
     expect(batchSection).not.toBeNull();
-    expect(poolSection).not.toBeNull();
+    expect(antigravitySection).not.toBeNull();
 
     expect(
       within(batchSection).getByRole("heading", {
@@ -215,15 +215,15 @@ describe("SubscriptionPanel batch refactor", () => {
       within(batchSection).getByText(/Pending → Antigravity · gemini-4-neon/u),
     ).toBeVisible();
 
-    // Section 2 preserves Multi-subscription account pool and #683 Antigravity native vault.
     expect(
-      within(poolSection).getByText(
-        "Section 2 · Multi-subscription Account Pool",
-      ),
+      within(antigravitySection).getByRole("heading", {
+        name: "Antigravity accounts",
+      }),
     ).toBeVisible();
 
     // Light/dark theme safety: never emit hardcoded dark: classes.
     expect(batchSection.innerHTML).not.toMatch(/\bdark:/u);
+    expect(antigravitySection.innerHTML).not.toMatch(/\bdark:/u);
   });
 
   it("lets owner select Antigravity + Gemini 4 Neon + XHigh with default defer busy policy and hides effort for no-effort models", () => {
@@ -343,7 +343,7 @@ describe("SubscriptionPanel batch refactor", () => {
 
     const text = container.textContent ?? "";
     expect(text).toContain(zhCN.localModels.subscriptionBatchHeading);
-    expect(text).toContain(zhCN.localModels.subscriptionPoolHeading);
+    expect(text).toContain(zhCN.localModels.antigravityAccountsHeading);
     expect(text).toContain(zhCN.localModels.subscriptionEffortLabel);
     expect(text).toContain(zhCN.localModels.subscriptionOnBusyDeferTitle);
     expect(text).not.toContain("\u667a\u80fd\u4f53");

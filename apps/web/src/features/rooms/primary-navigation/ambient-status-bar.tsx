@@ -13,7 +13,6 @@ import { Icon } from "@/components/ui/icon";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { modelSourceQueryOptions } from "@/features/local-models/model-source-queries";
-import { subscriptionAccountsQueryOptions } from "@/features/local-models/subscription-accounts-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
@@ -41,12 +40,6 @@ import { roomListMessages } from "../room-list.messages";
 import { navigationMessages as m } from "../room-navigation.messages";
 import { useRoomActivity } from "../use-room-activity";
 import { RECENTLY_COMPLETED_TTL_MS } from "../working-now";
-
-function formatCompactTokens(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
-  return String(value);
-}
 
 function formatAwaySummary(recap: AwayRecap, t: ReturnType<typeof useT>) {
   const messages = t(roomListMessages.awayRecapNewMessages, {
@@ -109,14 +102,6 @@ export function AmbientStatusBar({
   );
   const primaryOnlineComputer = onlineComputers[0];
   const primaryComputerId = primaryOnlineComputer?.computer_id ?? "";
-
-  const subscriptionPoolQuery = useQuery({
-    ...subscriptionAccountsQueryOptions(client, tenantId, primaryComputerId),
-    enabled: Boolean(primaryComputerId) && canQueryApi,
-    refetchOnMount: false,
-    refetchOnWindowFocus: false,
-    staleTime: 60_000,
-  });
 
   const modelSourceQuery = useQuery({
     ...modelSourceQueryOptions(client, tenantId, primaryComputerId),
@@ -257,46 +242,8 @@ export function AmbientStatusBar({
     t,
   ]);
 
-  // Model quota / active model source display.
+  // Active model source display.
   const quotaView = useMemo(() => {
-    const summary = subscriptionPoolQuery.data?.summary;
-    if (summary && summary.total_profiles > 0) {
-      const readyRatio = Math.max(
-        0,
-        Math.min(1, summary.ready_profiles / summary.total_profiles),
-      );
-      const barTone =
-        summary.ready_profiles === 0
-          ? "bg-app-danger"
-          : summary.rate_limited_profiles > 0
-            ? "bg-(--app-status-warning-text)"
-            : "bg-app-success";
-      const totalTokens =
-        summary.total_input_tokens + summary.total_output_tokens;
-      const label =
-        summary.rate_limited_profiles > 0
-          ? t(m.statusQuotaCooling, {
-              cooling: summary.rate_limited_profiles,
-              ready: summary.ready_profiles,
-              total: summary.total_profiles,
-            })
-          : t(m.statusQuotaReady, {
-              ready: summary.ready_profiles,
-              total: summary.total_profiles,
-            });
-      return {
-        barTone,
-        label,
-        ratio: readyRatio,
-        tokensLabel:
-          totalTokens > 0
-            ? t(m.statusQuotaTokens, {
-                tokens: formatCompactTokens(totalTokens),
-              })
-            : null,
-      };
-    }
-
     const sourceStatus = modelSourceQuery.data?.status;
     if (sourceStatus) {
       const modeLabel =
@@ -311,10 +258,7 @@ export function AmbientStatusBar({
         ? `${modeLabel} · ${sourceStatus.runtime_model}`
         : modeLabel;
       return {
-        barTone: null,
         label: t(m.statusModelSource, { label: detail }),
-        ratio: null,
-        tokensLabel: null,
       };
     }
 
@@ -323,20 +267,12 @@ export function AmbientStatusBar({
     );
     if (readyRuntime) {
       return {
-        barTone: null,
         label: t(m.statusModelSource, { label: appNames[readyRuntime.type] }),
-        ratio: null,
-        tokensLabel: null,
       };
     }
 
     return null;
-  }, [
-    modelSourceQuery.data?.status,
-    primaryOnlineComputer?.runtimes,
-    subscriptionPoolQuery.data?.summary,
-    t,
-  ]);
+  }, [modelSourceQuery.data?.status, primaryOnlineComputer?.runtimes, t]);
 
   const encodedTenant = encodeURIComponent(tenantId);
   const hasAwayOrCatchUp = showingAwayRecap || Boolean(catchUpLink);
@@ -378,31 +314,11 @@ export function AmbientStatusBar({
             <Link
               className="inline-flex h-5 max-w-80 items-center gap-1.5 rounded px-1.5 transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               data-testid="status-bar-quota"
-              title={
-                quotaView.tokensLabel
-                  ? `${quotaView.label} · ${quotaView.tokensLabel}`
-                  : quotaView.label
-              }
+              title={quotaView.label}
               to={`/t/${encodedTenant}/settings/models`}
             >
               <Icon className="shrink-0 opacity-75" icon={CpuIcon} size={12} />
-              {quotaView.ratio !== null && quotaView.barTone ? (
-                <span
-                  aria-hidden="true"
-                  className="inline-flex h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-muted"
-                >
-                  <span
-                    className={cn("h-full rounded-full", quotaView.barTone)}
-                    style={{ width: `${Math.round(quotaView.ratio * 100)}%` }}
-                  />
-                </span>
-              ) : null}
               <span className="truncate">{quotaView.label}</span>
-              {quotaView.tokensLabel ? (
-                <span className="hidden shrink-0 opacity-75 lg:inline">
-                  · {quotaView.tokensLabel}
-                </span>
-              ) : null}
             </Link>
           </>
         ) : null}

@@ -20,12 +20,6 @@ export interface LocalAntigravityVaultCommand {
   readonly ownerActorId: string;
   readonly computerId: string;
   readonly action: LocalAntigravityVaultAction;
-  readonly accountId?: string;
-  readonly displayName?: string;
-  readonly priority?: number;
-  readonly enabled?: boolean;
-  readonly accountIds?: readonly string[];
-  readonly expectedRevision?: string;
   readonly expiresAt?: string;
   readonly signal?: AbortSignal;
 }
@@ -133,16 +127,6 @@ export class RunnerAntigravityVault {
       connection_epoch: connection.connectionEpoch,
       expires_at: expiresAt,
       action: command.action,
-      ...(command.accountId ? { account_id: command.accountId } : {}),
-      ...(command.displayName ? { display_name: command.displayName } : {}),
-      ...(command.priority !== undefined ? { priority: command.priority } : {}),
-      ...(command.enabled !== undefined ? { enabled: command.enabled } : {}),
-      ...(command.accountIds && command.accountIds.length > 0
-        ? { account_ids: [...command.accountIds] }
-        : {}),
-      ...(command.expectedRevision
-        ? { expected_revision: command.expectedRevision }
-        : {}),
     });
 
     const signal = command.signal;

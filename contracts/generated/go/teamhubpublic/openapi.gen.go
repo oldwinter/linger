@@ -776,6 +776,93 @@ func (e AnotherMePlacementBlockerReason) Valid() bool {
 	}
 }
 
+// Defines values for AntigravityAccountSource.
+const (
+	AntigravityAccountSourceNativeSingle AntigravityAccountSource = "native_single"
+	AntigravityAccountSourceOrca         AntigravityAccountSource = "orca"
+)
+
+// Valid indicates whether the value is a known member of the AntigravityAccountSource enum.
+func (e AntigravityAccountSource) Valid() bool {
+	switch e {
+	case AntigravityAccountSourceNativeSingle:
+		return true
+	case AntigravityAccountSourceOrca:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AntigravityQuotaBucketName.
+const (
+	AntigravityQuotaBucketName3P     AntigravityQuotaBucketName = "3p"
+	AntigravityQuotaBucketNameAll    AntigravityQuotaBucketName = "all"
+	AntigravityQuotaBucketNameGemini AntigravityQuotaBucketName = "gemini"
+)
+
+// Valid indicates whether the value is a known member of the AntigravityQuotaBucketName enum.
+func (e AntigravityQuotaBucketName) Valid() bool {
+	switch e {
+	case AntigravityQuotaBucketName3P:
+		return true
+	case AntigravityQuotaBucketNameAll:
+		return true
+	case AntigravityQuotaBucketNameGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AntigravityQuotaWindow.
+const (
+	AntigravityQuotaWindow5h     AntigravityQuotaWindow = "5h"
+	AntigravityQuotaWindowOther  AntigravityQuotaWindow = "other"
+	AntigravityQuotaWindowWeekly AntigravityQuotaWindow = "weekly"
+)
+
+// Valid indicates whether the value is a known member of the AntigravityQuotaWindow enum.
+func (e AntigravityQuotaWindow) Valid() bool {
+	switch e {
+	case AntigravityQuotaWindow5h:
+		return true
+	case AntigravityQuotaWindowOther:
+		return true
+	case AntigravityQuotaWindowWeekly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AntigravityStorageMode.
+const (
+	AntigravityStorageModeFileStore     AntigravityStorageMode = "file_store"
+	AntigravityStorageModeIsolatedHome  AntigravityStorageMode = "isolated_home"
+	AntigravityStorageModeKeychain      AntigravityStorageMode = "keychain"
+	AntigravityStorageModeOrca          AntigravityStorageMode = "orca"
+	AntigravityStorageModeSecretService AntigravityStorageMode = "secret_service"
+)
+
+// Valid indicates whether the value is a known member of the AntigravityStorageMode enum.
+func (e AntigravityStorageMode) Valid() bool {
+	switch e {
+	case AntigravityStorageModeFileStore:
+		return true
+	case AntigravityStorageModeIsolatedHome:
+		return true
+	case AntigravityStorageModeKeychain:
+		return true
+	case AntigravityStorageModeOrca:
+		return true
+	case AntigravityStorageModeSecretService:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BenchmarkAxis.
 const (
 	BenchmarkAxisAgent      BenchmarkAxis = "agent"
@@ -7832,87 +7919,6 @@ func (e StudioLighting) Valid() bool {
 	}
 }
 
-// Defines values for SubscriptionAccountRuntime.
-const (
-	SubscriptionAccountRuntimeAntigravity SubscriptionAccountRuntime = "antigravity"
-	SubscriptionAccountRuntimeClaude      SubscriptionAccountRuntime = "claude"
-	SubscriptionAccountRuntimeCodex       SubscriptionAccountRuntime = "codex"
-	SubscriptionAccountRuntimeCursor      SubscriptionAccountRuntime = "cursor"
-	SubscriptionAccountRuntimeGemini      SubscriptionAccountRuntime = "gemini"
-	SubscriptionAccountRuntimeHermes      SubscriptionAccountRuntime = "hermes"
-	SubscriptionAccountRuntimeOpencode    SubscriptionAccountRuntime = "opencode"
-)
-
-// Valid indicates whether the value is a known member of the SubscriptionAccountRuntime enum.
-func (e SubscriptionAccountRuntime) Valid() bool {
-	switch e {
-	case SubscriptionAccountRuntimeAntigravity:
-		return true
-	case SubscriptionAccountRuntimeClaude:
-		return true
-	case SubscriptionAccountRuntimeCodex:
-		return true
-	case SubscriptionAccountRuntimeCursor:
-		return true
-	case SubscriptionAccountRuntimeGemini:
-		return true
-	case SubscriptionAccountRuntimeHermes:
-		return true
-	case SubscriptionAccountRuntimeOpencode:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for SubscriptionAccountStatus.
-const (
-	SubscriptionAccountStatusAuthExpired SubscriptionAccountStatus = "auth_expired"
-	SubscriptionAccountStatusDisabled    SubscriptionAccountStatus = "disabled"
-	SubscriptionAccountStatusRateLimited SubscriptionAccountStatus = "rate_limited"
-	SubscriptionAccountStatusReady       SubscriptionAccountStatus = "ready"
-)
-
-// Valid indicates whether the value is a known member of the SubscriptionAccountStatus enum.
-func (e SubscriptionAccountStatus) Valid() bool {
-	switch e {
-	case SubscriptionAccountStatusAuthExpired:
-		return true
-	case SubscriptionAccountStatusDisabled:
-		return true
-	case SubscriptionAccountStatusRateLimited:
-		return true
-	case SubscriptionAccountStatusReady:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for SubscriptionAccountStorageMode.
-const (
-	SubscriptionAccountStorageModeFileStore     SubscriptionAccountStorageMode = "file_store"
-	SubscriptionAccountStorageModeIsolatedHome  SubscriptionAccountStorageMode = "isolated_home"
-	SubscriptionAccountStorageModeKeychain      SubscriptionAccountStorageMode = "keychain"
-	SubscriptionAccountStorageModeSecretService SubscriptionAccountStorageMode = "secret_service"
-)
-
-// Valid indicates whether the value is a known member of the SubscriptionAccountStorageMode enum.
-func (e SubscriptionAccountStorageMode) Valid() bool {
-	switch e {
-	case SubscriptionAccountStorageModeFileStore:
-		return true
-	case SubscriptionAccountStorageModeIsolatedHome:
-		return true
-	case SubscriptionAccountStorageModeKeychain:
-		return true
-	case SubscriptionAccountStorageModeSecretService:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for SystemModelReasoningEffort.
 const (
 	SystemModelReasoningEffortHigh   SystemModelReasoningEffort = "high"
@@ -11056,96 +11062,73 @@ type AnotherMePlacementRuntimeStatus struct {
 	Type       LocalRuntimeType             `json:"type"`
 }
 
-// AntigravityNativeAccount Strictly secret-free metadata for one saved account in the Local Computer's private native Antigravity Account Vault.
+// AntigravityAccountSource Backing source providing read-only Antigravity account status on the Local Computer.
+type AntigravityAccountSource string
+
+// AntigravityNativeAccount Strictly secret-free read-only metadata for one Orca-managed Antigravity account on the host Computer.
 type AntigravityNativeAccount struct {
-	AccountKeyHash string  `json:"account_key_hash"`
-	AuthMethod     *string `json:"auth_method,omitempty"`
-
-	// BucketCooldowns Active per-bucket quota cooldown reset timestamps (gemini, 3p, or all).
-	BucketCooldowns *map[string]time.Time `json:"bucket_cooldowns,omitempty"`
-	CooldownUntil   *time.Time            `json:"cooldown_until,omitempty"`
-	CreatedAt       time.Time             `json:"created_at"`
-	DisplayName     string                `json:"display_name"`
-	Email           *string               `json:"email,omitempty"`
-	Enabled         bool                  `json:"enabled"`
-	Id              string                `json:"id"`
-	IsActive        bool                  `json:"is_active"`
-	LastError       *string               `json:"last_error,omitempty"`
-	Priority        int                   `json:"priority"`
-
-	// Status Operational health state of a subscription account profile.
-	Status SubscriptionAccountStatus `json:"status"`
-
-	// StorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
-	StorageMode SubscriptionAccountStorageMode `json:"storage_mode"`
-	Subject     *string                        `json:"subject,omitempty"`
-	UpdatedAt   time.Time                      `json:"updated_at"`
-
-	// Usage Cumulative token and request usage telemetry for a subscription account profile.
-	Usage SubscriptionAccountUsage `json:"usage"`
+	AuthMethod   *string                   `json:"auth_method,omitempty"`
+	CreatedAt    *time.Time                `json:"created_at,omitempty"`
+	DisplayName  string                    `json:"display_name"`
+	Email        *string                   `json:"email,omitempty"`
+	Id           string                    `json:"id"`
+	IsActive     bool                      `json:"is_active"`
+	IsSelected   *bool                     `json:"is_selected,omitempty"`
+	QuotaBuckets *[]AntigravityQuotaBucket `json:"quota_buckets,omitempty"`
+	Subject      *string                   `json:"subject,omitempty"`
+	UpdatedAt    *time.Time                `json:"updated_at,omitempty"`
 }
 
-// AntigravityNativeCurrentAccount Strictly secret-free metadata describing the currently active native Antigravity login on a Local Computer.
+// AntigravityNativeCurrentAccount Strictly secret-free metadata describing the currently active Antigravity login on a Local Computer.
 type AntigravityNativeCurrentAccount struct {
-	AccountId      *string `json:"account_id,omitempty"`
-	AccountKeyHash *string `json:"account_key_hash,omitempty"`
-	AuthMethod     *string `json:"auth_method,omitempty"`
-	DisplayName    *string `json:"display_name,omitempty"`
-	Email          *string `json:"email,omitempty"`
-	Present        bool    `json:"present"`
-	Revision       *string `json:"revision,omitempty"`
-	Saved          bool    `json:"saved"`
-
-	// StorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
-	StorageMode SubscriptionAccountStorageMode `json:"storage_mode"`
-	Subject     *string                        `json:"subject,omitempty"`
-}
-
-// AntigravityNativeReorderRequest Request payload to atomically reorder failover priorities across saved native Antigravity Vault accounts.
-type AntigravityNativeReorderRequest struct {
-	AccountIds []string `json:"account_ids"`
-}
-
-// AntigravityNativeResetCooldownRequest Request payload to clear bucketed cooldown or auth-expired state on a saved native Antigravity Vault account.
-type AntigravityNativeResetCooldownRequest struct {
-	AccountId string `json:"account_id"`
-}
-
-// AntigravityNativeSaveCurrentRequest Optional payload when saving the currently signed-in native Antigravity account into the host-local Vault.
-type AntigravityNativeSaveCurrentRequest struct {
+	AccountId   *string `json:"account_id,omitempty"`
+	AuthMethod  *string `json:"auth_method,omitempty"`
 	DisplayName *string `json:"display_name,omitempty"`
+	Email       *string `json:"email,omitempty"`
+	Present     bool    `json:"present"`
+
+	// StorageMode Antigravity credential backing store detected on the host Computer.
+	StorageMode AntigravityStorageMode `json:"storage_mode"`
+	Subject     *string                `json:"subject,omitempty"`
 }
 
-// AntigravityNativeSelectRequest Request payload to switch the host Computer's native Antigravity credential store to a saved Vault account.
-type AntigravityNativeSelectRequest struct {
-	AccountId        string  `json:"account_id"`
-	ExpectedRevision *string `json:"expected_revision,omitempty"`
-}
-
-// AntigravityNativeUpdateRequest Patch payload to rename, re-prioritize, or enable/disable a saved native Antigravity Vault account.
-type AntigravityNativeUpdateRequest struct {
-	DisplayName *string `json:"display_name,omitempty"`
-	Enabled     *bool   `json:"enabled,omitempty"`
-	Priority    *int    `json:"priority,omitempty"`
-}
-
-// AntigravityNativeVaultView Computer-Owner view of the host-local native Antigravity Account Vault and current active native account.
+// AntigravityNativeVaultView Read-only Computer-Owner view of Antigravity account status (from Orca when running, or native agy CLI single-account state otherwise).
 type AntigravityNativeVaultView struct {
 	Accounts   []AntigravityNativeAccount `json:"accounts"`
-	Changed    *bool                      `json:"changed,omitempty"`
 	ComputerId string                     `json:"computer_id"`
 
-	// CurrentAccount Strictly secret-free metadata describing the currently active native Antigravity login on a Local Computer.
+	// CurrentAccount Strictly secret-free metadata describing the currently active Antigravity login on a Local Computer.
 	CurrentAccount AntigravityNativeCurrentAccount `json:"current_account"`
-	Deduplicated   *bool                           `json:"deduplicated,omitempty"`
-	InvalidatedOk  *bool                           `json:"invalidated_ok,omitempty"`
-	Revision       *string                         `json:"revision,omitempty"`
+	OrcaInstalled  bool                            `json:"orca_installed"`
 
-	// StorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
-	StorageMode     SubscriptionAccountStorageMode `json:"storage_mode"`
-	TargetAccountId *string                        `json:"target_account_id,omitempty"`
-	ViewerIsOwner   bool                           `json:"viewer_is_owner"`
+	// Source Backing source providing read-only Antigravity account status on the Local Computer.
+	Source AntigravityAccountSource `json:"source"`
+
+	// StorageMode Antigravity credential backing store detected on the host Computer.
+	StorageMode   AntigravityStorageMode `json:"storage_mode"`
+	ViewerIsOwner bool                   `json:"viewer_is_owner"`
 }
+
+// AntigravityQuotaBucket Read-only quota utilization and reset window for one Antigravity model bucket.
+type AntigravityQuotaBucket struct {
+	// Bucket Model quota bucket reported for an Antigravity account.
+	Bucket      AntigravityQuotaBucketName `json:"bucket"`
+	Id          string                     `json:"id"`
+	ResetsAt    *time.Time                 `json:"resets_at,omitempty"`
+	UsedPercent int                        `json:"used_percent"`
+
+	// Window Quota accounting window length for an Antigravity quota bucket.
+	Window AntigravityQuotaWindow `json:"window"`
+}
+
+// AntigravityQuotaBucketName Model quota bucket reported for an Antigravity account.
+type AntigravityQuotaBucketName string
+
+// AntigravityQuotaWindow Quota accounting window length for an Antigravity quota bucket.
+type AntigravityQuotaWindow string
+
+// AntigravityStorageMode Antigravity credential backing store detected on the host Computer.
+type AntigravityStorageMode string
 
 // ArtifactTreePreviewItem defines model for ArtifactTreePreviewItem.
 type ArtifactTreePreviewItem struct {
@@ -19611,117 +19594,6 @@ type StudioAgentState string
 // StudioLighting defines model for StudioLighting.
 type StudioLighting string
 
-// SubscriptionAccount One named subscription account profile managed for a Local Computer runtime.
-type SubscriptionAccount struct {
-	// AccountEmail Redacted account email metadata when known for a native account.
-	AccountEmail *string `json:"account_email,omitempty"`
-
-	// AccountSubject Redacted OIDC subject identifier when known for a native account.
-	AccountSubject *string `json:"account_subject,omitempty"`
-
-	// BucketCooldowns Active per-bucket quota cooldown reset timestamps (for example gemini, 3p, or all).
-	BucketCooldowns *map[string]time.Time `json:"bucket_cooldowns,omitempty"`
-	ComputerId      string                `json:"computer_id"`
-	ConfigRef       *string               `json:"config_ref,omitempty"`
-	CooldownUntil   *time.Time            `json:"cooldown_until,omitempty"`
-	CreatedAt       time.Time             `json:"created_at"`
-	Enabled         bool                  `json:"enabled"`
-	HomeDir         *string               `json:"home_dir,omitempty"`
-	Id              string                `json:"id"`
-
-	// IsNativeActive Whether this account currently matches the host Computer's active native credential store.
-	IsNativeActive *bool   `json:"is_native_active,omitempty"`
-	Label          string  `json:"label"`
-	LastError      *string `json:"last_error,omitempty"`
-	Priority       int     `json:"priority"`
-
-	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
-	Runtime SubscriptionAccountRuntime `json:"runtime"`
-
-	// Status Operational health state of a subscription account profile.
-	Status SubscriptionAccountStatus `json:"status"`
-
-	// StorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
-	StorageMode *SubscriptionAccountStorageMode `json:"storage_mode,omitempty"`
-	UpdatedAt   time.Time                       `json:"updated_at"`
-
-	// Usage Cumulative token and request usage telemetry for a subscription account profile.
-	Usage SubscriptionAccountUsage `json:"usage"`
-}
-
-// SubscriptionAccountCreateRequest Request payload to add a subscription account profile to a Local Computer's pool.
-type SubscriptionAccountCreateRequest struct {
-	ConfigRef *string `json:"config_ref,omitempty"`
-	Enabled   *bool   `json:"enabled,omitempty"`
-	HomeDir   *string `json:"home_dir,omitempty"`
-	Label     string  `json:"label"`
-	Priority  *int    `json:"priority,omitempty"`
-
-	// Runtime Subscription-capable Agent runtime supported by the multi-subscription account pool.
-	Runtime SubscriptionAccountRuntime `json:"runtime"`
-}
-
-// SubscriptionAccountPoolSummary Aggregate health counts and token telemetry across a subscription account pool.
-type SubscriptionAccountPoolSummary struct {
-	AuthExpiredProfiles  int        `json:"auth_expired_profiles"`
-	DisabledProfiles     int        `json:"disabled_profiles"`
-	EarliestResetAt      *time.Time `json:"earliest_reset_at,omitempty"`
-	RateLimitedProfiles  int        `json:"rate_limited_profiles"`
-	ReadyProfiles        int        `json:"ready_profiles"`
-	TotalCacheReadTokens int64      `json:"total_cache_read_tokens"`
-	TotalInputTokens     int64      `json:"total_input_tokens"`
-	TotalOutputTokens    int64      `json:"total_output_tokens"`
-	TotalProfiles        int        `json:"total_profiles"`
-	TotalRequests        int64      `json:"total_requests"`
-}
-
-// SubscriptionAccountPoolView Subscription account pool view for a Local Computer.
-type SubscriptionAccountPoolView struct {
-	Accounts   []SubscriptionAccount `json:"accounts"`
-	ComputerId string                `json:"computer_id"`
-
-	// Summary Aggregate health counts and token telemetry across a subscription account pool.
-	Summary       SubscriptionAccountPoolSummary `json:"summary"`
-	ViewerIsOwner bool                           `json:"viewer_is_owner"`
-}
-
-// SubscriptionAccountRuntime Subscription-capable Agent runtime supported by the multi-subscription account pool.
-type SubscriptionAccountRuntime string
-
-// SubscriptionAccountStatus Operational health state of a subscription account profile.
-type SubscriptionAccountStatus string
-
-// SubscriptionAccountStorageMode Credential storage backend used by a subscription account or native Antigravity credential store.
-type SubscriptionAccountStorageMode string
-
-// SubscriptionAccountUpdateRequest Patch payload to update label, config directory, priority, or enabled state on a subscription account profile.
-type SubscriptionAccountUpdateRequest struct {
-	ConfigRef *string `json:"config_ref,omitempty"`
-	Enabled   *bool   `json:"enabled,omitempty"`
-	HomeDir   *string `json:"home_dir,omitempty"`
-	Label     *string `json:"label,omitempty"`
-	Priority  *int    `json:"priority,omitempty"`
-}
-
-// SubscriptionAccountUsage Cumulative token and request usage telemetry for a subscription account profile.
-type SubscriptionAccountUsage struct {
-	CacheReadTokens int64      `json:"cache_read_tokens"`
-	InputTokens     int64      `json:"input_tokens"`
-	OutputTokens    int64      `json:"output_tokens"`
-	Requests        int64      `json:"requests"`
-	UpdatedAt       *time.Time `json:"updated_at,omitempty"`
-	WindowResetAt   *time.Time `json:"window_reset_at,omitempty"`
-}
-
-// SubscriptionAccountUsageView Usage and cooldown telemetry view for a Local Computer's subscription accounts.
-type SubscriptionAccountUsageView struct {
-	Accounts   []SubscriptionAccount `json:"accounts"`
-	ComputerId string                `json:"computer_id"`
-
-	// Summary Aggregate health counts and token telemetry across a subscription account pool.
-	Summary SubscriptionAccountPoolSummary `json:"summary"`
-}
-
 // SystemModelReasoningEffort defines model for SystemModelReasoningEffort.
 type SystemModelReasoningEffort string
 
@@ -22762,16 +22634,6 @@ type GetLocalComputerLocalGatewayParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
-// ListLocalComputerSubscriptionAccountsParams defines parameters for ListLocalComputerSubscriptionAccounts.
-type ListLocalComputerSubscriptionAccountsParams struct {
-	Runtime *SubscriptionAccountRuntime `form:"runtime,omitempty" json:"runtime,omitempty"`
-}
-
-// GetLocalComputerSubscriptionAccountsUsageParams defines parameters for GetLocalComputerSubscriptionAccountsUsage.
-type GetLocalComputerSubscriptionAccountsUsageParams struct {
-	Runtime *SubscriptionAccountRuntime `form:"runtime,omitempty" json:"runtime,omitempty"`
-}
-
 // ListPocketNotesParams defines parameters for ListPocketNotes.
 type ListPocketNotesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -23423,21 +23285,6 @@ type ApplyLifeAlchemyUndercurrentActionJSONRequestBody = LifeUndercurrentActionR
 // CreateLocalComputerEnrollmentJSONRequestBody defines body for CreateLocalComputerEnrollment for application/json ContentType.
 type CreateLocalComputerEnrollmentJSONRequestBody = LocalComputerEnrollmentCreateRequest
 
-// ReorderLocalComputerAntigravityAccountsJSONRequestBody defines body for ReorderLocalComputerAntigravityAccounts for application/json ContentType.
-type ReorderLocalComputerAntigravityAccountsJSONRequestBody = AntigravityNativeReorderRequest
-
-// ResetLocalComputerAntigravityAccountCooldownJSONRequestBody defines body for ResetLocalComputerAntigravityAccountCooldown for application/json ContentType.
-type ResetLocalComputerAntigravityAccountCooldownJSONRequestBody = AntigravityNativeResetCooldownRequest
-
-// SaveCurrentLocalComputerAntigravityAccountJSONRequestBody defines body for SaveCurrentLocalComputerAntigravityAccount for application/json ContentType.
-type SaveCurrentLocalComputerAntigravityAccountJSONRequestBody = AntigravityNativeSaveCurrentRequest
-
-// SelectLocalComputerAntigravityAccountJSONRequestBody defines body for SelectLocalComputerAntigravityAccount for application/json ContentType.
-type SelectLocalComputerAntigravityAccountJSONRequestBody = AntigravityNativeSelectRequest
-
-// UpdateLocalComputerAntigravityAccountJSONRequestBody defines body for UpdateLocalComputerAntigravityAccount for application/json ContentType.
-type UpdateLocalComputerAntigravityAccountJSONRequestBody = AntigravityNativeUpdateRequest
-
 // PutLocalComputerBrowserConnectionJSONRequestBody defines body for PutLocalComputerBrowserConnection for application/json ContentType.
 type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigureRequest
 
@@ -23506,12 +23353,6 @@ type SetSavingsReferenceModelJSONRequestBody = SavingsReferenceModelRequest
 
 // ScanLocalSkillsJSONRequestBody defines body for ScanLocalSkills for application/json ContentType.
 type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
-
-// CreateLocalComputerSubscriptionAccountJSONRequestBody defines body for CreateLocalComputerSubscriptionAccount for application/json ContentType.
-type CreateLocalComputerSubscriptionAccountJSONRequestBody = SubscriptionAccountCreateRequest
-
-// UpdateLocalComputerSubscriptionAccountJSONRequestBody defines body for UpdateLocalComputerSubscriptionAccount for application/json ContentType.
-type UpdateLocalComputerSubscriptionAccountJSONRequestBody = SubscriptionAccountUpdateRequest
 
 // CreateTenantSharedMcpServerJSONRequestBody defines body for CreateTenantSharedMcpServer for application/json ContentType.
 type CreateTenantSharedMcpServerJSONRequestBody = AgentMcpServerCreateRequest

@@ -25,7 +25,6 @@ export type AgentToDaemonEnvelope =
   | CapabilityDownloadSource
   | CapabilitySystemTelemetry
   | CapabilityLocalAiControl
-  | CapabilitySubscriptionPoolSync
   | CapabilityAntigravityVault
   | CapabilityGoogleDirect
   | OperationPrepare
@@ -79,7 +78,6 @@ export type ServiceFeature =
   | "local_models_best_for_tier"
   | "local_models_download_source"
   | "quota_limit_metadata"
-  | "subscription_pool_sync"
   | "antigravity_vault"
   | "google_direct"
   | "local_models_forward_compat"
@@ -367,60 +365,17 @@ export type LocalAiControlAction =
   | "local_gateway_takeover"
   | "local_gateway_restore";
 /**
- * Pushes TeamHub's authoritative subscription account profile configuration to the Local Computer Daemon for atomic reconciliation.
- */
-export type CapabilitySubscriptionPoolSync = LocalSkillCommandIdentity & {
-  type: "execute";
-  kind: "subscription_pool_sync";
-  /**
-   * @maxItems 64
-   */
-  profiles: SubscriptionProfileConfig[];
-  /**
-   * @maxItems 64
-   */
-  reset_profile_ids?: Id[];
-};
-/**
- * Subscription-backed runtime identifier eligible for multi-account pooling.
- */
-export type SubscriptionRuntime =
-  | "claude"
-  | "codex"
-  | "antigravity"
-  | "gemini"
-  | "cursor"
-  | "opencode"
-  | "hermes";
-/**
- * Runs one Computer-Owner-authorized native Antigravity Account Vault command on the host Computer without transmitting raw OAuth credentials.
+ * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
 export type CapabilityAntigravityVault = LocalSkillCommandIdentity & {
   type: "execute";
   kind: "antigravity_vault";
   action: AntigravityVaultAction;
-  account_id?: Id;
-  display_name?: string;
-  priority?: number;
-  enabled?: boolean;
-  /**
-   * @minItems 1
-   * @maxItems 64
-   */
-  account_ids?: [Id, ...Id[]];
-  expected_revision?: string;
 };
 /**
- * Owner-authorized native Antigravity Account Vault command executed locally on the Computer.
+ * Owner-authorized read-only Antigravity inspection command executed locally on the Computer.
  */
-export type AntigravityVaultAction =
-  | "list"
-  | "save_current"
-  | "select"
-  | "update"
-  | "reorder"
-  | "remove"
-  | "reset_cooldown";
+export type AntigravityVaultAction = "list";
 /**
  * Runs one authorized Direct Google OAuth read or post-confirmation write action on the owner's Local Computer using locally encrypted credentials.
  */
@@ -553,7 +508,6 @@ export type DaemonToAgentEnvelope =
   | RunnerLocalModelsKit
   | RunnerLocalSpeech
   | RunnerLocalTts
-  | RunnerSubscriptionPool
   | RuntimeRegistrationObserved
   | AgentRunnerReady
   | AgentRunnerRemoved
@@ -590,8 +544,6 @@ export type DaemonToAgentEnvelope =
   | CapabilitySystemTelemetryFailed
   | CapabilityLocalAiControlSucceeded
   | CapabilityLocalAiControlFailed
-  | CapabilitySubscriptionPoolSyncSucceeded
-  | CapabilitySubscriptionPoolSyncFailed
   | CapabilityAntigravityVaultSucceeded
   | CapabilityAntigravityVaultFailed
   | CapabilityGoogleDirectSucceeded
@@ -884,14 +836,6 @@ export type LocalTtsFallbackReason =
   | "yielded_to_llm"
   | "yielded_to_stt"
   | "no_supported_gpu";
-/**
- * Operational health state of one subscription account profile.
- */
-export type SubscriptionProfileStatus =
-  | "ready"
-  | "rate_limited"
-  | "auth_expired"
-  | "disabled";
 export type AgentRunnerReady = AgentRunnerWireIdentity & {
   type: "agent_runner.state";
   runner_pid: PositiveInteger;
@@ -1346,29 +1290,7 @@ export type CapabilityLocalAiControlFailed = LocalSkillCommandIdentity & {
   outcome: "failed";
 };
 /**
- * Confirms that the Daemon reconciled TeamHub's subscription account profile configuration and returns the resulting runtime health and usage snapshot.
- */
-export type CapabilitySubscriptionPoolSyncSucceeded =
-  LocalSkillCommandIdentity & {
-    type: "executed";
-    kind: "subscription_pool_sync";
-    outcome: "succeeded";
-    /**
-     * @maxItems 64
-     */
-    profiles: SubscriptionProfileRuntimeState[];
-  };
-/**
- * Reports why the Daemon could not apply a subscription_pool_sync command.
- */
-export type CapabilitySubscriptionPoolSyncFailed = LocalSkillCommandIdentity & {
-  type: "executed";
-  kind: "subscription_pool_sync";
-  outcome: "failed";
-  error: AgentRunnerError;
-};
-/**
- * Returns the strictly secret-free Antigravity Account Vault snapshot after an owner-authorized Vault command.
+ * Returns the strictly secret-free read-only Antigravity status snapshot.
  */
 export type CapabilityAntigravityVaultSucceeded = LocalSkillCommandIdentity & {
   type: "executed";
@@ -1378,15 +1300,20 @@ export type CapabilityAntigravityVaultSucceeded = LocalSkillCommandIdentity & {
   snapshot: AntigravityVaultSnapshot;
 };
 /**
- * Native Antigravity credential backing store detected or used on the host Computer.
+ * Backing source providing read-only Antigravity account status on the host Computer.
+ */
+export type AntigravityAccountSource = "orca" | "native_single";
+/**
+ * Antigravity credential backing store detected on the host Computer.
  */
 export type AntigravityStorageMode =
+  | "orca"
   | "keychain"
   | "secret_service"
   | "file_store"
   | "isolated_home";
 /**
- * Reports why the Daemon could not execute an Antigravity Account Vault command.
+ * Reports why the Daemon could not inspect Antigravity account status.
  */
 export type CapabilityAntigravityVaultFailed = LocalSkillCommandIdentity & {
   type: "executed";
@@ -1884,18 +1811,6 @@ export interface ByokConfigInput {
    */
   concurrency?: number;
   reuse_saved_key?: boolean;
-}
-/**
- * Authoritative subscription account profile configuration pushed from TeamHub to the Local Computer Daemon without exposing raw host credential files.
- */
-export interface SubscriptionProfileConfig {
-  id: Id;
-  runtime: SubscriptionRuntime;
-  label: string;
-  home_dir?: string;
-  config_ref?: string;
-  priority: number;
-  enabled: boolean;
 }
 export interface OperationScope {
   protocol_version: ProtocolVersion;
@@ -3448,46 +3363,6 @@ export interface LocalTtsVoice {
   gender?: string;
   is_clone?: boolean;
 }
-/**
- * The Computer's observed subscription account pool runtime health, cooldown, and usage telemetry snapshot. Sent only after a runner.welcome whose service_features names subscription_pool_sync.
- */
-export interface RunnerSubscriptionPool {
-  type: "runner.subscription_pool";
-  protocol_version: ProtocolVersion;
-  runner_id: Id;
-  sent_at: Timestamp;
-  revision: PositiveInteger;
-  /**
-   * @maxItems 64
-   */
-  profiles: SubscriptionProfileRuntimeState[];
-}
-/**
- * Daemon-observed runtime health, cooldown, and usage telemetry for one subscription profile.
- */
-export interface SubscriptionProfileRuntimeState {
-  id: Id;
-  runtime: SubscriptionRuntime;
-  status: SubscriptionProfileStatus;
-  cooldown_until?: Timestamp;
-  bucket_cooldowns?: {
-    [k: string]: Timestamp;
-  };
-  last_error?: string;
-  usage: SubscriptionProfileUsage;
-  updated_at?: Timestamp;
-}
-/**
- * Cumulative token and request telemetry observed for one subscription profile.
- */
-export interface SubscriptionProfileUsage {
-  input_tokens: NonNegativeInteger;
-  output_tokens: NonNegativeInteger;
-  cache_read_tokens?: NonNegativeInteger;
-  requests: NonNegativeInteger;
-  window_reset_at?: Timestamp;
-  updated_at?: Timestamp;
-}
 export interface RuntimeRegistrationObserved {
   type: "runtime.registration.observed";
   protocol_version: ProtocolVersion;
@@ -4211,38 +4086,32 @@ export interface SystemTelemetryBottleneck {
   reason_code: string;
 }
 /**
- * Secret-free snapshot of the Computer's native Antigravity Account Vault and current active login detection.
+ * Secret-free read-only snapshot of Antigravity accounts (via Orca when running, or native agy CLI single-account state otherwise).
  */
 export interface AntigravityVaultSnapshot {
+  source: AntigravityAccountSource;
+  orca_installed: boolean;
   storage_mode: AntigravityStorageMode;
-  revision?: string;
   current_account: AntigravityVaultCurrentAccount;
   /**
    * @maxItems 64
    */
   accounts: AntigravityVaultAccount[];
-  changed?: boolean;
-  deduplicated?: boolean;
-  target_account_id?: Id;
-  invalidated_ok?: boolean;
 }
 /**
- * Strictly secret-free metadata describing the currently active native Antigravity login on the host Computer.
+ * Strictly secret-free metadata describing the currently active Antigravity login on the host Computer.
  */
 export interface AntigravityVaultCurrentAccount {
   present: boolean;
-  saved: boolean;
   account_id?: Id;
   email?: string;
   display_name?: string;
   subject?: string;
   auth_method?: string;
-  account_key_hash?: string;
   storage_mode: AntigravityStorageMode;
-  revision?: string;
 }
 /**
- * Strictly secret-free metadata for one saved account inside the Computer's host-local Antigravity Account Vault. Raw OAuth tokens never leave the host.
+ * Strictly secret-free read-only metadata for one Orca-managed Antigravity account on the host Computer.
  */
 export interface AntigravityVaultAccount {
   id: Id;
@@ -4250,20 +4119,68 @@ export interface AntigravityVaultAccount {
   display_name: string;
   subject?: string;
   auth_method?: string;
-  account_key_hash: string;
   is_active: boolean;
-  storage_mode: AntigravityStorageMode;
-  priority: number;
-  enabled: boolean;
-  status: SubscriptionProfileStatus;
-  cooldown_until?: Timestamp;
-  bucket_cooldowns?: {
-    [k: string]: Timestamp;
-  };
-  last_error?: string;
-  usage: SubscriptionProfileUsage;
-  created_at: Timestamp;
-  updated_at: Timestamp;
+  is_selected?: boolean;
+  /**
+   * @maxItems 8
+   */
+  quota_buckets?:
+    | []
+    | [AntigravityQuotaBucket]
+    | [AntigravityQuotaBucket, AntigravityQuotaBucket]
+    | [AntigravityQuotaBucket, AntigravityQuotaBucket, AntigravityQuotaBucket]
+    | [
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+      ]
+    | [
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+      ]
+    | [
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+      ]
+    | [
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+      ]
+    | [
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+        AntigravityQuotaBucket,
+      ];
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}
+/**
+ * Read-only quota utilization and reset window for one Antigravity model bucket.
+ */
+export interface AntigravityQuotaBucket {
+  id: string;
+  bucket: "gemini" | "3p" | "all";
+  window: "5h" | "weekly" | "other";
+  used_percent: number;
+  resets_at?: Timestamp;
 }
 /**
  * Secret-free Direct Google OAuth token health and expiry snapshot observed on the owner's Local Computer.

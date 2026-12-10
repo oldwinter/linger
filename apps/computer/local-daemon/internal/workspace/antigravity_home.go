@@ -425,8 +425,8 @@ func writeAntigravityStableTokenIdentityHash(sum io.Writer, sourceDir string) {
 	case data == nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", antigravityOAuthTokenFile)
 	default:
-		if summary, parseErr := ParseAntigravityNativeCredential(data); parseErr == nil && summary.AccountKeyHash != "" {
-			_, _ = fmt.Fprintf(sum, "%s\x00account\x00%s\n", antigravityOAuthTokenFile, summary.AccountKeyHash)
+		if identity, ok := ParseAntigravityPublicIdentity(data); ok && identity.AccountKeyHash != "" {
+			_, _ = fmt.Fprintf(sum, "%s\x00account\x00%s\n", antigravityOAuthTokenFile, identity.AccountKeyHash)
 			return
 		}
 		_, _ = fmt.Fprintf(sum, "%s\x00raw\x00%d:", antigravityOAuthTokenFile, len(data))

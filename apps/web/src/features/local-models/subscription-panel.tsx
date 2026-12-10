@@ -32,8 +32,7 @@ import type {
   ModelSourceStatus,
   ModelSourceSwitchRequest,
 } from "./model-source-queries";
-import { SubscriptionAccountsPanel } from "./subscription-accounts-panel";
-import type { SubscriptionAccountRuntime } from "./subscription-accounts-queries";
+import { AntigravityAccountsCard } from "./antigravity-accounts-card";
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 type SubscriptionRuntime = Exclude<TeamHubLocalRuntimeType, "pi">;
@@ -341,10 +340,6 @@ export function SubscriptionPanel({
   );
 
   const activeRuntimeLabel = runtimeDisplayLabel(effectiveStatus.runtime);
-  const defaultPoolRuntime: SubscriptionAccountRuntime =
-    resolved.activeRuntime && resolved.activeRuntime !== "pi"
-      ? resolved.activeRuntime
-      : (readyRuntimes[0] ?? "claude");
   const antigravityAvailable = Boolean(
     resolved.activeRuntime === "antigravity" ||
     runtimes.some(
@@ -416,17 +411,14 @@ export function SubscriptionPanel({
       aria-label={t(m.modeSubscription)}
       className="mt-5 flex flex-col gap-6"
     >
-      {/* Section 1: Batch Agent Runtime & Model */}
+      {/* Batch Agent Runtime & Model */}
       <div
         className="rounded-2xl bg-card p-5 shadow-outline"
         data-subscription-section="batch"
       >
         <div className="flex flex-col items-start justify-between gap-2.5 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
-            <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-              {t(m.subscriptionSectionBatchEyebrow)}
-            </span>
-            <h2 className="mt-2 text-base font-medium text-foreground">
+            <h2 className="text-base font-medium text-foreground">
               {t(m.subscriptionBatchHeading)}
             </h2>
             <p className="mt-1 text-sm text-muted-foreground">
@@ -947,22 +939,14 @@ export function SubscriptionPanel({
         </div>
       </div>
 
-      {/* Section 2: Multi-subscription Account Pool (with #683 Antigravity Vault) */}
-      <div className="flex flex-col gap-2" data-subscription-section="pool">
-        <div className="px-1">
-          <span className="inline-flex items-center rounded-full bg-muted/75 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-            {t(m.subscriptionSectionPoolEyebrow)}
-          </span>
-        </div>
-        <SubscriptionAccountsPanel
-          antigravityAvailable={antigravityAvailable}
-          computerId={computer?.computer_id}
-          defaultRuntime={defaultPoolRuntime}
-          disabled={disabled}
+      {/* Read-only Antigravity account status (Orca accounts or single agy CLI) */}
+      {antigravityAvailable && computer?.computer_id ? (
+        <AntigravityAccountsCard
+          computerId={computer.computer_id}
           offline={offline}
           tenantId={tenantId}
         />
-      </div>
+      ) : null}
 
       {footerSlot}
 

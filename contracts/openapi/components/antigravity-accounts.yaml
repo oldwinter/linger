@@ -1,0 +1,159 @@
+components:
+  schemas:
+    AntigravityAccountSource:
+      description: Backing source providing read-only Antigravity account status on the Local Computer.
+      type: string
+      enum: [orca, native_single]
+      x-enum-varnames:
+        - AntigravityAccountSourceOrca
+        - AntigravityAccountSourceNativeSingle
+
+    AntigravityStorageMode:
+      description: Antigravity credential backing store detected on the host Computer.
+      type: string
+      enum: [orca, keychain, secret_service, file_store, isolated_home]
+      x-enum-varnames:
+        - AntigravityStorageModeOrca
+        - AntigravityStorageModeKeychain
+        - AntigravityStorageModeSecretService
+        - AntigravityStorageModeFileStore
+        - AntigravityStorageModeIsolatedHome
+
+    AntigravityQuotaBucketName:
+      description: Model quota bucket reported for an Antigravity account.
+      type: string
+      enum: [gemini, 3p, all]
+      x-enum-varnames:
+        - AntigravityQuotaBucketNameGemini
+        - AntigravityQuotaBucketName3P
+        - AntigravityQuotaBucketNameAll
+
+    AntigravityQuotaWindow:
+      description: Quota accounting window length for an Antigravity quota bucket.
+      type: string
+      enum: [5h, weekly, other]
+      x-enum-varnames:
+        - AntigravityQuotaWindow5h
+        - AntigravityQuotaWindowWeekly
+        - AntigravityQuotaWindowOther
+
+    AntigravityQuotaBucket:
+      description: Read-only quota utilization and reset window for one Antigravity model bucket.
+      type: object
+      additionalProperties: false
+      required: [id, bucket, window, used_percent]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        bucket:
+          $ref: "#/components/schemas/AntigravityQuotaBucketName"
+        window:
+          $ref: "#/components/schemas/AntigravityQuotaWindow"
+        used_percent:
+          type: integer
+          minimum: 0
+          maximum: 100
+        resets_at:
+          type: string
+          format: date-time
+
+    AntigravityNativeCurrentAccount:
+      description: Strictly secret-free metadata describing the currently active Antigravity login on a Local Computer.
+      type: object
+      additionalProperties: false
+      required: [present, storage_mode]
+      properties:
+        present:
+          type: boolean
+        account_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        email:
+          type: string
+          maxLength: 320
+        display_name:
+          type: string
+          maxLength: 120
+        subject:
+          type: string
+          maxLength: 256
+        auth_method:
+          type: string
+          maxLength: 64
+        storage_mode:
+          $ref: "#/components/schemas/AntigravityStorageMode"
+
+    AntigravityNativeAccount:
+      description: Strictly secret-free read-only metadata for one Orca-managed Antigravity account on the host Computer.
+      type: object
+      additionalProperties: false
+      required: [id, display_name, is_active]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        email:
+          type: string
+          maxLength: 320
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        subject:
+          type: string
+          maxLength: 256
+        auth_method:
+          type: string
+          maxLength: 64
+        is_active:
+          type: boolean
+        is_selected:
+          type: boolean
+        quota_buckets:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/AntigravityQuotaBucket"
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AntigravityNativeVaultView:
+      description: Read-only Computer-Owner view of Antigravity account status (from Orca when running, or native agy CLI single-account state otherwise).
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - viewer_is_owner
+        - source
+        - orca_installed
+        - storage_mode
+        - current_account
+        - accounts
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        viewer_is_owner:
+          type: boolean
+        source:
+          $ref: "#/components/schemas/AntigravityAccountSource"
+        orca_installed:
+          type: boolean
+        storage_mode:
+          $ref: "#/components/schemas/AntigravityStorageMode"
+        current_account:
+          $ref: "#/components/schemas/AntigravityNativeCurrentAccount"
+        accounts:
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/AntigravityNativeAccount"

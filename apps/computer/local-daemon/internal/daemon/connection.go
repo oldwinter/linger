@@ -437,15 +437,6 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("local_ai_control.outcome_not_sent", "error", err)
 			}
 		}()
-	case protocol.CommandCapabilitySubscriptionPoolSync:
-		if !d.validConnectionEpoch(command.ConnectionEpoch) {
-			return errors.New("Subscription pool sync command uses a stale connection epoch")
-		}
-		go func() {
-			if err := d.handleSubscriptionPoolSyncCommand(connectionCtx, stream, command); err != nil {
-				slog.Warn("subscription_pool.sync_outcome_not_sent", "error", err)
-			}
-		}()
 	case protocol.CommandCapabilityAntigravityVault:
 		if !d.validConnectionEpoch(command.ConnectionEpoch) {
 			return errors.New("Antigravity account vault command uses a stale connection epoch")
@@ -519,8 +510,6 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.byokAuthenticationFailed.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokAuthenticationFailed))
 	d.runtimeFailureDetail.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeFailureDetail))
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
-	subscriptionPoolSync := slices.Contains(command.ServiceFeatures, serviceFeatureSubscriptionPoolSync)
-	d.subscriptionPoolSync.Store(subscriptionPoolSync)
 	d.antigravityVault.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityVault))
 	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
@@ -553,10 +542,6 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.setLocalModelsKitStream(stream, localModelsKit)
 	d.setLocalSpeechStream(stream, localVoiceAsr)
 	d.setLocalTtsStream(stream, localVoiceTts)
-	d.setSubscriptionPoolStream(stream, subscriptionPoolSync)
-	if subscriptionPoolSync {
-		go d.publishInitialSubscriptionPoolSnapshot()
-	}
 	d.heartbeat.start(connectionCtx, func(hbCtx context.Context) {
 		d.heartbeatLoop(hbCtx, stream, command.HeartbeatIntervalMs)
 	})
@@ -821,10 +806,6 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 	}
 	if d.localTtsStream == stream {
 		d.localTtsStream = nil
-	}
-	if d.subscriptionPoolStream == stream {
-		d.subscriptionPoolStream = nil
-		d.subscriptionPoolSync.Store(false)
 	}
 	if cleared {
 		d.antigravityVault.Store(false)
@@ -1126,7 +1107,6 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			d.sweepSubscriptionPoolCooldowns()
 			_ = stream.Send(ctx, protocol.Event{
 				Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
 				RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(struct {

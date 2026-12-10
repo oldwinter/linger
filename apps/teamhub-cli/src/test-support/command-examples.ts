@@ -145,27 +145,6 @@ export const commandExamples: Record<string, string[]> = {
   list_mcp_servers: [],
   read_computer_permissions: [],
   request_computer_permission: ["--permissions", "screen_recording"],
-  list_subscription_accounts: ["--runtime", "claude"],
-  add_subscription_account: [
-    "--runtime",
-    "claude",
-    "--label",
-    "Work Max",
-    "--home-dir",
-    "~/.claude-work",
-    "--priority",
-    "1",
-  ],
-  update_subscription_account: [
-    "subacct_0123456789abcdef0123456789abcdef",
-    "--priority",
-    "2",
-  ],
-  remove_subscription_account: ["subacct_0123456789abcdef0123456789abcdef"],
-  reset_subscription_account_cooldown: [
-    "subacct_0123456789abcdef0123456789abcdef",
-  ],
-  read_subscription_accounts_usage: ["--runtime", "claude"],
   ask_herdr_pane: [
     "--pane",
     "w1:p1",

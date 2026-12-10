@@ -41,7 +41,6 @@ const (
 	TypeRunnerLocalModelsKit        = "runner.local_models_kit"
 	TypeRunnerLocalSpeech           = "runner.local_speech"
 	TypeRunnerLocalTts              = "runner.local_tts"
-	TypeRunnerSubscriptionPool      = "runner.subscription_pool"
 	TypeRuntimeRegistrationObserved = "runtime.registration.observed"
 	TypeAgentRunnerState            = "agent_runner.state"
 	TypeExecuted                    = "executed"
@@ -58,41 +57,40 @@ const (
 
 // Message discriminators within one type.
 const (
-	KindCLICredential        = "cli_credential"
-	KindDebugHistory         = "debug_history"
-	KindSkillsScan           = "skills_scan"
-	KindBrowserConnect       = "browser_connect"
-	KindComputerPermission   = "computer_permission"
-	KindLocalModels          = "local_models"
-	KindLocalModelsKit       = "local_models_kit"
-	KindLocalSpeechAction    = "local_speech_action"
-	KindLocalAsrTranscribe   = "local_asr_transcribe"
-	KindLocalTtsAction       = "local_tts_action"
-	KindLocalTtsSynthesize   = "local_tts_synthesize"
-	KindLocalTtsStream       = "local_tts_stream"
-	KindModelSource          = "model_source"
-	KindDownloadSource       = "download_source"
-	KindSystemTelemetry      = "system_telemetry"
-	KindLocalAiControl       = "local_ai_control"
-	KindSubscriptionPoolSync = "subscription_pool_sync"
-	KindAntigravityVault     = "antigravity_vault"
-	KindGoogleDirect         = "google_direct"
-	TargetOperation          = "operation"
-	TargetProvider           = "provider"
-	KindSessionCompact       = "session_compact"
-	KindModelInvoke          = "model_invoke"
-	TargetModelInvoke        = "model_invoke"
-	TargetLocalTtsStream     = "local_tts_stream"
-	KindComputerTool         = "computer_tool"
-	StateReady               = "ready"
-	StateRemoved             = "removed"
-	StateFailed              = "failed"
-	OutcomeSucceeded         = "succeeded"
-	OutcomeFailed            = "failed"
-	OutcomeAccepted          = "accepted"
-	OutcomeRefused           = "refused"
-	OutcomeRejected          = "rejected"
-	OutcomeClosed            = "closed"
+	KindCLICredential      = "cli_credential"
+	KindDebugHistory       = "debug_history"
+	KindSkillsScan         = "skills_scan"
+	KindBrowserConnect     = "browser_connect"
+	KindComputerPermission = "computer_permission"
+	KindLocalModels        = "local_models"
+	KindLocalModelsKit     = "local_models_kit"
+	KindLocalSpeechAction  = "local_speech_action"
+	KindLocalAsrTranscribe = "local_asr_transcribe"
+	KindLocalTtsAction     = "local_tts_action"
+	KindLocalTtsSynthesize = "local_tts_synthesize"
+	KindLocalTtsStream     = "local_tts_stream"
+	KindModelSource        = "model_source"
+	KindDownloadSource     = "download_source"
+	KindSystemTelemetry    = "system_telemetry"
+	KindLocalAiControl     = "local_ai_control"
+	KindAntigravityVault   = "antigravity_vault"
+	KindGoogleDirect       = "google_direct"
+	TargetOperation        = "operation"
+	TargetProvider         = "provider"
+	KindSessionCompact     = "session_compact"
+	KindModelInvoke        = "model_invoke"
+	TargetModelInvoke      = "model_invoke"
+	TargetLocalTtsStream   = "local_tts_stream"
+	KindComputerTool       = "computer_tool"
+	StateReady             = "ready"
+	StateRemoved           = "removed"
+	StateFailed            = "failed"
+	OutcomeSucceeded       = "succeeded"
+	OutcomeFailed          = "failed"
+	OutcomeAccepted        = "accepted"
+	OutcomeRefused         = "refused"
+	OutcomeRejected        = "rejected"
+	OutcomeClosed          = "closed"
 )
 
 // Message names one frame shape by its type and the constant fields that
@@ -126,7 +124,6 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilityDownloadSource", Type: "execute", Match: map[string]string{"kind": "download_source"}},
 	{Name: "CapabilitySystemTelemetry", Type: "execute", Match: map[string]string{"kind": "system_telemetry"}},
 	{Name: "CapabilityLocalAiControl", Type: "execute", Match: map[string]string{"kind": "local_ai_control"}},
-	{Name: "CapabilitySubscriptionPoolSync", Type: "execute", Match: map[string]string{"kind": "subscription_pool_sync"}},
 	{Name: "CapabilityAntigravityVault", Type: "execute", Match: map[string]string{"kind": "antigravity_vault"}},
 	{Name: "CapabilityGoogleDirect", Type: "execute", Match: map[string]string{"kind": "google_direct"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
@@ -153,7 +150,6 @@ var DaemonToAgentMessages = []Message{
 	{Name: "RunnerLocalModelsKit", Type: "runner.local_models_kit", Match: nil},
 	{Name: "RunnerLocalSpeech", Type: "runner.local_speech", Match: nil},
 	{Name: "RunnerLocalTts", Type: "runner.local_tts", Match: nil},
-	{Name: "RunnerSubscriptionPool", Type: "runner.subscription_pool", Match: nil},
 	{Name: "RuntimeRegistrationObserved", Type: "runtime.registration.observed", Match: nil},
 	{Name: "AgentRunnerReady", Type: "agent_runner.state", Match: map[string]string{"state": "ready"}},
 	{Name: "AgentRunnerRemoved", Type: "agent_runner.state", Match: map[string]string{"state": "removed"}},
@@ -190,8 +186,6 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilitySystemTelemetryFailed", Type: "executed", Match: map[string]string{"kind": "system_telemetry", "outcome": "failed"}},
 	{Name: "CapabilityLocalAiControlSucceeded", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "succeeded"}},
 	{Name: "CapabilityLocalAiControlFailed", Type: "executed", Match: map[string]string{"kind": "local_ai_control", "outcome": "failed"}},
-	{Name: "CapabilitySubscriptionPoolSyncSucceeded", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "succeeded"}},
-	{Name: "CapabilitySubscriptionPoolSyncFailed", Type: "executed", Match: map[string]string{"kind": "subscription_pool_sync", "outcome": "failed"}},
 	{Name: "CapabilityAntigravityVaultSucceeded", Type: "executed", Match: map[string]string{"kind": "antigravity_vault", "outcome": "succeeded"}},
 	{Name: "CapabilityAntigravityVaultFailed", Type: "executed", Match: map[string]string{"kind": "antigravity_vault", "outcome": "failed"}},
 	{Name: "CapabilityGoogleDirectSucceeded", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "succeeded"}},
@@ -1605,170 +1599,32 @@ func (CapabilityLocalAiControlFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "action", "error", "outcome"}
 }
 
-// SubscriptionProfileUsage mirrors the SubscriptionProfileUsage schema shape.
-type SubscriptionProfileUsage struct {
-	InputTokens     uint64  `json:"input_tokens"`
-	OutputTokens    uint64  `json:"output_tokens"`
-	CacheReadTokens *uint64 `json:"cache_read_tokens,omitempty"`
-	Requests        uint64  `json:"requests"`
-	WindowResetAt   string  `json:"window_reset_at,omitempty"`
-	UpdatedAt       string  `json:"updated_at,omitempty"`
+// AntigravityQuotaBucket mirrors the AntigravityQuotaBucket schema shape.
+type AntigravityQuotaBucket struct {
+	ID          string `json:"id"`
+	Bucket      string `json:"bucket"`
+	Window      string `json:"window"`
+	UsedPercent uint64 `json:"used_percent"`
+	ResetsAt    string `json:"resets_at,omitempty"`
 }
 
-// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileUsage.
-func (SubscriptionProfileUsage) FixedFields() map[string]string { return nil }
+// FixedFields lists the keys whose value the schema fixes for a AntigravityQuotaBucket.
+func (AntigravityQuotaBucket) FixedFields() map[string]string { return nil }
 
-// RequiredFields lists the keys a SubscriptionProfileUsage must carry.
-func (SubscriptionProfileUsage) RequiredFields() []string {
-	return []string{"input_tokens", "output_tokens", "requests"}
-}
-
-// SubscriptionProfileConfig mirrors the SubscriptionProfileConfig schema shape.
-type SubscriptionProfileConfig struct {
-	ID        string `json:"id"`
-	Runtime   string `json:"runtime"`
-	Label     string `json:"label"`
-	HomeDir   string `json:"home_dir,omitempty"`
-	ConfigRef string `json:"config_ref,omitempty"`
-	Priority  uint64 `json:"priority"`
-	Enabled   bool   `json:"enabled"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileConfig.
-func (SubscriptionProfileConfig) FixedFields() map[string]string { return nil }
-
-// RequiredFields lists the keys a SubscriptionProfileConfig must carry.
-func (SubscriptionProfileConfig) RequiredFields() []string {
-	return []string{"id", "runtime", "label", "priority", "enabled"}
-}
-
-// SubscriptionProfileRuntimeState mirrors the SubscriptionProfileRuntimeState schema shape.
-type SubscriptionProfileRuntimeState struct {
-	ID              string                   `json:"id"`
-	Runtime         string                   `json:"runtime"`
-	Status          string                   `json:"status"`
-	CooldownUntil   string                   `json:"cooldown_until,omitempty"`
-	BucketCooldowns json.RawMessage          `json:"bucket_cooldowns,omitempty"`
-	LastError       string                   `json:"last_error,omitempty"`
-	Usage           SubscriptionProfileUsage `json:"usage"`
-	UpdatedAt       string                   `json:"updated_at,omitempty"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a SubscriptionProfileRuntimeState.
-func (SubscriptionProfileRuntimeState) FixedFields() map[string]string { return nil }
-
-// RequiredFields lists the keys a SubscriptionProfileRuntimeState must carry.
-func (SubscriptionProfileRuntimeState) RequiredFields() []string {
-	return []string{"id", "runtime", "status", "usage"}
-}
-
-// CapabilitySubscriptionPoolSync mirrors the CapabilitySubscriptionPoolSync schema shape.
-type CapabilitySubscriptionPoolSync struct {
-	ProtocolVersion string                      `json:"protocol_version"`
-	CommandID       string                      `json:"command_id"`
-	RunnerID        string                      `json:"runner_id"`
-	TenantID        string                      `json:"tenant_id"`
-	OwnerActorID    string                      `json:"owner_actor_id"`
-	ConnectionEpoch uint64                      `json:"connection_epoch"`
-	ExpiresAt       string                      `json:"expires_at"`
-	Type            string                      `json:"type"`
-	Kind            string                      `json:"kind"`
-	Profiles        []SubscriptionProfileConfig `json:"profiles"`
-	ResetProfileIDs []string                    `json:"reset_profile_ids,omitempty"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSync.
-func (CapabilitySubscriptionPoolSync) FixedFields() map[string]string {
-	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "subscription_pool_sync"}
-}
-
-// RequiredFields lists the keys a CapabilitySubscriptionPoolSync must carry.
-func (CapabilitySubscriptionPoolSync) RequiredFields() []string {
-	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "profiles"}
-}
-
-// CapabilitySubscriptionPoolSyncSucceeded mirrors the CapabilitySubscriptionPoolSyncSucceeded schema shape.
-type CapabilitySubscriptionPoolSyncSucceeded struct {
-	ProtocolVersion string                            `json:"protocol_version"`
-	CommandID       string                            `json:"command_id"`
-	RunnerID        string                            `json:"runner_id"`
-	TenantID        string                            `json:"tenant_id"`
-	OwnerActorID    string                            `json:"owner_actor_id"`
-	ConnectionEpoch uint64                            `json:"connection_epoch"`
-	ExpiresAt       string                            `json:"expires_at"`
-	Type            string                            `json:"type"`
-	Kind            string                            `json:"kind"`
-	Outcome         string                            `json:"outcome"`
-	Profiles        []SubscriptionProfileRuntimeState `json:"profiles"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSyncSucceeded.
-func (CapabilitySubscriptionPoolSyncSucceeded) FixedFields() map[string]string {
-	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "subscription_pool_sync", "outcome": "succeeded"}
-}
-
-// RequiredFields lists the keys a CapabilitySubscriptionPoolSyncSucceeded must carry.
-func (CapabilitySubscriptionPoolSyncSucceeded) RequiredFields() []string {
-	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "profiles"}
-}
-
-// CapabilitySubscriptionPoolSyncFailed mirrors the CapabilitySubscriptionPoolSyncFailed schema shape.
-type CapabilitySubscriptionPoolSyncFailed struct {
-	ProtocolVersion string           `json:"protocol_version"`
-	CommandID       string           `json:"command_id"`
-	RunnerID        string           `json:"runner_id"`
-	TenantID        string           `json:"tenant_id"`
-	OwnerActorID    string           `json:"owner_actor_id"`
-	ConnectionEpoch uint64           `json:"connection_epoch"`
-	ExpiresAt       string           `json:"expires_at"`
-	Type            string           `json:"type"`
-	Kind            string           `json:"kind"`
-	Outcome         string           `json:"outcome"`
-	Error           AgentRunnerError `json:"error"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a CapabilitySubscriptionPoolSyncFailed.
-func (CapabilitySubscriptionPoolSyncFailed) FixedFields() map[string]string {
-	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "subscription_pool_sync", "outcome": "failed"}
-}
-
-// RequiredFields lists the keys a CapabilitySubscriptionPoolSyncFailed must carry.
-func (CapabilitySubscriptionPoolSyncFailed) RequiredFields() []string {
-	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "error"}
-}
-
-// RunnerSubscriptionPool mirrors the RunnerSubscriptionPool schema shape.
-type RunnerSubscriptionPool struct {
-	Type            string                            `json:"type"`
-	ProtocolVersion string                            `json:"protocol_version"`
-	RunnerID        string                            `json:"runner_id"`
-	SentAt          string                            `json:"sent_at"`
-	Revision        uint64                            `json:"revision"`
-	Profiles        []SubscriptionProfileRuntimeState `json:"profiles"`
-}
-
-// FixedFields lists the keys whose value the schema fixes for a RunnerSubscriptionPool.
-func (RunnerSubscriptionPool) FixedFields() map[string]string {
-	return map[string]string{"type": "runner.subscription_pool", "protocol_version": "2"}
-}
-
-// RequiredFields lists the keys a RunnerSubscriptionPool must carry.
-func (RunnerSubscriptionPool) RequiredFields() []string {
-	return []string{"type", "protocol_version", "runner_id", "sent_at", "revision", "profiles"}
+// RequiredFields lists the keys a AntigravityQuotaBucket must carry.
+func (AntigravityQuotaBucket) RequiredFields() []string {
+	return []string{"id", "bucket", "window", "used_percent"}
 }
 
 // AntigravityVaultCurrentAccount mirrors the AntigravityVaultCurrentAccount schema shape.
 type AntigravityVaultCurrentAccount struct {
-	Present        bool   `json:"present"`
-	Saved          bool   `json:"saved"`
-	AccountID      string `json:"account_id,omitempty"`
-	Email          string `json:"email,omitempty"`
-	DisplayName    string `json:"display_name,omitempty"`
-	Subject        string `json:"subject,omitempty"`
-	AuthMethod     string `json:"auth_method,omitempty"`
-	AccountKeyHash string `json:"account_key_hash,omitempty"`
-	StorageMode    string `json:"storage_mode"`
-	Revision       string `json:"revision,omitempty"`
+	Present     bool   `json:"present"`
+	AccountID   string `json:"account_id,omitempty"`
+	Email       string `json:"email,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	AuthMethod  string `json:"auth_method,omitempty"`
+	StorageMode string `json:"storage_mode"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a AntigravityVaultCurrentAccount.
@@ -1776,28 +1632,21 @@ func (AntigravityVaultCurrentAccount) FixedFields() map[string]string { return n
 
 // RequiredFields lists the keys a AntigravityVaultCurrentAccount must carry.
 func (AntigravityVaultCurrentAccount) RequiredFields() []string {
-	return []string{"present", "saved", "storage_mode"}
+	return []string{"present", "storage_mode"}
 }
 
 // AntigravityVaultAccount mirrors the AntigravityVaultAccount schema shape.
 type AntigravityVaultAccount struct {
-	ID              string                   `json:"id"`
-	Email           string                   `json:"email,omitempty"`
-	DisplayName     string                   `json:"display_name"`
-	Subject         string                   `json:"subject,omitempty"`
-	AuthMethod      string                   `json:"auth_method,omitempty"`
-	AccountKeyHash  string                   `json:"account_key_hash"`
-	IsActive        bool                     `json:"is_active"`
-	StorageMode     string                   `json:"storage_mode"`
-	Priority        uint64                   `json:"priority"`
-	Enabled         bool                     `json:"enabled"`
-	Status          string                   `json:"status"`
-	CooldownUntil   string                   `json:"cooldown_until,omitempty"`
-	BucketCooldowns json.RawMessage          `json:"bucket_cooldowns,omitempty"`
-	LastError       string                   `json:"last_error,omitempty"`
-	Usage           SubscriptionProfileUsage `json:"usage"`
-	CreatedAt       string                   `json:"created_at"`
-	UpdatedAt       string                   `json:"updated_at"`
+	ID           string                   `json:"id"`
+	Email        string                   `json:"email,omitempty"`
+	DisplayName  string                   `json:"display_name"`
+	Subject      string                   `json:"subject,omitempty"`
+	AuthMethod   string                   `json:"auth_method,omitempty"`
+	IsActive     bool                     `json:"is_active"`
+	IsSelected   *bool                    `json:"is_selected,omitempty"`
+	QuotaBuckets []AntigravityQuotaBucket `json:"quota_buckets,omitempty"`
+	CreatedAt    string                   `json:"created_at,omitempty"`
+	UpdatedAt    string                   `json:"updated_at,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a AntigravityVaultAccount.
@@ -1805,19 +1654,16 @@ func (AntigravityVaultAccount) FixedFields() map[string]string { return nil }
 
 // RequiredFields lists the keys a AntigravityVaultAccount must carry.
 func (AntigravityVaultAccount) RequiredFields() []string {
-	return []string{"id", "display_name", "account_key_hash", "is_active", "storage_mode", "priority", "enabled", "status", "usage", "created_at", "updated_at"}
+	return []string{"id", "display_name", "is_active"}
 }
 
 // AntigravityVaultSnapshot mirrors the AntigravityVaultSnapshot schema shape.
 type AntigravityVaultSnapshot struct {
-	StorageMode     string                         `json:"storage_mode"`
-	Revision        string                         `json:"revision,omitempty"`
-	CurrentAccount  AntigravityVaultCurrentAccount `json:"current_account"`
-	Accounts        []AntigravityVaultAccount      `json:"accounts"`
-	Changed         *bool                          `json:"changed,omitempty"`
-	Deduplicated    *bool                          `json:"deduplicated,omitempty"`
-	TargetAccountID string                         `json:"target_account_id,omitempty"`
-	InvalidatedOk   *bool                          `json:"invalidated_ok,omitempty"`
+	Source         string                         `json:"source"`
+	OrcaInstalled  bool                           `json:"orca_installed"`
+	StorageMode    string                         `json:"storage_mode"`
+	CurrentAccount AntigravityVaultCurrentAccount `json:"current_account"`
+	Accounts       []AntigravityVaultAccount      `json:"accounts"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a AntigravityVaultSnapshot.
@@ -1825,27 +1671,21 @@ func (AntigravityVaultSnapshot) FixedFields() map[string]string { return nil }
 
 // RequiredFields lists the keys a AntigravityVaultSnapshot must carry.
 func (AntigravityVaultSnapshot) RequiredFields() []string {
-	return []string{"storage_mode", "current_account", "accounts"}
+	return []string{"source", "orca_installed", "storage_mode", "current_account", "accounts"}
 }
 
 // CapabilityAntigravityVault mirrors the CapabilityAntigravityVault schema shape.
 type CapabilityAntigravityVault struct {
-	ProtocolVersion  string   `json:"protocol_version"`
-	CommandID        string   `json:"command_id"`
-	RunnerID         string   `json:"runner_id"`
-	TenantID         string   `json:"tenant_id"`
-	OwnerActorID     string   `json:"owner_actor_id"`
-	ConnectionEpoch  uint64   `json:"connection_epoch"`
-	ExpiresAt        string   `json:"expires_at"`
-	Type             string   `json:"type"`
-	Kind             string   `json:"kind"`
-	Action           string   `json:"action"`
-	AccountID        string   `json:"account_id,omitempty"`
-	DisplayName      string   `json:"display_name,omitempty"`
-	Priority         *uint64  `json:"priority,omitempty"`
-	Enabled          *bool    `json:"enabled,omitempty"`
-	AccountIDs       []string `json:"account_ids,omitempty"`
-	ExpectedRevision string   `json:"expected_revision,omitempty"`
+	ProtocolVersion string `json:"protocol_version"`
+	CommandID       string `json:"command_id"`
+	RunnerID        string `json:"runner_id"`
+	TenantID        string `json:"tenant_id"`
+	OwnerActorID    string `json:"owner_actor_id"`
+	ConnectionEpoch uint64 `json:"connection_epoch"`
+	ExpiresAt       string `json:"expires_at"`
+	Type            string `json:"type"`
+	Kind            string `json:"kind"`
+	Action          string `json:"action"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a CapabilityAntigravityVault.

@@ -25,6 +25,17 @@ const (
 	MaxQuotaBackoff = 7 * 24 * time.Hour
 )
 
+// IsSubscriptionRuntime reports whether runtime is a subscription-backed CLI
+// runtime subject to single-account quota cooldown tracking.
+func IsSubscriptionRuntime(runtime string) bool {
+	switch strings.ToLower(strings.TrimSpace(runtime)) {
+	case "claude", "codex", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
+}
+
 // QuotaLimitEvent describes a classified subscription quota or rate-limit
 // failure, including its resolved reset timestamp and failover status.
 type QuotaLimitEvent struct {

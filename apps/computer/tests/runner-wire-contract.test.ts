@@ -260,22 +260,6 @@ const agentFrames = [
   },
   {
     type: "execute",
-    kind: "subscription_pool_sync",
-    ...localCapability,
-    profiles: [
-      {
-        id: "sub-1",
-        runtime: "claude",
-        label: "Work Pro",
-        home_dir: "~/.claude-work",
-        priority: 1,
-        enabled: true,
-      },
-    ],
-    reset_profile_ids: ["sub-1"],
-  },
-  {
-    type: "execute",
     kind: "antigravity_vault",
     ...localCapability,
     action: "list",

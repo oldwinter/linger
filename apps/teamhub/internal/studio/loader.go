@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/subscriptionpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/teammd"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -83,12 +82,11 @@ func (s *Service) Snapshot(
 		runs              []RunSignal
 		compactions       []CompactionSignal
 		lookAroundSignals []LookAroundSignal
-		quotaSignals      []QuotaWaitSignal
 		handoffs          []HandoffSignal
 		wg                sync.WaitGroup
 	)
 
-	wg.Add(6)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		var wiErr error
@@ -143,14 +141,6 @@ func (s *Service) Snapshot(
 	}()
 	go func() {
 		defer wg.Done()
-		var quotaErr error
-		quotaSignals, quotaErr = s.loadSubscriptionPoolQuotaWaits(ctx, tenantID, humanActorID, agentsRes.agents, agentsRes.computerIDs, now)
-		if quotaErr != nil {
-			s.warn("studio.snapshot_subscription_pool_failed", "tenant_id", tenantID, "error", quotaErr)
-		}
-	}()
-	go func() {
-		defer wg.Done()
 		var handoffErr error
 		handoffs, handoffErr = s.loadRecentHandoffs(ctx, tenantID, agentsRes.agentIDs, roomsCtx.visibleRoomIDs, roomsCtx.visibleRoomSet, now)
 		if handoffErr != nil {
@@ -165,7 +155,6 @@ func (s *Service) Snapshot(
 		NeedsYou:       needsYouSignals,
 		Runs:           runs,
 		Compactions:    compactions,
-		QuotaWaits:     quotaSignals,
 		LookAround:     lookAroundSignals,
 		WorkItems:      workItems,
 		TeamProtocols:  roomsCtx.teamProtocols,
@@ -453,7 +442,6 @@ type visibleAgentsResult struct {
 	lookAroundAgentIDs []string
 	agentMgmtIDs       []string
 	actorByMgmtID      map[string]string
-	computerIDs        []string
 }
 
 // workItemVisibilitySQL returns a SQL predicate enforcing multi-human tenant
@@ -606,7 +594,6 @@ LIMIT 200`
 		agentMgmtIDs:       make([]string, 0),
 		actorByMgmtID:      make(map[string]string),
 	}
-	computerIDSet := make(map[string]struct{})
 	for rows.Next() {
 		var profile AgentProfile
 		var updatedAt pgtype.Timestamptz
@@ -638,11 +625,7 @@ LIMIT 200`
 			res.agentMgmtIDs = append(res.agentMgmtIDs, profile.AgentManagementID)
 			res.actorByMgmtID[profile.AgentManagementID] = profile.ActorID
 		}
-		if profile.ComputerID != "" {
-			computerIDSet[profile.ComputerID] = struct{}{}
-		}
 	}
-	res.computerIDs = mapKeys(computerIDSet)
 	return res, rows.Err()
 }
 
@@ -1395,104 +1378,6 @@ WHERE tenant_id = $1
 	return out, rows.Err()
 }
 
-func (s *Service) loadSubscriptionPoolQuotaWaits(
-	ctx context.Context,
-	tenantID, humanActorID string,
-	agents []AgentProfile,
-	computerIDs []string,
-	now time.Time,
-) ([]QuotaWaitSignal, error) {
-	if len(computerIDs) == 0 {
-		return nil, nil
-	}
-	const query = `
-SELECT s.computer_id, s.runtime, s.status, s.cooldown_until, s.window_reset_at, s.updated_at
-FROM local_computer_subscription_accounts s
-JOIN local_computers lc
-  ON lc.computer_id = s.computer_id
- AND lc.owner_tenant_id = $1
- AND lc.owner_actor_id = $2
- AND lc.status <> 'removed'
-WHERE s.tenant_id = $1
-  AND s.owner_actor_id = $2
-  AND s.computer_id = ANY($3::text[])
-  AND s.enabled = true`
-
-	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, computerIDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	type poolBucket struct {
-		readyCount       int
-		rateLimitedCount int
-		earliestResetAt  *time.Time
-		latestUpdatedAt  time.Time
-	}
-	buckets := make(map[string]*poolBucket)
-	for rows.Next() {
-		var computerID, runtime, status string
-		var cooldownUntil, windowResetAt, updatedAt pgtype.Timestamptz
-		if err := rows.Scan(&computerID, &runtime, &status, &cooldownUntil, &windowResetAt, &updatedAt); err != nil {
-			return nil, err
-		}
-		key := computerID + "|" + strings.ToLower(strings.TrimSpace(runtime))
-		b, ok := buckets[key]
-		if !ok {
-			b = &poolBucket{}
-			buckets[key] = b
-		}
-		if updatedAt.Valid && updatedAt.Time.After(b.latestUpdatedAt) {
-			b.latestUpdatedAt = updatedAt.Time.UTC()
-		}
-		effectiveStatus := status
-		if status == subscriptionpool.StatusRateLimited && cooldownUntil.Valid && !cooldownUntil.Time.After(now) {
-			effectiveStatus = subscriptionpool.StatusReady
-		}
-		switch effectiveStatus {
-		case subscriptionpool.StatusReady:
-			b.readyCount++
-		case subscriptionpool.StatusRateLimited:
-			b.rateLimitedCount++
-			var resetCandidate *time.Time
-			if cooldownUntil.Valid {
-				utc := cooldownUntil.Time.UTC()
-				resetCandidate = &utc
-			} else if windowResetAt.Valid {
-				utc := windowResetAt.Time.UTC()
-				resetCandidate = &utc
-			}
-			b.earliestResetAt = pickEarlierResetAt(b.earliestResetAt, resetCandidate, now)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	out := make([]QuotaWaitSignal, 0)
-	for _, agent := range agents {
-		if agent.ComputerID == "" || agent.LocalRuntimeType == "" {
-			continue
-		}
-		key := agent.ComputerID + "|" + strings.ToLower(strings.TrimSpace(agent.LocalRuntimeType))
-		b, ok := buckets[key]
-		if !ok || b.readyCount > 0 || b.rateLimitedCount == 0 {
-			continue
-		}
-		if b.earliestResetAt != nil && !b.earliestResetAt.After(now) {
-			continue
-		}
-		out = append(out, QuotaWaitSignal{
-			AgentActorID: agent.ActorID,
-			ResetAt:      b.earliestResetAt,
-			Reason:       "Waiting for subscription quota reset",
-			OccurredAt:   b.latestUpdatedAt,
-		})
-	}
-	return out, nil
-}
-
 func (s *Service) loadRecentHandoffs(
 	ctx context.Context,
 	tenantID string,
@@ -1844,17 +1729,6 @@ func derefString(ptr *string) string {
 		return ""
 	}
 	return strings.TrimSpace(*ptr)
-}
-
-func mapKeys(set map[string]struct{}) []string {
-	if len(set) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(set))
-	for k := range set {
-		keys = append(keys, k)
-	}
-	return keys
 }
 
 func nonNilStrings(values []string) []string {

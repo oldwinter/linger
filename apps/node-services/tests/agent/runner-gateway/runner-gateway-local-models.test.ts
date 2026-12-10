@@ -214,7 +214,6 @@ describe("Runner Gateway local models", () => {
         "local_voice_asr",
         "local_voice_tts",
         "local_ai_control",
-        "subscription_pool_sync",
         "antigravity_vault",
         "google_direct",
         "local_model_unavailable",
