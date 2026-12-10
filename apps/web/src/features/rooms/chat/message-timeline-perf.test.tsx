@@ -225,7 +225,7 @@ describe("MessageTimeline streaming memoization", () => {
     });
     expect(codexStatusButtons.length).toBeGreaterThan(0);
     fireEvent.click(codexStatusButtons[0]!);
-    expect(screen.getByText("Searching for information")).toBeVisible();
+    expect(screen.getByText("Searching")).toBeVisible();
 
     // Unrelated Agent avatar stays idle.
     expect(

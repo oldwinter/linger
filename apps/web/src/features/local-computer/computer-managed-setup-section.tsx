@@ -520,7 +520,7 @@ function ManagedOAuthPanel({
             <input
               aria-label={t(computersMessages.pasteAuthCodeLabel)}
               autoComplete="off"
-              className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-card px-2.5 font-mono text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               onChange={(event) => onAuthCodeChange(event.target.value)}
               placeholder={t(computersMessages.pasteAuthCodePlaceholder)}
               spellCheck={false}
