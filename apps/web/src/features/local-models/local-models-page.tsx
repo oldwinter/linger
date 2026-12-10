@@ -150,6 +150,8 @@ import {
   SubscriptionPanel,
 } from "./subscription-panel";
 import {
+  getTakenOverRuntimes,
+  isMagpieActive,
   localGatewayQueryKey,
   localGatewayQueryOptions,
   shouldPromoteMagpieBanner,
@@ -624,10 +626,33 @@ function ComputerModels({
   }, [piIntentReason, triggerPiPrewarm]);
   const computerName =
     displayName ?? view?.computer?.display_name ?? t(m.thisComputer);
+  const gatewayView = localGateway.data;
+  const gatewaySupported = Boolean(
+    hasOwnedSource &&
+    gatewayView &&
+    gatewayView.supported !== false &&
+    (gatewayView.status || !gatewayView.online),
+  );
+  const magpieActive = Boolean(hasOwnedSource && isMagpieActive(gatewayView));
+  const magpieTakenOverRuntimes = useMemo(
+    () =>
+      magpieActive
+        ? getTakenOverRuntimes(gatewayView?.status)
+        : new Set<string>(),
+    [gatewayView?.status, magpieActive],
+  );
+  const magpieReadyNotActive = Boolean(
+    hasOwnedSource &&
+    !magpieActive &&
+    gatewayView?.supported !== false &&
+    gatewayView?.status?.probe?.ready,
+  );
   const { feedback, switcher } = useModelSourceSwitch({
     computerId,
     computerName,
     currentStatus: status,
+    magpieActive,
+    magpieTakenOverRuntimes,
     offline,
     tenantId,
   });
@@ -824,19 +849,29 @@ function ComputerModels({
   const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
   const showTabsSkeleton =
     !status && hasOwnedSource && !offline && source.isPending;
-  const gatewayView = localGateway.data;
-  const gatewaySupported = Boolean(
-    hasOwnedSource &&
-    gatewayView &&
-    gatewayView.supported !== false &&
-    (gatewayView.status || !gatewayView.online),
-  );
   const promoteGatewayBanner = Boolean(
     hasOwnedSource && shouldPromoteMagpieBanner(gatewayView),
   );
   const showByokGatewayOnboarding = Boolean(
     gatewaySupported && !promoteGatewayBanner,
   );
+  const showByokTab = Boolean(
+    !magpieActive ||
+    shownTab === "byok" ||
+    requestedTab === "byok" ||
+    status?.mode === "byok" ||
+    status?.byok?.configured ||
+    hasUnsavedByokChanges,
+  );
+  const magpieTakenOverRuntimeLabels = Array.from(magpieTakenOverRuntimes)
+    .map((runtime) =>
+      Object.hasOwn(modelSourceRuntimeLabels, runtime)
+        ? modelSourceRuntimeLabels[
+            runtime as keyof typeof modelSourceRuntimeLabels
+          ]
+        : runtime,
+    )
+    .filter(Boolean);
 
   const unsavedDialogOpen =
     byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
@@ -938,10 +973,15 @@ function ComputerModels({
                 active={status.mode}
                 activeSummary={
                   resolvedSubscription?.activeRuntimeReady
-                    ? activeSourceLabel(status, t)
+                    ? activeSourceLabel(status, t, {
+                        magpieActive,
+                        magpieTakenOverRuntimes,
+                      })
                     : undefined
                 }
+                magpieActive={magpieActive}
                 onChange={changeTab}
+                showByokTab={showByokTab}
                 value={shownTab}
               />
             ) : (
@@ -1052,8 +1092,22 @@ function ComputerModels({
                   disabled={switching || offline}
                   onOpenGuide={() => changeTab("byok")}
                 />
+              ) : magpieActive && !showByokTab ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+                  <span>{t(m.magpieDirectByokEntry)}</span>
+                  <button
+                    className="font-medium text-app-link underline-offset-2 hover:underline disabled:pointer-events-none disabled:opacity-50"
+                    disabled={switching || offline}
+                    onClick={() => changeTab("byok")}
+                    type="button"
+                  >
+                    {t(m.magpieDirectByokAction)}
+                  </button>
+                </div>
               ) : null
             }
+            magpieActive={magpieActive}
+            magpieTakenOverRuntimes={magpieTakenOverRuntimes}
             offline={offline}
             status={status}
             switcher={switcher}
@@ -1073,7 +1127,23 @@ function ComputerModels({
               />
             </Notice>
           ) : null}
-          {shownTab === "byok" && status.mode === "subscription" ? (
+          {shownTab === "byok" && magpieActive ? (
+            <div className="mt-5">
+              <FormFeedback tone="info">
+                {magpieTakenOverRuntimeLabels.length > 0
+                  ? t(m.byokMagpieActiveNotice, {
+                      runtimes: joinList(magpieTakenOverRuntimeLabels, t),
+                    })
+                  : t(m.byokMagpieActiveNoticeGeneric)}
+              </FormFeedback>
+            </div>
+          ) : shownTab === "byok" && magpieReadyNotActive ? (
+            <div className="mt-5">
+              <FormFeedback tone="info">
+                {t(m.byokMagpieReadyNotice)}
+              </FormFeedback>
+            </div>
+          ) : shownTab === "byok" && status.mode === "subscription" ? (
             <div className="mt-6">
               <FormFeedback tone="info">
                 {t(m.subscriptionNotice, {
@@ -1098,7 +1168,7 @@ function ComputerModels({
             />
           ) : null}
           <ByokPanel
-            collapsibleManual={showByokGatewayOnboarding}
+            collapsibleManual={gatewaySupported}
             computerId={computerId}
             disabled={switching || offline}
             draft={activeByokDraft}
@@ -1123,7 +1193,7 @@ function ComputerModels({
             offline={offline}
             tenantId={tenantId}
           />
-          {status?.mode === "subscription" ? (
+          {status?.mode === "subscription" && !magpieActive ? (
             <div className="mt-5">
               <FormFeedback tone="info">
                 {t(m.subscriptionNotice, {
