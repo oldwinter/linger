@@ -187,7 +187,7 @@ describe("CommutePodcastPlayer", () => {
     expect(countsBox).toHaveTextContent("3 overnight threads");
     expect(countsBox).toHaveTextContent("2 schedule items");
     expect(countsBox).toHaveTextContent("4 follow-ups");
-    expect(countsBox).toHaveTextContent("1 Pocket Notes");
+    expect(countsBox).toHaveTextContent("1 Pocket Note");
     expect(countsBox).toHaveTextContent("2 highlights");
 
     fireEvent.click(

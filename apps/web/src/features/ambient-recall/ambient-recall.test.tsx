@@ -663,7 +663,7 @@ describe("AmbientRecallPage", () => {
       screen.getByRole("switch", { name: "Downloads Directory" }),
     ).not.toBeDisabled();
     expect(
-      screen.getByRole("switch", { name: "Terminal Errors (herdr-core)" }),
+      screen.getByRole("switch", { name: "Terminal errors" }),
     ).toBeDisabled();
     expect(
       screen.getByRole("switch", { name: "Browser Context" }),

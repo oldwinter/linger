@@ -14,6 +14,7 @@ import type { ComposerReferenceInsertion } from "./use-composer-reference-insert
 import type { ComposerSend } from "./use-composer-send";
 
 export interface ComposerKeyDownInput {
+  agentWorking?: boolean;
   clearReplyContext?: () => void;
   draft: ComposerDraft;
   history: ComposerHistory;
@@ -30,6 +31,7 @@ export interface ComposerKeyDownInput {
  * post-compositionend confirming Enter (key code 229).
  */
 export function useComposerKeyDown({
+  agentWorking = false,
   clearReplyContext,
   draft: { isComposing },
   history: { step },
@@ -181,7 +183,21 @@ export function useComposerKeyDown({
       return;
     }
 
-    if (event.key !== "Enter" || event.shiftKey) {
+    if (event.key !== "Enter") {
+      return;
+    }
+    // While an Agent is working, Cmd/Ctrl+Shift+Enter or Alt+Enter sends
+    // immediately as a mid-flight steer without toggling Queue | Steer first.
+    const wantsDirectSteer =
+      agentWorking &&
+      (((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey) ||
+        (event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey));
+    if (wantsDirectSteer) {
+      event.preventDefault();
+      void send("steer");
+      return;
+    }
+    if (event.shiftKey) {
       return;
     }
     event.preventDefault();

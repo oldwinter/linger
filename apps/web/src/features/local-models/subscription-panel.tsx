@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import {
   appNames,
   appStatus,
@@ -49,10 +50,8 @@ const SUBSCRIPTION_RUNTIMES: readonly SubscriptionRuntime[] = [
   "hermes",
 ];
 
+const DEFAULT_MODEL_VALUE = "__default__";
 const EMPTY_TAKEN_OVER_RUNTIMES: ReadonlySet<string> = new Set();
-
-const selectClassName =
-  "h-9 w-full rounded-xl border border-border/70 bg-muted/45 px-3 text-sm text-foreground transition-[background-color,border-color,box-shadow] duration-150 hover:bg-muted/70 focus:border-foreground/25 focus:bg-card focus:shadow-sm focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none";
 
 const effortMessages: Readonly<Record<string, Message>> = {
   high: m.subscriptionEffortHigh,
@@ -723,35 +722,43 @@ export function SubscriptionPanel({
                 >
                   {t(m.subscriptionModelLabel)}
                 </label>
-                <select
-                  className={selectClassName}
+                <Select
+                  aria-label={t(m.subscriptionModelLabel)}
+                  className="h-9 w-full rounded-xl border border-input px-3 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
                   disabled={disabled || offline || isSwitching}
                   id={modelSelectId}
-                  onChange={(event) =>
+                  onValueChange={(next) =>
                     setChosenModelByRuntime((prev) => ({
                       ...prev,
-                      [selectedRuntime]: event.target.value,
+                      [selectedRuntime]:
+                        next === DEFAULT_MODEL_VALUE ? "" : next,
                     }))
                   }
-                  value={selectedModelId}
+                  value={
+                    discoveredModels.length > 0
+                      ? selectedModelId || DEFAULT_MODEL_VALUE
+                      : DEFAULT_MODEL_VALUE
+                  }
+                  variant="field"
                 >
                   {discoveredModels.length > 0 ? (
                     discoveredModels.map((modelItem) => (
-                      <option key={modelItem.id} value={modelItem.id}>
-                        {modelItem.label || modelItem.id}
-                        {modelItem.is_default
-                          ? ` (${t(m.subscriptionModelDefaultTag)})`
-                          : ""}
-                      </option>
+                      <SelectItem key={modelItem.id} value={modelItem.id}>
+                        {`${modelItem.label || modelItem.id}${
+                          modelItem.is_default
+                            ? ` (${t(m.subscriptionModelDefaultTag)})`
+                            : ""
+                        }`}
+                      </SelectItem>
                     ))
                   ) : (
-                    <option value="">
+                    <SelectItem value={DEFAULT_MODEL_VALUE}>
                       {t(m.subscriptionModelDefaultOption, {
                         runtime: appNames[selectedRuntime],
                       })}
-                    </option>
+                    </SelectItem>
                   )}
-                </select>
+                </Select>
               </div>
 
               {allowedEfforts.length > 0 ? (

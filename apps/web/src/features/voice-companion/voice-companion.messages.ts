@@ -29,11 +29,26 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   autoplayBlockedNotice: "Audio paused by browser",
   tapToEnableAudio: "Tap to enable companion audio",
   contextSourcesHeading: "Ready for today's briefing",
-  contextAwayRecapCount: "{count} overnight threads",
-  contextCalendarCount: "{count} schedule items",
-  contextFollowUpsCount: "{count} follow-ups",
-  contextPocketNotesCount: "{count} Pocket Notes",
-  contextHighlightsCount: "{count} highlights",
+  contextAwayRecapCount: {
+    one: "{count} overnight thread",
+    other: "{count} overnight threads",
+  },
+  contextCalendarCount: {
+    one: "{count} schedule item",
+    other: "{count} schedule items",
+  },
+  contextFollowUpsCount: {
+    one: "{count} follow-up",
+    other: "{count} follow-ups",
+  },
+  contextPocketNotesCount: {
+    one: "{count} Pocket Note",
+    other: "{count} Pocket Notes",
+  },
+  contextHighlightsCount: {
+    one: "{count} highlight",
+    other: "{count} highlights",
+  },
   scheduleMorningRoutine: "Schedule daily 07:30 morning briefing",
   morningRoutineScheduled: "Daily 07:30 briefing scheduled",
   schedulingMorningRoutine: "Scheduling…",

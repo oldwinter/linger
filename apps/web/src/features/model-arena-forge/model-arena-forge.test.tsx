@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
@@ -1024,10 +1025,15 @@ describe("ModelArenaForgePage", () => {
     expect(overallFilter).toHaveAttribute("aria-pressed", "true");
 
     // Selecting the same model in both contenders surfaces an inline hint.
-    const secondSelect = screen.getByLabelText(
-      zhCN.modelArenaForge.battleModelSecondLabel,
+    const secondSelect = screen.getByRole("combobox", {
+      name: zhCN.modelArenaForge.battleModelSecondLabel,
+    });
+    fireEvent.click(secondSelect);
+    fireEvent.click(
+      await waitFor(() =>
+        screen.getByRole("option", { name: "qwen3-8b-local" }),
+      ),
     );
-    fireEvent.change(secondSelect, { target: { value: "qwen3-8b-local" } });
     expect(
       screen.getByText(zhCN.modelArenaForge.battleSameModelsHint),
     ).toBeVisible();
@@ -1124,6 +1130,18 @@ describe("ModelArenaForgePage", () => {
     for (const button of personaButtons) {
       expect(button).toHaveClass("inline-flex", "min-h-9", "md:min-h-8");
     }
+    expect(
+      document.querySelectorAll('[data-arena-panel="cyber-debate"] select'),
+    ).toHaveLength(0);
+    const personaSelects = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        '[data-arena-panel="cyber-debate"] [role="combobox"]',
+      ),
+    );
+    expect(personaSelects.length).toBeGreaterThanOrEqual(4);
+    for (const select of personaSelects) {
+      expect(select).toHaveClass("border", "border-border");
+    }
 
     fireEvent.click(
       screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
@@ -1131,10 +1149,50 @@ describe("ModelArenaForgePage", () => {
     expect(
       await screen.findByText(zhCN.modelArenaForge.forgeSourceRules),
     ).toBeVisible();
+    expect(
+      document.querySelectorAll('[data-arena-panel="lora-forge"] select'),
+    ).toHaveLength(0);
     expect(zhCN.modelArenaForge.forgeSourceRules).toContain(
       zhCN.settings.myRules,
     );
     expect(zhCN.modelArenaForge.forgeSourceRules).not.toContain("My Rules");
+  });
+
+  it("renders Town Select comboboxes without hardcoded 24 GB Mac copy in LoRA Forge", async () => {
+    const client = createFakeClient();
+    renderPage(client, "lora_forge");
+
+    const notice = await screen.findByText(
+      /Experimental: idle resource detection is still being refined/i,
+    );
+    expect(notice).toBeVisible();
+    expect(notice.textContent).not.toContain("24 GB");
+
+    const comboboxes = screen.getAllByRole("combobox");
+    expect(comboboxes).toHaveLength(4);
+    for (const combobox of comboboxes) {
+      expect(combobox).toHaveClass("border", "border-border");
+    }
+    expect(document.querySelectorAll("select")).toHaveLength(0);
+
+    // Selecting DPO format via the Town Select updates the training dataset request.
+    const formatSelect = screen.getByRole("combobox", {
+      name: "Training Format",
+    });
+    fireEvent.click(formatSelect);
+    fireEvent.click(
+      await waitFor(() =>
+        screen.getByRole("option", { name: "DPO (Preference Pairs)" }),
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Rebuild Scrubbed Dataset" }),
+    );
+    await waitFor(() => {
+      expect(client.buildPersonalDataset).toHaveBeenCalledWith(
+        expect.objectContaining({ format: "dpo" }),
+      );
+    });
   });
 
   it("maps debate divergence personaIds to localized display names in zh-CN", async () => {
@@ -1197,5 +1255,47 @@ describe("ModelArenaForgePage", () => {
         engine: "llama.cpp",
       }),
     ).toBe("qwen3-8b:Q4_K_M");
+  });
+
+  it("integrates the Open Models CTA inside the single info notice banner when no local models are installed", () => {
+    const client = createFakeClient();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/t/tenant-1/settings/model-arena"]}>
+          <Routes>
+            <Route
+              element={
+                <ModelArenaForgePage availableModels={[]} client={client} />
+              }
+              path="/t/:tenantId/settings/model-arena"
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const banner = document.querySelector<HTMLElement>(
+      '[data-arena-no-models="true"]',
+    );
+    expect(banner).not.toBeNull();
+    expect(banner).toHaveAttribute("role", "status");
+    expect(banner).toHaveClass(
+      "flex",
+      "items-center",
+      "justify-between",
+      "border-(--app-card-info-border)",
+      "bg-(--app-card-info-surface)",
+      "text-(--app-card-info-text)",
+    );
+    const openModelsLink = within(banner!).getByRole("link", {
+      name: "Open Models",
+    });
+    expect(openModelsLink).toHaveAttribute(
+      "href",
+      "/t/tenant-1/settings/models",
+    );
   });
 });

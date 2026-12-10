@@ -65,6 +65,10 @@ export const chatMessages = defineMessages("chat", {
   // Timeline chrome.
   emptyTimelineTitle: "Start the conversation",
   emptyTimelineBody: "Messages are shared with every current Room member.",
+  emptyTimelineStartersLabel: "Starter prompts",
+  emptyTimelineStarterPriorities: "Summarize what we should tackle first",
+  emptyTimelineStarterPlan: "Draft a quick plan and assign next steps",
+  emptyTimelineStarterQuestions: "Review our open questions and risks",
   loadingEarlierMessages: "Loading earlier Messages",
   jumpToLatest: "Jump to latest messages",
   roomTimeline: "Room timeline",

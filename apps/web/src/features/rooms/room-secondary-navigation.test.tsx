@@ -329,7 +329,9 @@ describe("RoomSecondaryNavigation attention", () => {
     expect(
       within(quickAccess).getByRole("button", { name: "Meetings" }),
     ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Search" })).toBeVisible();
+    const searchButton = screen.getByRole("button", { name: "Search" });
+    expect(searchButton).toBeVisible();
+    expect(searchButton).toHaveClass("xs-nav-search", "md:hidden!");
     expect(
       screen.queryByRole("link", { name: /^Catch up/ }),
     ).not.toBeInTheDocument();
@@ -784,7 +786,7 @@ describe("sidebar room face", () => {
     );
     const lead = screen
       .getByRole("link", { name: "room-faces" })
-      .querySelector("[data-position='lead'] [aria-label]");
+      .querySelector(".room-avatar-tile [aria-label]");
     expect(lead).toHaveAttribute("aria-label", "Codex avatar");
   });
 });

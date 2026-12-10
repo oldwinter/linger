@@ -1,6 +1,7 @@
 import {
   Activity01Icon,
   Add01Icon,
+  AiChipIcon,
   ArrowDown01Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -10,6 +11,7 @@ import {
   Key01Icon,
   LaptopIcon,
   Link01Icon,
+  Moon02Icon,
   PlayIcon,
   PowerIcon,
   RefreshIcon,
@@ -372,11 +374,14 @@ export function ComputerDetail({
           {localModelsHref ? (
             <Link
               className={cn(
-                "group/row flex min-h-14 w-full items-center gap-4 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
+                "group/row flex min-h-14 w-full items-center gap-3.5 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
                 showMacCanDo && "border-t border-border/60",
               )}
               to={localModelsHref}
             >
+              <RowMark>
+                <Icon icon={AiChipIcon} size={16} />
+              </RowMark>
               <span className="min-w-0 flex-1 text-left">
                 <span className="block truncate text-sm font-medium text-foreground">
                   {t(computersMessages.manageLocalModels)}
@@ -416,6 +421,11 @@ export function ComputerDetail({
           </button>
           {isThisComputer ? (
             <DesktopPreventSleep
+              leading={
+                <RowMark>
+                  <Icon icon={Moon02Icon} size={16} />
+                </RowMark>
+              }
               renderGroup={(content) => (
                 <div className="border-t border-border/60">{content}</div>
               )}

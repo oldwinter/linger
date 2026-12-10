@@ -271,10 +271,10 @@ export function GlobalSearchResultList({
   return (
     <div
       onMouseLeave={onListLeave}
-      className="grid h-[min(392px,calc(100dvh-160px))] min-h-0"
+      className="grid h-[min(520px,calc(100dvh-160px))] min-h-0 flex-1"
     >
       <div
-        className="workspace-scrollbar relative min-h-0 overflow-y-auto p-2"
+        className="workspace-scrollbar relative min-h-0 overflow-y-auto p-2 pb-4 scroll-pb-3"
         id="global-search-results"
         onScroll={onListScroll}
         ref={listRef}
@@ -473,7 +473,7 @@ export function GlobalSearchFooter({
           {openError}
         </p>
       ) : null}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-4 px-5 text-xs text-app-subtle">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-4 border-t border-app-border/60 px-5 text-xs text-app-subtle">
         <div className="hidden items-center gap-4 sm:flex">
           <span className="flex items-center gap-2">
             <span className="flex gap-0.5">

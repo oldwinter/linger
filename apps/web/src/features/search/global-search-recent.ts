@@ -79,7 +79,11 @@ export type SearchTarget =
   | {
       kind: "command";
       id: string;
-      action?: "cycle-theme";
+      action?:
+        | "cycle-theme"
+        | "new-room"
+        | "open-action-center"
+        | "toggle-sidebar";
       path?: string;
       name: string;
       detail: string;

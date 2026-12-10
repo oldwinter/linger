@@ -89,6 +89,9 @@ describe("jump places", () => {
       "Nov 10, 09:00",
       "Dashboard",
       "Library",
+      "Moments",
+      "Ideas",
+      "Goals",
       "Meetings",
       "Wiki",
       "Projects",
@@ -98,6 +101,8 @@ describe("jump places", () => {
       "ADRs",
       "Runbooks",
       "Ideas",
+      "Bot FM & Briefing",
+      "Live Studio",
       "Connectors",
       "Messages",
       "Settings",
@@ -111,6 +116,21 @@ describe("jump places", () => {
     expect(places.find((place) => place.title === "Library")?.path).toBe(
       "/t/tenant%20northstar/library",
     );
+    expect(places.find((place) => place.title === "Moments")?.path).toBe(
+      "/t/tenant%20northstar/moments",
+    );
+    expect(places.find((place) => place.title === "Ideas")?.path).toBe(
+      "/t/tenant%20northstar/ideas",
+    );
+    expect(places.find((place) => place.title === "Goals")?.path).toBe(
+      "/t/tenant%20northstar/goals",
+    );
+    expect(
+      places.find((place) => place.title === "Bot FM & Briefing")?.path,
+    ).toBe("/t/tenant%20northstar/briefing");
+    expect(places.find((place) => place.title === "Live Studio")?.path).toBe(
+      "/t/tenant%20northstar/studio",
+    );
     expect(places.find((place) => place.title === "Meetings")?.detail).toBe(
       "Recordings & transcripts",
     );
@@ -121,7 +141,7 @@ describe("jump places", () => {
       "External integrations",
     );
     expect(places.find((place) => place.title === "Settings")?.path).toBe(
-      "/t/tenant%20northstar/settings/account",
+      "/t/tenant%20northstar/settings/general",
     );
     expect(places.find((place) => place.title === "Computers")?.path).toBe(
       "/t/tenant%20northstar/settings/computers",
@@ -134,7 +154,7 @@ describe("jump places", () => {
     ).toBe("launch.m4a");
   });
 
-  it("narrows by the words in the title, detail, or keywords", () => {
+  it("narrows by the words in the title, detail, or keywords including Chinese queries", () => {
     expect(
       filterJumpPlaces(places, "launch").map((place) => place.title),
     ).toEqual(["Nov 12, 15:30", "Nov 10, 09:00"]);
@@ -147,6 +167,32 @@ describe("jump places", () => {
     expect(
       filterJumpPlaces(places, "byok").map((place) => place.title),
     ).toEqual(["Models"]);
+    expect(
+      filterJumpPlaces(places, "\u4efb\u52a1").map((place) => place.title),
+    ).toEqual(["Dashboard"]);
+    expect(
+      filterJumpPlaces(places, "\u76ee\u6807").map((place) => place.title),
+    ).toEqual(["Goals"]);
+    expect(
+      filterJumpPlaces(places, "\u70b9\u5b50").map((place) => place.title),
+    ).toEqual(["Ideas"]);
+    expect(
+      filterJumpPlaces(places, "\u52a8\u6001").map((place) => place.title),
+    ).toEqual(["Moments"]);
+    expect(
+      filterJumpPlaces(places, "\u5de5\u4f5c\u5ba4").map(
+        (place) => place.title,
+      ),
+    ).toEqual(["Live Studio"]);
+    expect(
+      filterJumpPlaces(places, "\u7b80\u62a5").map((place) => place.title),
+    ).toEqual(["Bot FM & Briefing"]);
+    expect(
+      filterJumpPlaces(places, "\u8bb0\u5fc6").map((place) => place.title),
+    ).toEqual(["Wiki"]);
+    expect(
+      filterJumpPlaces(places, "\u8bbe\u7f6e").map((place) => place.title),
+    ).toContain("Settings");
     expect(filterJumpPlaces(places, "no such place")).toEqual([]);
   });
 });

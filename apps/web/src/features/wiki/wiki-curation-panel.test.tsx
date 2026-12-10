@@ -1,8 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { commonMessages } from "@/i18n/common.messages";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { translate } from "@/i18n/language";
 
@@ -80,8 +87,56 @@ describe("WikiCurationPanel", () => {
       ),
     ).toBeVisible();
 
+    // Clicking remove opens a confirmation dialog instead of deleting immediately.
     fireEvent.click(
       screen.getByRole("button", { name: translate(m.curationRemoveItem) }),
+    );
+    const confirmDialog = screen.getByRole("dialog", {
+      name: translate(m.curationDeleteConfirmTitle),
+    });
+    expect(confirmDialog).toHaveTextContent(
+      translate(m.curationDeleteConfirmDescription),
+    );
+    expect(
+      screen.getByText(
+        "Runs locally on Apple Silicon 24GB with 15.5 GiB cap.",
+        {
+          selector: "p",
+        },
+      ),
+    ).toBeVisible();
+
+    // Cancel keeps the annotation intact.
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", {
+        name: translate(commonMessages.cancel),
+      }),
+    );
+    expect(
+      screen.queryByRole("dialog", {
+        name: translate(m.curationDeleteConfirmTitle),
+      }),
+    ).toBeNull();
+    expect(
+      screen.getByText(
+        "Runs locally on Apple Silicon 24GB with 15.5 GiB cap.",
+        {
+          selector: "p",
+        },
+      ),
+    ).toBeVisible();
+
+    // Confirm permanently deletes the annotation.
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.curationRemoveItem) }),
+    );
+    const secondDialog = screen.getByRole("dialog", {
+      name: translate(m.curationDeleteConfirmTitle),
+    });
+    fireEvent.click(
+      within(secondDialog).getByRole("button", {
+        name: translate(m.curationDeleteConfirmAction),
+      }),
     );
     await waitFor(() => {
       expect(
@@ -90,6 +145,11 @@ describe("WikiCurationPanel", () => {
         ),
       ).toBeNull();
     });
+    expect(
+      screen.queryByRole("dialog", {
+        name: translate(m.curationDeleteConfirmTitle),
+      }),
+    ).toBeNull();
 
     // Archive and then restore through server-backed display state API.
     const archiveButton = await screen.findByRole("button", {

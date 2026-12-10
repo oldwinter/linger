@@ -20,8 +20,10 @@ import {
 import { documentFormatLabel } from "@/features/library/document-format-label";
 import { documentSourceLabels } from "@/features/library/document-source-label";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
+import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
+import { settingsMessages } from "@/features/settings/settings.messages";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type {
   TeamHubDocument,
@@ -127,7 +129,11 @@ export const HIGHLIGHT_MAX_LENGTH = 200;
 /** A message row shows a preview, not the whole Message. */
 const MESSAGE_PREVIEW_LENGTH = 300;
 
-export type SearchCommandAction = "cycle-theme";
+export type SearchCommandAction =
+  | "cycle-theme"
+  | "new-room"
+  | "open-action-center"
+  | "toggle-sidebar";
 
 export interface SearchCommand {
   action?: SearchCommandAction;
@@ -161,55 +167,269 @@ export function buildSearchPlaces(
   t: Translate = translate,
 ): JumpPlace[] {
   const encodedTenant = encodeURIComponent(tenantId);
-  const settingsSections: JumpPlace[] = [
-    {
-      detail: t(jumpMessages.placeSettingsTitle),
-      id: "profile",
-      keywords: ["account", "profile"],
-      path: `/t/${encodedTenant}/settings/account`,
-      title: t(m.placeProfileTitle),
-    },
-    {
-      detail: t(jumpMessages.placeSettingsTitle),
-      id: "security",
-      keywords: ["password", "sessions", "security"],
-      path: `/t/${encodedTenant}/settings/security`,
-      title: t(m.placeSecurityTitle),
-    },
+  const generalSettingsSections: JumpPlace[] = [
     {
       detail: t(jumpMessages.placeSettingsTitle),
       id: "my-rules",
-      keywords: ["my rules", "rules"],
+      keywords: [
+        "my rules",
+        "rules",
+        "dreaming",
+        "settings \u203a my rules",
+        "\u6211\u7684\u89c4\u5219",
+        "\u89c4\u5219",
+        "\u8bbe\u7f6e",
+      ],
       path: `/t/${encodedTenant}/settings/my-rules`,
       title: t(m.placeMyRulesTitle),
     },
     {
       detail: t(jumpMessages.placeSettingsTitle),
       id: "shortcuts",
-      keywords: ["keyboard", "keys", "shortcuts"],
+      keywords: [
+        "keyboard",
+        "keys",
+        "shortcuts",
+        "hotkeys",
+        "settings \u203a shortcuts",
+        "\u5feb\u6377\u952e",
+        "\u952e\u76d8",
+        "\u70ed\u952e",
+        "\u8bbe\u7f6e",
+      ],
       path: `/t/${encodedTenant}/settings/shortcuts`,
       title: t(m.placeShortcutsTitle),
+    },
+  ];
+  const extendedSettingsSections: JumpPlace[] = [
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "phones",
+      keywords: [
+        "phones",
+        "mobile",
+        "pairing",
+        "companion",
+        "relay",
+        "devices",
+        "settings \u203a phones",
+        "\u624b\u673a",
+        "\u79fb\u52a8\u7aef",
+        "\u914d\u5bf9",
+        "\u4e2d\u7ee7",
+        "\u8bbe\u5907",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/phones`,
+      title: t(settingsMessages.phones),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "system-models",
+      keywords: [
+        "background",
+        "background models",
+        "system models",
+        "routing",
+        "models",
+        "settings \u203a background models",
+        "\u540e\u53f0\u6a21\u578b",
+        "\u7cfb\u7edf\u6a21\u578b",
+        "\u6a21\u578b",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/system-models`,
+      title: t(settingsMessages.systemModels),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "voice",
+      keywords: [
+        "voice",
+        "speech",
+        "tts",
+        "stt",
+        "dictation",
+        "read aloud",
+        "audio",
+        "microphone",
+        "settings \u203a voice",
+        "\u8bed\u97f3",
+        "\u6717\u8bfb",
+        "\u542c\u5199",
+        "\u97f3\u8272",
+        "\u9ea6\u514b\u98ce",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/voice`,
+      title: t(settingsMessages.voice),
+    },
+    {
+      detail: t(jumpMessages.placeConnectorsTitle),
+      id: "services",
+      keywords: [
+        "services",
+        "composio",
+        "api keys",
+        "keys",
+        "integrations",
+        "settings \u203a services",
+        "\u670d\u52a1",
+        "\u5bc6\u94a5",
+        "\u63a5\u53e3",
+        "\u8fde\u63a5\u5668",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/apps`,
+      title: t(settingsMessages.services),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "system",
+      keywords: [
+        "system",
+        "diagnostics",
+        "runtime",
+        "health",
+        "status",
+        "logs",
+        "settings \u203a system",
+        "\u7cfb\u7edf",
+        "\u8bca\u65ad",
+        "\u65e5\u5fd7",
+        "\u72b6\u6001",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/system`,
+      title: t(settingsMessages.system),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "privacy-router",
+      keywords: [
+        "privacy",
+        "router",
+        "airlock",
+        "pii",
+        "local ai lab",
+        "settings \u203a privacy & router",
+        "\u9690\u79c1",
+        "\u6c14\u95f8",
+        "\u8def\u7531",
+        "\u672c\u5730\u6a21\u578b\u5b9e\u9a8c\u5ba4",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/privacy-router`,
+      title: t(settingsMessages.privacyRouter),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "ambient-recall",
+      keywords: [
+        "ambient",
+        "recall",
+        "screen",
+        "memory",
+        "sentinel",
+        "local ai lab",
+        "settings \u203a ambient & recall",
+        "\u60c5\u5883\u54e8\u5175",
+        "\u5c4f\u5e55\u56de\u6eaf",
+        "\u56de\u6eaf",
+        "\u56de\u5fc6",
+        "\u8bb0\u5fc6",
+        "\u672c\u5730\u6a21\u578b\u5b9e\u9a8c\u5ba4",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/ambient-recall`,
+      title: t(settingsMessages.ambientRecall),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "model-arena",
+      keywords: [
+        "arena",
+        "lora",
+        "forge",
+        "debate",
+        "training",
+        "local ai lab",
+        "settings \u203a arena & lora forge",
+        "\u7ade\u6280",
+        "\u8fa9\u8bba",
+        "\u5de5\u574a",
+        "\u5fae\u8c03",
+        "\u672c\u5730\u6a21\u578b\u5b9e\u9a8c\u5ba4",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/model-arena`,
+      title: t(settingsMessages.modelArena),
+    },
+    {
+      detail: t(jumpMessages.placeSettingsTitle),
+      id: "about",
+      keywords: [
+        "about",
+        "version",
+        "updates",
+        "changelog",
+        "license",
+        "settings \u203a about",
+        "\u5173\u4e8e",
+        "\u7248\u672c",
+        "\u66f4\u65b0",
+        "\u8bbe\u7f6e",
+      ],
+      path: `/t/${encodedTenant}/settings/about`,
+      title: t(settingsMessages.about),
     },
   ];
   const quickNavigationExtras: JumpPlace[] = [
     {
       detail: t(m.quickNavDailyReviewDetail),
       id: "daily-review",
-      keywords: ["day", "today", "review", "pocket", "memory"],
+      keywords: [
+        "day",
+        "today",
+        "review",
+        "pocket",
+        "memory",
+        "\u6bcf\u65e5\u56de\u987e",
+        "\u4eca\u65e5",
+        "\u968f\u624b\u8bb0",
+        "\u65e5\u62a5",
+        "\u8bb0\u5fc6",
+      ],
       path: `/t/${encodedTenant}/library/day`,
       title: t(m.quickNavDailyReview),
     },
     {
       detail: t(m.quickNavWhoIsAwakeDetail),
       id: "who-is-awake",
-      keywords: ["awake", "agents", "online", "available"],
+      keywords: [
+        "awake",
+        "agents",
+        "online",
+        "available",
+        "\u5728\u7ebf",
+        "\u53ef\u7528",
+      ],
       path: `/t/${encodedTenant}/awake`,
       title: t(m.quickNavWhoIsAwake),
     },
     {
       detail: t(m.actionJumpCatchUpDetail),
       id: "catch-up",
-      keywords: ["catch", "up", "unread", "mentions", "jump"],
+      keywords: [
+        "catch",
+        "up",
+        "unread",
+        "mentions",
+        "jump",
+        "\u8865\u770b",
+        "\u672a\u8bfb",
+        "\u63d0\u53ca",
+      ],
       path: `/t/${encodedTenant}/rooms/catch-up`,
       title: t(m.actionJumpCatchUp),
     },
@@ -218,14 +438,20 @@ export function buildSearchPlaces(
     if (place.id === "models") {
       return {
         ...place,
-        keywords: [...(place.keywords ?? []), "settings › models"],
+        keywords: [...(place.keywords ?? []), "settings \u203a models"],
       };
     }
     if (place.id === "computers") {
       return {
         ...place,
-        keywords: [...(place.keywords ?? []), "settings › computers"],
+        keywords: [...(place.keywords ?? []), "settings \u203a computers"],
       };
+    }
+    if (place.id === "moments") {
+      const keywords = place.keywords ?? [];
+      return keywords.includes("pulse")
+        ? place
+        : { ...place, keywords: [...keywords, "pulse"] };
     }
     return place;
   });
@@ -236,10 +462,15 @@ export function buildSearchPlaces(
     settingsIndex >= 0
       ? [
           ...corePlaces.slice(0, settingsIndex + 1),
-          ...settingsSections,
+          ...generalSettingsSections,
           ...corePlaces.slice(settingsIndex + 1),
+          ...extendedSettingsSections,
         ]
-      : [...corePlaces, ...settingsSections];
+      : [
+          ...corePlaces,
+          ...generalSettingsSections,
+          ...extendedSettingsSections,
+        ];
   return [
     ...orderedProductPlaces,
     ...quickNavigationExtras,
@@ -249,10 +480,120 @@ export function buildSearchPlaces(
 
 /** Executable command-palette actions matched during search. */
 export function buildSearchCommands(
-  _tenantId: string,
+  tenantId: string,
   t: Translate = translate,
 ): SearchCommand[] {
+  const encodedTenant = encodeURIComponent(tenantId);
   return [
+    {
+      action: "new-room",
+      detail: t(m.actionNewRoomDetail),
+      id: "new-room",
+      keywords: [
+        "new",
+        "create",
+        "room",
+        "chat",
+        "group",
+        "\u65b0\u5efa",
+        "\u521b\u5efa",
+        "\u7fa4\u804a",
+        "\u5bf9\u8bdd",
+      ],
+      title: t(m.actionNewRoom),
+    },
+    {
+      detail: t(m.actionNewWorkItemDetail),
+      id: "new-work-item",
+      keywords: [
+        "new",
+        "create",
+        "issue",
+        "task",
+        "work item",
+        "todo",
+        "\u65b0\u5efa\u5de5\u4f5c\u9879",
+        "\u65b0\u5efa\u4efb\u52a1",
+        "\u5f85\u529e",
+      ],
+      path: `/t/${encodedTenant}/dashboard?new=1`,
+      title: t(m.actionNewWorkItem),
+    },
+    {
+      detail: t(m.actionNewDocumentDetail),
+      id: "new-document",
+      keywords: [
+        "new",
+        "create",
+        "doc",
+        "document",
+        "page",
+        "note",
+        "\u65b0\u5efa\u6587\u6863",
+        "\u65b0\u5efa\u9875\u9762",
+      ],
+      path: `/t/${encodedTenant}/library`,
+      title: t(m.actionNewDocument),
+    },
+    {
+      detail: t(m.actionCaptureSparkDetail),
+      id: "capture-spark",
+      keywords: [
+        "spark",
+        "idea",
+        "capture",
+        "jot",
+        "\u901f\u8bb0",
+        "\u70b9\u5b50",
+        "\u7075\u611f",
+      ],
+      path: `/t/${encodedTenant}/ideas`,
+      title: t(m.actionCaptureSpark),
+    },
+    {
+      detail: t(m.actionNewGoalDetail),
+      id: "new-goal",
+      keywords: [
+        "goal",
+        "brief",
+        "objective",
+        "\u521b\u5efa\u76ee\u6807",
+        "\u65b0\u5efa\u76ee\u6807",
+      ],
+      path: `/t/${encodedTenant}/goals`,
+      title: t(m.actionNewGoal),
+    },
+    {
+      action: "open-action-center",
+      detail: t(m.actionOpenActionCenterDetail),
+      id: "open-action-center",
+      keywords: [
+        "action",
+        "center",
+        "inbox",
+        "needs you",
+        "approvals",
+        "\u5b9e\u65f6\u4e2d\u5fc3",
+        "\u5f85\u5904\u7406",
+        "\u5ba1\u6279",
+      ],
+      title: t(m.actionOpenActionCenter),
+    },
+    {
+      action: "toggle-sidebar",
+      detail: t(m.actionToggleSidebarDetail),
+      id: "toggle-sidebar",
+      keywords: [
+        "sidebar",
+        "panel",
+        "collapse",
+        "expand",
+        "toggle",
+        "\u5207\u6362\u4fa7\u680f",
+        "\u6298\u53e0\u4fa7\u680f",
+      ],
+      title: t(m.actionToggleSidebar),
+    },
     {
       action: "cycle-theme",
       detail: t(m.actionToggleAppearanceDetail),
@@ -265,6 +606,13 @@ export function buildSearchCommands(
         "mode",
         "toggle",
         "color",
+        "\u6df1\u8272",
+        "\u6d45\u8272",
+        "\u5916\u89c2",
+        "\u4e3b\u9898",
+        "\u6697\u9ed1",
+        "\u591c\u95f4",
+        "\u5207\u6362\u5916\u89c2",
       ],
       title: t(m.actionToggleAppearance),
     },
@@ -282,6 +630,24 @@ export function buildStartViewQuickCommands(
   const encodedTenant = encodeURIComponent(tenantId);
   return {
     actions: [
+      {
+        action: "new-room",
+        detail: t(m.actionNewRoomDetail),
+        id: "new-room",
+        title: t(m.actionNewRoom),
+      },
+      {
+        detail: t(m.actionNewWorkItemDetail),
+        id: "new-work-item",
+        path: `/t/${encodedTenant}/dashboard?new=1`,
+        title: t(m.actionNewWorkItem),
+      },
+      {
+        action: "open-action-center",
+        detail: t(m.actionOpenActionCenterDetail),
+        id: "open-action-center",
+        title: t(m.actionOpenActionCenter),
+      },
       {
         action: "cycle-theme",
         detail: t(m.actionToggleAppearanceDetail),
@@ -309,10 +675,40 @@ export function buildStartViewQuickCommands(
         title: t(m.quickNavWiki),
       },
       {
+        detail: t(jumpMessages.placeMomentsDetail),
+        id: "moments",
+        path: `/t/${encodedTenant}/moments`,
+        title: t(navigationMessages.moments),
+      },
+      {
+        detail: t(jumpMessages.placeIdeasDetail),
+        id: "ideas",
+        path: `/t/${encodedTenant}/ideas`,
+        title: t(navigationMessages.ideas),
+      },
+      {
+        detail: t(jumpMessages.placeGoalsDetail),
+        id: "goals",
+        path: `/t/${encodedTenant}/goals`,
+        title: t(navigationMessages.goals),
+      },
+      {
         detail: t(jumpMessages.placeDashboardDetail),
         id: "dashboard",
         path: `/t/${encodedTenant}/dashboard`,
         title: t(m.quickNavDashboard),
+      },
+      {
+        detail: t(jumpMessages.placeBriefingDetail),
+        id: "briefing",
+        path: `/t/${encodedTenant}/briefing`,
+        title: t(navigationMessages.briefing),
+      },
+      {
+        detail: t(jumpMessages.placeStudioDetail),
+        id: "studio",
+        path: `/t/${encodedTenant}/studio`,
+        title: t(navigationMessages.studio),
       },
       {
         detail: t(jumpMessages.placeConnectorsDetail),

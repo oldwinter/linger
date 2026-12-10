@@ -770,4 +770,78 @@ describe("WikiGardenExportDialog", () => {
     await screen.findByText("Editing Wiki Document Target");
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on section tabs", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-export",
+      () => ({
+        blocked: false,
+        pages: [
+          {
+            document_id: "document_wiki_1",
+            page_key: "topics/hybrid-search.md",
+            slug: "hybrid-search",
+            title: "Hybrid Search ADR",
+            collection: "topics",
+            updated_at: "2026-12-06T12:00:00Z",
+            original_markdown: "# Hybrid Search ADR\n",
+            sanitized_markdown: "# Hybrid Search ADR\n",
+            redactions: [],
+          },
+        ],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-publish-approvals",
+      () => ({ items: [] }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/garden-snapshots",
+      () => ({ items: [] }),
+    );
+
+    renderDialog(runtime);
+    await screen.findByText("Secret scan passed");
+
+    const previewTab = screen.getByRole("tab", { name: "Page export" });
+    const allowlistTab = screen.getByRole("tab", { name: "Publish allowlist" });
+    const snapshotsTab = screen.getByRole("tab", { name: "Public snapshots" });
+
+    expect(previewTab).toHaveAttribute("aria-selected", "true");
+    expect(previewTab).toHaveAttribute("tabindex", "0");
+    expect(allowlistTab).toHaveAttribute("tabindex", "-1");
+    expect(snapshotsTab).toHaveAttribute("tabindex", "-1");
+
+    previewTab.focus();
+    fireEvent.keyDown(previewTab, { key: "ArrowRight" });
+    expect(allowlistTab).toHaveAttribute("aria-selected", "true");
+    expect(allowlistTab).toHaveAttribute("tabindex", "0");
+    expect(previewTab).toHaveAttribute("tabindex", "-1");
+    expect(allowlistTab).toHaveFocus();
+
+    fireEvent.keyDown(allowlistTab, { key: "ArrowRight" });
+    expect(snapshotsTab).toHaveAttribute("aria-selected", "true");
+    expect(snapshotsTab).toHaveAttribute("tabindex", "0");
+    expect(snapshotsTab).toHaveFocus();
+
+    fireEvent.keyDown(snapshotsTab, { key: "ArrowRight" });
+    expect(previewTab).toHaveAttribute("aria-selected", "true");
+    expect(previewTab).toHaveFocus();
+
+    fireEvent.keyDown(previewTab, { key: "ArrowLeft" });
+    expect(snapshotsTab).toHaveAttribute("aria-selected", "true");
+    expect(snapshotsTab).toHaveFocus();
+
+    fireEvent.keyDown(snapshotsTab, { key: "Home" });
+    expect(previewTab).toHaveAttribute("aria-selected", "true");
+    expect(previewTab).toHaveFocus();
+
+    fireEvent.keyDown(previewTab, { key: "End" });
+    expect(snapshotsTab).toHaveAttribute("aria-selected", "true");
+    expect(snapshotsTab).toHaveFocus();
+  });
 });

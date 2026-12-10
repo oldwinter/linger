@@ -64,6 +64,46 @@ describe("primary navigation storage", () => {
     expect(hasPrimaryNavPreferences()).toBe(false);
   });
 
+  it("migrates legacy stored moments/ideas/goals preferences seamlessly on read", () => {
+    window.localStorage.setItem(
+      "primary-navigation.v1:acct-legacy",
+      JSON.stringify({
+        version: 1,
+        order: [
+          "messages",
+          "moments",
+          "ideas",
+          "goals",
+          "library",
+          "wiki",
+          "dashboard",
+          "briefing",
+          "studio",
+          "connectors",
+          "action-center",
+        ],
+        utilityIds: ["action-center"],
+        hiddenIds: [
+          "moments",
+          "ideas",
+          "goals",
+          "briefing",
+          "studio",
+          "connectors",
+        ],
+      }),
+    );
+
+    const migrated = readPrimaryNavPreferences("acct-legacy");
+    expect(migrated.order.slice(0, 3)).toEqual([
+      "messages",
+      "pulse",
+      "library",
+    ]);
+    expect(getPrimaryNavPlacement(migrated, "pulse")).toBe("hidden");
+    expect(getPrimaryNavPlacement(migrated, "connectors")).toBe("hidden");
+  });
+
   it("keeps in-memory updates when localStorage.setItem throws QuotaExceededError (#740)", () => {
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("Quota exceeded", "QuotaExceededError");

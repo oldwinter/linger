@@ -105,7 +105,7 @@ export const workItemsMessages = defineMessages("workItems", {
   externalLinks: "External links",
   actionResume: "Resume",
   assignment: "Assignment",
-  assignmentAll: "All",
+  assignmentAll: "All assignees",
   assignmentMine: "Mine",
   assignmentUnassigned: "Unassigned",
   execution: "Execution",

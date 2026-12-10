@@ -2,6 +2,7 @@ import {
   AiBrain01Icon,
   AiChipIcon,
   BalanceScaleIcon,
+  InformationCircleIcon,
   JudgeIcon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
@@ -10,7 +11,6 @@ import { useMemo, useState } from "react";
 import { Link, useInRouterContext, useSearchParams } from "react-router";
 
 import { buttonClassName } from "@/components/ui/button";
-import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import {
   SegmentedTabs,
@@ -288,34 +288,45 @@ function ModelArenaForgePageContent({
       </header>
 
       {!modelsLoading && availableModels.length === 0 ? (
-        <div className="space-y-2" data-arena-no-models="true">
-          <FormFeedback tone="info">
-            {missingComputer ? t(m.noComputerNotice) : t(m.noLocalModelsNotice)}
-          </FormFeedback>
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-(--app-card-info-border) bg-(--app-card-info-surface) px-3.5 py-2.5 text-sm text-(--app-card-info-text)"
+          data-arena-no-models="true"
+          role="status"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <Icon
+              className="mt-[3px] shrink-0"
+              icon={InformationCircleIcon}
+              size={14}
+            />
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              {missingComputer
+                ? t(m.noComputerNotice)
+                : t(m.noLocalModelsNotice)}
+            </span>
+          </div>
           {missingComputer && computersHref ? (
-            <div>
-              <Link
-                className={buttonClassName({
-                  size: "compact",
-                  tone: "secondary",
-                })}
-                to={computersHref}
-              >
-                {t(m.openComputersAction)}
-              </Link>
-            </div>
+            <Link
+              className={buttonClassName({
+                className: "bg-app-surface",
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={computersHref}
+            >
+              {t(m.openComputersAction)}
+            </Link>
           ) : !missingComputer && modelsHref ? (
-            <div>
-              <Link
-                className={buttonClassName({
-                  size: "compact",
-                  tone: "secondary",
-                })}
-                to={modelsHref}
-              >
-                {t(m.openModelsAction)}
-              </Link>
-            </div>
+            <Link
+              className={buttonClassName({
+                className: "bg-app-surface",
+                size: "compact",
+                tone: "secondary",
+              })}
+              to={modelsHref}
+            >
+              {t(m.openModelsAction)}
+            </Link>
           ) : null}
         </div>
       ) : null}

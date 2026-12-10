@@ -44,6 +44,7 @@ import {
   useSecondarySidebarCollapsed,
   writeSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import { workspaceSection } from "@/features/library/library-section";
 import { libraryMessages } from "@/features/library/library.messages";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import { useT } from "@/i18n/use-translation";
@@ -66,6 +67,7 @@ import {
 } from "./action-center/action-center-events";
 import {
   computeActionCenterSummary,
+  countNeedsYouOutsideRoom,
   type ActionCenterTab,
 } from "./action-center/action-center-summary";
 import {
@@ -159,7 +161,7 @@ export function RoomNavigation({
 }: {
   /** Scopes the away recap's dismissal and rail layout to this Account in this Tenant. */
   accountId?: string;
-  accountMenu?: ReactNode;
+  accountMenu?: ReactNode | ((options: { expanded: boolean }) => ReactNode);
   actionCenterOpen?: boolean;
   actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
   autoListCollapsed?: boolean;
@@ -280,6 +282,8 @@ export function RoomNavigation({
     useSecondarySidebarCollapsed(tenant.id, "wiki");
   const [dashboardSidebarCollapsed, setDashboardSidebarCollapsed] =
     useSecondarySidebarCollapsed(tenant.id, "dashboard");
+  const [settingsSidebarCollapsed, setSettingsSidebarCollapsed] =
+    useSecondarySidebarCollapsed(tenant.id, "settings");
   const { roomId, documentId } = useParams();
   const { client } = useTeamHubRuntime();
   const identity = useQuery({
@@ -367,11 +371,9 @@ export function RoomNavigation({
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
-    effectivePathname.startsWith(`${tenantPrefix}/library/wiki`) ||
+    (effectivePathname.startsWith(`${tenantPrefix}/library`) &&
+      workspaceSection(effectivePathname) === "wiki") ||
     effectivePathname.startsWith(`${tenantPrefix}/wiki-preview`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/remembered`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/introduction`) ||
-    effectivePathname.startsWith(`${tenantPrefix}/library/life`) ||
     (Boolean(documentId) &&
       Array.isArray(document.data?.from) &&
       document.data.from.some((source) => source.binding_kind === "wiki_page"));
@@ -394,46 +396,50 @@ export function RoomNavigation({
   const goalsVisible =
     effectivePathname === `${tenantPrefix}/goals` ||
     effectivePathname.startsWith(`${tenantPrefix}/goals/`);
+  const pulseVisible = momentsVisible || ideasVisible || goalsVisible;
   const connectorsVisible = effectivePathname === `${tenantPrefix}/apps`;
+  const settingsVisible =
+    effectivePathname === `${tenantPrefix}/settings` ||
+    effectivePathname.startsWith(`${tenantPrefix}/settings/`);
   const workspaceVisible =
     !wikiVisible &&
-    (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
+    (effectivePathname === `${tenantPrefix}/library` ||
+      effectivePathname.startsWith(`${tenantPrefix}/library/`) ||
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
 
   const activeRouteItemId: PrimaryNavItemId | null = roomNavigationVisible
     ? "messages"
     : workspaceVisible
       ? "library"
-      : momentsVisible
-        ? "moments"
-        : ideasVisible
-          ? "ideas"
-          : goalsVisible
-            ? "goals"
-            : wikiVisible
-              ? "wiki"
-              : dashboardVisible
-                ? "dashboard"
-                : briefingVisible
-                  ? "briefing"
-                  : studioVisible
-                    ? "studio"
-                    : connectorsVisible
-                      ? "connectors"
-                      : null;
+      : pulseVisible
+        ? "pulse"
+        : wikiVisible
+          ? "wiki"
+          : dashboardVisible
+            ? "dashboard"
+            : briefingVisible
+              ? "briefing"
+              : studioVisible
+                ? "studio"
+                : connectorsVisible
+                  ? "connectors"
+                  : null;
 
   const activeSidebarModule:
     | "messages"
     | "library"
     | "wiki"
     | "dashboard"
+    | "settings"
     | null =
     activeRouteItemId === "messages" ||
     activeRouteItemId === "library" ||
     activeRouteItemId === "wiki" ||
     activeRouteItemId === "dashboard"
       ? activeRouteItemId
-      : null;
+      : settingsVisible
+        ? "settings"
+        : null;
 
   const activeSidebarOpen =
     activeSidebarModule === "messages"
@@ -444,7 +450,9 @@ export function RoomNavigation({
           ? !wikiSidebarCollapsed
           : activeSidebarModule === "dashboard"
             ? !dashboardSidebarCollapsed
-            : false;
+            : activeSidebarModule === "settings"
+              ? !settingsSidebarCollapsed
+              : false;
 
   const showUnifiedSidebarToggle =
     activeSidebarModule !== null &&
@@ -472,6 +480,9 @@ export function RoomNavigation({
       case "dashboard":
         setDashboardSidebarCollapsed(!dashboardSidebarCollapsed);
         return;
+      case "settings":
+        setSettingsSidebarCollapsed(!settingsSidebarCollapsed);
+        return;
       case null:
         return;
     }
@@ -486,7 +497,9 @@ export function RoomNavigation({
     setDashboardSidebarCollapsed,
     setLibrarySidebarCollapsed,
     setListCollapsed,
+    setSettingsSidebarCollapsed,
     setWikiSidebarCollapsed,
+    settingsSidebarCollapsed,
     wikiSidebarCollapsed,
   ]);
 
@@ -576,6 +589,14 @@ export function RoomNavigation({
       runningTasks,
     ],
   );
+  const sidebarNeedsYouCount = useMemo(
+    () =>
+      countNeedsYouOutsideRoom(
+        actionCenterSummary,
+        roomNavigationVisible ? effectiveRoomId : undefined,
+      ),
+    [actionCenterSummary, effectiveRoomId, roomNavigationVisible],
+  );
   const recentlyCompleted = useRecentlyCompletedTasks({
     activityHealthy,
     runningTasks,
@@ -583,17 +604,29 @@ export function RoomNavigation({
     ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
   });
   const chatListToggleRef = useRef<HTMLButtonElement>(null);
+  const historyBackRef = useRef<HTMLButtonElement>(null);
+  const historyForwardRef = useRef<HTMLButtonElement>(null);
   const chatListToggleAnchorRef = useRef<HTMLSpanElement>(null);
+  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
   const usesDesktopOverlayHost = desktopShell && Boolean(chatListToggleHost);
+  const usesPortaledTopControls = usesDesktopOverlayHost || renderInWebTopBar;
   useChatListToggleFocusBridge({
     anchorRef: chatListToggleAnchorRef,
-    enabled: Boolean(showUnifiedSidebarToggle && usesDesktopOverlayHost),
+    controlRefs: [chatListToggleRef, historyBackRef, historyForwardRef],
+    enabled: usesPortaledTopControls,
     toggleRef: chatListToggleRef,
   });
   useChatListToggleShortcut(handleToggleActiveSidebar, {
     enabled: showUnifiedSidebarToggle,
     toggleRef: chatListToggleRef,
   });
+  useEffect(() => {
+    if (!showUnifiedSidebarToggle || inert) return;
+    const handleCommandToggle = () => handleToggleActiveSidebar();
+    window.addEventListener("linger:toggle-sidebar", handleCommandToggle);
+    return () =>
+      window.removeEventListener("linger:toggle-sidebar", handleCommandToggle);
+  }, [handleToggleActiveSidebar, inert, showUnifiedSidebarToggle]);
   const chatListShortcut = chatListToggleShortcutLabel();
   const backShortcut = historyBackShortcutLabel();
   const forwardShortcut = historyForwardShortcutLabel();
@@ -607,12 +640,8 @@ export function RoomNavigation({
             : `/t/${tenant.id}/rooms`;
         case "library":
           return `/t/${tenant.id}/library`;
-        case "moments":
+        case "pulse":
           return `/t/${tenant.id}/moments`;
-        case "ideas":
-          return `/t/${tenant.id}/ideas`;
-        case "goals":
-          return `/t/${tenant.id}/goals`;
         case "wiki":
           return `/t/${tenant.id}/library/wiki`;
         case "dashboard":
@@ -1059,12 +1088,24 @@ export function RoomNavigation({
                 shortcut: chatListShortcut,
               }),
             };
+      case "settings":
+        return activeSidebarOpen
+          ? {
+              ariaLabel: t(navigationMessages.hideSettingsSidebar),
+              title: t(navigationMessages.hideSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            }
+          : {
+              ariaLabel: t(navigationMessages.showSettingsSidebar),
+              title: t(navigationMessages.showSidebarShortcut, {
+                shortcut: chatListShortcut,
+              }),
+            };
       case null:
         return null;
     }
   }, [activeSidebarModule, activeSidebarOpen, chatListShortcut, t]);
-
-  const renderInWebTopBar = !desktopShell && Boolean(webTopBarHost);
 
   const unifiedSidebarToggle =
     showUnifiedSidebarToggle && sidebarToggleCopy ? (
@@ -1095,7 +1136,7 @@ export function RoomNavigation({
         data-voice-close={activeSidebarOpen || undefined}
         onClick={handleToggleActiveSidebar}
         ref={chatListToggleRef}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={sidebarToggleCopy.title}
         type="button"
       >
@@ -1172,7 +1213,8 @@ export function RoomNavigation({
         data-testid="nav-history-back"
         disabled={!navHistory.canGoBack}
         onClick={navHistory.goBack}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        ref={historyBackRef}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={t(navigationMessages.historyBackShortcut, {
           shortcut: backShortcut,
         })}
@@ -1191,7 +1233,8 @@ export function RoomNavigation({
         data-testid="nav-history-forward"
         disabled={!navHistory.canGoForward}
         onClick={navHistory.goForward}
-        tabIndex={usesDesktopOverlayHost ? -1 : undefined}
+        ref={historyForwardRef}
+        tabIndex={usesPortaledTopControls ? -1 : undefined}
         title={t(navigationMessages.historyForwardShortcut, {
           shortcut: forwardShortcut,
         })}
@@ -1512,7 +1555,9 @@ export function RoomNavigation({
             </Suspense>
           ) : null}
           <div className="primary-navigation-footer flex shrink-0 flex-col gap-2.5">
-            {accountMenu}
+            {typeof accountMenu === "function"
+              ? accountMenu({ expanded: railExpanded })
+              : accountMenu}
           </div>
         </nav>
         {/* Marks the visual Tab position of the portaled chat-list toggle
@@ -1546,7 +1591,7 @@ export function RoomNavigation({
                 activityHealthy={activityHealthy}
                 actorId={actorId}
                 inert={inert}
-                needsYouCount={actionCenterSummary.needsYouCount}
+                needsYouCount={sidebarNeedsYouCount}
                 onCloseMobile={onCloseMobile}
                 onCreateRoom={onCreateRoom}
                 onOpenActionCenter={openActionCenter}

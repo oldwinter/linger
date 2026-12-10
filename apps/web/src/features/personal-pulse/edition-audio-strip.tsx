@@ -2,7 +2,7 @@ import { HeadphonesIcon, PlayIcon, StopIcon } from "@hugeicons/core-free-icons";
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -61,6 +61,7 @@ export function EditionAudioStrip({
       <div className="flex min-w-0 flex-1 items-center gap-3">
         <Button
           aria-pressed={speaking}
+          className="rounded-lg"
           onClick={handleToggleListen}
           size="compact"
           tone={speaking ? "secondary" : "primary"}
@@ -100,7 +101,11 @@ export function EditionAudioStrip({
       </div>
 
       <Link
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className={buttonClassName({
+          className: "rounded-lg",
+          size: "compact",
+          tone: "secondary",
+        })}
         to={`/t/${encodeURIComponent(tenantId)}/briefing`}
       >
         <Icon icon={HeadphonesIcon} size={13} />

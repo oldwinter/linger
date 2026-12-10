@@ -136,9 +136,7 @@ describe("resolveContextualRailTools", () => {
   });
 
   it.each([
-    "moments",
-    "ideas",
-    "goals",
+    "pulse",
     "briefing",
     "studio",
     "connectors",

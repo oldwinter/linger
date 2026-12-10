@@ -96,7 +96,7 @@ import { TeamHubEventSync } from "./event-sync";
 import { useAnotherMeArrival } from "./another-me-arrived";
 import { useAnotherMeNotifications } from "./another-me-notifications";
 import { useRoomMentionNotifications } from "./room-mention-notifications";
-import { useRoomWindowTitle } from "./room-unread-title";
+import { resolveShellPageTitle, useRoomWindowTitle } from "./room-unread-title";
 import { useReturnToArrivedRoom } from "./use-return-to-arrived-room";
 import { clearDismissedBackgroundFailure } from "./chat/chat-notice-dismissal";
 import { requireRoomRouteParam } from "./room-route-params";
@@ -158,6 +158,7 @@ function RoomShellReady({
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const t = useT();
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
   const { data: identity } = useSuspenseQuery(
@@ -284,8 +285,16 @@ function RoomShellReady({
       }),
     [queryClient, tenantId],
   );
+  const spaceTitle = t(navigationMessages.space, { name: spaceOwnerName });
+  const pageTitle = resolveShellPageTitle({
+    activeRoomId,
+    pathname: location.pathname,
+    rooms: roomsQuery.data?.items,
+    t,
+  });
   useRoomWindowTitle({
-    baseTitle: t(navigationMessages.space, { name: spaceOwnerName }),
+    baseTitle: spaceTitle,
+    pageTitle,
     rooms: roomsQuery.data?.items,
   });
   useReturnToArrivedRoom({
@@ -691,6 +700,83 @@ function RoomShellContent({
       );
   }, [closeGlobalSearch, inert, onOpenActionCenter]);
   useEffect(() => {
+    const handleNewRoomCommand = () => {
+      if (inert) return;
+      requestPocketNoteClose();
+      closeGlobalSearch();
+      setAccountMenuOpen(false);
+      setMobileNavigationOpen(false);
+      setCreateRoomOpen(true);
+    };
+    window.addEventListener("linger:new-room", handleNewRoomCommand);
+    return () =>
+      window.removeEventListener("linger:new-room", handleNewRoomCommand);
+  }, [closeGlobalSearch, inert]);
+  useEffect(() => {
+    if (inert) return;
+    function onAltRoomSwitch(event: KeyboardEvent) {
+      if (
+        !event.altKey ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        (event.key !== "ArrowUp" && event.key !== "ArrowDown")
+      ) {
+        return;
+      }
+      if (
+        onShortcutsSettings ||
+        isEditableEventTarget(event.target) ||
+        isEditableEventTarget(document.activeElement) ||
+        hasOpenModal()
+      ) {
+        return;
+      }
+      const switchableRooms = rooms
+        .filter((room) => room.kind !== "thread" && !room.archived_at)
+        .sort((left, right) => {
+          const leftAnotherMe = left.id === anotherMeRoomId ? 0 : 1;
+          const rightAnotherMe = right.id === anotherMeRoomId ? 0 : 1;
+          return leftAnotherMe - rightAnotherMe;
+        });
+      if (switchableRooms.length === 0) return;
+      const roomMatch = location.pathname.match(/^\/t\/[^/]+\/rooms\/([^/]+)/);
+      const currentRoomId = roomMatch?.[1]
+        ? decodeURIComponent(roomMatch[1])
+        : undefined;
+      const currentIndex = currentRoomId
+        ? switchableRooms.findIndex((room) => room.id === currentRoomId)
+        : -1;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const nextIndex =
+        currentIndex === -1
+          ? step > 0
+            ? 0
+            : switchableRooms.length - 1
+          : (currentIndex + step + switchableRooms.length) %
+            switchableRooms.length;
+      const targetRoom = switchableRooms[nextIndex];
+      if (!targetRoom || targetRoom.id === currentRoomId) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(targetRoom.id)}/chat`,
+      );
+    }
+    window.addEventListener("keydown", onAltRoomSwitch, true);
+    return () => window.removeEventListener("keydown", onAltRoomSwitch, true);
+  }, [
+    anotherMeRoomId,
+    inert,
+    location.pathname,
+    navigate,
+    onShortcutsSettings,
+    rooms,
+    tenantId,
+  ]);
+  useEffect(() => {
     if (inert) return;
     function onKeyDown(event: KeyboardEvent) {
       if (
@@ -698,7 +784,16 @@ function RoomShellContent({
         event.altKey ||
         event.shiftKey ||
         event.isComposing ||
+        event.keyCode === 229 ||
         event.key !== ","
+      ) {
+        return;
+      }
+      if (
+        onShortcutsSettings ||
+        isEditableEventTarget(event.target) ||
+        isEditableEventTarget(document.activeElement) ||
+        hasOpenModal()
       ) {
         return;
       }
@@ -712,7 +807,7 @@ function RoomShellContent({
     }
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [closeGlobalSearch, inert, navigate, tenantId]);
+  }, [closeGlobalSearch, inert, navigate, onShortcutsSettings, tenantId]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);
@@ -773,10 +868,11 @@ function RoomShellContent({
                 chatListToggleHost={chatListToggleHost}
                 inert={inert}
                 username={spaceOwnerNameFor(safeIdentity, tenantId)}
-                accountMenu={
+                accountMenu={({ expanded }) => (
                   <>
                     <DesktopUpdateEntry />
                     <AccountMenu
+                      expanded={expanded}
                       hideUpdateDot={hasDesktopUpdateBridge()}
                       identity={safeIdentity}
                       tenantId={tenantId}
@@ -791,7 +887,7 @@ function RoomShellContent({
                       settingsOpen={settingsOpen}
                     />
                   </>
-                }
+                )}
                 mobileOpen={mobileNavigationOpen}
                 onActionCenterOpenChange={onActionCenterOpenChange}
                 onCloseMobile={() => setMobileNavigationOpen(false)}

@@ -545,10 +545,58 @@ function WorkItemsLoadedView({
 }) {
   const t = useT();
   const [closedExpanded, setClosedExpanded] = useState(true);
-  const [createDialogOpen, setCreateDialogOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const wantsCreateFromQuery = searchParams.get("new") === "1";
+  const [createDialogOpen, setCreateDialogOpen] =
+    useState(wantsCreateFromQuery);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!wantsCreateFromQuery) return;
+    setCreateDialogOpen(true);
+    const next = new URLSearchParams(searchParams);
+    next.delete("new");
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams, wantsCreateFromQuery]);
+
+  useEffect(() => {
+    function handleCreateShortcut(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.key.toLowerCase() !== "c"
+      ) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        document.querySelector(
+          'dialog[open], [role="dialog"][aria-modal="true"], [role="menu"]',
+        )
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setCreateDialogOpen(true);
+    }
+    window.addEventListener("keydown", handleCreateShortcut);
+    return () => window.removeEventListener("keydown", handleCreateShortcut);
+  }, []);
   const [collapsedListGroups, setCollapsedListGroups] = useState<
     ReadonlySet<DashboardColumnId>
   >(() => new Set());
@@ -809,6 +857,7 @@ function WorkItemsLoadedView({
       return next;
     });
   };
+  const scopeTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const scopeTabs: readonly {
     count: number;
     id: WorkItemDashboardScope;
@@ -822,6 +871,28 @@ function WorkItemsLoadedView({
     },
     { count: orderedItems.length, id: "all", label: t(vm.scopeAll) },
   ];
+  function handleScopeTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    if (scopeTabs.length === 0) return;
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % scopeTabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + scopeTabs.length) % scopeTabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = scopeTabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const target = scopeTabs[nextIndex];
+    if (!target) return;
+    scopeTabRefs.current[nextIndex]?.focus();
+    onUpdateScope(target.id);
+  }
   const detailDrawerOpen = Boolean(focusedWorkItem && !peekWorkItem);
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [sidebarCollapsed, setSidebarCollapsed] = useSecondarySidebarCollapsed(
@@ -900,23 +971,33 @@ function WorkItemsLoadedView({
               {showFilterBar ? (
                 <div
                   aria-label={t(vm.scopeTabs)}
-                  className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
+                  className={cn(
+                    "inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5",
+                    !sidebarCollapsed && "md:hidden",
+                  )}
                   role="tablist"
                 >
-                  {scopeTabs.map((tab) => {
+                  {scopeTabs.map((tab, index) => {
                     const selected = tab.id === effectiveScope;
                     return (
                       <button
                         aria-selected={selected}
                         className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                          "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           selected
                             ? "bg-app-surface text-app-ink shadow-xs"
                             : "text-app-muted hover:text-app-ink",
                         )}
                         key={tab.id}
                         onClick={() => onUpdateScope(tab.id)}
+                        onKeyDown={(event) =>
+                          handleScopeTabKeyDown(event, index)
+                        }
+                        ref={(node) => {
+                          scopeTabRefs.current[index] = node;
+                        }}
                         role="tab"
+                        tabIndex={selected ? 0 : -1}
                         type="button"
                       >
                         <span>{tab.label}</span>
@@ -975,6 +1056,7 @@ function WorkItemsLoadedView({
                 viewMode={viewMode}
               />
               <Button
+                className="rounded-lg"
                 onClick={() => setCreateDialogOpen(true)}
                 size="compact"
                 tone="primary"
@@ -1365,6 +1447,7 @@ function WorkItemsLoadedView({
                       ) : null}
                       {effectiveScope === "active" ? (
                         <Button
+                          className="rounded-lg"
                           onClick={() => setCreateDialogOpen(true)}
                           size="compact"
                           tone="ghost"
@@ -1473,6 +1556,7 @@ function WorkItemsLoadedView({
                   </p>
                   <div className="mt-4 flex justify-center">
                     <Button
+                      className="rounded-lg"
                       onClick={() => setCreateDialogOpen(true)}
                       size="compact"
                       tone="primary"
@@ -2423,7 +2507,7 @@ function WorkItemColumn({
               </span>
               {column.id === "todo" && !(dragOver && canAcceptDrop) ? (
                 <Button
-                  className="mt-2.5"
+                  className="mt-2.5 rounded-lg"
                   onClick={onQuickCreate}
                   size="compact"
                   tone="secondary"
@@ -2441,7 +2525,7 @@ function WorkItemColumn({
                   item.id === focusedWorkItemId ? "location" : undefined
                 }
                 className={cn(
-                  "work-item-card block px-3 py-2.5 text-app-ink outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                  "work-item-card block px-3 py-2.5 text-app-ink outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   !isManagedTaskRunning(item) &&
                     "cursor-grab active:cursor-grabbing",
                   draggingItemId === item.id && "opacity-50",
@@ -2608,12 +2692,15 @@ function WorkItemColumn({
                   />
                 </span>
               </div>
-              <Link
-                className="mt-1 block px-3 text-xs text-app-muted underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-                to={workItemStoryPath(tenantId, item.id)}
-              >
-                {t(m.whatHappened)}
-              </Link>
+              <div className="mt-1.5 flex items-center px-1 pb-0.5">
+                <Link
+                  className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card/80 px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={workItemStoryPath(tenantId, item.id)}
+                >
+                  <span>{t(m.whatHappened)}</span>
+                  <Icon icon={ArrowRight01Icon} size={12} />
+                </Link>
+              </div>
             </li>
           ))}
           {remainingCount > 0 && onLoadMore ? (

@@ -16,6 +16,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
+import { resolveStudioLocalTimeOfDay } from "./studio-micro-office";
 import {
   classifyDecisionRisk,
   decisionDrawerTitle,
@@ -465,7 +466,9 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
 
     const drawer = await screen.findByTestId("live-studio-approval-drawer");
     expect(await within(drawer).findByText("Create launch Room")).toBeVisible();
-    expect(within(drawer).getByText("Standard check")).toBeVisible();
+    const standardBadge = within(drawer).getByText("Standard check");
+    expect(standardBadge).toBeVisible();
+    expect(standardBadge.querySelector("svg")).toBeNull();
 
     const approveBtn = within(drawer).getByRole("button", { name: "Approve" });
     fireEvent.click(approveBtn);
@@ -678,7 +681,19 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     renderStudio(runtime);
 
     expect(await screen.findByTestId("live-studio-unavailable")).toBeVisible();
-    expect(screen.getByTestId("timelapse-empty-state")).toBeVisible();
+    const emptyState = screen.getByTestId("timelapse-empty-state");
+    expect(emptyState).toBeVisible();
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Live Studio" }),
+    ).not.toHaveClass("font-slab");
+    expect(
+      within(emptyState).getByRole("button", { name: "Preview sample layout" }),
+    ).toHaveClass("rounded-lg");
+    expect(
+      within(emptyState).getByRole("link", { name: "Configure a Routine" }),
+    ).toHaveClass("rounded-lg");
+    const timelapsePanel = screen.getByTestId("studio-timelapse-panel");
+    expect(timelapsePanel.querySelector(".text-app-info")).toBeNull();
   });
 
   it("blocks blind 1-click approve for external_access_request, shell/write runtime_permission, sensitive reads, and connector_write", async () => {
@@ -1408,5 +1423,17 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(
       await within(drawer).findByText("Pending card with null requester"),
     ).toBeVisible();
+  });
+
+  it("maps local browser hours to day, evening, and night studio lighting", () => {
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 10, 0))).toBe(
+      "day",
+    );
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 19, 30))).toBe(
+      "evening",
+    );
+    expect(resolveStudioLocalTimeOfDay(new Date(2026, 11, 10, 2, 30))).toBe(
+      "night",
+    );
   });
 });

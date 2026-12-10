@@ -665,8 +665,8 @@
   border: 1px solid rgba(245, 184, 76, 0.18);
   background: radial-gradient(
     ellipse 90% 80% at 50% 0%,
-    #232839 0%,
-    #141722 75%
+    #23231f 0%,
+    #11110f 75%
   );
   padding: 12px;
   box-shadow: inset 0 1px 0 rgba(255, 245, 224, 0.08);
@@ -934,7 +934,7 @@
   background: var(--app-status-warning-surface);
   padding: 1px 7px;
   font-size: 10.5px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.35;
   color: var(--app-status-warning-text);
   white-space: nowrap;
@@ -1019,7 +1019,7 @@
   );
   padding: 2px 9px;
   font-size: 11px;
-  font-weight: 800;
+  font-weight: 600;
   letter-spacing: 0.03em;
   color: var(--app-status-warning-text);
   box-shadow: var(--town-shadow-md);

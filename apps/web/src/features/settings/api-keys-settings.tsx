@@ -17,8 +17,10 @@ import { accountSettingsMessages } from "./account-settings.messages";
 /** Composio serves its own mark the same way it serves connector logos. */
 const composioLogoUrl = "https://logos.composio.dev/api/composio";
 
-/** The connector provider key on Settings › Services; voice providers are managed in Voice settings. */
-export function ApiKeysSettings() {
+/** The connector provider key embedded in Connectors (and legacy Services); voice providers are managed in Voice settings. */
+export function ApiKeysSettings({
+  embedded = false,
+}: { embedded?: boolean } = {}) {
   const t = useT();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [keySaved, setKeySaved] = useState(false);
@@ -27,14 +29,16 @@ export function ApiKeysSettings() {
     setDialogOpen(true);
   }
 
-  return (
-    // The Services page heading names the list, so it carries no heading.
-    <section
-      aria-label={t(accountSettingsMessages.apiKeys)}
-      className="flex flex-col gap-3"
-    >
-      <div className="divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs">
-        <ComposioKeyRow onOpen={open} />
+  const content = (
+    <>
+      <div
+        className={
+          embedded
+            ? "divide-y divide-border/50 overflow-hidden rounded-xl border border-border bg-card"
+            : "divide-y divide-border/50 overflow-hidden rounded-2xl border border-border/60 bg-card shadow-xs"
+        }
+      >
+        <ComposioKeyRow embedded={embedded} onOpen={open} />
       </div>
 
       {keySaved ? (
@@ -64,6 +68,20 @@ export function ApiKeysSettings() {
           }
         />
       ) : null}
+    </>
+  );
+
+  if (embedded) {
+    return <div className="flex flex-col gap-3">{content}</div>;
+  }
+
+  return (
+    // The Services page heading names the list, so it carries no heading.
+    <section
+      aria-label={t(accountSettingsMessages.apiKeys)}
+      className="flex flex-col gap-3"
+    >
+      {content}
     </section>
   );
 }
@@ -86,7 +104,13 @@ function KeySourcePill({
   );
 }
 
-function ComposioKeyRow({ onOpen }: { onOpen: () => void }) {
+function ComposioKeyRow({
+  embedded,
+  onOpen,
+}: {
+  embedded: boolean;
+  onOpen: () => void;
+}) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const catalog = useQuery(externalAppsQueryOptions(client));
@@ -133,7 +157,11 @@ function ComposioKeyRow({ onOpen }: { onOpen: () => void }) {
         </div>
       ) : key?.can_save ? (
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button onClick={onOpen}>
+          <Button
+            onClick={onOpen}
+            size={embedded ? "compact" : undefined}
+            tone={embedded && key.source === "stored" ? "secondary" : undefined}
+          >
             {key.source === "stored"
               ? t(accountSettingsMessages.replaceKey)
               : t(accountSettingsMessages.addKey)}

@@ -86,6 +86,10 @@ renumbered_collision_migrations = {
         f"{migration_directory}/00961_side_chat_quick_ask.sql",
         "f66a077a0b228037bc60d7d796ee3e45cffe8249",
     ),
+    f"{migration_directory}/00965_btw_stealth_side_chats.sql": (
+        f"{migration_directory}/00966_btw_stealth_side_chats.sql",
+        "ccaf147f2e5d7a6e2f435fe2be1c89028608d411",
+    ),
 }
 
 

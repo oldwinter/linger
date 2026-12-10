@@ -121,6 +121,11 @@ describe("HybridRoutingMatrix", () => {
     const codingSelect = screen.getByRole("combobox", {
       name: "Select routing tier for Deep coding",
     });
+    expect(codingSelect).toHaveClass(
+      "border",
+      "border-border",
+      "bg-background",
+    );
     fireEvent.click(codingSelect);
 
     const localFirst = await waitFor(() =>

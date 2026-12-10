@@ -11,6 +11,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
@@ -37,6 +38,15 @@ const BATTLE_CATEGORIES: readonly BattleCategory[] = [
   "reasoning",
   "general",
 ];
+
+const EMPTY_SELECT_VALUE = "__none__";
+
+const SELECT_TRIGGER_CLASS =
+  "h-8 min-h-8 w-full max-w-full rounded-md border border-border bg-card px-2.5 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring";
+
+function isBattleCategory(value: string): value is BattleCategory {
+  return (BATTLE_CATEGORIES as readonly string[]).includes(value);
+}
 
 function formatDelta(delta: number | undefined): string {
   if (delta === undefined || delta === 0) return "0";
@@ -188,20 +198,22 @@ export function BlindBattlePanel({
               >
                 {t(m.battleCategoryLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              <Select
+                aria-label={t(m.battleCategoryLabel)}
+                className={SELECT_TRIGGER_CLASS}
                 id={categoryId}
-                onChange={(event) =>
-                  setCategory(event.target.value as BattleCategory)
-                }
+                onValueChange={(value) => {
+                  if (isBattleCategory(value)) setCategory(value);
+                }}
                 value={category}
+                variant="field"
               >
                 {BATTLE_CATEGORIES.map((cat) => (
-                  <option key={cat} value={cat}>
+                  <SelectItem key={cat} value={cat}>
                     {categoryLabel(cat)}
-                  </option>
+                  </SelectItem>
                 ))}
-              </select>
+              </Select>
             </div>
 
             <div className="min-w-0">
@@ -211,23 +223,29 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelFirstLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              <Select
+                aria-label={t(m.battleModelFirstLabel)}
+                className={SELECT_TRIGGER_CLASS}
                 disabled={models.length === 0}
                 id={model1Id}
-                onChange={(event) => setFirstModel(event.target.value)}
-                value={effectiveFirstModel}
+                onValueChange={(value) =>
+                  setFirstModel(value === EMPTY_SELECT_VALUE ? "" : value)
+                }
+                value={effectiveFirstModel || EMPTY_SELECT_VALUE}
+                variant="field"
               >
                 {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
+                  <SelectItem value={EMPTY_SELECT_VALUE}>
+                    {t(m.noLocalModelsOption)}
+                  </SelectItem>
                 ) : (
                   models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
+                    <SelectItem key={modelId} value={modelId}>
                       {modelId}
-                    </option>
+                    </SelectItem>
                   ))
                 )}
-              </select>
+              </Select>
             </div>
 
             <div className="min-w-0">
@@ -237,23 +255,29 @@ export function BlindBattlePanel({
               >
                 {t(m.battleModelSecondLabel)}
               </label>
-              <select
-                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              <Select
+                aria-label={t(m.battleModelSecondLabel)}
+                className={SELECT_TRIGGER_CLASS}
                 disabled={models.length === 0}
                 id={model2Id}
-                onChange={(event) => setSecondModel(event.target.value)}
-                value={effectiveSecondModel}
+                onValueChange={(value) =>
+                  setSecondModel(value === EMPTY_SELECT_VALUE ? "" : value)
+                }
+                value={effectiveSecondModel || EMPTY_SELECT_VALUE}
+                variant="field"
               >
                 {models.length === 0 ? (
-                  <option value="">{t(m.noLocalModelsOption)}</option>
+                  <SelectItem value={EMPTY_SELECT_VALUE}>
+                    {t(m.noLocalModelsOption)}
+                  </SelectItem>
                 ) : (
                   models.map((modelId) => (
-                    <option key={modelId} value={modelId}>
+                    <SelectItem key={modelId} value={modelId}>
                       {modelId}
-                    </option>
+                    </SelectItem>
                   ))
                 )}
-              </select>
+              </Select>
             </div>
           </div>
 

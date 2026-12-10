@@ -13,7 +13,6 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -352,39 +351,19 @@ export function PrivacyAirlockControls({
             </Button>
           ) : null}
           {confirmPurgeOpen ? (
-            <ModalDialog
-              closeOnBackdrop={!isPurging}
+            <ConfirmDialog
+              confirmLabel={t(m.shieldPurgeConfirmAction)}
+              confirmTone="danger"
               description={t(m.shieldPurgeConfirmDescription)}
-              footer={
-                <>
-                  <Button
-                    disabled={isPurging}
-                    onClick={() => setConfirmPurgeOpen(false)}
-                    tone="secondary"
-                  >
-                    {t(commonMessages.cancel)}
-                  </Button>
-                  <Button
-                    data-voice-risk="never"
-                    loading={isPurging}
-                    onClick={() => {
-                      setConfirmPurgeOpen(false);
-                      onPurgeSession(sessionAudit.session_id);
-                    }}
-                    tone="danger"
-                  >
-                    {t(m.shieldPurgeConfirmAction)}
-                  </Button>
-                </>
-              }
-              onClose={() => {
-                if (!isPurging) setConfirmPurgeOpen(false);
+              onCancel={() => setConfirmPurgeOpen(false)}
+              onConfirm={() => {
+                setConfirmPurgeOpen(false);
+                onPurgeSession(sessionAudit.session_id);
               }}
-              size="sm"
+              pending={isPurging}
               title={t(m.shieldPurgeConfirmTitle)}
-            >
-              {null}
-            </ModalDialog>
+              voiceRisk="never"
+            />
           ) : null}
         </div>
 
@@ -420,9 +399,11 @@ export function PrivacyAirlockControls({
         </span>
         <Select
           aria-label={t(m.shieldPolicyModeAria)}
+          className="h-9 min-h-9 w-full rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
           disabled={isUpdatingPolicy}
           onValueChange={handleSelectPolicyMode}
           value={policy.mode}
+          variant="field"
         >
           <SelectItem value="standard">{t(m.policyModeStandard)}</SelectItem>
           <SelectItem value="strict">{t(m.policyModeStrict)}</SelectItem>
@@ -485,7 +466,10 @@ export function PrivacyAirlockControls({
       </div>
 
       <div className="flex flex-col gap-2">
-        <div>
+        <div
+          className="flex flex-col gap-1"
+          data-privacy-glossary-header="true"
+        >
           <p className="text-xs font-medium text-app-ink">
             {t(m.glossaryHeading)}
           </p>
@@ -509,15 +493,17 @@ export function PrivacyAirlockControls({
               value={newTerm}
             />
           </div>
-          <div className="w-full sm:w-36">
+          <div className="w-full shrink-0 sm:w-36">
             <Select
               aria-label={t(m.glossaryCategoryAria)}
+              className="h-9 min-h-9 w-full shrink-0 rounded-lg border border-border bg-background hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
               onValueChange={(value) => {
                 if (isEntityCategory(value)) {
                   setNewCategory(value);
                 }
               }}
               value={newCategory}
+              variant="field"
             >
               {GLOSSARY_CATEGORIES.map((cat) => (
                 <SelectItem key={cat} value={cat}>
@@ -527,6 +513,7 @@ export function PrivacyAirlockControls({
             </Select>
           </div>
           <Button
+            className="h-9 shrink-0"
             disabled={newTerm.trim().length < 2 || isUpdatingGlossary}
             loading={isUpdatingGlossary}
             onClick={handleAddGlossaryTerm}

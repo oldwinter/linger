@@ -534,10 +534,11 @@ function LanguageSelect({
   return (
     <Select
       aria-label={t(m.languageLabel)}
-      className="w-full"
+      className="w-full rounded-lg border border-input hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
       disabled={disabled}
       onValueChange={onChange}
       value={value}
+      variant="field"
     >
       {options.map((option) => (
         <SelectItem key={option.value} value={option.value}>
@@ -687,9 +688,10 @@ function MicrophoneInputRow({ tenantId }: { tenantId: string }) {
             <div className="min-w-0 flex-1 sm:w-52 sm:flex-none">
               <Select
                 aria-label={t(m.inputLabel)}
-                className="w-full"
+                className="w-full rounded-lg border border-input hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
                 onValueChange={(value) => void handleSelectDevice(value)}
                 value={selectValue}
+                variant="field"
               >
                 <SelectItem value={SYSTEM_DEFAULT_DEVICE_VALUE}>
                   {t(m.inputSystemDefault)}

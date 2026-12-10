@@ -337,6 +337,8 @@ describe("Room shell Account menu", () => {
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     fireEvent.keyDown(window, { key: "j", metaKey: true });
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    fireEvent.keyDown(window, { ctrlKey: true, key: "," });
     expect(screen.queryByRole("dialog", { name: "Search" })).toBeNull();
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/settings/shortcuts",
@@ -729,7 +731,10 @@ describe("Room shell Account menu", () => {
     const { router, identity } = await renderAccountShell();
     fireEvent.click(await shellControl("Open Room navigation"));
     const trigger = screen.getByRole("button", { name: "Account menu" });
-    expect(trigger).toHaveClass("size-11");
+    expect(trigger).toHaveClass("h-11", "w-full");
+    expect(
+      within(trigger).getByTestId("account-menu-display-name"),
+    ).toHaveTextContent("Jenny Bin");
     expect(
       screen.queryByRole("link", { name: "Settings" }),
     ).not.toBeInTheDocument();
@@ -848,11 +853,41 @@ describe("Room shell mention notifications", () => {
 });
 
 describe("Room shell document title", () => {
-  it("names the tab after the Space owner and its unread activity", async () => {
+  it("names the tab after the active section or Room, the Space owner, and unread activity", async () => {
     document.title = "Linger";
-    await renderAccountShell();
+    const { router } = await renderAccountShell();
 
-    await waitFor(() => expect(document.title).toBe("(2) Jenny Bin's space"));
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Connectors · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) all · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/library/wiki");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Wiki · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/settings/general");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Settings · Jenny Bin's space"),
+    );
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/briefing");
+    });
+    await waitFor(() =>
+      expect(document.title).toBe("(2) Bot FM & Briefing · Jenny Bin's space"),
+    );
   });
 });
 
@@ -1594,7 +1629,22 @@ describe("Room shell Tenant transition", () => {
       });
       expect(await screen.findByText("Rooms index")).toBeVisible();
       expect(document.querySelector(".desktop-frame-bar")).not.toBeNull();
-      assertToggleFollowsAllDragRegions(screen.getByTestId("chat-list-toggle"));
+      const roomsToggle = screen.getByTestId("chat-list-toggle");
+      const backButton = screen.getByTestId("nav-history-back");
+      assertToggleFollowsAllDragRegions(roomsToggle);
+      expect(backButton).toBeEnabled();
+      expect(backButton).toHaveAttribute("tabindex", "-1");
+
+      // Forward and reverse Tab traverse the portaled toggle -> Back group cleanly.
+      accountMenuButton.focus();
+      fireEvent.keyDown(accountMenuButton, { key: "Tab" });
+      expect(document.activeElement).toBe(roomsToggle);
+      fireEvent.keyDown(roomsToggle, { key: "Tab" });
+      expect(document.activeElement).toBe(backButton);
+      fireEvent.keyDown(backButton, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(roomsToggle);
+      fireEvent.keyDown(roomsToggle, { key: "Tab", shiftKey: true });
+      expect(document.activeElement).toBe(accountMenuButton);
     } finally {
       localStorage.removeItem(storageKey);
       document.documentElement.removeAttribute("data-desktop-shell");
@@ -1627,6 +1677,58 @@ describe("Room shell Tenant transition", () => {
         "/t/tenant-northstar/settings/general",
       ),
     );
+  });
+
+  it("ignores Cmd/Ctrl+, inside editable fields and while a modal dialog is open", async () => {
+    const { router } = await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const input = document.createElement("input");
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    document.body.append(input);
+    try {
+      input.focus();
+      fireEvent.keyDown(input, { key: ",", metaKey: true });
+      fireEvent.keyDown(input, { ctrlKey: true, key: "," });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+
+      input.blur();
+      document.body.append(modal);
+      fireEvent.keyDown(window, { key: ",", metaKey: true });
+      fireEvent.keyDown(window, { ctrlKey: true, key: "," });
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+    } finally {
+      input.remove();
+      modal.remove();
+    }
+  });
+
+  it("shows the account display name beside the avatar when expanding the primary rail", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    const accountButton = screen.getByRole("button", { name: "Account menu" });
+    expect(
+      within(accountButton).queryByTestId("account-menu-display-name"),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(
+      within(accountButton).getByTestId("account-menu-display-name"),
+    ).toHaveTextContent("Jenny Bin");
+
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(
+      within(accountButton).queryByTestId("account-menu-display-name"),
+    ).toBeNull();
   });
 
   it("renders RoomShell safely when /v0/me returns actors: null (#668)", async () => {

@@ -674,6 +674,42 @@ it("defaults to Profile before any Wiki pages exist and triggers targeted page r
   expect(refreshBodies).toEqual([{ page_keys: ["projects/launch.md"] }]);
 });
 
+it("supports WAI-ARIA roving tabIndex and Arrow/Home/End navigation on Wiki/Profile tabs", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const page = wikiDocument("project-one", "Launch.md", "wiki_page");
+  page.from[0]!.page_key = "projects/launch.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [page],
+    page: { has_more: false },
+  });
+  renderWikiHome(runtime);
+
+  const wikiTab = await screen.findByRole("tab", { name: "Wiki" });
+  const profileTab = screen.getByRole("tab", { name: "Profile" });
+  expect(wikiTab).toHaveAttribute("aria-selected", "true");
+  expect(wikiTab).toHaveAttribute("tabindex", "0");
+  expect(profileTab).toHaveAttribute("tabindex", "-1");
+
+  wikiTab.focus();
+  fireEvent.keyDown(wikiTab, { key: "ArrowRight" });
+  expect(profileTab).toHaveFocus();
+  expect(profileTab).toHaveAttribute("aria-selected", "true");
+  expect(profileTab).toHaveAttribute("tabindex", "0");
+  expect(wikiTab).toHaveAttribute("tabindex", "-1");
+
+  fireEvent.keyDown(profileTab, { key: "Home" });
+  expect(wikiTab).toHaveFocus();
+  expect(wikiTab).toHaveAttribute("aria-selected", "true");
+
+  fireEvent.keyDown(wikiTab, { key: "End" });
+  expect(profileTab).toHaveFocus();
+  expect(profileTab).toHaveAttribute("aria-selected", "true");
+
+  fireEvent.keyDown(profileTab, { key: "ArrowLeft" });
+  expect(wikiTab).toHaveFocus();
+  expect(wikiTab).toHaveAttribute("aria-selected", "true");
+});
+
 it("displays and searches ADRs, Runbooks, and Ideas collections on Wiki home", async () => {
   const runtime = createTestTeamHubRuntime();
   const adr = wikiDocument("adr-river", "River Queue Choice.md", "wiki_page");

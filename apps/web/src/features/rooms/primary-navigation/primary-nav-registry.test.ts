@@ -21,14 +21,13 @@ describe("primary navigation registry", () => {
     expect(resolved.primaryItems).toEqual([
       "messages",
       "library",
-      "moments",
-      "ideas",
-      "goals",
+      "pulse",
       "wiki",
       "dashboard",
+      "connectors",
     ]);
     expect(resolved.utilityItems).toEqual(["action-center"]);
-    expect(resolved.hiddenItems).toEqual(["briefing", "studio", "connectors"]);
+    expect(resolved.hiddenItems).toEqual(["briefing", "studio"]);
     expect(resolved.temporaryActiveItem).toBeNull();
     expect(
       isDefaultPrimaryNavPreferences(DEFAULT_PRIMARY_NAV_PREFERENCES),
@@ -69,10 +68,113 @@ describe("primary navigation registry", () => {
     expect(normalized.hiddenIds).toContain("library");
     expect(normalized.utilityIds).not.toContain("library");
     // Newly introduced items inherit their registry default placements.
+    expect(getPrimaryNavPlacement(normalized, "pulse")).toBe("primary");
+    expect(getPrimaryNavPlacement(normalized, "connectors")).toBe("primary");
     expect(normalized.hiddenIds).toContain("briefing");
     expect(normalized.hiddenIds).toContain("studio");
-    expect(normalized.hiddenIds).toContain("connectors");
+    expect(normalized.hiddenIds).not.toContain("connectors");
     expect(normalized.utilityIds).toContain("action-center");
+  });
+
+  it("migrates legacy moments/ideas/goals into unified pulse while preserving position and placement intent", () => {
+    // 1. Standard legacy snapshot: maps first encountered legacy Pulse ID to
+    // `"pulse"`, drops duplicates, keeps `"pulse"` in primary, and preserves
+    // an existing saved `hiddenIds` choice for `connectors`.
+    const fromLegacyDefault = normalizePrimaryNavPreferences({
+      version: 1,
+      order: [
+        "messages",
+        "wiki",
+        "ideas",
+        "library",
+        "moments",
+        "goals",
+        "dashboard",
+        "briefing",
+        "studio",
+        "connectors",
+        "action-center",
+      ],
+      utilityIds: ["action-center"],
+      hiddenIds: ["briefing", "studio", "connectors"],
+    });
+    expect(fromLegacyDefault.order).toEqual([
+      "messages",
+      "wiki",
+      "pulse",
+      "library",
+      "dashboard",
+      "briefing",
+      "studio",
+      "connectors",
+      "action-center",
+    ]);
+    expect(getPrimaryNavPlacement(fromLegacyDefault, "pulse")).toBe("primary");
+    expect(getPrimaryNavPlacement(fromLegacyDefault, "connectors")).toBe(
+      "hidden",
+    );
+
+    // 2. All present legacy Pulse IDs hidden -> `"pulse"` lands in hidden.
+    const allHidden = normalizePrimaryNavPreferences({
+      version: 1,
+      order: [
+        "messages",
+        "library",
+        "moments",
+        "ideas",
+        "goals",
+        "wiki",
+        "dashboard",
+        "briefing",
+        "studio",
+        "connectors",
+        "action-center",
+      ],
+      utilityIds: ["action-center"],
+      hiddenIds: ["moments", "ideas", "goals", "briefing", "studio"],
+    });
+    expect(getPrimaryNavPlacement(allHidden, "pulse")).toBe("hidden");
+    expect(getPrimaryNavPlacement(allHidden, "connectors")).toBe("primary");
+
+    // 3. All present legacy Pulse IDs in utility -> `"pulse"` lands in utility.
+    const allUtility = normalizePrimaryNavPreferences({
+      version: 1,
+      order: [
+        "messages",
+        "library",
+        "wiki",
+        "dashboard",
+        "goals",
+        "moments",
+        "action-center",
+      ],
+      utilityIds: ["goals", "moments", "action-center"],
+      hiddenIds: ["briefing", "studio"],
+    });
+    expect(getPrimaryNavPlacement(allUtility, "pulse")).toBe("utility");
+    expect(allUtility.order.indexOf("pulse")).toBe(4);
+
+    // 4. Mixed legacy placements (e.g., two hidden, one primary or utility) ->
+    // keep `"pulse"` in primary so nothing the user kept accessible disappears.
+    const mixedHiddenAndPrimary = normalizePrimaryNavPreferences({
+      version: 1,
+      order: ["messages", "moments", "ideas", "goals", "library"],
+      utilityIds: ["action-center"],
+      hiddenIds: ["ideas", "goals"],
+    });
+    expect(getPrimaryNavPlacement(mixedHiddenAndPrimary, "pulse")).toBe(
+      "primary",
+    );
+
+    const mixedHiddenAndUtility = normalizePrimaryNavPreferences({
+      version: 1,
+      order: ["messages", "moments", "ideas", "goals", "library"],
+      utilityIds: ["moments", "action-center"],
+      hiddenIds: ["ideas", "goals"],
+    });
+    expect(getPrimaryNavPlacement(mixedHiddenAndUtility, "pulse")).toBe(
+      "primary",
+    );
   });
 
   it("reorders items within and across zones", () => {
@@ -85,10 +187,9 @@ describe("primary navigation registry", () => {
       "messages",
       "dashboard",
       "library",
-      "moments",
-      "ideas",
-      "goals",
+      "pulse",
       "wiki",
+      "connectors",
     ]);
 
     // Dragging a primary item onto a utility item moves it into utility.
@@ -101,9 +202,8 @@ describe("primary navigation registry", () => {
       "messages",
       "dashboard",
       "library",
-      "moments",
-      "ideas",
-      "goals",
+      "pulse",
+      "connectors",
     ]);
     expect(resolvePrimaryNavZones(movedToUtility, null).utilityItems).toEqual([
       "wiki",
@@ -120,11 +220,10 @@ describe("primary navigation registry", () => {
     expect(resolvePrimaryNavZones(movedUp, null).primaryItems).toEqual([
       "messages",
       "library",
-      "moments",
-      "ideas",
-      "goals",
+      "pulse",
       "dashboard",
       "wiki",
+      "connectors",
     ]);
 
     // Moving past zone edges is a no-op.

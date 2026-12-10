@@ -99,8 +99,8 @@ describe("ActorAvatar", () => {
 
     rerender(<ActorAvatar kind="agent" name="   " size="xs" />);
 
-    const fallback = screen.getByRole("img", { name: "Unknown Actor avatar" });
-    expect(fallback).toHaveAttribute("title", "Unknown Actor");
+    const fallback = screen.getByRole("img", { name: "Unknown member avatar" });
+    expect(fallback).toHaveAttribute("title", "Unknown member");
     expect(fallback).toHaveClass("size-7");
     expect(fallback.querySelector(".agent-avatar-tile img")).not.toBeNull();
   });

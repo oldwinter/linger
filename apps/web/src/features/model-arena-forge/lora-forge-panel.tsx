@@ -19,6 +19,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
@@ -48,6 +49,19 @@ import type {
 export interface LoraForgePanelProps {
   readonly client: ModelArenaForgeClient;
   readonly availableModels: readonly string[];
+}
+
+const EMPTY_SELECT_VALUE = "__none__";
+
+const SELECT_TRIGGER_CLASS =
+  "h-8 min-h-8 max-w-full rounded-md border border-border bg-card px-2.5 py-1 text-xs hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring";
+
+function isDatasetFormat(value: string): value is DatasetFormat {
+  return value === "sft" || value === "dpo";
+}
+
+function isLoraBackendKind(value: string): value is LoraBackendKind {
+  return value === "mlx" || value === "unsloth_peft";
 }
 
 function gateCheckIcon(id: IdleGateCheckView["id"]): IconSvgElement {
@@ -372,17 +386,19 @@ export function LoraForgePanel({
             >
               {t(m.forgeFormatLabel)}
             </label>
-            <select
-              className="max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            <Select
+              aria-label={t(m.forgeFormatLabel)}
+              className={SELECT_TRIGGER_CLASS}
               id={formatId}
-              onChange={(event) =>
-                setDatasetFormat(event.target.value as DatasetFormat)
-              }
+              onValueChange={(value) => {
+                if (isDatasetFormat(value)) setDatasetFormat(value);
+              }}
               value={datasetFormat}
+              variant="field"
             >
-              <option value="sft">{t(m.forgeFormatSft)}</option>
-              <option value="dpo">{t(m.forgeFormatDpo)}</option>
-            </select>
+              <SelectItem value="sft">{t(m.forgeFormatSft)}</SelectItem>
+              <SelectItem value="dpo">{t(m.forgeFormatDpo)}</SelectItem>
+            </Select>
             <Button
               disabled={
                 !hasSelectedDatasetSource || buildDatasetMutation.isPending
@@ -494,38 +510,48 @@ export function LoraForgePanel({
             <label className="sr-only" htmlFor={backendId}>
               {t(m.forgeBackendLabel)}
             </label>
-            <select
-              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
+            <Select
+              aria-label={t(m.forgeBackendLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full sm:w-auto`}
               id={backendId}
-              onChange={(event) =>
-                setBackend(event.target.value as LoraBackendKind)
-              }
+              onValueChange={(value) => {
+                if (isLoraBackendKind(value)) setBackend(value);
+              }}
               value={backend}
+              variant="field"
             >
-              <option value="mlx">{t(m.forgeBackendMlx)}</option>
-              <option value="unsloth_peft">{t(m.forgeBackendPeft)}</option>
-            </select>
+              <SelectItem value="mlx">{t(m.forgeBackendMlx)}</SelectItem>
+              <SelectItem value="unsloth_peft">
+                {t(m.forgeBackendPeft)}
+              </SelectItem>
+            </Select>
 
             <label className="sr-only" htmlFor={baseModelSelectId}>
               {t(m.forgeBaseModelLabel)}
             </label>
-            <select
-              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 sm:w-auto sm:max-w-64"
+            <Select
+              aria-label={t(m.forgeBaseModelLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full sm:w-auto sm:max-w-64`}
               disabled={models.length === 0}
               id={baseModelSelectId}
-              onChange={(event) => setBaseModelId(event.target.value)}
-              value={effectiveBaseModelId}
+              onValueChange={(value) =>
+                setBaseModelId(value === EMPTY_SELECT_VALUE ? "" : value)
+              }
+              value={effectiveBaseModelId || EMPTY_SELECT_VALUE}
+              variant="field"
             >
               {models.length === 0 ? (
-                <option value="">{t(m.noLocalModelsOption)}</option>
+                <SelectItem value={EMPTY_SELECT_VALUE}>
+                  {t(m.noLocalModelsOption)}
+                </SelectItem>
               ) : (
                 models.map((modelId) => (
-                  <option key={modelId} value={modelId}>
+                  <SelectItem key={modelId} value={modelId}>
                     {modelId}
-                  </option>
+                  </SelectItem>
                 ))
               )}
-            </select>
+            </Select>
 
             {jobIsRunning && activeJob ? (
               <Button
@@ -704,25 +730,31 @@ export function LoraForgePanel({
             >
               {t(m.forgeSandboxAdapterLabel)}
             </label>
-            <select
-              className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            <Select
+              aria-label={t(m.forgeSandboxAdapterLabel)}
+              className={`${SELECT_TRIGGER_CLASS} w-full`}
               disabled={adapters.length === 0}
               id={sandboxAdapterId}
-              onChange={(event) =>
-                setSelectedSandboxAdapterId(event.target.value)
+              onValueChange={(value) =>
+                setSelectedSandboxAdapterId(
+                  value === EMPTY_SELECT_VALUE ? "" : value,
+                )
               }
-              value={resolvedSandboxAdapterId}
+              value={resolvedSandboxAdapterId || EMPTY_SELECT_VALUE}
+              variant="field"
             >
               {adapters.length === 0 ? (
-                <option value="">{t(m.forgeNoAdaptersOption)}</option>
+                <SelectItem value={EMPTY_SELECT_VALUE}>
+                  {t(m.forgeNoAdaptersOption)}
+                </SelectItem>
               ) : (
                 adapters.map((adapter) => (
-                  <option key={adapter.id} value={adapter.id}>
-                    {adapter.name} (v{String(adapter.version)})
-                  </option>
+                  <SelectItem key={adapter.id} value={adapter.id}>
+                    {`${adapter.name} (v${String(adapter.version)})`}
+                  </SelectItem>
                 ))
               )}
-            </select>
+            </Select>
           </div>
           <div className="min-w-0">
             <label

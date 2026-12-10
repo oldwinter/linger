@@ -114,6 +114,9 @@ describe("WeekMemoryPage", () => {
       ),
     ).toBeVisible();
     expect(
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
+    expect(
       screen.getByRole("link", { name: "What changed this week" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/library/changed");
     expect(

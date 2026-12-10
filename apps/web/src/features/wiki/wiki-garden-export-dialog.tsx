@@ -13,7 +13,14 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -554,6 +561,9 @@ export function WikiGardenExportDialog({
   const [section, setSection] = useState<WikiGardenDialogSection>(
     resolvedInitialSection,
   );
+  const sectionTabRefs = useRef(
+    new Map<WikiGardenDialogSection, HTMLButtonElement>(),
+  );
   const [linkFormat, setLinkFormat] =
     useState<WikiGardenLinkFormat>("markdown");
   const [includeFrontmatter, setIncludeFrontmatter] = useState(true);
@@ -820,6 +830,28 @@ export function WikiGardenExportDialog({
         { id: "snapshots", label: t(m.gardenSectionSnapshots) },
       ];
 
+  function handleSectionTabKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % sectionTabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + sectionTabs.length) % sectionTabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = sectionTabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const next = sectionTabs[nextIndex];
+    if (!next) return;
+    setSection(next.id);
+    sectionTabRefs.current.get(next.id)?.focus();
+  }
+
   return (
     <ModalDialog
       closeOnBackdrop
@@ -927,7 +959,7 @@ export function WikiGardenExportDialog({
           className="inline-flex w-fit max-w-full flex-wrap rounded-lg border border-app-border bg-app-surface-soft p-0.5 text-xs"
           role="tablist"
         >
-          {sectionTabs.map((tab) => {
+          {sectionTabs.map((tab, index) => {
             const active = section === tab.id;
             return (
               <button
@@ -939,7 +971,13 @@ export function WikiGardenExportDialog({
                 }
                 key={tab.id}
                 onClick={() => setSection(tab.id)}
+                onKeyDown={(event) => handleSectionTabKeyDown(event, index)}
+                ref={(node) => {
+                  if (node) sectionTabRefs.current.set(tab.id, node);
+                  else sectionTabRefs.current.delete(tab.id);
+                }}
                 role="tab"
+                tabIndex={active ? 0 : -1}
                 type="button"
               >
                 {tab.label}

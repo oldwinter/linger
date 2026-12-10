@@ -1,14 +1,23 @@
 import { useQuery } from "@tanstack/react-query";
-import { lazy, Suspense } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 
+import { StatusPill } from "@/components/ui/status-pill";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
+import { isImeComposition } from "@/lib/ime";
 
 import { tenantRoomsQueryOptions } from "../room-queries";
+import { directRoomWorkItemsMessages } from "./direct-room-work-items.messages";
 import {
   roomWorkItemStatusKind,
   roomWorkItemStatusLabel,
@@ -54,25 +63,62 @@ export function workItemStatusDotClassName(
   }
 }
 
-/** Tailwind badge classes for each Work Item live or lifecycle status. */
-export function workItemStatusBadgeClassName(
+type WorkItemStatusTone = "danger" | "info" | "neutral" | "success" | "warning";
+
+const FOCUSABLE_SELECTOR = [
+  'button:not([disabled]):not([tabindex="-1"])',
+  '[href]:not([tabindex="-1"])',
+  'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"])',
+  'select:not([disabled]):not([tabindex="-1"])',
+  'textarea:not([disabled]):not([tabindex="-1"])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function isFocusableElement(
+  element: HTMLElement | null,
+): element is HTMLElement {
+  return Boolean(
+    element &&
+    element.isConnected &&
+    !element.hidden &&
+    !element.closest("[inert]") &&
+    !element.hasAttribute("disabled") &&
+    element.getAttribute("aria-disabled") !== "true",
+  );
+}
+
+function getFocusableElements(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+    (element) => isFocusableElement(element),
+  );
+}
+
+/** Semantic Town badge tone for each Work Item live or lifecycle status. */
+export function workItemStatusTone(
   status: RoomWorkItemStatusKind,
-): string {
+): WorkItemStatusTone {
   switch (status) {
     case "running":
     case "in_progress":
-      return "bg-app-link/10 text-app-link";
+      return "info";
     case "waiting_for_approval":
     case "waiting":
-      return "bg-(--app-status-warning-surface) text-(--app-status-warning-text)";
+      return "warning";
     case "completed":
-      return "bg-(--app-status-success-surface) text-(--app-status-success-text)";
+      return "success";
     case "failed":
-      return "bg-(--app-status-danger-surface) text-(--app-status-danger-text)";
+      return "danger";
     case "canceled":
     case "open":
-      return "bg-muted text-muted-foreground";
+      return "neutral";
   }
+}
+
+/** Town neutral badge classes for each Work Item live or lifecycle status. */
+export function workItemStatusBadgeClassName(
+  status: RoomWorkItemStatusKind,
+): string {
+  return `town-badge town-badge-${workItemStatusTone(status)}`;
 }
 
 /**
@@ -134,23 +180,108 @@ function DirectRoomWorkItemDrawerBridge({
   const t = useT();
   const { client } = useTeamHubRuntime();
   const roomsQuery = useQuery(tenantRoomsQueryOptions(client, tenantId));
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const handleClose = useEffectEvent(() => onClose());
+  // Capture opener before commit so focus returns to it on close.
+  const [initialOpener] = useState<HTMLElement | null>(() =>
+    typeof document !== "undefined" &&
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement !== document.body
+      ? document.activeElement
+      : null,
+  );
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+
+    const opener =
+      initialOpener && !dialog.contains(initialOpener)
+        ? initialOpener
+        : document.activeElement instanceof HTMLElement &&
+            document.activeElement !== document.body &&
+            !dialog.contains(document.activeElement)
+          ? document.activeElement
+          : null;
+
+    const initialTarget = getFocusableElements(dialog)[0] ?? dialog;
+    initialTarget.focus();
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposition(event)) return;
+      if (event.key === "Escape") {
+        // Once WorkItemDetailDrawer mounts, its own Escape handler guards dirty edits.
+        if (
+          event.defaultPrevented ||
+          document.querySelector("dialog[open]") ||
+          dialog.querySelector("aside")
+        ) {
+          return;
+        }
+        event.preventDefault();
+        handleClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      if (document.querySelector("dialog[open]")) return;
+      const focusables = getFocusableElements(dialog);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || active === dialog || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (
+        active === last ||
+        active === dialog ||
+        !dialog.contains(active)
+      ) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      const focusWasInside =
+        document.activeElement === null ||
+        document.activeElement === document.body ||
+        document.activeElement === document.documentElement ||
+        dialog.contains(document.activeElement);
+      if (focusWasInside) {
+        queueMicrotask(() => {
+          if (dialog.isConnected) return;
+          const active = document.activeElement;
+          if (
+            active !== null &&
+            active !== document.body &&
+            active !== document.documentElement
+          ) {
+            return;
+          }
+          if (isFocusableElement(opener)) {
+            opener.focus();
+          }
+        });
+      }
+    };
+  }, [initialOpener]);
+
   const status = roomWorkItemStatusKind(item);
+  const dialogLabel =
+    item.title.trim() || t(directRoomWorkItemsMessages.panelTitle);
   const statusBadge = (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium",
-        workItemStatusBadgeClassName(status),
-      )}
-    >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "size-1.5 rounded-full",
-          workItemStatusDotClassName(status),
-        )}
-      />
+    <StatusPill tone={workItemStatusTone(status)}>
       {roomWorkItemStatusLabel(item, t)}
-    </span>
+    </StatusPill>
   );
 
   const drawer = (
@@ -160,13 +291,20 @@ function DirectRoomWorkItemDrawerBridge({
     >
       <button
         aria-label={t(commonMessages.close)}
-        className="absolute inset-0 bg-black/20"
+        className="absolute inset-0 bg-(--app-overlay)"
         data-voice-close
         onClick={onClose}
         tabIndex={-1}
         type="button"
       />
-      <div className="work-item-inspector-panel relative z-10 flex h-full w-full max-w-[400px] shadow-2xl">
+      <div
+        aria-label={dialogLabel}
+        aria-modal="true"
+        className="work-item-inspector-panel relative z-10 flex h-full w-full max-w-[400px] shadow-2xl outline-none"
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+      >
         <Suspense fallback={null}>
           <WorkItemDetailDrawer
             currentActorId={currentActorId}

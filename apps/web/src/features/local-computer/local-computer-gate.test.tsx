@@ -21,6 +21,7 @@ import {
   teamHubTenantQueryOptions,
 } from "@/features/rooms/room-queries";
 import { RoomShell } from "@/features/rooms/room-shell";
+import { LocalComputerGate } from "./local-computer-gate";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
@@ -437,6 +438,76 @@ describe("Local Computer gate", () => {
         ),
       ).toBeNull(),
     );
+  });
+
+  it("uses native ModalDialog and dismisses on cancel only when onBrowseReadOnly is provided", async () => {
+    const fixture = await renderShell(newMac);
+    const gate = await screen.findByRole("dialog", {
+      name: "Connect your computer",
+    });
+    expect(gate.tagName).toBe("DIALOG");
+    expect(gate).toHaveClass("app-dialog");
+
+    // When onBrowseReadOnly is provided (via RoomShell), Escape/cancel enters read-only mode.
+    const cancelEvent = new Event("cancel", { cancelable: true });
+    fireEvent(gate, cancelEvent);
+    expect(cancelEvent.defaultPrevented).toBe(true);
+    expect(
+      screen.queryByRole("dialog", { name: "Connect your computer" }),
+    ).toBeNull();
+    expect(
+      screen.getByText("No computer connected — browsing in read-only mode"),
+    ).toBeVisible();
+    fixture.queryClient.clear();
+  });
+
+  it("stays non-dismissible on cancel when onBrowseReadOnly is absent", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/another-me", () => ({}))
+      .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+        items: [newMac],
+      }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onSignOut = vi.fn();
+    const router = createMemoryRouter(
+      [
+        {
+          path: "*",
+          element: (
+            <LocalComputerGate
+              onSignOut={onSignOut}
+              signingOut={false}
+              tenantId="tenant-northstar"
+            />
+          ),
+        },
+      ],
+      { initialEntries: ["/"] },
+    );
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const gate = await screen.findByRole("dialog", {
+      name: "Connect your computer",
+    });
+    expect(gate.tagName).toBe("DIALOG");
+
+    const cancelEvent = new Event("cancel", { cancelable: true });
+    fireEvent(gate, cancelEvent);
+    expect(cancelEvent.defaultPrevented).toBe(true);
+    expect(
+      screen.getByRole("dialog", { name: "Connect your computer" }),
+    ).toBeVisible();
+    expect(onSignOut).not.toHaveBeenCalled();
   });
 });
 

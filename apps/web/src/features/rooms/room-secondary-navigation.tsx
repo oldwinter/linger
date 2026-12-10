@@ -1303,11 +1303,12 @@ export function RoomSecondaryNavigation({
             rooms={orderedShownChats}
             tenantId={tenant.id}
           />
+          {/* Hidden on md+ where the persistent primary rail Search button sits beside this row; `!` overrides unlayered `.xs-nav-search { display: flex }`. */}
           <button
             aria-keyshortcuts="Control+k Meta+k"
             aria-label={t(roomListMessages.search)}
             title={searchTitle}
-            className="xs-nav-search"
+            className="xs-nav-search md:hidden!"
             onClick={() => {
               onOpenSearch?.();
               onCloseMobile();

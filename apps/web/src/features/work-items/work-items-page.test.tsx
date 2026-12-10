@@ -591,7 +591,9 @@ describe("Dashboard page", () => {
     renderPage(runtime);
     await screen.findByText("Fix login failure");
 
-    expect(screen.getByRole("button", { name: "New issue" })).toBeVisible();
+    const newIssueButton = screen.getByRole("button", { name: "New issue" });
+    expect(newIssueButton).toBeVisible();
+    expect(newIssueButton).toHaveClass("rounded-lg");
     const filters = screen.getByRole("group", { name: "Work Item filters" });
     const sidebar = screen.queryByRole("complementary", {
       name: "Dashboard sidebar",
@@ -856,7 +858,9 @@ describe("Dashboard page", () => {
     expect(screen.queryByText("My work")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByLabelText("Assignment"));
-    fireEvent.click(await screen.findByRole("option", { name: "All" }));
+    fireEvent.click(
+      await screen.findByRole("option", { name: "All assignees" }),
+    );
     await waitFor(() => expect(screen.getByText("Agent work")).toBeVisible());
 
     fireEvent.click(screen.getByRole("button", { name: /^More/ }));

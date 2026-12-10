@@ -303,7 +303,7 @@ export function WorkItemsSidebar({
             aria-label={t(vm.sidebarViewsHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-2xs font-medium tracking-wide text-app-muted uppercase">
+            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
               {t(vm.sidebarViewsHeading)}
             </h2>
             {scopeRows.map((row) => {
@@ -336,7 +336,7 @@ export function WorkItemsSidebar({
             aria-label={t(vm.sidebarFocusHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-2xs font-medium tracking-wide text-app-muted uppercase">
+            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
               {t(vm.sidebarFocusHeading)}
             </h2>
             {focusRows.map((row) => (
@@ -368,7 +368,7 @@ export function WorkItemsSidebar({
             aria-label={t(vm.sidebarStatusHeading)}
             className="space-y-0.5"
           >
-            <h2 className="px-2 pb-1 text-2xs font-medium tracking-wide text-app-muted uppercase">
+            <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
               {t(vm.sidebarStatusHeading)}
             </h2>
             {WORK_ITEM_DASHBOARD_STATES.map((state) => {
@@ -403,7 +403,7 @@ export function WorkItemsSidebar({
               aria-label={t(vm.sidebarRoomsSection)}
               className="space-y-0.5"
             >
-              <h2 className="px-2 pb-1 text-2xs font-medium tracking-wide text-app-muted uppercase">
+              <h2 className="px-2 pb-1 text-xs font-medium text-app-muted">
                 {t(vm.sidebarRoomsHeading)}
               </h2>
               <button

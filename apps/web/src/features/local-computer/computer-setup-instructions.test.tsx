@@ -19,10 +19,10 @@ describe("CopyValueButton", () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     setClipboard({ writeText });
     render(<ComputerSetupInstructions />);
-    fireEvent.change(
+    fireEvent.click(
       screen.getByRole("combobox", { name: "Computer operating system" }),
-      { target: { value: "win32" } },
     );
+    fireEvent.click(await screen.findByRole("option", { name: "Windows" }));
     expect(screen.getByText(/Run these commands in PowerShell/)).toBeVisible();
     fireEvent.click(
       screen.getAllByRole("button", { name: "Copy command" })[0]!,

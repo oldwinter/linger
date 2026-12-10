@@ -167,10 +167,6 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
     "Connects Gmail, GitHub, Slack, Notion and other apps. Set with COMPOSIO_API_KEY on the server.",
   composioDetailCannotSave: "Not set on this server.",
   composioStatusLoadFailed: "Could not load Composio key status. Try again.",
-  byokKeysTitle: "Model provider API keys (BYOK)",
-  byokKeysDescription:
-    "Configure OpenAI- or Anthropic-compatible provider keys per computer in Settings › Models. Keys stay private on each computer.",
-  openModelsSettings: "Open Models settings",
 
   // Browser preferences
   thisBrowser: "This browser",

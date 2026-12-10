@@ -230,7 +230,7 @@ describe("SubscriptionPanel batch refactor", () => {
     expect(antigravitySection.innerHTML).not.toMatch(/\bdark:/u);
   });
 
-  it("lets owner select Antigravity + Gemini 4 Neon + XHigh with default defer busy policy and hides effort for no-effort models", () => {
+  it("lets owner select Antigravity + Gemini 4 Neon + XHigh with default defer busy policy and hides effort for no-effort models", async () => {
     const { request } = renderPanel();
 
     // Select Antigravity runtime.
@@ -281,7 +281,10 @@ describe("SubscriptionPanel batch refactor", () => {
     });
 
     // Switching to a model with no allowed_reasoning_effort hides the Thinking depth selector.
-    fireEvent.change(modelSelect, { target: { value: "gemini-flash-plain" } });
+    fireEvent.click(modelSelect);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Gemini Flash Plain" }),
+    );
     expect(screen.queryByRole("group", { name: "Thinking depth" })).toBeNull();
   });
 

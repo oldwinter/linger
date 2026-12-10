@@ -595,7 +595,7 @@ export function MessageTimeline({
       <div
         className={cn(
           "room-readable px-0",
-          hasTimelineContent || canLoadOlder ? "pt-3 pb-8" : "my-auto py-5",
+          hasTimelineContent || canLoadOlder ? "pt-16 pb-8" : "my-auto py-5",
         )}
       >
         {/* Earlier Messages load as the reader scrolls near the top. */}

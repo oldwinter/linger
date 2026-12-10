@@ -2,6 +2,7 @@ import { defineMessages } from "@/i18n/messages";
 
 export const personalPulseMessages = defineMessages("personalPulse", {
   // Navigation & Shared
+  pulseNavigation: "Pulse navigation",
   navMoments: "Moments",
   navIdeas: "Ideas",
   navGoals: "Goals",
@@ -30,21 +31,24 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   headlineQuiet:
     "Your private desk is quiet — capture a spark or lock your first Goal.",
   headlineGoalsMoving:
-    "{goals} active goals moving forward with {proofs} host-verified checkpoints.",
+    "{goals} active goals moving forward with {proofs} verified checkpoints.",
   headlineGoalSingleMoving:
-    "1 active goal moving forward with {proofs} host-verified checkpoints.",
+    "1 active goal moving forward with {proofs} verified checkpoints.",
   headlineGoalAndProofSingle:
-    "1 active goal moving forward with 1 host-verified checkpoint.",
+    "1 active goal moving forward with 1 verified checkpoint.",
   headlineSparksReady:
     "{sparks} fresh local sparks ready on your desk alongside {goals} active goals.",
-  headlineEditionUpdates:
-    "Your edition brings {count} verified updates across your local workspace.",
+  headlineEditionUpdates: {
+    one: "Your edition brings 1 verified update across your local workspace.",
+    other:
+      "Your edition brings {count} verified updates across your local workspace.",
+  },
   narrationSummary:
-    "{edition}. You have {goals} active goals, {contracts} locked contracts, {sparks} fresh sparks, and {rules} active rules.",
+    "{edition}. You have {goals} active goals, {contracts} goals with locked criteria, {sparks} fresh sparks, and {rules} active preferences.",
   narrationFocusLead: "Top focus right now: {title}.",
-  sourceGoalContract: "Goal Contract",
+  sourceGoalContract: "Goal criteria",
   sourceWorkItems: "Work Items",
-  sourceDreamingRules: "Dreaming Rules",
+  sourceDreamingRules: "Learned preferences",
   sourceIdeasDesk: "Ideas Desk",
   sourceMeetings: "Meetings",
   sourcePocketNotes: "Pocket Notes",
@@ -61,16 +65,17 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   listenUnavailable: "Local speech synthesis is unavailable in this browser.",
   openBotFm: "Open Bot FM",
   metricActiveGoals: "Active goals",
-  metricLockedContracts: "Locked contracts",
+  metricLockedContracts: "Locked criteria",
   metricFreshIdeas: "Fresh sparks",
-  metricDreamingRules: "Dreaming rules",
+  metricDreamingRules: "Learned preferences",
   metricCompletedWork: "Work closed",
   metricVerifiedProofs: "Verified proofs",
   focusEyebrow: "Today's focus",
   focusEmptyTitle: "Clear runway today",
   focusEmptyBody:
-    "Capture a spark in Ideas or lock a Goal contract to anchor your daily edition.",
+    "Capture a spark in Ideas or lock criteria on a Goal to anchor your daily edition.",
   needsYouSpotlightTitle: "Waiting on your call",
+  needsYouSpotlightCountSingle: "1 item needs approval or a decision",
   needsYouSpotlightCount: "{count} items need approval or a decision",
   needsYouOpenActionCenter: "Review in Action Center",
   streamTitle: "Verified pulse",
@@ -81,12 +86,12 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   filterReflections: "Reflections",
   proofExpand: "Inspect proof",
   proofCollapse: "Hide proof",
-  proofDigestLabel: "Host digest",
+  proofDigestLabel: "Verification digest",
   feedbackTellSooner: "Tell sooner",
   feedbackLater: "Follow up later",
   feedbackSilent: "Stay silent",
   feedbackKeepNote: "Save to Pocket Note",
-  feedbackSavedRule: "Tuned Dreaming rule: {rule}",
+  feedbackSavedRule: "Updated preference: {rule}",
   feedbackSavedNote: "Saved to today's Pocket Note",
   feedbackSavedAck: "Preference recorded",
   feedbackFailed: "Could not save feedback.",
@@ -95,15 +100,15 @@ export const personalPulseMessages = defineMessages("personalPulse", {
     "As you verify Goal checkpoints, complete Work Items, distill Ideas, or record meetings, verified proof cards will appear here.",
   momentsEmptyCtaIdeas: "Distill local sparks",
   momentsEmptyCtaGoals: "Create a Goal brief",
-  dreamingSidebarTitle: "Dreaming rule evolution",
+  dreamingSidebarTitle: "Preference evolution",
   dreamingSidebarSubtitle:
-    "Rules Another Me learned or you tuned from Moments feedback.",
+    "Preferences Another Me learned or you tuned from Moments feedback.",
   dreamingEmpty:
-    "No custom rules yet. Tap Tell sooner, Follow up later, or Stay silent on any Moment to train Another Me.",
+    "No custom preferences yet. Tap Tell sooner, Follow up later, or Stay silent on any Moment to guide Another Me.",
   dreamingRuleActive: "Active",
   dreamingRuleShadow: "Shadow",
   dreamingSourceUser: "Tuned by you",
-  dreamingSourceLearned: "Dreaming",
+  dreamingSourceLearned: "Learned",
   manageRulesLink: "Manage rules",
   flywheelSidebarTitle: "Local flywheel",
   flywheelLinkIdeas: "Ideas index desk",
@@ -114,7 +119,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   // Ideas Page
   ideasTitle: "Ideas",
   ideasSubtitle:
-    "Sparks distilled from your local Wiki, Pocket Notes, Work Items, and meetings — zero cloud token spend.",
+    "Sparks distilled from your local Wiki, Pocket Notes, Work Items, and meetings — runs privately on your device.",
   distillButton: "Distill local signals",
   distillingButton: "Scanning local signals…",
   distillResultCreated: "Distilled {count} new sparks from {sources}.",
@@ -136,7 +141,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   ideasTabAll: "All",
   originAll: "All sources",
   originManual: "Manual spark",
-  originWikiCollision: "Wiki collision",
+  originWikiCollision: "Wiki connection",
   originLocalPattern: "Local pattern",
   originPocketNote: "Pocket note",
   originUnmetPromise: "Unmet promise",
@@ -156,18 +161,28 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   ideasEmptyTitle: "Your spark desk is clear",
   ideasEmptyBody:
     "Capture a rough thought above or scan your local Workspace to surface actionable sparks.",
-  promoteDialogTitle: "Promote spark into a Host-Verified Goal",
+  promoteDialogTitle: "Promote spark into a Goal",
   promoteDialogSubtitle:
-    "Define the outcome, lock acceptance checkpoints on the host side, and set guardrails before Another Me executes.",
+    "Define the outcome, lock clear acceptance checkpoints, and set guardrails before Another Me executes.",
   promoteConfirm: "Create Goal & link spark",
   promoteFailed: "Could not promote spark into a Goal.",
+  promoteDefaultFirstCheckpoint:
+    "Complete baseline research and link supporting Wiki notes",
+  promoteDefaultFinalCheckpoint: "Verify final deliverable with local proof",
+  ideaDeleteTitle: "Delete spark",
+  ideaDeleteDescription: "Permanently delete “{title}”? This cannot be undone.",
+  ideaDeleteFailed: "Could not delete spark.",
+  ideaUpdateFailed: "Could not update spark.",
   ideaRunPromptPrefix:
     "Explore this local Idea spark and propose concrete next steps without making external side effects first:",
+  ideaRunPromptTitle: "Title: {title}",
+  ideaRunPromptContext: "Context: {summary}",
+  ideaRunPromptFirstStep: "Suggested first step: {step}",
 
   // Goals Page
   goalsTitle: "Goals",
   goalsSubtitle:
-    "Long-running briefs governed by host-locked acceptance contracts, clear boundaries, and real local Work Items.",
+    "Long-running briefs guided by clear acceptance criteria, boundaries, and local Work Items.",
   newGoalButton: "New Goal brief",
   goalsTabActive: "Active",
   goalsTabAchieved: "Achieved",
@@ -183,20 +198,21 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalCadenceWeekly: "Weekly check-in",
   goalCadenceOnChange: "On change",
   goalCadenceManual: "Manual",
-  contractLockedBadge: "Host-locked · rev #{revision}",
+  contractLockedBadge: "Locked criteria · rev #{revision}",
   contractDraftBadge: "Editable · rev #{revision}",
-  contractLockTitle: "Host-owned acceptance contract",
+  contractRevisionShort: "rev #{revision}",
+  contractLockTitle: "Acceptance criteria",
   contractLockedExplainer:
-    "Acceptance criteria are sealed on the host side. Agents can inspect checkpoints and submit proof, but cannot weaken or delete criteria.",
+    "Acceptance criteria are locked on your device. Agents can inspect checkpoints and submit proof, but cannot weaken or delete criteria.",
   contractDraftExplainer:
-    "Edit checkpoints or boundaries freely, then lock the contract before handing execution to autonomous agents.",
-  lockContractButton: "Lock contract",
+    "Edit checkpoints or boundaries freely, then lock the criteria before handing execution to Agents.",
+  lockContractButton: "Lock criteria",
   unlockContractButton: "Unlock to edit",
   goalOutcomeLabel: "Definition of done",
   goalOutcomeEmpty: "No outcome statement recorded yet.",
   goalCheckpointsTitle: "Verifiable checkpoints",
   goalCheckpointCount: "{verified}/{total} verified",
-  checkpointKindManual: "Host check",
+  checkpointKindManual: "Manual check",
   checkpointKindWorkItem: "Work Item",
   checkpointKindEvidence: "Local proof",
   checkpointVerify: "Verify",
@@ -219,12 +235,17 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalLinkedWorkEmpty:
     "No Work Items spawned yet. Spawn one directly from a checkpoint or below to put Another Me to work.",
   goalSpawnWorkButton: "Spawn Work Item for Goal",
+  goalSpawnWorkTitle: "Advance goal: {title}",
   goalSpawnSuccess: "Spawned and linked Work Item",
   goalSteerTitle: "Steer Another Me",
   goalSteerPlaceholder:
     "Send a priority shift, constraint, or check-in prompt for this Goal…",
   goalSteerButton: "Send steer",
   goalSteerSent: "Steering directive sent to Another Me",
+  goalSteerPromptHeader: "[Goal steer · {title} · rev #{revision}]",
+  goalSteerPromptOutcome: "Outcome: {outcome}",
+  goalSteerPromptWritePolicy: "Write policy guardrail: {policy}",
+  goalSteerPromptDirective: "Directive: {directive}",
   goalBornFromIdea: "Promoted from Ideas",
   goalTargetDateLabel: "Target {date}",
   goalStatusPause: "Pause",
@@ -232,6 +253,9 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalStatusAchieve: "Mark achieved",
   goalStatusArchive: "Archive",
   goalDeleteConfirm: "Delete Goal",
+  goalDeleteDescription:
+    "Permanently delete “{title}”? Its acceptance criteria and checkpoint history will be removed.",
+  goalDeleteFailed: "Could not delete Goal.",
   goalsEmptyTitle: "No goals in this view",
   goalsEmptyBody:
     "Start from a local-first Goal template or promote a spark from Ideas to build your autonomous command deck.",
@@ -241,16 +265,22 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalModalTemplatesLabel: "Local-first starter templates",
   templateResearchTitle: "Weekly Local Research & Wiki Synthesis",
   templateResearchOutcome:
-    "Every Sunday night, synthesize local readings, meetings, and Pocket Notes into structured Personal Wiki pages with zero cloud token spend.",
+    "Every Sunday night, synthesize local readings, meetings, and Pocket Notes into structured Personal Wiki pages — privately on your device.",
+  templateResearchCheckpoints:
+    "Audit local Wiki & Pocket Notes sources\nGenerate first local Sunday digest\nVerify 3 consecutive weekly editions",
   templateFollowupTitle: "Zero-Drop Client & Team Follow-ups",
   templateFollowupOutcome:
     "Detect unanswered commitments over 48 hours, stage polite drafts locally, and never send externally without explicit tap-to-approve.",
+  templateFollowupCheckpoints:
+    "Identify open commitments older than 48h\nDraft local reply templates awaiting approval\nVerify zero dropped replies for 2 weeks",
   templateDeepWorkTitle: "Protected Deep-Work & Shipping Cadence",
   templateDeepWorkOutcome:
     "Protect two uninterrupted morning build blocks daily, defer routine updates to Midday Moments, and close 3 scoped Work Items per week.",
+  templateDeepWorkCheckpoints:
+    "Configure quiet-hours rule in Proactive Rules\nProtect 10 morning deep-work blocks\nShip 3 linked Work Items with proof",
   fieldTitleLabel: "Goal title",
   fieldTitlePlaceholder:
-    "e.g. Ship LingerX v0.4 local pulse with zero regressions",
+    "e.g. Publish Q2 product launch brief and customer FAQ",
   fieldOutcomeLabel: "Outcome & definition of done",
   fieldOutcomePlaceholder:
     "Describe the measurable end state Another Me should work toward…",
@@ -263,9 +293,9 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   fieldBudgetCapLabel: "Budget / action limit",
   fieldBudgetCapPlaceholder: "e.g. Never spend over $25 without asking",
   fieldQuietHoursLabel: "Quiet hours",
-  fieldLockContractLabel: "Seal as Host-Locked Contract immediately",
+  fieldLockContractLabel: "Lock acceptance criteria immediately",
   createGoalSubmit: "Create Goal brief",
   goalSaveFailed: "Could not update Goal.",
   goalContractLockedError:
-    "This contract is host-locked. Unlock it first to edit acceptance criteria.",
+    "Acceptance criteria are locked. Unlock them first to make edits.",
 });

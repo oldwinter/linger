@@ -32,6 +32,10 @@ import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
+import {
+  secondarySidebarCollapsedKey,
+  writeSecondarySidebarCollapsed,
+} from "@/components/ui/use-sidebar-width";
 import { ModelArenaForgePage } from "@/features/model-arena-forge/model-arena-forge-page";
 import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
 
@@ -194,6 +198,9 @@ describe("Settings surfaces", () => {
     const settingsNav = screen.getByRole("complementary", {
       name: "Settings navigation",
     });
+    expect(
+      within(settingsNav).getByText("Account & Workspace"),
+    ).toBeInTheDocument();
     expect(within(settingsNav).getByText("Devices")).toBeInTheDocument();
     expect(within(settingsNav).getByText("AI & Voice")).toBeInTheDocument();
     expect(
@@ -206,11 +213,10 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
+      "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/services",
-      "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/about",
     ]);
     expect(
@@ -448,11 +454,10 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
+      "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
-      "/t/tenant-northstar/settings/services",
-      "/t/tenant-northstar/settings/system",
       "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {
@@ -473,7 +478,8 @@ describe("Settings surfaces", () => {
         "flex-row",
         "items-center",
         "border-b",
-        "md:w-[228px]",
+        "bg-app-surface",
+        "md:w-(--sidebar-width)",
         "md:flex-col",
         "md:items-stretch",
         "md:border-r",
@@ -493,7 +499,8 @@ describe("Settings surfaces", () => {
         "md:overflow-x-visible",
         "md:overflow-y-auto",
         "md:scroll-px-0",
-        "md:pb-0",
+        "md:scroll-pb-6",
+        "md:pb-4",
       );
       expect(nav).not.toHaveClass("flex-wrap");
 
@@ -698,34 +705,84 @@ describe("Browser preferences", () => {
     ).toBeEnabled();
   });
 
-  it("lists Models, Voice, Services and System under AI & Voice and opens Services at its own address", async () => {
+  it("groups Computers, Phones, and System under Devices and Models, Background models, and Voice under AI & Voice", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
     const settingsNav = await screen.findByRole("complementary", {
       name: "Settings navigation",
     });
+    const accountWorkspace = within(settingsNav).getByText(
+      "Account & Workspace",
+    ).parentElement!;
+    expect(
+      within(accountWorkspace)
+        .getAllByRole("link")
+        .map((link) => link.textContent),
+    ).toEqual(["General", "My Rules", "Shortcuts"]);
+
+    const devices = within(settingsNav).getByText("Devices").parentElement!;
+    expect(
+      within(devices)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("href")),
+    ).toEqual([
+      "/t/tenant-northstar/settings/computers",
+      "/t/tenant-northstar/settings/phones",
+      "/t/tenant-northstar/settings/system",
+    ]);
+
     const aiAndVoice =
       within(settingsNav).getByText("AI & Voice").parentElement!;
     expect(
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Background models", "Voice", "Services", "System"]);
-    const services = within(aiAndVoice).getByRole("link", { name: "Services" });
-    expect(services).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/settings/services",
-    );
-
-    fireEvent.click(services);
+    ).toEqual(["Models", "Background models", "Voice"]);
     expect(
-      await screen.findByRole("heading", { level: 1, name: "Services" }),
-    ).toBeVisible();
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/settings/services",
-    );
-    expect(services).toHaveAttribute("aria-current", "page");
+      within(settingsNav).queryByRole("link", { name: "Services" }),
+    ).toBeNull();
+  });
+
+  it("supports resizing and collapsing the Settings sidebar in sync with shared secondary sidebar state", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const aside = await screen.findByRole("complementary", {
+      name: "Settings navigation",
+    });
+    const handle = screen.getByRole("separator", {
+      name: "Resize Settings navigation",
+    });
+    expect(aside.style.getPropertyValue("--sidebar-width")).toBe("240px");
+    fireEvent.keyDown(handle, { key: "ArrowRight", shiftKey: true });
+    expect(aside.style.getPropertyValue("--sidebar-width")).toBe("272px");
+    expect(
+      window.localStorage.getItem(
+        "linger:chat-navigation-width:tenant-northstar",
+      ),
+    ).toBe("272");
+
+    // Collapsing via shared state applies md:hidden (keeping mobile nav) and hides the resize handle.
+    act(() => {
+      writeSecondarySidebarCollapsed("tenant-northstar", "settings", true);
+    });
+    expect(aside).toHaveClass("md:hidden");
+    expect(
+      screen.queryByRole("separator", { name: "Resize Settings navigation" }),
+    ).toBeNull();
+    expect(
+      window.localStorage.getItem(
+        secondarySidebarCollapsedKey("tenant-northstar", "settings"),
+      ),
+    ).toBe("1");
+
+    // Cmd+\ toggles back open when standalone (outside RoomShell).
+    fireEvent.keyDown(window, { key: "\\", metaKey: true });
+    expect(aside).not.toHaveClass("md:hidden");
+    expect(
+      screen.getByRole("separator", { name: "Resize Settings navigation" }),
+    ).toBeInTheDocument();
   });
 
   it("shows the Services heading above the service API keys list", async () => {
@@ -843,16 +900,19 @@ describe("Account API keys", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("links Account settings directly to Settings › Models for BYOK provider keys", async () => {
+  it("omits the redundant BYOK redirect card on Settings › General", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime, "/t/tenant-northstar/settings/general");
 
-    const byokCard = await screen.findByRole("region", {
-      name: "Model provider API keys (BYOK)",
-    });
     expect(
-      within(byokCard).getByRole("link", { name: "Open Models settings" }),
-    ).toHaveAttribute("href", "/t/tenant-northstar/settings/models?tab=byok");
+      await screen.findByRole("heading", { level: 1, name: "General" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Model provider API keys (BYOK)" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("link", { name: "Open Models settings" }),
+    ).toBeNull();
   });
 
   it("hides experimental Local AI Lab tabs by default, reveals them on toggle, and auto-expands on a direct lab route", async () => {
@@ -872,15 +932,30 @@ describe("Account API keys", () => {
     const toggle = within(nav).getByRole("button", {
       name: /Local AI Lab/i,
     });
+    expect(toggle).not.toHaveClass("uppercase");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(
-      within(nav).getByRole("link", { name: "Privacy & Router" }),
-    ).toBeVisible();
-    expect(
-      within(nav).getByRole("link", { name: "Arena & LoRA Forge" }),
-    ).toBeVisible();
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      fireEvent.click(toggle);
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      expect(
+        within(nav).getByRole("link", { name: "Privacy & Router" }),
+      ).toBeVisible();
+      expect(
+        within(nav).getByRole("link", { name: "Arena & LoRA Forge" }),
+      ).toBeVisible();
+      expect(
+        within(nav).getByText(
+          "Also enables experimental local tools such as Live Meeting Coach in Briefing.",
+        ),
+      ).toBeInTheDocument();
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "nearest",
+        inline: "nearest",
+      });
+    } finally {
+      scrollIntoView.mockRestore();
+    }
     unmount();
 
     // Direct navigation to a Local AI Lab route auto-expands even when cleared.
@@ -929,6 +1004,55 @@ describe("Account API keys", () => {
     expect(arenaMains).toHaveLength(1);
     expect(arenaMains[0]?.querySelector("main")).toBeNull();
     arenaView.unmount();
+  });
+
+  it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Appearance radiogroup", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const group = await screen.findByRole("radiogroup", { name: "Appearance" });
+    const systemRadio = within(group).getByRole("radio", { name: "System" });
+    const lightRadio = within(group).getByRole("radio", { name: "Light" });
+    const darkRadio = within(group).getByRole("radio", { name: "Dark" });
+
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveAttribute("tabindex", "0");
+    expect(lightRadio).toHaveAttribute("aria-checked", "false");
+    expect(lightRadio).toHaveAttribute("tabindex", "-1");
+    expect(darkRadio).toHaveAttribute("aria-checked", "false");
+    expect(darkRadio).toHaveAttribute("tabindex", "-1");
+
+    systemRadio.focus();
+    fireEvent.keyDown(systemRadio, { key: "ArrowRight" });
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
+    expect(lightRadio).toHaveAttribute("tabindex", "0");
+    expect(systemRadio).toHaveAttribute("tabindex", "-1");
+    expect(lightRadio).toHaveFocus();
+
+    fireEvent.keyDown(lightRadio, { key: "ArrowDown" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveAttribute("tabindex", "0");
+    expect(darkRadio).toHaveFocus();
+
+    fireEvent.keyDown(darkRadio, { key: "ArrowRight" });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveFocus();
+
+    fireEvent.keyDown(systemRadio, { key: "ArrowUp" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveFocus();
+
+    fireEvent.keyDown(darkRadio, { key: "ArrowLeft" });
+    expect(lightRadio).toHaveAttribute("aria-checked", "true");
+    expect(lightRadio).toHaveFocus();
+
+    fireEvent.keyDown(lightRadio, { key: "Home" });
+    expect(systemRadio).toHaveAttribute("aria-checked", "true");
+    expect(systemRadio).toHaveFocus();
+
+    fireEvent.keyDown(systemRadio, { key: "End" });
+    expect(darkRadio).toHaveAttribute("aria-checked", "true");
+    expect(darkRadio).toHaveFocus();
   });
 });
 

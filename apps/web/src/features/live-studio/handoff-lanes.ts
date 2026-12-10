@@ -10,8 +10,8 @@ import type {
  * without introducing arbitrary hex utilities into `.tsx` files.
  */
 export const CINEMA_PALETTE = {
-  // Frame shell
-  shellBg: "#1B1E28",
+  // Frame shell (Town warm obsidian)
+  shellBg: "#1B1B18",
   shellBorder: "rgba(245, 184, 76, 0.2)",
 
   // Sky & atmosphere (23:00 -> 06:30)
@@ -50,15 +50,15 @@ export const CINEMA_PALETTE = {
   deskBevel: "#6A584A",
   deskExtrusion: "#342A23",
   deskLeg: "#1B1613",
-  monitorBody: "#161922",
-  monitorBezel: "#2A3040",
+  monitorBody: "#11110F",
+  monitorBezel: "#23231F",
 
-  // Frosted dark glass cards (AA/AAA: 15.8:1 & 10.6:1)
-  cardBg: "#181B26",
-  cardBgAlpha: "rgba(24, 27, 38, 0.92)",
+  // Frosted warm obsidian cards (AA/AAA: 15.8:1 & 10.6:1)
+  cardBg: "#1B1B18",
+  cardBgAlpha: "rgba(27, 27, 24, 0.92)",
   cardBorder: "rgba(248, 245, 238, 0.16)",
   textPrimary: "#F8F5EE",
-  textSecondary: "#C5CBD9",
+  textSecondary: "#C5C4BC",
 
   // Warm dawn ivory accent card tokens (AA/AAA: 17.4:1 / 7.6:1 / 5.5:1)
   ivoryBg: "#FFFDF8",
@@ -66,14 +66,14 @@ export const CINEMA_PALETTE = {
   ivorySecondary: "#57524A",
   ivoryAmber: "#9A5800",
 
-  // 7-State Accents (AA/AAA on #181B26)
+  // 7-State Accents (AA/AAA on #1B1B18)
   stateWorking: "#5BB8FF",
   stateLookAround: "#5BB8FF",
   stateNeedsYou: "#F5B84C",
   stateError: "#FF7B6B",
   stateWaitingQuota: "#F5B84C",
   stateDone: "#6EE08E",
-  stateIdle: "#9CA4B8",
+  stateIdle: "#A3A29A",
 
   // Handoff lanes & props
   protocolCopper: "#C68B59",

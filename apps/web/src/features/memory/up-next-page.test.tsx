@@ -76,6 +76,9 @@ describe("Up next", () => {
     );
 
     expect(await screen.findByText("01:41:02")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
     expect(screen.getByRole("status")).toHaveTextContent(
       "It starts in 1 hour 42 minutes.",
     );
@@ -123,6 +126,9 @@ describe("Up next", () => {
     failed = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("01:41:02")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library");
   });
 
   it("reads upcoming calendar events from briefing-context even when there are no recorded meetings", async () => {

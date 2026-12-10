@@ -5,6 +5,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -515,23 +516,25 @@ export function GoogleDirectOAuthSection({
                 >
                   {t(m.authModeLabel)}
                 </label>
-                <select
-                  className="mt-1 h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-auto"
+                <Select
+                  aria-label={t(m.authModeLabel)}
+                  className="mt-1 min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent sm:w-auto"
                   id={authModeSelectId}
-                  onChange={(event) =>
+                  onValueChange={(next) =>
                     updateDraft({
-                      authMode: event.target.value as GoogleAuthMode,
+                      authMode: next as GoogleAuthMode,
                     })
                   }
                   value={currentForm.authMode}
+                  variant="field"
                 >
-                  <option value="direct_oauth">
+                  <SelectItem value="direct_oauth">
                     {t(m.authModeOptionDirect)}
-                  </option>
-                  <option value="composio">
+                  </SelectItem>
+                  <SelectItem value="composio">
                     {t(m.authModeOptionComposio)}
-                  </option>
-                </select>
+                  </SelectItem>
+                </Select>
               </div>
 
               <fieldset>

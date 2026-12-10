@@ -70,7 +70,8 @@ export function useComposerSend({
   voice: { voiceMaterials, voiceMode },
   voiceModeTarget,
 }: ComposerSendInput) {
-  async function send() {
+  async function send(overrideDeliveryMode?: TeamHubMessageDeliveryMode) {
+    const effectiveDeliveryMode = overrideDeliveryMode ?? deliveryMode;
     const normalized = body.trim();
 
     if (normalized.length > TEAMHUB_MESSAGE_MAX_LENGTH) {
@@ -128,7 +129,9 @@ export function useComposerSend({
         ...(committedDocumentContexts.length
           ? { documentContexts: committedDocumentContexts }
           : {}),
-        ...(deliveryMode ? { deliveryMode } : {}),
+        ...(effectiveDeliveryMode
+          ? { deliveryMode: effectiveDeliveryMode }
+          : {}),
         body: normalized,
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
@@ -173,7 +176,7 @@ export function useComposerSend({
       selectedMentionsRef.current = [];
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
-      onDidSend?.(deliveryMode);
+      onDidSend?.(effectiveDeliveryMode);
     } catch (error) {
       setDocumentContexts(committedDocumentContexts);
       selectedMentionsRef.current = mentions;

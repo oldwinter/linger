@@ -46,15 +46,6 @@ export function LibraryLayout() {
   // A tree opened over a phone-width page belongs to that page.
   const [treeOpenAt, setTreeOpenAt] = useState<string | null>(null);
   const treeOpen = treeOpenAt === location.pathname;
-  const treeContext = useMemo(
-    () => ({
-      hasList,
-      open: treeOpen,
-      setOpen: (open: boolean, pathname = location.pathname) =>
-        setTreeOpenAt(open ? pathname : null),
-    }),
-    [hasList, location.pathname, treeOpen],
-  );
   const tree = useQuery({
     queryFn: () =>
       teamHubData(
@@ -80,7 +71,18 @@ export function LibraryLayout() {
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const [desktopSidebarCollapsed, setDesktopSidebarCollapsed] =
     useSecondarySidebarCollapsed(tenantId, isWikiSidebar ? "wiki" : "library");
-  const sidebarVisible = hasList && (!desktopSidebarCollapsed || treeOpen);
+  const desktopSidebarVisible = hasList && !desktopSidebarCollapsed;
+  const sidebarVisible = desktopSidebarVisible || (hasList && treeOpen);
+  const treeContext = useMemo(
+    () => ({
+      desktopSidebarVisible,
+      hasList,
+      open: treeOpen,
+      setOpen: (open: boolean, pathname = location.pathname) =>
+        setTreeOpenAt(open ? pathname : null),
+    }),
+    [desktopSidebarVisible, hasList, location.pathname, treeOpen],
+  );
 
   useEffect(() => {
     if (!hasList || hasUnifiedToggle) return;

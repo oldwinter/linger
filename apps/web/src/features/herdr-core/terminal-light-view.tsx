@@ -16,6 +16,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
@@ -276,18 +277,19 @@ export function TerminalLightView({
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
-          <select
+          <Select
             aria-label={t(m.transcriptTitle)}
-            className="h-7 rounded-lg border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onChange={(event) => setLines(Number(event.target.value))}
-            value={lines}
+            className="min-h-0 h-7 shrink-0 rounded-lg border border-input px-2 py-0 text-xs hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+            onValueChange={(next) => setLines(Number(next))}
+            value={String(lines)}
+            variant="field"
           >
             {[60, 120, 300].map((count) => (
-              <option key={count} value={count}>
+              <SelectItem key={count} value={String(count)}>
                 {t(m.linesLabel, { count })}
-              </option>
+              </SelectItem>
             ))}
-          </select>
+          </Select>
 
           <button
             aria-pressed={autoRefresh}

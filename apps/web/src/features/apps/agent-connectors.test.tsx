@@ -139,7 +139,10 @@ describe("Agent sidebar connectors", () => {
     });
     expect(policy).toHaveValue("auto");
     readAccess.mockResolvedValue({ agents: [updated] });
-    fireEvent.change(policy, { target: { value: "always_allow" } });
+    fireEvent.click(policy);
+    fireEvent.click(
+      await screen.findByRole("option", { name: "Always allow writes" }),
+    );
     await waitFor(() => expect(policy).toHaveValue("always_allow"));
     expect(update).toHaveBeenCalledWith(
       "external-connection-gmail",

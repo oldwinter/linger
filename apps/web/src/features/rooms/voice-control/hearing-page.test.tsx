@@ -87,6 +87,13 @@ describe("Right now", () => {
     expect(await screen.findByText("The budget is set")).toHaveClass(
       "text-2xl",
     );
+    const backLink = screen.getByRole("link", { name: "Back to messages" });
+    expect(backLink).toHaveAttribute("href", "/t/tenant-northstar/rooms");
+    expect(
+      backLink.compareDocumentPosition(
+        screen.getByRole("heading", { level: 1, name: "Right now" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(screen.getByText("and the date")).toBeVisible();
     expect(
       screen.getByRole("list", { name: "Earlier in this recording" }),

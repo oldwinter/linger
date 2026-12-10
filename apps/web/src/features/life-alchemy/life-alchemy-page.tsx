@@ -1,10 +1,21 @@
-import { ArrowLeft01Icon, ArrowRight01Icon } from "@hugeicons/core-free-icons";
+import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
+  SidebarLeftIcon,
+} from "@hugeicons/core-free-icons";
 import { Suspense, lazy, useEffect, useId, useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useLocation, useParams } from "react-router";
 
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
-import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
+import { SubpageHeader } from "@/components/ui/subpage-header";
+import { libraryMessages } from "@/features/library/library.messages";
+import { librarySubpagesMessages } from "@/features/library/library-subpages.messages";
+import {
+  WORKSPACE_TREE_ID,
+  useWorkspaceTree,
+} from "@/features/library/workspace-tree";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
@@ -91,6 +102,8 @@ function writeMutedExperimentId(tenantId: string, experimentId: string | null) {
 export function LifeAlchemyPage() {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const location = useLocation();
+  const workspaceTree = useWorkspaceTree();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const monthInputId = useId();
 
@@ -224,241 +237,273 @@ export function LifeAlchemyPage() {
   }
 
   const data = overview.data;
+  const isLibraryRoute =
+    location.pathname.includes("/library/") &&
+    !location.pathname.includes("/library/wiki/");
+  const encodedTenantId = encodeURIComponent(tenantId);
+  const backTo = isLibraryRoute
+    ? `/t/${encodedTenantId}/library`
+    : `/t/${encodedTenantId}/wiki`;
+  const backLabel = isLibraryRoute
+    ? t(libraryMessages.backToLibrary)
+    : t(m.backToWiki);
   const selectedMonthIndex = selectableMonths.indexOf(selectedMonth);
   const canStepOlder =
     selectedMonthIndex >= 0 && selectedMonthIndex < selectableMonths.length - 1;
   const canStepNewer = selectedMonthIndex > 0;
 
   return (
-    <LibrarySubpageShell
-      backLabel={t(m.backToWiki)}
-      backTo={`/t/${encodeURIComponent(tenantId)}/library/wiki?tab=wiki`}
-      subtitle={t(m.pageSubtitle)}
-      title={t(m.pageTitle)}
-    >
-      <div className="life-alchemy-page">
-        <div className="life-alchemy-toolbar">
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="sr-only" htmlFor={monthInputId}>
-              {t(m.monthInputLabel)}
-            </label>
-            <div className="inline-flex items-center gap-1">
-              <button
-                aria-label={t(m.previousMonth)}
-                className="life-alchemy-btn life-alchemy-btn--ghost px-2"
-                disabled={!canStepOlder || generateTicket.isPending}
-                onClick={() => {
-                  const older = selectableMonths[selectedMonthIndex + 1];
-                  if (older) setSelectedMonth(older);
-                }}
-                type="button"
+    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
+        <SubpageHeader
+          backLabel={backLabel}
+          backTo={backTo}
+          className="border-b border-border/60 pb-5"
+          description={t(m.pageSubtitle)}
+          leading={
+            workspaceTree.hasList ? (
+              <Button
+                aria-controls={WORKSPACE_TREE_ID}
+                aria-expanded={workspaceTree.open}
+                aria-label={t(librarySubpagesMessages.openLibraryPages)}
+                className="sm:hidden"
+                onClick={() => workspaceTree.setOpen(true)}
+                size="icon"
+                title={t(librarySubpagesMessages.libraryPagesTitle)}
+                tone="ghost"
               >
-                <Icon icon={ArrowLeft01Icon} size={14} />
-              </button>
-              <Select
-                aria-label={t(m.monthInputLabel)}
-                className="h-9 min-w-36 text-xs tabular-nums"
-                disabled={generateTicket.isPending}
-                id={monthInputId}
-                onValueChange={setSelectedMonth}
-                value={selectedMonth}
-              >
-                {selectableMonths.map((month) => (
-                  <SelectItem key={month} value={month}>
-                    {formatMonthLabel(month, locale)}
-                  </SelectItem>
-                ))}
-              </Select>
-              <button
-                aria-label={t(m.nextMonth)}
-                className="life-alchemy-btn life-alchemy-btn--ghost px-2"
-                disabled={!canStepNewer || generateTicket.isPending}
-                onClick={() => {
-                  const newer = selectableMonths[selectedMonthIndex - 1];
-                  if (newer) setSelectedMonth(newer);
-                }}
-                type="button"
-              >
-                <Icon icon={ArrowRight01Icon} size={14} />
-              </button>
-            </div>
-            <button
-              className="life-alchemy-btn life-alchemy-btn--primary"
-              disabled={generateTicket.isPending}
-              onClick={() => void handleGenerateMonth()}
-              type="button"
-            >
-              {generateTicket.isPending ? t(m.stampingMonth) : t(m.stampMonth)}
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              aria-pressed={redact}
-              className={`life-alchemy-btn ${redact ? "life-alchemy-btn--ghost" : "life-alchemy-btn--warn"}`}
-              data-testid="life-alchemy-redact-toggle"
-              onClick={handleRedactionToggleClick}
-              type="button"
-            >
-              {redact ? t(m.redactedOnLabel) : t(m.redactedOffLabel)}
-            </button>
-          </div>
-        </div>
-
-        {confirmingUnredact ? (
-          <div
-            aria-live="polite"
-            className="life-alchemy-confirm-strip"
-            data-testid="life-alchemy-unredact-confirm"
-            role="region"
-          >
-            <div className="min-w-0 flex-1">
-              <p className="life-alchemy-confirm-title">
-                {t(m.unredactPromptTitle)}
-              </p>
-              <p className="life-alchemy-meta-note mt-1">
-                {t(m.unredactPromptBody)}
-              </p>
-            </div>
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <button
-                className="life-alchemy-btn life-alchemy-btn--ghost"
-                onClick={() => setConfirmingUnredact(false)}
-                type="button"
-              >
-                {t(m.unredactCancel)}
-              </button>
+                <Icon icon={SidebarLeftIcon} size={16} />
+              </Button>
+            ) : undefined
+          }
+          title={t(m.pageTitle)}
+        />
+        <div className="life-alchemy-page">
+          <div className="life-alchemy-toolbar">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="sr-only" htmlFor={monthInputId}>
+                {t(m.monthInputLabel)}
+              </label>
+              <div className="inline-flex items-center gap-1">
+                <button
+                  aria-label={t(m.previousMonth)}
+                  className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                  disabled={!canStepOlder || generateTicket.isPending}
+                  onClick={() => {
+                    const older = selectableMonths[selectedMonthIndex + 1];
+                    if (older) setSelectedMonth(older);
+                  }}
+                  type="button"
+                >
+                  <Icon icon={ArrowLeft01Icon} size={14} />
+                </button>
+                <Select
+                  aria-label={t(m.monthInputLabel)}
+                  className="h-9 min-w-36 text-xs tabular-nums"
+                  disabled={generateTicket.isPending}
+                  id={monthInputId}
+                  onValueChange={setSelectedMonth}
+                  value={selectedMonth}
+                >
+                  {selectableMonths.map((month) => (
+                    <SelectItem key={month} value={month}>
+                      {formatMonthLabel(month, locale)}
+                    </SelectItem>
+                  ))}
+                </Select>
+                <button
+                  aria-label={t(m.nextMonth)}
+                  className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                  disabled={!canStepNewer || generateTicket.isPending}
+                  onClick={() => {
+                    const newer = selectableMonths[selectedMonthIndex - 1];
+                    if (newer) setSelectedMonth(newer);
+                  }}
+                  type="button"
+                >
+                  <Icon icon={ArrowRight01Icon} size={14} />
+                </button>
+              </div>
               <button
                 className="life-alchemy-btn life-alchemy-btn--primary"
-                onClick={handleConfirmUnredact}
+                disabled={generateTicket.isPending}
+                onClick={() => void handleGenerateMonth()}
                 type="button"
               >
-                {t(m.unredactConfirm)}
+                {generateTicket.isPending
+                  ? t(m.stampingMonth)
+                  : t(m.stampMonth)}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                aria-pressed={redact}
+                className={`life-alchemy-btn ${redact ? "life-alchemy-btn--ghost" : "life-alchemy-btn--warn"}`}
+                data-testid="life-alchemy-redact-toggle"
+                onClick={handleRedactionToggleClick}
+                type="button"
+              >
+                {redact ? t(m.redactedOnLabel) : t(m.redactedOffLabel)}
               </button>
             </div>
           </div>
-        ) : null}
 
-        {notice ? (
-          <p
-            className={
-              notice.isError
-                ? "life-alchemy-inline-error"
-                : "life-alchemy-inline-status"
-            }
-            role={notice.isError ? "alert" : "status"}
-          >
-            {notice.text}
-          </p>
-        ) : null}
-
-        {overview.isPending && !data ? (
-          <p className="life-alchemy-meta-note py-6" role="status">
-            {t(m.loadingOverview)}
-          </p>
-        ) : overview.isError && !data ? (
-          <div className="life-alchemy-undercurrent life-alchemy-undercurrent--quiet">
-            <p className="life-alchemy-inline-error" role="alert">
-              {t(m.overviewUnavailable)}
-            </p>
-            <button
-              className="life-alchemy-btn life-alchemy-btn--ghost mt-3"
-              onClick={() => void overview.refetch()}
-              type="button"
+          {confirmingUnredact ? (
+            <div
+              aria-live="polite"
+              className="life-alchemy-confirm-strip"
+              data-testid="life-alchemy-unredact-confirm"
+              role="region"
             >
-              {t(m.retryAction)}
-            </button>
-          </div>
-        ) : data ? (
-          <>
-            {data.slow_flashback ? (
-              <SlowFlashbackBanner
-                flashback={data.slow_flashback}
-                isPending={flashbackAction.isPending}
-                onSaveToPocket={() => void handleFlashbackAction("save_note")}
-                onSkip={() => void handleFlashbackAction("skip")}
-                tenantId={tenantId}
-              />
-            ) : null}
-
-            {data.sample_preview ? (
-              <div
-                className="life-alchemy-sample-note"
-                data-testid="life-alchemy-sample-banner"
-              >
-                <span className="life-alchemy-pill life-alchemy-pill--accent">
-                  {t(m.sampleBannerTitle)}
-                </span>
-                <p className="life-alchemy-meta-note min-w-0 flex-1">
-                  {t(m.sampleBannerBody)}
+              <div className="min-w-0 flex-1">
+                <p className="life-alchemy-confirm-title">
+                  {t(m.unredactPromptTitle)}
+                </p>
+                <p className="life-alchemy-meta-note mt-1">
+                  {t(m.unredactPromptBody)}
                 </p>
               </div>
-            ) : null}
-
-            <section aria-label={t(m.wallHeading)}>
-              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="life-alchemy-wall-heading">
-                  {t(m.wallHeading)}
-                </h2>
-                <span className="life-alchemy-meta-note tabular-nums">
-                  {data.sample_preview
-                    ? t(m.wallSummarySample)
-                    : t(m.wallSummary, {
-                        count: Array.isArray(data.tickets)
-                          ? data.tickets.length
-                          : 0,
-                      })}
-                </span>
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  className="life-alchemy-btn life-alchemy-btn--ghost"
+                  onClick={() => setConfirmingUnredact(false)}
+                  type="button"
+                >
+                  {t(m.unredactCancel)}
+                </button>
+                <button
+                  className="life-alchemy-btn life-alchemy-btn--primary"
+                  onClick={handleConfirmUnredact}
+                  type="button"
+                >
+                  {t(m.unredactConfirm)}
+                </button>
               </div>
+            </div>
+          ) : null}
 
-              <div
-                className={`life-alchemy-wall-grid ${(Array.isArray(data.tickets) ? data.tickets.length : 0) === 1 ? "is-single" : ""}`}
-              >
-                {(Array.isArray(data.tickets) ? data.tickets : []).map(
-                  (ticket) => (
-                    <TicketStubCard
-                      isSaving={savingTicketId === ticket.id}
-                      key={ticket.id}
-                      onSaveAnnotation={handleSaveTicketAnnotation}
-                      onStatusNotice={showNotice}
-                      ticket={ticket}
-                    />
-                  ),
-                )}
-              </div>
-            </section>
-
-            {data.undercurrent ? (
-              <UndercurrentCard
-                isPending={undercurrentAction.isPending}
-                onAction={(experimentId, action) =>
-                  void handleUndercurrentAction(experimentId, action)
-                }
-                restoreExperimentId={
-                  data.undercurrent.experiment?.id ??
-                  mutedExperimentId ??
-                  undefined
-                }
-                summary={data.undercurrent}
-              />
-            ) : null}
-          </>
-        ) : null}
-
-        <Suspense
-          fallback={
-            <p className="life-alchemy-meta-note py-4" role="status">
-              {t(m.sundayZineLoading)}
+          {notice ? (
+            <p
+              className={
+                notice.isError
+                  ? "life-alchemy-inline-error"
+                  : "life-alchemy-inline-status"
+              }
+              role={notice.isError ? "alert" : "status"}
+            >
+              {notice.text}
             </p>
-          }
-        >
-          <LazySundayZineSection
-            referenceDay={data?.reference_day}
-            tenantId={tenantId}
-            tickets={Array.isArray(data?.tickets) ? data.tickets : []}
-          />
-        </Suspense>
+          ) : null}
+
+          {overview.isPending && !data ? (
+            <p className="life-alchemy-meta-note py-6" role="status">
+              {t(m.loadingOverview)}
+            </p>
+          ) : overview.isError && !data ? (
+            <div className="life-alchemy-undercurrent life-alchemy-undercurrent--quiet">
+              <p className="life-alchemy-inline-error" role="alert">
+                {t(m.overviewUnavailable)}
+              </p>
+              <button
+                className="life-alchemy-btn life-alchemy-btn--ghost mt-3"
+                onClick={() => void overview.refetch()}
+                type="button"
+              >
+                {t(m.retryAction)}
+              </button>
+            </div>
+          ) : data ? (
+            <>
+              {data.slow_flashback ? (
+                <SlowFlashbackBanner
+                  flashback={data.slow_flashback}
+                  isPending={flashbackAction.isPending}
+                  onSaveToPocket={() => void handleFlashbackAction("save_note")}
+                  onSkip={() => void handleFlashbackAction("skip")}
+                  tenantId={tenantId}
+                />
+              ) : null}
+
+              {data.sample_preview ? (
+                <div
+                  className="life-alchemy-sample-note"
+                  data-testid="life-alchemy-sample-banner"
+                >
+                  <span className="life-alchemy-pill life-alchemy-pill--accent">
+                    {t(m.sampleBannerTitle)}
+                  </span>
+                  <p className="life-alchemy-meta-note min-w-0 flex-1">
+                    {t(m.sampleBannerBody)}
+                  </p>
+                </div>
+              ) : null}
+
+              <section aria-label={t(m.wallHeading)}>
+                <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="life-alchemy-wall-heading">
+                    {t(m.wallHeading)}
+                  </h2>
+                  <span className="life-alchemy-meta-note tabular-nums">
+                    {data.sample_preview
+                      ? t(m.wallSummarySample)
+                      : t(m.wallSummary, {
+                          count: Array.isArray(data.tickets)
+                            ? data.tickets.length
+                            : 0,
+                        })}
+                  </span>
+                </div>
+
+                <div
+                  className={`life-alchemy-wall-grid ${(Array.isArray(data.tickets) ? data.tickets.length : 0) === 1 ? "is-single" : ""}`}
+                >
+                  {(Array.isArray(data.tickets) ? data.tickets : []).map(
+                    (ticket) => (
+                      <TicketStubCard
+                        isSaving={savingTicketId === ticket.id}
+                        key={ticket.id}
+                        onSaveAnnotation={handleSaveTicketAnnotation}
+                        onStatusNotice={showNotice}
+                        ticket={ticket}
+                      />
+                    ),
+                  )}
+                </div>
+              </section>
+
+              {data.undercurrent ? (
+                <UndercurrentCard
+                  isPending={undercurrentAction.isPending}
+                  onAction={(experimentId, action) =>
+                    void handleUndercurrentAction(experimentId, action)
+                  }
+                  restoreExperimentId={
+                    data.undercurrent.experiment?.id ??
+                    mutedExperimentId ??
+                    undefined
+                  }
+                  summary={data.undercurrent}
+                />
+              ) : null}
+            </>
+          ) : null}
+
+          <Suspense
+            fallback={
+              <p className="life-alchemy-meta-note py-4" role="status">
+                {t(m.sundayZineLoading)}
+              </p>
+            }
+          >
+            <LazySundayZineSection
+              referenceDay={data?.reference_day}
+              tenantId={tenantId}
+              tickets={Array.isArray(data?.tickets) ? data.tickets : []}
+            />
+          </Suspense>
+        </div>
       </div>
-    </LibrarySubpageShell>
+    </main>
   );
 }

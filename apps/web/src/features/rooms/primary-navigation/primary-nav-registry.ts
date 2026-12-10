@@ -10,18 +10,19 @@
 export const PRIMARY_NAV_ITEM_IDS = [
   "messages",
   "library",
-  "moments",
-  "ideas",
-  "goals",
+  "pulse",
   "wiki",
   "dashboard",
+  "connectors",
   "briefing",
   "studio",
-  "connectors",
   "action-center",
 ] as const;
 
 export type PrimaryNavItemId = (typeof PRIMARY_NAV_ITEM_IDS)[number];
+
+const LEGACY_PULSE_NAV_ITEM_IDS = ["moments", "ideas", "goals"] as const;
+type LegacyPulseNavItemId = (typeof LEGACY_PULSE_NAV_ITEM_IDS)[number];
 
 export type PrimaryNavPlacement = "primary" | "utility" | "hidden";
 
@@ -35,95 +36,77 @@ export interface PrimaryNavItemDefinition {
   readonly lockedVisible: boolean;
 }
 
-export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItemDefinition[] = [
-  {
+const DEFINITION_BY_ID: Readonly<
+  Record<PrimaryNavItemId, PrimaryNavItemDefinition>
+> = {
+  messages: {
     id: "messages",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: true,
   },
-  {
+  library: {
     id: "library",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
   },
-  {
-    id: "moments",
+  pulse: {
+    id: "pulse",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
   },
-  {
-    id: "ideas",
-    kind: "route",
-    defaultPlacement: "primary",
-    lockedVisible: false,
-  },
-  {
-    id: "goals",
-    kind: "route",
-    defaultPlacement: "primary",
-    lockedVisible: false,
-  },
-  {
+  wiki: {
     id: "wiki",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
   },
-  {
+  dashboard: {
     id: "dashboard",
     kind: "route",
     defaultPlacement: "primary",
     lockedVisible: false,
   },
-  {
+  connectors: {
+    id: "connectors",
+    kind: "route",
+    defaultPlacement: "primary",
+    lockedVisible: false,
+  },
+  briefing: {
     id: "briefing",
     kind: "route",
     defaultPlacement: "hidden",
     lockedVisible: false,
   },
-  {
+  studio: {
     id: "studio",
     kind: "route",
     defaultPlacement: "hidden",
     lockedVisible: false,
   },
-  {
-    id: "connectors",
-    kind: "route",
-    defaultPlacement: "hidden",
-    lockedVisible: false,
-  },
-  {
+  "action-center": {
     id: "action-center",
     kind: "drawer",
     defaultPlacement: "utility",
     lockedVisible: false,
   },
-] as const;
-
-const DEFINITION_BY_ID: Readonly<
-  Record<PrimaryNavItemId, PrimaryNavItemDefinition>
-> = {
-  messages: PRIMARY_NAV_ITEMS[0]!,
-  library: PRIMARY_NAV_ITEMS[1]!,
-  moments: PRIMARY_NAV_ITEMS[2]!,
-  ideas: PRIMARY_NAV_ITEMS[3]!,
-  goals: PRIMARY_NAV_ITEMS[4]!,
-  wiki: PRIMARY_NAV_ITEMS[5]!,
-  dashboard: PRIMARY_NAV_ITEMS[6]!,
-  briefing: PRIMARY_NAV_ITEMS[7]!,
-  studio: PRIMARY_NAV_ITEMS[8]!,
-  connectors: PRIMARY_NAV_ITEMS[9]!,
-  "action-center": PRIMARY_NAV_ITEMS[10]!,
 };
 
+export const PRIMARY_NAV_ITEMS: readonly PrimaryNavItemDefinition[] =
+  PRIMARY_NAV_ITEM_IDS.map((id) => DEFINITION_BY_ID[id]);
+
 const VALID_ITEM_ID_SET = new Set<string>(PRIMARY_NAV_ITEM_IDS);
+const LEGACY_PULSE_ITEM_ID_SET = new Set<string>(LEGACY_PULSE_NAV_ITEM_IDS);
 
 export function isPrimaryNavItemId(value: unknown): value is PrimaryNavItemId {
   return typeof value === "string" && VALID_ITEM_ID_SET.has(value);
+}
+
+function isLegacyPulseNavItemId(value: unknown): value is LegacyPulseNavItemId {
+  return typeof value === "string" && LEGACY_PULSE_ITEM_ID_SET.has(value);
 }
 
 export function getPrimaryNavDefinition(
@@ -165,12 +148,43 @@ function uniqueValidIds(raw: unknown): PrimaryNavItemId[] {
   return result;
 }
 
+function uniqueLegacyPulseIds(raw: unknown): LegacyPulseNavItemId[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<LegacyPulseNavItemId>();
+  const result: LegacyPulseNavItemId[] = [];
+  for (const candidate of raw) {
+    if (!isLegacyPulseNavItemId(candidate) || seen.has(candidate)) continue;
+    seen.add(candidate);
+    result.push(candidate);
+  }
+  return result;
+}
+
+function uniqueValidOrderIds(raw: unknown): PrimaryNavItemId[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<PrimaryNavItemId>();
+  const result: PrimaryNavItemId[] = [];
+  for (const candidate of raw) {
+    const mapped: PrimaryNavItemId | null = isPrimaryNavItemId(candidate)
+      ? candidate
+      : isLegacyPulseNavItemId(candidate)
+        ? "pulse"
+        : null;
+    if (!mapped || seen.has(mapped)) continue;
+    seen.add(mapped);
+    result.push(mapped);
+  }
+  return result;
+}
+
 /**
  * Validates and normalizes untrusted stored preferences.
  *
- * Unknown IDs from future releases are dropped safely, and any newly introduced
- * registry items missing from an older saved `order` are appended using their
- * registry default placement.
+ * Unknown IDs from future releases are dropped safely, legacy Personal Pulse
+ * entries (`moments`, `ideas`, `goals`) migrate into the unified `pulse` item
+ * at the first encountered position, and any newly introduced registry items
+ * missing from an older saved `order` are appended using their registry default
+ * placement.
  */
 export function normalizePrimaryNavPreferences(
   raw: unknown,
@@ -184,22 +198,60 @@ export function normalizePrimaryNavPreferences(
     };
   }
 
-  const record = raw as Record<string, unknown>;
-  const savedOrder = uniqueValidIds(record.order);
+  const rawOrder: unknown = Reflect.get(raw, "order");
+  const rawHidden: unknown = Reflect.get(raw, "hiddenIds");
+  const rawUtility: unknown = Reflect.get(raw, "utilityIds");
+
+  const savedOrder = uniqueValidOrderIds(rawOrder);
   const savedOrderSet = new Set<PrimaryNavItemId>(savedOrder);
   const newlyIntroduced = PRIMARY_NAV_ITEM_IDS.filter(
     (id) => !savedOrderSet.has(id),
   );
   const order: PrimaryNavItemId[] = [...savedOrder, ...newlyIntroduced];
 
+  const validHiddenIds = uniqueValidIds(rawHidden);
+  const validUtilityIds = uniqueValidIds(rawUtility);
   const hiddenSet = new Set<PrimaryNavItemId>(
-    uniqueValidIds(record.hiddenIds).filter(
-      (id) => !DEFINITION_BY_ID[id].lockedVisible,
-    ),
+    validHiddenIds.filter((id) => !DEFINITION_BY_ID[id].lockedVisible),
   );
   const utilitySet = new Set<PrimaryNavItemId>(
-    uniqueValidIds(record.utilityIds).filter((id) => !hiddenSet.has(id)),
+    validUtilityIds.filter((id) => !hiddenSet.has(id)),
   );
+
+  // Migrate legacy Moments / Ideas / Goals placement into unified Pulse when
+  // the saved snapshot predates the `"pulse"` item.
+  const hasExplicitPulse =
+    (Array.isArray(rawOrder) && rawOrder.includes("pulse")) ||
+    validHiddenIds.includes("pulse") ||
+    validUtilityIds.includes("pulse");
+  if (!hasExplicitPulse) {
+    const legacyOrderIds = uniqueLegacyPulseIds(rawOrder);
+    const legacyHiddenSet = new Set<LegacyPulseNavItemId>(
+      uniqueLegacyPulseIds(rawHidden),
+    );
+    const legacyUtilitySet = new Set<LegacyPulseNavItemId>(
+      uniqueLegacyPulseIds(rawUtility).filter((id) => !legacyHiddenSet.has(id)),
+    );
+    const allLegacyPulseIds = [
+      ...new Set<LegacyPulseNavItemId>([
+        ...legacyOrderIds,
+        ...legacyHiddenSet,
+        ...legacyUtilitySet,
+      ]),
+    ];
+    if (allLegacyPulseIds.length > 0) {
+      if (allLegacyPulseIds.every((id) => legacyHiddenSet.has(id))) {
+        hiddenSet.add("pulse");
+        utilitySet.delete("pulse");
+      } else if (allLegacyPulseIds.every((id) => legacyUtilitySet.has(id))) {
+        utilitySet.add("pulse");
+        hiddenSet.delete("pulse");
+      } else {
+        hiddenSet.delete("pulse");
+        utilitySet.delete("pulse");
+      }
+    }
+  }
 
   // Newly introduced items that were not present when this snapshot was saved
   // inherit their registry default placement instead of all flooding Main.

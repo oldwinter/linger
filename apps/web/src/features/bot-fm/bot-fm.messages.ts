@@ -8,7 +8,7 @@ export const botFmMessages = defineMessages("botFm", {
   statusOnAir: "On air",
   statusMuted: "Muted",
   statusSuspended: "Audio paused by browser",
-  statusUnsupported: "Web Audio unavailable",
+  statusUnsupported: "Browser audio unavailable",
   statusDjSpeaking: "DJ speaking",
   playButton: "Play Bot FM",
   pauseButton: "Pause Bot FM",
@@ -19,17 +19,17 @@ export const botFmMessages = defineMessages("botFm", {
   tapToEnableAudio: "Tap to enable companion audio",
   controlsHeading: "Bot FM Three-Track Radio",
   controlsSubtitle:
-    "Calm companion audio generated locally with Web Audio so you can hear Agent progress without staring at the screen.",
+    "Calm companion audio synthesized locally so you can hear Agent progress without staring at the screen.",
   masterToggleOn: "Pause Bot FM",
   masterToggleOff: "Start Bot FM",
   track1Title: "Track 1 · Ambient Bed",
   track1Description:
-    "Low-pass filtered pink noise and warm harmonic pad synthesized locally with zero audio downloads.",
+    "Warm ambient soundscape synthesized locally — no audio downloads needed.",
   track1ToggleLabel: "Ambient bed",
   track1VolumeLabel: "Ambient volume",
   track2Title: "Track 2 · Status Earcons",
   track2Description:
-    "Soft 25-30% peak chords that never duck the ambient bed. Preview each Agent state below.",
+    "Gentle chime cues that blend softly over the ambient background. Preview each Agent state below.",
   track2ToggleLabel: "Status earcons",
   earconWorking: "Working",
   earconDone: "Done",
@@ -38,7 +38,7 @@ export const botFmMessages = defineMessages("botFm", {
   previewEarconLabel: "Preview {kind} earcon",
   track3Title: "Track 3 · Local DJ Drops",
   track3Description:
-    "Restrained local voice drops that smoothly duck Track 1 to 35% and ramp back over 500 ms. Enforces a 90-second cooldown except for Needs You.",
+    "Brief local voice updates that gently lower the ambient background while speaking, then fade back in. Stays quiet between updates except for urgent Needs You alerts.",
   djModeLabel: "DJ voice drop mode",
   djModeOff: "Off",
   djModeMilestonesOnly: "Milestones only",

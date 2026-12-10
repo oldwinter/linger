@@ -90,7 +90,7 @@ export function ActorAvatar({
   const t = useT();
   // The fallback stays one value in code, so a nameless Agent keeps the same
   // figure and tint in every language; only the words shown follow it.
-  const displayName = name.trim() || "Unknown Actor";
+  const displayName = name.trim() || "Unknown member";
   const shownName = name.trim() || t(shellExtrasMessages.unknownActor);
   const title = showTitle ? shownName : undefined;
   const label = t(commonMessages.avatar, { name: shownName });

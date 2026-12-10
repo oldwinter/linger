@@ -4,9 +4,103 @@ import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubNeedsYouInbox } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import type { ActionCenterTab } from "../action-center/action-center-summary";
 import { AmbientStatusBar } from "./ambient-status-bar";
+
+function createDecisionInbox(roomId: string): TeamHubNeedsYouInbox {
+  return {
+    counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+    decisions: [
+      {
+        card: {
+          card_type: "personal_notice",
+          decision_id: "dec-1",
+          decision_owner: {
+            display_name: "Jenny Bin",
+            id: "actor-jenny",
+            kind: "human",
+          },
+          intent: "decision_requested",
+          kind: "runtime_permission",
+          requester: {
+            display_name: "Codex",
+            id: "actor-codex",
+            kind: "agent",
+          },
+          status: "pending",
+          title: "Approve setup",
+          version: 1,
+        },
+        created_at: "2026-12-09T09:00:00Z",
+        decision_id: "dec-1",
+        message_id: "msg-1",
+        room_id: roomId,
+        room_kind: "room",
+        room_member_decision_allowed: true,
+        room_name: roomId,
+        snoozed: false,
+      },
+    ],
+    generated_at: "2026-12-09T09:00:00Z",
+    herdr_terminals: [],
+    waiting_work_items: [],
+  };
+}
+
+function renderStatusBarWithSingleDecision({
+  actionCenterHidden,
+  activeRoomId,
+  decisionRoomId,
+  onOpenActionCenter = vi.fn<(tab?: ActionCenterTab) => void>(),
+}: {
+  actionCenterHidden?: boolean;
+  activeRoomId?: string;
+  decisionRoomId: string;
+  onOpenActionCenter?: (tab?: ActionCenterTab) => void;
+}) {
+  const runtime = createTestTeamHubRuntime();
+  const quietRooms = runtime.seed.rooms.map((room) => ({
+    ...room,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+    items: [],
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+    failed_room_ids: [],
+    running_room_ids: [],
+    running_tasks: [],
+  }));
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () =>
+    createDecisionInbox(decisionRoomId),
+  );
+
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter>
+          <AmbientStatusBar
+            actionCenterHidden={actionCenterHidden}
+            activeRoomId={activeRoomId}
+            onOpenActionCenter={onOpenActionCenter}
+            rooms={quietRooms}
+            tenantId="tenant-northstar"
+          />
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  return { onOpenActionCenter };
+}
 
 describe("AmbientStatusBar", () => {
   it("displays online local computer, active model source, and live running activity", async () => {
@@ -171,6 +265,70 @@ describe("AmbientStatusBar", () => {
     expect(activityButton).toHaveTextContent("Idle");
     fireEvent.click(activityButton);
     expect(onOpenActionCenter).toHaveBeenCalledWith("needs-you");
+  });
+
+  it("renders a quiet in-room Town badge without vermilion unread highlight when all pending items belong to activeRoomId", async () => {
+    const { onOpenActionCenter } = renderStatusBarWithSingleDecision({
+      actionCenterHidden: true,
+      activeRoomId: "room-all",
+      decisionRoomId: "room-all",
+    });
+
+    const badge = await screen.findByTestId("status-bar-needs-you");
+    expect(badge).toHaveTextContent("1 needs you");
+    expect(badge).toHaveAttribute("data-urgency", "in-room");
+    expect(badge).toHaveClass("bg-muted", "text-app-muted");
+    expect(badge).not.toHaveClass("bg-(--app-unread)");
+    const dot = badge.querySelector("span[aria-hidden='true']");
+    expect(dot).toHaveClass("bg-app-muted/60");
+
+    fireEvent.click(screen.getByTestId("status-bar-activity"));
+    expect(onOpenActionCenter).toHaveBeenCalledWith("needs-you");
+  });
+
+  it("renders a calm ambient Town badge with warning dot when pending items exist outside activeRoomId and Action Center is visible in the rail", async () => {
+    renderStatusBarWithSingleDecision({
+      actionCenterHidden: false,
+      activeRoomId: "room-product-v0",
+      decisionRoomId: "room-all",
+    });
+
+    const badge = await screen.findByTestId("status-bar-needs-you");
+    expect(badge).toHaveTextContent("1 needs you");
+    expect(badge).toHaveAttribute("data-urgency", "ambient");
+    expect(badge).toHaveClass("bg-muted", "text-app-ink");
+    expect(badge).not.toHaveClass("bg-(--app-unread)");
+    const dot = badge.querySelector("span[aria-hidden='true']");
+    expect(dot).toHaveClass("bg-app-warning");
+  });
+
+  it("elevates to the high-urgency vermilion pill only when external pending items exist and Action Center is hidden in More", async () => {
+    renderStatusBarWithSingleDecision({
+      actionCenterHidden: true,
+      activeRoomId: "room-product-v0",
+      decisionRoomId: "room-all",
+    });
+
+    const badge = await screen.findByTestId("status-bar-needs-you");
+    expect(badge).toHaveTextContent("1 needs you");
+    expect(badge).toHaveAttribute("data-urgency", "high");
+    expect(badge).toHaveClass(
+      "bg-(--app-unread)",
+      "text-(--app-unread-foreground)",
+    );
+    expect(badge.querySelector("span[aria-hidden='true']")).toBeNull();
+  });
+
+  it("keeps the badge ambient by default on non-room pages unless Action Center is hidden in More", async () => {
+    renderStatusBarWithSingleDecision({
+      activeRoomId: undefined,
+      decisionRoomId: "room-all",
+    });
+
+    const badge = await screen.findByTestId("status-bar-needs-you");
+    expect(badge).toHaveTextContent("1 needs you");
+    expect(badge).toHaveAttribute("data-urgency", "ambient");
+    expect(badge).not.toHaveClass("bg-(--app-unread)");
   });
 
   it("surfaces away recap and catch-up reminders on the right side and lets users dismiss the recap", async () => {

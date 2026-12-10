@@ -162,4 +162,153 @@ describe("chat-list-toggle focus bridge and shortcut (#622)", () => {
       ),
     ).toBe(false);
   });
+
+  it("traverses portaled sidebar toggle, Back, and Forward buttons in forward and reverse Tab order while skipping disabled or absent controls", () => {
+    function TopBarGroupFixture({
+      canGoBack = true,
+      canGoForward = true,
+      showToggle = true,
+    }: {
+      canGoBack?: boolean;
+      canGoForward?: boolean;
+      showToggle?: boolean;
+    }) {
+      const anchorRef = useRef<HTMLSpanElement>(null);
+      const toggleRef = useRef<HTMLButtonElement>(null);
+      const backRef = useRef<HTMLButtonElement>(null);
+      const forwardRef = useRef<HTMLButtonElement>(null);
+      useChatListToggleFocusBridge({
+        anchorRef,
+        controlRefs: [toggleRef, backRef, forwardRef],
+        enabled: true,
+        toggleRef,
+      });
+
+      return (
+        <div className="app-shell">
+          <aside className="app-navigation">
+            <nav className="app-primary-navigation">
+              <button type="button">Primary Last</button>
+            </nav>
+            <span
+              aria-hidden="true"
+              className="hidden"
+              data-chat-list-toggle-focus-anchor=""
+              ref={anchorRef}
+            />
+            <div className="secondary-navigation-viewport" data-open="true">
+              <button type="button">Secondary First</button>
+            </div>
+          </aside>
+          <div className="app-work-surface">
+            <button type="button">Surface First</button>
+          </div>
+          <div className="app-shell-top-controls">
+            {showToggle ? (
+              <button
+                data-testid="chat-list-toggle"
+                ref={toggleRef}
+                tabIndex={-1}
+                type="button"
+              >
+                Toggle sidebar
+              </button>
+            ) : null}
+            <button
+              data-testid="nav-history-back"
+              disabled={!canGoBack}
+              ref={backRef}
+              tabIndex={-1}
+              type="button"
+            >
+              Back
+            </button>
+            <button
+              data-testid="nav-history-forward"
+              disabled={!canGoForward}
+              ref={forwardRef}
+              tabIndex={-1}
+              type="button"
+            >
+              Forward
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<TopBarGroupFixture canGoBack canGoForward />);
+    const primaryLast = screen.getByRole("button", { name: "Primary Last" });
+    const secondaryFirst = screen.getByRole("button", {
+      name: "Secondary First",
+    });
+    const toggle = screen.getByTestId("chat-list-toggle");
+    const back = screen.getByTestId("nav-history-back");
+    const forward = screen.getByTestId("nav-history-forward");
+
+    // Forward traversal: Primary Last -> Toggle -> Back -> Forward -> Secondary First.
+    primaryLast.focus();
+    expect(fireEvent.keyDown(primaryLast, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(toggle);
+    expect(fireEvent.keyDown(toggle, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(back);
+    expect(fireEvent.keyDown(back, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(forward);
+    expect(fireEvent.keyDown(forward, { key: "Tab" })).toBe(false);
+    expect(document.activeElement).toBe(secondaryFirst);
+
+    // Reverse traversal: Secondary First -> Forward -> Back -> Toggle -> Primary Last.
+    expect(
+      fireEvent.keyDown(secondaryFirst, { key: "Tab", shiftKey: true }),
+    ).toBe(false);
+    expect(document.activeElement).toBe(forward);
+    expect(fireEvent.keyDown(forward, { key: "Tab", shiftKey: true })).toBe(
+      false,
+    );
+    expect(document.activeElement).toBe(back);
+    expect(fireEvent.keyDown(back, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(toggle);
+    expect(fireEvent.keyDown(toggle, { key: "Tab", shiftKey: true })).toBe(
+      false,
+    );
+    expect(document.activeElement).toBe(primaryLast);
+
+    // Disabled Forward is skipped cleanly.
+    rerender(<TopBarGroupFixture canGoBack canGoForward={false} />);
+    primaryLast.focus();
+    fireEvent.keyDown(primaryLast, { key: "Tab" });
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.keyDown(toggle, { key: "Tab" });
+    expect(document.activeElement).toBe(back);
+    fireEvent.keyDown(back, { key: "Tab" });
+    expect(document.activeElement).toBe(secondaryFirst);
+    fireEvent.keyDown(secondaryFirst, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(back);
+
+    // Routes without a sidebar toggle still bridge enabled history controls.
+    rerender(
+      <TopBarGroupFixture canGoBack canGoForward={false} showToggle={false} />,
+    );
+    primaryLast.focus();
+    fireEvent.keyDown(primaryLast, { key: "Tab" });
+    expect(document.activeElement).toBe(back);
+    fireEvent.keyDown(back, { key: "Tab" });
+    expect(document.activeElement).toBe(secondaryFirst);
+    fireEvent.keyDown(secondaryFirst, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(back);
+    fireEvent.keyDown(back, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(primaryLast);
+
+    // When all controls are absent or disabled, Tab is not intercepted.
+    rerender(
+      <TopBarGroupFixture
+        canGoBack={false}
+        canGoForward={false}
+        showToggle={false}
+      />,
+    );
+    primaryLast.focus();
+    expect(fireEvent.keyDown(primaryLast, { key: "Tab" })).toBe(true);
+    expect(document.activeElement).toBe(primaryLast);
+  });
 });

@@ -57,11 +57,13 @@ function installDesktop(
 }
 
 function renderMenu(options?: {
+  expanded?: boolean;
   onNavigate?: () => void;
   onOpenSettings?: () => void;
 }) {
   return render(
     <AccountMenu
+      expanded={options?.expanded}
       identity={identity}
       tenantId="tenant-1"
       isPending={false}
@@ -113,6 +115,38 @@ describe("AccountMenu v4 popover", () => {
     expect(onNavigate).toHaveBeenCalledOnce();
     expect(onOpenSettings).toHaveBeenCalledOnce();
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("shows a truncated display name beside the avatar when the rail is expanded", () => {
+    const view = renderMenu({ expanded: false });
+    const collapsedTrigger = screen.getByRole("button", {
+      name: "Account menu",
+    });
+    expect(
+      within(collapsedTrigger).queryByTestId("account-menu-display-name"),
+    ).toBeNull();
+
+    view.rerender(
+      <AccountMenu
+        expanded
+        identity={identity}
+        tenantId="tenant-1"
+        isPending={false}
+        onLogout={vi.fn()}
+        onNavigate={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+    const expandedTrigger = screen.getByRole("button", {
+      name: "Account menu",
+    });
+    expect(expandedTrigger).toHaveClass("w-full", "justify-start", "gap-2");
+    const label = within(expandedTrigger).getByTestId(
+      "account-menu-display-name",
+    );
+    expect(label).toHaveTextContent("owner");
+    expect(label).toHaveClass("truncate");
+    expect(label).toHaveAttribute("title", "owner");
   });
 
   it("shows single-line Updates row with version when idle and checks on click", async () => {

@@ -10,6 +10,8 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   tabDay: "Day",
   tabDayShape: "Day shape",
   tabWeek: "Week",
+  tabChanged: "Changed",
+  tabUpNext: "Up next",
 
   // Shared navigation & status labels.
   backToLibrary: "Back to Library",

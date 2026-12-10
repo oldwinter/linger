@@ -870,6 +870,32 @@ describe("ComposerPrivacyShield and dual-view previews", () => {
     expect(
       document.querySelector('[data-privacy-purge-vault="true"]'),
     ).toBeNull();
+
+    // Custom protected glossary heading stacks cleanly above its hint, and the
+    // category select keeps a crisp bordered field aligned with the input and + button.
+    const glossaryHeader = document.querySelector(
+      '[data-privacy-glossary-header="true"]',
+    );
+    expect(glossaryHeader).not.toBeNull();
+    expect(glossaryHeader).toHaveClass("flex-col", "gap-1");
+
+    const glossaryRow = document.querySelector(
+      '[data-privacy-glossary-row="true"]',
+    );
+    expect(glossaryRow).not.toBeNull();
+    expect(glossaryRow).toHaveClass("flex", "items-center", "gap-2");
+    const categorySelect = screen.getByRole("combobox", {
+      name: /Select glossary category/i,
+    });
+    expect(categorySelect).toHaveClass(
+      "h-8",
+      "min-h-8",
+      "w-full",
+      "border",
+      "border-border",
+    );
+    const addButton = screen.getByRole("button", { name: /Add term/i });
+    expect(addButton).toHaveClass("ui-button-compact", "shrink-0");
   });
 
   it("survives overview responses omitting policy across ComposerPrivacyShield, ComposerLiveAirlockBar, and recordSentAirlockPreview (#631)", async () => {

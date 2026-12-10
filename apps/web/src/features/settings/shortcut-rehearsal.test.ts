@@ -50,5 +50,33 @@ describe("playedShortcuts", () => {
     expect(press("a", { ctrlKey: true }).map((item) => item.action)).toEqual([
       "Select everything in the Document",
     ]);
+    expect(press(",", { metaKey: true })).toEqual([
+      {
+        action: "Open Settings",
+        chord: "⌘,",
+        where: "Works anywhere in LingerX.",
+      },
+    ]);
+    expect(press("\\", { metaKey: true })).toEqual([
+      {
+        action: "Toggle sidebar",
+        chord: "⌘\\",
+        where: "Works anywhere in LingerX.",
+      },
+    ]);
+    expect(press("[", { metaKey: true })).toEqual([
+      {
+        action: "Go back or forward",
+        chord: "⌘[",
+        where: "Works anywhere in LingerX.",
+      },
+    ]);
+    expect(press("]", { ctrlKey: true })).toEqual([
+      {
+        action: "Go back or forward",
+        chord: "Ctrl ]",
+        where: "Works anywhere in LingerX.",
+      },
+    ]);
   });
 });

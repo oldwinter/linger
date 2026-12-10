@@ -157,11 +157,10 @@ describe("Room navigation", () => {
       ).toEqual([
         "Messages",
         "Library",
-        "Moments",
-        "Ideas",
-        "Goals",
+        "Pulse",
         "Wiki",
         "Dashboard",
+        "Connectors",
       ]);
       expect(
         within(navigation).getByRole("button", { name: "Pocket Notes" }),
@@ -270,11 +269,10 @@ describe("Room navigation", () => {
       ).toEqual([
         "Messages",
         "Library",
-        "Moments",
-        "Ideas",
-        "Goals",
+        "Pulse",
         "Wiki",
         "Dashboard",
+        "Connectors",
       ]);
       const toolbar = await screen.findByRole("toolbar", {
         name: "Message actions",
@@ -542,15 +540,14 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(7);
+    ).toHaveLength(6);
     for (const label of [
       "Messages",
       "Library",
-      "Moments",
-      "Ideas",
-      "Goals",
+      "Pulse",
       "Wiki",
       "Dashboard",
+      "Connectors",
     ]) {
       const link = screen.getByRole("link", { name: label });
       expect(link).toHaveAttribute("title", label);
@@ -673,15 +670,18 @@ describe("Room navigation", () => {
   });
 
   it.each([
-    ["/moments", "Moments"],
-    ["/ideas", "Ideas"],
-    ["/goals", "Goals"],
+    ["/moments", "Pulse"],
+    ["/ideas", "Pulse"],
+    ["/goals", "Pulse"],
+    ["/apps", "Connectors"],
     ["/work-items/wi-1", "Dashboard"],
     ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
     ["/library/remembered", "Wiki"],
     ["/library/introduction", "Wiki"],
     ["/library/life", "Wiki"],
+    ["/library/life/chapter-1", "Wiki"],
+    ["/library/life-alchemy", "Library"],
   ])(
     "marks %s active under %s in the primary rail",
     async (suffix, activeLabel) => {
@@ -700,8 +700,50 @@ describe("Room navigation", () => {
           screen.getByRole("link", { name: "Library" }),
         ).not.toHaveAttribute("aria-current");
       }
+      if (activeLabel === "Library") {
+        expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
+          "aria-current",
+        );
+      }
     },
   );
+
+  it("keeps /library/life-alchemy bound to the Library sidebar toggle rather than Wiki", async () => {
+    const desktop = window as { lingerDesktop?: unknown };
+    desktop.lingerDesktop = {};
+    const fixture = await navigationFixture();
+    const libraryKey = `linger:secondary-sidebar-collapsed:library:${fixture.tenant.id}`;
+    const wikiKey = `linger:secondary-sidebar-collapsed:wiki:${fixture.tenant.id}`;
+    localStorage.removeItem(libraryKey);
+    localStorage.removeItem(wikiKey);
+    try {
+      renderNavigation(
+        fixture,
+        new QueryClient(),
+        `/t/${fixture.tenant.id}/library/life-alchemy`,
+      );
+      expect(screen.getByRole("link", { name: "Library" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      expect(screen.getByRole("link", { name: "Wiki" })).not.toHaveAttribute(
+        "aria-current",
+      );
+
+      const toggle = screen.getByTestId("secondary-sidebar-toggle");
+      expect(toggle).toHaveAttribute("data-sidebar-module", "library");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.keyDown(window, { key: "\\", metaKey: true });
+      expect(toggle).toHaveAttribute("aria-expanded", "false");
+      expect(localStorage.getItem(libraryKey)).toBe("1");
+      expect(localStorage.getItem(wikiKey)).toBeNull();
+    } finally {
+      localStorage.removeItem(libraryKey);
+      localStorage.removeItem(wikiKey);
+      delete desktop.lingerDesktop;
+    }
+  });
 
   it("links to the Work Items Dashboard from the primary navigation rail", async () => {
     const fixture = await navigationFixture();
@@ -1219,11 +1261,10 @@ describe("Room navigation", () => {
     ).toEqual([
       "Messages",
       "Library",
-      "Moments",
-      "Ideas",
-      "Goals",
+      "Pulse",
       "Wiki",
       "Dashboard",
+      "Connectors",
     ]);
 
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
@@ -1235,8 +1276,8 @@ describe("Room navigation", () => {
       within(moreMenu).getByRole("menuitem", { name: "Live Studio" }),
     ).toBeVisible();
     expect(
-      within(moreMenu).getByRole("menuitem", { name: "Connectors" }),
-    ).toBeVisible();
+      within(moreMenu).queryByRole("menuitem", { name: "Connectors" }),
+    ).toBeNull();
 
     // Navigating to a hidden route temporarily pins an active pill in the rail.
     fireEvent.click(
@@ -1327,14 +1368,147 @@ describe("Room navigation", () => {
     ).toEqual([
       "Messages",
       "Library",
-      "Moments",
-      "Ideas",
-      "Goals",
+      "Pulse",
       "Wiki",
       "Dashboard",
+      "Connectors",
       "Live Studio",
     ]);
     window.localStorage.clear();
+  });
+
+  it("binds the unified sidebar toggle on Settings routes to the settings sidebar state", async () => {
+    const desktop = window as { lingerDesktop?: unknown };
+    desktop.lingerDesktop = {};
+    try {
+      window.localStorage.clear();
+      const fixture = await navigationFixture();
+      renderNavigation(
+        fixture,
+        new QueryClient(),
+        `/t/${fixture.tenant.id}/settings/general`,
+      );
+      const toggle = screen.getByRole("button", {
+        name: "Hide Settings navigation",
+      });
+      expect(toggle).toHaveAttribute("data-sidebar-module", "settings");
+      expect(toggle).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(toggle);
+      expect(
+        screen.getByRole("button", { name: "Show Settings navigation" }),
+      ).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      delete desktop.lingerDesktop;
+      window.localStorage.clear();
+    }
+  });
+
+  it("hides the sidebar WorkingNowStrip needs-you banner while viewing the Room that owns the only pending item", async () => {
+    const fixture = await navigationFixture();
+    const targetRoom = fixture.rooms[0]!;
+    const otherRoom = fixture.rooms[1]!;
+    const roomsWithoutMentions = fixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: 0,
+    }));
+    fixture.runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/inbox/needs-you",
+      () => ({
+        counts: {
+          decisions: 1,
+          herdr_terminals: 0,
+          needs_you: 1,
+          snoozed: 0,
+          waiting: 0,
+        },
+        decisions: [
+          {
+            card_id: "card-in-active-room",
+            created_at: "2026-12-10T00:00:00Z",
+            message_id: "msg-1",
+            room_id: targetRoom.id,
+            room_name: targetRoom.name,
+            snoozed: false,
+            summary: "Connect an account",
+          },
+        ],
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }),
+    );
+
+    const activeFixture = { ...fixture, rooms: roomsWithoutMentions };
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={activeFixture.runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${activeFixture.tenant.id}/rooms/${targetRoom.id}/chat`,
+            ]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <RoomNavigation
+                    accountId="account-owner"
+                    mobileOpen={false}
+                    onCloseMobile={() => {}}
+                    onCreateRoom={() => {}}
+                    rooms={activeFixture.rooms}
+                    tenant={activeFixture.tenant}
+                    username="owner"
+                  />
+                }
+                path="/t/:tenantId/rooms/:roomId/:view"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("navigation", { name: "Room navigation" });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Action center (1)" }),
+      ).toBeVisible();
+    });
+    expect(screen.queryByTestId("live-pulse-trigger")).toBeNull();
+    unmount();
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TeamHubRuntimeProvider runtime={activeFixture.runtime}>
+          <MemoryRouter
+            initialEntries={[
+              `/t/${activeFixture.tenant.id}/rooms/${otherRoom.id}/chat`,
+            ]}
+          >
+            <Routes>
+              <Route
+                element={
+                  <RoomNavigation
+                    accountId="account-owner"
+                    mobileOpen={false}
+                    onCloseMobile={() => {}}
+                    onCreateRoom={() => {}}
+                    rooms={activeFixture.rooms}
+                    tenant={activeFixture.tenant}
+                    username="owner"
+                  />
+                }
+                path="/t/:tenantId/rooms/:roomId/:view"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByTestId("live-pulse-trigger")).toHaveTextContent(
+      "1 item needs you",
+    );
   });
 });
 

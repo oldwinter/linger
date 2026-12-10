@@ -354,6 +354,16 @@ describe("VoiceSettingsPage", () => {
     const localInput = within(listening).getByRole("combobox", {
       name: "Input",
     });
+    expect(localLanguage).toHaveClass(
+      "ui-field-control",
+      "border",
+      "border-input",
+    );
+    expect(localInput).toHaveClass(
+      "ui-field-control",
+      "border",
+      "border-input",
+    );
     expect(
       localLanguage.compareDocumentPosition(localInput) &
         Node.DOCUMENT_POSITION_FOLLOWING,

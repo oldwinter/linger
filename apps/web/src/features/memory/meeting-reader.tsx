@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { useNavigate } from "react-router";
 import {
@@ -506,6 +507,28 @@ export function MeetingReader({
     { id: "summary", label: m.summary },
     { id: "transcript", label: m.transcript },
   ];
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  function handleTabKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = tabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const next = tabs[nextIndex];
+    if (!next) return;
+    onSelectTab(next.id);
+    tabRefs.current[nextIndex]?.focus();
+  }
   const actionMenuItems: ActionMenuItem[] = [
     {
       label: t(m.askRecording),
@@ -635,7 +658,7 @@ export function MeetingReader({
         className="flex items-center gap-1 border-b border-app-border"
         role="tablist"
       >
-        {tabs.map((item) => (
+        {tabs.map((item, index) => (
           <button
             aria-controls={`meeting-${item.id}`}
             aria-selected={tab === item.id}
@@ -647,7 +670,12 @@ export function MeetingReader({
             id={`meeting-tab-${item.id}`}
             key={item.id}
             onClick={() => onSelectTab(item.id)}
+            onKeyDown={(event) => handleTabKeyDown(event, index)}
+            ref={(node) => {
+              tabRefs.current[index] = node;
+            }}
             role="tab"
+            tabIndex={tab === item.id ? 0 : -1}
             type="button"
           >
             {t(item.label)}

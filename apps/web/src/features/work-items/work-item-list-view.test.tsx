@@ -74,6 +74,16 @@ describe("WorkItemListView responsive layout", () => {
     expect(titleHeader).toHaveClass("min-w-0");
     expect(titleHeader).not.toHaveClass("min-w-[14rem]");
 
+    const titleLink = within(table).getByRole("link", {
+      name: "Mobile list view pill alignment",
+    });
+    expect(titleLink).toHaveClass(
+      "rounded-sm",
+      "focus-visible:outline-none",
+      "focus-visible:ring-2",
+      "focus-visible:ring-ring",
+    );
+
     const statusHeader = within(table).getByRole("columnheader", {
       name: "Status",
     });

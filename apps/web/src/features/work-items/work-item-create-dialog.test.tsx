@@ -66,9 +66,17 @@ describe("Work Item creation", () => {
     fireEvent.change(screen.getByLabelText("Description"), {
       target: { value: "  Steps to reproduce  " },
     });
-    fireEvent.click(screen.getByRole("combobox", { name: "Issue priority" }));
+    const prioritySelect = screen.getByRole("combobox", {
+      name: "Issue priority",
+    });
+    expect(prioritySelect).toHaveClass("ui-field-control", "border-input");
+    fireEvent.click(prioritySelect);
     fireEvent.click(await screen.findByRole("option", { name: "High" }));
-    fireEvent.click(screen.getByRole("combobox", { name: "Origin Room" }));
+    const originRoomSelect = screen.getByRole("combobox", {
+      name: "Origin Room",
+    });
+    expect(originRoomSelect).toHaveClass("ui-field-control", "border-input");
+    fireEvent.click(originRoomSelect);
     await screen.findByRole("option", { name: "#Design" });
     expect(
       screen.queryByRole("option", { name: "#Release thread" }),

@@ -4,6 +4,7 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUp01Icon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   Delete02Icon,
   Flag01Icon,
@@ -17,14 +18,19 @@ import { useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
+import { showToast } from "@/components/ui/toast-store";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { personalPulseMessages as m } from "./personal-pulse.messages";
+import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
   useCreatePersonalIdea,
   useDeletePersonalIdea,
@@ -37,7 +43,17 @@ import {
   type PersonalGoalCadence,
   type PersonalIdea,
   type PersonalIdeaOriginKind,
+  type PersonalIdeaStatus,
 } from "./queries";
+
+function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
+  return (
+    value === "daily" ||
+    value === "weekly" ||
+    value === "on_change" ||
+    value === "manual"
+  );
+}
 
 const ORIGIN_DOT_COLORS: Record<PersonalIdeaOriginKind, string> = {
   local_pattern: "bg-rain-500",
@@ -97,6 +113,14 @@ export function IdeasPage() {
     roomId?: string;
   } | null>(null);
   const [promotingIdea, setPromotingIdea] = useState<PersonalIdea | null>(null);
+  const [deletingIdea, setDeletingIdea] = useState<PersonalIdea | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [runningIdeaIds, setRunningIdeaIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [updatingIdeaIds, setUpdatingIdeaIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
 
   const ideasQuery = usePersonalIdeas(tenantId, statusFilter);
   const createIdea = useCreatePersonalIdea(tenantId);
@@ -204,25 +228,85 @@ export function IdeasPage() {
 
   async function handleRunWithAnotherMe(idea: PersonalIdea) {
     setBanner(null);
+    setRunningIdeaIds((current) => {
+      const next = new Set(current);
+      next.add(idea.id);
+      return next;
+    });
     const promptLines = [
       t(m.ideaRunPromptPrefix),
-      `Title: ${idea.title}`,
-      idea.summary ? `Context: ${idea.summary}` : "",
+      t(m.ideaRunPromptTitle, { title: idea.title }),
+      idea.summary ? t(m.ideaRunPromptContext, { summary: idea.summary }) : "",
       idea.suggested_first_step
-        ? `Suggested first step: ${idea.suggested_first_step}`
+        ? t(m.ideaRunPromptFirstStep, { step: idea.suggested_first_step })
         : "",
     ].filter(Boolean);
     try {
-      const { roomId } = await sendToAnotherMe.mutateAsync(
-        promptLines.join("\n"),
-      );
+      let roomId: string;
+      try {
+        ({ roomId } = await sendToAnotherMe.mutateAsync(
+          promptLines.join("\n"),
+        ));
+      } catch {
+        const message = t(m.anotherMeUnavailable);
+        setBanner({ isError: true, text: message });
+        showToast({ message, tone: "danger" });
+        return;
+      }
+      try {
+        await updateIdea.mutateAsync({
+          body: { last_run_room_id: roomId },
+          ideaId: idea.id,
+        });
+      } catch {
+        // Prompt was already delivered to Another Me; keep link visible.
+      }
+      setBanner({ roomId, text: t(m.sentToAnotherMe) });
+    } finally {
+      setRunningIdeaIds((current) => {
+        const next = new Set(current);
+        next.delete(idea.id);
+        return next;
+      });
+    }
+  }
+
+  async function handleUpdateIdeaStatus(
+    idea: PersonalIdea,
+    status: PersonalIdeaStatus,
+  ) {
+    setBanner(null);
+    setUpdatingIdeaIds((current) => {
+      const next = new Set(current);
+      next.add(idea.id);
+      return next;
+    });
+    try {
       await updateIdea.mutateAsync({
-        body: { last_run_room_id: roomId },
+        body: { status },
         ideaId: idea.id,
       });
-      setBanner({ roomId, text: t(m.sentToAnotherMe) });
     } catch {
-      setBanner({ isError: true, text: t(m.anotherMeUnavailable) });
+      const message = t(m.ideaUpdateFailed);
+      setBanner({ isError: true, text: message });
+      showToast({ message, tone: "danger" });
+    } finally {
+      setUpdatingIdeaIds((current) => {
+        const next = new Set(current);
+        next.delete(idea.id);
+        return next;
+      });
+    }
+  }
+
+  async function handleConfirmDeleteIdea() {
+    if (!deletingIdea) return;
+    setDeleteError(null);
+    try {
+      await deleteIdea.mutateAsync(deletingIdea.id);
+      setDeletingIdea(null);
+    } catch {
+      setDeleteError(t(m.ideaDeleteFailed));
     }
   }
 
@@ -239,16 +323,13 @@ export function IdeasPage() {
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-7 sm:px-8 sm:py-9">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+        <PersonalPulseNav active="ideas" tenantId={tenantId} />
+
         {/* Header */}
         <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
-            <div className="flex items-center gap-2">
-              <span className="town-badge town-badge-neutral">
-                {t(m.localFirstBadge)}
-              </span>
-            </div>
-            <h1 className="mt-2 text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
+            <h1 className="text-2xl font-medium tracking-tight text-foreground sm:text-[26px]">
               {t(m.ideasTitle)}
             </h1>
             <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
@@ -257,6 +338,7 @@ export function IdeasPage() {
           </div>
 
           <Button
+            className="rounded-lg"
             loading={distillIdeas.isPending}
             onClick={() => void handleDistill()}
             size="compact"
@@ -293,13 +375,14 @@ export function IdeasPage() {
 
             <div className="flex shrink-0 items-center justify-end gap-2">
               <button
-                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setCaptureExpanded((v) => !v)}
                 type="button"
               >
                 {t(m.captureDetailsToggle)}
               </button>
               <Button
+                className="rounded-lg"
                 disabled={!captureTitle.trim()}
                 loading={createIdea.isPending}
                 size="compact"
@@ -352,7 +435,7 @@ export function IdeasPage() {
                 ? "border-destructive/30 bg-destructive/5 text-destructive"
                 : "border-border bg-card text-foreground"
             }`}
-            role="status"
+            role={banner.isError ? "alert" : "status"}
           >
             <span className="inline-flex items-center gap-1.5">
               <Icon
@@ -361,15 +444,26 @@ export function IdeasPage() {
               />
               {banner.text}
             </span>
-            {banner.roomId ? (
-              <Link
-                className="inline-flex items-center gap-1 font-medium underline underline-offset-2"
-                to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(banner.roomId)}/chat`}
+            <div className="flex items-center gap-2">
+              {banner.roomId ? (
+                <Link
+                  className="inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(banner.roomId)}/chat`}
+                >
+                  {t(m.openAnotherMeChat)}
+                  <Icon icon={ArrowRight01Icon} size={12} />
+                </Link>
+              ) : null}
+              <button
+                aria-label={t(m.close)}
+                className="inline-flex size-6 items-center justify-center rounded-md text-current opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-close
+                onClick={() => setBanner(null)}
+                type="button"
               >
-                {t(m.openAnotherMeChat)}
-                <Icon icon={ArrowRight01Icon} size={12} />
-              </Link>
-            ) : null}
+                <Icon icon={Cancel01Icon} size={13} />
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -417,6 +511,7 @@ export function IdeasPage() {
           >
             <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
             <Button
+              className="rounded-lg"
               onClick={() => void ideasQuery.refetch()}
               size="compact"
               tone="secondary"
@@ -434,6 +529,11 @@ export function IdeasPage() {
           <div className="grid gap-4 md:grid-cols-2">
             {visibleIdeas.map((idea, index) => {
               const expanded = expandedIds.has(idea.id);
+              const isRunning = runningIdeaIds.has(idea.id);
+              const isUpdating = updatingIdeaIds.has(idea.id);
+              const isDeleting =
+                deleteIdea.isPending && deletingIdea?.id === idea.id;
+              const isCardBusy = isRunning || isUpdating || isDeleting;
               const serial = `SPK-${String(index + 1).padStart(2, "0")}`;
               return (
                 <article
@@ -461,9 +561,13 @@ export function IdeasPage() {
 
                       <button
                         aria-label={t(m.delete)}
-                        className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive"
+                        className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                         data-voice-risk="never"
-                        onClick={() => void deleteIdea.mutateAsync(idea.id)}
+                        disabled={isCardBusy}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setDeletingIdea(idea);
+                        }}
                         type="button"
                       >
                         <Icon icon={Delete02Icon} size={14} />
@@ -489,7 +593,7 @@ export function IdeasPage() {
                       <div className="rounded-lg border border-border/80 bg-muted/45 px-3.5 py-2.5">
                         <button
                           aria-expanded={expanded}
-                          className="flex w-full items-center justify-between text-left text-xs font-medium text-foreground"
+                          className="flex w-full items-center justify-between rounded-md text-left text-xs font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() => toggleEvidence(idea.id)}
                           type="button"
                         >
@@ -560,11 +664,12 @@ export function IdeasPage() {
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3.5">
                     {idea.status === "promoted" && idea.promoted_goal_id ? (
                       <div className="flex w-full items-center justify-between gap-2">
-                        <span className="town-badge town-badge-success">
+                        <StatusPill tone="success">
                           {t(m.ideasTabPromoted)}
-                        </span>
+                        </StatusPill>
                         <Link
                           className={buttonClassName({
+                            className: "rounded-lg",
                             size: "compact",
                             tone: "primary",
                           })}
@@ -579,6 +684,8 @@ export function IdeasPage() {
                       <>
                         <div className="flex flex-wrap items-center gap-2">
                           <Button
+                            className="rounded-lg"
+                            disabled={isCardBusy}
                             onClick={() => setPromotingIdea(idea)}
                             size="compact"
                             tone="primary"
@@ -588,13 +695,17 @@ export function IdeasPage() {
                             {t(m.promoteToGoal)}
                           </Button>
                           <Button
-                            loading={sendToAnotherMe.isPending}
+                            className="rounded-lg"
+                            disabled={isUpdating || isDeleting}
+                            loading={isRunning}
                             onClick={() => void handleRunWithAnotherMe(idea)}
                             size="compact"
                             tone="secondary"
                             type="button"
                           >
-                            <Icon icon={SentIcon} size={13} />
+                            {isRunning ? null : (
+                              <Icon icon={SentIcon} size={13} />
+                            )}
                             {t(m.runWithAnotherMe)}
                           </Button>
                         </div>
@@ -602,12 +713,10 @@ export function IdeasPage() {
                         <div className="flex items-center gap-1">
                           {idea.status === "fresh" ? (
                             <button
-                              className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              disabled={isCardBusy}
                               onClick={() =>
-                                void updateIdea.mutateAsync({
-                                  body: { status: "incubating" },
-                                  ideaId: idea.id,
-                                })
+                                void handleUpdateIdeaStatus(idea, "incubating")
                               }
                               type="button"
                             >
@@ -615,12 +724,10 @@ export function IdeasPage() {
                             </button>
                           ) : (
                             <button
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                              disabled={isCardBusy}
                               onClick={() =>
-                                void updateIdea.mutateAsync({
-                                  body: { status: "fresh" },
-                                  ideaId: idea.id,
-                                })
+                                void handleUpdateIdeaStatus(idea, "fresh")
                               }
                               type="button"
                             >
@@ -631,13 +738,11 @@ export function IdeasPage() {
                           {idea.status !== "dismissed" ? (
                             <button
                               aria-label={t(m.dismissIdea)}
-                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                               data-voice-risk="never"
+                              disabled={isCardBusy}
                               onClick={() =>
-                                void updateIdea.mutateAsync({
-                                  body: { status: "dismissed" },
-                                  ideaId: idea.id,
-                                })
+                                void handleUpdateIdeaStatus(idea, "dismissed")
                               }
                               type="button"
                             >
@@ -662,20 +767,23 @@ export function IdeasPage() {
               {t(m.ideasEmptyBody)}
             </p>
             <Button
+              className="rounded-lg"
               loading={distillIdeas.isPending}
               onClick={() => void handleDistill()}
               size="compact"
               tone="primary"
               type="button"
             >
-              <Icon icon={SparklesIcon} size={14} />
-              {t(m.distillButton)}
+              {distillIdeas.isPending ? null : (
+                <Icon icon={SparklesIcon} size={14} />
+              )}
+              {t(distillIdeas.isPending ? m.distillingButton : m.distillButton)}
             </Button>
           </div>
         )}
       </div>
 
-      {/* Promote Spark to Host-Verified Goal Modal */}
+      {/* Promote Spark to Goal Modal */}
       {promotingIdea ? (
         <PromoteIdeaModal
           idea={promotingIdea}
@@ -692,9 +800,29 @@ export function IdeasPage() {
                 `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(res.goal.id)}`,
               );
             } catch {
-              setBanner({ isError: true, text: t(m.promoteFailed) });
+              const message = t(m.promoteFailed);
+              setBanner({ isError: true, text: message });
+              showToast({ message, tone: "danger" });
             }
           }}
+        />
+      ) : null}
+
+      {deletingIdea ? (
+        <ConfirmDialog
+          confirmLabel={t(m.delete)}
+          confirmTone="danger"
+          description={t(m.ideaDeleteDescription, {
+            title: deletingIdea.title,
+          })}
+          error={deleteError}
+          onCancel={() => {
+            setDeletingIdea(null);
+            setDeleteError(null);
+          }}
+          onConfirm={() => void handleConfirmDeleteIdea()}
+          pending={deleteIdea.isPending}
+          title={t(m.ideaDeleteTitle)}
         />
       ) : null}
     </main>
@@ -727,11 +855,10 @@ function PromoteIdeaModal({
   const [title, setTitle] = useState(idea.title);
   const [outcome, setOutcome] = useState(idea.summary || idea.why_now);
   const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
-  const [checkpointsText, setCheckpointsText] = useState(
+  const [checkpointsText, setCheckpointsText] = useState(() =>
     [
-      idea.suggested_first_step ||
-        "Complete baseline research and link supporting Wiki notes",
-      "Verify final deliverable with local host-side proof",
+      idea.suggested_first_step || t(m.promoteDefaultFirstCheckpoint),
+      t(m.promoteDefaultFinalCheckpoint),
     ].join("\n"),
   );
   const [writePolicy, setWritePolicy] = useState(
@@ -770,12 +897,16 @@ function PromoteIdeaModal({
 
   return (
     <ModalDialog
-      closeOnBackdrop
+      closeOnBackdrop={!isSubmitting}
       description={t(m.promoteDialogSubtitle)}
       footer={
         <>
           <Button
-            onClick={onClose}
+            className="rounded-lg"
+            disabled={isSubmitting}
+            onClick={() => {
+              if (!isSubmitting) onClose();
+            }}
             size="compact"
             tone="secondary"
             type="button"
@@ -783,18 +914,21 @@ function PromoteIdeaModal({
             {t(m.cancel)}
           </Button>
           <Button
+            className="rounded-lg"
             form="promote-idea-form"
             loading={isSubmitting}
             size="compact"
             tone="primary"
             type="submit"
           >
-            <Icon icon={Flag01Icon} size={13} />
+            {isSubmitting ? null : <Icon icon={Flag01Icon} size={13} />}
             {t(m.promoteConfirm)}
           </Button>
         </>
       }
-      onClose={onClose}
+      onClose={() => {
+        if (!isSubmitting) onClose();
+      }}
       size="lg"
       title={t(m.promoteDialogTitle)}
     >
@@ -806,7 +940,7 @@ function PromoteIdeaModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldTitleLabel)}
           <input
-            className="rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-foreground focus:outline-none"
+            className="ui-field-control w-full text-sm text-foreground"
             maxLength={140}
             onChange={(e) => setTitle(e.target.value)}
             required
@@ -818,7 +952,7 @@ function PromoteIdeaModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldOutcomeLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground focus:border-foreground focus:outline-none"
+            className="ui-field-control min-h-20 w-full text-sm text-foreground"
             maxLength={800}
             onChange={(e) => setOutcome(e.target.value)}
             value={outcome}
@@ -828,7 +962,7 @@ function PromoteIdeaModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldCheckpointsLabel)}
           <textarea
-            className="min-h-20 rounded-lg border border-border bg-card px-3 py-2 text-xs leading-relaxed text-foreground focus:border-foreground focus:outline-none"
+            className="ui-field-control min-h-20 w-full text-xs leading-relaxed text-foreground"
             onChange={(e) => setCheckpointsText(e.target.value)}
             value={checkpointsText}
           />
@@ -837,24 +971,28 @@ function PromoteIdeaModal({
         <div className="grid gap-3 sm:grid-cols-3">
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldCadenceLabel)}
-            <select
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
-              onChange={(e) =>
-                setCadence(e.target.value as PersonalGoalCadence)
-              }
+            <Select
+              aria-label={t(m.fieldCadenceLabel)}
+              className="w-full !border-border bg-card text-xs"
+              disabled={isSubmitting}
+              onValueChange={(value) => {
+                if (isPersonalGoalCadence(value)) setCadence(value);
+              }}
               value={cadence}
             >
-              <option value="daily">{t(m.goalCadenceDaily)}</option>
-              <option value="weekly">{t(m.goalCadenceWeekly)}</option>
-              <option value="on_change">{t(m.goalCadenceOnChange)}</option>
-              <option value="manual">{t(m.goalCadenceManual)}</option>
-            </select>
+              <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
+              <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
+              <SelectItem value="on_change">
+                {t(m.goalCadenceOnChange)}
+              </SelectItem>
+              <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
+            </Select>
           </label>
 
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldQuietHoursLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground"
               maxLength={80}
               onChange={(e) => setQuietHours(e.target.value)}
               type="text"
@@ -865,7 +1003,7 @@ function PromoteIdeaModal({
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldBudgetCapLabel)}
             <input
-              className="rounded-lg border border-border bg-card px-2.5 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
+              className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
               maxLength={120}
               onChange={(e) => setBudgetCap(e.target.value)}
               placeholder={t(m.fieldBudgetCapPlaceholder)}
@@ -878,7 +1016,7 @@ function PromoteIdeaModal({
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
           {t(m.fieldWritePolicyLabel)}
           <input
-            className="rounded-lg border border-border bg-card px-3 py-2 text-xs text-foreground focus:border-foreground focus:outline-none"
+            className="ui-field-control w-full text-xs text-foreground"
             maxLength={120}
             onChange={(e) => setWritePolicy(e.target.value)}
             type="text"

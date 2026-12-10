@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -24,7 +25,6 @@ import {
   shadowDivergenceLine,
   shadowRuleIds,
 } from "./shadow-rule-review";
-import { SettingsPageHeading } from "./settings-page-heading";
 
 function formatReviewSummary(
   promoted: number,
@@ -140,7 +140,9 @@ export function ShadowRuleReviewPage() {
 
   return (
     <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-8 pb-4">
-      <SettingsPageHeading
+      <SubpageHeader
+        backLabel={t(m.backToMyRules)}
+        backTo={rulesPath}
         description={t(m.reviewDescription)}
         title={
           finished && visit && visit.length > 0
@@ -148,12 +150,6 @@ export function ShadowRuleReviewPage() {
             : t(m.reviewTitle)
         }
       />
-      <Link
-        className="self-start rounded-sm text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        to={rulesPath}
-      >
-        {t(m.backToMyRules)}
-      </Link>
       {rules.isPending || (rules.data && visit === undefined) ? (
         <div aria-busy="true" aria-label={t(m.loadingRules)} role="status">
           <Skeleton className="h-40 w-full" />

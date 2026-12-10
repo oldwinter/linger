@@ -11,6 +11,7 @@ import { useEffect, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -447,9 +448,10 @@ function ConnectionWritePolicies({
   const grantedAgents = (
     Array.isArray(access.data?.agents) ? access.data.agents : []
   ).filter((item) => item.granted);
-  const rawDefaultPolicy: string = updateDefault.isPending
-    ? updateDefault.variables.policy
-    : (connection.default_write_policy ?? "auto");
+  const rawDefaultPolicy: string =
+    (updateDefault.isPending
+      ? updateDefault.variables.policy
+      : connection.default_write_policy) || "auto";
   const hasKnownDefaultPolicy = isKnownWritePolicy(rawDefaultPolicy);
   const isMutating = updateDefault.isPending || update.isPending;
   const account = connection.identity_label ?? connection.provider;
@@ -483,12 +485,11 @@ function ConnectionWritePolicies({
               <span className="text-xs font-medium text-foreground">
                 {t(m.defaultWritePolicy)}
               </span>
-              <select
+              <Select
                 aria-label={t(m.defaultWritePolicyFor, { account })}
-                className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+                className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                 disabled={isMutating}
-                onChange={(event) => {
-                  const next = event.target.value;
+                onValueChange={(next) => {
                   if (!isKnownWritePolicy(next)) return;
                   setPendingApplyAllPolicy(null);
                   setApplyConfirmError(null);
@@ -498,18 +499,21 @@ function ConnectionWritePolicies({
                   });
                 }}
                 value={rawDefaultPolicy}
+                variant="field"
               >
                 {!hasKnownDefaultPolicy ? (
-                  <option disabled value={rawDefaultPolicy}>
+                  <SelectItem disabled value={rawDefaultPolicy}>
                     {t(m.writePolicyUnknown, { policy: rawDefaultPolicy })}
-                  </option>
+                  </SelectItem>
                 ) : null}
-                <option value="auto">{t(m.writePolicyAuto)}</option>
-                <option value="always_allow">
+                <SelectItem value="auto">{t(m.writePolicyAuto)}</SelectItem>
+                <SelectItem value="always_allow">
                   {t(m.writePolicyAlwaysAllow)}
-                </option>
-                <option value="always_ask">{t(m.writePolicyAlwaysAsk)}</option>
-              </select>
+                </SelectItem>
+                <SelectItem value="always_ask">
+                  {t(m.writePolicyAlwaysAsk)}
+                </SelectItem>
+              </Select>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
               {t(m.defaultWritePolicyHint)}
@@ -571,7 +575,7 @@ function ConnectionWritePolicies({
                   {t(m.authorizedAgents)}
                 </span>
                 {grantedAgents.map((agent) => {
-                  const agentPolicy: string = agent.write_policy ?? "auto";
+                  const agentPolicy: string = agent.write_policy || "auto";
                   const hasKnownAgentPolicy = isKnownWritePolicy(agentPolicy);
                   return (
                     <div
@@ -581,14 +585,13 @@ function ConnectionWritePolicies({
                       <span className="truncate text-xs font-medium text-foreground">
                         {agent.agent_display_name}
                       </span>
-                      <select
+                      <Select
                         aria-label={t(m.writePolicyForAgent, {
                           agent: agent.agent_display_name,
                         })}
-                        className="h-7 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus disabled:opacity-50"
+                        className="min-h-0 h-7 shrink-0 rounded-md border border-input bg-background px-2 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                         disabled={isMutating}
-                        onChange={(event) => {
-                          const next = event.target.value;
+                        onValueChange={(next) => {
                           if (!isKnownWritePolicy(next)) return;
                           update.mutate({
                             agentActorId: agent.agent_actor_id,
@@ -596,20 +599,23 @@ function ConnectionWritePolicies({
                           });
                         }}
                         value={agentPolicy}
+                        variant="field"
                       >
                         {!hasKnownAgentPolicy ? (
-                          <option disabled value={agentPolicy}>
+                          <SelectItem disabled value={agentPolicy}>
                             {t(m.writePolicyUnknown, { policy: agentPolicy })}
-                          </option>
+                          </SelectItem>
                         ) : null}
-                        <option value="auto">{t(m.writePolicyAuto)}</option>
-                        <option value="always_allow">
+                        <SelectItem value="auto">
+                          {t(m.writePolicyAuto)}
+                        </SelectItem>
+                        <SelectItem value="always_allow">
                           {t(m.writePolicyAlwaysAllow)}
-                        </option>
-                        <option value="always_ask">
+                        </SelectItem>
+                        <SelectItem value="always_ask">
                           {t(m.writePolicyAlwaysAsk)}
-                        </option>
-                      </select>
+                        </SelectItem>
+                      </Select>
                     </div>
                   );
                 })}

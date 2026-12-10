@@ -656,9 +656,8 @@ describe("Worktree Diff Step-In workbench", () => {
     expect(onLaunch).not.toHaveBeenCalled();
 
     // Switching to a remote machine disables isolated worktree with clear explanation.
-    fireEvent.change(screen.getByLabelText("Machine"), {
-      target: { value: "remote-vps" },
-    });
+    fireEvent.click(screen.getByLabelText("Machine"));
+    fireEvent.click(await screen.findByRole("option", { name: "remote-vps" }));
     expect(worktreeCheckbox).toBeDisabled();
     expect(worktreeCheckbox).not.toBeChecked();
     expect(
@@ -666,9 +665,8 @@ describe("Worktree Diff Step-In workbench", () => {
     ).toBeVisible();
 
     // Switch back to local, pick recent directory chip, pick Work Item from searchable list, submit.
-    fireEvent.change(screen.getByLabelText("Machine"), {
-      target: { value: "local" },
-    });
+    fireEvent.click(screen.getByLabelText("Machine"));
+    fireEvent.click(await screen.findByRole("option", { name: "Local" }));
     fireEvent.click(worktreeCheckbox);
     fireEvent.click(screen.getByRole("button", { name: "/repos/linger" }));
     expect(screen.queryByTestId("launch-worktree-cwd-error")).toBeNull();

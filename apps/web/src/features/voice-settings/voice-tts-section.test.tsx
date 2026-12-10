@@ -390,9 +390,15 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
     renderPage(fixture);
 
     const section = await screen.findByRole("region", { name: "Speaking" });
-    expect(
-      within(section).getByRole("combobox", { name: "Voice" }),
-    ).toBeDisabled();
+    const voiceSelect = within(section).getByRole("combobox", {
+      name: "Voice",
+    });
+    expect(voiceSelect).toBeDisabled();
+    expect(voiceSelect).toHaveClass(
+      "ui-field-control",
+      "border",
+      "border-input",
+    );
     expect(
       within(section).getByRole("button", { name: "Preview" }),
     ).toBeDisabled();

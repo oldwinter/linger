@@ -11,6 +11,7 @@ import {
 } from "@/app/desktop-shell";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -44,7 +45,9 @@ type ShortcutRecordTarget = "quickPanel" | "quickNote";
 
 const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   Global: m.groupGlobalTitle,
-  "Works anywhere in a Room.": m.groupGlobalDescription,
+  "Works anywhere in LingerX.": m.groupGlobalDescription,
+  "In a Room": m.groupRoomTitle,
+  "Works anywhere in a Room.": m.groupRoomDescription,
   "Search dialog": m.groupSearchTitle,
   "Works while the search dialog has focus.": m.groupSearchDescription,
   "Chat composer": m.groupComposerTitle,
@@ -63,6 +66,10 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
   "Jump to a room, meeting, or library place": m.actionJump,
   "Search in current room": m.actionSearchInRoom,
   "Toggle Action Center": m.actionToggleActionCenter,
+  "Open Settings": m.actionOpenSettings,
+  "Toggle sidebar": m.actionToggleSidebar,
+  "Go back or forward": m.actionNavigateHistory,
+  "Switch to the previous or next Room": m.actionSwitchRoom,
   "Open a new Side Chat in the current direct chat": m.actionOpenSideChat,
   [QUICK_PANEL_ACTION]: m.actionOpenQuickPanel,
   [QUICK_NOTE_ACTION]: m.actionOpenQuickNote,
@@ -78,12 +85,14 @@ const shortcutTextMessages: Readonly<Record<string, Message<string>>> = {
     m.actionRemoveRecentSearch,
   "Close the search dialog": m.actionCloseSearchDialog,
   "Send the message": m.actionSendMessage,
+  "Steer a running Agent immediately": m.actionSteerRunningAgent,
   "Start a new line": m.actionNewLine,
   "Move through mention and skill suggestions": m.actionMoveSuggestions,
   "Insert the highlighted suggestion": m.actionInsertSuggestion,
   "Dismiss the suggestions": m.actionDismissSuggestions,
   "Select everything in the Document": m.actionSelectAllDocument,
   "Continue a list in a table cell": m.actionContinueTableList,
+  "Create a new Work Item": m.actionCreateWorkItem,
   "Select the next Work Item card": m.actionSelectNextCard,
   "Select the previous Work Item card": m.actionSelectPrevCard,
   "Peek the selected Work Item card": m.actionPeekCard,
@@ -680,25 +689,26 @@ function DesktopGlobalShortcutsSection({
                 {t(m.desktopQuickAskEffortDescription)}
               </p>
             </div>
-            <select
+            <Select
               aria-label={t(m.desktopQuickAskEffortLabel)}
-              className="rounded-lg border border-border bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+              className="h-9 shrink-0 rounded-lg border border-input bg-background px-2.5 text-sm hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent sm:min-w-36"
               disabled={saving}
               id="quick-ask-reasoning-effort"
-              onChange={(event) => {
+              onValueChange={(next) => {
                 onRecordingTargetChange(null);
                 void applyPatch({
-                  quickAskReasoningEffort: event.target.value,
+                  quickAskReasoningEffort: next,
                 });
               }}
               value={currentEffort}
+              variant="field"
             >
               {QUICK_ASK_EFFORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
+                <SelectItem key={opt.value} value={opt.value}>
                   {t(opt.label)}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </div>
         </>
       ) : null}

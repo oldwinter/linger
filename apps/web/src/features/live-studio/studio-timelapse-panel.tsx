@@ -23,7 +23,7 @@ import {
 } from "react";
 import { Link } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useT } from "@/i18n/use-translation";
@@ -512,8 +512,8 @@ export function StudioTimelapsePanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <Icon className="text-app-info" icon={Film02Icon} size={18} />
-            <h2 className="font-slab text-base font-semibold text-app-ink">
+            <Icon className="text-app-muted" icon={Film02Icon} size={18} />
+            <h2 className="text-base font-semibold text-app-ink">
               {t(m.timelapseHeading)}
             </h2>
             {previewSample && !hasLiveEvents ? (
@@ -634,6 +634,7 @@ export function StudioTimelapsePanel({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
+              className="rounded-lg bg-app-surface"
               data-voice-risk="confirm"
               onClick={() => {
                 setPreviewSample(true);
@@ -641,14 +642,18 @@ export function StudioTimelapsePanel({
                 progressRef.current = initial;
                 setProgress(initial);
               }}
-              size="compact"
+              size="default"
               tone="secondary"
             >
               <Icon icon={Film02Icon} size={14} />
               <span>{t(m.timelapsePreviewSample)}</span>
             </Button>
             <Link
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-app-surface px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+              className={buttonClassName({
+                className: "rounded-lg bg-app-surface",
+                size: "default",
+                tone: "secondary",
+              })}
               to={`/t/${encodeURIComponent(tenantId)}/rooms`}
             >
               {t(m.timelapseConfigureRoutine)}

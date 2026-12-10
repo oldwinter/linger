@@ -262,6 +262,18 @@ function sameMeasuredGeometry(
  * - Tri-state interactive handoff lane overlay (`smart` / `xray` / `hidden`),
  *   hover/focus causal spotlight (`Out →` / `In ←` / `Both ⇄`), Living Flight Pill, and Esc dismiss
  */
+export type StudioLocalTimeOfDay = "day" | "evening" | "night";
+
+/** Resolves the local clock lighting label so late-night users do not see Daylight studio at 2 AM. */
+export function resolveStudioLocalTimeOfDay(
+  now: Date = new Date(),
+): StudioLocalTimeOfDay {
+  const hour = now.getHours();
+  if (hour >= 6 && hour < 18) return "day";
+  if (hour >= 18 && hour < 22) return "evening";
+  return "night";
+}
+
 export function StudioMicroOffice({
   agents,
   handoffEdges,
@@ -292,6 +304,15 @@ export function StudioMicroOffice({
       ? "night_quota_wait"
       : "day";
   const isNightQuota = effectiveLighting === "night_quota_wait";
+  const localTimeOfDay = resolveStudioLocalTimeOfDay();
+  const lightingLabel = isNightQuota
+    ? t(m.lightingNightQuotaLabel)
+    : localTimeOfDay === "evening"
+      ? t(m.lightingEveningLabel)
+      : localTimeOfDay === "night"
+        ? t(m.lightingNightLabel)
+        : t(m.lightingDayLabel);
+  const showMoonIcon = isNightQuota || localTimeOfDay === "night";
 
   const effectiveQuotaResetAt = useMemo(
     () => resolveEarliestQuotaReset(quotaResetAt, agents),
@@ -489,12 +510,8 @@ export function StudioMicroOffice({
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill tone={isNightQuota ? "warning" : "neutral"}>
             <span className="inline-flex items-center gap-1.5">
-              <Icon icon={isNightQuota ? Moon02Icon : Sun01Icon} size={13} />
-              <span>
-                {isNightQuota
-                  ? t(m.lightingNightQuotaLabel)
-                  : t(m.lightingDayLabel)}
-              </span>
+              <Icon icon={showMoonIcon ? Moon02Icon : Sun01Icon} size={13} />
+              <span>{lightingLabel}</span>
             </span>
           </StatusPill>
 

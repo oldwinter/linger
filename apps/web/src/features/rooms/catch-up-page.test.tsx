@@ -96,6 +96,13 @@ describe("Catch up", () => {
     ]);
 
     expect(await screen.findByRole("heading", { name: "Notes" })).toBeVisible();
+    const backLink = screen.getByRole("link", { name: "Back to chats" });
+    expect(backLink).toHaveAttribute("href", "/t/tenant-northstar/rooms");
+    expect(
+      backLink.compareDocumentPosition(
+        screen.getByRole("heading", { level: 1, name: "Catch up" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(screen.getByText("1 of 2")).toBeVisible();
     expect(screen.getByText("Ship the brief")).toBeVisible();
     expect(screen.getByText("2 new messages when you started")).toBeVisible();

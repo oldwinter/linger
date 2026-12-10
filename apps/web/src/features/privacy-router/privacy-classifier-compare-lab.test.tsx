@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -245,6 +251,16 @@ describe("PrivacyClassifierCompareLab", () => {
         ?.textContent,
     ).toContain("{{COMPANY_1}}");
 
+    // Highlighted spans use Town semantic status ring tokens, not raw palette rings.
+    const nerHighlight = document.querySelector(
+      '[data-compare-highlighted="dedicated_ner"] mark',
+    );
+    expect(nerHighlight).not.toBeNull();
+    expect(nerHighlight!.className).toContain(
+      "ring-(--app-status-warning-border)",
+    );
+    expect(nerHighlight!.className).not.toContain("ring-amber-");
+
     // Clicking "Use this engine" on the Dedicated NER card selects dedicated_ner.
     const nerTrack = document.querySelector(
       '[data-compare-track="dedicated_ner"]',
@@ -276,6 +292,47 @@ describe("PrivacyClassifierCompareLab", () => {
       expect.objectContaining({
         method: "POST",
         body: JSON.stringify({ text: "hello world" }),
+      }),
+    );
+  });
+
+  it("renders the Smart Hybrid cloud partner Select with crisp borders and updates partner on selection", async () => {
+    const onUpdateHybridEscalation = vi.fn();
+
+    render(
+      <PrivacyClassifierCompareLab
+        onRunCompare={vi.fn()}
+        onSelectEngine={vi.fn()}
+        onUpdateHybridEscalation={onUpdateHybridEscalation}
+        policy={makePolicy({
+          hybrid_escalation: {
+            enabled: true,
+            cloud_partner_runtime: "claude",
+            cloud_partner_model: "",
+            auto_escalate_complex: true,
+            silent_level1: true,
+          },
+        })}
+      />,
+    );
+
+    const partnerSelect = screen.getByRole("combobox", {
+      name: "Select cloud partner runtime for Smart Hybrid escalation",
+    });
+    expect(partnerSelect).toHaveClass(
+      "border",
+      "border-border",
+      "bg-background",
+    );
+
+    fireEvent.click(partnerSelect);
+    fireEvent.click(
+      await waitFor(() => screen.getByRole("option", { name: "Codex" })),
+    );
+    expect(onUpdateHybridEscalation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        enabled: true,
+        cloud_partner_runtime: "codex",
       }),
     );
   });

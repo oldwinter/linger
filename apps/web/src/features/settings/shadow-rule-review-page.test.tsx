@@ -119,6 +119,16 @@ describe("Review new rules", () => {
     expect(
       await screen.findByRole("heading", { name: "Vendor invoices" }),
     ).toBeVisible();
+    const backToRules = screen.getByRole("link", { name: "Back to My Rules" });
+    expect(backToRules).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/my-rules",
+    );
+    expect(
+      backToRules.compareDocumentPosition(
+        screen.getByRole("heading", { level: 1, name: "Review new rules" }),
+      ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     expect(screen.getByText("1 of 2")).toBeVisible();
     expect(
       screen.getByText(

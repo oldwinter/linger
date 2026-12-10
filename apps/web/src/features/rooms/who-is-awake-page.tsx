@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -69,20 +70,12 @@ export function WhoIsAwakePage() {
   return (
     <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
       <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
-        <header>
-          <div className="flex items-baseline justify-between gap-3">
-            <h1 className="text-xl text-foreground">{t(m.whoIsAwakeTitle)}</h1>
-            <Link
-              className="text-sm text-app-muted hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              to={chatsPath}
-            >
-              {t(m.backToChats)}
-            </Link>
-          </div>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {t(m.whoIsAwakeDescription)}
-          </p>
-        </header>
+        <SubpageHeader
+          backLabel={t(m.backToChats)}
+          backTo={chatsPath}
+          description={t(m.whoIsAwakeDescription)}
+          title={t(m.whoIsAwakeTitle)}
+        />
         {loading ? (
           <p className="text-sm text-muted-foreground" role="status">
             {t(m.whoIsAwakeLoading)}

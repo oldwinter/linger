@@ -2,8 +2,10 @@ import { defineMessages } from "@/i18n/messages";
 
 export const settingsMessages = defineMessages("settings", {
   navigation: "Settings navigation",
+  resizeNavigation: "Resize Settings navigation",
   title: "Settings",
   sections: "Settings sections",
+  groupAccountWorkspace: "Account & Workspace",
   groupDevices: "Devices",
   groupAiAndVoice: "AI & Voice",
   general: "General",
@@ -19,6 +21,8 @@ export const settingsMessages = defineMessages("settings", {
   about: "About",
   localAiLab: "Local AI Lab",
   localAiLabExperimental: "Experimental",
+  localAiLabHelper:
+    "Also enables experimental local tools such as Live Meeting Coach in Briefing.",
   localAiLabToggleLabel: "Toggle experimental Local AI Lab pages",
   privacyRouter: "Privacy & Router",
   ambientRecall: "Ambient & Recall",

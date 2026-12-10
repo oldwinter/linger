@@ -21,6 +21,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
@@ -122,11 +123,11 @@ export interface ActionCenterDrawerProps {
 }
 
 const FOCUSABLE_SELECTOR = [
-  "button:not([disabled])",
-  "[href]",
-  'input:not([disabled]):not([type="hidden"])',
-  "select:not([disabled])",
-  "textarea:not([disabled])",
+  'button:not([disabled]):not([tabindex="-1"])',
+  '[href]:not([tabindex="-1"])',
+  'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"])',
+  'select:not([disabled]):not([tabindex="-1"])',
+  'textarea:not([disabled]):not([tabindex="-1"])',
   '[tabindex]:not([tabindex="-1"])',
 ].join(", ");
 
@@ -147,6 +148,26 @@ function getFocusableElements(root: HTMLElement): HTMLElement[] {
   return [...root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
     (element) => isFocusableElement(element),
   );
+}
+
+function isVisiblePopupElement(element: HTMLElement): boolean {
+  return (
+    element.isConnected &&
+    !element.hidden &&
+    !element.closest("[hidden]") &&
+    element.getAttribute("aria-hidden") !== "true"
+  );
+}
+
+function hasOpenNestedDismissible(dialog: HTMLElement | null): boolean {
+  if (document.querySelector("dialog[open]")) return true;
+  if (dialog?.querySelector('[data-snooze-preset-open="true"]')) return true;
+  for (const popup of document.querySelectorAll<HTMLElement>(
+    '[role="menu"], [role="listbox"]',
+  )) {
+    if (isVisiblePopupElement(popup)) return true;
+  }
+  return false;
 }
 
 function roomChatHref(tenantId: string, room: TeamHubRoomListItem): string {
@@ -197,6 +218,7 @@ export function ActionCenterDrawer({
   const titleId = useId();
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const skipFocusRestoreRef = useRef(false);
   const runtime = useOptionalTeamHubRuntime();
   const desktopComputer = useDesktopComputer();
@@ -268,11 +290,7 @@ export function ActionCenterDrawer({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") {
-        if (
-          event.defaultPrevented ||
-          document.querySelector("dialog[open]") ||
-          dialog?.querySelector('[data-snooze-preset-open="true"]')
-        ) {
+        if (event.defaultPrevented || hasOpenNestedDismissible(dialog)) {
           return;
         }
         event.preventDefault();
@@ -628,6 +646,30 @@ export function ActionCenterDrawer({
     { count: snoozedCount, id: "snoozed", label: t(m.tabSnoozed) },
   ];
 
+  const handleTabKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    let nextIndex: number | undefined;
+    if (event.key === "ArrowRight") {
+      nextIndex = (index + 1) % tabs.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = tabs.length - 1;
+    }
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    const nextTab = tabs[nextIndex];
+    if (!nextTab) return;
+    setActiveTab(nextTab.id);
+    const button = tabButtonRefs.current[nextIndex];
+    button?.focus();
+    button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  };
+
   const backgroundTasksSection =
     runningTasks.length > 0 ? (
       <section aria-label={t(m.backgroundTasksTitle)}>
@@ -668,18 +710,16 @@ export function ActionCenterDrawer({
   const activeRunsSection =
     activeEntries.length > 0 ? (
       <section aria-label={t(m.activeRunsTitle)}>
-        <div className="mb-2 flex items-center justify-between">
-          <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+        <SectionHeading
+          count={activeRunCount}
+          icon={
             <span
               aria-hidden="true"
               className="size-1.5 rounded-full bg-app-info motion-safe:animate-pulse"
             />
-            {t(m.activeRunsTitle)}
-          </h3>
-          <span className="text-2xs font-medium text-app-subtle tabular-nums">
-            {activeRunCount}
-          </span>
-        </div>
+          }
+          title={t(m.activeRunsTitle)}
+        />
         <ul className="space-y-2">
           {activeEntries.map(({ room, roomRunning, threads }) => {
             const name = roomDisplayName(room);
@@ -841,14 +881,14 @@ export function ActionCenterDrawer({
           onClick={() => setCompletedExpanded((value) => !value)}
           type="button"
         >
-          <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+          <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Icon
               className="shrink-0 text-(--app-status-success-text)"
               icon={Tick02Icon}
               size={13}
             />
             <span className="truncate">{t(m.recentlyCompletedTitle)}</span>
-            <span className="font-normal tracking-normal normal-case text-app-subtle">
+            <span className="font-normal text-app-subtle">
               · {t(m.recentlyCompletedHint)}
             </span>
           </span>
@@ -995,7 +1035,7 @@ export function ActionCenterDrawer({
           className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-5 py-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
         >
-          {tabs.map((tab) => {
+          {tabs.map((tab, index) => {
             const selected = activeTab === tab.id;
             return (
               <button
@@ -1007,7 +1047,12 @@ export function ActionCenterDrawer({
                 }`}
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+                ref={(node) => {
+                  tabButtonRefs.current[index] = node;
+                }}
                 role="tab"
+                tabIndex={selected ? 0 : -1}
                 type="button"
               >
                 <span>{tab.label}</span>
@@ -1685,7 +1730,7 @@ function SectionHeading({
 }) {
   return (
     <div className="mb-2 flex items-center justify-between">
-      <h3 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+      <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
         {icon}
         {title}
       </h3>

@@ -17,6 +17,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -513,19 +514,21 @@ export function BtwSideCabin({
             >
               {t(m.targetAgentLabel)}
             </label>
-            <select
+            <Select
+              aria-label={t(m.targetAgentLabel)}
               className="min-h-9 min-w-0 flex-1 rounded-lg border border-border bg-card px-2 text-xs text-foreground focus-visible:border-app-field-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-7"
               data-testid="btw-side-cabin-agent-select"
               id="btw-target-agent-select"
-              onChange={(event) => setSelectedAgentId(event.target.value)}
+              onValueChange={setSelectedAgentId}
               value={selectedAgentId}
+              variant="field"
             >
               {agentMembers.map((agent) => (
-                <option key={agent.id} value={agent.id}>
+                <SelectItem key={agent.id} value={agent.id}>
                   {agent.displayName}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           </div>
         ) : null}
       </header>

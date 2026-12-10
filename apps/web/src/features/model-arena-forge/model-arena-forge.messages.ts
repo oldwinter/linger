@@ -147,7 +147,7 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
 
   // LoRA Forge
   forgeExperimentalNotice:
-    "Experimental on 24 GB Macs: idle telemetry is still being hardened and local training does not yet unload active oMLX models automatically. Unload large local models before starting a run.",
+    "Experimental: idle resource detection is still being refined and local training does not yet unload active oMLX models automatically. Unload large local models before starting a run.",
   forgeHeading: "Nightly Idle Personal LoRA Forge",
   forgeSubtitle:
     "Build scrubbed personal datasets, train local LoRA adapters only when hardware is idle and cool, and evaluate Base vs LoRA before activating.",

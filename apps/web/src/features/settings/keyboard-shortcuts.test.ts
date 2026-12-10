@@ -60,8 +60,27 @@ describe("keyboardShortcutGroups", () => {
     ]);
 
     const roomFind = filterKeyboardShortcutGroups("ctrl f");
+    expect(roomFind.map((group) => group.title)).toEqual(["In a Room"]);
     expect(roomFind[0]?.shortcuts.map((shortcut) => shortcut.action)).toEqual([
       "Search in current room",
     ]);
+
+    const openSettings = filterKeyboardShortcutGroups("ctrl ,");
+    expect(openSettings.map((group) => group.title)).toEqual(["Global"]);
+    expect(
+      openSettings[0]?.shortcuts.map((shortcut) => shortcut.action),
+    ).toEqual(["Open Settings"]);
+
+    const toggleSidebar = filterKeyboardShortcutGroups("ctrl \\");
+    expect(toggleSidebar.map((group) => group.title)).toEqual(["Global"]);
+    expect(
+      toggleSidebar[0]?.shortcuts.map((shortcut) => shortcut.action),
+    ).toEqual(["Toggle sidebar"]);
+
+    const historyNav = filterKeyboardShortcutGroups("ctrl [");
+    expect(historyNav.map((group) => group.title)).toEqual(["Global"]);
+    expect(historyNav[0]?.shortcuts.map((shortcut) => shortcut.action)).toEqual(
+      ["Go back or forward"],
+    );
   });
 });

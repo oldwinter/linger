@@ -2,14 +2,14 @@ import { defineMessages } from "@/i18n/messages";
 
 export const herdrCoreMessages = defineMessages("herdrCore", {
   workbenchTitle: "Live Terminals",
-  workbenchSubtitle: "Monitor and steer herdr-core terminals and sub-agents",
+  workbenchSubtitle: "Monitor and steer live terminals and sub-agents",
   transportDirect: "Direct local bridge",
   transportRelay: "TeamHub relay",
   computerLabel: "Computer",
   selectComputer: "Select computer",
   noComputersTitle: "No Local Computer connected",
   noComputersBody:
-    "Connect a Local Computer first to inspect or launch herdr-core terminals.",
+    "Connect a Local Computer first to inspect or launch live terminals.",
   notInstalledTitle: "herdr-core is not installed on this Computer",
   notInstalledBody:
     "Install herdr-core (hc) on this Computer, then refresh to view and control live terminals.",
@@ -21,7 +21,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   copyCommand: "Copy command",
   notImplementedTitle: "Terminal control plane unavailable",
   notImplementedBody:
-    "This server does not expose the herdr-core API yet. Connect from LingerX Desktop for direct local access.",
+    "This server does not expose the live terminals API yet. Connect from LingerX Desktop for direct local access.",
   offlineTitle: "Computer is offline",
   offlineBody:
     "Reconnect this Computer or check your network connection to access live terminals.",
@@ -158,7 +158,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchShortcutHint: "Press ⌘/Ctrl+Enter to launch",
   launchSubmit: "Launch",
   launchCancel: "Cancel",
-  cockpitTitle: "herdr-core Terminals",
+  cockpitTitle: "Live terminals",
   cockpitLiveCount: "{count} live",
   cockpitWorkingCount: "{count} working",
   cockpitBlockedCount: "{count} waiting",
@@ -174,13 +174,12 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   cockpitJumpErrors: "Error terminals",
   cockpitOpenWorkbench: "Open workbench",
   cockpitOffline: "herdr-core offline",
-  cockpitOfflineHint:
-    "Reconnect this Computer to monitor live herdr-core terminals.",
+  cockpitOfflineHint: "Reconnect this Computer to monitor live terminals.",
   cockpitNotInstalled: "herdr-core not installed",
   cockpitUnavailable: "herdr-core unavailable",
   cockpitUnavailableHint:
     "Install or start herdr-core on this Computer to monitor live terminals here.",
-  cockpitChecking: "Checking herdr-core…",
+  cockpitChecking: "Checking local terminals…",
   toggleSidebar: "Terminals",
   backToList: "All terminals",
   closePanel: "Close",

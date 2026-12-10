@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { cn } from "@/lib/cn";
+import { ApiKeysSettings } from "@/features/settings/api-keys-settings";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -91,6 +92,25 @@ function matchesWebhooksShortcutQuery(
     t(m.webhooksShortcutTitle).toLowerCase().includes(normalizedQuery) ||
     t(m.webhooksShortcutSummary).toLowerCase().includes(normalizedQuery) ||
     t(m.filterWebhooks).toLowerCase().includes(normalizedQuery)
+  );
+}
+
+function matchesConnectorProviderQuery(
+  normalizedQuery: string,
+  t: Translate,
+): boolean {
+  if (!normalizedQuery) return true;
+  const haystacks = [
+    "composio",
+    "api key",
+    "api keys",
+    "provider",
+    t(m.connectorProviderHeading),
+  ];
+  return haystacks.some(
+    (text) =>
+      text.toLowerCase().includes(normalizedQuery) ||
+      normalizedQuery.includes(text.toLowerCase()),
   );
 }
 
@@ -239,6 +259,13 @@ export function ConnectedAppsPage() {
     effectiveFilter === "all" &&
     hasSearch &&
     matchesWebhooksShortcutQuery(normalizedQuery, t);
+  const composioKeySource = apps.data?.provider_key?.source;
+  const composioConfigured =
+    composioKeySource !== undefined && composioKeySource !== "none";
+  const showConnectorProvider =
+    effectiveFilter === "all" &&
+    (!connectedOnly || composioConfigured) &&
+    (!hasSearch || matchesConnectorProviderQuery(normalizedQuery, t));
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -250,7 +277,10 @@ export function ConnectedAppsPage() {
     !searchFilter &&
     (!filteredApps ||
       filteredApps.length > 0 ||
-      (!showSearch && !showWebhooksShortcut && !showDirectGoogle));
+      (!showSearch &&
+        !showWebhooksShortcut &&
+        !showDirectGoogle &&
+        !showConnectorProvider));
   const emptyMessage = hasSearch
     ? effectiveFilter !== "all" || connectedOnly
       ? t(m.noConnectorsMatchInView, { query: trimmedQuery })
@@ -408,10 +438,10 @@ export function ConnectedAppsPage() {
                 ) : null}
               </label>
             </div>
-            <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
               <div
                 aria-label={t(m.connectorCategories)}
-                className="flex min-w-0 flex-1 flex-wrap items-center gap-2"
+                className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 role="group"
               >
                 {filters.map((item) => (
@@ -553,6 +583,27 @@ export function ConnectedAppsPage() {
                 >
                   {t(m.openWebhooks)}
                 </Button>
+              </section>
+            ) : null}
+            {showConnectorProvider ? (
+              <section
+                aria-labelledby="connector-provider-heading"
+                className={
+                  showApps ||
+                  showSearch ||
+                  showDirectGoogle ||
+                  showWebhooksShortcut
+                    ? "mt-7"
+                    : undefined
+                }
+              >
+                <h2
+                  className="mb-2.5 text-[14px] font-medium text-muted-foreground"
+                  id="connector-provider-heading"
+                >
+                  {t(m.connectorProviderHeading)}
+                </h2>
+                <ApiKeysSettings embedded />
               </section>
             ) : null}
             {webhooksFilter ? (

@@ -593,7 +593,7 @@ describe("Direct Room assigned background Work Items", () => {
     ).toBeVisible();
   });
 
-  it("uses Town semantic status tokens instead of OS-bound Tailwind dark: classes on Direct Room badges", () => {
+  it("uses Town neutral .town-badge status classes instead of OS-bound Tailwind dark: classes on Direct Room badges", () => {
     for (const status of [
       "running",
       "waiting_for_approval",
@@ -605,12 +605,13 @@ describe("Direct Room assigned background Work Items", () => {
       "open",
     ] as const) {
       expect(workItemStatusBadgeClassName(status)).not.toContain("dark:");
+      expect(workItemStatusBadgeClassName(status)).toContain("town-badge");
     }
-    expect(workItemStatusBadgeClassName("completed")).toContain(
-      "--app-status-success-text",
+    expect(workItemStatusBadgeClassName("completed")).toBe(
+      "town-badge town-badge-success",
     );
-    expect(workItemStatusBadgeClassName("waiting_for_approval")).toContain(
-      "--app-status-warning-text",
+    expect(workItemStatusBadgeClassName("waiting_for_approval")).toBe(
+      "town-badge town-badge-warning",
     );
   });
 });

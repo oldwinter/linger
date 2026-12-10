@@ -1,6 +1,6 @@
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { useId } from "react";
 
-import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { useT } from "@/i18n/use-translation";
 
 import { computerSetupMessages } from "./computer-setup.messages";
@@ -64,28 +64,24 @@ export function ComputerPlatformSelector({
   onChange: (platform: ComputerPlatform) => void;
 }) {
   const t = useT();
+  const selectId = useId();
+  const label = t(computerSetupMessages.operatingSystem);
   return (
-    <label className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-      {t(computerSetupMessages.operatingSystem)}
-      <span className="relative inline-flex items-center">
-        <select
-          className="h-8 appearance-none rounded-md border border-border bg-card pl-2.5 pr-8 text-sm text-foreground transition-colors duration-150 hover:border-border-hover focus-visible:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          value={value}
-          onChange={(event) => onChange(event.target.value as ComputerPlatform)}
-        >
-          <option value="" disabled>
-            {t(computerSetupMessages.chooseOperatingSystem)}
-          </option>
-          <option value="darwin">macOS</option>
-          <option value="win32">Windows</option>
-          <option value="linux">Linux</option>
-        </select>
-        <Icon
-          className="pointer-events-none absolute right-2 text-muted-foreground"
-          icon={ArrowDown01Icon}
-          size={14}
-        />
-      </span>
-    </label>
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <label htmlFor={selectId}>{label}</label>
+      <Select
+        aria-label={label}
+        className="min-h-0 h-8 min-w-36 rounded-md border border-input px-2.5 py-0 text-sm hover:border-border-hover focus-visible:border-foreground/70 aria-expanded:border-foreground/70"
+        id={selectId}
+        onValueChange={(next) => onChange(next as ComputerPlatform)}
+        placeholder={t(computerSetupMessages.chooseOperatingSystem)}
+        value={value}
+        variant="field"
+      >
+        <SelectItem value="darwin">macOS</SelectItem>
+        <SelectItem value="win32">Windows</SelectItem>
+        <SelectItem value="linux">Linux</SelectItem>
+      </Select>
+    </div>
   );
 }

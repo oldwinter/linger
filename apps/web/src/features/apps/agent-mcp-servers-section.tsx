@@ -11,6 +11,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -325,20 +326,20 @@ export function AgentMcpServersSection({
             >
               {t(m.transportLabel)}
             </label>
-            <select
+            <Select
+              aria-label={t(m.transportLabel)}
+              className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
               id={`${formId}-transport`}
+              onValueChange={(next) => setTransport(next as AgentMcpTransport)}
               value={transport}
-              onChange={(event) =>
-                setTransport(event.target.value as AgentMcpTransport)
-              }
-              className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+              variant="field"
             >
-              <option value="streamable_http">
+              <SelectItem value="streamable_http">
                 {t(m.transportStreamableHttp)}
-              </option>
-              <option value="sse">{t(m.transportSse)}</option>
-              <option value="stdio">{t(m.transportStdio)}</option>
-            </select>
+              </SelectItem>
+              <SelectItem value="sse">{t(m.transportSse)}</SelectItem>
+              <SelectItem value="stdio">{t(m.transportStdio)}</SelectItem>
+            </Select>
           </div>
 
           {transport === "stdio" ? (
@@ -350,18 +351,20 @@ export function AgentMcpServersSection({
                 >
                   {t(m.commandLabel)}
                 </label>
-                <select
+                <Select
+                  aria-label={t(m.commandLabel)}
+                  className="min-h-0 h-8 w-full rounded-md border border-input bg-background px-2.5 py-0 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
                   id={`${formId}-command`}
+                  onValueChange={setCommand}
                   value={command}
-                  onChange={(event) => setCommand(event.target.value)}
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                  variant="field"
                 >
                   {ALLOWED_STDIO_COMMANDS.map((cmd) => (
-                    <option key={cmd} value={cmd}>
+                    <SelectItem key={cmd} value={cmd}>
                       {cmd}
-                    </option>
+                    </SelectItem>
                   ))}
-                </select>
+                </Select>
               </div>
               <div className="flex flex-col gap-1">
                 <label

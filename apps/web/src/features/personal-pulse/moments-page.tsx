@@ -1,5 +1,6 @@
 import {
   AiBrain01Icon,
+  AlertCircleIcon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUp01Icon,
@@ -27,6 +28,7 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { StatusPill } from "@/components/ui/status-pill";
 import { dispatchOpenActionCenter } from "@/features/rooms/action-center/action-center-events";
 import {
   needsYouInboxCount,
@@ -38,7 +40,14 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { EditionAudioStrip } from "./edition-audio-strip";
+import {
+  editionSlotForDate,
+  formatEditorialDate,
+  formatMomentTime,
+  resolveLocalEditionSlot,
+} from "./moments-time";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
+import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
   useMomentsEdition,
   useRecordMomentFeedback,
@@ -69,22 +78,29 @@ function editionLabel(slot: PersonalMomentsEditionSlot | undefined) {
   }
 }
 
-function proofBadgeTone(status: string): string {
+interface MomentFeedbackNotice {
+  readonly isError: boolean;
+  readonly text: string;
+}
+
+type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
+
+function proofBadgeTone(status: string): PillTone {
   switch (status) {
     case "verified":
     case "active":
     case "on_track":
-      return "town-badge-success";
+      return "success";
     case "drifting":
     case "waiting":
     case "waiting_on_you":
     case "shadow":
-      return "town-badge-warning";
+      return "warning";
     case "in_progress":
     case "running":
-      return "town-badge-info";
+      return "info";
     default:
-      return "town-badge-neutral";
+      return "neutral";
   }
 }
 
@@ -165,11 +181,12 @@ function localizeEditionHeadline(
 
 function localizeEditionNarration(
   edition: NonNullable<ReturnType<typeof useMomentsEdition>["data"]>,
+  localSlot: PersonalMomentsEditionSlot,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
   const base = t(m.narrationSummary, {
     contracts: edition.metrics.locked_contracts,
-    edition: t(editionLabel(edition.edition_slot)),
+    edition: t(editionLabel(localSlot)),
     goals: edition.metrics.active_goals,
     rules: edition.metrics.active_proactive_rules,
     sparks: edition.metrics.fresh_ideas,
@@ -178,37 +195,6 @@ function localizeEditionNarration(
   return top
     ? `${base} ${t(m.narrationFocusLead, { title: top.title })}`
     : base;
-}
-
-function formatEditorialDate(dayStr: string, locale: string): string {
-  const parsed = new Date(`${dayStr}T12:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) return dayStr;
-  try {
-    return new Intl.DateTimeFormat(locale, {
-      day: "numeric",
-      month: "long",
-      timeZone: "UTC",
-      weekday: "long",
-      year: "numeric",
-    }).format(parsed);
-  } catch {
-    return dayStr;
-  }
-}
-
-function formatMomentTime(iso: string, locale: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  try {
-    return new Intl.DateTimeFormat(locale, {
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      month: "short",
-    }).format(date);
-  } catch {
-    return "";
-  }
 }
 
 export function MomentsPage() {
@@ -220,8 +206,11 @@ export function MomentsPage() {
     ReadonlySet<string>
   >(() => new Set());
   const [feedbackNotices, setFeedbackNotices] = useState<
-    Readonly<Record<string, string>>
+    Readonly<Record<string, MomentFeedbackNotice>>
   >({});
+  const [pendingFeedbackKeys, setPendingFeedbackKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
 
   const editionQuery = useMomentsEdition(tenantId, category);
   const recordFeedback = useRecordMomentFeedback(tenantId);
@@ -255,6 +244,11 @@ export function MomentsPage() {
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
   ) {
+    setPendingFeedbackKeys((current) => {
+      const next = new Set(current);
+      next.add(item.key);
+      return next;
+    });
     try {
       const res = await recordFeedback.mutateAsync({
         action,
@@ -269,44 +263,53 @@ export function MomentsPage() {
       }
       setFeedbackNotices((current) => ({
         ...current,
-        [item.key]: confirmation,
+        [item.key]: { isError: false, text: confirmation },
       }));
     } catch {
       setFeedbackNotices((current) => ({
         ...current,
-        [item.key]: t(m.feedbackFailed),
+        [item.key]: { isError: true, text: t(m.feedbackFailed) },
       }));
+    } finally {
+      setPendingFeedbackKeys((current) => {
+        const next = new Set(current);
+        next.delete(item.key);
+        return next;
+      });
     }
   }
 
   const edition = editionQuery.data;
+  const localEditionSlot = edition
+    ? resolveLocalEditionSlot(edition.generated_at, edition.edition_slot)
+    : editionSlotForDate(new Date());
 
   return (
     <main className="workspace-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto bg-app-surface">
-      <div className="mx-auto flex w-full max-w-6xl flex-col gap-7 px-5 py-7 sm:px-8 sm:py-9">
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-6 px-5 py-6 sm:px-8 sm:py-8">
+        <PersonalPulseNav active="moments" tenantId={tenantId} />
+
         {/* Editorial Masthead */}
         <header className="rounded-2xl border border-border bg-card p-6 shadow-xs">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground px-2.5 py-1 text-[11px] font-medium text-background">
                 <Icon icon={Sun03Icon} size={13} />
-                {t(
-                  edition
-                    ? editionLabel(edition.edition_slot)
-                    : m.editionMorning,
-                )}
+                {t(editionLabel(localEditionSlot))}
               </span>
               {edition ? (
                 <span className="text-xs text-muted-foreground">
-                  {formatEditorialDate(edition.reference_day, locale)}
+                  {formatEditorialDate(
+                    edition.generated_at,
+                    edition.reference_day,
+                    locale,
+                  )}
                 </span>
               ) : null}
-              <span className="town-badge town-badge-success">
-                {t(m.localFirstBadge)}
-              </span>
             </div>
 
             <Button
+              className="rounded-lg"
               loading={editionQuery.isFetching}
               onClick={() => void editionQuery.refetch()}
               size="compact"
@@ -341,7 +344,11 @@ export function MomentsPage() {
 
             {edition ? (
               <EditionAudioStrip
-                narration={localizeEditionNarration(edition, t)}
+                narration={localizeEditionNarration(
+                  edition,
+                  localEditionSlot,
+                  t,
+                )}
                 tenantId={tenantId}
               />
             ) : null}
@@ -385,14 +392,19 @@ export function MomentsPage() {
             className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-5 py-3.5"
           >
             <div className="flex items-center gap-3">
-              <span className="town-badge town-badge-warning">
+              <StatusPill tone="warning">
                 {t(m.needsYouSpotlightTitle)}
-              </span>
+              </StatusPill>
               <p className="text-sm text-foreground">
-                {t(m.needsYouSpotlightCount, { count: pendingNeedsYouCount })}
+                {pendingNeedsYouCount === 1
+                  ? t(m.needsYouSpotlightCountSingle)
+                  : t(m.needsYouSpotlightCount, {
+                      count: pendingNeedsYouCount,
+                    })}
               </p>
             </div>
             <Button
+              className="rounded-lg"
               onClick={() => dispatchOpenActionCenter("needs-you")}
               size="compact"
               tone="primary"
@@ -437,11 +449,9 @@ export function MomentsPage() {
                     <span className="font-mono text-[11px] font-medium text-muted-foreground">
                       0{item.rank}
                     </span>
-                    <span
-                      className={`town-badge ${proofBadgeTone(item.status_label)}`}
-                    >
+                    <StatusPill tone={proofBadgeTone(item.status_label)}>
                       {localizeFocusStatus(item.status_label, t)}
-                    </span>
+                    </StatusPill>
                   </div>
                   <div className="pl-1">
                     <h3 className="text-[15px] font-medium leading-snug text-foreground group-hover:underline">
@@ -467,6 +477,7 @@ export function MomentsPage() {
               <div className="flex items-center gap-2">
                 <Link
                   className={buttonClassName({
+                    className: "rounded-lg",
                     size: "compact",
                     tone: "secondary",
                   })}
@@ -477,6 +488,7 @@ export function MomentsPage() {
                 </Link>
                 <Link
                   className={buttonClassName({
+                    className: "rounded-lg",
                     size: "compact",
                     tone: "primary",
                   })}
@@ -513,6 +525,7 @@ export function MomentsPage() {
               >
                 <p className="text-sm text-destructive">{t(m.loadFailed)}</p>
                 <Button
+                  className="rounded-lg"
                   onClick={() => void editionQuery.refetch()}
                   size="compact"
                   tone="secondary"
@@ -531,6 +544,7 @@ export function MomentsPage() {
                 {edition.moments.map((item) => {
                   const proofOpen = expandedProofKeys.has(item.key);
                   const notice = feedbackNotices[item.key];
+                  const isFeedbackPending = pendingFeedbackKeys.has(item.key);
                   return (
                     <li
                       className="rounded-xl border border-border bg-card p-4 transition-colors hover:border-border-hover"
@@ -538,18 +552,20 @@ export function MomentsPage() {
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className={`town-badge ${proofBadgeTone(item.proof?.status ?? "neutral")}`}
+                          <StatusPill
+                            tone={proofBadgeTone(
+                              item.proof?.status ?? "neutral",
+                            )}
                           >
                             {localizeSourceLabel(item.source_label, t)}
-                          </span>
+                          </StatusPill>
                           <span className="text-xs text-muted-foreground">
                             {formatMomentTime(item.timestamp, locale)}
                           </span>
                         </div>
                         {item.route_path ? (
                           <Link
-                            className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                            className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                             to={item.route_path}
                           >
                             {t(m.open)}
@@ -587,7 +603,7 @@ export function MomentsPage() {
                             {item.proof.detail ? (
                               <button
                                 aria-expanded={proofOpen}
-                                className="inline-flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                 onClick={() => toggleProof(item.key)}
                                 type="button"
                               >
@@ -614,7 +630,7 @@ export function MomentsPage() {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <FeedbackPill
                             active={item.feedback_action === "tell_sooner"}
-                            disabled={recordFeedback.isPending}
+                            disabled={isFeedbackPending}
                             icon={BellIcon}
                             label={t(m.feedbackTellSooner)}
                             onClick={() =>
@@ -623,7 +639,7 @@ export function MomentsPage() {
                           />
                           <FeedbackPill
                             active={item.feedback_action === "follow_up_later"}
-                            disabled={recordFeedback.isPending}
+                            disabled={isFeedbackPending}
                             icon={Clock01Icon}
                             label={t(m.feedbackLater)}
                             onClick={() =>
@@ -632,7 +648,7 @@ export function MomentsPage() {
                           />
                           <FeedbackPill
                             active={item.feedback_action === "stay_silent"}
-                            disabled={recordFeedback.isPending}
+                            disabled={isFeedbackPending}
                             icon={BellOffIcon}
                             label={t(m.feedbackSilent)}
                             onClick={() =>
@@ -641,7 +657,7 @@ export function MomentsPage() {
                           />
                           <FeedbackPill
                             active={item.feedback_action === "keep_note"}
-                            disabled={recordFeedback.isPending}
+                            disabled={isFeedbackPending}
                             icon={Note01Icon}
                             label={t(m.feedbackKeepNote)}
                             onClick={() =>
@@ -651,11 +667,22 @@ export function MomentsPage() {
                         </div>
                         {notice ? (
                           <span
-                            className="inline-flex items-center gap-1 text-xs text-muted-foreground"
-                            role="status"
+                            className={`inline-flex items-center gap-1 text-xs ${
+                              notice.isError
+                                ? "text-app-danger"
+                                : "text-muted-foreground"
+                            }`}
+                            role={notice.isError ? "alert" : "status"}
                           >
-                            <Icon icon={CheckmarkCircle02Icon} size={13} />
-                            {notice}
+                            <Icon
+                              icon={
+                                notice.isError
+                                  ? AlertCircleIcon
+                                  : CheckmarkCircle02Icon
+                              }
+                              size={13}
+                            />
+                            {notice.text}
                           </span>
                         ) : null}
                       </div>
@@ -674,6 +701,7 @@ export function MomentsPage() {
                 <div className="flex flex-wrap gap-2">
                   <Link
                     className={buttonClassName({
+                      className: "rounded-lg",
                       size: "compact",
                       tone: "primary",
                     })}
@@ -684,6 +712,7 @@ export function MomentsPage() {
                   </Link>
                   <Link
                     className={buttonClassName({
+                      className: "rounded-lg",
                       size: "compact",
                       tone: "secondary",
                     })}
@@ -720,19 +749,17 @@ export function MomentsPage() {
                         {rule.text}
                       </p>
                       <div className="mt-1.5 flex items-center gap-1.5">
-                        <span
-                          className={`town-badge ${
-                            rule.status === "active"
-                              ? "town-badge-success"
-                              : "town-badge-warning"
-                          }`}
+                        <StatusPill
+                          tone={
+                            rule.status === "active" ? "success" : "warning"
+                          }
                         >
                           {t(
                             rule.status === "active"
                               ? m.dreamingRuleActive
                               : m.dreamingRuleShadow,
                           )}
-                        </span>
+                        </StatusPill>
                         <span className="text-[11px] text-muted-foreground">
                           {t(
                             rule.source === "user"
@@ -752,7 +779,7 @@ export function MomentsPage() {
 
               <div className="mt-3 border-t border-border/70 pt-3">
                 <Link
-                  className="inline-flex items-center gap-1 text-xs font-medium text-foreground hover:underline"
+                  className="inline-flex items-center gap-1 rounded text-xs font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   to={`/t/${encodeURIComponent(tenantId)}/settings/general`}
                 >
                   {t(m.manageRulesLink)}

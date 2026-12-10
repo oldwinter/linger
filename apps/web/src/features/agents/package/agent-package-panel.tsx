@@ -6,10 +6,11 @@ import {
   Upload01Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { cn } from "@/lib/cn";
 import {
   teamHubIdentityQueryOptions,
@@ -98,6 +99,7 @@ export function AgentPackagePanel({
 
 function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
   const t = useT();
+  const agentSelectId = useId();
   const { client } = useTeamHubRuntime();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const agentsQuery = useQuery(tenantAgentsQueryOptions(client, tenantId));
@@ -217,28 +219,33 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
 
   return (
     <div className="space-y-3">
-      <label className="block space-y-1 text-xs">
-        <span className="font-medium text-foreground">
+      <div className="space-y-1 text-xs">
+        <label
+          className="block font-medium text-foreground"
+          htmlFor={agentSelectId}
+        >
           {t(m.selectAgentLabel)}
-        </span>
-        <select
+        </label>
+        <Select
           aria-label={t(m.selectAgentLabel)}
-          className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onChange={(event) => {
-            setSelectedAgentId(event.target.value);
+          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs hover:border-border-hover hover:bg-accent focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-accent"
+          id={agentSelectId}
+          onValueChange={(next) => {
+            setSelectedAgentId(next);
             setBlocked(null);
             setSuccessFilename(null);
             setErrorMessage(null);
           }}
           value={effectiveAgentId}
+          variant="field"
         >
           {exportableAgents.map((agent) => (
-            <option key={agent.actor.id} value={agent.actor.id}>
+            <SelectItem key={agent.actor.id} value={agent.actor.id}>
               {agent.actor.display_name}
-            </option>
+            </SelectItem>
           ))}
-        </select>
-      </label>
+        </Select>
+      </div>
 
       <div className="space-y-1.5 rounded-xl border border-border bg-muted/30 p-3 text-xs">
         {(

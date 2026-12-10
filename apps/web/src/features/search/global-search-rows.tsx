@@ -1,15 +1,22 @@
 import {
+  Activity01Icon,
+  AiBrain01Icon,
   AiChipIcon,
   ArrowRight01Icon,
   ArrowTurnBackwardIcon,
   BookOpen01Icon,
+  Building02Icon,
   Calendar03Icon,
   Cancel01Icon,
   Clock01Icon,
   Compass01Icon,
   DashboardSquare01Icon,
+  EyeIcon,
+  Flag01Icon,
   FlashIcon,
+  HeadphonesIcon,
   Idea01Icon,
+  InformationCircleIcon,
   Key01Icon,
   KeyboardIcon,
   LaptopIcon,
@@ -19,9 +26,10 @@ import {
   Plug01Icon,
   Search01Icon,
   Settings01Icon,
+  Shield01Icon,
+  SmartPhone01Icon,
   SparklesIcon,
   Sun03Icon,
-  UserIcon,
 } from "@hugeicons/core-free-icons";
 import type { CSSProperties, ReactNode } from "react";
 
@@ -365,21 +373,39 @@ function rowLines(
 export function placeIcon(id: string): IconSvgElement {
   if (id === "dashboard") return DashboardSquare01Icon;
   if (id === "library") return LibrariesIcon;
+  if (id === "moments") return Sun03Icon;
+  if (id === "ideas") return Idea01Icon;
+  if (id === "goals") return Flag01Icon;
   if (id === "meetings" || id.startsWith("meeting-")) return Mic01Icon;
   if (id === "wiki" || id.startsWith("wiki-")) return BookOpen01Icon;
+  if (id === "briefing") return HeadphonesIcon;
+  if (id === "studio") return Building02Icon;
   if (id === "connectors") return Plug01Icon;
   if (id === "messages") return Message01Icon;
   if (id === "settings") return Settings01Icon;
-  if (id === "profile") return UserIcon;
-  if (id === "security") return Key01Icon;
   if (id === "my-rules") return Idea01Icon;
   if (id === "shortcuts") return KeyboardIcon;
   if (id === "computers") return LaptopIcon;
+  if (id === "phones") return SmartPhone01Icon;
   if (id === "models") return AiChipIcon;
+  if (id === "system-models" || id === "model-arena") return AiBrain01Icon;
+  if (id === "voice") return Mic01Icon;
+  if (id === "services") return Key01Icon;
+  if (id === "system") return Activity01Icon;
+  if (id === "privacy-router") return Shield01Icon;
+  if (id === "ambient-recall") return EyeIcon;
+  if (id === "about") return InformationCircleIcon;
   if (id === "daily-review") return Calendar03Icon;
   if (id === "who-is-awake") return FlashIcon;
   if (id === "catch-up") return SparklesIcon;
   if (id === "cycle-theme") return Sun03Icon;
+  if (id === "new-room") return Message01Icon;
+  if (id === "new-work-item") return DashboardSquare01Icon;
+  if (id === "new-document") return LibrariesIcon;
+  if (id === "capture-spark") return Idea01Icon;
+  if (id === "new-goal") return Flag01Icon;
+  if (id === "open-action-center") return Activity01Icon;
+  if (id === "toggle-sidebar") return Compass01Icon;
   return Compass01Icon;
 }
 

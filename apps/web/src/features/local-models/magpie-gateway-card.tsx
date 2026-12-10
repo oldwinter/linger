@@ -5,7 +5,6 @@ import {
   ClipboardCopyIcon,
   InformationCircleIcon,
   RefreshIcon,
-  Shield01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,6 +23,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
+import { StatusPill } from "@/components/ui/status-pill";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import {
@@ -739,19 +739,19 @@ export function MagpieGatewayCard({
   const isWarningSurface =
     cardState === "offline" && Boolean(status?.enabled) && !computerOffline;
 
-  const badgeToneClass = (() => {
+  const badgeTone = (() => {
     switch (cardState) {
       case "taken_over":
       case "ready":
-        return "bg-[var(--app-status-success-surface)] text-app-success";
+        return "success" as const;
       case "offline":
       case "stopped":
-        return "border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]";
+        return "warning" as const;
       case "waiting_handshake":
       case "switching":
-        return "border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]";
+        return "info" as const;
       default:
-        return "bg-muted text-muted-foreground";
+        return "neutral" as const;
     }
   })();
 
@@ -835,15 +835,6 @@ export function MagpieGatewayCard({
     }
   })();
 
-  const dotClass =
-    cardState === "taken_over" || cardState === "ready"
-      ? "bg-app-success"
-      : cardState === "offline" || cardState === "stopped"
-        ? "bg-[var(--app-status-warning-text)]"
-        : cardState === "waiting_handshake" || cardState === "switching"
-          ? "bg-[var(--app-card-info-text)] motion-safe:animate-pulse motion-reduce:animate-none"
-          : "bg-muted-foreground/60";
-
   return (
     <>
       <section
@@ -862,38 +853,15 @@ export function MagpieGatewayCard({
         <div className="flex flex-col items-start justify-between gap-3 sm:flex-row sm:items-start">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium",
-                  badgeToneClass,
-                )}
-              >
-                <span
-                  aria-hidden
-                  className={cn("size-1.5 shrink-0 rounded-full", dotClass)}
-                />
-                {badgeText}
-              </span>
+              <StatusPill tone={badgeTone}>{badgeText}</StatusPill>
               {status?.airlock_active &&
               (cardState === "ready" ||
                 cardState === "taken_over" ||
                 cardState === "offline") ? (
-                <span
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-full border border-[var(--app-card-info-border)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-card-info-text)]",
-                    isWarningSurface
-                      ? "bg-card shadow-outline"
-                      : "bg-[var(--app-card-info-surface)]",
-                  )}
-                >
-                  <Icon icon={Shield01Icon} size={12} />
-                  {t(m.badgeAirlock)}
-                </span>
+                <StatusPill tone="info">{t(m.badgeAirlock)}</StatusPill>
               ) : null}
               {readOnly ? (
-                <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
-                  {t(m.badgeReadOnly)}
-                </span>
+                <StatusPill tone="neutral">{t(m.badgeReadOnly)}</StatusPill>
               ) : null}
             </div>
 
@@ -936,6 +904,7 @@ export function MagpieGatewayCard({
             {cardState === "not_installed" && !readOnly ? (
               <>
                 <Button
+                  className="rounded-lg"
                   data-voice-risk="confirm"
                   disabled={computerOffline}
                   onClick={() => setInstallDialogOpen(true)}
@@ -962,6 +931,7 @@ export function MagpieGatewayCard({
             {cardState === "waiting_handshake" && !readOnly ? (
               <>
                 <Button
+                  className="rounded-lg"
                   disabled={computerOffline || recheckMutation.isPending}
                   loading={recheckMutation.isPending}
                   onClick={() => {
@@ -988,6 +958,7 @@ export function MagpieGatewayCard({
 
             {cardState === "stopped" && !readOnly ? (
               <Button
+                className="rounded-lg"
                 disabled={computerOffline || recheckMutation.isPending}
                 loading={recheckMutation.isPending}
                 onClick={() => recheckMutation.mutate()}
@@ -1004,6 +975,7 @@ export function MagpieGatewayCard({
             {cardState === "ready" && !readOnly ? (
               <>
                 <Button
+                  className="rounded-lg"
                   data-voice-risk="confirm"
                   disabled={computerOffline || isSwitching}
                   onClick={handleTakeoverClick}
@@ -1065,6 +1037,7 @@ export function MagpieGatewayCard({
             {cardState === "offline" && !readOnly ? (
               <>
                 <Button
+                  className="rounded-lg"
                   disabled={computerOffline || recheckMutation.isPending}
                   loading={recheckMutation.isPending}
                   onClick={() => recheckMutation.mutate()}
@@ -1227,12 +1200,12 @@ export function MagpieGatewayCard({
                       status.airlock_active,
                       t,
                     );
-                    const statusPillClass =
+                    const statusTone =
                       item.status === "taken_over"
-                        ? "bg-[var(--app-status-success-surface)] text-app-success"
+                        ? ("success" as const)
                         : item.status === "paused_unsupported_protocol"
-                          ? "border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
-                          : "bg-muted text-muted-foreground";
+                          ? ("warning" as const)
+                          : ("neutral" as const);
                     const statusLabel =
                       item.status === "taken_over"
                         ? t(m.badgeTakenOver)
@@ -1252,14 +1225,9 @@ export function MagpieGatewayCard({
                           <span className="font-medium text-foreground">
                             {runtimeLabel(item.runtime)}
                           </span>
-                          <span
-                            className={cn(
-                              "inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium",
-                              statusPillClass,
-                            )}
-                          >
+                          <StatusPill tone={statusTone}>
                             {statusLabel}
-                          </span>
+                          </StatusPill>
                         </div>
                         {reason ? (
                           <p className="text-muted-foreground">{reason}</p>
@@ -1360,6 +1328,7 @@ export function MagpieGatewayCard({
                 {t(commonMessages.cancel)}
               </Button>
               <Button
+                className="rounded-lg"
                 data-voice-risk="confirm"
                 onClick={() => {
                   const action = busyConfirm;
@@ -1570,6 +1539,7 @@ function MagpieInstallDialog({
                 {t(m.openReleasesAction)}
               </Button>
               <Button
+                className="rounded-lg"
                 data-voice-risk="confirm"
                 disabled={!allAcknowledged || installing}
                 loading={installing}
@@ -1584,6 +1554,7 @@ function MagpieInstallDialog({
             </>
           ) : (
             <Button
+              className="rounded-lg"
               data-voice-risk="confirm"
               disabled={!allAcknowledged || installing}
               loading={installing}

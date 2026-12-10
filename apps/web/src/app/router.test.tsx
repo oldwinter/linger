@@ -299,14 +299,33 @@ describe("Web app route contract", () => {
     expect(main).toHaveTextContent("Loading LingerX…");
   });
 
-  it("sends settings/models?tab=keys to settings/services and loads settings/models without a tab", async () => {
+  it("redirects settings/services and settings/models?tab=keys to Connectors and loads settings/models without a tab", async () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
     );
-    expect(
-      matchRoutes(routes, "/t/tenant-a/settings/services")?.at(-1)?.route.path,
-    ).toBe("services");
+    const servicesRoute = matchRoutes(
+      routes,
+      "/t/tenant-a/settings/services",
+    )?.at(-1)?.route;
+    expect(servicesRoute?.path).toBe("services");
+    let servicesThrown: unknown;
+    try {
+      await (servicesRoute?.loader as LoaderFunction)({
+        context: new RouterContextProvider(),
+        params: { tenantId: "tenant-a" },
+        pattern: "/t/:tenantId/settings/services",
+        request: new Request("http://localhost/t/tenant-a/settings/services"),
+        url: new URL("http://localhost/t/tenant-a/settings/services"),
+      });
+    } catch (error) {
+      servicesThrown = error;
+    }
+    expect(servicesThrown).toBeInstanceOf(Response);
+    expect((servicesThrown as Response).headers.get("Location")).toBe(
+      "/t/tenant-a/apps",
+    );
+
     const route = matchRoutes(routes, "/t/tenant-a/settings/models")?.at(
       -1,
     )?.route;
@@ -331,7 +350,7 @@ describe("Web app route contract", () => {
     }
     expect(thrown).toBeInstanceOf(Response);
     expect((thrown as Response).headers.get("Location")).toBe(
-      "/t/tenant-a/settings/services",
+      "/t/tenant-a/apps",
     );
 
     expect(await load("")).toBeNull();

@@ -1302,9 +1302,10 @@ export function ComposerPrivacyShield({
                   <span className="text-[11px] text-app-muted">
                     {t(m.smartHybridPartnerLabel)}
                   </span>
-                  <div className="w-36">
+                  <div className="w-36 shrink-0">
                     <Select
                       aria-label={t(m.smartHybridPartnerAria)}
+                      className="h-8 min-h-8 w-full shrink-0 rounded-lg border border-border bg-background px-2.5! text-xs! hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
                       disabled={updatePolicy.isPending}
                       onValueChange={(nextPartner) => {
                         const current = policy.hybrid_escalation;
@@ -1324,6 +1325,7 @@ export function ComposerPrivacyShield({
                         policy.hybrid_escalation.cloud_partner_runtime ||
                         "claude"
                       }
+                      variant="field"
                     >
                       <SelectItem value="claude">Claude Code</SelectItem>
                       <SelectItem value="codex">Codex</SelectItem>
@@ -1437,7 +1439,10 @@ export function ComposerPrivacyShield({
 
           {/* Protected Custom Terms */}
           <section className="flex flex-col gap-2">
-            <div className="flex flex-col gap-0.5">
+            <div
+              className="flex flex-col gap-1"
+              data-privacy-glossary-header="true"
+            >
               <span className="text-xs font-medium text-app-ink">
                 {t(pr.glossaryHeading)}
               </span>
@@ -1466,17 +1471,21 @@ export function ComposerPrivacyShield({
                 type="text"
                 value={newTerm}
               />
-              <div className="flex items-center gap-2">
+              <div
+                className="flex items-center gap-2"
+                data-privacy-glossary-row="true"
+              >
                 <div className="min-w-0 flex-1">
                   <Select
                     aria-label={t(pr.glossaryCategoryAria)}
-                    className="h-8 min-h-8 w-full border border-border bg-background text-xs"
+                    className="h-8 min-h-8 w-full shrink-0 rounded-lg border border-border bg-background px-2.5! text-xs! hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
                     onValueChange={(value) => {
                       if (isEntityCategory(value)) {
                         setNewCategory(value);
                       }
                     }}
                     value={newCategory}
+                    variant="field"
                   >
                     {GLOSSARY_CATEGORIES.map((cat) => (
                       <SelectItem key={cat} value={cat}>

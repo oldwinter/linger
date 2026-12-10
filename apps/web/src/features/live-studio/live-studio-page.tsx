@@ -97,7 +97,7 @@ export function LiveStudioPage() {
               <Icon icon={Building02Icon} size={18} />
             </div>
             <div>
-              <h1 className="font-slab text-xl font-semibold text-app-ink">
+              <h1 className="text-xl font-semibold tracking-tight text-app-ink">
                 {t(m.pageTitle)}
               </h1>
               <p className="mt-0.5 text-xs text-app-muted">
@@ -133,7 +133,7 @@ export function LiveStudioPage() {
           >
             <div className="flex items-center gap-2.5 text-sm font-medium text-app-ink">
               <Icon
-                className="shrink-0 text-app-info"
+                className="shrink-0 text-app-muted"
                 icon={Film02Icon}
                 size={17}
               />

@@ -3,6 +3,7 @@ import {
   BookOpen01Icon,
   Mic01Icon,
   Note01Icon,
+  SidebarLeftIcon,
 } from "@hugeicons/core-free-icons";
 import {
   useInfiniteQuery,
@@ -11,12 +12,23 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useBlocker, useParams, useSearchParams } from "react-router";
+import {
+  Link,
+  useBlocker,
+  useLocation,
+  useParams,
+  useSearchParams,
+} from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
+import { SubpageHeader } from "@/components/ui/subpage-header";
+import { librarySubpagesMessages } from "@/features/library/library-subpages.messages";
+import {
+  WORKSPACE_TREE_ID,
+  useWorkspaceTree,
+} from "@/features/library/workspace-tree";
 import {
   broadcastPocketNoteUpdated,
   subscribePocketNoteUpdates,
@@ -127,6 +139,8 @@ interface TodayPocketConflict {
 export function DayReviewPage() {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const location = useLocation();
+  const workspaceTree = useWorkspaceTree();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const [searchParams] = useSearchParams();
   const requested = searchParams.get("date");
@@ -164,6 +178,9 @@ export function DayReviewPage() {
   const onDay = day ? (meetingsByDate(meetings.data ?? []).get(day) ?? []) : [];
   const report = reports.data?.find((entry) => reportDate(entry) === day);
   const library = `/t/${encodeURIComponent(tenantId)}/library`;
+  const isLibraryRoute = location.pathname.includes("/library/");
+  const backTo = isLibraryRoute ? library : meetingsTabPath(tenantId, "week");
+  const backLabel = isLibraryRoute ? t(m.backToLibrary) : t(m.backToMeetings);
   const isToday = Boolean(day && today && day === today);
   const todayText = isToday ? (loadedMatch?.text ?? "") : "";
   const todayUpdatedAt = isToday
@@ -228,220 +245,239 @@ export function DayReviewPage() {
           {null}
         </ModalDialog>
       ) : null}
-      <LibrarySubpageShell
-        backLabel={t(m.backToMeetings)}
-        backTo={meetingsTabPath(tenantId, "week")}
-        headerActions={
-          day ? (
-            <Link
-              className="text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              to={dayShapePath(tenantId, day)}
-            >
-              {isToday ? t(m.shapeOfToday) : t(m.shapeOfThisDay)}
-            </Link>
-          ) : null
-        }
-        headerExtra={
-          day && today ? (
-            <DayStepper day={day} today={today} tenantId={tenantId} />
-          ) : null
-        }
-        title={day ? heading(day, locale) : t(m.thisDay)}
-        viewTabs={
-          <MemoryTimelineTabs active="day" day={day} tenantId={tenantId} />
-        }
-      >
-        <section
-          aria-label={t(m.pocket)}
-          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                <Icon icon={Note01Icon} size={16} />
-              </span>
-              <h2 className="text-sm font-semibold text-foreground">
-                {t(m.pocket)}
-              </h2>
-            </div>
-            <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-              {isToday ? t(m.pocketEditable) : t(m.pocketReadOnly)}
-            </span>
-          </div>
-          {pocketPending ? (
-            <p className="text-sm text-muted-foreground">
-              {t(m.loadingPocket)}
-            </p>
-          ) : pocketError ? (
-            <div className="flex flex-col items-start gap-3" role="alert">
-              <p className="text-sm text-destructive">
-                {t(m.pocketLoadFailed)}
-              </p>
-              <Button
-                onClick={() => {
-                  if (notes.isError) void notes.refetch();
-                  if (needsPastLookup && pastPocket.isError) {
-                    void pastPocket.refetch();
-                  }
-                }}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(commonMessages.retry)}
-              </Button>
-            </div>
-          ) : isToday && today ? (
-            <TodayPocket
-              draft={activeDraft}
-              onDraftChange={setPocketDraft}
-              storedText={todayText}
-              storedUpdatedAt={todayUpdatedAt}
-              tenantId={tenantId}
-              today={today}
-            />
-          ) : pastText ? (
-            <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
-              {pastText}
-            </p>
-          ) : (
-            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-              {t(m.nothingInPocket)}
-            </p>
-          )}
-        </section>
-
-        <section
-          aria-label={t(m.meetings)}
-          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                <Icon icon={Mic01Icon} size={16} />
-              </span>
-              <h2 className="text-sm font-semibold text-foreground">
-                {t(m.meetings)}
-              </h2>
-            </div>
-            {!meetings.isPending && !meetings.isError ? (
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
-                {onDay.length}
-              </span>
-            ) : null}
-          </div>
-          {meetings.isPending ? (
-            <p className="text-sm text-muted-foreground">
-              {t(m.loadingMeetings)}
-            </p>
-          ) : meetings.isError ? (
-            <div className="flex flex-col items-start gap-3" role="alert">
-              <p className="text-sm text-destructive">
-                {t(m.meetingsLoadFailed)}
-              </p>
-              <Button
-                onClick={() => void meetings.refetch()}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(commonMessages.retry)}
-              </Button>
-            </div>
-          ) : onDay.length === 0 ? (
-            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-              {t(m.noMeetings)}
-            </p>
-          ) : (
-            <ul className="flex flex-col gap-2">
-              {onDay.map((meeting) => {
-                const title = meeting.title || meeting.customTitle;
-                const whenLabel = formatMeetingWhen(
-                  meeting.date,
-                  meeting.time,
-                  t,
-                  locale,
-                );
-                return (
-                  <li
-                    className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
-                    key={meeting.id}
+      <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
+          <div className="flex flex-col gap-3 border-b border-border/60 pb-5">
+            <SubpageHeader
+              actions={
+                day ? (
+                  <Link
+                    className="inline-flex min-h-8 items-center rounded-md px-2 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    to={dayShapePath(tenantId, day)}
                   >
-                    <Link
-                      className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      to={meetingPath(tenantId, meeting.id)}
-                    >
-                      {title ?? t(m.meetingNamed, { when: whenLabel })}
-                    </Link>
-                    {title ? (
-                      <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
-                        {meeting.time.slice(0, 5)}
-                      </span>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-
-        <section
-          aria-label={t(m.dailyReport)}
-          className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
-        >
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
-                <Icon icon={BookOpen01Icon} size={16} />
-              </span>
-              <h2 className="text-sm font-semibold text-foreground">
-                {t(m.dailyReport)}
-              </h2>
+                    {isToday ? t(m.shapeOfToday) : t(m.shapeOfThisDay)}
+                  </Link>
+                ) : undefined
+              }
+              backLabel={backLabel}
+              backTo={backTo}
+              leading={
+                workspaceTree.hasList ? (
+                  <Button
+                    aria-controls={WORKSPACE_TREE_ID}
+                    aria-expanded={workspaceTree.open}
+                    aria-label={t(librarySubpagesMessages.openLibraryPages)}
+                    className="sm:hidden"
+                    onClick={() => workspaceTree.setOpen(true)}
+                    size="icon"
+                    title={t(librarySubpagesMessages.libraryPagesTitle)}
+                    tone="ghost"
+                  >
+                    <Icon icon={SidebarLeftIcon} size={16} />
+                  </Button>
+                ) : undefined
+              }
+              title={day ? heading(day, locale) : t(m.thisDay)}
+            />
+            <div className="pt-0.5">
+              <MemoryTimelineTabs active="day" day={day} tenantId={tenantId} />
             </div>
-            {!reports.isPending && !reports.isError ? (
-              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
-                {report ? t(m.reportReady) : t(m.reportPending)}
-              </span>
+            {day && today ? (
+              <DayStepper day={day} today={today} tenantId={tenantId} />
             ) : null}
           </div>
-          {reports.isPending ? (
-            <p className="text-sm text-muted-foreground">
-              {t(m.loadingReport)}
-            </p>
-          ) : reports.isError ? (
-            <div className="flex flex-col items-start gap-3" role="alert">
-              <p className="text-sm text-destructive">
-                {t(m.reportLoadFailed)}
-              </p>
-              <Button
-                onClick={() => void reports.refetch()}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(commonMessages.retry)}
-              </Button>
+          <section
+            aria-label={t(m.pocket)}
+            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                  <Icon icon={Note01Icon} size={16} />
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {t(m.pocket)}
+                </h2>
+              </div>
+              <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+                {isToday ? t(m.pocketEditable) : t(m.pocketReadOnly)}
+              </span>
             </div>
-          ) : report ? (
-            <div className="flex flex-col gap-3">
-              <p className="rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
-                {report.summary || t(m.reportWrittenFallback)}
+            {pocketPending ? (
+              <p className="text-sm text-muted-foreground">
+                {t(m.loadingPocket)}
               </p>
-              <Link
-                className="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={`${library}/wiki/graph?day=${encodeURIComponent(day!)}`}
-              >
-                <span>{t(m.openOnTimeline)}</span>
-                <Icon icon={ArrowRight02Icon} size={14} />
-              </Link>
+            ) : pocketError ? (
+              <div className="flex flex-col items-start gap-3" role="alert">
+                <p className="text-sm text-destructive">
+                  {t(m.pocketLoadFailed)}
+                </p>
+                <Button
+                  onClick={() => {
+                    if (notes.isError) void notes.refetch();
+                    if (needsPastLookup && pastPocket.isError) {
+                      void pastPocket.refetch();
+                    }
+                  }}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(commonMessages.retry)}
+                </Button>
+              </div>
+            ) : isToday && today ? (
+              <TodayPocket
+                draft={activeDraft}
+                onDraftChange={setPocketDraft}
+                storedText={todayText}
+                storedUpdatedAt={todayUpdatedAt}
+                tenantId={tenantId}
+                today={today}
+              />
+            ) : pastText ? (
+              <p className="whitespace-pre-wrap rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
+                {pastText}
+              </p>
+            ) : (
+              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+                {t(m.nothingInPocket)}
+              </p>
+            )}
+          </section>
+
+          <section
+            aria-label={t(m.meetings)}
+            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                  <Icon icon={Mic01Icon} size={16} />
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {t(m.meetings)}
+                </h2>
+              </div>
+              {!meetings.isPending && !meetings.isError ? (
+                <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground">
+                  {onDay.length}
+                </span>
+              ) : null}
             </div>
-          ) : (
-            <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
-              {t(m.reportNotWritten)}
-            </p>
-          )}
-        </section>
-      </LibrarySubpageShell>
+            {meetings.isPending ? (
+              <p className="text-sm text-muted-foreground">
+                {t(m.loadingMeetings)}
+              </p>
+            ) : meetings.isError ? (
+              <div className="flex flex-col items-start gap-3" role="alert">
+                <p className="text-sm text-destructive">
+                  {t(m.meetingsLoadFailed)}
+                </p>
+                <Button
+                  onClick={() => void meetings.refetch()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(commonMessages.retry)}
+                </Button>
+              </div>
+            ) : onDay.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+                {t(m.noMeetings)}
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-2">
+                {onDay.map((meeting) => {
+                  const title = meeting.title || meeting.customTitle;
+                  const whenLabel = formatMeetingWhen(
+                    meeting.date,
+                    meeting.time,
+                    t,
+                    locale,
+                  );
+                  return (
+                    <li
+                      className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-app-surface px-3.5 py-2.5 transition-colors hover:border-border-hover"
+                      key={meeting.id}
+                    >
+                      <Link
+                        className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        to={meetingPath(tenantId, meeting.id)}
+                      >
+                        {title ?? t(m.meetingNamed, { when: whenLabel })}
+                      </Link>
+                      {title ? (
+                        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                          {meeting.time.slice(0, 5)}
+                        </span>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          <section
+            aria-label={t(m.dailyReport)}
+            className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
+                  <Icon icon={BookOpen01Icon} size={16} />
+                </span>
+                <h2 className="text-sm font-semibold text-foreground">
+                  {t(m.dailyReport)}
+                </h2>
+              </div>
+              {!reports.isPending && !reports.isError ? (
+                <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-medium text-muted-foreground">
+                  {report ? t(m.reportReady) : t(m.reportPending)}
+                </span>
+              ) : null}
+            </div>
+            {reports.isPending ? (
+              <p className="text-sm text-muted-foreground">
+                {t(m.loadingReport)}
+              </p>
+            ) : reports.isError ? (
+              <div className="flex flex-col items-start gap-3" role="alert">
+                <p className="text-sm text-destructive">
+                  {t(m.reportLoadFailed)}
+                </p>
+                <Button
+                  onClick={() => void reports.refetch()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {t(commonMessages.retry)}
+                </Button>
+              </div>
+            ) : report ? (
+              <div className="flex flex-col gap-3">
+                <p className="rounded-xl border border-border/60 bg-app-surface px-4 py-3 text-sm leading-6 text-foreground">
+                  {report.summary || t(m.reportWrittenFallback)}
+                </p>
+                <Link
+                  className="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={`${library}/wiki/graph?day=${encodeURIComponent(day!)}`}
+                >
+                  <span>{t(m.openOnTimeline)}</span>
+                  <Icon icon={ArrowRight02Icon} size={14} />
+                </Link>
+              </div>
+            ) : (
+              <p className="rounded-xl border border-dashed border-border px-4 py-3 text-sm text-muted-foreground">
+                {t(m.reportNotWritten)}
+              </p>
+            )}
+          </section>
+        </div>
+      </main>
     </>
   );
 }

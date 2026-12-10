@@ -13,7 +13,11 @@ import { useT } from "@/i18n/use-translation";
 
 const SECONDARY_NAVIGATION_DEFAULT_WIDTH = 240;
 
-export type SecondarySidebarSectionKey = "dashboard" | "library" | "wiki";
+export type SecondarySidebarSectionKey =
+  | "dashboard"
+  | "library"
+  | "settings"
+  | "wiki";
 
 const savedCollapsedListeners = new Map<
   string,
@@ -47,7 +51,7 @@ export function writeSecondarySidebarCollapsed(
   });
 }
 
-/** Shared collapsed state for module secondary sidebars (Library, Wiki, Dashboard). */
+/** Shared collapsed state for module secondary sidebars (Library, Wiki, Dashboard, Settings). */
 export function useSecondarySidebarCollapsed(
   tenantId: string,
   sectionKey: SecondarySidebarSectionKey,
@@ -93,7 +97,7 @@ function readCollapsedFlag(storageKey: string): boolean {
   }
 }
 
-/** Workspace and Wiki draw their secondary navigation at one shared width. */
+/** Workspace, Wiki, Dashboard, and Settings draw their secondary navigation at one shared width. */
 export function useSecondaryNavigationWidth(tenantId: string) {
   return useSidebarWidth(
     `linger:chat-navigation-width:${tenantId}`,

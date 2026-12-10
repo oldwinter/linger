@@ -5,7 +5,7 @@ import {
   Ticket02Icon,
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useState, useSyncExternalStore } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -52,7 +52,12 @@ import { MoveFolderPickerDialog } from "./move-folder-picker-dialog";
 import { readDroppedUploadSources } from "./library-upload-queue";
 import { visibleLibraryDocuments } from "./library-visible-documents";
 import { libraryWeekPath } from "./library-week";
+import {
+  readRecentDocuments,
+  subscribeRecentDocuments,
+} from "./recent-documents";
 import { RecentDocumentsStrip } from "./recent-documents-strip";
+import { useRecentDocumentsAccountId } from "./use-recent-documents";
 import {
   type LibraryBulkOutcome,
   useLibraryBulkActions,
@@ -78,6 +83,7 @@ import {
   type MyDocumentsTreeProps,
   useMyDocumentsTreeModel,
 } from "./use-my-documents-tree-model";
+import { useWorkspaceTree } from "./workspace-tree";
 
 const UnifiedDocumentTimelineDialog = lazy(() =>
   import("@/features/rooms/documents/unified-document-timeline-dialog").then(
@@ -93,6 +99,7 @@ export function LibraryDocumentsPage() {
   const t = useT();
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+  const workspaceTree = useWorkspaceTree();
   const [searchParams, setSearchParams] = useSearchParams();
   const rename = useDocumentRename(tenantId);
   const [historyDocumentId, setHistoryDocumentId] = useState<string | null>(
@@ -152,7 +159,17 @@ export function LibraryDocumentsPage() {
     });
   }
   const ownedFolderId = tab === "owned" ? folderId : undefined;
-  const recent = useLibraryDocuments(tenantId, "recent", true);
+  const recentAccountId = useRecentDocumentsAccountId();
+  const hasRecentlyOpened = useSyncExternalStore(
+    subscribeRecentDocuments,
+    () => readRecentDocuments(recentAccountId, tenantId).length > 0,
+    () => false,
+  );
+  const recent = useLibraryDocuments(
+    tenantId,
+    "recent",
+    tab !== "meetings" && !hasRecentlyOpened,
+  );
   const recentDocuments = (recent.data?.pages[0]?.items ?? []).slice(
     0,
     RECENT_CARD_LIMIT,
@@ -366,20 +383,29 @@ export function LibraryDocumentsPage() {
                 {t(m.monthlyReceipts)}
               </Link>
             </nav>
-            <RecentDocumentCards
-              documentActions={documentActions}
-              documents={recentDocuments}
-              error={recent.error}
-              pending={recent.isPending}
-              tenantId={tenantId}
+            <WorkspaceTabs
+              className={
+                workspaceTree.desktopSidebarVisible ? "sm:hidden" : undefined
+              }
+              onChange={chooseTab}
+              value={tab}
             />
-            <WorkspaceTabs onChange={chooseTab} value={tab} />
             <LibraryUploadSummary uploads={treeModel.pendingUploads} />
             {tab === "meetings" ? (
               <MeetingsPanel tenantId={tenantId} />
             ) : (
               <>
-                <RecentDocumentsStrip tenantId={tenantId} />
+                {hasRecentlyOpened ? (
+                  <RecentDocumentsStrip tenantId={tenantId} />
+                ) : (
+                  <RecentDocumentCards
+                    documentActions={documentActions}
+                    documents={recentDocuments}
+                    error={recent.error}
+                    pending={recent.isPending}
+                    tenantId={tenantId}
+                  />
+                )}
                 <LibraryFolderListing
                   activeView={activeView}
                   browsedError={browsedTree.error}

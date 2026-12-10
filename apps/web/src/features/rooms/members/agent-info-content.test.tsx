@@ -82,13 +82,15 @@ async function setup(
 }
 
 describe("Agent Info", () => {
-  it("shows Details, Tasks, Routines, Look Around, Connectors, and Memory tabs", async () => {
+  it("shows Details, Tasks, Routines, Look Around, Connectors, and Memory tabs in a single non-wrapping scrollable strip with WAI-ARIA keyboard navigation", async () => {
     await setup();
     expect(await screen.findByRole("tab", { name: "Details" })).toBeVisible();
-    const tabs = within(
-      screen.getByRole("tablist", { name: "Agent settings" }),
-    );
-    expect(tabs.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    const tablist = screen.getByRole("tablist", { name: "Agent settings" });
+    expect(tablist).toHaveClass("flex-nowrap", "overflow-x-auto");
+    expect(tablist).not.toHaveClass("flex-wrap");
+    const tabs = within(tablist);
+    const allTabs = tabs.getAllByRole("tab");
+    expect(allTabs.map((tab) => tab.textContent)).toEqual([
       "Details",
       "Tasks",
       "Routines",
@@ -97,7 +99,7 @@ describe("Agent Info", () => {
       "Memory",
     ]);
     // Pills stay compact without stretching or clipping labels such as Connectors.
-    for (const tab of tabs.getAllByRole("tab")) {
+    for (const tab of allTabs) {
       expect(tab).toHaveClass(
         "rounded-full",
         "shrink-0",
@@ -107,7 +109,33 @@ describe("Agent Info", () => {
       );
       expect(tab).not.toHaveClass("h-7", "truncate", "w-[92px]");
     }
-    expect(tabs.getAllByRole("tab")[0]).not.toHaveClass("flex-1");
+    expect(allTabs[0]).not.toHaveClass("flex-1");
+
+    // Roving tabIndex and ArrowRight / ArrowLeft / End / Home keyboard navigation.
+    expect(allTabs[0]).toHaveAttribute("tabindex", "0");
+    expect(allTabs[1]).toHaveAttribute("tabindex", "-1");
+    allTabs[0]!.focus();
+    fireEvent.keyDown(allTabs[0]!, { key: "ArrowRight" });
+    expect(allTabs[1]).toHaveFocus();
+    expect(allTabs[1]).toHaveAttribute("aria-selected", "true");
+    expect(allTabs[1]).toHaveAttribute("tabindex", "0");
+    expect(allTabs[0]).toHaveAttribute("tabindex", "-1");
+
+    fireEvent.keyDown(allTabs[1]!, { key: "End" });
+    expect(allTabs[5]).toHaveFocus();
+    expect(allTabs[5]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(allTabs[5]!, { key: "ArrowRight" });
+    expect(allTabs[0]).toHaveFocus();
+    expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(allTabs[0]!, { key: "ArrowLeft" });
+    expect(allTabs[5]).toHaveFocus();
+    expect(allTabs[5]).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.keyDown(allTabs[5]!, { key: "Home" });
+    expect(allTabs[0]).toHaveFocus();
+    expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
   });
 
   it("explains assigned tasks need an open Room when opened outside a Room", async () => {
@@ -332,13 +360,20 @@ describe("Agent Info", () => {
     expect(screen.getByText(/Message only$/)).toBeVisible();
   });
 
-  it("exposes runtimeDetails in a collapsible Model & Runtime section inside Details", async () => {
+  it("exposes runtimeDetails in a card-styled collapsible Model & Runtime section inside Details", async () => {
     await setup({
       runtimeDetails: <p>Local · Mac Studio · Codex</p>,
     });
     const toggle = await screen.findByRole("button", {
       name: translate(agentInfoMessages.modelAndRuntime),
     });
+    expect(toggle).toHaveClass(
+      "rounded-xl",
+      "border",
+      "border-app-border",
+      "bg-app-surface",
+      "px-4",
+    );
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Local · Mac Studio · Codex")).toBeNull();
     fireEvent.click(toggle);

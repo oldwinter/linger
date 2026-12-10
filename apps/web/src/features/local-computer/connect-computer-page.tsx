@@ -7,9 +7,9 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { useLocation, useSearchParams } from "react-router";
+import { Link, useLocation, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Select, SelectItem } from "@/components/ui/select";
 import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
@@ -124,7 +124,13 @@ export function ConnectComputerPage({
   };
 
   if (!request) {
-    return <InvalidConnectionRequest />;
+    const computersSettingsTo =
+      session.data && selectedTenant
+        ? `/t/${encodeURIComponent(selectedTenant.id)}/settings/computers`
+        : undefined;
+    return (
+      <InvalidConnectionRequest computersSettingsTo={computersSettingsTo} />
+    );
   }
 
   return (
@@ -301,16 +307,43 @@ const requiresLocalIdentityReplacement = (error: unknown): boolean =>
   ((error.status === 410 && error.code === "LOCAL_COMPUTER_REMOVED") ||
     (error.status === 404 && error.code === "INVALID_ENROLLMENT"));
 
-function InvalidConnectionRequest() {
+function InvalidConnectionRequest({
+  computersSettingsTo,
+}: {
+  computersSettingsTo?: string;
+}) {
   const t = useT();
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-background px-6 text-center text-foreground">
-      <div className="max-w-sm">
-        <h1 className="text-lg">{t(computersMessages.invalidRequestTitle)}</h1>
+    <main className="flex min-h-dvh items-center justify-center bg-background px-5 py-10 text-foreground">
+      <section className="w-full max-w-[440px] rounded-2xl border border-border bg-card p-6 text-center shadow-md">
+        <span className="mx-auto mb-4 flex size-10 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+          <Icon icon={Alert02Icon} size={20} />
+        </span>
+        <h1 className="text-lg font-semibold tracking-tight text-app-ink">
+          {t(computersMessages.invalidRequestTitle)}
+        </h1>
         <p className="mt-2 text-sm text-muted-foreground">
           {t(computersMessages.invalidRequestBody)}
         </p>
-      </div>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+          {computersSettingsTo ? (
+            <Link
+              className={buttonClassName({ tone: "primary" })}
+              to={computersSettingsTo}
+            >
+              {t(computersMessages.openComputersSettings)}
+            </Link>
+          ) : null}
+          <Link
+            className={buttonClassName({
+              tone: computersSettingsTo ? "secondary" : "primary",
+            })}
+            to="/"
+          >
+            {t(computersMessages.backToLingerX)}
+          </Link>
+        </div>
+      </section>
     </main>
   );
 }

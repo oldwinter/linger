@@ -2896,7 +2896,7 @@ describe("Copy folder contents", () => {
     expect(await screen.findByText("Copied")).toBeVisible();
   });
 
-  it("keeps Copy contents disabled while the tree loads", async () => {
+  it("omits Copy contents while the tree loads with no documents", async () => {
     const runtime = await signedInRuntime();
     runtime.server.on(
       "GET",
@@ -2907,11 +2907,12 @@ describe("Copy folder contents", () => {
     renderPage(runtime);
 
     expect(
-      await screen.findByRole("button", { name: "Copy contents" }),
-    ).toBeDisabled();
+      await screen.findByRole("heading", { level: 1, name: "Library" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy contents" })).toBeNull();
   });
 
-  it("keeps Copy contents disabled in an empty folder", async () => {
+  it("omits Copy contents in an empty folder", async () => {
     const runtime = await signedInRuntime();
     seedFolder(runtime, "copy-contents-empty", { name: "Empty" });
     renderPage(runtime);
@@ -2921,9 +2922,7 @@ describe("Copy folder contents", () => {
     );
 
     expect(await screen.findByText("This folder is empty")).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "Copy contents" }),
-    ).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Copy contents" })).toBeNull();
   });
 
   it("reports a refused clipboard write instead of Copied", async () => {
@@ -3349,6 +3348,9 @@ describe("Recently opened documents", () => {
     expect(
       within(strip).getByRole("link", { name: "Design notes, md" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/documents/document-design");
+    expect(
+      screen.queryByRole("region", { name: "Recent" }),
+    ).not.toBeInTheDocument();
     const filters = await screen.findByRole("combobox", { name: "File type" });
     expect(
       strip.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -3376,10 +3378,13 @@ describe("Recently opened documents", () => {
     expect(
       within(strip).getByRole("link", { name: `${document.title}, md` }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Recent" }),
+    ).not.toBeInTheDocument();
 
-    const recent = await screen.findByRole("region", { name: "Recent" });
+    const list = await screen.findByLabelText("My pages documents");
     fireEvent.click(
-      await within(recent).findByRole("button", {
+      await within(list).findByRole("button", {
         name: `Actions for ${document.title}`,
       }),
     );

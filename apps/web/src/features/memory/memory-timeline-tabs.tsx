@@ -8,9 +8,14 @@ import { dayShapePath } from "./day-shape";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 import { weekMemoryPath } from "./week-memory";
 
-export type MemoryTimelineTab = "day" | "day-shape" | "week";
+export type MemoryTimelineTab =
+  | "day"
+  | "day-shape"
+  | "week"
+  | "changed"
+  | "up-next";
 
-/** Unified view switcher linking Day, Day shape, and Week memory routes. */
+/** Unified view switcher linking Library temporal views (Day, Day shape, Week, Changed, Up next). */
 export function MemoryTimelineTabs({
   active,
   day,
@@ -21,6 +26,7 @@ export function MemoryTimelineTabs({
   tenantId: string;
 }) {
   const t = useT();
+  const encodedTenant = encodeURIComponent(tenantId);
   const items: Array<{ id: MemoryTimelineTab; label: string; to: string }> = [
     {
       id: "day",
@@ -32,12 +38,22 @@ export function MemoryTimelineTabs({
       label: t(m.tabDayShape),
       to: day
         ? dayShapePath(tenantId, day)
-        : `/t/${encodeURIComponent(tenantId)}/library/day-shape`,
+        : `/t/${encodedTenant}/library/day-shape`,
     },
     {
       id: "week",
       label: t(m.tabWeek),
       to: weekMemoryPath(tenantId),
+    },
+    {
+      id: "changed",
+      label: t(m.tabChanged),
+      to: `/t/${encodedTenant}/library/changed`,
+    },
+    {
+      id: "up-next",
+      label: t(m.tabUpNext),
+      to: `/t/${encodedTenant}/library/up-next`,
     },
   ];
 

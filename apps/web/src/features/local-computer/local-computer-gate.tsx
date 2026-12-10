@@ -6,6 +6,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { anotherMeQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -47,6 +48,8 @@ type RuntimeStatus = LocalComputer["runtimes"][number]["status"];
 // through the inventory, so the gate polls while it is open.
 const pollIntervalMs = 3_000;
 
+function keepGateOpen() {}
+
 /**
  * Every model call, Another Me's included, runs on the Human's own Computer,
  * so this build has nothing to offer before one runs an AI app. TeamHub
@@ -71,6 +74,7 @@ export function LocalComputerGate({
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const [platform, setPlatform] = useState(browserComputerPlatform);
+  const [cliStepsOpen, setCliStepsOpen] = useState(true);
   // The desktop preloads this page hidden so "Open Linger" can reveal a
   // rendered Room, and the realtime stream is closed while hidden, so the gate
   // keeps polling in the background or it never sees Another Me arrive.
@@ -92,147 +96,184 @@ export function LocalComputerGate({
   );
   const command = computerCommand();
 
+  const dismissGate = onBrowseReadOnly ?? keepGateOpen;
+  const showWebExploreCard =
+    !ready && !desktop && !computer && Boolean(onBrowseReadOnly);
+  const showCliSteps = !showWebExploreCard || cliStepsOpen;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-3 backdrop-blur-sm sm:p-4">
-      <section
-        aria-labelledby="local-computer-gate-title"
-        aria-modal="true"
-        className="workspace-scrollbar flex max-h-full w-full max-w-[560px] flex-col overflow-x-hidden overflow-y-auto rounded-2xl border border-app-border bg-app-surface text-foreground shadow-lg"
-        role="dialog"
-      >
-        <header className="px-4 pb-4 pt-5 sm:px-6">
-          <h2 className="text-lg" id="local-computer-gate-title">
-            {t(computersMessages.gateTitle)}
-          </h2>
-          <p className="mt-1 text-sm text-app-muted">
-            {t(computersMessages.gateIntro)}
-          </p>
-          {desktop ? null : (
-            <ComputerPlatformSelector onChange={setPlatform} value={platform} />
-          )}
-        </header>
-
-        {computers.isError ? (
-          <div className="px-4 pt-4 sm:px-6">
-            <FormFeedback tone="danger">
-              <span className="flex flex-wrap items-center gap-2">
-                <span>
-                  {computers.error instanceof Error && computers.error.message
-                    ? computers.error.message
-                    : t(computersMessages.couldNotCheckComputersRightNow)}
-                </span>
-                <button
-                  className="font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
-                  disabled={computers.isFetching}
-                  onClick={() => void computers.refetch()}
-                  type="button"
-                >
-                  {computers.isFetching
-                    ? t(computersMessages.retrying)
-                    : t(commonMessages.retry)}
-                </button>
-              </span>
-            </FormFeedback>
-          </div>
-        ) : null}
-
-        {ready ? (
-          <p
-            className="flex items-center justify-center gap-2 px-4 py-10 text-sm sm:px-6"
-            role="status"
-          >
-            <Spinner size={14} />
-            {t(computersMessages.gateReady)}
-          </p>
-        ) : (
-          <ol className="px-4 sm:px-6">
-            {desktopOnlyStep && desktop ? (
-              <GateStep
-                number={1}
-                state={online ? "done" : "current"}
-                title={t(computerSetupMessages.connectThisComputer)}
-              >
-                {online && computer ? (
-                  <p className="mt-2 text-xs text-app-success" role="status">
-                    {t(computersMessages.computerOnline, {
-                      computer: computer.display_name,
-                    })}
-                  </p>
-                ) : (
-                  <DesktopComputerSetup desktop={desktop} />
-                )}
-              </GateStep>
-            ) : (
-              <>
-                <GateStep
-                  number={1}
-                  state={computer ? "done" : "current"}
-                  title={t(computersMessages.installTheCli)}
-                >
-                  <CommandLine
-                    command={computerInstallCommand(platform)}
-                    key={platform}
-                  />
-                </GateStep>
-                <GateStep
-                  number={2}
-                  state={online ? "done" : computer ? "current" : "next"}
-                  title={t(computerSetupMessages.connectThisComputer)}
-                >
-                  <CommandLine command={`${command} login`} />
-                  <ConnectionStatus
-                    command={command}
-                    computer={computer}
-                    hasError={computers.isError}
-                  />
-                </GateStep>
-              </>
-            )}
-            <GateStep
-              number={desktopOnlyStep ? 2 : 3}
-              state={online ? "current" : "next"}
-              title={t(computersMessages.setUpAiApp)}
-            >
-              {computer && online ? (
-                <AppSetup computer={computer} tenantId={tenantId} />
-              ) : (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {t(computersMessages.availableOnceOnline)}
-                </p>
-              )}
-            </GateStep>
-          </ol>
+    <ModalDialog
+      ariaLabel={t(computersMessages.gateTitle)}
+      className="workspace-scrollbar flex flex-col overflow-x-hidden overflow-y-auto p-0 text-foreground"
+      onCancel={dismissGate}
+      onClose={dismissGate}
+      size="md"
+    >
+      <header className="px-4 pb-4 pt-5 sm:px-6">
+        <h2 className="text-lg" id="local-computer-gate-title">
+          {t(computersMessages.gateTitle)}
+        </h2>
+        <p className="mt-1 text-sm text-app-muted">
+          {t(computersMessages.gateIntro)}
+        </p>
+        {desktop || !showCliSteps ? null : (
+          <ComputerPlatformSelector onChange={setPlatform} value={platform} />
         )}
-        {ready || desktop ? null : (
-          <div className="px-4 pb-5 sm:px-6">
-            <ServerConnection tenantId={tenantId} />
-          </div>
-        )}
+      </header>
 
-        <footer
-          className={cn(
-            "flex flex-wrap items-center gap-2 bg-muted/40 px-4 py-3 sm:px-6",
-            onBrowseReadOnly ? "justify-between" : "justify-end",
-          )}
+      {showWebExploreCard && onBrowseReadOnly ? (
+        <div
+          className="mx-4 mb-4 rounded-xl border border-border bg-app-surface p-4 sm:mx-6"
+          data-testid="gate-web-explore-card"
         >
-          {onBrowseReadOnly ? (
-            <Button onClick={onBrowseReadOnly} tone="secondary">
+          <p className="text-sm font-medium text-app-ink">
+            {t(computersMessages.gateExploreTitle)}
+          </p>
+          <p className="mt-1 text-xs leading-relaxed text-app-muted">
+            {t(computersMessages.gateExploreBody)}
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <Button onClick={onBrowseReadOnly} size="compact" tone="primary">
               {t(computersMessages.browseReadOnly)}
             </Button>
-          ) : null}
-          <Button
-            data-voice-risk="never"
-            disabled={signingOut}
-            onClick={onSignOut}
-            tone="ghost"
+            <Button
+              aria-expanded={cliStepsOpen}
+              data-testid="gate-cli-toggle"
+              data-voice-close={cliStepsOpen ? "" : undefined}
+              onClick={() => setCliStepsOpen((open) => !open)}
+              size="compact"
+              tone="secondary"
+            >
+              {cliStepsOpen
+                ? t(computersMessages.gateHideCliSetup)
+                : t(computersMessages.gateShowCliSetup)}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {computers.isError ? (
+        <div className="px-4 pt-4 sm:px-6">
+          <FormFeedback tone="danger">
+            <span className="flex flex-wrap items-center gap-2">
+              <span>
+                {computers.error instanceof Error && computers.error.message
+                  ? computers.error.message
+                  : t(computersMessages.couldNotCheckComputersRightNow)}
+              </span>
+              <button
+                className="font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                disabled={computers.isFetching}
+                onClick={() => void computers.refetch()}
+                type="button"
+              >
+                {computers.isFetching
+                  ? t(computersMessages.retrying)
+                  : t(commonMessages.retry)}
+              </button>
+            </span>
+          </FormFeedback>
+        </div>
+      ) : null}
+
+      {ready ? (
+        <p
+          className="flex items-center justify-center gap-2 px-4 py-10 text-sm sm:px-6"
+          role="status"
+        >
+          <Spinner size={14} />
+          {t(computersMessages.gateReady)}
+        </p>
+      ) : showCliSteps ? (
+        <ol className="px-4 sm:px-6">
+          {desktopOnlyStep && desktop ? (
+            <GateStep
+              number={1}
+              state={online ? "done" : "current"}
+              title={t(computerSetupMessages.connectThisComputer)}
+            >
+              {online && computer ? (
+                <p className="mt-2 text-xs text-app-success" role="status">
+                  {t(computersMessages.computerOnline, {
+                    computer: computer.display_name,
+                  })}
+                </p>
+              ) : (
+                <DesktopComputerSetup desktop={desktop} />
+              )}
+            </GateStep>
+          ) : (
+            <>
+              <GateStep
+                number={1}
+                state={computer ? "done" : "current"}
+                title={t(computersMessages.installTheCli)}
+              >
+                <CommandLine
+                  command={computerInstallCommand(platform)}
+                  key={platform}
+                />
+              </GateStep>
+              <GateStep
+                number={2}
+                state={online ? "done" : computer ? "current" : "next"}
+                title={t(computerSetupMessages.connectThisComputer)}
+              >
+                <CommandLine command={`${command} login`} />
+                <ConnectionStatus
+                  command={command}
+                  computer={computer}
+                  hasError={computers.isError}
+                />
+              </GateStep>
+            </>
+          )}
+          <GateStep
+            number={desktopOnlyStep ? 2 : 3}
+            state={online ? "current" : "next"}
+            title={t(computersMessages.setUpAiApp)}
           >
-            {signingOut
-              ? t(computersMessages.signingOut)
-              : t(computersMessages.signOut)}
+            {computer && online ? (
+              <AppSetup computer={computer} tenantId={tenantId} />
+            ) : (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t(computersMessages.availableOnceOnline)}
+              </p>
+            )}
+          </GateStep>
+        </ol>
+      ) : null}
+      {ready || desktop || !showCliSteps ? null : (
+        <div className="px-4 pb-5 sm:px-6">
+          <ServerConnection tenantId={tenantId} />
+        </div>
+      )}
+
+      <footer
+        className={cn(
+          "flex flex-wrap items-center gap-2 bg-muted/40 px-4 py-3 sm:px-6",
+          onBrowseReadOnly && !showWebExploreCard
+            ? "justify-between"
+            : "justify-end",
+        )}
+      >
+        {onBrowseReadOnly && !showWebExploreCard ? (
+          <Button onClick={onBrowseReadOnly} tone="secondary">
+            {t(computersMessages.browseReadOnly)}
           </Button>
-        </footer>
-      </section>
-    </div>
+        ) : null}
+        <Button
+          data-voice-risk="never"
+          disabled={signingOut}
+          onClick={onSignOut}
+          tone="ghost"
+        >
+          {signingOut
+            ? t(computersMessages.signingOut)
+            : t(computersMessages.signOut)}
+        </Button>
+      </footer>
+    </ModalDialog>
   );
 }
 

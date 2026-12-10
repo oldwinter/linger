@@ -154,6 +154,10 @@ export const wikiMessages = defineMessages("wiki", {
   curationCancel: "Cancel",
   curationSaveFailed: "Could not save annotation.",
   curationDeleteFailed: "Could not remove annotation.",
+  curationDeleteConfirmTitle: "Remove annotation?",
+  curationDeleteConfirmDescription:
+    "This annotation will be permanently removed and future Wiki refreshes will no longer follow it.",
+  curationDeleteConfirmAction: "Remove",
   curationEditItem: "Edit annotation",
   curationRemoveItem: "Remove annotation",
   curationEmptyHint:

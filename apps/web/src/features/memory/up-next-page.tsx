@@ -1,9 +1,16 @@
+import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router";
+import { Link, useLocation, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
-import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
+import { Icon } from "@/components/ui/icon";
+import { SubpageHeader } from "@/components/ui/subpage-header";
+import { librarySubpagesMessages } from "@/features/library/library-subpages.messages";
+import {
+  WORKSPACE_TREE_ID,
+  useWorkspaceTree,
+} from "@/features/library/workspace-tree";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -14,6 +21,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { meetingsTabPath } from "./meetings-panel";
 import { useMeetings } from "./memory-queries";
 import { memorySubpagesMessages as m } from "./memory-subpages.messages";
+import { MemoryTimelineTabs } from "./memory-timeline-tabs";
 import {
   chooseUpNext,
   describeUpNext,
@@ -26,6 +34,8 @@ export function UpNextPage() {
   const { client } = useTeamHubRuntime();
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
+  const location = useLocation();
+  const workspaceTree = useWorkspaceTree();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const meetings = useMeetings(tenantId);
   const briefingContext = useQuery({
@@ -69,110 +79,139 @@ export function UpNextPage() {
   const isLoading = meetings.isPending || briefingContext.isPending;
   const isError = meetings.isError && !briefingContext.data;
 
+  const isLibraryRoute = location.pathname.includes("/library/");
+  const backTo = isLibraryRoute
+    ? `/t/${encodeURIComponent(tenantId)}/library`
+    : meetingsTabPath(tenantId, "week");
+  const backLabel = isLibraryRoute ? t(m.backToLibrary) : t(m.backToMeetings);
+
   return (
-    <LibrarySubpageShell
-      backLabel={t(m.backToMeetings)}
-      backTo={meetingsTabPath(tenantId, "week")}
-      subtitle={t(m.upNextSubtitle)}
-      title={t(m.upNextTitle)}
-    >
-      {isLoading ? (
-        <p className="text-sm text-muted-foreground" role="status">
-          {t(m.checkingClock)}
-        </p>
-      ) : isError ? (
-        <div className="flex flex-col items-start gap-3" role="alert">
-          <p className="text-sm text-destructive">{t(m.clockLoadFailed)}</p>
-          <Button
-            onClick={() => {
-              void meetings.refetch();
-              void briefingContext.refetch();
-            }}
-            size="compact"
-            tone="secondary"
-            type="button"
-          >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-5 shadow-xs">
-            {picture.clock ? (
-              <p
-                aria-hidden="true"
-                className="font-mono text-4xl tabular-nums text-foreground"
+    <main className="workspace-content-viewport workspace-scrollbar min-h-0 min-w-0 flex-1 overflow-y-auto bg-app-surface">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-6 sm:py-8">
+        <SubpageHeader
+          backLabel={backLabel}
+          backTo={backTo}
+          className="border-b border-border/60 pb-5"
+          description={t(m.upNextSubtitle)}
+          leading={
+            workspaceTree.hasList ? (
+              <Button
+                aria-controls={WORKSPACE_TREE_ID}
+                aria-expanded={workspaceTree.open}
+                aria-label={t(librarySubpagesMessages.openLibraryPages)}
+                className="sm:hidden"
+                onClick={() => workspaceTree.setOpen(true)}
+                size="icon"
+                title={t(librarySubpagesMessages.libraryPagesTitle)}
+                tone="ghost"
               >
-                {picture.clock}
+                <Icon icon={SidebarLeftIcon} size={16} />
+              </Button>
+            ) : undefined
+          }
+          title={t(m.upNextTitle)}
+        />
+        {isLibraryRoute ? (
+          <MemoryTimelineTabs active="up-next" tenantId={tenantId} />
+        ) : null}
+        {isLoading ? (
+          <p className="text-sm text-muted-foreground" role="status">
+            {t(m.checkingClock)}
+          </p>
+        ) : isError ? (
+          <div className="flex flex-col items-start gap-3" role="alert">
+            <p className="text-sm text-destructive">{t(m.clockLoadFailed)}</p>
+            <Button
+              onClick={() => {
+                void meetings.refetch();
+                void briefingContext.refetch();
+              }}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(commonMessages.retry)}
+            </Button>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-col gap-3 rounded-2xl border border-border bg-card p-5 shadow-xs">
+              {picture.clock ? (
+                <p
+                  aria-hidden="true"
+                  className="font-mono text-4xl tabular-nums text-foreground"
+                >
+                  {picture.clock}
+                </p>
+              ) : null}
+              <p className="text-sm font-medium text-foreground">
+                {picture.headline}
               </p>
-            ) : null}
-            <p className="text-sm font-medium text-foreground">
-              {picture.headline}
-            </p>
-            <p className="text-sm text-muted-foreground" role="status">
-              {picture.detail}
-            </p>
-            {next?.location ? (
-              <p className="text-xs text-muted-foreground">
-                {t(m.upcomingScheduleLocation, { location: next.location })}
+              <p className="text-sm text-muted-foreground" role="status">
+                {picture.detail}
               </p>
-            ) : null}
-            {next?.notes ? (
-              <p className="text-xs text-muted-foreground">{next.notes}</p>
-            ) : null}
-            {next && next.kind !== "calendar" ? (
-              <Link
-                className="w-fit text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                to={meetingOpenPath(tenantId, next.id)}
+              {next?.location ? (
+                <p className="text-xs text-muted-foreground">
+                  {t(m.upcomingScheduleLocation, { location: next.location })}
+                </p>
+              ) : null}
+              {next?.notes ? (
+                <p className="text-xs text-muted-foreground">{next.notes}</p>
+              ) : null}
+              {next && next.kind !== "calendar" ? (
+                <Link
+                  className="w-fit text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={meetingOpenPath(tenantId, next.id)}
+                >
+                  {t(m.openThisMeeting)}
+                </Link>
+              ) : null}
+            </div>
+
+            {upcomingItems.length > 0 ? (
+              <section
+                aria-label={t(m.upcomingScheduleHeading)}
+                className="flex flex-col gap-2.5 rounded-2xl border border-border bg-card p-5 shadow-xs"
               >
-                {t(m.openThisMeeting)}
-              </Link>
+                <h2 className="text-xs font-medium tracking-wide text-muted-foreground">
+                  {t(m.upcomingScheduleHeading)}
+                </h2>
+                <ul className="divide-y divide-border/60">
+                  {upcomingItems.map((item) => (
+                    <li
+                      className="flex flex-col gap-0.5 py-2.5 first:pt-0 last:pb-0"
+                      key={item.id}
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          {item.title}
+                        </span>
+                        {item.startText ? (
+                          <span className="text-xs tabular-nums text-muted-foreground">
+                            {item.startText}
+                          </span>
+                        ) : null}
+                      </div>
+                      {item.location ? (
+                        <p className="text-xs text-muted-foreground">
+                          {t(m.upcomingScheduleLocation, {
+                            location: item.location,
+                          })}
+                        </p>
+                      ) : null}
+                      {item.notes ? (
+                        <p className="text-xs text-muted-foreground">
+                          {item.notes}
+                        </p>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </section>
             ) : null}
           </div>
-
-          {upcomingItems.length > 0 ? (
-            <section
-              aria-label={t(m.upcomingScheduleHeading)}
-              className="flex flex-col gap-2.5 rounded-2xl border border-border bg-card p-5 shadow-xs"
-            >
-              <h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                {t(m.upcomingScheduleHeading)}
-              </h2>
-              <ul className="divide-y divide-border/60">
-                {upcomingItems.map((item) => (
-                  <li
-                    className="flex flex-col gap-0.5 py-2.5 first:pt-0 last:pb-0"
-                    key={item.id}
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="text-sm font-medium text-foreground">
-                        {item.title}
-                      </span>
-                      {item.startText ? (
-                        <span className="text-xs tabular-nums text-muted-foreground">
-                          {item.startText}
-                        </span>
-                      ) : null}
-                    </div>
-                    {item.location ? (
-                      <p className="text-xs text-muted-foreground">
-                        {t(m.upcomingScheduleLocation, {
-                          location: item.location,
-                        })}
-                      </p>
-                    ) : null}
-                    {item.notes ? (
-                      <p className="text-xs text-muted-foreground">
-                        {item.notes}
-                      </p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
-        </div>
-      )}
-    </LibrarySubpageShell>
+        )}
+      </div>
+    </main>
   );
 }
