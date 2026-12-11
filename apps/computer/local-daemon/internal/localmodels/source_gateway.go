@@ -75,6 +75,9 @@ func (m *ModelSource) ReconcileOnStartup(ctx context.Context) bool {
 	if m.stateDir == "" || m.oneShot {
 		return false
 	}
+	if _, err := RepairManagedPiModels(m.stateDir); err != nil {
+		slog.Warn("model_source.startup_pi_models_repair_failed", "error", err)
+	}
 	before := ReadOverlay(m.stateDir)
 	if err := m.EnsureGateway(ctx, "pi"); err != nil {
 		slog.Warn("model_source.startup_reconcile_failed", "error", err)

@@ -86,10 +86,15 @@ func (c *statValidatedFileCache[T]) invalidate(path string) {
 	c.mu.Unlock()
 }
 
+type cachedPiModels struct {
+	providers   map[string]piProviderEntry
+	needsRepair bool
+}
+
 var (
 	byokCredentialsCache statValidatedFileCache[ByokCredentials]
 	overlayFileCache     statValidatedFileCache[*OverlayState]
-	managedPiModelsCache statValidatedFileCache[map[string]piProviderEntry]
+	managedPiModelsCache statValidatedFileCache[cachedPiModels]
 )
 
 func invalidateModelSourceFileCaches(stateDir string) {

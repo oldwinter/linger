@@ -855,7 +855,10 @@ func managedPiMatchesLocalSpec(stateDir string, spec DirectPiModelSpec) bool {
 	if piDir == "" || spec.Provider == "" || spec.Model == "" {
 		return false
 	}
-	providers := readManagedPiModels(piDir)
+	providers, needsRepair := readManagedPiModelsState(piDir)
+	if needsRepair {
+		return false
+	}
 	entry, ok := providers[spec.Provider]
 	if !ok {
 		return false
