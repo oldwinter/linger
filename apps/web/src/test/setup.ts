@@ -4,6 +4,7 @@ import { afterAll, afterEach, expect, vi } from "vitest";
 import { resetThemeForTest } from "@/app/theme";
 import { clearToasts } from "@/components/ui/toast-store";
 import { resetComposerAttachmentDraftsForTest } from "@/features/rooms/chat/composer-attachment-drafts";
+import { resetRecentOwnSendsForTest } from "@/features/rooms/chat/recent-own-sends";
 import { resetLanguageForTest } from "@/i18n/language";
 import { setRoomDiagnosticsEnabledForTest } from "@/lib/room-diagnostics";
 import { restoreGlobalProperties } from "@/test/global-properties";
@@ -39,6 +40,11 @@ setRoomDiagnosticsEnabledForTest(true);
 // Pure logic tests opt into Node and do not need the React/DOM harness.
 let cleanupRenderedComponents: (() => void) | undefined;
 let resetRoomTimelineReadingPositions: (() => void) | undefined;
+let resetRecordingWindow: (() => void) | undefined;
+let resetVoicePip: (() => void) | undefined;
+let resetVoiceUi: (() => void) | undefined;
+let resetThreadComposerFocus: (() => void) | undefined;
+let resetSuppressedFollowUpClick: (() => void) | undefined;
 if (typeof document !== "undefined") {
   // Extend vitest's expect directly instead of importing jest-dom/vitest,
   // which relies on hoisted `vitest` resolution and fails under pnpm GVS.
@@ -61,6 +67,16 @@ if (typeof document !== "undefined") {
   ({
     resetRoomTimelineReadingPositionsForTest: resetRoomTimelineReadingPositions,
   } = await import("@/features/rooms/chat/use-room-timeline-scroll"));
+  ({ resetRecordingWindowForTest: resetRecordingWindow } =
+    await import("@/features/rooms/voice-control/recording-window-store"));
+  ({ resetVoicePipForTest: resetVoicePip } =
+    await import("@/features/rooms/chat/voice-mode/voice-pip"));
+  ({ resetVoiceUiForTest: resetVoiceUi } =
+    await import("@/features/rooms/chat/voice-mode/voice-ui-bridge"));
+  ({ resetThreadComposerFocusForTest: resetThreadComposerFocus } =
+    await import("@/features/rooms/chat/thread-composer-focus"));
+  ({ resetSuppressedFollowUpClickForTest: resetSuppressedFollowUpClick } =
+    await import("@/components/ui/suppress-follow-up-click"));
 
   // jsdom has no layout observer. Geometry tests supply measured entries;
   // other component tests only need the browser API's lifecycle.
@@ -406,13 +422,19 @@ afterEach(() => {
     // would pause every later file's queries in this worker.
     focusManager.setFocused(undefined);
     onlineManager.setOnline(true);
+    resetVoicePip?.();
     const unrecoverableClipboardGlobals = resetDocumentGlobals();
     resetComposerAttachmentDraftsForTest();
+    resetRecentOwnSendsForTest();
     // The language, theme, and active toasts are module state shared within a worker.
     resetLanguageForTest();
     resetThemeForTest();
     clearToasts();
     resetRoomTimelineReadingPositions?.();
+    resetRecordingWindow?.();
+    resetVoiceUi?.();
+    resetThreadComposerFocus?.();
+    resetSuppressedFollowUpClick?.();
     // Timers first: a later assertion that throws must not leave a leaked fake
     // timer or undrained jsdom animation frame on the window the next file shares.
     try {

@@ -32,6 +32,7 @@ export function SegmentedTabs<K extends string>({
   disabled = false,
   items,
   label,
+  marked,
   onChange,
   value,
 }: {
@@ -39,6 +40,12 @@ export function SegmentedTabs<K extends string>({
   disabled?: boolean;
   items: readonly SegmentedTab<K>[];
   label: string;
+  /**
+   * The tab marked with a green dot, such as the source in use. While a tab is
+   * marked every tab keeps room for the dot, so moving the mark never resizes
+   * the tabs.
+   */
+  marked?: { id?: K; label: string };
   onChange: (id: K) => void;
   value: K;
 }) {
@@ -68,6 +75,11 @@ export function SegmentedTabs<K extends string>({
     tabs?.[nextIndex]?.focus();
   }
 
+  // A mark on no listed tab (a source this control does not offer) reserves nothing.
+  const markedId = items.some((item) => item.id === marked?.id)
+    ? marked?.id
+    : undefined;
+
   return (
     <div
       aria-label={label}
@@ -90,6 +102,17 @@ export function SegmentedTabs<K extends string>({
             tabIndex={selected ? 0 : -1}
             type="button"
           >
+            {marked && markedId ? (
+              <span
+                aria-hidden={item.id === markedId ? undefined : true}
+                aria-label={item.id === markedId ? marked.label : undefined}
+                className={cn(
+                  "size-1.5 rounded-full bg-app-success",
+                  item.id !== markedId && "invisible",
+                )}
+                role="img"
+              />
+            ) : null}
             {item.label}
           </button>
         );

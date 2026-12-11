@@ -447,6 +447,12 @@ export interface SetupProviderKeys {
   readonly composio?: string;
 }
 
+// Optional user profile (display name and avatar image) chosen during setup.
+export interface SetupProfile {
+  readonly name?: string;
+  readonly avatarImage?: string;
+}
+
 // Send Diagnostics: the zip is built (preparing), shown for consent with
 // what it holds and where it goes (confirm), uploaded (sending), then the
 // receiver's report id (sent) or why it failed and whether Try Again can
@@ -537,6 +543,8 @@ export type SetupCommand =
       readonly keys?: SetupProviderKeys;
       // The local model picked on the page (`<catalog id>:<quant>`).
       readonly model?: string;
+      // Optional name and avatar chosen in the profile step.
+      readonly profile?: SetupProfile;
     }
   // Prices a picked local model again; the answer is state's modelCheck.
   | { readonly op: "local.model.check"; readonly model: string }

@@ -18,7 +18,10 @@ import {
   runtimeQueueLabel,
 } from "../../runtime-status/runtime-live-status";
 import { runtimeStatusMessages } from "../../runtime-status/runtime-status.messages";
-import { useRuntimePresentationEventRecords } from "../../runtime-status/use-runtime-presentation-event-records";
+import {
+  type FollowLiveRun,
+  useRuntimePresentationEventRecords,
+} from "../../runtime-status/use-runtime-presentation-event-records";
 import { PanelLoading } from "../panel-loading";
 import { sidePanelMessages } from "../side-panel.messages";
 import { activityPanelMessages as m } from "./activity-panel.messages";
@@ -37,6 +40,7 @@ export function AgentLiveActivityPanelTab({
   messages = EMPTY_MESSAGES,
   messagesRoomId,
   onBack,
+  onFollowLiveRun,
   onSelectMessage,
   backLabel,
   roomId,
@@ -52,6 +56,7 @@ export function AgentLiveActivityPanelTab({
   messages?: readonly TeamHubMessage[];
   messagesRoomId: string;
   onBack?: () => void;
+  onFollowLiveRun?: FollowLiveRun;
   onSelectMessage?: (messageId: string, roomId?: string) => void;
   backLabel?: string;
   roomId: string;
@@ -80,6 +85,7 @@ export function AgentLiveActivityPanelTab({
     runId,
     actorId,
     enabled: !hidden,
+    onFollowLiveRun,
     roomId,
     tenantId,
   });

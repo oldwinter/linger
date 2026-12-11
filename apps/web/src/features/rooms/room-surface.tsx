@@ -57,6 +57,7 @@ import type {
 } from "@/features/search/room-search-scope";
 import { useRoomSearchShortcut } from "@/features/search/search-shortcut";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { agentDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runtime";
 import type { RoomRealtimeStatus } from "@/features/teamhub/event-transport";
@@ -420,7 +421,8 @@ function RoomSurfaceContent({
   // Deleted Agents leave the active actors catalog; fall back to direct_peer so
   // the header, delete dialog, and sidebar always agree on the Direct Room name.
   const peerName = livePeerName || room.direct_peer?.display_name;
-  const roomTitle = isMainDirectRoom && peerName ? peerName : room.name;
+  const roomTitle =
+    isMainDirectRoom && peerName ? agentDisplayName(peerName, t) : room.name;
   const presentationRoom =
     roomTitle === room.name ? room : { ...room, name: roomTitle };
   const createSideChatMutation = useMutation({
@@ -1055,7 +1057,7 @@ function RoomPanelSidebarFallback({
     <aside
       aria-busy="true"
       aria-label={t(roomSurfaceMessages.loadingPanelSidebar)}
-      className="panel-sidebar relative h-full min-h-0 shrink-0 bg-app-sidebar px-1 pb-1"
+      className="panel-sidebar relative h-full min-h-0 shrink-0 bg-app-sidebar"
       data-open="true"
       data-voice-area="sidebar"
       style={
@@ -1064,7 +1066,7 @@ function RoomPanelSidebarFallback({
         } as CSSProperties
       }
     >
-      <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden">
+      <div className="panel-sidebar-body flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden px-1 pb-1">
         <div className="flex h-11 shrink-0 items-center gap-2 px-1">
           <span className="text-xs text-app-muted">
             {t(roomSurfaceMessages.sidebar)}

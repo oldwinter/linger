@@ -57,6 +57,7 @@ import {
 import { chatMessages } from "./chat.messages";
 import { collectPendingVoiceTurnIds } from "./voice-mode/voice-turn-key";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
+import { displayAgentOpeningGreeting } from "../cards/agent-opening";
 import type { DocumentCardMetadata } from "../files/document-card-metadata";
 import {
   MessageRow,
@@ -109,6 +110,7 @@ interface MessageTimelineProps {
   currentActorId?: string;
   /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
   directAgentPeer?: TeamHubActorRef;
+  directPeerId?: string;
   documentTitles?: Readonly<Record<string, string>>;
   documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
   emptyState?: ReactNode;
@@ -187,6 +189,7 @@ export function MessageTimeline({
   canLoadOlder,
   currentActorId,
   directAgentPeer,
+  directPeerId,
   documentTitles = EMPTY_LABELS,
   documentMetadata = EMPTY_DOCUMENT_METADATA,
   emptyState,
@@ -506,6 +509,12 @@ export function MessageTimeline({
         documentMetadata={documentMetadata}
         loadingDocumentIds={loadingDocumentIds}
         message={message}
+        openingGreeting={displayAgentOpeningGreeting(
+          message,
+          candidateMessages[index + 1],
+          directPeerId,
+          t,
+        )}
         messageFilePreview={messageFilePreview}
         canMentionAuthor={mentionableActorIds.has(message.author.id)}
         isAuthorMember={memberActorIds.has(message.author.id)}

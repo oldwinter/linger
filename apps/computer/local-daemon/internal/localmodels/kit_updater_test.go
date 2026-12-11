@@ -1839,7 +1839,6 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 			})
 		}
 	})
-
 	applyDone := make(chan error, 1)
 	go func() {
 		_, err := updater.Apply(context.Background(), KitApplyOptions{})
@@ -1850,6 +1849,11 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 	case <-downloadStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for download to start")
+	}
+	select {
+	case err := <-applyDone:
+		t.Fatalf("Apply returned early while download was blocked: %v", err)
+	default:
 	}
 
 	closeDone := make(chan struct{})
@@ -1878,6 +1882,12 @@ func TestKitUpdaterCloseCancelsAndWaitsForInFlightApply(t *testing.T) {
 	}
 	if !failNotifyFinished.Load() {
 		t.Fatal("Close() returned before in-flight Apply status cleanup finished")
+	}
+	updater.mu.Lock()
+	busy := updater.opBusy
+	updater.mu.Unlock()
+	if busy {
+		t.Fatal("Close() returned before in-flight Apply released updater op")
 	}
 	if got := updater.Status().State; got != KitUpdateStateFailed {
 		t.Fatalf("expected updater status failed after Close(), got %s", got)

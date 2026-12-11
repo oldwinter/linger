@@ -40,6 +40,8 @@ export function useCliInstallAvailable(): boolean {
 
 export interface DesktopComputer {
   readonly status: DesktopComputerStatus | undefined;
+  /** The first status read has finished, whether or not it succeeded. */
+  readonly settled: boolean;
   readonly connecting: boolean;
   readonly refreshing: boolean;
   readonly error: string | undefined;
@@ -51,6 +53,7 @@ export interface DesktopComputer {
 export function useDesktopComputer(): DesktopComputer | undefined {
   const [api] = useState(desktopComputerApi);
   const [status, setStatus] = useState<DesktopComputerStatus>();
+  const [settled, setSettled] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
@@ -58,15 +61,22 @@ export function useDesktopComputer(): DesktopComputer | undefined {
   useEffect(() => {
     if (!api) return;
     let active = true;
+    // A status read that never answers must not hold the page back for long.
+    const settleTimer = setTimeout(() => setSettled(true), 2_000);
     void api
       .getStatus()
       .then((next) => {
         if (active) setStatus(next);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        clearTimeout(settleTimer);
+        if (active) setSettled(true);
+      });
     const off = api.onStatus((next) => setStatus(next));
     return () => {
       active = false;
+      clearTimeout(settleTimer);
       off();
     };
   }, [api]);
@@ -119,7 +129,7 @@ export function useDesktopComputer(): DesktopComputer | undefined {
   }, [api]);
 
   return api
-    ? { status, connecting, refreshing, error, connect, refreshStatus }
+    ? { status, settled, connecting, refreshing, error, connect, refreshStatus }
     : undefined;
 }
 

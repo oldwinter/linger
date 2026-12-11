@@ -15,7 +15,7 @@ import { type ReactElement, type ReactNode, useState } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetThemeForTest, setThemePreference } from "@/app/theme";
-import { translate } from "@/i18n/language";
+import { setLanguage, translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
@@ -33,6 +33,7 @@ import type {
   TeamHubRoomPage,
 } from "@/features/teamhub/teamhub-types";
 import { createHttpTeamHubClient } from "@/features/teamhub/teamhub-client";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import {
   TeamHubTestServer,
@@ -1585,6 +1586,10 @@ describe("Room navigation pins", () => {
     const input = screen.getByRole<HTMLInputElement>("textbox", {
       name: "Rename Design Ops",
     });
+    expect(input.closest("[data-renaming='true']")).toHaveClass(
+      "workspace-nav-row",
+      "room-nav-row-renaming",
+    );
     expect(input).toHaveFocus();
     expect(input.selectionStart).toBe(0);
     expect(input.selectionEnd).toBe("Design Ops".length);
@@ -1638,8 +1643,15 @@ describe("Room navigation pins", () => {
     );
   });
 
-  it("renames an owned Agent inline using expected_configuration_revision", async () => {
-    const agent = { ...deletedDirectRoom(), direct_peer_active: true };
+  it("renames a localized Starter Agent from its localized display name using expected_configuration_revision", async () => {
+    const room = deletedDirectRoom();
+    const name = "Code Reviewer";
+    const agent = {
+      ...room,
+      name,
+      direct_peer: { ...room.direct_peer!, display_name: name },
+      direct_peer_active: true,
+    };
     const jenny = {
       display_name: "Jenny",
       id: "actor-jenny",
@@ -1679,17 +1691,33 @@ describe("Room navigation pins", () => {
       )
       .allowUnhandledRoutes();
     renderPinnedNavigation([agent], server);
+    expect(screen.getByRole("link", { name })).toBeVisible();
+    await act(() => setLanguage("zh-CN"));
+    const displayName = zhCN.starterAgent.reviewName;
+    expect(screen.getByRole("link", { name: displayName })).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: "More actions for Codex" }),
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: displayName }),
+      }),
     );
-    const rename = await screen.findByRole("menuitem", { name: "Rename" });
+    const rename = await screen.findByRole("menuitem", {
+      name: translate(roomListMessages.rename),
+    });
     await waitFor(() => expect(rename).toBeEnabled());
     fireEvent.click(rename);
 
-    const input = screen.getByRole("textbox", { name: "Rename Codex" });
+    const input = screen.getByRole("textbox", {
+      name: translate(roomListMessages.renameChat, { name: displayName }),
+    });
+    expect(input).toHaveValue(displayName);
+    expect(patchAgent).not.toHaveBeenCalled();
     fireEvent.change(input, { target: { value: "Architect" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save name" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.saveRename),
+      }),
+    );
     await waitFor(() =>
       expect(patchAgent).toHaveBeenCalledWith({
         body: { expected_configuration_revision: 7, name: "Architect" },

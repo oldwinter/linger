@@ -210,6 +210,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	// so a transient stream drop during gateway remount cannot downgrade an
 	// already-accepted Operation.
 	modelGatewayUnavailable := d.modelGatewayUnavailable.Load()
+	spec.SupportsPrestartRuntimeStages = d.prestartRuntimeStages.Load()
 	operationBackgroundWait := d.operationBackgroundWait.Load()
 	localModelLoadingStatus := d.localModelLoadingStatus.Load()
 	localModelUnavailable := d.localModelUnavailable.Load()

@@ -91,7 +91,6 @@ export function folderDescendantFolders(
   }
   return folders;
 }
-
 /** The folder and its ancestors, outermost first; empty when the folder is gone. */
 export function folderTrail(
   items: readonly TeamHubDocumentPlacementNode[],
@@ -167,11 +166,14 @@ export interface LibraryFolderRowActions {
 
 export function LibraryFolderRow({
   actions,
+  editedInline = false,
   folder,
   hasSelectionColumn = false,
   onOpen,
 }: {
   actions?: LibraryFolderRowActions;
+  /** Say when it was last edited under its name, with no date column. */
+  editedInline?: boolean;
   folder: LibraryFolder;
   hasSelectionColumn?: boolean;
   onOpen: (folderId: string) => void;
@@ -197,7 +199,24 @@ export function LibraryFolderRow({
       </span>
       <span className="min-w-0">
         <strong>{folder.name}</strong>
-        <span className="workspace-file-context">{t(m.folder)}</span>
+        <span className="workspace-file-context">
+          {editedInline ? (
+            <>
+              {t(m.folder)} ·{" "}
+              <time dateTime={folder.updated_at} title={exactTitle}>
+                {t(m.lastEdited, {
+                  time: formatUpdatedAt(
+                    folder.updated_at,
+                    undefined,
+                    translation,
+                  ),
+                })}
+              </time>
+            </>
+          ) : (
+            t(m.folder)
+          )}
+        </span>
       </span>
     </button>
   );
@@ -211,15 +230,17 @@ export function LibraryFolderRow({
       ) : (
         openButton
       )}
-      <div className="workspace-file-metadata">
-        <time
-          className="col-start-2 tabular-nums"
-          dateTime={folder.updated_at}
-          title={exactTitle}
-        >
-          {formatUpdatedAt(folder.updated_at, undefined, translation)}
-        </time>
-      </div>
+      {editedInline ? null : (
+        <div className="workspace-file-metadata">
+          <time
+            className="col-start-2 tabular-nums"
+            dateTime={folder.updated_at}
+            title={exactTitle}
+          >
+            {formatUpdatedAt(folder.updated_at, undefined, translation)}
+          </time>
+        </div>
+      )}
       {actions ? (
         <ActionMenu
           buttonClassName="workspace-file-action size-9! sm:size-8!"

@@ -18,6 +18,7 @@ import {
   type WorkspaceGrantView,
 } from "../shared/api.js";
 import { LANGUAGES } from "../i18n/language.js";
+import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
@@ -636,6 +637,33 @@ const artifactFolderOpenInput = z
   })
   .strict();
 
+const artifactFileInput = z
+  .object({
+    documentId: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    versionId: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)
+      .optional(),
+    filename: z
+      .string()
+      .trim()
+      .min(1)
+      .max(1024)
+      .refine((value) => !value.includes("\0")),
+    mediaType: z.string().trim().max(256).optional(),
+  })
+  .strict();
+
+const artifactFileDownloadInput = artifactFileInput
+  .extend({
+    saveCopy: z.boolean().optional(),
+  })
+  .strict();
+
 const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
 const imessagePatchInput = z
   .object({
@@ -695,6 +723,7 @@ export class DesktopIpcModule implements Module {
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #ambientSentinel: AmbientSentinelModule | undefined;
   readonly #screenRecall: ScreenRecallModule | undefined;
+  readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -715,6 +744,7 @@ export class DesktopIpcModule implements Module {
     localModelsStorage?: LocalModelsStorageHost;
     ambientSentinel?: AmbientSentinelModule;
     screenRecall?: ScreenRecallModule;
+    artifactFiles?: ArtifactFilesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -745,6 +775,7 @@ export class DesktopIpcModule implements Module {
     this.#localModelsStorage = options.localModelsStorage;
     this.#ambientSentinel = options.ambientSentinel;
     this.#screenRecall = options.screenRecall;
+    this.#artifactFiles = options.artifactFiles;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -1540,6 +1571,51 @@ export class DesktopIpcModule implements Module {
         }
         return artifactFolders.openFolder(parsed.data);
       });
+      if (artifactFolders.downloadZip) {
+        const downloadZip = artifactFolders.downloadZip.bind(artifactFolders);
+        handleMainFrame(IPC.artifactFoldersDownloadZip, (request) => {
+          const parsed = artifactFolderOpenInput.safeParse(request);
+          if (!parsed.success) {
+            return { ok: false, code: "INVALID_REQUEST" } as const;
+          }
+          return downloadZip(parsed.data);
+        });
+      }
+      if (artifactFolders.revealZip) {
+        const revealZip = artifactFolders.revealZip.bind(artifactFolders);
+        handleMainFrame(IPC.artifactFoldersRevealZip, (request) => {
+          const parsed = artifactFolderOpenInput.safeParse(request);
+          if (!parsed.success) {
+            return { ok: false, code: "INVALID_REQUEST" } as const;
+          }
+          return revealZip(parsed.data);
+        });
+      }
+    }
+
+    const artifactFiles = this.#artifactFiles;
+    if (artifactFiles) {
+      handleMainFrame(IPC.artifactFilesOpenDefault, (request) => {
+        const parsed = artifactFileInput.safeParse(request);
+        if (!parsed.success) {
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        }
+        return artifactFiles.openWithDefaultApp(parsed.data);
+      });
+      handleMainFrame(IPC.artifactFilesDownload, (request) => {
+        const parsed = artifactFileDownloadInput.safeParse(request);
+        if (!parsed.success) {
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        }
+        return artifactFiles.downloadFile(parsed.data);
+      });
+      handleMainFrame(IPC.artifactFilesReveal, (request) => {
+        const parsed = artifactFileInput.safeParse(request);
+        if (!parsed.success) {
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        }
+        return artifactFiles.revealInFolder(parsed.data);
+      });
     }
 
     const piPrewarmer = this.#piPrewarmer;
@@ -1721,6 +1797,7 @@ export class DesktopIpcModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#artifactFiles?.dispose();
     this.#artifactFolders?.dispose();
     for (const off of this.#unsubscribe.splice(0)) off();
   }

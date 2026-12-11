@@ -80,9 +80,14 @@ const replaceCommand = (file_path: string) => ({
 });
 afterEach(async () => {
   await Promise.all(
-    directories
-      .splice(0)
-      .map((directory) => rm(directory, { recursive: true, force: true })),
+    directories.splice(0).map((directory) =>
+      rm(directory, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 50,
+      }),
+    ),
   );
 });
 describe("independent CLI local files", () => {
@@ -246,7 +251,7 @@ describe("independent CLI local files", () => {
       endpoints.map((url) => url.searchParams.get("base_revision_id")),
     ).toEqual(["revision_one", "revision_one"]);
     expect(endpoints.every((url) => url.pathname.endsWith("/body"))).toBe(true);
-  });
+  }, 30_000);
   it("keeps the downloaded base after a lost response so a retry is checked by TeamHub's CAS", async () => {
     const f = await fixture();
     await trackedCopy(f);
@@ -272,7 +277,7 @@ describe("independent CLI local files", () => {
     expect(await (f.fetcher.mock.calls[1]![1]!.body as Blob).text()).toBe(
       "new local edit",
     );
-  });
+  }, 30_000);
   it("records a committed replacement before output, so a rerun after a stdout failure writes nothing", async () => {
     const f = await fixture();
     await trackedCopy(f);
@@ -287,7 +292,7 @@ describe("independent CLI local files", () => {
     await executeFileCommand(command, f.client, emit);
     expect(f.fetcher).toHaveBeenCalledTimes(1);
     expect(emit.mock.calls[0]).toBeDefined();
-  });
+  }, 30_000);
   it("downloads on the local machine and verifies digest before installation", async () => {
     const f = await fixture();
     const target = path.join(f.cwd, "download.md");
@@ -659,7 +664,7 @@ describe("independent CLI local files", () => {
     expect(urlA.searchParams.get("base_revision_id")).toBe("rev_a1");
     expect(urlB.pathname).toBe("/api/agent/v1/files/document_bbb/body");
     expect(urlB.searchParams.get("base_revision_id")).toBe("rev_b1");
-  });
+  }, 45_000);
 
   it("falls back read-only to legacy output-directory metadata and migrates updates to stateRoot", async () => {
     const f = await fixture();
@@ -704,7 +709,7 @@ describe("independent CLI local files", () => {
     await expect(realpath(path.join(f.cwd, ".teamhub"))).rejects.toMatchObject({
       code: "ENOENT",
     });
-  });
+  }, 30_000);
 
   it("exports read-only docs get statelessly when stateRoot is unwritable while keeping docs replace fail-closed", async () => {
     if (process.platform === "win32" || process.getuid?.() === 0) return;

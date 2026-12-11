@@ -538,53 +538,36 @@ describe("Settings surfaces", () => {
     }
   });
 
-  it("stacks Account credential rows on narrow screens and truncates email and password mask without colliding with actions", async () => {
+  it("renders Account credential rows through SettingRow with responsive stacking", async () => {
     const runtime = await testRuntime();
     renderSettings(runtime);
 
     const emailText = await screen.findByText("jenny@northstar.example");
-    const signInRow = emailText.closest<HTMLElement>(
-      '[data-account-credential-row="sign-in"]',
-    );
+    const changeAccountButton = screen.getByRole("button", {
+      name: "Change account",
+    });
+    const signInRow = changeAccountButton.closest<HTMLElement>("div.flex-col");
     expect(signInRow).not.toBeNull();
+    expect(signInRow).toContainElement(emailText);
     expect(signInRow).toHaveClass(
       "flex-col",
       "sm:flex-row",
-      "sm:flex-wrap",
       "sm:items-center",
       "sm:justify-between",
-    );
-    expect(emailText).toHaveClass("min-w-0", "max-w-full", "truncate");
-    expect(signInRow!.firstElementChild).toHaveClass(
-      "min-w-0",
-      "flex-1",
-      "sm:min-w-[220px]",
     );
 
     const changePasswordButton = screen.getByRole("button", {
       name: "Change password",
     });
-    const passwordRow = changePasswordButton.closest<HTMLElement>(
-      '[data-account-credential-row="password"]',
-    );
+    const passwordRow =
+      changePasswordButton.closest<HTMLElement>("div.flex-col");
     expect(passwordRow).not.toBeNull();
     expect(passwordRow).toHaveClass(
       "flex-col",
       "sm:flex-row",
-      "sm:flex-wrap",
       "sm:items-center",
       "sm:justify-between",
     );
-    expect(passwordRow!.firstElementChild).toHaveClass(
-      "min-w-0",
-      "flex-1",
-      "sm:min-w-[220px]",
-    );
-    const passwordMask = passwordRow!.querySelector<HTMLElement>(
-      '[aria-hidden="true"]',
-    );
-    expect(passwordMask).not.toBeNull();
-    expect(passwordMask).toHaveClass("min-w-0", "truncate");
   });
 });
 

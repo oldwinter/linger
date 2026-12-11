@@ -1,25 +1,13 @@
-import type { ReactNode } from "react";
-
 import { useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 
 import { computersMessages } from "./computers.messages";
 import { useDesktopPreventSleep } from "./use-desktop-prevent-sleep";
 
 /**
- * Mirrors the desktop tray's Prevent Sleep toggle inside Settings › General
- * and Settings › Computers for this computer, staying synced with tray and
- * popover changes.
+ * Mirrors the desktop tray's Prevent Sleep toggle inside Settings › General,
+ * staying synced with tray and popover changes.
  */
-export function DesktopPreventSleep({
-  hint,
-  leading,
-  renderGroup,
-}: {
-  hint?: string | null;
-  leading?: ReactNode;
-  renderGroup?: (content: ReactNode) => ReactNode;
-}) {
+export function DesktopPreventSleep({ hint }: { hint?: string | null }) {
   const t = useT();
   const { available, failed, preventSleep, saving, toggle } =
     useDesktopPreventSleep();
@@ -30,15 +18,9 @@ export function DesktopPreventSleep({
   const resolvedHint =
     hint === null ? null : (hint ?? t(computersMessages.preventSleepHint));
 
-  const content = (
+  return (
     <div>
-      <label
-        className={cn(
-          "flex min-h-14 w-full cursor-pointer items-center px-4 py-3 transition-colors duration-150 hover:bg-muted/45 motion-reduce:transition-none",
-          leading ? "gap-3.5" : "gap-4",
-        )}
-      >
-        {leading}
+      <label className="flex min-h-14 w-full cursor-pointer items-center gap-4 px-4 py-3 transition-colors duration-150 hover:bg-muted/45 motion-reduce:transition-none">
         <span className="min-w-0 flex-1 text-left">
           <span className="block text-sm font-medium text-foreground">
             {title}
@@ -66,6 +48,4 @@ export function DesktopPreventSleep({
       ) : null}
     </div>
   );
-
-  return renderGroup ? renderGroup(content) : content;
 }

@@ -4,8 +4,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { StatusPill } from "@/components/ui/status-pill";
-import { AppLogoTile } from "@/features/apps/app-logo";
+import { AppLogo, AppLogoTile } from "@/features/apps/app-logo";
 import { externalAppsQueryOptions } from "@/features/apps/connected-apps-queries";
 import { ComposioKeyDialog } from "@/features/apps/provider-key-form";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -13,7 +12,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { accountSettingsMessages } from "./account-settings.messages";
-import { SettingsCard } from "./settings-ui";
+import { SettingRow, SettingsCard } from "./settings-ui";
 
 /** Composio serves its own mark the same way it serves connector logos. */
 const composioLogoUrl = "https://logos.composio.dev/api/composio";
@@ -87,24 +86,6 @@ export function ApiKeysSettings({
   );
 }
 
-/** Where a server key comes from; a missing key needs no label beside Add key. */
-export function KeySourcePill({
-  source,
-}: {
-  source: "environment" | "stored";
-}) {
-  const t = useT();
-  return (
-    <StatusPill>
-      {t(
-        source === "environment"
-          ? accountSettingsMessages.keySetByServer
-          : accountSettingsMessages.keyActive,
-      )}
-    </StatusPill>
-  );
-}
-
 /** Shared provider API key row used across Settings › Connectors / Third party and Settings › Voice. */
 export function ProviderKeySettingRow({
   actionTone = "subtle",
@@ -133,53 +114,39 @@ export function ProviderKeySettingRow({
 }) {
   const t = useT();
   return (
-    <div
-      className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:px-6 sm:py-4"
+    <SettingRow
       data-voice-provider-key={dataProvider}
-    >
-      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
-        <AppLogoTile name={name} url={logoUrl} />
-        <div className="min-w-0 flex-1">
-          <p className="flex flex-wrap items-center gap-2 text-sm text-foreground">
-            {name}
-            {source && source !== "none" ? (
-              <KeySourcePill source={source} />
-            ) : null}
-          </p>
-          <p className="mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {detail}
-          </p>
-          {errorMessage ? (
-            <p
-              className="mt-1 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {errorMessage}
-            </p>
-          ) : null}
-        </div>
-      </div>
-      {errorMessage && onRetry ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button
-            loading={retrying}
-            onClick={onRetry}
-            size="compact"
-            tone="secondary"
+      description={detail}
+      footer={
+        errorMessage ? (
+          <p
+            className="mt-1 text-xs text-(--app-status-danger-text)"
+            role="alert"
           >
-            {t(commonMessages.retry)}
-          </Button>
-        </div>
+            {errorMessage}
+          </p>
+        ) : undefined
+      }
+      label={name}
+      leading={<AppLogo name={name} url={logoUrl} />}
+    >
+      {errorMessage && onRetry ? (
+        <Button
+          loading={retrying}
+          onClick={onRetry}
+          size="compact"
+          tone="secondary"
+        >
+          {t(commonMessages.retry)}
+        </Button>
       ) : canSave ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-          <Button onClick={onOpen} size="compact" tone={actionTone}>
-            {source === "stored"
-              ? t(accountSettingsMessages.replaceKey)
-              : t(accountSettingsMessages.addKey)}
-          </Button>
-        </div>
+        <Button onClick={onOpen} size="compact" tone={actionTone}>
+          {source === "stored"
+            ? t(accountSettingsMessages.replaceKey)
+            : t(accountSettingsMessages.addKey)}
+        </Button>
       ) : null}
-    </div>
+    </SettingRow>
   );
 }
 

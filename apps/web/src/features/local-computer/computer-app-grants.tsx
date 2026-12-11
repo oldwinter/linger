@@ -54,6 +54,10 @@ export function ComputerAppGrants({
   });
 
   const items = Array.isArray(grants.data?.items) ? grants.data.items : [];
+  // Nothing granted yet is nothing to show; the Access list just omits it.
+  if (items.length === 0 && !grants.isError && !revokeMutation.isError) {
+    return null;
+  }
 
   return (
     <div className="divide-inset" ref={containerRef}>
@@ -75,10 +79,6 @@ export function ComputerAppGrants({
               {t(commonMessages.retry)}
             </Button>
           </div>
-        ) : items.length === 0 && !grants.isPending ? (
-          <p className="mt-1 text-xs text-muted-foreground">
-            {t(computersMessages.noAllowedDesktopApps)}
-          </p>
         ) : null}
         {revokeMutation.isError && !pendingRevokeGrant ? (
           <p className="mt-1 text-xs text-app-danger" role="alert">
@@ -114,8 +114,8 @@ export function ComputerAppGrants({
             }
             key={grant.id}
             mark={
-              <RowMark tone="card">
-                <Icon icon={LaptopIcon} size={15} />
+              <RowMark>
+                <Icon icon={LaptopIcon} size={20} />
               </RowMark>
             }
             subtitle={subtitle}

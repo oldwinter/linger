@@ -23,20 +23,15 @@ const BrowserConnectionDialog = lazy(() =>
   })),
 );
 
-/**
- * One Local Computer's browser: an Access summary that appears only once
- * Chrome is connected, or the Access row that connects it.
- */
+/** One Local Computer's browser: the System row that connects Chrome. */
 export function ComputerBrowserConnection({
   computerId,
   online,
   tenantId,
-  variant,
 }: {
   computerId: string;
   online: boolean;
   tenantId: string;
-  variant: "row" | "summary";
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -61,10 +56,6 @@ export function ComputerBrowserConnection({
     </Suspense>
   ) : null;
 
-  // The summary only reports a connection; the Access row owns
-  // connecting, so not connecting never shows up as something to do.
-  if (variant === "summary") return connected ? " \u00b7 Chrome" : null;
-
   const hideRow = state === "unsupported";
   if (hideRow && !dialog) return null;
   const canConnectFromRow = online && !status.isPending && !unsupportedError;
@@ -88,7 +79,7 @@ export function ComputerBrowserConnection({
               <Button
                 onClick={() => setOpen(true)}
                 size="compact"
-                tone={connected ? "ghost" : "secondary"}
+                tone={connected ? "ghost" : "subtle"}
               >
                 {connected
                   ? t(computersMessages.manage)
@@ -98,8 +89,8 @@ export function ComputerBrowserConnection({
           }
           dimmed={!online}
           mark={
-            <RowMark tone="card">
-              <ChromeBrandIcon active={online} size={16} />
+            <RowMark>
+              <ChromeBrandIcon active={online} size={20} />
             </RowMark>
           }
           subtitle={explanation}

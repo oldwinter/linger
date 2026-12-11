@@ -32,6 +32,11 @@ import type {
   TeamHubRoomListItem,
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+import {
+  actorDisplayName,
+  agentDisplayDescription,
+  agentDisplayName,
+} from "@/features/teamhub/starter-agent-text";
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
@@ -835,7 +840,7 @@ function messageRoomLabel(
       : undefined;
     return t(m.threadIn, { name: parentName ?? room.name ?? "" });
   }
-  if (room.kind === "direct") return room.name ?? "";
+  if (room.kind === "direct") return agentDisplayName(room.name ?? "", t);
   return room.name ? `#${room.name}` : "";
 }
 
@@ -874,11 +879,16 @@ function actorTarget(
       }
     | null
     | undefined,
+  t: Translate = translate,
 ): SearchTargetActor {
+  const kind = actor?.kind === "agent" ? "agent" : "human";
   return {
     id: actor?.id ?? "",
-    kind: actor?.kind === "agent" ? "agent" : "human",
-    name: actor?.display_name ?? "",
+    kind,
+    name: actorDisplayName(
+      { display_name: actor?.display_name ?? "", kind },
+      t,
+    ),
   };
 }
 
@@ -899,7 +909,7 @@ export function resultTarget(
     case "message": {
       const { message, room } = result.hit;
       return {
-        author: actorTarget(message.author),
+        author: actorTarget(message.author, t),
         createdAt: message.created_at ?? "",
         id: message.id,
         kind: "message",
@@ -945,10 +955,10 @@ export function resultTarget(
         : undefined;
       return {
         agentType: agent.agent_type,
-        description: agent.description,
+        description: agentDisplayDescription(agent, t),
         id: actorId,
         kind: "agent",
-        name: agent.actor?.display_name ?? "",
+        name: agent.actor ? actorTarget(agent.actor, t).name : "",
         ...(directRoomId ? { path: roomChatPath(tenantId, directRoomId) } : {}),
         ...(agent.avatar_key ? { avatarKey: agent.avatar_key } : {}),
       };
@@ -993,7 +1003,7 @@ export function resultTarget(
               members: spokenRoomFace(
                 room.member_preview,
                 room.latest_message?.author,
-              ).map(actorTarget),
+              ).map((actor) => actorTarget(actor, t)),
             }
           : {}),
       };

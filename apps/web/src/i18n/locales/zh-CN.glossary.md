@@ -6,7 +6,7 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 
 - Product & features: `LingerX`, `TeamHub`, `Agent`, `Room`, `Runtime`, `Skill`, `Routine`, `Another Me`, `Wiki`
 - Tools & apps: `CLI`, `PowerShell`, `npm`, `Node.js`, `Claude Code`, `Codex`, `Pi`, `Antigravity`, `Lark`, `lark-cli`
-- Technical & provider terms: `API`, `URL`, `BYOK`, `PDF`, `Markdown`, `Base URL`, `tokens`, `Dense`, `MoE`, `Read All`, `Write All`, `Issue` (Linear)
+- Technical & provider terms: `API`, `URL`, `BYOK`, `PDF`, `Markdown`, `PR`, `Base URL`, `tokens`, `Dense`, `MoE`, `Read All`, `Write All`, `Issue` (Linear)
 - `Local Computer` stays English only when naming the background program; use `本地电脑` for the machine itself.
 
 ## Key Disambiguations
@@ -26,6 +26,7 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 | Thread / Messages / Chat / Direct chat   | 话题 / 消息 / 对话 / 私聊         | Distinct UI scopes                             |
 | Library / Connectors / Space / Workspace | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                   |
 | Wake / Watch / Pause / Enable (Routine)  | 唤醒 / 监听 / 暂停 / 启用         | Routine lifecycle verbs                        |
+| Research Analyst / Code Reviewer         | 研究分析员 / 代码审查员           | Starter Agent names                            |
 
 ## Style
 

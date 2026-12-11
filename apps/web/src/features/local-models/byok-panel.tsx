@@ -400,8 +400,85 @@ export function ByokPanel({
   // One endpoint per Computer, so its settings are the page: no summary to
   // open, and Save appears once something changes.
   return (
-    <form aria-label={t(m.modeByok)} className="mt-5" onSubmit={save}>
+    <form aria-label={t(m.modeByok)} onSubmit={save}>
       <div className={settingsCardClassName}>
+        <ByokRow
+          description={
+            parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined
+          }
+          htmlFor={`${ids}-url`}
+          label={t(m.byokUrl)}
+        >
+          <input
+            aria-describedby={
+              urlInvalid
+                ? urlHintId
+                : originChangedWithSavedKey
+                  ? `${ids}-key-hint`
+                  : undefined
+            }
+            aria-invalid={urlInvalid || undefined}
+            autoComplete="off"
+            className="ui-field-control ui-field-quiet w-full text-sm"
+            disabled={disabled}
+            id={`${ids}-url`}
+            inputMode="url"
+            onBlur={() => dispatchDraft({ type: "normalizeUrl" })}
+            onChange={(event) => {
+              dispatchDraft({ type: "setUrl", value: event.target.value });
+              resetAll();
+            }}
+            placeholder="https://api.openai.com/v1/chat/completions"
+            spellCheck={false}
+            value={urlValue}
+          />
+          {urlInvalid ? (
+            <p className="mt-1.5 text-xs text-app-danger" id={urlHintId}>
+              {t(m.byokUrlInvalid)}
+            </p>
+          ) : originChangedWithSavedKey ? (
+            <p
+              className="mt-1.5 text-xs text-muted-foreground"
+              id={`${ids}-key-hint`}
+            >
+              {t(m.byokOriginKeyHint)}
+            </p>
+          ) : null}
+        </ByokRow>
+
+        <ByokRow htmlFor={`${ids}-key`} label={t(m.apiKey)}>
+          <div className="relative">
+            <input
+              autoComplete="new-password"
+              className="ui-field-control ui-field-quiet w-full pr-9 text-sm"
+              disabled={disabled}
+              id={`${ids}-key`}
+              onChange={(event) => {
+                dispatchDraft({ type: "setApiKey", value: event.target.value });
+                resetAll();
+              }}
+              placeholder={canReuseSavedKey ? t(m.keySavedHint) : undefined}
+              type={apiKeyVisible ? "text" : "password"}
+              value={apiKey}
+            />
+            {apiKey ? (
+              <button
+                aria-label={t(
+                  apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey,
+                )}
+                aria-pressed={apiKeyVisible}
+                className="absolute inset-y-0 right-1 my-auto grid size-7 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+                disabled={disabled}
+                onClick={() => setApiKeyVisible((visible) => !visible)}
+                title={t(apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey)}
+                type="button"
+              >
+                <Icon icon={apiKeyVisible ? ViewOffIcon : ViewIcon} size={14} />
+              </button>
+            ) : null}
+          </div>
+        </ByokRow>
+
         <ByokRow htmlFor={`${ids}-model`} label={t(m.model)}>
           <ByokCombobox
             aria-describedby={models.isError ? modelHintId : undefined}
@@ -448,83 +525,6 @@ export function ByokPanel({
               id={modelHintId}
             >
               {failureCopy(models.error, t)}
-            </p>
-          ) : null}
-        </ByokRow>
-
-        <ByokRow htmlFor={`${ids}-key`} label={t(m.apiKey)}>
-          <div className="relative">
-            <input
-              autoComplete="new-password"
-              className="ui-field-control ui-field-quiet w-full pr-9 text-sm"
-              disabled={disabled}
-              id={`${ids}-key`}
-              onChange={(event) => {
-                dispatchDraft({ type: "setApiKey", value: event.target.value });
-                resetAll();
-              }}
-              placeholder={canReuseSavedKey ? t(m.keySavedHint) : undefined}
-              type={apiKeyVisible ? "text" : "password"}
-              value={apiKey}
-            />
-            {apiKey ? (
-              <button
-                aria-label={t(
-                  apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey,
-                )}
-                aria-pressed={apiKeyVisible}
-                className="absolute inset-y-0 right-1 my-auto grid size-7 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-                disabled={disabled}
-                onClick={() => setApiKeyVisible((visible) => !visible)}
-                title={t(apiKeyVisible ? m.byokMaskApiKey : m.byokShowApiKey)}
-                type="button"
-              >
-                <Icon icon={apiKeyVisible ? ViewOffIcon : ViewIcon} size={14} />
-              </button>
-            ) : null}
-          </div>
-        </ByokRow>
-
-        <ByokRow
-          description={
-            parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined
-          }
-          htmlFor={`${ids}-url`}
-          label={t(m.byokUrl)}
-        >
-          <input
-            aria-describedby={
-              urlInvalid
-                ? urlHintId
-                : originChangedWithSavedKey
-                  ? `${ids}-key-hint`
-                  : undefined
-            }
-            aria-invalid={urlInvalid || undefined}
-            autoComplete="off"
-            className="ui-field-control ui-field-quiet w-full text-sm"
-            disabled={disabled}
-            id={`${ids}-url`}
-            inputMode="url"
-            onBlur={() => dispatchDraft({ type: "normalizeUrl" })}
-            onChange={(event) => {
-              dispatchDraft({ type: "setUrl", value: event.target.value });
-              resetAll();
-            }}
-            placeholder="https://api.openai.com/v1/chat/completions"
-            spellCheck={false}
-            value={urlValue}
-          />
-          {urlInvalid ? (
-            <p className="mt-1.5 text-xs text-app-danger" id={urlHintId}>
-              {t(m.byokUrlInvalid)}
-            </p>
-          ) : originChangedWithSavedKey ? (
-            <p
-              className="mt-1.5 text-xs text-muted-foreground"
-              id={`${ids}-key-hint`}
-            >
-              {t(m.byokOriginKeyHint)}
             </p>
           ) : null}
         </ByokRow>
@@ -589,8 +589,10 @@ function ByokRow({
   htmlFor: string;
   label: string;
 }) {
+  // A SettingRow whose label is a <label>: fields are 36px, so the padding is
+  // trimmed to keep the row at the shared 56px.
   return (
-    <div className="flex min-h-14 flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+    <div className="flex min-h-14 flex-col gap-3 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
         <label
           className="block text-sm font-medium text-foreground"

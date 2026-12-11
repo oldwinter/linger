@@ -221,7 +221,6 @@ export const wikiMessages = defineMessages("wiki", {
   companiesTile: "Customers, partners and vendors",
   feedPrompt: "Give LingerX something to read",
   feedHint: "Your Wiki fills in from these.",
-  dailyTonight: "Tonight",
   dailyFirstReport:
     "Your first report arrives around midnight: what you decided, who you met and what's still open.",
   feedChat: "Chat with LingerX",

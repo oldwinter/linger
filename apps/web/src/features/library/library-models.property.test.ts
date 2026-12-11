@@ -174,19 +174,17 @@ describe("visibleLibraryDocuments non-array from boundary [a592335e3]", () => {
     fc.assert(
       fc.property(
         fc.uniqueArray(docSpecArb, { maxLength: 10, selector: (d) => d.id }),
-        fc.constantFrom("", "md", "pdf", "image"),
         fc.oneof(
           fc.constant(undefined),
           fc.constant(""),
           fc.constantFrom("roadmap", "alpha", "general", "nonexistent-xyz"),
         ),
         fc.constantFrom("updated", "name"),
-        (specs, fileType, query, sortBy) => {
+        (specs, query, sortBy) => {
           const docs = specs.map((s) =>
             makeRowDoc(s.id, s.title, s.from, s.mediaType, s.updatedAt),
           );
           const result = visibleLibraryDocuments(docs, {
-            fileType,
             query,
             sortBy,
           });
@@ -197,9 +195,9 @@ describe("visibleLibraryDocuments non-array from boundary [a592335e3]", () => {
             expect(inputIds.has(item.id)).toBe(true);
           }
 
-          // When query targets a known source label in a valid array and fileType is "" (all),
+          // When query targets a known source label in a valid array,
           // every doc having that label in an array `from` must appear in result.
-          if (fileType === "" && query === "general") {
+          if (query === "general") {
             const resultIds = new Set(result.map((d) => d.id));
             for (const doc of docs) {
               if (

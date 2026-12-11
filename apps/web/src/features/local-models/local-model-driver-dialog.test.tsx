@@ -5,6 +5,8 @@ import {
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
+
 import { UpdateDriverDialog } from "./local-model-driver-dialog";
 import type { LocalModel, LocalModelsView } from "./local-models-queries";
 
@@ -73,24 +75,8 @@ function makeView(
   };
 }
 
-let hasSavedClipboardDescriptor = false;
-let originalClipboardDescriptor: PropertyDescriptor | undefined;
-
-function restoreClipboard() {
-  if (!hasSavedClipboardDescriptor) return;
-  if (originalClipboardDescriptor) {
-    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
-  } else {
-    Reflect.deleteProperty(navigator, "clipboard");
-  }
-  hasSavedClipboardDescriptor = false;
-  originalClipboardDescriptor = undefined;
-}
-
 describe("UpdateDriverDialog", () => {
   afterEach(() => {
-    delete (window as { lingerDesktop?: unknown }).lingerDesktop;
-    restoreClipboard();
     vi.restoreAllMocks();
   });
 
@@ -98,24 +84,27 @@ describe("UpdateDriverDialog", () => {
     const openNvidiaApp = vi.fn(async () => ({ ok: true as const }));
     const openOfficialDownload = vi.fn(async () => ({ ok: true as const }));
     const openGuide = vi.fn(async () => ({ ok: true as const }));
-    (window as { lingerDesktop?: unknown }).lingerDesktop = {
-      driverUpdate: {
-        getCapabilities: vi.fn(async () => ({
-          directInstallSupported: false,
-          nvidiaApp: "nvidia_app",
-          platform: "win32",
-        })),
-        getInstallState: vi.fn(async () => ({ phase: "idle" })),
-        onInstallState: vi.fn(() => () => {}),
-        openGuide,
-        openNvidiaApp,
-        openOfficialDownload,
-        startInstall: vi.fn(async () => ({
-          ok: false,
-          reason: "unsupported",
-        })),
+    defineGlobalProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: {
+        driverUpdate: {
+          getCapabilities: vi.fn(async () => ({
+            directInstallSupported: false,
+            nvidiaApp: "nvidia_app",
+            platform: "win32",
+          })),
+          getInstallState: vi.fn(async () => ({ phase: "idle" })),
+          onInstallState: vi.fn(() => () => {}),
+          openGuide,
+          openNvidiaApp,
+          openOfficialDownload,
+          startInstall: vi.fn(async () => ({
+            ok: false,
+            reason: "unsupported",
+          })),
+        },
       },
-    };
+    });
     const onRecheck = vi.fn();
     const view = makeView();
 
@@ -184,17 +173,9 @@ describe("UpdateDriverDialog", () => {
 
   it("shows copyable distro commands on Linux and switches between Ubuntu and Fedora", async () => {
     const writeText = vi.fn(async () => {});
-    if (!hasSavedClipboardDescriptor) {
-      originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
-        navigator,
-        "clipboard",
-      );
-      hasSavedClipboardDescriptor = true;
-    }
-    Object.defineProperty(navigator, "clipboard", {
+    defineGlobalProperty(navigator, "clipboard", {
       configurable: true,
       value: { writeText },
-      writable: true,
     });
     const view = makeView({ osLabel: "Ubuntu 24.04", platform: "linux" });
 
@@ -262,27 +243,30 @@ describe("UpdateDriverDialog", () => {
     let listener: ((state: unknown) => void) | undefined;
     const startInstall = vi.fn(async () => ({ ok: true as const }));
     const openNvidiaApp = vi.fn(async () => ({ ok: true as const }));
-    (window as { lingerDesktop?: unknown }).lingerDesktop = {
-      driverUpdate: {
-        clearInstallState: vi.fn(async () => {}),
-        getCapabilities: vi.fn(async () => ({
-          directInstallSupported: true,
-          nvidiaApp: "nvidia_app",
-          platform: "win32",
-        })),
-        getInstallState: vi.fn(async () => ({ phase: "idle" })),
-        onInstallState: vi.fn((cb: (state: unknown) => void) => {
-          listener = cb;
-          return () => {
-            listener = undefined;
-          };
-        }),
-        openGuide: vi.fn(async () => ({ ok: true as const })),
-        openNvidiaApp,
-        openOfficialDownload: vi.fn(async () => ({ ok: true as const })),
-        startInstall,
+    defineGlobalProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: {
+        driverUpdate: {
+          clearInstallState: vi.fn(async () => {}),
+          getCapabilities: vi.fn(async () => ({
+            directInstallSupported: true,
+            nvidiaApp: "nvidia_app",
+            platform: "win32",
+          })),
+          getInstallState: vi.fn(async () => ({ phase: "idle" })),
+          onInstallState: vi.fn((cb: (state: unknown) => void) => {
+            listener = cb;
+            return () => {
+              listener = undefined;
+            };
+          }),
+          openGuide: vi.fn(async () => ({ ok: true as const })),
+          openNvidiaApp,
+          openOfficialDownload: vi.fn(async () => ({ ok: true as const })),
+          startInstall,
+        },
       },
-    };
+    });
     const onRecheck = vi.fn();
     const view = makeView();
 

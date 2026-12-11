@@ -6,7 +6,7 @@ import {
   within,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
@@ -32,19 +32,30 @@ function inDays(days: number, hour = 10) {
   return date.toISOString();
 }
 
-const reminder: TeamHubRoutine = {
-  id: "routine_1",
-  room_id: "room-1",
-  created_by_actor_id: AGENT,
-  name: "Daily brief",
-  instruction: "Write the daily brief",
-  cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
-  enabled: true,
-  revision: 1,
-  created_at: "2026-09-21T00:00:00Z",
-  updated_at: "2026-09-21T00:00:00Z",
-  next_run_at: inDays(1, 9),
-};
+function createReminder(): TeamHubRoutine {
+  return {
+    id: "routine_1",
+    room_id: "room-1",
+    created_by_actor_id: AGENT,
+    name: "Daily brief",
+    instruction: "Write the daily brief",
+    cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+    enabled: true,
+    revision: 1,
+    created_at: "2026-09-21T00:00:00Z",
+    updated_at: "2026-09-21T00:00:00Z",
+    next_run_at: inDays(1, 9),
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 5, 15, 12, 0, 0));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /** The TeamHub Routine routes one test answers, by the call they serve. */
 interface RoutineRoutes {
@@ -278,7 +289,7 @@ describe("RemindersPanel", () => {
   });
 
   it("names each routine and says when it only posts a message", async () => {
-    renderPanel({ listRoomRoutines: list([reminder]) });
+    renderPanel({ listRoomRoutines: list([createReminder()]) });
     expect(
       await screen.findByRole("button", { name: /^Daily brief/ }),
     ).toBeVisible();
@@ -300,6 +311,7 @@ describe("RemindersPanel", () => {
   });
 
   it("lays one-time reminders out by day and keeps recurring, paused and done apart", async () => {
+    const reminder = createReminder();
     const once = (days: number) => ({
       kind: "once" as const,
       timezone: "UTC",
@@ -423,7 +435,7 @@ describe("RemindersPanel", () => {
 
   it("opens a routine in a dialog to edit, run or delete it", async () => {
     const deleteRoutine = vi.fn<TestRouteHandler>();
-    renderPanel({ listRoomRoutines: list([reminder]), deleteRoutine });
+    renderPanel({ listRoomRoutines: list([createReminder()]), deleteRoutine });
     const dialog = await openRoutine(/Daily brief/);
     expect(within(dialog).queryByLabelText("Name (optional)")).toBeNull();
     expect(
@@ -457,6 +469,7 @@ describe("RemindersPanel", () => {
   });
 
   it("can rename a routine and remove its Agent target", async () => {
+    const reminder = createReminder();
     const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
     renderPanel(
       {
@@ -597,6 +610,7 @@ describe("RemindersPanel", () => {
   );
 
   it("preserves the name and target when editing an Agent's routine", async () => {
+    const reminder = createReminder();
     const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
     renderPanel({
       listRoomRoutines: list([{ ...reminder, mention_actor_id: AGENT }]),
@@ -622,7 +636,7 @@ describe("RemindersPanel", () => {
   });
 
   it("creates a weekday routine, named after its instruction and waking the Agent", async () => {
-    const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
     fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
     const dialog = screen.getByRole("dialog", { name: "New routine" });
@@ -697,6 +711,7 @@ describe("RemindersPanel", () => {
   });
 
   it("lets an app listener only pause and resume", async () => {
+    const reminder = createReminder();
     const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
     const { cadence: _cadence, next_run_at: _next, ...base } = reminder;
     renderPanel(
@@ -734,7 +749,7 @@ describe("RemindersPanel", () => {
   });
 
   it("hides automatically managed listeners in an Agent's routines", async () => {
-    const { cadence: _cadence, next_run_at: _next, ...base } = reminder;
+    const { cadence: _cadence, next_run_at: _next, ...base } = createReminder();
     renderPanel({
       listRoomRoutines: list([
         { ...base, name: "Watch my inbox", listener: { app: "gmail" } },
@@ -747,6 +762,7 @@ describe("RemindersPanel", () => {
   });
 
   it("lists only this Agent's routines", async () => {
+    const reminder = createReminder();
     renderPanel({
       listRoomRoutines: list([
         {
@@ -780,6 +796,7 @@ describe("RemindersPanel", () => {
   });
 
   it("offers to undo a pause for a few seconds", async () => {
+    const reminder = createReminder();
     const paused = { ...reminder, enabled: false, revision: 2 };
     const updateRoutine = vi
       .fn<TestRouteHandler>()
@@ -851,7 +868,7 @@ describe("weekly routine editing", () => {
         timeZone: "Asia/Shanghai",
       });
       const saved: TeamHubRoutine = {
-        ...reminder,
+        ...createReminder(),
         cadence: { kind: "every_n_hours", timezone, interval_hours: 4 },
       };
       const updateRoutine = vi.fn<TestRouteHandler>(() => saved);
@@ -873,7 +890,7 @@ describe("weekly routine editing", () => {
 
   it("keeps saved weekdays and timezone when editing", async () => {
     const saved: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: {
         kind: "weekly",
         timezone: "Pacific/Auckland",
@@ -901,7 +918,7 @@ describe("weekly routine editing", () => {
 
   it("refuses to save a weekly routine with no weekday", async () => {
     const saved: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: {
         kind: "weekly",
         timezone: "UTC",
@@ -929,7 +946,7 @@ describe("weekly routine editing", () => {
 describe("minute-interval routines", () => {
   it("displays Every N min without an edit entry while allowing pause, resume, and delete", async () => {
     const minuteRoutine: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       id: "routine_min_10",
       name: "Check build",
       instruction: "Check CI status",
@@ -1013,7 +1030,7 @@ describe("minute-interval routines", () => {
 
   it("shows an error alert when deleting a minute-interval routine fails", async () => {
     const minuteRoutine: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       id: "routine_min_conflict",
       name: "Check build",
       cadence: {
@@ -1053,7 +1070,7 @@ describe("minute-interval routines", () => {
   });
 
   it("keeps creating and editing hourly routines unchanged without minute options", async () => {
-    const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
     fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
     const dialog = screen.getByRole("dialog", { name: "New routine" });

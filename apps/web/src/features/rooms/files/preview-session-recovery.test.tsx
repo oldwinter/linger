@@ -91,6 +91,11 @@ for (const surface of ["details", "attachment"] as const) {
       await vi.waitFor(
         () => {
           expect(create).toHaveBeenCalledTimes(2);
+          expect(create).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              params: { documentVersionId: document.current_version!.id },
+            }),
+          );
           expect(
             screen.queryByRole("button", { name: "Refresh preview" }),
           ).toBeNull();
@@ -104,11 +109,6 @@ for (const surface of ["details", "attachment"] as const) {
           );
         },
         { timeout: 5_000 },
-      );
-      expect(create).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          params: { documentVersionId: document.current_version!.id },
-        }),
       );
       view.unmount();
     });

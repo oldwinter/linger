@@ -23,7 +23,10 @@ func inspectOSProcessIdentity(pid int) (*diskProcessIdentity, bool) {
 	if pid <= 1 {
 		return nil, true
 	}
-	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	// On macOS, KERN_PROC_PID returns 0 bytes with no error for an absent PID.
+	// SysctlKinfoProc maps that 0-byte reply to EIO, whereas SysctlKinfoProcSlice
+	// returns an empty slice and preserves genuine kernel errors for fail-closed handling.
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pid", pid)
 	if err != nil {
 		// On Darwin, sysctl(kern.proc.pid) succeeds with 0 bytes when pid does
 		// not exist, which golang.org/x/sys/unix maps to EIO. Confirm absence
@@ -34,7 +37,11 @@ func inspectOSProcessIdentity(pid int) (*diskProcessIdentity, bool) {
 		}
 		return nil, false
 	}
-	if kp == nil || int(kp.Proc.P_pid) != pid || kp.Proc.P_stat == darwinProcZombie {
+	if len(procs) == 0 {
+		return nil, true
+	}
+	kp := &procs[0]
+	if int(kp.Proc.P_pid) != pid || kp.Proc.P_stat == darwinProcZombie {
 		return nil, true
 	}
 	started := fmt.Sprintf("%d.%06d", kp.Proc.P_starttime.Sec, kp.Proc.P_starttime.Usec)
