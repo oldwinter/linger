@@ -51,35 +51,34 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 	current, finished := first, false
 	go func() {
 		defer cancel()
-		attempt := first
-		var out Outcome
-		for number := 1; ; number++ {
-			for event := range attempt.op.events {
-				select {
-				case events <- event:
-				case <-attempt.op.streamCtx.Done():
+		out := func() Outcome {
+			attempt := first
+			for number := 1; ; number++ {
+				for event := range attempt.op.events {
+					select {
+					case events <- event:
+					case <-attempt.op.streamCtx.Done():
+					}
 				}
+				result, ok := <-attempt.outcome
+				attempt.op.cancelStream(nil)
+				if !ok {
+					result = Outcome{Status: statusFailed, Error: codexNoResultText}
+				}
+				if !result.retrySafe || number >= codexMaxAttempts || overall.Err() != nil {
+					return result
+				}
+				r.profile.Logger.Warn("codex retry scheduled", "reason", "initialize", "attempt", number, "next_attempt", number+1)
+				next, err := r.startAttempt(overall, prompt, spec, number+1)
+				if err != nil {
+					return Outcome{Status: statusFailed, Error: err.Error()}
+				}
+				mu.Lock()
+				current = next
+				mu.Unlock()
+				attempt = next
 			}
-			result, ok := <-attempt.outcome
-			attempt.op.cancelStream(nil)
-			if !ok {
-				result = Outcome{Status: statusFailed, Error: codexNoResultText}
-			}
-			out = result
-			if !result.retrySafe || number >= codexMaxAttempts || overall.Err() != nil {
-				break
-			}
-			r.profile.Logger.Warn("codex retry scheduled", "reason", "initialize", "attempt", number, "next_attempt", number+1)
-			next, err := r.startAttempt(overall, prompt, spec, number+1)
-			if err != nil {
-				out = Outcome{Status: statusFailed, Error: err.Error()}
-				break
-			}
-			mu.Lock()
-			current = next
-			mu.Unlock()
-			attempt = next
-		}
+		}()
 		mu.Lock()
 		finished = true
 		mu.Unlock()
