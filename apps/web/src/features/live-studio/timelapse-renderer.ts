@@ -191,7 +191,7 @@ export function createSampleTimelapseData(
     events: [
       {
         actor_id: "sample-architect",
-        avatar_key: "figure:fox:356B70",
+        avatar_key: "figure:beat_27:698470",
         display_name: c.architectName,
         event_kind: "look_around",
         id: "sample-1",
@@ -201,7 +201,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-architect",
-        avatar_key: "figure:fox:356B70",
+        avatar_key: "figure:beat_27:698470",
         display_name: c.architectName,
         event_kind: "handoff",
         id: "sample-2",
@@ -212,7 +212,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-reviewer",
-        avatar_key: "figure:pelican:3D618B",
+        avatar_key: "figure:note_03:2B476F",
         display_name: c.reviewerName,
         event_kind: "working",
         id: "sample-3",
@@ -222,7 +222,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-runner",
-        avatar_key: "figure:frog:4A644E",
+        avatar_key: "figure:note_04:698470",
         display_name: c.runnerName,
         event_kind: "error",
         id: "sample-4",
@@ -232,7 +232,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-builder",
-        avatar_key: "figure:panther:3B6969",
+        avatar_key: "figure:band_04:698470",
         display_name: c.builderName,
         event_kind: "compacting",
         id: "sample-5",
@@ -242,7 +242,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-inspector",
-        avatar_key: "figure:axolotl:4B6188",
+        avatar_key: "figure:beat_03:2B476F",
         display_name: c.inspectorName,
         event_kind: "needs_you",
         id: "sample-6",
@@ -252,7 +252,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-builder",
-        avatar_key: "figure:panther:3B6969",
+        avatar_key: "figure:band_04:698470",
         display_name: c.builderName,
         event_kind: "waiting_quota",
         id: "sample-7",
@@ -262,7 +262,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-reviewer",
-        avatar_key: "figure:pelican:3D618B",
+        avatar_key: "figure:note_03:2B476F",
         display_name: c.reviewerName,
         event_kind: "handoff",
         id: "sample-8",
@@ -273,7 +273,7 @@ export function createSampleTimelapseData(
       },
       {
         actor_id: "sample-builder",
-        avatar_key: "figure:panther:3B6969",
+        avatar_key: "figure:band_04:698470",
         display_name: c.builderName,
         event_kind: "done",
         id: "sample-9",

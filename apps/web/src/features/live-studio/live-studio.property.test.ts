@@ -445,10 +445,10 @@ describe("collectDeskAnchors two-pass actor resolution [d06c0c678]", () => {
   const actorSpecArb = fc.record({
     actorId: fc.constantFrom("a1", "a2", "a3", "a4", "a5", "a6"),
     avatarKey: fc.constantFrom(
-      "figure:fox:356B70",
-      "figure:pelican:3D618B",
-      "figure:frog:4A644E",
-      "figure:panther:3B6969",
+      "figure:beat_27:698470",
+      "figure:note_03:2B476F",
+      "figure:note_04:698470",
+      "figure:band_04:698470",
     ),
     displayName: fc.constantFrom(
       "Architect",

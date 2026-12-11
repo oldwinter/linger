@@ -39,20 +39,21 @@ export function AwayFromWifiSection() {
       queryClient.invalidateQueries({ queryKey: relayNodesQueryKey() }),
   });
 
+  const relayItems = Array.isArray(nodes.data?.items) ? nodes.data.items : [];
   const unavailable = Boolean(
-    nodes.data && (nodes.data.links_off || nodes.data.items.length === 0),
+    nodes.data && (nodes.data.links_off || relayItems.length === 0),
   );
   const masterEnabled = nodes.data?.enabled ?? true;
   const enabled = Boolean(
     nodes.data &&
     !unavailable &&
     masterEnabled &&
-    nodes.data.items.some((node) => node.enabled),
+    relayItems.some((node) => node.enabled),
   );
   const connected = Boolean(
     nodes.data &&
     enabled &&
-    nodes.data.items.some((node) => node.enabled && node.connected),
+    relayItems.some((node) => node.enabled && node.connected),
   );
   const relayStatus = unavailable
     ? { tone: "neutral" as const, text: t(m.relayUnavailable) }
