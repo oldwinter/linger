@@ -6,7 +6,7 @@ import {
   within,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoutine } from "@/features/teamhub/teamhub-types";
@@ -32,19 +32,30 @@ function inDays(days: number, hour = 10) {
   return date.toISOString();
 }
 
-const reminder: TeamHubRoutine = {
-  id: "routine_1",
-  room_id: "room-1",
-  created_by_actor_id: AGENT,
-  name: "Daily brief",
-  instruction: "Write the daily brief",
-  cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
-  enabled: true,
-  revision: 1,
-  created_at: "2026-09-21T00:00:00Z",
-  updated_at: "2026-09-21T00:00:00Z",
-  next_run_at: inDays(1, 9),
-};
+function createReminder(): TeamHubRoutine {
+  return {
+    id: "routine_1",
+    room_id: "room-1",
+    created_by_actor_id: AGENT,
+    name: "Daily brief",
+    instruction: "Write the daily brief",
+    cadence: { kind: "daily", timezone: "UTC", hour: 9, minute: 0 },
+    enabled: true,
+    revision: 1,
+    created_at: "2026-09-21T00:00:00Z",
+    updated_at: "2026-09-21T00:00:00Z",
+    next_run_at: inDays(1, 9),
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(2026, 5, 15, 12, 0, 0));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 /** The TeamHub Routine routes one test answers, by the call they serve. */
 interface RoutineRoutes {
@@ -153,7 +164,7 @@ describe("RemindersPanel", () => {
   it("never automatically modifies or deletes same-minute routines on render", async () => {
     const at = inDays(1, 9);
     const daily: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       created_at: "2026-09-01T00:00:00Z",
       id: "routine_daily",
       instruction: "Write the daily brief",
@@ -162,7 +173,7 @@ describe("RemindersPanel", () => {
       next_run_at: at,
     };
     const onceOtherAgent: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: { kind: "once", timezone: "UTC", run_at: at },
       created_at: "2026-09-02T00:00:00Z",
       id: "routine_once_other",
@@ -193,7 +204,7 @@ describe("RemindersPanel", () => {
   it("offers an explicit dismissible merge for identical same-minute schedules without mutating on render", async () => {
     const at = inDays(1, 9);
     const older: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       created_at: "2026-09-01T00:00:00Z",
       id: "routine_older",
       instruction: "Write the brief",
@@ -201,7 +212,7 @@ describe("RemindersPanel", () => {
       next_run_at: at,
     };
     const newer: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       created_at: "2026-09-02T00:00:00Z",
       id: "routine_newer",
       instruction: "Send the notes",
@@ -242,7 +253,7 @@ describe("RemindersPanel", () => {
   it("lets the user dismiss the same-minute merge notice without any server writes", async () => {
     const at = inDays(1, 9);
     const first: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: { kind: "once", timezone: "UTC", run_at: at },
       created_at: "2026-09-01T00:00:00Z",
       id: "routine_m1",
@@ -251,7 +262,7 @@ describe("RemindersPanel", () => {
       next_run_at: at,
     };
     const second: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: { kind: "once", timezone: "UTC", run_at: at },
       created_at: "2026-09-02T00:00:00Z",
       id: "routine_m2",
@@ -278,7 +289,7 @@ describe("RemindersPanel", () => {
   });
 
   it("names each routine and says when it only posts a message", async () => {
-    renderPanel({ listRoomRoutines: list([reminder]) });
+    renderPanel({ listRoomRoutines: list([createReminder()]) });
     expect(
       await screen.findByRole("button", { name: /^Daily brief/ }),
     ).toBeVisible();
@@ -308,7 +319,7 @@ describe("RemindersPanel", () => {
     renderPanel({
       listRoomRoutines: list([
         {
-          ...reminder,
+          ...createReminder(),
           id: "r1",
           name: "Pay the bill",
           instruction: "Pay the bill",
@@ -316,7 +327,7 @@ describe("RemindersPanel", () => {
           next_run_at: inDays(4),
         },
         {
-          ...reminder,
+          ...createReminder(),
           id: "r2",
           name: "Vote",
           instruction: "Vote",
@@ -324,7 +335,7 @@ describe("RemindersPanel", () => {
           next_run_at: inDays(1),
         },
         {
-          ...reminder,
+          ...createReminder(),
           id: "r3",
           name: "Inbox sweep",
           instruction: "Inbox sweep",
@@ -338,14 +349,14 @@ describe("RemindersPanel", () => {
           next_run_at: undefined,
         },
         {
-          ...reminder,
+          ...createReminder(),
           id: "r4",
           name: "On hold",
           instruction: "On hold",
           enabled: false,
         },
         {
-          ...reminder,
+          ...createReminder(),
           id: "r5",
           name: "Old check",
           instruction: "Old check",
@@ -389,7 +400,7 @@ describe("RemindersPanel", () => {
     const runAt = new Date(2026, 10, 14, 11, 0, 0).toISOString();
     const held = new Date(2026, 10, 14, 14, 0, 0).toISOString();
     let current: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       name: "Call Mom",
       instruction: "Call Mom",
       cadence: { kind: "once", timezone: "UTC", run_at: runAt },
@@ -423,7 +434,7 @@ describe("RemindersPanel", () => {
 
   it("opens a routine in a dialog to edit, run or delete it", async () => {
     const deleteRoutine = vi.fn<TestRouteHandler>();
-    renderPanel({ listRoomRoutines: list([reminder]), deleteRoutine });
+    renderPanel({ listRoomRoutines: list([createReminder()]), deleteRoutine });
     const dialog = await openRoutine(/Daily brief/);
     expect(within(dialog).queryByLabelText("Name (optional)")).toBeNull();
     expect(
@@ -457,10 +468,13 @@ describe("RemindersPanel", () => {
   });
 
   it("can rename a routine and remove its Agent target", async () => {
-    const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const reminder = createReminder();
+    const updateRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel(
       {
-        listRoomRoutines: list([{ ...reminder, mention_actor_id: AGENT }]),
+        listRoomRoutines: list([
+          { ...createReminder(), mention_actor_id: AGENT },
+        ]),
         updateRoutine,
       },
       false,
@@ -495,7 +509,9 @@ describe("RemindersPanel", () => {
       const pending = vi.fn<TestRouteHandler>(() => response);
       renderPanel(
         {
-          listRoomRoutines: list([{ ...reminder, mention_actor_id: AGENT }]),
+          listRoomRoutines: list([
+            { ...createReminder(), mention_actor_id: AGENT },
+          ]),
           updateRoutine: pending,
           runRoutine: pending,
           deleteRoutine: pending,
@@ -597,9 +613,12 @@ describe("RemindersPanel", () => {
   );
 
   it("preserves the name and target when editing an Agent's routine", async () => {
-    const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const reminder = createReminder();
+    const updateRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({
-      listRoomRoutines: list([{ ...reminder, mention_actor_id: AGENT }]),
+      listRoomRoutines: list([
+        { ...createReminder(), mention_actor_id: AGENT },
+      ]),
       updateRoutine,
     });
     const dialog = await openRoutine(/Daily brief/);
@@ -622,7 +641,7 @@ describe("RemindersPanel", () => {
   });
 
   it("creates a weekday routine, named after its instruction and waking the Agent", async () => {
-    const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
     fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
     const dialog = screen.getByRole("dialog", { name: "New routine" });
@@ -658,7 +677,7 @@ describe("RemindersPanel", () => {
       finish = resolve;
     });
     const create = vi.fn<TestRouteHandler>().mockReturnValueOnce(response);
-    create.mockReturnValue(reminder);
+    create.mockReturnValue(createReminder());
     renderPanel({
       listRoomRoutines: list([]),
       createRoomRoutine: create,
@@ -697,7 +716,8 @@ describe("RemindersPanel", () => {
   });
 
   it("lets an app listener only pause and resume", async () => {
-    const updateRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const reminder = createReminder();
+    const updateRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     const { cadence: _cadence, next_run_at: _next, ...base } = reminder;
     renderPanel(
       {
@@ -734,7 +754,7 @@ describe("RemindersPanel", () => {
   });
 
   it("hides automatically managed listeners in an Agent's routines", async () => {
-    const { cadence: _cadence, next_run_at: _next, ...base } = reminder;
+    const { cadence: _cadence, next_run_at: _next, ...base } = createReminder();
     renderPanel({
       listRoomRoutines: list([
         { ...base, name: "Watch my inbox", listener: { app: "gmail" } },
@@ -750,14 +770,14 @@ describe("RemindersPanel", () => {
     renderPanel({
       listRoomRoutines: list([
         {
-          ...reminder,
+          ...createReminder(),
           id: "r1",
           instruction: "Created",
           name: "Created",
           next_run_at: inDays(1, 9),
         },
         {
-          ...reminder,
+          ...createReminder(),
           created_by_actor_id: "human-1",
           id: "r2",
           instruction: "Mentioned",
@@ -766,7 +786,7 @@ describe("RemindersPanel", () => {
           next_run_at: inDays(1, 10),
         },
         {
-          ...reminder,
+          ...createReminder(),
           id: "r3",
           name: "Other",
           instruction: "Other",
@@ -780,12 +800,12 @@ describe("RemindersPanel", () => {
   });
 
   it("offers to undo a pause for a few seconds", async () => {
-    const paused = { ...reminder, enabled: false, revision: 2 };
+    const paused = { ...createReminder(), enabled: false, revision: 2 };
     const updateRoutine = vi
       .fn<TestRouteHandler>()
       .mockReturnValueOnce(paused)
-      .mockReturnValueOnce({ ...reminder, revision: 3 });
-    renderPanel({ listRoomRoutines: list([reminder]), updateRoutine });
+      .mockReturnValueOnce({ ...createReminder(), revision: 3 });
+    renderPanel({ listRoomRoutines: list([createReminder()]), updateRoutine });
     fireEvent.click(
       await screen.findByRole("switch", { name: "Pause routine" }),
     );
@@ -851,7 +871,7 @@ describe("weekly routine editing", () => {
         timeZone: "Asia/Shanghai",
       });
       const saved: TeamHubRoutine = {
-        ...reminder,
+        ...createReminder(),
         cadence: { kind: "every_n_hours", timezone, interval_hours: 4 },
       };
       const updateRoutine = vi.fn<TestRouteHandler>(() => saved);
@@ -873,7 +893,7 @@ describe("weekly routine editing", () => {
 
   it("keeps saved weekdays and timezone when editing", async () => {
     const saved: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: {
         kind: "weekly",
         timezone: "Pacific/Auckland",
@@ -901,7 +921,7 @@ describe("weekly routine editing", () => {
 
   it("refuses to save a weekly routine with no weekday", async () => {
     const saved: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       cadence: {
         kind: "weekly",
         timezone: "UTC",
@@ -929,7 +949,7 @@ describe("weekly routine editing", () => {
 describe("minute-interval routines", () => {
   it("displays Every N min without an edit entry while allowing pause, resume, and delete", async () => {
     const minuteRoutine: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       id: "routine_min_10",
       name: "Check build",
       instruction: "Check CI status",
@@ -1013,7 +1033,7 @@ describe("minute-interval routines", () => {
 
   it("shows an error alert when deleting a minute-interval routine fails", async () => {
     const minuteRoutine: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       id: "routine_min_conflict",
       name: "Check build",
       cadence: {
@@ -1053,7 +1073,7 @@ describe("minute-interval routines", () => {
   });
 
   it("keeps creating and editing hourly routines unchanged without minute options", async () => {
-    const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+    const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
     renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
     fireEvent.click(await screen.findByRole("button", { name: "New routine" }));
     const dialog = screen.getByRole("dialog", { name: "New routine" });
@@ -1074,7 +1094,7 @@ describe("minute-interval routines", () => {
 
   it("shows an error alert when toggling a routine switch fails", async () => {
     renderPanel({
-      listRoomRoutines: list([reminder]),
+      listRoomRoutines: list([createReminder()]),
       updateRoutine: vi.fn<TestRouteHandler>(() =>
         teamHubErrorResponse(
           503,
@@ -1095,7 +1115,7 @@ describe("minute-interval routines", () => {
       {
         listRoomRoutines: list([
           {
-            ...reminder,
+            ...createReminder(),
             id: "r-agent",
             name: "Standup summary",
             created_by_actor_id: "human-1",
@@ -1103,7 +1123,7 @@ describe("minute-interval routines", () => {
             next_run_at: inDays(1, 9),
           },
           {
-            ...reminder,
+            ...createReminder(),
             id: "r-message-only",
             name: "Water the plants",
             created_by_actor_id: "human-1",
@@ -1135,7 +1155,7 @@ describe("minute-interval routines", () => {
       {
         listRoomRoutines: list([
           {
-            ...reminder,
+            ...createReminder(),
             id: "r-dm-msg",
             name: "Stretch break",
             created_by_actor_id: "human-1",
@@ -1143,7 +1163,7 @@ describe("minute-interval routines", () => {
             next_run_at: inDays(1, 9),
           },
           {
-            ...reminder,
+            ...createReminder(),
             id: "r-other-agent",
             name: "Other agent work",
             created_by_actor_id: "human-1",
@@ -1164,7 +1184,7 @@ describe("minute-interval routines", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(2026, 10, 14, 14, 30, 0));
     try {
-      const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+      const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
       renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
       fireEvent.click(
         await screen.findByRole("button", { name: "New routine" }),
@@ -1212,7 +1232,7 @@ describe("minute-interval routines", () => {
 
   it("disables Run now while edits are unsaved and explains why", async () => {
     const runRoutine = vi.fn<TestRouteHandler>(() => ({ ok: true }));
-    renderPanel({ listRoomRoutines: list([reminder]), runRoutine });
+    renderPanel({ listRoomRoutines: list([createReminder()]), runRoutine });
     const dialog = await openRoutine(/Daily brief/);
     const runNow = within(dialog).getByRole("button", { name: "Run now" });
     expect(runNow).toBeEnabled();
@@ -1255,7 +1275,7 @@ describe("minute-interval routines", () => {
           fail = false;
           return teamHubErrorResponse(503, "ROUTINES_UNAVAILABLE");
         }
-        return { items: [reminder], page: { has_more: false } };
+        return { items: [createReminder()], page: { has_more: false } };
       },
     });
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -1270,7 +1290,7 @@ describe("minute-interval routines", () => {
     vi.setSystemTime(new Date(2026, 10, 14, 14, 30, 0));
     await setLanguage("zh-CN");
     try {
-      const createRoomRoutine = vi.fn<TestRouteHandler>(() => reminder);
+      const createRoomRoutine = vi.fn<TestRouteHandler>(() => createReminder());
       renderPanel({ listRoomRoutines: list([]), createRoomRoutine });
       fireEvent.click(
         await screen.findByRole("button", { name: zhCN.routines.newRoutine }),
@@ -1313,7 +1333,7 @@ describe("minute-interval routines", () => {
   it("groups once_wait routines under Waiting for event instead of Recurring and expands event trigger details", async () => {
     const deadline = inDays(2, 15);
     const onceWaitRoutine: TeamHubRoutine = {
-      ...reminder,
+      ...createReminder(),
       id: "routine_wait_pr",
       name: "Watch PR #402 CI",
       instruction: "Summarize CI results and merge when green.",
@@ -1337,7 +1357,7 @@ describe("minute-interval routines", () => {
     }));
 
     renderPanel({
-      listRoomRoutines: list([reminder, onceWaitRoutine]),
+      listRoomRoutines: list([createReminder(), onceWaitRoutine]),
       updateRoutine,
     });
 
@@ -1393,7 +1413,7 @@ describe("minute-interval routines", () => {
 
     try {
       const cronRoutine: TeamHubRoutine = {
-        ...reminder,
+        ...createReminder(),
         id: "routine_cron_1",
         name: "Weekday release triage",
         instruction: "Check release blockers before standup.",

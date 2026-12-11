@@ -1,7 +1,6 @@
 import { sleep } from "@linger/service-kit";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  act,
   cleanup,
   fireEvent,
   render,
@@ -70,7 +69,6 @@ function rejectRequest(
 
 function renderConnection(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
-  variant: "row" | "summary",
   online = true,
 ) {
   return render(
@@ -84,7 +82,6 @@ function renderConnection(
           computerId={computerId}
           online={online}
           tenantId={tenantId}
-          variant={variant}
         />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
@@ -93,11 +90,7 @@ function renderConnection(
 
 type StatusHandler = () => Promise<TeamHubBrowserConnectionStatus>;
 
-function setup(
-  getStatus: StatusHandler,
-  variant: "row" | "summary" = "summary",
-  online = true,
-) {
+function setup(getStatus: StatusHandler, online = true) {
   const statusCalls = vi.fn(getStatus);
   const api = createTeamHubApi({
     baseUrl: new URL("https://teamhub.test/"),
@@ -135,7 +128,6 @@ function setup(
           computerId={computerId}
           online={online}
           tenantId={tenantId}
-          variant={variant}
         />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
@@ -149,41 +141,6 @@ afterEach(() => {
 });
 
 describe("ComputerBrowserConnection", () => {
-  it("does not render Chrome in the Access summary when browser-connection is pending or returns 409 unsupported", async () => {
-    const runtime = createTestTeamHubRuntime();
-    let resolveStatus: ((response: Response) => void) | undefined;
-    runtime.server.on(
-      "GET",
-      BROWSER_CONNECTION_PATH,
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveStatus = resolve;
-        }),
-    );
-
-    const { container } = renderConnection(runtime, "summary");
-
-    await waitFor(() => expect(resolveStatus).toBeDefined());
-    expect(container).toBeEmptyDOMElement();
-
-    await act(async () => {
-      resolveStatus!(
-        teamHubErrorResponse(
-          409,
-          "BROWSER_CONNECTION_UNSUPPORTED",
-          "Upgrade the Local Computer before connecting your browser",
-        ),
-      );
-    });
-
-    await waitFor(() =>
-      expect(
-        runtime.server.requestsTo("GET", BROWSER_CONNECTION_PATH),
-      ).toHaveLength(1),
-    );
-    expect(container).toBeEmptyDOMElement();
-  });
-
   it("shows upgrade guidance without a Connect button on the row when 409 unsupported is returned", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", BROWSER_CONNECTION_PATH, () =>
@@ -194,7 +151,7 @@ describe("ComputerBrowserConnection", () => {
       ),
     );
 
-    renderConnection(runtime, "row");
+    renderConnection(runtime);
 
     expect(
       await screen.findByText(
@@ -224,7 +181,7 @@ describe("ComputerBrowserConnection", () => {
       const request = createDeferred<TeamHubBrowserConnectionStatus>();
       requests.push(request);
       return request.promise;
-    }, "row");
+    });
 
     await waitFor(() => expect(requests).toHaveLength(1));
     rejectRequest(requests, 0, timeoutError());
@@ -277,7 +234,7 @@ describe("ComputerBrowserConnection", () => {
       const request = createDeferred<TeamHubBrowserConnectionStatus>();
       requests.push(request);
       return request.promise;
-    }, "row");
+    });
 
     await waitFor(() => expect(requests).toHaveLength(1));
     rejectRequest(requests, 0, invalidError());
@@ -306,39 +263,12 @@ describe("ComputerBrowserConnection", () => {
     expect(statusCalls).toHaveBeenCalledTimes(2);
   });
 
-  it("reports Chrome in the Access summary only once connected", async () => {
-    const { container, queryClient, unmount } = setup(
-      async () => isolatedPairingReady,
-    );
-    await waitFor(() =>
-      expect(
-        queryClient.getQueryState<TeamHubBrowserConnectionStatus>(
-          browserConnectionQueryKey(tenantId, computerId),
-        )?.data?.state,
-      ).toBe("isolated"),
-    );
-    expect(container).toBeEmptyDOMElement();
-    unmount();
-
-    const connected = async () => ({
-      ...isolatedPairingReady,
-      state: "connected" as const,
-    });
-    const summary = setup(connected);
-    await waitFor(() =>
-      expect(summary.container).toHaveTextContent("\u00b7 Chrome"),
-    );
-  });
-
   it("keeps an open dialog mounted if the Computer reports unsupported while open", async () => {
     let currentState: TeamHubBrowserConnectionStatus["state"] = "isolated";
-    const { queryClient } = setup(
-      async () => ({
-        ...isolatedPairingReady,
-        state: currentState,
-      }),
-      "row",
-    );
+    const { queryClient } = setup(async () => ({
+      ...isolatedPairingReady,
+      state: currentState,
+    }));
 
     fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
     const dialog = await screen.findByRole("dialog", {
@@ -366,15 +296,12 @@ describe("ComputerBrowserConnection", () => {
     );
   });
 
-  it("hides the Access row when unsupported and keeps its dialog open on status errors", async () => {
-    const { container, unmount } = setup(
-      async () => ({
-        ...isolatedPairingReady,
-        pairing_supported: false,
-        state: "unsupported",
-      }),
-      "row",
-    );
+  it("hides the browser row when unsupported and keeps its dialog open on status errors", async () => {
+    const { container, unmount } = setup(async () => ({
+      ...isolatedPairingReady,
+      pairing_supported: false,
+      state: "unsupported",
+    }));
 
     await waitFor(() => expect(container).toBeEmptyDOMElement());
     unmount();
@@ -391,7 +318,7 @@ describe("ComputerBrowserConnection", () => {
       const request = createDeferred<TeamHubBrowserConnectionStatus>();
       requests.push(request);
       return request.promise;
-    }, "row");
+    });
 
     await waitFor(() => expect(requests).toHaveLength(1));
     rejectRequest(requests, 0, invalidError());

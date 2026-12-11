@@ -6,6 +6,7 @@ import {
 import { useId, useRef, useState } from "react";
 
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -178,7 +179,7 @@ export function RoomInfoPanel({
                       size="sm"
                     />
                     <span className="min-w-0 flex-1 truncate text-sm text-foreground">
-                      {member.display_name}
+                      {actorDisplayName(member, t)}
                     </span>
                     <span className="text-xs capitalize text-muted-foreground">
                       {t(kindLabels[member.kind])}

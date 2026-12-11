@@ -1,5 +1,4 @@
 import { documentFileName } from "./document-display-name";
-import { matchesDocumentFileType } from "./document-file-types";
 import type { LibraryRowDocument } from "./library-document-results";
 import type { LibraryFolder } from "./library-folder-browser";
 
@@ -13,19 +12,14 @@ function matchesSearchTerms(haystack: string, terms: readonly string[]) {
   return terms.every((term) => normalized.includes(term));
 }
 
-/** The rows one Library level shows: the chosen file type and search query, in the chosen order. */
+/** The rows one Library level shows: the search query, in the chosen order. */
 export function visibleLibraryDocuments(
   documents: readonly LibraryRowDocument[],
-  {
-    fileType,
-    query,
-    sortBy,
-  }: { fileType: string; query?: string; sortBy: string },
+  { query, sortBy }: { query?: string; sortBy: string },
 ): LibraryRowDocument[] {
   const terms = queryTerms(query);
   return documents
     .filter((document) => {
-      if (!matchesDocumentFileType(document, fileType)) return false;
       if (terms.length === 0) return true;
       const sources = (Array.isArray(document.from) ? document.from : [])
         .map((source) => source.label ?? source.binding_kind)

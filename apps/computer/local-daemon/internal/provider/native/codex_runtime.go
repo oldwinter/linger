@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -50,31 +51,34 @@ func (r *codexRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (
 	current, finished := first, false
 	go func() {
 		defer cancel()
-		attempt := first
-		var out Outcome
-		for number := 1; ; number++ {
-			for event := range attempt.op.events {
-				events <- event
+		out := func() Outcome {
+			attempt := first
+			for number := 1; ; number++ {
+				for event := range attempt.op.events {
+					select {
+					case events <- event:
+					case <-attempt.op.streamCtx.Done():
+					}
+				}
+				result, ok := <-attempt.outcome
+				attempt.op.cancelStream(nil)
+				if !ok {
+					result = Outcome{Status: statusFailed, Error: codexNoResultText}
+				}
+				if !result.retrySafe || number >= codexMaxAttempts || overall.Err() != nil {
+					return result
+				}
+				r.profile.Logger.Warn("codex retry scheduled", "reason", "initialize", "attempt", number, "next_attempt", number+1)
+				next, err := r.startAttempt(overall, prompt, spec, number+1)
+				if err != nil {
+					return Outcome{Status: statusFailed, Error: err.Error()}
+				}
+				mu.Lock()
+				current = next
+				mu.Unlock()
+				attempt = next
 			}
-			result, ok := <-attempt.outcome
-			if !ok {
-				result = Outcome{Status: statusFailed, Error: codexNoResultText}
-			}
-			out = result
-			if !result.retrySafe || number >= codexMaxAttempts || overall.Err() != nil {
-				break
-			}
-			r.profile.Logger.Warn("codex retry scheduled", "reason", "initialize", "attempt", number, "next_attempt", number+1)
-			next, err := r.startAttempt(overall, prompt, spec, number+1)
-			if err != nil {
-				out = Outcome{Status: statusFailed, Error: err.Error()}
-				break
-			}
-			mu.Lock()
-			current = next
-			mu.Unlock()
-			attempt = next
-		}
+		}()
 		mu.Lock()
 		finished = true
 		mu.Unlock()
@@ -163,16 +167,19 @@ func (r *codexRuntime) startAttempt(overall context.Context, prompt string, spec
 		config = rewritten
 	}
 	op := newCodexOperation(proc, profile, spec, prompt, number, fresh, !fresh, logger)
+	op.startStream(overall)
 	op.fence = fence
 	op.mcpConfig, op.mcpHash = config, codexMCPHash(config)
 	proc.mu.Lock()
 	proc.op = op
 	proc.mu.Unlock()
-	attemptCtx, cancel := budgetContext(overall, spec.Budget)
 	attempt := &codexAttempt{op: op, outcome: make(chan Outcome, 1)}
 	go func() {
-		defer cancel()
+		attemptCtx := op.streamCtx
 		failure := op.execute(attemptCtx)
+		if errors.Is(context.Cause(attemptCtx), errCodexEventOverflow) {
+			failure = codexFailure{status: statusFailed, err: errCodexEventOverflow.Error()}
+		}
 		out := op.finish(attemptCtx, failure)
 		op.closeStream()
 		attempt.outcome <- out

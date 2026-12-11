@@ -10,7 +10,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { writeClipboardText } from "@/lib/clipboard";
 
-import { documentFileTypes } from "./document-file-types";
+import { documentFileName } from "./document-display-name";
 import { folderContentsMarkdown } from "./library-folder-contents";
 import {
   LibraryDocumentResults,
@@ -26,16 +26,83 @@ import type {
   PendingDocumentUpload,
   UploadFailure,
 } from "./library-upload-queue";
-import {
-  visibleLibraryDocuments,
-  visibleLibraryFolders,
-} from "./library-visible-documents";
 import type { WorkspaceTab } from "./library-workspace-tabs";
 import { libraryMessages as m } from "./library.messages";
 
+function queryTerms(query: string | undefined): string[] {
+  return (query ?? "").trim().toLowerCase().split(/\s+/u).filter(Boolean);
+}
+
+function matchesSearchTerms(haystack: string, terms: readonly string[]) {
+  if (terms.length === 0) return true;
+  const normalized = haystack.toLowerCase();
+  return terms.every((term) => normalized.includes(term));
+}
+
+/** The rows one Library level shows: matching the search query, in the chosen order. */
+export function filterLibraryDocuments(
+  documents: readonly LibraryRowDocument[],
+  { query, sortBy }: { query?: string; sortBy: string },
+): LibraryRowDocument[] {
+  const terms = queryTerms(query);
+  return documents
+    .filter((document) => {
+      if (terms.length === 0) return true;
+      const sources = (Array.isArray(document.from) ? document.from : [])
+        .map((source) => source.label ?? source.binding_kind)
+        .join(" ");
+      return matchesSearchTerms(
+        `${documentFileName(document)} ${document.title} ${document.owner?.display_name ?? ""} ${sources}`,
+        terms,
+      );
+    })
+    .sort((a, b) =>
+      sortBy === "name"
+        ? documentFileName(a).localeCompare(documentFileName(b))
+        : b.updated_at.localeCompare(a.updated_at),
+    );
+}
+
+function filterLibraryFolders(
+  folders: readonly LibraryFolder[],
+  { query, sortBy }: { query?: string; sortBy: string },
+): LibraryFolder[] {
+  const terms = queryTerms(query);
+  return folders
+    .filter((folder) => matchesSearchTerms(folder.name, terms))
+    .sort((a, b) =>
+      sortBy === "name"
+        ? a.name.localeCompare(b.name)
+        : b.updated_at.localeCompare(a.updated_at),
+    );
+}
+
+/** How My pages and Shared with me order their rows; the page shows it beside the tabs. */
+export function LibrarySortSelect({
+  onChange,
+  value,
+}: {
+  onChange: (sortBy: string) => void;
+  value: string;
+}) {
+  const t = useT();
+  return (
+    <Select
+      align="right"
+      aria-label={t(m.sortDocuments)}
+      onValueChange={onChange}
+      value={value}
+      variant="pill"
+    >
+      <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
+      <SelectItem value="name">{t(m.sortByName)}</SelectItem>
+    </Select>
+  );
+}
+
 /**
- * One open folder level of My pages or Shared with me: search, type and sort
- * filters, the breadcrumb, errors, queued uploads and the rows themselves.
+ * One open folder level of My pages or Shared with me, in the given order:
+ * inline search, the breadcrumb, errors, queued uploads and the rows themselves.
  */
 export function LibraryFolderListing({
   activeView,
@@ -48,7 +115,6 @@ export function LibraryFolderListing({
   error,
   examples,
   failedUploads = [],
-  fileType,
   folderActions,
   folderId,
   folders,
@@ -56,12 +122,10 @@ export function LibraryFolderListing({
   onCopy,
   onDismissError,
   onDismissFailedUpload,
-  onFileTypeChange,
   onOpenFolder,
   onRetryAllFailedUploads,
   onRetryFailedUpload,
   onSearchQueryChange,
-  onSortByChange,
   onToggleSelected,
   pendingUploads,
   searchQuery,
@@ -70,6 +134,7 @@ export function LibraryFolderListing({
   tab,
   tenantId,
   trail,
+  trailing,
   uploadsActive = false,
 }: {
   activeView: { empty: string; label: string };
@@ -85,7 +150,6 @@ export function LibraryFolderListing({
   /** Shown in place of the empty message when the level holds nothing. */
   examples?: ReactNode;
   failedUploads?: readonly UploadFailure[];
-  fileType: string;
   folderActions?: LibraryFolderRowActions;
   folderId: string | undefined;
   folders: LibraryFolder[];
@@ -93,12 +157,10 @@ export function LibraryFolderListing({
   onCopy: (document: LibraryRowDocument) => void;
   onDismissError: () => void;
   onDismissFailedUpload?: (failureId: string) => void;
-  onFileTypeChange: (fileType: string) => void;
   onOpenFolder: (folderId?: string) => void;
   onRetryAllFailedUploads?: () => void;
   onRetryFailedUpload?: (failureId: string) => void;
   onSearchQueryChange: (query: string) => void;
-  onSortByChange: (sortBy: string) => void;
   onToggleSelected: (documentId: string) => void;
   pendingUploads: readonly PendingDocumentUpload[];
   searchQuery: string;
@@ -107,26 +169,27 @@ export function LibraryFolderListing({
   tab: Exclude<WorkspaceTab, "meetings">;
   tenantId: string;
   trail: readonly LibraryFolder[];
+  /** Rows after the level's own, kept below every Document. */
+  trailing?: ReactNode;
   uploadsActive?: boolean;
 }) {
   const t = useT();
-  const visibleDocuments = visibleLibraryDocuments(documents, {
-    fileType,
+  const visibleDocuments = filterLibraryDocuments(documents, {
     query: searchQuery,
     sortBy,
   });
-  const visibleFolders = visibleLibraryFolders(folders, {
+  const visibleFolders = filterLibraryFolders(folders, {
     query: searchQuery,
     sortBy,
   });
-  const isFiltered = Boolean(fileType) || Boolean(searchQuery.trim());
+  const isFiltered = Boolean(searchQuery.trim());
   /** The open folder names the copy; the tab names it at the root level. */
   const contentsHeading = folderId ? trail.at(-1)!.name : activeView.label;
   return (
     <>
       {bulkBar}
-      {/* An empty My pages lists the example guides, which neither filter
-          nor sort applies to. */}
+      {/* An empty My pages lists the example guides, which search does not
+          apply to. */}
       {examples ? null : (
         <div className="workspace-file-filters">
           <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-muted-foreground transition-colors hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40 sm:w-64">
@@ -158,29 +221,6 @@ export function LibraryFolderListing({
               </button>
             ) : null}
           </label>
-          <Select
-            aria-label={t(m.fileType)}
-            className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
-            onValueChange={onFileTypeChange}
-            value={fileType}
-            variant="pill"
-          >
-            {documentFileTypes.map(({ value, label }) => (
-              <SelectItem key={value} value={value}>
-                {t(label)}
-              </SelectItem>
-            ))}
-          </Select>
-          <Select
-            aria-label={t(m.sortDocuments)}
-            className="h-9! min-h-9! sm:h-8! sm:min-h-8!"
-            onValueChange={onSortByChange}
-            value={sortBy}
-            variant="pill"
-          >
-            <SelectItem value="updated">{t(m.sortByModified)}</SelectItem>
-            <SelectItem value="name">{t(m.sortByName)}</SelectItem>
-          </Select>
           {visibleDocuments.length > 0 ? (
             <FolderContentsCopyAction
               disabled={browsedPending}
@@ -301,6 +341,7 @@ export function LibraryFolderListing({
         folders={visibleFolders}
         isFiltered={isFiltered}
         onClearFilters={onClearFilters}
+        trailing={isFiltered ? undefined : trailing}
         onCopy={onCopy}
         onOpenFolder={onOpenFolder}
         onToggleSelected={onToggleSelected}

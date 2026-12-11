@@ -1,6 +1,8 @@
 import { webSearchBackendName } from "@/features/web-search/web-search-backends";
 import type { Translate } from "@/i18n/language";
 
+import { isBlankAgentOpeningCard } from "./agent-opening";
+import { agentOpeningMessages } from "./agent-opening.messages";
 import { cardPromptsMessages as m } from "./card-prompts.messages";
 import {
   cliActionAuthoritativeHeading,
@@ -29,6 +31,9 @@ export function decisionCardHeading(
       : t(cliActionCardsMessages.unknownActionTitle);
   }
   switch (card.kind) {
+    case "question":
+      if (isBlankAgentOpeningCard(card)) return t(agentOpeningMessages.title);
+      break;
     case "profile_setup_apps":
       return t(m.profileSetupApps);
     case "profile_setup_sources":

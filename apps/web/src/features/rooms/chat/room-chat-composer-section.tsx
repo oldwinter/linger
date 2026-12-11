@@ -23,6 +23,7 @@ import type {
 } from "@/features/privacy-router/api";
 import { showToast } from "@/components/ui/toast-store";
 import { isRunWorking } from "@/features/teamhub/run-status";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -270,10 +271,19 @@ export function RoomChatComposerSection({
     [documentOptions, roomDocumentIds],
   );
   const offersVoiceMaterials = roomOffersVoiceMaterials(room);
+  const directPeerName = room.direct_peer
+    ? actorDisplayName(
+        {
+          display_name:
+            actorDisplayNames[room.direct_peer.id] ??
+            room.direct_peer.display_name,
+          kind: room.direct_peer.kind,
+        },
+        t,
+      )
+    : undefined;
   const voiceRoomName =
-    room.kind === "direct"
-      ? (room.direct_peer?.display_name ?? room.name)
-      : room.name;
+    room.kind === "direct" ? (directPeerName ?? room.name) : room.name;
   const voiceModeTarget = useMemo(
     () =>
       offersVoiceMaterials
@@ -1077,12 +1087,8 @@ export function RoomChatComposerSection({
         voiceModeTarget={voiceModeTarget}
         onStageAttachment={delivery.stageAttachment}
         placeholder={
-          room.kind === "direct" && room.direct_peer
-            ? t(composerMessages.messagePeer, {
-                name:
-                  actorDisplayNames[room.direct_peer?.id ?? ""] ??
-                  room.direct_peer?.display_name,
-              })
+          room.kind === "direct" && directPeerName
+            ? t(composerMessages.messagePeer, { name: directPeerName })
             : t(composerMessages.messageThisRoom)
         }
         ref={interactions.composerRef}

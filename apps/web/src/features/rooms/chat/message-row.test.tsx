@@ -9,6 +9,8 @@ import type {
   TeamHubMessageCard,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
+import { formatDateTime, formatShortTime } from "@/lib/date-format";
 
 import { MessageRow } from "./message-row";
 import { ThreadReplyPreview } from "./thread-reply-preview";
@@ -25,6 +27,39 @@ const humanViewer = {
   id: "actor-alice",
   kind: "human" as const,
 };
+
+const aliceActor: TeamHubActorRef = {
+  ...humanViewer,
+  tenant_id: "tenant-a",
+};
+
+const baseRowProps = {
+  actorDisplayNames: {},
+  currentActorId: aliceActor.id,
+  documentMetadata: {},
+  documentTitles: {},
+  onCardDecision: () => undefined,
+  onOpenArtifact: () => undefined,
+  onOpenMessageFile: () => undefined,
+  onOpenProfile: () => undefined,
+  tenantId: "tenant-a",
+  workspaceAgentIds: new Set<string>(),
+};
+
+function makeMessage(overrides: Partial<TeamHubMessage> = {}): TeamHubMessage {
+  return {
+    attachments: [],
+    author: agentAuthor,
+    created_at: "2026-11-11T10:00:00Z",
+    id: "message-1",
+    message_kind: "conversation",
+    raw_message: "Hello from Nova",
+    room_id: "room-a",
+    segments: [{ content: "Hello from Nova", type: "text" }],
+    tenant_id: "tenant-a",
+    ...overrides,
+  };
+}
 
 function permissionCard(
   status: TeamHubMessageCard["status"],
@@ -306,7 +341,7 @@ describe("MessageRow nil segment and HTML payload guards (#612)", () => {
     const queryClient = new QueryClient();
     const message: TeamHubMessage = {
       attachments: [],
-      author: { ...humanViewer, tenant_id: "tenant-a" },
+      author: aliceActor,
       created_at: "2026-12-06T12:00:00Z",
       id: "msg-own-nil-segments",
       message_kind: "conversation",
@@ -345,5 +380,99 @@ describe("MessageRow nil segment and HTML payload guards (#612)", () => {
         'article[data-message-id="msg-own-nil-segments"]',
       ),
     ).not.toBeNull();
+  });
+});
+
+function renderTimestampRow(message: TeamHubMessage) {
+  const queryClient = new QueryClient();
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <MessageRow {...baseRowProps} message={message} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+}
+
+describe("MessageRow hover sent timestamp", () => {
+  it("renders a compact localized <time> with full date-time title inside .message-row-meta", () => {
+    const createdAt = "2026-11-11T10:00:00Z";
+    const parsedMs = Date.parse(createdAt);
+    const { container } = renderTimestampRow(
+      makeMessage({ created_at: createdAt }),
+    );
+
+    const time = container.querySelector("time.message-row-sent-at");
+    expect(time).not.toBeNull();
+    expect(time?.getAttribute("dateTime")).toBe(createdAt);
+    expect(time?.textContent).toBe(formatShortTime(parsedMs, formatLocale()));
+    expect(time?.getAttribute("title")).toBe(
+      formatDateTime(parsedMs, undefined, formatLocale()),
+    );
+    expect(time?.closest(".message-row-meta")).not.toBeNull();
+    expect(time?.closest(".room-message-bubble")).not.toBeNull();
+  });
+
+  it("renders the hover timestamp for own messages inside the own message card", () => {
+    const createdAt = "2026-12-09T04:27:41Z";
+    const parsedMs = Date.parse(createdAt);
+    const { container } = renderTimestampRow(
+      makeMessage({ author: aliceActor, created_at: createdAt }),
+    );
+
+    const row = container.querySelector(
+      '.room-message-card[data-current-actor="true"]',
+    );
+    const time = row?.querySelector("time.message-row-sent-at");
+    expect(time).not.toBeNull();
+    expect(time?.getAttribute("dateTime")).toBe(createdAt);
+    expect(time?.textContent).toBe(formatShortTime(parsedMs, formatLocale()));
+    expect(time?.getAttribute("title")).toBe(
+      formatDateTime(parsedMs, undefined, formatLocale()),
+    );
+  });
+
+  it("renders the hover timestamp inside .message-row-meta on the body line for non-bubbled card messages", () => {
+    const createdAt = "2026-11-11T10:05:00Z";
+    const parsedMs = Date.parse(createdAt);
+    const { container } = renderTimestampRow(
+      makeMessage({
+        card_title: "Delivery Summary",
+        created_at: createdAt,
+      }),
+    );
+
+    const time = container.querySelector(
+      ".room-message-body-line > .message-row-meta > time.message-row-sent-at",
+    );
+    expect(time).not.toBeNull();
+    expect(time?.getAttribute("dateTime")).toBe(createdAt);
+    expect(time?.textContent).toBe(formatShortTime(parsedMs, formatLocale()));
+    expect(time?.getAttribute("title")).toBe(
+      formatDateTime(parsedMs, undefined, formatLocale()),
+    );
+  });
+
+  it("does not render a timestamp when created_at is empty, invalid, or undefined", () => {
+    const emptyRender = renderTimestampRow(makeMessage({ created_at: "" }));
+    expect(
+      emptyRender.container.querySelector("time.message-row-sent-at"),
+    ).toBeNull();
+
+    const invalidRender = renderTimestampRow(
+      makeMessage({ created_at: "not-a-timestamp" }),
+    );
+    expect(
+      invalidRender.container.querySelector("time.message-row-sent-at"),
+    ).toBeNull();
+
+    const missingRender = renderTimestampRow(
+      makeMessage({
+        created_at: undefined as unknown as string,
+      }),
+    );
+    expect(
+      missingRender.container.querySelector("time.message-row-sent-at"),
+    ).toBeNull();
   });
 });

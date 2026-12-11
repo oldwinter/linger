@@ -603,38 +603,25 @@ export function ModelSourceTabs({
   return (
     <div className="flex flex-wrap items-center gap-3">
       <SegmentedTabs
-        items={visibleModes.map((mode) => {
-          const hasActiveDot = mode === active;
-          return {
-            id: mode,
-            label: (
-              <>
-                {hasActiveDot ? (
-                  <span
-                    aria-label={t(m.inUse)}
-                    className="size-1.5 rounded-full bg-muted-foreground"
-                    role="img"
-                  />
-                ) : null}
-                {tabLabel(mode)}
-              </>
-            ),
-            wrap:
-              mode === "byok"
-                ? (tab) => (
-                    <Hint
-                      align="start"
-                      floating
-                      placement="top"
-                      text={t(m.byokExplanation)}
-                    >
-                      {tab}
-                    </Hint>
-                  )
-                : undefined,
-          };
-        })}
+        items={visibleModes.map((mode) => ({
+          id: mode,
+          label: tabLabel(mode),
+          wrap:
+            mode === "byok"
+              ? (tab) => (
+                  <Hint
+                    align="start"
+                    floating
+                    placement="top"
+                    text={t(m.byokExplanation)}
+                  >
+                    {tab}
+                  </Hint>
+                )
+              : undefined,
+        }))}
         label={t(m.modelSource)}
+        marked={{ id: active, label: t(m.inUse) }}
         onChange={onChange}
         value={value}
       />

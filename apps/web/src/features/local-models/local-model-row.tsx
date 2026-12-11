@@ -1,5 +1,6 @@
 import {
   ArrowDown01Icon,
+  Download01Icon,
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
 import { isInkling2MiniModelId } from "@linger/service-kit/featured-models";
@@ -566,6 +567,9 @@ export function ModelRow({
                       : "subtle"
               }
             >
+              {status === "available" ? (
+                <Icon icon={Download01Icon} size={13} />
+              ) : null}
               {t(action[0])}
             </Button>
           ) : null}

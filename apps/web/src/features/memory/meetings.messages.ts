@@ -7,7 +7,7 @@ export const meetingsMessages = defineMessages("meetings", {
   meetingNamed: "Meeting {when}",
   meetingHeading: "Meeting · {when}",
 
-  // The Meetings tab: range, calendar and list.
+  // The Meetings tab: range, month strip and list.
   range: "Meeting range",
   rangeToday: "Today",
   rangeWeek: "Past 7 days",
@@ -17,6 +17,8 @@ export const meetingsMessages = defineMessages("meetings", {
   upNext: "Up next",
   couldNotLoad: "Meetings could not be loaded.",
   calendar: "Meeting calendar",
+  previousMonth: "Previous month",
+  nextMonth: "Next month",
   dayCount: {
     one: "{date}: {count} meeting",
     other: "{date}: {count} meetings",
@@ -26,15 +28,12 @@ export const meetingsMessages = defineMessages("meetings", {
     other: "{date} · {count} meetings",
   },
   today: "Today",
-  dayToday: "{day} · Today",
   search: "Search meetings",
   searchPlaceholder: "Search by title, date, or time",
   clearSearch: "Clear search",
-  noneOnDay: "No meetings on {day}.",
   meetingsOn: "Meetings on {date}",
-  summaryOf: "Summary of {name}",
   summary: "Summary",
-  deleteNamed: "Delete {name}",
+  actionsFor: "Actions for {name}",
   deleteMeeting: "Delete meeting",
   noMatch: "No meetings match “{query}”.",
   noneToday: "No meetings today.",

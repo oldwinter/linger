@@ -18,6 +18,7 @@ import { translate } from "@/i18n/language";
 import { meetingsMessages as m } from "./meetings.messages";
 import {
   MeetingsPanel,
+  MeetingsRangeControl,
   meetingsRangeFromSearch,
   meetingsTabPath,
 } from "./meetings-panel";
@@ -64,12 +65,21 @@ afterEach(() => {
 
 function Panel() {
   const { tenantId } = useParams();
+  // The Library page shows the range control beside its tabs.
   return (
-    <MeetingsPanel empty={<p>First meeting intro</p>} tenantId={tenantId!} />
+    <>
+      <MeetingsRangeControl tenantId={tenantId!} />
+      <MeetingsPanel empty={<p>First meeting intro</p>} tenantId={tenantId!} />
+    </>
   );
 }
 
 let items: TeamHubMemoryEntry[] = [];
+
+async function chooseRange(name: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: "Meeting range" }));
+  fireEvent.click(await screen.findByRole("option", { name }));
+}
 
 function renderPanel(
   search = "",
@@ -153,16 +163,20 @@ describe("Meetings panel", () => {
 
     expect(await screen.findByText("First meeting intro")).toBeVisible();
     expect(
-      screen.queryByRole("radiogroup", { name: "Meeting range" }),
+      screen.queryByRole("combobox", { name: "Meeting range" }),
     ).toBeNull();
   });
 
-  it("collapses a date and reopens it when selected in the calendar", async () => {
+  it("sets each day's meetings beside one date tile", async () => {
     renderPanel();
-    const toggle = await screen.findByRole("button", { name: /Thu, Oct 1/ });
-    expect(
-      screen.getByRole("link", { name: "Meeting Oct 1, 09:05" }),
-    ).toBeVisible();
+    const today = await screen.findByRole("region", {
+      name: "Meetings on 2026-10-01",
+    });
+    // One tile for the day, however many meetings it holds.
+    expect(today.querySelectorAll(".meeting-date-tile")).toHaveLength(1);
+    expect(today.querySelector(".meeting-date-tile")).toHaveTextContent(
+      "Today1",
+    );
     expect(
       screen.getByRole("link", { name: "Shape of today" }),
     ).toHaveAttribute(
@@ -172,83 +186,57 @@ describe("Meetings panel", () => {
     expect(
       screen.getByRole("link", { name: "The week in memory" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/library/week");
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(
-      screen.queryByRole("link", { name: "Meeting Oct 1, 09:05" }),
-    ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: "2026-10-01: 2 meetings" }),
+    expect(screen.getByRole("link", { name: "Up next" })).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library/up-next",
     );
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(today)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("aria-label")),
+    ).toEqual(["Meeting Oct 1, 09:05", "Meeting Oct 1, 17:41"]);
+    expect(
+      screen
+        .getByRole("region", { name: "Meetings on 2026-09-28" })
+        .querySelector(".meeting-date-tile"),
+    ).toHaveTextContent("Mon28");
   });
 
-  it("opens on the past seven days with one square per day", async () => {
+  it("opens on the past seven days without a calendar", async () => {
     renderPanel();
     const recent = await screen.findByRole("region", { name: "Past 7 days" });
-    expect(screen.getByRole("radio", { name: "Past 7 days" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(
+      screen.getByRole("combobox", { name: "Meeting range" }),
+    ).toHaveTextContent("Past 7 days");
     // 2026-09-23 is eight days before 2026-10-01 and stays out of the list.
     expect(dayRegions(recent)).toEqual([
       "Meetings on 2026-10-01",
       "Meetings on 2026-09-28",
     ]);
-    // The calendar narrows to seven squares, oldest first, today last.
-    const calendar = screen.getByRole("region", { name: "Meeting calendar" });
     expect(
-      within(calendar)
-        .getAllByRole("button")
-        .map((day) => day.getAttribute("aria-label")),
-    ).toEqual([
-      "2026-09-25: 0 meetings",
-      "2026-09-26: 0 meetings",
-      "2026-09-27: 0 meetings",
-      "2026-09-28: 1 meeting",
-      "2026-09-29: 0 meetings",
-      "2026-09-30: 0 meetings",
-      "2026-10-01: 2 meetings",
-    ]);
-    const todaySquare = within(calendar).getByRole("button", {
-      name: "2026-10-01: 2 meetings",
-    });
-    expect(todaySquare).toHaveTextContent("2");
-    expect(todaySquare).toHaveAttribute("aria-pressed", "true");
-    expect(within(calendar).getByText("Today")).toBeVisible();
+      screen.queryByRole("region", { name: "Meeting calendar" }),
+    ).toBeNull();
   });
 
-  it("links each meeting once and renders a non-interactive Summary badge when ready", async () => {
+  it("links each meeting to its entry and tags a ready summary", async () => {
     const router = renderPanel();
     const today = await screen.findByRole("region", {
       name: "Meetings on 2026-10-01",
     });
-    expect(
-      within(today)
-        .getAllByRole("link")
-        .map((link) => link.textContent),
-    ).toEqual(["Meeting Oct 1, 09:05", "Meeting Oct 1, 17:41"]);
     const entry =
       "/t/tenant-northstar/library/meetings?entry=meeting_000000000000000000000002";
-    expect(screen.getByRole("link", { name: "Up next" })).toHaveAttribute(
-      "href",
-      "/t/tenant-northstar/library/up-next",
-    );
-    const afternoonLink = within(today).getByRole("link", {
+    const summarized = within(today).getByRole("link", {
       name: "Meeting Oct 1, 17:41",
     });
-    expect(afternoonLink).toHaveAttribute("href", entry);
-    const afternoonRow = afternoonLink.closest("li")!;
-    expect(within(afternoonRow).getByText("Summary").tagName).toBe("SPAN");
+    expect(summarized).toHaveAttribute("href", entry);
+    expect(within(summarized).getByText("Summary")).toBeVisible();
+    // A meeting without a summary carries no Summary tag.
     expect(
-      within(afternoonRow).queryByRole("link", { name: /Summary/ }),
+      within(
+        within(today).getByRole("link", { name: "Meeting Oct 1, 09:05" }),
+      ).queryByText("Summary"),
     ).toBeNull();
-    // A meeting without a summary renders no Summary badge.
-    const morningRow = within(today)
-      .getByRole("link", { name: "Meeting Oct 1, 09:05" })
-      .closest("li")!;
-    expect(within(morningRow).queryByText("Summary")).toBeNull();
-    fireEvent.click(afternoonLink);
+    fireEvent.click(summarized);
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/library/meetings",
     );
@@ -269,10 +257,14 @@ describe("Meetings panel", () => {
     const today = await screen.findByRole("region", {
       name: "Meetings on 2026-10-01",
     });
+    const customLink = within(today).getByRole("link", {
+      name: "Meeting Oct 1, 13:15",
+    });
+    expect(customLink).toBeVisible();
     expect(
-      within(today).getByRole("link", {
-        name: /Meeting Oct 1, 13:15.*Q4 Launch Sync.*Agreed to launch the mobile client on Friday\./,
-      }),
+      within(customLink).getByText(
+        "Q4 Launch Sync · Agreed to launch the mobile client on Friday.",
+      ),
     ).toBeVisible();
 
     const search = screen.getByRole("searchbox", { name: "Search meetings" });
@@ -280,10 +272,8 @@ describe("Meetings panel", () => {
     expect(
       within(today)
         .getAllByRole("link")
-        .map((link) => link.textContent),
-    ).toEqual([
-      "Meeting Oct 1, 13:15Q4 Launch Sync · Agreed to launch the mobile client on Friday.",
-    ]);
+        .map((link) => link.getAttribute("aria-label")),
+    ).toEqual(["Meeting Oct 1, 13:15"]);
     fireEvent.click(
       screen.getByRole("button", { name: translate(m.clearSearch) }),
     );
@@ -297,15 +287,18 @@ describe("Meetings panel", () => {
     expect(within(today).getAllByRole("link")).toHaveLength(3);
   });
 
-  it("deletes a meeting from the list after confirming", async () => {
+  it("deletes a meeting from its actions menu after confirming", async () => {
     renderPanel();
     const today = await screen.findByRole("region", {
       name: "Meetings on 2026-10-01",
     });
     fireEvent.click(
       within(today).getByRole("button", {
-        name: "Delete Meeting Oct 1, 09:05",
+        name: "Actions for Meeting Oct 1, 09:05",
       }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Delete meeting" }),
     );
     const dialog = screen.getByRole("dialog", { name: "Delete meeting" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
@@ -318,15 +311,15 @@ describe("Meetings panel", () => {
     expect(
       screen.getByRole("link", { name: "Meeting Oct 1, 17:41" }),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "2026-10-01: 1 meeting" }),
-    ).toBeInTheDocument();
   });
 
-  it("shows the year and every meeting newest day first under All meetings, and searches", async () => {
+  it("groups All meetings by month under a month strip, and searches", async () => {
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(() => undefined);
     const router = renderPanel();
     await screen.findByRole("region", { name: "Past 7 days" });
-    fireEvent.click(screen.getByRole("radio", { name: "All meetings" }));
+    await chooseRange("All meetings");
     expect(router.state.location.search).toBe("?tab=meetings&meetings=all");
     const all = screen.getByRole("region", { name: "All meetings" });
     expect(dayRegions(all)).toEqual([
@@ -334,34 +327,59 @@ describe("Meetings panel", () => {
       "Meetings on 2026-09-28",
       "Meetings on 2026-09-23",
     ]);
-    // The year heatmap offers squares beyond the past seven days, but none
-    // after today.
-    const calendar = screen.getByRole("region", { name: "Meeting calendar" });
-    expect(within(calendar).getAllByRole("button").length).toBeGreaterThan(7);
     expect(
-      within(calendar).queryByRole("button", { name: /^2026-10-02:/ }),
-    ).toBeNull();
+      within(all)
+        .getAllByRole("heading")
+        .map((heading) => heading.textContent),
+    ).toEqual(["October 2026", "September 2026"]);
+    // The strip shows this month, one slot a day; days ahead are disabled.
+    const calendar = screen.getByRole("region", { name: "Meeting calendar" });
+    expect(
+      within(calendar).getAllByRole("button", { name: /^2026-10-/ }),
+    ).toHaveLength(31);
+    expect(
+      within(calendar).getByRole("button", { name: "2026-10-02: 0 meetings" }),
+    ).toBeDisabled();
+    expect(
+      within(calendar).getByRole("button", { name: "Next month" }),
+    ).toBeDisabled();
+    // Back to the first meeting's month, then no further.
+    fireEvent.click(
+      within(calendar).getByRole("button", { name: "Previous month" }),
+    );
+    expect(
+      within(calendar).getByRole("button", { name: "Previous month" }),
+    ).toBeDisabled();
     fireEvent.click(
       within(calendar).getByRole("button", { name: "2026-09-23: 1 meeting" }),
     );
-    expect(
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(
+      screen.getByRole("region", { name: "Meetings on 2026-09-23" }),
+    );
+    // Choosing the same day again scrolls back to it.
+    const calls = scrollIntoView.mock.calls.length;
+    fireEvent.click(
       within(calendar).getByRole("button", { name: "2026-09-23: 1 meeting" }),
-    ).toHaveAttribute("aria-pressed", "true");
+    );
+    expect(scrollIntoView).toHaveBeenCalledTimes(calls + 1);
 
-    const search = within(all).getByRole("searchbox", {
-      name: "Search meetings",
-    });
+    const search = screen.getByRole("searchbox", { name: "Search meetings" });
     fireEvent.change(search, { target: { value: "morning" } });
     expect(
       within(all)
         .getAllByRole("link")
-        .map((link) => link.textContent),
+        .map((link) => link.getAttribute("aria-label")),
     ).toEqual(["Meeting Oct 1, 09:05"]);
+    // Searching hides the strip, as it does for the daily reports.
+    expect(
+      screen.queryByRole("region", { name: "Meeting calendar" }),
+    ).toBeNull();
     fireEvent.change(search, { target: { value: "nothing" } });
     expect(within(all).getByText("No meetings match “nothing”.")).toBeVisible();
   });
 
-  it("jumps the year calendar and the list back to today", async () => {
+  it("jumps the month calendar and the list back to today", async () => {
     const scrollIntoView = vi.fn();
     defineGlobalProperty(HTMLElement.prototype, "scrollIntoView", {
       value: scrollIntoView,
@@ -372,33 +390,29 @@ describe("Meetings panel", () => {
       name: "Meeting calendar",
     });
     fireEvent.click(
-      within(calendar).getByRole("button", { name: "2026-09-23: 1 meeting" }),
+      within(calendar).getByRole("button", { name: "Previous month" }),
     );
     expect(
       within(calendar).getByRole("button", { name: "2026-09-23: 1 meeting" }),
-    ).toHaveAttribute("aria-pressed", "true");
+    ).toBeVisible();
     fireEvent.click(
-      screen.getByRole("button", { name: translate(m.jumpToToday) }),
+      within(calendar).getByRole("button", { name: translate(m.jumpToToday) }),
     );
     expect(
       within(calendar).getByRole("button", { name: "2026-10-01: 2 meetings" }),
-    ).toHaveAttribute("aria-pressed", "true");
-    expect(scrollIntoView).toHaveBeenCalledWith({
-      block: "nearest",
-      inline: "center",
-    });
-    expect(
-      screen.getByRole("region", { name: "Meetings on 2026-10-01" }),
     ).toBeVisible();
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(scrollIntoView.mock.contexts.at(-1)).toBe(
+      screen.getByRole("region", { name: "Meetings on 2026-10-01" }),
+    );
   });
 
   it("shows only today's meetings and no calendar under Today", async () => {
     renderPanel("&meetings=today");
     const today = await screen.findByRole("region", { name: "Today" });
-    expect(screen.getByRole("radio", { name: "Today" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(
+      screen.getByRole("combobox", { name: "Meeting range" }),
+    ).toHaveTextContent("Today");
     expect(dayRegions(today)).toEqual(["Meetings on 2026-10-01"]);
     expect(
       screen.queryByRole("region", { name: "Meeting calendar" }),
@@ -419,10 +433,9 @@ describe("Meetings panel", () => {
     expect(
       screen.queryByRole("region", { name: "Meetings on 2026-10-01" }),
     ).toBeNull();
-    expect(screen.getByRole("radio", { name: "Today" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
+    expect(
+      screen.getByRole("combobox", { name: "Meeting range" }),
+    ).toHaveTextContent("Today");
   });
 
   it("slides the past seven days forward when midnight passes", async () => {
@@ -431,36 +444,37 @@ describe("Meetings panel", () => {
       toFake: ["Date", "setTimeout", "clearTimeout"],
     });
     vi.setSystemTime(new Date(2026, 9, 1, 23, 59, 50));
-    renderPanel("&meetings=7d");
-    const calendar = await screen.findByRole("region", {
-      name: "Meeting calendar",
-    });
-    expect(
-      within(calendar).getByRole("button", { name: "2026-10-01: 2 meetings" }),
-    ).toBeVisible();
-    expect(
-      within(calendar).queryByRole("button", {
-        name: "2026-10-02: 0 meetings",
-      }),
-    ).toBeNull();
+    renderPanel("&meetings=7d", [
+      meeting(
+        "meeting_000000000000000000000007",
+        "Meetings/2026/09/25/Meeting 10-00-00",
+        "oldest.m4a",
+      ),
+    ]);
+    const recent = await screen.findByRole("region", { name: "Past 7 days" });
+    expect(dayRegions(recent)).toEqual([
+      "Meetings on 2026-10-01",
+      "Meetings on 2026-09-28",
+      "Meetings on 2026-09-25",
+    ]);
     await vi.advanceTimersByTimeAsync(15_000);
+    expect(dayRegions(recent)).toEqual([
+      "Meetings on 2026-10-01",
+      "Meetings on 2026-09-28",
+    ]);
     expect(
-      within(calendar).getByRole("button", { name: "2026-10-02: 0 meetings" }),
-    ).toBeVisible();
-    expect(
-      within(calendar).queryByRole("button", {
-        name: "2026-09-25: 0 meetings",
-      }),
-    ).toBeNull();
-    expect(within(calendar).getByText("Today")).toBeVisible();
+      screen
+        .getByRole("region", { name: "Meetings on 2026-10-01" })
+        .querySelector(".meeting-date-tile"),
+    ).toHaveTextContent("Thu1");
   });
 
   it("keeps the chosen range in the URL", async () => {
     const router = renderPanel("&meetings=all");
     await screen.findByRole("region", { name: "All meetings" });
-    fireEvent.click(screen.getByRole("radio", { name: "Today" }));
+    await chooseRange("Today");
     expect(router.state.location.search).toBe("?tab=meetings&meetings=today");
-    fireEvent.click(screen.getByRole("radio", { name: "Past 7 days" }));
+    await chooseRange("Past 7 days");
     expect(router.state.location.search).toBe("?tab=meetings&meetings=7d");
     expect(
       screen.getByRole("region", { name: "Past 7 days" }),
@@ -540,15 +554,15 @@ describe("Meetings panel", () => {
     const today = await screen.findByRole("region", {
       name: "Meetings on 2026-10-01",
     });
-    const titledLink = within(today).getByRole("link", {
+    const titled = within(today).getByRole("link", {
       name: "Q4 launch review",
     });
-    expect(titledLink).toBeVisible();
-    expect(within(today).getByText("17:41")).toBeVisible();
-    const titledRow = titledLink.closest("li")!;
-    expect(within(titledRow).getByText("Summary").tagName).toBe("SPAN");
+    expect(within(titled).getByText("17:41")).toBeVisible();
+    expect(within(titled).getByText("Summary")).toBeVisible();
     expect(
-      within(today).getByRole("button", { name: "Delete Q4 launch review" }),
+      within(today).getByRole("button", {
+        name: "Actions for Q4 launch review",
+      }),
     ).toBeInTheDocument();
     expect(
       within(today).getByRole("link", { name: "Meeting Oct 1, 09:05" }),
@@ -559,7 +573,7 @@ describe("Meetings panel", () => {
     expect(
       within(today)
         .getAllByRole("link")
-        .map((link) => link.textContent),
+        .map((link) => link.getAttribute("aria-label")),
     ).toEqual(["Q4 launch review"]);
   });
 });

@@ -27,6 +27,7 @@ import { AgentMcpServersSection } from "@/features/apps/agent-mcp-servers-sectio
 import { AgentExternalChannelsSection } from "@/features/external-channels/agent-external-channels-section";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 import type {
@@ -383,8 +384,9 @@ function AgentInfoIdentity({
   onEdit?: () => void;
 }) {
   const t = useT();
+  const displayName = actorDisplayName(actor, t);
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(actor.display_name);
+  const [draft, setDraft] = useState(displayName);
   const [focusAfterError, setFocusAfterError] = useState(false);
   const saving = useRef(false);
   const editNameButton = useRef<HTMLButtonElement>(null);
@@ -406,8 +408,8 @@ function AgentInfoIdentity({
   async function saveName() {
     if (saving.current) return;
     const name = draft.trim();
-    if (!name || name === actor.display_name) {
-      setDraft(actor.display_name);
+    if (!name || name === displayName || name === actor.display_name) {
+      setDraft(displayName);
       setEditing(false);
       return;
     }
@@ -471,7 +473,7 @@ function AgentInfoIdentity({
               event.preventDefault();
               event.stopPropagation();
               restoreFocus.current = true;
-              setDraft(actor.display_name);
+              setDraft(displayName);
               setEditing(false);
             }
           }}
@@ -482,26 +484,26 @@ function AgentInfoIdentity({
           <button
             ref={editNameButton}
             aria-label={t(agentInfoMessages.editName, {
-              name: actor.display_name,
+              name: displayName,
             })}
             className={inlineNameButtonClassName}
             disabled={nameBusy}
-            title={actor.display_name}
+            title={displayName}
             onClick={() => {
-              setDraft(actor.display_name);
+              setDraft(displayName);
               setEditing(true);
             }}
             type="button"
           >
-            {actor.display_name}
+            {displayName}
           </button>
         </h2>
       ) : (
         <h2
           className="mt-2.5 max-w-full truncate px-2 text-[15px] font-semibold leading-5 text-foreground"
-          title={actor.display_name}
+          title={displayName}
         >
-          {actor.display_name}
+          {displayName}
         </h2>
       )}
       {editing && nameError ? (

@@ -313,6 +313,7 @@ function renderPage(fixture: ReturnType<typeof setupTtsFixture>) {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -402,11 +403,7 @@ describe("VoiceTtsSection inside VoiceSettingsPage", () => {
       name: "Voice",
     });
     expect(voiceSelect).toBeDisabled();
-    expect(voiceSelect).toHaveClass(
-      "ui-field-control",
-      "border",
-      "border-input",
-    );
+    expect(voiceSelect).toHaveClass("select-pill");
     expect(
       within(section).getByRole("button", { name: "Preview" }),
     ).toBeDisabled();

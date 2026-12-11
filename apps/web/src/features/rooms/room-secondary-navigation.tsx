@@ -47,6 +47,7 @@ import { surprisePath } from "./surprise-room";
 import { whoIsAwakePath } from "./who-is-awake";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { myRulesQueryOptions } from "@/features/settings/my-rules-queries";
+import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { formatLocale } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -2051,6 +2052,7 @@ export function RoomSecondaryNavigation({
                           }
                           const peer = room.direct_peer!;
                           const name = peer.display_name;
+                          const displayName = actorDisplayName(peer, t);
                           const isWorking = runningRooms.has(room.id);
                           const agentComputer = agentComputerByActorId.get(
                             peer.id,
@@ -2076,7 +2078,8 @@ export function RoomSecondaryNavigation({
                                     size="nav"
                                   />
                                 }
-                                initialName={name}
+                                initialName={displayName}
+                                storedName={name}
                                 key={room.id}
                                 onCancel={() =>
                                   setRenaming((current) =>
@@ -2233,14 +2236,14 @@ export function RoomSecondaryNavigation({
                                         createSideChatMutation.isPending
                                       }
                                       markReadThrough={roomMarkReadCursor(room)}
-                                      name={name}
+                                      name={displayName}
                                       onArchive={
                                         canArchiveOrRestoreRoom(room)
                                           ? () =>
                                               roomArchive.mutate({
                                                 archived: true,
                                                 roomId: room.id,
-                                                roomName: name,
+                                                roomName: displayName,
                                               })
                                           : undefined
                                       }
@@ -3045,9 +3048,9 @@ function DirectRoomLink({
   tenantId: string;
 }) {
   const peer = room.direct_peer!;
-  const displayName = peer.display_name;
   const inactive = room.direct_peer_active === false;
   const t = useT();
+  const displayName = actorDisplayName(peer, t);
   const [hovered, setHovered] = useState(false);
   const showComputerBadge = !inactive && Boolean(computerIdentity);
   const showInlineTag = Boolean(

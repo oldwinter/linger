@@ -15,6 +15,11 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import {
+  actorDisplayName,
+  agentDisplayDescription,
+  agentDisplayName,
+} from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -111,6 +116,7 @@ export function useSearchGroups({
   tab: GlobalSearchTab;
   tenantId: string;
 }) {
+  const t = useT();
   const backendQuery =
     debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
   const roomScoped = roomId !== undefined;
@@ -118,7 +124,6 @@ export function useSearchGroups({
   const wantsDocs = !roomScoped && (tab === "all" || tab === "docs");
 
   const queryClient = useQueryClient();
-  const t = useT();
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId));
   const rooms = useQuery(tenantRoomsQueryOptions(client, tenantId));
   // Reuse meetings already in cache without opening a polling query from search.
@@ -187,9 +192,19 @@ export function useSearchGroups({
       new Map(
         roomItems
           .filter((room) => Boolean(room?.id))
-          .map((room) => [room.id, room.name ?? ""] as const),
+          .map(
+            (room) =>
+              [
+                room.id,
+                room.kind === "direct"
+                  ? room.direct_peer
+                    ? actorDisplayName(room.direct_peer, t)
+                    : agentDisplayName(room.name ?? "", t)
+                  : (room.name ?? ""),
+              ] as const,
+          ),
       ),
-    [roomItems],
+    [roomItems, t],
   );
   const directRoomIdByPeer = useMemo(
     () =>
@@ -223,17 +238,25 @@ export function useSearchGroups({
               agent.actor.display_name,
               agent.actor.handle,
               agent.description,
+              actorDisplayName(agent.actor, t),
+              agentDisplayDescription(agent, t),
             ]),
         )
-        .map((agent) => ({
-          name: agent.actor.display_name ?? "",
-          rank: matchRank(debouncedQuery, agent.actor.display_name ?? ""),
-          result: {
-            agent,
-            id: agent.actor.id,
-            kind: "agent" as const,
-          },
-        })),
+        .map((agent) => {
+          const displayName = actorDisplayName(agent.actor, t);
+          return {
+            name: displayName,
+            rank: Math.min(
+              matchRank(debouncedQuery, agent.actor.display_name ?? ""),
+              matchRank(debouncedQuery, displayName),
+            ),
+            result: {
+              agent,
+              id: agent.actor.id,
+              kind: "agent" as const,
+            },
+          };
+        }),
     ]
       .sort(
         (left, right) =>

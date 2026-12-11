@@ -654,7 +654,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	observed := time.Now()
 	switch update.SessionUpdate {
 	case "agent_message_chunk":
-		text := acpContentText(update.Content)
+		text := acpContentText(update.Content, "user")
 		if text == "" {
 			return
 		}
@@ -670,7 +670,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.mu.Unlock()
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
-		if text := acpContentText(update.Content); text != "" {
+		if text := acpContentText(update.Content, ""); text != "" {
 			t.mu.Lock()
 			t.sawActivity = true
 			t.mu.Unlock()
