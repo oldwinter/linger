@@ -1809,3 +1809,72 @@ func TestPiMinimalSkillIndexHonorsDisableMicroPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestPiStartupFailureIncludesRedactedStderr(t *testing.T) {
+	capHex := "0123456789abcdef0123456789abcdef"
+	secretKey := "sk-secret1234567890abcdef"
+	stderrMsg := `Error: Model "localmodels-lib-test/model" not found. proxy=https://alice:hunter2@proxy.example/p/` + capHex + `/v1 key=` + secretKey
+
+	t.Run("start_early_exit", func(t *testing.T) {
+		h := piNewHarness(t, "startup-stderr-exit", map[string]string{
+			"PI_FAKE_STDERR": stderrMsg,
+		})
+		run, err := h.runtime.Start(t.Context(), "hello", RunSpec{
+			Dir:             h.dir,
+			RuntimeHome:     h.root,
+			AssignSessionID: "stderr-start-session",
+		})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		_, out := piCollect(t, run)
+		if out.Status != statusFailed {
+			t.Fatalf("status = %q, want %q", out.Status, statusFailed)
+		}
+		if out.Diagnostics.ExitCode == nil || *out.Diagnostics.ExitCode != 1 {
+			t.Fatalf("exitCode = %v, want 1", out.Diagnostics.ExitCode)
+		}
+		if !strings.Contains(out.Error, "Pi get_state failed: Pi RPC closed") ||
+			!strings.Contains(out.Error, "; pi stderr: ") ||
+			!strings.Contains(out.Error, `Error: Model "localmodels-lib-test/model" not found.`) {
+			t.Fatalf("unexpected Error = %q", out.Error)
+		}
+		for _, leaked := range []string{secretKey, "hunter2", capHex} {
+			if strings.Contains(out.Error, leaked) {
+				t.Fatalf("Error leaked secret %q: %q", leaked, out.Error)
+			}
+		}
+		if out.PublicDetail != "Pi get_state failed: Pi RPC closed" {
+			t.Fatalf("PublicDetail = %q, want clean summary without raw stderr", out.PublicDetail)
+		}
+	})
+
+	t.Run("prestart_early_exit", func(t *testing.T) {
+		piEnableResidency(t, 2)
+		h := piNewHarness(t, "startup-stderr-exit", map[string]string{
+			"PI_FAKE_STDERR": stderrMsg,
+		})
+		_, err := h.runtime.Start(t.Context(), "", RunSpec{
+			Dir:             h.dir,
+			RuntimeHome:     h.root,
+			AssignSessionID: "stderr-prestart-session",
+			PrepareOnly:     true,
+		})
+		if err == nil {
+			t.Fatal("expected prestart error, got nil")
+		}
+		if !errors.Is(err, errPiRPCClosed) {
+			t.Fatalf("prestart err = %v, want wrapped errPiRPCClosed", err)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "; pi stderr: ") ||
+			!strings.Contains(msg, `Error: Model "localmodels-lib-test/model" not found.`) {
+			t.Fatalf("prestart err missing stderr detail: %q", msg)
+		}
+		for _, leaked := range []string{secretKey, "hunter2", capHex} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("prestart err leaked secret %q: %q", leaked, msg)
+			}
+		}
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -48,11 +49,13 @@ func piTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
 // the resident front and the temp lease for its whole life, across parked
 // turns. At most one turn is bound to it at a time.
 type piProcess struct {
-	res    residency
-	cmd    *exec.Cmd
-	pid    int
-	stdin  *os.File
-	stdout *os.File
+	res     residency
+	cmd     *exec.Cmd
+	pid     int
+	stdin   *os.File
+	stdout  *os.File
+	stderrR *os.File
+	stderr  *errorTail
 
 	sessionID, sessionDir, contextDir string
 	agentDir                          string
@@ -84,6 +87,7 @@ type piProcess struct {
 	syncCh chan piMCPSyncVerdict
 
 	closed      chan struct{} // the stdout reader ended
+	stderrDone  chan struct{} // the stderr drainer ended
 	exited      chan struct{}
 	waitErr     error
 	terminated  atomic.Bool
@@ -120,8 +124,9 @@ func piRandomHex(n int) string {
 	return hex.EncodeToString(raw)
 }
 
-// piLaunch starts Pi with private stdin and stdout pipes. Stderr is
-// discarded entirely: Pi's native errors may carry credential URLs.
+// piLaunch starts Pi with private stdin, stdout, and stderr pipes. Stderr is
+// drained into a bounded tail buffer and always redacted via sanitizeDiagnostic
+// before reaching logs or errors.
 func piLaunch(profile Profile, cmd *exec.Cmd) (*piProcess, error) {
 	stdinRead, stdinWrite, err := os.Pipe()
 	if err != nil {
@@ -133,31 +138,64 @@ func piLaunch(profile Profile, cmd *exec.Cmd) (*piProcess, error) {
 		_ = stdinWrite.Close()
 		return nil, err
 	}
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, nil
+	stderrRead, stderrWrite, err := os.Pipe()
+	if err != nil {
+		_ = stdinRead.Close()
+		_ = stdinWrite.Close()
+		_ = stdoutRead.Close()
+		_ = stdoutWrite.Close()
+		return nil, err
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinRead, stdoutWrite, stderrWrite
 	startErr := process.Start(cmd)
 	_ = stdinRead.Close()
 	_ = stdoutWrite.Close()
+	_ = stderrWrite.Close()
 	if startErr != nil {
 		_ = stdinWrite.Close()
 		_ = stdoutRead.Close()
+		_ = stderrRead.Close()
 		return nil, fmt.Errorf("Pi could not be started: %w", ExplainExecError(startErr))
 	}
 	logRuntimeLaunch(profile.Logger, "pi", "rpc", cmd)
 	return &piProcess{
 		cmd: cmd, pid: cmd.Process.Pid, stdin: stdinWrite, stdout: stdoutRead,
-		closed:  make(chan struct{}),
-		exited:  make(chan struct{}),
-		pending: map[string]chan piReply{},
+		stderrR:    stderrRead,
+		stderr:     newErrorTail(nil, defaultStderrTail),
+		closed:     make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		exited:     make(chan struct{}),
+		pending:    map[string]chan piReply{},
 	}, nil
 }
 
-// run starts the process waiter and the stdout reader.
+// run starts the process waiter, the stdout reader, and the stderr drainer.
 func (p *piProcess) run() {
 	go func() {
 		p.waitErr = p.cmd.Wait()
 		close(p.exited)
 	}()
 	go p.read()
+	go func() {
+		defer close(p.stderrDone)
+		if p.stderrR != nil {
+			_, _ = io.Copy(p.stderr, p.stderrR)
+			_ = p.stderrR.Close()
+		}
+	}()
+}
+
+func (p *piProcess) stderrTail() string {
+	if p == nil || p.stderr == nil {
+		return ""
+	}
+	return p.stderr.Tail()
+}
+
+func (p *piProcess) resetStderr() {
+	if p != nil && p.stderr != nil {
+		p.stderr.Reset()
+	}
 }
 
 func (p *piProcess) residency() *residency { return &p.res }
@@ -481,6 +519,13 @@ func (p *piProcess) stopTree() bool {
 	confirmed := piTreeGone(p.cmd, piGroupConfirmWait)
 	if !piWaitClosed(p.closed, piChildPipeDrain) {
 		go func() { _ = p.stdout.Close() }()
+	}
+	if p.stderrDone != nil && !piWaitClosed(p.stderrDone, piChildPipeDrain) {
+		go func() {
+			if p.stderrR != nil {
+				_ = p.stderrR.Close()
+			}
+		}()
 	}
 	if !confirmed {
 		p.front.Close()

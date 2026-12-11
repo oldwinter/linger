@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -91,6 +92,9 @@ func (p *piRuntime) prestart(ctx context.Context, root string, plan piLaunchPlan
 	cancel()
 	if err != nil {
 		piResidents.retire(proc)
+		if tail := strings.TrimSpace(sanitizeDiagnostic(proc.stderrTail())); tail != "" {
+			return nil, fmt.Errorf("initialize Pi pre-start: %w; pi stderr: %s", err, tail)
+		}
 		return nil, fmt.Errorf("initialize Pi pre-start: %w", err)
 	}
 	if proc.modelsConfigStale() || !piResidents.park(proc, plan.fence, true, p.profile.Logger, spec.Readiness) {

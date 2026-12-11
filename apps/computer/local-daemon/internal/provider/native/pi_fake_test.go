@@ -142,6 +142,12 @@ func piFake(mode string, args []string) int {
 	if f.sessionDir == "" || f.sessionID == "" {
 		return 21
 	}
+	if mode == "startup-stderr-exit" {
+		if msg := os.Getenv("PI_FAKE_STDERR"); msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		return 1
+	}
 	if path := os.Getenv(piFakeArgvEnv); path != "" {
 		_ = os.WriteFile(path, []byte(strings.Join(args, "\n")), 0o600)
 		_ = os.WriteFile(path+".node_path", []byte(os.Getenv(piNodePathKey)), 0o600)
