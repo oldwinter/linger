@@ -296,6 +296,9 @@ function resetDocumentGlobals(): string[] {
     document.documentElement.removeAttribute(attribute.name);
   }
   document.title = "";
+  if ("lingerDesktop" in window) {
+    Reflect.deleteProperty(window, "lingerDesktop");
+  }
   if (window.location.href !== initialUrl) {
     window.history.replaceState(null, "", initialUrl);
   }

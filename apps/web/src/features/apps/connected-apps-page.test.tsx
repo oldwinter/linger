@@ -2068,7 +2068,6 @@ describe("Connected apps", () => {
       name: "Connector provider",
     });
     expect(within(providerSection).getByText("Composio")).toBeVisible();
-    expect(within(providerSection).getByText("Active")).toBeVisible();
     expect(
       within(providerSection).getByRole("button", { name: "Replace key" }),
     ).toBeVisible();

@@ -129,17 +129,17 @@ describe("desktop macOS traffic-light clearance", () => {
     ).toBe(true);
   });
 
-  it("preserves the macOS inset window drag strip and interactive no-drag exclusions", () => {
-    const dragStrip = matchingRules(
-      ':root[data-desktop-chrome="inset"] body::before',
+  it("preserves the macOS inset window drag regions and interactive no-drag exclusions", () => {
+    const dragCap = matchingRules(
+      ':root[data-desktop-chrome="inset"] .app-primary-navigation-drag-cap',
     );
-    expect(dragStrip.some((rule) => rule.style.pointerEvents === "none")).toBe(
+    expect(dragCap.some((rule) => rule.style.pointerEvents === "auto")).toBe(
       true,
     );
     // jsdom's CSSOM drops non-standard -webkit-app-region declarations, so
     // guard those directly from the parsed stylesheet source.
     expect(appStyles).toMatch(
-      /:root\[data-desktop-chrome="inset"\]\s+body::before\s*\{[^}]*-webkit-app-region:\s*drag;/s,
+      /:root\[data-desktop-chrome="inset"\]\s+:is\([^{]*\.app-primary-navigation-drag-cap[^{]*\.panel-sidebar-body > :first-child[^{]*\)\s*\{[^}]*-webkit-app-region:\s*drag;/s,
     );
     expect(appStyles).toMatch(
       /:root\[data-desktop-chrome="inset"\]\s+:is\([^{]*button[^{]*\[role="tab"\][^{]*\)\s*\{[^}]*-webkit-app-region:\s*no-drag;/s,

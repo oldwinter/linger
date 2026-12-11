@@ -6,7 +6,7 @@ import {
 } from "@/i18n/language";
 
 import { agentOpeningMessages as m } from "./agent-opening.messages";
-import type { DecisionMessageCard } from "./decision-card";
+import type { DecisionMessageCard } from "./room-message-card-contract";
 import { knownRoomMessageCard } from "./room-message-card";
 
 type Question = NonNullable<
@@ -105,7 +105,11 @@ export function displayAgentOpeningGreeting(
   t: Translate,
 ): string | undefined {
   const opening = knownRoomMessageCard(next?.card);
-  const segment = message.segments[0];
+  const segments = Array.isArray(message.segments) ? message.segments : [];
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments
+    : [];
+  const segment = segments[0];
   if (
     !directPeerId ||
     !opening ||
@@ -117,10 +121,10 @@ export function displayAgentOpeningGreeting(
     message.message_kind !== "conversation" ||
     message.card ||
     message.card_title ||
-    message.attachments.length ||
+    attachments.length ||
     message.context_messages?.length ||
     message.reply_to_message_id ||
-    message.segments.length !== 1 ||
+    segments.length !== 1 ||
     segment?.type !== "text"
   ) {
     return;

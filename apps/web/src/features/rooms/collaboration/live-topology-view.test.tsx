@@ -493,7 +493,10 @@ describe("CollaborationPanel Live Topology View", () => {
         </QueryClientProvider>,
       );
 
-      await waitFor(() => expect(observe).toHaveBeenCalledTimes(1));
+      await waitFor(() => {
+        expect(observe).toHaveBeenCalledTimes(1);
+        expect(queryClient.isFetching()).toBe(0);
+      });
       const initialCalls = buildSpy.mock.calls.length;
 
       // Repeated scroll events, zoom toggles, and node selection must not rebuild the graph.
