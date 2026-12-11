@@ -1,7 +1,6 @@
 import { sleep } from "@linger/service-kit";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  act,
   cleanup,
   fireEvent,
   render,
@@ -70,7 +69,6 @@ function rejectRequest(
 
 function renderConnection(
   runtime: ReturnType<typeof createTestTeamHubRuntime>,
-  variant: "row" | "summary",
   online = true,
 ) {
   return render(
@@ -84,7 +82,6 @@ function renderConnection(
           computerId={computerId}
           online={online}
           tenantId={tenantId}
-          variant={variant}
         />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
@@ -144,41 +141,6 @@ afterEach(() => {
 });
 
 describe("ComputerBrowserConnection", () => {
-  it("does not render Chrome in the Access summary when browser-connection is pending or returns 409 unsupported", async () => {
-    const runtime = createTestTeamHubRuntime();
-    let resolveStatus: ((response: Response) => void) | undefined;
-    runtime.server.on(
-      "GET",
-      BROWSER_CONNECTION_PATH,
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveStatus = resolve;
-        }),
-    );
-
-    const { container } = renderConnection(runtime, "summary");
-
-    await waitFor(() => expect(resolveStatus).toBeDefined());
-    expect(container).toBeEmptyDOMElement();
-
-    await act(async () => {
-      resolveStatus!(
-        teamHubErrorResponse(
-          409,
-          "BROWSER_CONNECTION_UNSUPPORTED",
-          "Upgrade the Local Computer before connecting your browser",
-        ),
-      );
-    });
-
-    await waitFor(() =>
-      expect(
-        runtime.server.requestsTo("GET", BROWSER_CONNECTION_PATH),
-      ).toHaveLength(1),
-    );
-    expect(container).toBeEmptyDOMElement();
-  });
-
   it("shows upgrade guidance without a Connect button on the row when 409 unsupported is returned", async () => {
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", BROWSER_CONNECTION_PATH, () =>
@@ -189,7 +151,7 @@ describe("ComputerBrowserConnection", () => {
       ),
     );
 
-    renderConnection(runtime, "row");
+    renderConnection(runtime);
 
     expect(
       await screen.findByText(
@@ -219,7 +181,7 @@ describe("ComputerBrowserConnection", () => {
       const request = createDeferred<TeamHubBrowserConnectionStatus>();
       requests.push(request);
       return request.promise;
-    }, "row");
+    });
 
     await waitFor(() => expect(requests).toHaveLength(1));
     rejectRequest(requests, 0, timeoutError());
