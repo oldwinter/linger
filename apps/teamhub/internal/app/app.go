@@ -221,7 +221,6 @@ type App struct {
 	localAiLab                     *localailab.Service
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
-	mobileEnabled                  bool
 	mobileGateway                  *mobilegateway.Gateway
 	mobileRelays                   *mobilerelay.Service
 	mobileRelayEnvironment         string

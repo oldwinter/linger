@@ -6,7 +6,8 @@ import { cn } from "@/lib/cn";
 
 export type ReceiptTone = "danger" | "muted" | "success" | "warning";
 
-const toneClass: Record<ReceiptTone, string> = {
+/** The text color of each receipt tone. */
+export const receiptToneClass: Record<ReceiptTone, string> = {
   danger: "text-app-danger",
   muted: "text-app-muted",
   success: "text-app-success",
@@ -75,7 +76,7 @@ export function CardDone({
       <Icon
         className={cn(
           "shrink-0",
-          toneClass[tone],
+          receiptToneClass[tone],
           icon === Loading03Icon && "animate-spin motion-reduce:animate-none",
         )}
         icon={icon}

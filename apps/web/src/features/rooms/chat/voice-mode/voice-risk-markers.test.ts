@@ -67,7 +67,7 @@ const notActions: Record<string, string> = {
     "folds the inline memory diff preview in place; it closes nothing",
   "/src/features/rooms/members/agent-memory-panel.tsx: agentMemory.hideChanges":
     "folds the inline revision diff in place; it closes nothing",
-  "/src/features/settings/direct-connection-section.tsx: phones.tailscaleHideGuide":
+  "/src/features/settings/relay-nodes-section.tsx: phones.tailscaleHideGuide":
     "folds the Tailscale setup guide in place; it closes nothing",
   "/src/features/privacy-router/privacy-shield-popover.tsx: privacyRouter.policyModeStandard":
     "raises or preserves privacy protection; 'block private keys' describes local secret redaction, not a destructive block action",

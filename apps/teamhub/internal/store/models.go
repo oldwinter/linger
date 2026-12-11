@@ -1685,6 +1685,12 @@ type MobileRelayNode struct {
 	PublicOnly bool               `json:"public_only"`
 }
 
+type MobileRelaySetting struct {
+	Singleton bool               `json:"singleton"`
+	Enabled   bool               `json:"enabled"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
 type NeedsYouInboxSnooze struct {
 	TenantID     string             `json:"tenant_id"`
 	ActorID      string             `json:"actor_id"`

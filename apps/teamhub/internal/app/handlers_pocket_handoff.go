@@ -621,7 +621,7 @@ func defaultDispatchDesktopHandoff(
 		}
 		return a.pairedPhones.RecordAndDispatchDesktopHandoff(ctx, input)
 	}
-	if !a.mobileEnabled || a.mobileGateway == nil || a.pairedPhones == nil {
+	if a.mobileGateway == nil || a.pairedPhones == nil {
 		return pairedphone.DesktopHandoffDispatchResult{
 			HandoffTriggered: false,
 			Action:           string(httpapi.DesktopHandoffActionNoop),

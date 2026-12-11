@@ -32,7 +32,7 @@ func TestPhoneLiveActivityGrantHandlersValidateAuthzAndPersist(t *testing.T) {
 		clearPhoneLiveActivityGrant = prevClear
 	})
 
-	a := &App{mobileEnabled: true, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	session := localAiTestSessionFor("acc_owner", "actor_human", "ten_1")
 
 	isPhone := true
@@ -65,11 +65,10 @@ func TestPhoneLiveActivityGrantHandlersValidateAuthzAndPersist(t *testing.T) {
 		c.Set(principalKey, principal{Session: session})
 		c.Next()
 	})
-	router.PUT("/v0/me/phone/live-activity-grant", a.requireMobileEnabled, a.putPhoneLiveActivityGrant)
+	router.PUT("/v0/me/phone/live-activity-grant", a.putPhoneLiveActivityGrant)
 	router.DELETE(
 		"/v0/me/phone/live-activity-grant",
 		bindContractParams(reflect.TypeOf(httpapi.DeletePhoneLiveActivityGrantParams{}), a.writeContractParamError),
-		a.requireMobileEnabled,
 		a.deletePhoneLiveActivityGrant,
 	)
 
@@ -133,16 +132,6 @@ func TestPhoneLiveActivityGrantHandlersValidateAuthzAndPersist(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("DELETE bogus token_kind status=%d want 400", rec.Code)
 	}
-
-	// 6. Mobile disabled returns 503 MOBILE_NOT_AVAILABLE.
-	a.mobileEnabled = false
-	for _, method := range []string{http.MethodPut, http.MethodDelete} {
-		rec = httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(method, "/v0/me/phone/live-activity-grant", bytes.NewReader(body)))
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("%s when mobile disabled status=%d want 503", method, rec.Code)
-		}
-	}
 }
 
 func TestReportDesktopHandoffStateLockIdleActiveAndUnlockSemantics(t *testing.T) {
@@ -155,7 +144,7 @@ func TestReportDesktopHandoffStateLockIdleActiveAndUnlockSemantics(t *testing.T)
 		dispatchDesktopHandoff = prevDispatch
 	})
 
-	a := &App{mobileEnabled: true, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	session := localAiTestSessionFor("acc_owner", "actor_human", "ten_1")
 
 	var dispatched []pairedphone.DesktopHandoffDispatchInput

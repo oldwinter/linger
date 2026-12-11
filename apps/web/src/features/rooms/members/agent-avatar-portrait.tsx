@@ -38,7 +38,7 @@ export function AgentAvatarPortrait({
 }) {
   const appearance = agentAvatarAppearance(avatarKey, fallbackSeed);
   const uploaded = appearance.kind === "image" && image;
-  const fallbackFigureSrc = `/agent-avatars/${appearance.figure}.webp`;
+  const fallbackFigureSrc = `/agent-avatars/${appearance.figure}.svg`;
   const [failedImageSrc, setFailedImageSrc] = useState<string>();
   const useUploaded = Boolean(uploaded && failedImageSrc !== image);
   const src = useUploaded ? image! : fallbackFigureSrc;

@@ -9,7 +9,11 @@ import { useT } from "@/i18n/use-translation";
 
 import { meetingActionChecklist } from "./meeting-action-checklist";
 import { followUpProgress, followUpTexts } from "./meeting-follow-ups";
-import type { MeetingOutcome, MeetingTopic } from "./meeting-overview";
+import type {
+  MeetingNextStep,
+  MeetingOutcome,
+  MeetingTopic,
+} from "./meeting-overview";
 import { meetingsExtrasMessages } from "./meetings-extras.messages";
 import { meetingsMessages as m } from "./meetings.messages";
 import { topicStartSeconds } from "./topic-playback";
@@ -32,10 +36,10 @@ const topicTints = [
 /** Shares the knowledge document's column and H2 around these sections. */
 const sectionFrame = "mb-3 w-full";
 const sectionHeadingText =
-  "text-[22px] font-[580] leading-[1.35] tracking-[-0.01em] text-app-ink";
-const sectionHeading = cn("mb-2 mt-7", sectionHeadingText);
+  "text-[18px] font-[580] leading-[1.4] tracking-[-0.015em] text-app-ink";
+const sectionHeading = cn("mb-2.5 mt-7", sectionHeadingText);
 /** The outcomes H2 sits in a row so Copy actions can share its line. */
-const sectionHeadingRow = "mb-2 mt-7 flex items-center justify-between gap-3";
+const sectionHeadingRow = "mb-2.5 mt-7 flex items-center justify-between gap-3";
 
 /** Long card text reads better in two columns than three. */
 const LONG_TOPIC_TEXT = 120;
@@ -349,11 +353,11 @@ export function MeetingOutcomes({
         </p>
       ) : null}
       {outcomes.length === 0 ? (
-        <p className="text-[15px] leading-relaxed text-app-body">
+        <p className="text-[14px] leading-[1.65] text-app-body">
           {t(meetingsExtrasMessages.noneObserved)}
         </p>
       ) : null}
-      <ul className="space-y-2.5 text-[15px] leading-relaxed text-app-body">
+      <ul className="space-y-2 text-[14px] leading-[1.65] text-app-body">
         {outcomes.map((item, index) => {
           const text = item.text.trim();
           const checkable = checks !== undefined && items.has(text);
@@ -407,6 +411,55 @@ export function MeetingOutcomes({
                 >
                   {t(m.track)}
                 </Button>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+/**
+ * Focused post-meeting commitments for v4.6.2 Meeting Notes pages: a flat H3
+ * heading and bold action titles with lightweight parenthetical ownership or
+ * deadline only when explicit, plus an indented scope line.
+ */
+export function MeetingNextSteps({ steps }: { steps: MeetingNextStep[] }) {
+  const t = useT();
+  const title = t(meetingsExtrasMessages.nextSteps);
+  const separator = t(meetingsExtrasMessages.nextStepMetaSeparator);
+  return (
+    <section aria-label={title} className={sectionFrame}>
+      <h3 className="mb-2 mt-[22px] text-[16px] font-semibold leading-[1.45] tracking-[-0.01em] text-app-ink">
+        {title}
+      </h3>
+      <ul className="space-y-2 text-[14px] leading-[1.65] text-app-body">
+        {steps.map((step, index) => {
+          const metaParts = [step.owner, step.deadline].filter(
+            (value): value is string => Boolean(value),
+          );
+          const meta =
+            metaParts.length > 0
+              ? t(meetingsExtrasMessages.nextStepMeta, {
+                  meta: metaParts.join(separator),
+                })
+              : "";
+          return (
+            <li
+              className="relative pl-[18px] before:absolute before:left-[3px] before:top-[calc(0.825em-2px)] before:block before:size-1 before:rounded-full before:bg-app-ink before:content-['']"
+              key={index}
+            >
+              <div>
+                <strong className="font-semibold text-app-ink">
+                  {step.title}
+                </strong>
+                {meta ? <span className="text-app-muted">{meta}</span> : null}
+              </div>
+              {step.details ? (
+                <p className="mt-0.5 text-[14px] leading-[1.65] text-app-muted">
+                  <RichText text={step.details} />
+                </p>
               ) : null}
             </li>
           );

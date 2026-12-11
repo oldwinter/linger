@@ -70,6 +70,8 @@ whitelist function that uses the resulting schema.
 | 00919            | 00954        | document_publication_groups               |
 | 00920            | 00967        | room_channel_kind                         |
 | 00921            | 00968        | im_channel_bindings                       |
+| 00922            | 00970        | migrate_agent_avatars_to_music            |
+| 00923            | 00971        | mobile_relay_settings                     |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

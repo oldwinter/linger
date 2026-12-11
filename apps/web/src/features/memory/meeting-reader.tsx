@@ -58,9 +58,14 @@ import {
   meetingOpensOnLastWords,
   meetingReadingTab,
 } from "./meeting-without-decision";
-import { parseMeetingSummary, TODO_LIST_TITLE } from "./meeting-overview";
+import {
+  formatDownloadableMeetingSummary,
+  parseMeetingSummary,
+  TODO_LIST_TITLE,
+} from "./meeting-overview";
 import {
   MeetingKeywords,
+  MeetingNextSteps,
   MeetingOutcomes,
   MeetingOverviewCard,
 } from "./meeting-overview-card";
@@ -572,13 +577,28 @@ export function MeetingReader({
       ? [
           {
             label: t(m.downloadSummary),
-            onSelect: () =>
+            onSelect: () => {
+              const content = formatDownloadableMeetingSummary({
+                rawContent: entry.content,
+                summaryMarkdown,
+                title: heading,
+                whenLabel,
+                labels: {
+                  nextSteps: t(meetingsExtrasMessages.nextSteps),
+                  formatMeta: (meta) =>
+                    t(meetingsExtrasMessages.nextStepMeta, { meta }),
+                  metaSeparator: t(
+                    meetingsExtrasMessages.nextStepMetaSeparator,
+                  ),
+                },
+              });
               triggerArtifactDownload(
-                new Blob([entry.content], {
+                new Blob([content], {
                   type: "text/markdown;charset=utf-8",
                 }),
                 "summary.md",
-              ),
+              );
+            },
             separatorBefore: true,
           },
         ]
@@ -600,7 +620,9 @@ export function MeetingReader({
     >
       <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-[12rem] flex-1">
-          <h2 className="break-words text-xl text-app-ink">{heading}</h2>
+          <h2 className="break-words text-[20px] font-semibold leading-[1.3] tracking-[-0.015em] text-app-ink">
+            {heading}
+          </h2>
           <p className="mt-1 text-xs text-app-muted">
             {generatedTitle && whenLabel
               ? `${whenLabel} · ${t(m.readOnly)}`
@@ -653,34 +675,68 @@ export function MeetingReader({
           tenantId={tenantId}
         />
       ) : null}
-      <div
-        aria-label={t(m.views)}
-        className="flex items-center gap-1 border-b border-app-border"
-        role="tablist"
-      >
-        {tabs.map((item, index) => (
-          <button
-            aria-controls={`meeting-${item.id}`}
-            aria-selected={tab === item.id}
-            className={`-mb-px border-b-2 px-3 pb-2 pt-1 text-[14px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
-              tab === item.id
-                ? "border-app-ink text-app-ink"
-                : "border-transparent text-app-muted hover:text-app-ink"
-            }`}
-            id={`meeting-tab-${item.id}`}
-            key={item.id}
-            onClick={() => onSelectTab(item.id)}
-            onKeyDown={(event) => handleTabKeyDown(event, index)}
-            ref={(node) => {
-              tabRefs.current[index] = node;
-            }}
-            role="tab"
-            tabIndex={tab === item.id ? 0 : -1}
-            type="button"
-          >
-            {t(item.label)}
-          </button>
-        ))}
+      <div className="flex items-end justify-between gap-4 border-b border-app-border">
+        <div
+          aria-label={t(m.views)}
+          className="flex items-center gap-5"
+          role="tablist"
+        >
+          {tabs.map((item, index) => (
+            <button
+              aria-controls={`meeting-${item.id}`}
+              aria-selected={tab === item.id}
+              className={`-mb-px border-b-2 px-0 pb-2.5 pt-1 text-[14px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
+                tab === item.id
+                  ? "border-app-ink text-app-ink"
+                  : "border-transparent text-app-muted hover:text-app-ink"
+              }`}
+              id={`meeting-tab-${item.id}`}
+              key={item.id}
+              onClick={() => onSelectTab(item.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, index)}
+              ref={(node) => {
+                tabRefs.current[index] = node;
+              }}
+              role="tab"
+              tabIndex={tab === item.id ? 0 : -1}
+              type="button"
+            >
+              {t(item.label)}
+            </button>
+          ))}
+        </div>
+        {tab === "summary" && meeting.summary_ready ? (
+          <div className="pb-1.5">
+            <Button
+              size="compact"
+              tone="secondary"
+              onClick={() => {
+                const content = formatDownloadableMeetingSummary({
+                  rawContent: entry.content,
+                  summaryMarkdown,
+                  title: heading,
+                  whenLabel,
+                  labels: {
+                    nextSteps: t(meetingsExtrasMessages.nextSteps),
+                    formatMeta: (meta) =>
+                      t(meetingsExtrasMessages.nextStepMeta, { meta }),
+                    metaSeparator: t(
+                      meetingsExtrasMessages.nextStepMetaSeparator,
+                    ),
+                  },
+                });
+                triggerArtifactDownload(
+                  new Blob([content], {
+                    type: "text/markdown;charset=utf-8",
+                  }),
+                  "summary.md",
+                );
+              }}
+            >
+              {t(m.downloadSummary)}
+            </Button>
+          </div>
+        ) : null}
       </div>
       <div
         aria-labelledby={`meeting-tab-${tab}`}
@@ -729,7 +785,14 @@ export function MeetingReader({
                 data-editable="false"
               >
                 {blocks.map((block, index) =>
-                  block.kind === "markdown" ? (
+                  block.kind === "overview" ? (
+                    <div
+                      className="meeting-lead-overview mb-5 rounded-r-lg border-l-[3px] border-lake-500 bg-lake-500/8 px-3.5 py-2.5"
+                      key={index}
+                    >
+                      {summaryDocument(block.markdown)}
+                    </div>
+                  ) : block.kind === "markdown" ? (
                     <Fragment key={index}>
                       {summaryDocument(block.markdown)}
                     </Fragment>
@@ -756,6 +819,8 @@ export function MeetingReader({
                       }
                       topics={block.topics}
                     />
+                  ) : block.kind === "nextSteps" ? (
+                    <MeetingNextSteps key={index} steps={block.steps} />
                   ) : (
                     <MeetingOutcomes
                       checks={

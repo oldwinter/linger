@@ -23,6 +23,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/session"},
 	{"GET", "/v0/events"},
 	{"GET", "/v0/tenants/:/rooms"},
+	{"GET", "/v0/tenants/:/room-activity"},
 	{"POST", "/v0/tenants/:/rooms"},
 	{"GET", "/v0/tenants/:/another-me"},
 	{"GET", "/v0/tenants/:/agent-availability"},
@@ -37,6 +38,10 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/rooms/:/messages/:"},
 	{"POST", "/v0/rooms/:/messages"},
 	{"PUT", "/v0/rooms/:/read-state"},
+	// Swiping a chat in the drawer pins it or deletes it, as the desktop's
+	// row menu does; TeamHub checks who may delete.
+	{"PUT", "/v0/rooms/:/pin"},
+	{"DELETE", "/v0/rooms/:"},
 	{"POST", "/v0/rooms/:/message-attachment-uploads"},
 	{"DELETE", "/v0/rooms/:/message-attachment-uploads/:"},
 	{"GET", "/v0/rooms/:/run-statuses"},
@@ -81,6 +86,8 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/local-computers"},
 	{"POST", "/v0/tenants/:/agents"},
 	{"PATCH", "/v0/tenants/:/agents/:"},
+	{"DELETE", "/v0/tenants/:/agents/:"},
+	{"PUT", "/v0/tenants/:/agents/:/avatar"},
 	{"POST", "/v0/tenants/:/direct-rooms"},
 	{"PATCH", "/v0/routines/:"},
 	// Decision cards answered on the phone: a connection_auth or AnotherMe
@@ -95,6 +102,7 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/web-search/backends"},
 	{"PUT", "/v0/web-search/backends/:/key"},
 	{"POST", "/v0/mobile/relays"},
+	{"DELETE", "/v0/mobile/relays/:"},
 	// Tasks and Work Items: in-chat background tasks, task execution and
 	// conversation, and the personal Tasks list, detail and comments.
 	{"GET", "/v0/rooms/:/background-tasks"},
