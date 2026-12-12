@@ -411,23 +411,28 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       );
     };
     const operationKey = `${operationId}\0${executionLeaseId}`;
-    const operationActiveRequests =
-      this.#operationActiveRequests.get(operationKey) ?? 0;
-    if (
-      authority.activeRequests + 1 > this.#maxActiveRequestsPerOperation ||
-      operationActiveRequests + 1 > this.#maxActiveRequestsPerOperation ||
-      this.#activeRequests + 1 > this.#maxActiveRequests
-    ) {
+    let requestUnits = 0;
+    const reserve = (units: number): boolean => {
+      const operationUnits =
+        this.#operationActiveRequests.get(operationKey) ?? 0;
+      if (
+        authority.activeRequests + units >
+          this.#maxActiveRequestsPerOperation ||
+        operationUnits + units > this.#maxActiveRequestsPerOperation ||
+        this.#activeRequests + units > this.#maxActiveRequests
+      )
+        return false;
+      requestUnits += units;
+      authority.activeRequests += units;
+      this.#activeRequests += units;
+      this.#operationActiveRequests.set(operationKey, operationUnits + units);
+      return true;
+    };
+    const rejectCapacity = () => {
       logRequestTiming(429, "rejected");
       return relayError(429, "Local MCP Relay concurrency limit reached");
-    }
-    let requestUnits = 1;
-    authority.activeRequests += 1;
-    this.#activeRequests += 1;
-    this.#operationActiveRequests.set(
-      operationKey,
-      operationActiveRequests + 1,
-    );
+    };
+    if (!reserve(1)) return rejectCapacity();
     const requestController = new AbortController();
     authority.activeControllers.add(requestController);
     let released = false;
@@ -508,26 +513,9 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
     }
     authorizationMs = Math.round(performance.now() - authorizationStartedAt);
     const additionalUnits = Math.max(1, toolCalls.length) - requestUnits;
-    if (
-      additionalUnits > 0 &&
-      ((this.#operationActiveRequests.get(operationKey) ?? requestUnits) +
-        additionalUnits >
-        this.#maxActiveRequestsPerOperation ||
-        this.#activeRequests + additionalUnits > this.#maxActiveRequests)
-    ) {
+    if (additionalUnits > 0 && !reserve(additionalUnits)) {
       releaseRequest();
-      logRequestTiming(429, "rejected");
-      return relayError(429, "Local MCP Relay concurrency limit reached");
-    }
-    if (additionalUnits > 0) {
-      requestUnits += additionalUnits;
-      authority.activeRequests += additionalUnits;
-      this.#activeRequests += additionalUnits;
-      this.#operationActiveRequests.set(
-        operationKey,
-        (this.#operationActiveRequests.get(operationKey) ?? 1) +
-          additionalUnits,
-      );
+      return rejectCapacity();
     }
     const auditedToolCalls: AuditedToolCall[] = toolCalls.map((call) => ({
       ...call,

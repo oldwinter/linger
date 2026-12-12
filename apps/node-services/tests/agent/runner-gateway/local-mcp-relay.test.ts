@@ -12,6 +12,8 @@ import {
   type AgentLogger,
 } from "../../../src/agent/observability/agent-log.js";
 
+import { deferred } from "./runner-gateway-fixtures.js";
+
 const servers: Server[] = [];
 
 afterEach(async () => {
@@ -461,6 +463,70 @@ describe("LocalMcpRelay", () => {
       }
     },
   );
+
+  it("shares capacity between single calls and batches and releases rejected reservations", async () => {
+    const started = deferred<void>();
+    const finish = deferred<Response>();
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response(null, { status: 204 }))
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return finish.promise;
+      });
+    const relay = new LocalMcpRelay({
+      publicOrigin: "https://agent.test",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+      auditLog: createAuditLog().logger,
+      maxActiveRequestsPerOperation: 2,
+      maxActiveRequests: 4,
+    });
+    const [descriptor] = relay.register({
+      run: localRun("run-quota"),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      servers: [
+        {
+          name: "tools",
+          url: "https://tools.test/mcp",
+          toolNames: ["allowed_tool"],
+        },
+      ],
+    });
+    if (!descriptor) throw new Error("No descriptor");
+    const id = new URL(descriptor.relay_url).pathname.split("/").at(-1)!;
+    const single = () =>
+      relay.handle(
+        id,
+        relayRequest(
+          descriptor.relay_token,
+          "lease-2",
+          "allowed_tool",
+          "operation-2",
+        ),
+      );
+    const batch = () =>
+      relay.handle(
+        id,
+        relayRequestBody(descriptor.relay_token, [
+          toolCall("first", "allowed_tool"),
+          toolCall("second", "allowed_tool"),
+        ]),
+      );
+    try {
+      const pending = single();
+      await started.promise;
+      expect((await batch()).status).toBe(429);
+      expect(upstream).toHaveBeenCalledOnce();
+      expect((await single()).status).toBe(204);
+      finish.resolve(new Response(null, { status: 204 }));
+      expect((await pending).status).toBe(204);
+      expect((await batch()).status).toBe(204);
+      expect((await batch()).status).toBe(204);
+    } finally {
+      finish.resolve(new Response(null, { status: 204 }));
+      await relay.close();
+    }
+  });
 
   it("limits concurrency across descriptors for one Operation and across the Relay", async () => {
     const upstream = createServer((_request, response) => {
