@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useT } from "@/i18n/use-translation";
 
-import { replayMessages } from "./instant-replay.messages";
+import { replayEntryMessages } from "./replay-entry.messages";
 import type { ReplayAnchor } from "./replay";
 
 const Panel = lazy(async () => ({
@@ -19,7 +19,7 @@ export function ReplayEntry(scope: ReplayAnchor) {
     </Suspense>
   ) : (
     <Button tone="ghost" size="compact" onClick={() => setOpen(true)}>
-      {t(replayMessages.title)}
+      {t(replayEntryMessages.title)}
     </Button>
   );
 }

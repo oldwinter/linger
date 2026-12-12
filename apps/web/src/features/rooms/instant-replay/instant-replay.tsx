@@ -6,6 +6,7 @@ import { useT } from "@/i18n/use-translation";
 
 import { LocalIntake } from "./local-intake";
 import { replayMessages as m } from "./instant-replay.messages";
+import { replayEntryMessages } from "./replay-entry.messages";
 import {
   readCandidate,
   readObservation,
@@ -238,11 +239,11 @@ export function ReplayPanel({
   }
   return (
     <section
-      aria-label={t(m.title)}
+      aria-label={t(replayEntryMessages.title)}
       className="my-2 flex w-full max-w-xl flex-col gap-2 rounded-2xl border border-border bg-card p-3 text-left text-xs leading-5 text-foreground"
     >
       <div className="flex flex-wrap items-center justify-between gap-1">
-        <strong>{t(m.title)}</strong>
+        <strong>{t(replayEntryMessages.title)}</strong>
         <Button tone="ghost" data-voice-close onClick={onClose}>
           {t(m.close)}
         </Button>
