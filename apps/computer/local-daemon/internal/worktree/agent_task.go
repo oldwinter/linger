@@ -20,9 +20,12 @@ const (
 
 	// MetadataKeyOwnerKind distinguishes worktrees created by native Agent Tasks
 	// from Herdr Core terminals in the shared worktree ledger.
-	MetadataKeyOwnerKind     = "owner_kind"
-	MetadataKeyBaseSHA       = "base_sha"
-	MetadataKeyReclaimable   = "reclaimable"
+	MetadataKeyOwnerKind = "owner_kind"
+	// MetadataKeyBaseSHA stores the base commit SHA captured when provisioning an Agent Task worktree.
+	MetadataKeyBaseSHA = "base_sha"
+	// MetadataKeyReclaimable marks a preserved Agent Task worktree as eligible for later cleanup.
+	MetadataKeyReclaimable = "reclaimable"
+	// MetadataKeyReclaimableAt records the UTC timestamp when a worktree was marked reclaimable.
 	MetadataKeyReclaimableAt = "reclaimable_at"
 
 	// OwnerKindAgentTask identifies worktrees owned by native AlterEgo Agent Tasks.
