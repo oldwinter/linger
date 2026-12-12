@@ -4,7 +4,7 @@ name: App Bundle Release (2+1 Incremental)
 # `node-native-deps`) driven by `app-v<version>` tags or manual workflow
 # dispatch.
 #
-# Release layout on GitHub Releases (`RELEASE_REPO`, default simplexai-labs/linger):
+# Release layout on GitHub Releases (`RELEASE_REPO`, default current repository):
 #   1. `app-v<version>` (immutable archive, `--prerelease`):
 #      holds ONLY the `.tar.zst` bundles changed in this release, plus the
 #      Ed25519-signed Schema 3 `app-manifest.json` + `.sig`, `changelog.json`,
@@ -14,7 +14,7 @@ name: App Bundle Release (2+1 Incremental)
 #      `changelog.json`, `manifest-summary.json`, and `SHA256SUMS.txt`.
 #
 # Both tags are created with `--prerelease` so GitHub's `releases/latest`
-# always remains the newest stable `desktop-v<version>` full installer.
+# always remains the newest stable `Desktop Shell` full installer.
 on:
   push:
     tags: ["app-v*"]
@@ -34,7 +34,7 @@ on:
           - beta
           - canary
       min_shell_version:
-        description: Minimum Desktop Shell version (auto inherits previous channel manifest or latest desktop-v* release)
+        description: Minimum Desktop Shell version (auto inherits previous channel manifest or latest stable Desktop Shell release)
         type: string
         default: auto
       rollback_safe:
@@ -66,7 +66,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_REPO: ${{ vars.RELEASE_REPO || 'simplexai-labs/linger' }}
+  RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
   APPLE_CODESIGN_VERSION: 0.29.0
   APPLE_CODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
 
@@ -253,31 +253,11 @@ jobs:
             --out "$plan_dir" \
             "${prev_args[@]}" >/dev/null
 
-          if [ "$min_shell_in" = "auto" ]; then
-            if [ "$has_prev" = "true" ]; then
-              min_shell=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).compat?.minShellVersion || ""' "$plan_dir/prev-app-manifest.json")
-            else
-              min_shell=""
-            fi
-            if [ -z "$min_shell" ]; then
-              latest_tag="$(gh release view --repo "$RELEASE_REPO" --json tagName --jq '.tagName' 2>/dev/null || true)"
-              if [[ "$latest_tag" == desktop-v* ]]; then
-                candidate="${latest_tag#desktop-v}"
-                if [[ "$candidate" =~ $version_re ]]; then
-                  min_shell="$candidate"
-                fi
-              fi
-            fi
-            if [ -z "$min_shell" ]; then
-              min_shell="0.1.15"
-            fi
-          else
-            if ! [[ "$min_shell_in" =~ $version_re ]]; then
-              echo "::error::Invalid min_shell_version: $min_shell_in"
-              exit 1
-            fi
-            min_shell="$min_shell_in"
+          manifest_path=""
+          if [ "$has_prev" = "true" ]; then
+            manifest_path="$plan_dir/prev-app-manifest.json"
           fi
+          min_shell="$(node scripts/ci/release-policy.mjs "$RELEASE_REPO" "$min_shell_in" "$manifest_path")"
 
           build_web=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).bundles.web.action === "BUILD" ? "true" : "false"' "$plan_dir/plan.json")
           build_backend=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).bundles.backend.action === "BUILD" ? "true" : "false"' "$plan_dir/plan.json")

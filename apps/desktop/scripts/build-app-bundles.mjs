@@ -7,6 +7,7 @@
 //     --base-url https://cdn.example.com/linger \
 //     [--prev-manifest <path>] [--sign-key <ed25519.pem>] \
 //     [--min-shell 0.1.10] [--rollout-percent 100] [--bundles web,backend]
+import { resolveMinShellVersion } from "../../../scripts/ci/release-policy.mjs";
 import { spawn } from "node:child_process";
 import {
   createHash,
@@ -623,14 +624,6 @@ async function writeResultFile(resultPath, payload) {
   await writeFile(abs, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
 
-function resolveDefaultMinShellVersion(prevManifest) {
-  const inherited = prevManifest?.compat?.minShellVersion;
-  if (typeof inherited === "string" && inherited.trim().length > 0) {
-    return inherited.trim();
-  }
-  return "0.1.15";
-}
-
 if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
@@ -744,11 +737,10 @@ if (
     const builtArtifacts = builtFile
       ? JSON.parse(await readFile(path.resolve(builtFile), "utf8"))
       : {};
-    const minShellArg = flag("--min-shell");
-    const minShellVersion =
-      !minShellArg || minShellArg === "auto"
-        ? resolveDefaultMinShellVersion(prevManifest)
-        : minShellArg;
+    const minShellVersion = resolveMinShellVersion({
+      explicit: flag("--min-shell") ?? "auto",
+      previous: prevManifest,
+    });
     const urgentFlag = flag("--urgent");
     const urgent =
       urgentFlag === "true" ||
