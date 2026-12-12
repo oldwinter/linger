@@ -10,6 +10,14 @@ import type { Duplex } from "node:stream";
 
 import type { Logger } from "../log.js";
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
+import { ALLOWED_V0_ROUTE_SPECS } from "./allowed-routes.js";
+import {
+  handleLiveKitHttpProxy,
+  handleLiveKitUpgrade,
+  isVoiceCredentialsRoute,
+  pipeRewrittenVoiceCredentials,
+  type LiveKitProxyDeps,
+} from "./livekit-proxy.js";
 import {
   discoverAddresses,
   isAllowedHostHeader,
@@ -156,251 +164,7 @@ interface AllowedV0Route {
   readonly segments: readonly string[];
 }
 
-// Strict method + path allowlist aligned with apps/teamhub/internal/mobilegateway/allowlist.go
-// and the Desktop Companion mobile client routes in mobile/internal/api/**.
-// High-risk control-plane routes (auth/account email/password, local identity/session,
-// phone pairings/approvals, mobile relay management, local computer enrollments/removal,
-// voice provider keys, collaboration credentials, Agent MCP & external channel/webhook
-// configuration, and Local AI Lab admin routes) are intentionally excluded.
-export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
-  ["GET", "/v0/me"],
-  ["GET", "/v0/session"],
-  ["POST", "/v0/session"],
-  ["GET", "/v0/events"],
-  ["GET", "/v0/tenants/:/rooms"],
-  ["GET", "/v0/tenants/:/another-me"],
-  ["GET", "/v0/tenants/:/agent-availability"],
-  ["GET", "/v0/tenants/:/agents"],
-  ["PATCH", "/v0/tenants/:/agents/:"],
-  ["DELETE", "/v0/tenants/:/agents/:"],
-  ["PUT", "/v0/tenants/:/agents/:/avatar"],
-  ["GET", "/v0/tenants/:/agents/:/avatar-image"],
-  ["GET", "/v0/tenants/:/agents/:/skill-bindings"],
-  ["PUT", "/v0/tenants/:/agents/:/skill-bindings/:"],
-  ["DELETE", "/v0/tenants/:/agents/:/skill-bindings/:"],
-  ["GET", "/v0/rooms/:"],
-  ["DELETE", "/v0/rooms/:"],
-  ["GET", "/v0/rooms/:/events"],
-  ["GET", "/v0/rooms/:/members"],
-  ["PUT", "/v0/rooms/:/members/:"],
-  ["DELETE", "/v0/rooms/:/members/:"],
-  ["PUT", "/v0/rooms/:/participation"],
-  ["GET", "/v0/rooms/:/messages"],
-  ["GET", "/v0/rooms/:/messages/:"],
-  ["GET", "/v0/rooms/:/messages/:/activities"],
-  ["POST", "/v0/rooms/:/messages/:/forward"],
-  ["POST", "/v0/rooms/:/messages"],
-  ["PUT", "/v0/rooms/:/read-state"],
-  ["POST", "/v0/rooms/:/message-attachment-uploads"],
-  ["DELETE", "/v0/rooms/:/message-attachment-uploads/:"],
-  ["GET", "/v0/rooms/:/run-statuses"],
-  ["GET", "/v0/rooms/:/runtime-presentation-runs"],
-  ["GET", "/v0/rooms/:/runs/:/runtime-presentation-events"],
-  ["POST", "/v0/rooms/:/runs/:/cancel"],
-  ["POST", "/v0/rooms/:/runs/:/redeliver-unconfirmed-inputs"],
-  ["GET", "/v0/rooms/:/runs/:/activities"],
-  ["GET", "/v0/rooms/:/documents"],
-  ["GET", "/v0/rooms/:/team-md"],
-  ["GET", "/v0/rooms/:/history-shares"],
-  ["POST", "/v0/rooms/:/history-shares/create"],
-  ["DELETE", "/v0/rooms/:/history-shares/:"],
-  ["GET", "/v0/rooms/:/voice-sessions"],
-  ["GET", "/v0/rooms/:/active-voice-capture"],
-  ["POST", "/v0/decisions/:"],
-  ["GET", "/v0/decisions/:/screenshot"],
-  ["POST", "/v0/rooms/:/voice-sessions"],
-  ["GET", "/v0/voice-sessions/:"],
-  ["POST", "/v0/voice-sessions/:/connection-credentials"],
-  ["POST", "/v0/voice-sessions/:/dictation-commit"],
-  ["POST", "/v0/voice-sessions/:/captures"],
-  ["POST", "/v0/voice-captures/:/stop"],
-  ["GET", "/v0/voice-captures/:"],
-  ["GET", "/v0/voice-captures/:/questions"],
-  ["POST", "/v0/voice-captures/:/questions"],
-  ["POST", "/v0/voice-captures/:/questions/:/task"],
-  ["POST", "/v0/voice-captures/:/transcript-recovery/retry"],
-  ["GET", "/v0/voice-sessions/:/events"],
-  ["GET", "/v0/voice-sessions/:/events/stream"],
-  ["GET", "/v0/voice-sessions/:/transcript-events"],
-  ["DELETE", "/v0/voice-sessions/:"],
-  ["GET", "/v0/tenants/:/voice-media-policy"],
-  ["GET", "/v0/tenants/:/memory"],
-  ["GET", "/v0/tenants/:/memory/:"],
-  ["POST", "/v0/tenants/:/documents"],
-  ["POST", "/v0/tenants/:/documents/uploads"],
-  ["GET", "/v0/documents/:"],
-  ["PATCH", "/v0/documents/:"],
-  ["DELETE", "/v0/documents/:"],
-  ["GET", "/v0/documents/:/downloads"],
-  ["GET", "/v0/documents/:/versions"],
-  ["POST", "/v0/documents/:/versions"],
-  ["PATCH", "/v0/documents/:/draft-title"],
-  ["GET", "/v0/documents/:/history"],
-  ["POST", "/v0/documents/:/history/:/restore"],
-  ["GET", "/v0/documents/:/comment-threads"],
-  ["POST", "/v0/documents/:/comment-threads"],
-  ["PATCH", "/v0/document-comment-threads/:"],
-  ["POST", "/v0/document-comment-threads/:/comments"],
-  ["GET", "/v0/document-versions/:"],
-  ["GET", "/v0/document-versions/:/content"],
-  ["POST", "/v0/document-versions/:/preview-sessions"],
-  ["GET", "/v0/document-assets/:/content"],
-  ["PUT", "/v0/document-comments/:/reactions/:"],
-  ["DELETE", "/v0/document-comments/:/reactions/:"],
-  ["GET", "/v0/tenants/:/me/document-tree"],
-  ["GET", "/v0/tenants/:/me/shared-document-tree"],
-  ["GET", "/v0/tenants/:/personal-wiki/documents"],
-  ["GET", "/v0/tenants/:/personal-wiki/graph"],
-  ["GET", "/v0/tenants/:/personal-wiki/preview"],
-  ["POST", "/v0/tenants/:/personal-wiki/refresh"],
-  ["GET", "/v0/library/documents"],
-  ["PUT", "/v0/me/phone/push-grant"],
-  ["DELETE", "/v0/me/phone/push-grant"],
-  ["PUT", "/v0/me/phone/push-preferences"],
-  ["POST", "/v0/rooms/:/presence"],
-  ["GET", "/v0/rooms/:/routines"],
-  ["GET", "/v0/external-apps"],
-  ["GET", "/v0/external-connections"],
-  ["GET", "/v0/external-connections/:/agent-grants"],
-  ["PUT", "/v0/external-connections/:/agent-grants/:"],
-  ["PUT", "/v0/external-connections/:/auto-reminders"],
-  ["POST", "/v0/external-connections/:/disconnects"],
-  ["GET", "/v0/tenants/:/local-computers"],
-  ["POST", "/v0/tenants/:/agents"],
-  ["POST", "/v0/tenants/:/direct-rooms"],
-  ["PATCH", "/v0/routines/:"],
-  ["GET", "/v0/external-connections/:"],
-  ["POST", "/v0/external-connections"],
-  ["POST", "/v0/external-connections/:/reauthorizations"],
-  ["POST", "/v0/external-connections/:/status-checks"],
-  ["PUT", "/v0/external-apps/provider-key"],
-  ["GET", "/v0/web-search/backends"],
-  ["PUT", "/v0/web-search/backends/:/key"],
-  ["DELETE", "/v0/web-search/backends/:/key"],
-  ["PUT", "/v0/web-search/default"],
-  ["DELETE", "/v0/web-search/default"],
-  ["GET", "/v0/rooms/:/background-tasks"],
-  ["POST", "/v0/rooms/:/background-tasks/:/cancel"],
-  ["GET", "/v0/tasks/:/execution"],
-  ["GET", "/v0/tasks/:/conversation"],
-  ["GET", "/v0/tasks/:/runtime-presentation-runs"],
-  ["GET", "/v0/tenants/:/work-items"],
-  ["POST", "/v0/tenants/:/work-items"],
-  ["GET", "/v0/work-items/:"],
-  ["PATCH", "/v0/work-items/:"],
-  ["POST", "/v0/work-items/:/transitions"],
-  ["POST", "/v0/work-items/:/archive"],
-  ["POST", "/v0/work-items/:/unarchive"],
-  ["PUT", "/v0/work-items/:/assignments/:"],
-  ["DELETE", "/v0/work-items/:/assignments/:"],
-  ["GET", "/v0/work-items/:/comments"],
-  ["POST", "/v0/work-items/:/comments"],
-  ["PATCH", "/v0/work-items/:/comments/:"],
-  ["DELETE", "/v0/work-items/:/comments/:"],
-  ["GET", "/v0/work-items/:/timeline"],
-  ["GET", "/v0/tenants/:/inbox/needs-you"],
-  ["POST", "/v0/tenants/:/inbox/needs-you/snooze"],
-  ["POST", "/v0/tenants/:/inbox/needs-you/unsnooze"],
-  ["GET", "/v0/tenants"],
-  ["GET", "/v0/tenants/:"],
-  ["GET", "/v0/tenants/:/room-activity"],
-  ["GET", "/v0/tenants/:/sidebar-organization"],
-  ["PUT", "/v0/tenants/:/sidebar-organization"],
-  ["POST", "/v0/tenants/:/rooms"],
-  ["PATCH", "/v0/rooms/:"],
-  ["PUT", "/v0/rooms/:/archive"],
-  ["PUT", "/v0/rooms/:/pin"],
-  ["GET", "/v0/rooms/:/pins"],
-  ["PUT", "/v0/rooms/:/messages/:/pin"],
-  ["DELETE", "/v0/rooms/:/messages/:/pin"],
-  ["PUT", "/v0/rooms/:/messages/:/reactions/:"],
-  ["DELETE", "/v0/rooms/:/messages/:/reactions/:"],
-  ["POST", "/v0/rooms/:/messages/:/thread"],
-  ["POST", "/v0/rooms/:/routines"],
-  ["DELETE", "/v0/routines/:"],
-  ["POST", "/v0/routines/:/run"],
-  ["GET", "/v0/tenants/:/actors"],
-  ["GET", "/v0/tenants/:/skill-manifests"],
-  ["GET", "/v0/tenants/:/skill-manifests/:/versions/:/content"],
-  ["GET", "/v0/tenants/:/me/pocket-notes"],
-  ["PUT", "/v0/tenants/:/me/pocket-notes/today"],
-  ["DELETE", "/v0/tenants/:/me/pocket-notes/:"],
-  ["GET", "/v0/tenants/:/me/proactive-rules"],
-  ["PATCH", "/v0/tenants/:/me/proactive-rules/:"],
-  ["DELETE", "/v0/tenants/:/me/proactive-rules/:"],
-  ["PUT", "/v0/tenants/:/me/proactive-rules/:/pin"],
-  ["PUT", "/v0/tenants/:/me/proactive-rules/:/mandate"],
-  ["POST", "/v0/tenants/:/me/proactive-rules/:/promotion"],
-  ["GET", "/v0/tenants/:/account-profile"],
-  ["PATCH", "/v0/tenants/:/account-profile"],
-  ["GET", "/v0/tenants/:/personal-profile"],
-  ["POST", "/v0/tenants/:/personal-profile/revisions"],
-  ["GET", "/v0/tenants/:/personal-insights"],
-  ["DELETE", "/v0/tenants/:/personal-insights/:"],
-  ["GET", "/v0/tenants/:/personal-wiki"],
-  ["GET", "/v0/tenants/:/messages/search"],
-  ["GET", "/v0/library/documents/search"],
-  ["GET", "/v0/documents/:/mail"],
-  ["POST", "/v0/documents/:/mail"],
-  ["POST", "/v0/documents/:/mail/decline"],
-  ["GET", "/v0/tenants/:/local-computers/:/local-models"],
-  ["POST", "/v0/tenants/:/local-computers/:/local-models"],
-  ["POST", "/v0/tenants/:/local-computers/:/local-models/:/actions"],
-  ["GET", "/v0/tenants/:/local-computers/:/local-speech"],
-  ["POST", "/v0/tenants/:/local-computers/:/local-speech"],
-  ["POST", "/v0/tenants/:/local-computers/:/local-speech/actions"],
-  ["GET", "/v0/tenants/:/local-computers/:/model-source"],
-  ["POST", "/v0/tenants/:/local-computers/:/model-source"],
-  ["POST", "/v0/tenants/:/local-computers/:/model-source/test"],
-  ["POST", "/v0/tenants/:/local-computers/:/model-source/models"],
-  ["GET", "/v0/tenants/:/local-computers/:/permissions"],
-  ["POST", "/v0/tenants/:/local-computers/:/permissions"],
-  ["GET", "/v0/tenants/:/local-computers/:/app-grants"],
-  ["DELETE", "/v0/tenants/:/local-computers/:/app-grants/:"],
-  ["GET", "/v0/tenants/:/local-computers/:/browser-connection"],
-  ["PUT", "/v0/tenants/:/local-computers/:/browser-connection"],
-  ["DELETE", "/v0/tenants/:/local-computers/:/browser-connection"],
-  ["POST", "/v0/tenants/:/local-computers/:/browser-connection/pairing"],
-  ["DELETE", "/v0/tenants/:/local-computers/:/browser-connection/pairing"],
-  ["POST", "/v0/tenants/:/local-computers/:/skill-scans"],
-  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry"],
-  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry/stream"],
-  // Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
-  ["GET", "/v1/voice-companion/briefings/latest"],
-  ["POST", "/v1/voice-companion/briefings/generate"],
-  ["POST", "/v1/voice-companion/briefings/:/playback"],
-  ["GET", "/v1/voice-companion/briefings/:/chapters/:/audio"],
-  ["POST", "/v1/voice-companion/audio/transcribe"],
-  ["GET", "/v0/tenants/:/voice-companion/briefing-context"],
-  ["POST", "/v0/tenants/:/voice-companion/barge-in"],
-  ["GET", "/v0/tenants/:/studio/snapshot"],
-  ["GET", "/v0/tenants/:/studio/timelapse"],
-  ["PUT", "/v0/me/phone/live-activity-grant"],
-  ["DELETE", "/v0/me/phone/live-activity-grant"],
-  ["POST", "/v0/tenants/:/quick-ask"],
-  // Privacy Airlock mobile overview, policy toggle, and pending gate decisions.
-  ["GET", "/v0/tenants/:/local-computers/:/privacy-router"],
-  ["PATCH", "/v0/tenants/:/local-computers/:/privacy-router/policy"],
-  ["POST", "/v0/tenants/:/local-computers/:/privacy-router/decisions/:"],
-  // Personal Pinned Live Cards synced between Web, Desktop, and Mobile companion.
-  ["GET", "/v0/tenants/:/pinned-widgets"],
-  ["POST", "/v0/tenants/:/pinned-widgets"],
-  ["PATCH", "/v0/tenants/:/pinned-widgets/:"],
-  ["DELETE", "/v0/tenants/:/pinned-widgets/:"],
-  // Stateless 3-turn Agent package blind-box trial (export/import remain blocked on mobile).
-  ["POST", "/v0/tenants/:/agents/package-preview-chat"],
-  // Personal Life Waste Alchemy (#05 light): monthly stubs, single slow flashback, and 14-day undercurrent actions.
-  ["GET", "/v0/tenants/:/life-alchemy/overview"],
-  ["POST", "/v0/tenants/:/life-alchemy/tickets/generate"],
-  ["PATCH", "/v0/tenants/:/life-alchemy/tickets/:"],
-  ["POST", "/v0/tenants/:/life-alchemy/flashback/action"],
-  ["POST", "/v0/tenants/:/life-alchemy/undercurrents/:/action"],
-  // Local Jury 24 GB guard, debate orchestration (sync + SSE stream), and single-card room verdict post.
-  ["GET", "/v0/local-arena/guard"],
-  ["POST", "/v0/local-arena/debates"],
-  ["POST", "/v0/local-arena/debates/stream"],
-  ["POST", "/v0/rooms/:/jury-verdicts"],
-];
+export { ALLOWED_V0_ROUTE_SPECS } from "./allowed-routes.js";
 
 const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(
   ([method, pattern]) => ({
@@ -1710,7 +1474,13 @@ export class CompanionGateway {
       pathname === "/companion/v1/livekit-rtc" ||
       pathname.startsWith("/companion/v1/livekit-rtc/")
     ) {
-      this.#handleLiveKitHttpProxy(req, res, pathname, search);
+      handleLiveKitHttpProxy(
+        req,
+        res,
+        pathname,
+        search,
+        this.#livekitProxyDeps(),
+      );
       return;
     }
 
@@ -1968,59 +1738,22 @@ export class CompanionGateway {
         req.socket.setNoDelay(true);
       }
 
-      const isVoiceCreds =
-        (req.method ?? "GET").toUpperCase() === "POST" &&
-        /^\/v0\/voice-sessions\/[^/]+\/connection-credentials$/u.test(
+      if (
+        isVoiceCredentialsRoute(
+          req.method,
           pathname,
-        ) &&
-        reply.statusCode !== undefined &&
-        reply.statusCode >= 200 &&
-        reply.statusCode < 300 &&
-        contentType.toLowerCase().includes("application/json");
-
-      if (isVoiceCreds) {
-        const chunks: Buffer[] = [];
-        let total = 0;
-        const maxBytes = 64 * 1024;
-        let overflowed = false;
-        reply.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total <= maxBytes) {
-            chunks.push(chunk);
-          } else {
-            overflowed = true;
-          }
-        });
-        reply.on("end", () => {
-          cleanup();
-          if (res.destroyed || res.headersSent) return;
-          if (overflowed) {
-            writeError(
-              res,
-              502,
-              "UPSTREAM_ERROR",
-              "Voice credential response exceeded size limit.",
-            );
-            return;
-          }
-          const raw = Buffer.concat(chunks);
-          const rewritten = this.#maybeRewriteLoopbackLiveKitCredentials(
-            raw,
-            req.headers.host,
-          );
-          delete outHeaders["transfer-encoding"];
-          outHeaders["content-length"] = Buffer.byteLength(rewritten);
-          res.writeHead(
-            reply.statusCode ?? 200,
-            reply.statusMessage,
-            outHeaders,
-          );
-          res.end(rewritten);
-        });
-        reply.on("error", () => {
-          cleanup();
-          if (!res.destroyed) res.destroy();
-        });
+          reply.statusCode,
+          contentType,
+        )
+      ) {
+        pipeRewrittenVoiceCredentials(
+          reply,
+          res,
+          outHeaders,
+          req.headers.host,
+          cleanup,
+          this.#livekitProxyDeps(),
+        );
         return;
       }
 
@@ -2138,7 +1871,14 @@ export class CompanionGateway {
       pathname === "/companion/v1/livekit-rtc" ||
       pathname.startsWith("/companion/v1/livekit-rtc/")
     ) {
-      this.#handleLiveKitUpgrade(req, socket, head, pathname, search);
+      handleLiveKitUpgrade(
+        req,
+        socket,
+        head,
+        pathname,
+        search,
+        this.#livekitProxyDeps(),
+      );
       return;
     }
 
@@ -2314,273 +2054,27 @@ export class CompanionGateway {
     upstreamReq.end();
   }
 
-  #resolveLoopbackLiveKitTarget(): URL | undefined {
-    const raw =
-      this.#options.getLiveKitUpstreamUrl?.() ?? this.#livekitUpstreamUrl;
-    if (!raw) return undefined;
-    try {
-      const parsed = new URL(raw);
-      const scheme = parsed.protocol.toLowerCase();
-      if (
-        scheme !== "ws:" &&
-        scheme !== "wss:" &&
-        scheme !== "http:" &&
-        scheme !== "https:"
-      ) {
-        return undefined;
-      }
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-        return undefined;
-      }
-      return parsed;
-    } catch {
-      return undefined;
-    }
-  }
-
-  #maybeRewriteLoopbackLiveKitCredentials(
-    rawBody: Buffer,
-    requestHost: string | undefined,
-  ): Buffer {
-    const trimmedHost = requestHost?.trim();
-    if (!trimmedHost) return rawBody;
-    try {
-      const parsed = JSON.parse(rawBody.toString("utf8")) as Record<
-        string,
-        unknown
-      >;
-      const endpoint =
-        typeof parsed.endpoint === "string" ? parsed.endpoint.trim() : "";
-      if (!endpoint) return rawBody;
-      const endpointUrl = new URL(endpoint);
-      const host = endpointUrl.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
-      const isLoopback =
-        host === "127.0.0.1" || host === "localhost" || host === "::1";
-      if (!isLoopback) return rawBody;
-      const scheme = endpointUrl.protocol.toLowerCase();
-      if (scheme !== "ws:" && scheme !== "wss:") return rawBody;
-
-      // Record loopback target so Companion's /companion/v1/livekit-rtc proxy
-      // forwards signaling WS + /rtc/validate over the TLS-pinned gateway.
-      this.#livekitUpstreamUrl = `${scheme}//${endpointUrl.host}`;
-      const proxyScheme = this.#options.tls ? "wss:" : "ws:";
-      const basePath = endpointUrl.pathname.replace(/\/+$/u, "");
-      parsed.endpoint = `${proxyScheme}//${trimmedHost}/companion/v1/livekit-rtc${basePath}`;
-      return Buffer.from(JSON.stringify(parsed), "utf8");
-    } catch {
-      return rawBody;
-    }
-  }
-
-  #authenticateLiveKitProxyRequest(
-    req: IncomingMessage,
-    search: string,
-  ): string | undefined {
-    const token = parseBearerToken(req);
-    if (token) {
-      const device = this.#options.pairing.authenticateToken(token);
-      if (device) {
+  #livekitProxyDeps(): LiveKitProxyDeps {
+    return {
+      tls: this.#options.tls,
+      getTargetUrl: () =>
+        this.#options.getLiveKitUpstreamUrl?.() ?? this.#livekitUpstreamUrl,
+      setTargetUrl: (url) => {
+        this.#livekitUpstreamUrl = url;
+      },
+      authenticateBearer: (req) => {
+        const token = parseBearerToken(req);
+        if (!token) return undefined;
+        const device = this.#options.pairing.authenticateToken(token);
+        if (!device) return undefined;
         this.#options.pairing.touchDevice(device.device_id);
         return device.device_id;
-      }
-    }
-    const params = new URLSearchParams(
-      search.startsWith("?") ? search.slice(1) : search,
-    );
-    const accessToken = params.get("access_token")?.trim();
-    if (accessToken && accessToken.length >= 16) {
-      return "livekit-rtc";
-    }
-    return undefined;
-  }
-
-  #handleLiveKitHttpProxy(
-    req: IncomingMessage,
-    res: ServerResponse,
-    pathname: string,
-    search: string,
-  ): void {
-    const deviceId = this.#authenticateLiveKitProxyRequest(req, search);
-    if (!deviceId) {
-      writeError(
-        res,
-        401,
-        "UNAUTHORIZED",
-        "Valid companion token or LiveKit access_token required.",
-      );
-      return;
-    }
-    const target = this.#resolveLoopbackLiveKitTarget();
-    if (!target) {
-      writeError(
-        res,
-        503,
-        "LIVEKIT_UNAVAILABLE",
-        "Local LiveKit signaling server is not configured.",
-      );
-      return;
-    }
-    const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
-    const isHttps = target.protocol === "https:" || target.protocol === "wss:";
-    const requester = isHttps ? https.request : http.request;
-    const upstreamHeaders = buildUpstreamHeaders(req, target.host, {});
-    const upstreamReq = requester({
-      protocol: isHttps ? "https:" : "http:",
-      hostname: target.hostname,
-      port: target.port || (isHttps ? 443 : 80),
-      method: req.method ?? "GET",
-      path: `${subPath}${search}`,
-      headers: upstreamHeaders,
-    });
-    const connId = this.#trackConnection({
-      deviceId,
-      kind: "http",
-      destroy: () => {
-        upstreamReq.destroy();
-        if (!res.destroyed) res.destroy();
       },
-    });
-    const cleanup = (): void => this.#untrackConnection(connId);
-    upstreamReq.on("response", (reply) => {
-      const outHeaders: OutgoingHttpHeaders = {};
-      for (const [k, v] of Object.entries(reply.headers)) {
-        if (k.toLowerCase() === "set-cookie" || v === undefined) continue;
-        outHeaders[k.toLowerCase()] = v;
-      }
-      res.writeHead(reply.statusCode ?? 502, reply.statusMessage, outHeaders);
-      reply.pipe(res);
-      reply.on("end", cleanup);
-      reply.on("close", cleanup);
-      reply.on("error", () => {
-        cleanup();
-        if (!res.destroyed) res.destroy();
-      });
-    });
-    upstreamReq.on("error", () => {
-      cleanup();
-      if (!res.headersSent) {
-        writeError(
-          res,
-          502,
-          "UPSTREAM_ERROR",
-          "Upstream LiveKit signaling request failed.",
-        );
-      } else if (!res.destroyed) {
-        res.destroy();
-      }
-    });
-    res.on("close", () => {
-      cleanup();
-      if (!res.writableEnded) upstreamReq.destroy();
-    });
-    req.pipe(upstreamReq);
-  }
-
-  #handleLiveKitUpgrade(
-    req: IncomingMessage,
-    socket: Duplex,
-    head: Buffer,
-    pathname: string,
-    search: string,
-  ): void {
-    const deviceId = this.#authenticateLiveKitProxyRequest(req, search);
-    if (!deviceId) {
-      rejectUpgrade(socket, 401, "Unauthorized");
-      return;
-    }
-    const target = this.#resolveLoopbackLiveKitTarget();
-    if (!target) {
-      rejectUpgrade(socket, 503, "Service Unavailable");
-      return;
-    }
-    if (socket.destroyed) return;
-
-    const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
-    const isHttps = target.protocol === "https:" || target.protocol === "wss:";
-    const requester = isHttps ? https.request : http.request;
-    const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
-      connection: "Upgrade",
-      upgrade: "websocket",
-    });
-
-    const upstreamReq = requester({
-      protocol: isHttps ? "https:" : "http:",
-      hostname: target.hostname,
-      port: target.port || (isHttps ? 443 : 80),
-      method: req.method ?? "GET",
-      path: `${subPath}${search}`,
-      headers: upstreamHeaders,
-      agent: false,
-    });
-
-    let upstreamSocketRef: Duplex | undefined;
-    let upgraded = false;
-    let cleanedUp = false;
-    const cleanup = (): void => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      this.#untrackConnection(connId);
+      buildUpstreamHeaders,
+      trackConnection: (conn) => this.#trackConnection(conn),
+      untrackConnection: (connId) => this.#untrackConnection(connId),
+      writeError,
+      rejectUpgrade,
     };
-    const teardown = (): void => {
-      cleanup();
-      if (!upstreamReq.destroyed) upstreamReq.destroy();
-      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
-        upstreamSocketRef.destroy();
-      }
-      if (!socket.destroyed) socket.destroy();
-    };
-    const connId = this.#trackConnection({
-      deviceId,
-      kind: "ws",
-      destroy: teardown,
-    });
-    socket.once("close", teardown);
-    socket.once("error", teardown);
-
-    upstreamReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
-      if (cleanedUp || socket.destroyed) {
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-        teardown();
-        return;
-      }
-      upgraded = true;
-      upstreamSocketRef = upstreamSocket;
-      const lines = [
-        `HTTP/1.1 101 ${reply.statusMessage || "Switching Protocols"}`,
-      ];
-      for (let i = 0; i < reply.rawHeaders.length; i += 2) {
-        const name = reply.rawHeaders[i]!;
-        const value = reply.rawHeaders[i + 1]!;
-        if (name.toLowerCase() === "set-cookie") continue;
-        lines.push(`${name}: ${value}`);
-      }
-      socket.write(`${lines.join("\r\n")}\r\n\r\n`);
-      if (upstreamHead.length > 0) socket.write(upstreamHead);
-      if (head.length > 0) upstreamSocket.write(head);
-      upstreamSocket.pipe(socket);
-      socket.pipe(upstreamSocket);
-      upstreamSocket.once("close", teardown);
-      upstreamSocket.once("error", teardown);
-    });
-    upstreamReq.on("response", (reply) => {
-      reply.resume();
-      if (cleanedUp) return;
-      cleanup();
-      rejectUpgrade(
-        socket,
-        reply.statusCode ?? 502,
-        reply.statusMessage ?? "Bad Gateway",
-      );
-    });
-    upstreamReq.on("error", () => {
-      if (cleanedUp) return;
-      cleanup();
-      rejectUpgrade(socket, 502, "Bad Gateway");
-    });
-    upstreamReq.once("close", () => {
-      if (!upgraded && !cleanedUp) teardown();
-    });
-    upstreamReq.end();
   }
 }

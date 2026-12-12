@@ -1479,31 +1479,3 @@ private fun CreateRoomSheet(
         }
     }
 }
-
-@Preview(showBackground = true, widthDp = 390, heightDp = 844)
-@Composable
-private fun RoomsScreenPreview() {
-    val seed = LingerAppViewModel.seedPreviewState(osDark = false)
-    TownTheme(darkTheme = false) {
-        RoomsScreen(
-            hostName = "Studio Mac",
-            online = true,
-            isDemo = true,
-            isRefreshing = false,
-            scope = seed.roomsScope,
-            onRefresh = {},
-            onOpenRoom = {},
-            onTogglePin = { _, _ -> },
-            onToggleUnread = {},
-            onRestoreUnread = { _, _ -> },
-            onMarkAllRead = {},
-            onRestoreAllUnread = {},
-            onCreateRoom = { _, _ -> },
-            onSetParticipation = { _, _ -> },
-            onOpenGlobalSearch = {},
-            onOpenLiveApprovals = {},
-            onOpenHostConnect = {},
-            onShowToast = { _, _, _ -> },
-        )
-    }
-}

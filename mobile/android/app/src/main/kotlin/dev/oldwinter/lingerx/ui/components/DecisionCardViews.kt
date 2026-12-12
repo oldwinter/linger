@@ -103,42 +103,6 @@ internal fun cliExpiredNoticeRes(decoded: DecodedDecisionCard): Int =
         R.string.decisions_cli_expired_notice
     }
 
-@StringRes
-internal fun decisionIntentLabelRes(intent: String): Int? = when (intent.trim().lowercase(Locale.ROOT)) {
-    "decision_requested" -> R.string.decisions_intent_decision_requested
-    "connection_auth" -> R.string.decisions_intent_connection_auth
-    "connector_write" -> R.string.decisions_intent_connector_write
-    "runtime_permission" -> R.string.decisions_intent_runtime_permission
-    "agent_change" -> R.string.decisions_intent_agent_change
-    "room_creation" -> R.string.decisions_intent_room_creation
-    else -> null
-}
-
-internal fun matchConnectedExternalConnections(
-    appKey: String,
-    connections: List<ExternalConnectionDto>,
-): List<ExternalConnectionDto> {
-    val normalizedApp = appKey.trim().lowercase(Locale.ROOT)
-    return connections.filter { conn ->
-        conn.id.isNotBlank() &&
-            conn.status.equals("connected", ignoreCase = true) &&
-            (normalizedApp.isEmpty() || conn.provider.trim().equals(normalizedApp, ignoreCase = true))
-    }
-}
-
-internal fun buildConnectionAuthApproveSubmission(
-    selectedConnectionId: String?,
-    expectedVersion: Long,
-): DecisionSubmission? {
-    val cleanId = selectedConnectionId?.trim().orEmpty()
-    if (cleanId.isEmpty()) return null
-    return DecisionSubmission(
-        decision = DecisionVerb.APPROVE,
-        expectedVersion = expectedVersion,
-        connectionId = cleanId,
-    )
-}
-
 /**
  * Tracks lifecycle ON_RESUME transitions while ignoring the synchronous initial replay
  * emitted by [Lifecycle.addObserver] when attaching to an already-RESUMED host.
@@ -1323,141 +1287,6 @@ private fun RoomCreationBody(
     )
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ConnectionAuthBody(
-    card: DecisionCardDto,
-    payload: DecisionCardPayload.ConnectionAuth,
-    pending: Boolean,
-    busy: Boolean,
-    busyAction: String?,
-    onDispatch: (String, DecisionSubmission) -> Unit,
-    availableConnections: List<ExternalConnectionDto> = emptyList(),
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val humanAppName = formatConnectorDisplayName(payload.appKey).ifBlank { payload.appKey }
-    val appDisplay = buildString {
-        append(humanAppName)
-        if (!payload.account.isNullOrBlank()) append(" (${payload.account})")
-    }
-    if (appDisplay.isNotBlank()) {
-        Text(
-            text = stringResource(R.string.decisions_app_line, appDisplay),
-            style = TownTheme.typography.meta.copy(fontSize = 13.sp),
-            color = colors.ink,
-        )
-    }
-
-    var fetchedConnections by remember(card.decisionId) { mutableStateOf(availableConnections) }
-    LaunchedEffect(card.decisionId, pending, availableConnections) {
-        if (availableConnections.isNotEmpty()) {
-            fetchedConnections = availableConnections
-            return@LaunchedEffect
-        }
-        if (!pending) return@LaunchedEffect
-        val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                val resp = CoreBridge.dispatch("settings.integrations.get", null)
-                if (resp.ok && resp.data != null) {
-                    CoreBridgeJson.decodeFromJsonElement<SettingsIntegrationsResponseDto>(resp.data).connections
-                } else {
-                    emptyList()
-                }
-            }.getOrDefault(emptyList())
-        }
-        fetchedConnections = loaded
-    }
-
-    val matchingConnections = remember(payload.appKey, fetchedConnections) {
-        matchConnectedExternalConnections(payload.appKey, fetchedConnections)
-    }
-    var selectedConnectionId by remember(card.decisionId, matchingConnections) {
-        mutableStateOf(matchingConnections.firstOrNull()?.id)
-    }
-    val approveSubmission = buildConnectionAuthApproveSubmission(selectedConnectionId, card.version)
-
-    if (pending) {
-        if (matchingConnections.isNotEmpty()) {
-            Text(
-                text = stringResource(R.string.decisions_conn_auth_select_label),
-                style = TownTheme.typography.eyebrow,
-                color = colors.inkMuted,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                matchingConnections.forEach { conn ->
-                    val selected = conn.id == selectedConnectionId
-                    val chipShape = RoundedCornerShape(9.dp)
-                    Box(
-                        modifier = Modifier
-                            .clip(chipShape)
-                            .background(if (selected) colors.ink else colors.muted)
-                            .border(
-                                width = 0.75.dp,
-                                color = if (selected) colors.ink else colors.borderHairline,
-                                shape = chipShape,
-                            )
-                            .clickable(enabled = !busy, role = Role.RadioButton) {
-                                haptics?.tick()
-                                selectedConnectionId = conn.id
-                            }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                    ) {
-                        Text(
-                            text = conn.displayTitle,
-                            style = TownTheme.typography.badge.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = if (selected) colors.onPrimary else colors.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        } else {
-            DecisionDesktopRequiredNote(
-                text = stringResource(
-                    R.string.decisions_conn_auth_none_hint,
-                    humanAppName.ifBlank { stringResource(R.string.decisions_connected_apps_default) },
-                ),
-            )
-        }
-
-        // Never submit bare Approve without a selected connection_id (#AUDIT-10).
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TownPrimaryButton(
-                label = stringResource(R.string.decisions_approve_access),
-                enabled = !busy && approveSubmission != null,
-                loading = busy && busyAction == DecisionVerb.APPROVE,
-                onClick = {
-                    val sub = approveSubmission ?: return@TownPrimaryButton
-                    onDispatch(DecisionVerb.APPROVE, sub)
-                },
-                modifier = Modifier.weight(1f),
-            )
-            TownSecondaryButton(
-                label = stringResource(R.string.decisions_deny),
-                enabled = !busy,
-                loading = busy && busyAction == DecisionVerb.DENY,
-                onClick = {
-                    onDispatch(
-                        DecisionVerb.DENY,
-                        DecisionSubmission(decision = DecisionVerb.DENY, expectedVersion = card.version),
-                    )
-                },
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
 @Composable
 private fun ProviderKeyBody(
     card: DecisionCardDto,
@@ -2404,7 +2233,7 @@ private fun DecisionDetailsToggleRow(
 }
 
 @Composable
-private fun DecisionDesktopRequiredNote(text: String) {
+internal fun DecisionDesktopRequiredNote(text: String) {
     val colors = TownTheme.colors
     Row(
         modifier = Modifier

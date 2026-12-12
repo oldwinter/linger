@@ -428,11 +428,11 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     vi.advanceTimersByTime(1600);
     expect(copyPinBtn.textContent).toBe("Copy PIN");
 
-    // Copy TLS Pin writes displayed shortFingerprint.
+    // Copy TLS Pin writes the full base64url SPKI digest (tlsFingerprint).
     copyTlsBtn.click();
     await flushMicrotasks();
     expect(mounted.clipboardWrite).toHaveBeenLastCalledWith(
-      "A1B2-C3D4-E5F6-0718",
+      "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE",
     );
     expect(copyTlsBtn.textContent).toBe("Copied");
     expect(liveStatus.textContent).toBe("TLS Pin copied to clipboard.");

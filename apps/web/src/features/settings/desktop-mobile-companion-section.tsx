@@ -158,12 +158,14 @@ export function DesktopMobileCompanionSection({
     tls: true,
     advertiseMdns: true,
   });
-  draftRef.current = {
-    port: draftPort,
-    customHost: draftCustomHost,
-    tls: draftTls,
-    advertiseMdns: draftMdns,
-  };
+  useEffect(() => {
+    draftRef.current = {
+      port: draftPort,
+      customHost: draftCustomHost,
+      tls: draftTls,
+      advertiseMdns: draftMdns,
+    };
+  }, [draftPort, draftCustomHost, draftTls, draftMdns]);
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
 
