@@ -3155,10 +3155,9 @@ operations:
     path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing
     operation_id: renderPinnedBriefing
     domain: widgets
-    status: planned
-    wave: wave-2
-    tier: C
-    planned_cli: widgets briefing
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Inline outline preview and consent-bound local WAV playback inside an open card. No standalone briefing or file is created.
   - method: POST
     path: /v0/tenants/{tenantId}/quick-ask
     operation_id: submitTenantQuickAsk
