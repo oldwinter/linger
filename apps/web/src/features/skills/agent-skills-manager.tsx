@@ -496,6 +496,7 @@ export function AgentSkillsManager({
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-1">
                       <Button
+                        data-voice-close={isInspecting ? "true" : undefined}
                         onClick={() =>
                           setInspectedSkillKey(isInspecting ? null : inspectKey)
                         }
@@ -546,6 +547,7 @@ export function AgentSkillsManager({
                           </Button>
                           <Button
                             aria-label={`${t(m.unbindAction)} ${skillName}`}
+                            data-voice-risk="never"
                             disabled={isBusy}
                             onClick={() => unbindMutation.mutate(skillId)}
                             size="compactIcon"
@@ -712,6 +714,7 @@ export function AgentSkillsManager({
                       ) : null}
                     </div>
                     <Button
+                      data-voice-close={isInspecting ? "true" : undefined}
                       onClick={() =>
                         setInspectedSkillKey(isInspecting ? null : inspectKey)
                       }

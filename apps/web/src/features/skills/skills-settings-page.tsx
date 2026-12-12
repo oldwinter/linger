@@ -16,6 +16,7 @@ import { useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -630,29 +631,30 @@ export function SkillsSettingsPage() {
                     </div>
 
                     {activeSkill.versions.length > 1 ? (
-                      <label className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                      <div className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
                         <span>{t(m.versionLabel)}</span>
-                        <select
+                        <Select
                           aria-label={t(m.versionLabel)}
-                          className="rounded-lg border border-border bg-background px-2 py-1 font-mono text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          onChange={(event) =>
+                          className="font-mono text-xs"
+                          onValueChange={(nextVersion) =>
                             setSelectedVersionBySkill((current) => ({
                               ...current,
-                              [activeSkill.skillId]: event.target.value,
+                              [activeSkill.skillId]: nextVersion,
                             }))
                           }
                           value={activeVersion.manifestVersion}
+                          variant="subtle"
                         >
                           {activeSkill.versions.map((version) => (
-                            <option
+                            <SelectItem
                               key={version.manifestVersion}
                               value={version.manifestVersion}
                             >
                               v{version.manifestVersion}
-                            </option>
+                            </SelectItem>
                           ))}
-                        </select>
-                      </label>
+                        </Select>
+                      </div>
                     ) : null}
                   </header>
 
@@ -748,6 +750,7 @@ export function SkillsSettingsPage() {
                                         )}
                                       </Button>
                                       <Button
+                                        data-voice-risk="never"
                                         disabled={
                                           agentBindingMutation.isPending
                                         }

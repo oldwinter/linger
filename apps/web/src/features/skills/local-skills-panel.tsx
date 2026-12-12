@@ -11,6 +11,7 @@ import { useMemo, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -211,22 +212,25 @@ export function LocalSkillsPanel({
 
       <div className="flex flex-wrap items-center gap-2">
         {!fixedComputerId && computers.length > 1 ? (
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Icon icon={LaptopIcon} size={14} />
-            <span className="sr-only">{t(m.localComputerSelectLabel)}</span>
-            <select
+            <Select
               aria-label={t(m.localComputerSelectLabel)}
-              className="rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onChange={(event) => setSelectedComputerId(event.target.value)}
+              className="text-xs"
+              onValueChange={setSelectedComputerId}
               value={activeComputer.computer_id}
+              variant="pill"
             >
               {computers.map((computer) => (
-                <option key={computer.computer_id} value={computer.computer_id}>
+                <SelectItem
+                  key={computer.computer_id}
+                  value={computer.computer_id}
+                >
                   {computer.display_name} ({computer.status})
-                </option>
+                </SelectItem>
               ))}
-            </select>
-          </label>
+            </Select>
+          </div>
         ) : null}
 
         {!fixedRuntimeType ? (
@@ -401,6 +405,7 @@ export function LocalSkillsPanel({
                         {candidate.manifest_excerpt ? (
                           <button
                             className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                            data-voice-close={isExpanded ? "true" : undefined}
                             onClick={() =>
                               setExpandedKey(isExpanded ? null : rowKey)
                             }

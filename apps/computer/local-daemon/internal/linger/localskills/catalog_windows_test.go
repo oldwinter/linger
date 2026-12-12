@@ -16,7 +16,7 @@ func TestWindowsSkillScanUsesNativeHomesAndRejectsWritableACL(t *testing.T) {
 	for _, runtimeType := range []string{"codex", "claude"} {
 		t.Run(runtimeType, func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), "Usuário Habilidade")
-			root := skillRoots(home, runtimeType)[0]
+			root := skillRoots(home, runtimeType, "")[0]
 			manifest := filepath.Join(root, "native-skill", "SKILL.md")
 			if err := privatefs.WriteFile(manifest, []byte("---\nname: native-skill\ndescription: Contenu français é\n---\n"), true); err != nil {
 				t.Fatal(err)
