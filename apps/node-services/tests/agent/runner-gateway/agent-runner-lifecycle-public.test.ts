@@ -31,6 +31,12 @@ const ownerPlacement = {
 };
 
 describe("RunnerGateway", () => {
+  const options = {
+    placement: ownerPlacement,
+    modelId: "codex-default",
+    agentId: "agent-reviewer",
+  };
+
   it("removes a deleted Agent's Runner from its connected Computer", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
@@ -87,11 +93,6 @@ describe("RunnerGateway", () => {
         sending.resolve();
         await send.promise;
       });
-      const options = {
-        placement: ownerPlacement,
-        modelId: "codex-default",
-        agentId: "agent-reviewer",
-      };
       const stale = gateway.ensureReadyLocalAgentRunner(options);
       const rejected = expect(stale).rejects.toThrow(/disconnected/);
       await sending.promise;
@@ -122,6 +123,237 @@ describe("RunnerGateway", () => {
     },
   );
 
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  const replaceDuringHandshake = async (
+    stage: "runner.welcome" | "runtime.registration.snapshot",
+    ready: boolean,
+  ) => {
+    const gateway = createTestRunnerGateway({
+      createId: sequenceIds(),
+      agentRunnerReadyTimeoutMs: 1_000,
+    });
+    const oldPeer = new RecordingPeer();
+    const old = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      contextHello(),
+      oldPeer,
+    );
+    const initial = gateway.ensureReadyLocalAgentRunner(options);
+    await nextTurn();
+    expect(oldPeer.sent.at(-1)).toMatchObject({
+      type: "agent_runner.ensure",
+      runner_revision: 1,
+    });
+    if (ready) {
+      await acknowledgeEnsuredAgent(old, oldPeer);
+      await expect(initial).resolves.toBe(1);
+    }
+    placeAgent(
+      gateway,
+      defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+    );
+    const peer = new RecordingPeer();
+    const blocked = deferred<void>();
+    const send = deferred<void>();
+    const record = peer.send.bind(peer);
+    vi.spyOn(peer, "send").mockImplementation(async (command) => {
+      await record(command);
+      if (command.type === stage) {
+        blocked.resolve();
+        await send.promise;
+      }
+    });
+    const retired = ready
+      ? undefined
+      : expect(initial).rejects.toThrow(/disconnected/);
+    const accepting = gateway.acceptConnection(
+      authenticatedPrincipal(),
+      contextHello(),
+      peer,
+    );
+    await blocked.promise;
+    await retired;
+    return { gateway, old, oldPeer, peer, send, accepting };
+  };
+
+  it.each([
+    ["runner.welcome", false],
+    ["runner.welcome", true],
+    ["runtime.registration.snapshot", true],
+  ] as const)(
+    "waits for the replacement revision during %s (old ready: %s)",
+    async (stage, ready) => {
+      const { gateway, old, oldPeer, peer, send, accepting } =
+        await replaceDuringHandshake(stage, ready);
+      const settled = vi.fn();
+      const retry = gateway.ensureReadyLocalAgentRunner(options);
+      void retry.then(settled, settled);
+      try {
+        await nextTurn();
+        expect(settled).not.toHaveBeenCalled();
+        expect(() =>
+          gateway.readReadyLocalAgentRunnerRevision(options),
+        ).toThrow();
+        expect(peer.sent.map(({ type }) => type)).toEqual(["runner.welcome"]);
+        send.resolve();
+        const current = await accepting;
+        expect(peer.sent.at(-1)).toMatchObject({
+          type: "agent_runner.ensure",
+          runner_revision: 2,
+        });
+        await expect(acknowledgeEnsuredAgent(old, oldPeer)).rejects.toThrow();
+        await nextTurn();
+        expect(settled).not.toHaveBeenCalled();
+        await acknowledgeEnsuredAgent(current, peer);
+        await nextTurn();
+        expect(settled).toHaveBeenCalledExactlyOnceWith(2);
+        await expect(retry).resolves.toBe(2);
+        expect(gateway.readReadyLocalAgentRunnerRevision(options)).toBe(2);
+      } finally {
+        send.resolve();
+        await accepting.catch(() => undefined);
+        gateway.close();
+      }
+    },
+  );
+
+  it.each(["abort", "failure", "close"])(
+    "releases the Agent on %s during the replacement handshake",
+    async (mode) => {
+      const { gateway, peer, send, accepting } = await replaceDuringHandshake(
+        "runner.welcome",
+        true,
+      );
+      const controller = new AbortController();
+      const result = vi.fn();
+      const retry = gateway.ensureReadyLocalAgentRunner({
+        ...options,
+        signal: controller.signal,
+      });
+      void retry.then(result, result);
+      try {
+        await nextTurn();
+        expect(result).not.toHaveBeenCalled();
+        if (mode === "abort") controller.abort();
+        else if (mode === "failure") {
+          send.reject(new Error("welcome failed"));
+          await expect(accepting).rejects.toThrow("welcome failed");
+        } else gateway.close();
+        await nextTurn();
+        expect(result).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            name:
+              mode === "abort"
+                ? "AbortError"
+                : "LocalAgentRunnerReadinessError",
+          }),
+        );
+        await gateway.noteAgentPlacement(
+          options.agentId,
+          ownerPlacement.computerId,
+        );
+        if (mode === "abort") {
+          const next = gateway.ensureReadyLocalAgentRunner(options);
+          send.resolve();
+          const current = await accepting;
+          await acknowledgeEnsuredAgent(current, peer);
+          await expect(next).resolves.toBe(2);
+        }
+      } finally {
+        send.resolve();
+        await accepting.catch(() => undefined);
+        gateway.close();
+      }
+    },
+  );
+
+  it.each(["welcome", "acknowledgement"])(
+    "uses one readiness deadline while blocked on %s",
+    async (stage) => {
+      vi.useFakeTimers({
+        toFake: ["setTimeout", "clearTimeout", "performance"],
+      });
+      try {
+        const { gateway, peer, send, accepting } = await replaceDuringHandshake(
+          "runner.welcome",
+          true,
+        );
+        try {
+          const settled = vi.fn();
+          void gateway
+            .ensureReadyLocalAgentRunner(options)
+            .then(settled, settled);
+          await nextTurn();
+          await vi.advanceTimersByTimeAsync(750);
+          if (stage === "acknowledgement") {
+            send.resolve();
+            await accepting;
+            await nextTurn();
+          }
+          await vi.advanceTimersByTimeAsync(249);
+          expect(settled).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(settled).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ name: "LocalAgentRunnerReadinessError" }),
+          );
+          send.resolve();
+          await acknowledgeEnsuredAgent(await accepting, peer);
+          await expect(
+            gateway.ensureReadyLocalAgentRunner(options),
+          ).resolves.toBe(2);
+          expect(settled).toHaveBeenCalledTimes(1);
+        } finally {
+          send.resolve();
+          await accepting.catch(() => undefined);
+          gateway.close();
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("releases an acknowledged ensure even when its send callback is still pending", async () => {
+    const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+    const peer = new RecordingPeer();
+    const old = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      contextHello(),
+      peer,
+    );
+    const send = deferred<void>();
+    vi.spyOn(peer, "send").mockImplementationOnce(async (command) => {
+      peer.sent.push(command);
+      await send.promise;
+    });
+    const settled = vi.fn();
+    const first = gateway.ensureReadyLocalAgentRunner(options);
+    void first.then(settled, settled);
+    try {
+      await nextTurn();
+      await acknowledgeEnsuredAgent(old, peer);
+      await nextTurn();
+      expect(settled).toHaveBeenCalledExactlyOnceWith(1);
+      await expect(first).resolves.toBe(1);
+      const next = new RecordingPeer();
+      const current = await gateway.acceptConnection(
+        authenticatedPrincipal(),
+        contextHello(),
+        next,
+      );
+      const retry = gateway.ensureReadyLocalAgentRunner(options);
+      await nextTurn();
+      send.reject(new Error("old send failed late"));
+      await nextTurn();
+      await acknowledgeEnsuredAgent(current, next);
+      await expect(retry).resolves.toBe(1);
+    } finally {
+      send.resolve();
+      gateway.close();
+    }
+  });
+
   it("reuses a confirmed ready Runner without another ensure", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });
     const peer = new RecordingPeer();
@@ -130,11 +362,6 @@ describe("RunnerGateway", () => {
       contextHello(),
       peer,
     );
-    const options = {
-      placement: ownerPlacement,
-      modelId: "codex-default",
-      agentId: "agent-reviewer",
-    };
     const first = gateway.ensureReadyLocalAgentRunner(options);
     await vi.waitFor(() =>
       expect(peer.sent.at(-1)?.type).toBe("agent_runner.ensure"),

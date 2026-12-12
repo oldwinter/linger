@@ -315,6 +315,8 @@ export interface ConnectedRunner {
     RetiredOperationPreparation
   >;
   readonly agentRunnerReconciliation: AgentRunnerConnectionReconciliation;
+  /** Present until this connection has installed and sent its initial Runner set. */
+  agentRunnerHandshake?: Set<() => void>;
   heartbeatTimer?: ReturnType<typeof setTimeout>;
   lastActivityAtMs?: number;
   lastSeenWrittenAtMs?: number;
