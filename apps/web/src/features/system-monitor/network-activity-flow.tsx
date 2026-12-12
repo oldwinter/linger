@@ -109,6 +109,7 @@ function Lane({
       aria-pressed={selected}
       onClick={select}
       data-boundary={e.boundary}
+      data-voice-risk={blocked ? "never" : undefined}
     >
       <span className="network-source rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground">
         <span className="block font-medium">{t(label(e.source))}</span>

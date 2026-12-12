@@ -25,7 +25,10 @@ function Detail({ event: e }: { event: ActivityEvent }) {
   const t = useT();
   return (
     <details className="py-1">
-      <summary className="cursor-pointer rounded-lg px-1 py-2 hover:bg-muted/40">
+      <summary
+        data-voice-risk={e.state === "blocked" ? "never" : undefined}
+        className="cursor-pointer rounded-lg px-1 py-2 hover:bg-muted/40"
+      >
         <span className="ml-1 inline-flex w-[calc(100%-2rem)] flex-wrap items-center justify-between gap-2 align-middle">
           <span className="flex flex-wrap items-center gap-2">
             <time className="text-muted-foreground tabular-nums">
@@ -236,6 +239,7 @@ export default function NetworkActivityPanel({
             </Button>
           )}
           <Button
+            data-voice-risk="never"
             tone="ghost"
             size="compact"
             disabled={control.isPending}
@@ -263,6 +267,7 @@ export default function NetworkActivityPanel({
             <input
               type="checkbox"
               disabled={control.isPending}
+              data-voice-risk="never"
               checked={server.confirm}
               onChange={(e) =>
                 control.mutate({

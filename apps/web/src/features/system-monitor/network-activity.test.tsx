@@ -321,3 +321,33 @@ it("uses only the displayed second for direction and never animates while paused
   expect(graph.querySelector("[data-direction=down]")).toBeNull();
   expect(graph.querySelector(".network-pulse")).toBeNull();
 });
+
+it("keeps approval and destructive controls out of voice automation", async () => {
+  const client = createHttpTeamHubClient({
+    baseUrl: "http://127.0.0.1",
+    fetchRequest: async () =>
+      Response.json({
+        events: [],
+        pending: [{ ...base, source: "search", kind: "query" }],
+        confirm: true,
+      }),
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>
+        <NetworkActivityPanel tenantId="t" client={client} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByRole("button", { name: "Allow once" });
+  for (const name of ["Allow once", "Stay on device", "Clear records"]) {
+    expect(
+      screen.getByRole("button", { name }).getAttribute("data-voice-risk"),
+    ).toBe("never");
+  }
+  expect(
+    screen
+      .getByRole("checkbox", { name: /Ask before each/ })
+      .getAttribute("data-voice-risk"),
+  ).toBe("never");
+});

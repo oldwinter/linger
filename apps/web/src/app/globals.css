@@ -9156,10 +9156,6 @@ button.question-choice:focus-visible {
     width: 66%;
     padding: 4px 6px;
   }
-  .network-source > span {
-    display: inline;
-    margin-right: 4px;
-  }
   .network-branch {
     width: 22%;
     margin-left: 4%;

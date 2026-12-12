@@ -69,6 +69,7 @@ export function Approval({
       <p className="text-muted-foreground">{t(m.approvalHint)}</p>
       <div className="flex flex-wrap gap-2">
         <Button
+          data-voice-risk="never"
           size="compact"
           disabled={control.isPending}
           onClick={() => control.mutate({ action: "deny", id: request.id })}
@@ -76,6 +77,7 @@ export function Approval({
           {t(m.deny)}
         </Button>
         <Button
+          data-voice-risk="never"
           size="compact"
           tone="primary"
           disabled={control.isPending}
