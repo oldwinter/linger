@@ -52,7 +52,7 @@ func (f *fakeModelSourceManager) TestByok(ctx context.Context, input wire.ByokCo
 func (f *fakeModelSourceManager) ListByokModels(ctx context.Context, input wire.ByokConfigInput) (wire.ByokModelList, error) {
 	f.calls++
 	f.deadline, _ = ctx.Deadline()
-	return wire.ByokModelList{URL: input.BaseURL + input.Path + "/models", Models: []wire.ByokModelListModelsItem{{ID: "vendor/model"}}}, nil
+	return wire.ByokModelList{URL: input.BaseURL + input.Path + "/models", Models: []wire.ByokModel{{ID: "vendor/model"}}}, nil
 }
 
 func (f *fakeModelSourceManager) Apply(ctx context.Context, apply localmodels.ModelSourceApply) (wire.ModelSourceStatus, error) {

@@ -91,11 +91,17 @@ type ProcVMStat struct {
 
 // LlamaCounters holds parsed llama-server Prometheus /metrics counters.
 type LlamaCounters struct {
-	PromptTokens     float64
-	PromptSeconds    float64
-	PredictedTokens  float64
-	PredictedSeconds float64
-	Processing       float64
+	PromptTokens        float64
+	PromptSeconds       float64
+	PredictedTokens     float64
+	PredictedSeconds    float64
+	Processing          float64
+	RequestsDeferred    float64
+	HasRequestsDeferred bool
+	KVCacheUsageRatio   float64
+	HasKVCacheRatio     bool
+	NBusySlotsPerDecode float64
+	HasBusySlots        bool
 }
 
 var (
@@ -711,6 +717,7 @@ func ParseProcVMStat(text string) (ProcVMStat, bool) {
 // ParseLlamaMetrics parses llama-server Prometheus /metrics counters.
 func ParseLlamaMetrics(text string) (LlamaCounters, bool) {
 	totals := map[string]float64{}
+	seen := map[string]bool{}
 	for _, line := range strings.Split(text, "\n") {
 		if !strings.HasPrefix(line, "llamacpp:") {
 			continue
@@ -728,17 +735,43 @@ func ParseLlamaMetrics(text string) (LlamaCounters, bool) {
 			continue
 		}
 		metricName, _, _ := strings.Cut(strings.TrimPrefix(name, "llamacpp:"), "{")
-		totals[metricName] += val
+		switch metricName {
+		case "kv_cache_usage_ratio":
+			// Gauge in [0, 1]; keep the maximum reported ratio when labeled series exist.
+			clamped := clampFloat(val, 0, 1)
+			if !seen[metricName] || clamped > totals[metricName] {
+				totals[metricName] = clamped
+			}
+			seen[metricName] = true
+		case "n_busy_slots_per_decode":
+			if val >= 0 {
+				totals[metricName] = val
+				seen[metricName] = true
+			}
+		default:
+			totals[metricName] += val
+			seen[metricName] = true
+		}
 	}
-	if len(totals) == 0 {
+	if len(seen) == 0 {
 		return LlamaCounters{}, false
 	}
+	deferred := totals["requests_deferred"]
+	if deferred < 0 {
+		deferred = 0
+	}
 	return LlamaCounters{
-		PromptTokens:     totals["prompt_tokens_total"],
-		PromptSeconds:    totals["prompt_seconds_total"],
-		PredictedTokens:  totals["tokens_predicted_total"],
-		PredictedSeconds: totals["tokens_predicted_seconds_total"],
-		Processing:       totals["requests_processing"],
+		PromptTokens:        totals["prompt_tokens_total"],
+		PromptSeconds:       totals["prompt_seconds_total"],
+		PredictedTokens:     totals["tokens_predicted_total"],
+		PredictedSeconds:    totals["tokens_predicted_seconds_total"],
+		Processing:          totals["requests_processing"],
+		RequestsDeferred:    deferred,
+		HasRequestsDeferred: seen["requests_deferred"],
+		KVCacheUsageRatio:   totals["kv_cache_usage_ratio"],
+		HasKVCacheRatio:     seen["kv_cache_usage_ratio"],
+		NBusySlotsPerDecode: totals["n_busy_slots_per_decode"],
+		HasBusySlots:        seen["n_busy_slots_per_decode"],
 	}, true
 }
 

@@ -87,6 +87,8 @@ import {
   HardwareBudgetBar,
 } from "./hardware-budget-bar";
 import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
+import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
+import { ModelsLoadingSkeleton } from "./local-models-skeleton";
 import { ModelRow } from "./local-model-row";
 import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
@@ -434,31 +436,6 @@ function Notice({ children }: { children: ReactNode }) {
         size={15}
       />
       <p className="min-w-0 flex-1">{children}</p>
-    </div>
-  );
-}
-
-function ModelsLoadingSkeleton({ label }: { label: string }) {
-  return (
-    <div
-      aria-busy="true"
-      aria-label={label}
-      className="mt-6 space-y-8"
-      role="status"
-    >
-      <span className="sr-only">{label}</span>
-      <div className={cn(settingsCardClassName, "overflow-hidden")}>
-        {[0, 1, 2].map((index) => (
-          <div className="flex items-center gap-3 px-4 py-3" key={index}>
-            <Skeleton className="size-8 shrink-0 rounded-lg" />
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <Skeleton className="h-4 w-40" />
-              <Skeleton className="h-3 w-24" />
-            </div>
-            <Skeleton className="h-7 w-20 rounded-full" />
-          </div>
-        ))}
-      </div>
     </div>
   );
 }
@@ -2313,6 +2290,16 @@ function Library({
             readOnly={readOnly}
             view={view}
           />
+          {computerId ? (
+            <LocalAiTopologyPanel
+              computerId={computerId}
+              liveMultimodalStatus={multimodalStatusQuery.data}
+              offline={offline}
+              status={status}
+              tenantId={tenantId}
+              view={view}
+            />
+          ) : null}
           <div className="mt-6">
             <ComputeMeshSection
               computerId={computerId}

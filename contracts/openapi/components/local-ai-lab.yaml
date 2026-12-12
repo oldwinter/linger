@@ -791,3 +791,162 @@ components:
     JsonObjectPayload:
       type: object
       additionalProperties: true
+
+    LocalAiCompanionRetrievalHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - available
+        - enabled
+        - embedding_enabled
+        - rerank_enabled
+        - circuit_open
+        - consecutive_failures
+        - in_flight
+      properties:
+        available:
+          type: boolean
+        enabled:
+          type: boolean
+        embedding_enabled:
+          type: boolean
+        rerank_enabled:
+          type: boolean
+        embedding_model:
+          type: string
+          maxLength: 160
+        rerank_model:
+          type: string
+          maxLength: 160
+        circuit_open:
+          type: boolean
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        in_flight:
+          type: integer
+          minimum: 0
+
+    LocalAiCompanionDecisionHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - available
+        - enabled
+        - circuit_open
+        - consecutive_failures
+        - in_flight
+      properties:
+        available:
+          type: boolean
+        enabled:
+          type: boolean
+        model:
+          type: string
+          maxLength: 160
+        circuit_open:
+          type: boolean
+        consecutive_failures:
+          type: integer
+          minimum: 0
+        in_flight:
+          type: integer
+          minimum: 0
+
+    LocalAiModelQueueLaneHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - computer_id
+        - runtime_type
+        - active_leases
+        - suspended_leases
+        - queue_depth
+        - concurrency_limit
+        - concurrency_max
+        - overload_cooldown_active
+        - cooldown_remaining_ms
+        - quiet_window_active
+        - quiet_window_remaining_ms
+      properties:
+        computer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        runtime_type:
+          type: string
+          minLength: 1
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 256
+        active_leases:
+          type: integer
+          minimum: 0
+        suspended_leases:
+          type: integer
+          minimum: 0
+        queue_depth:
+          type: integer
+          minimum: 0
+        concurrency_limit:
+          type: integer
+          minimum: 0
+        concurrency_max:
+          type: integer
+          minimum: 0
+        probing_concurrency:
+          type: integer
+          minimum: 0
+          nullable: true
+        overload_cooldown_active:
+          type: boolean
+        cooldown_remaining_ms:
+          type: integer
+          minimum: 0
+        quiet_window_active:
+          type: boolean
+        quiet_window_remaining_ms:
+          type: integer
+          minimum: 0
+
+    LocalAiModelQueueHealth:
+      type: object
+      additionalProperties: false
+      required:
+        - available
+        - total_active_leases
+        - total_waiting
+        - lanes
+      properties:
+        available:
+          type: boolean
+        total_active_leases:
+          type: integer
+          minimum: 0
+        total_waiting:
+          type: integer
+          minimum: 0
+        lanes:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalAiModelQueueLaneHealth"
+
+    LocalAiCompanionHealthSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - observed_at
+        - retrieval
+        - decision
+        - model_queue
+      properties:
+        observed_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        retrieval:
+          $ref: "#/components/schemas/LocalAiCompanionRetrievalHealth"
+        decision:
+          $ref: "#/components/schemas/LocalAiCompanionDecisionHealth"
+        model_queue:
+          $ref: "#/components/schemas/LocalAiModelQueueHealth"

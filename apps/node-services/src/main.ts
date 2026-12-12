@@ -9,6 +9,10 @@ import {
 } from "@linger/service-kit/node";
 
 import type { CompanionLocalTtsSynthesizer } from "./companion-local-tts.js";
+import type {
+  MemoryCompanionHealth,
+  ModelQueueHealth,
+} from "./companion-health.js";
 import type { Flashback } from "./flashback.js";
 import type { ModelCall } from "./runtime-model-call.js";
 import { startHttpHost, type HttpHost } from "./http-host.js";
@@ -58,6 +62,8 @@ interface RoleHost extends ProcessControl {
     modelCall?: ModelCall;
     companionLocalTts?: CompanionLocalTtsSynthesizer;
     hybridRouterBridge?: HybridRouterRuntimeBridge;
+    memoryCompanionHealth?: () => MemoryCompanionHealth;
+    modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
   };
   /** Replaces the Agent Service's Room request timeout in process tests. */
   readonly agentRoomRequestTimeoutMs?: number;
@@ -77,7 +83,15 @@ const roles = {
       modelCall: () => host.seams.modelCall,
     });
     host.seams.flashback = memory.flashback;
-    return memory;
+    host.seams.memoryCompanionHealth = memory.companionHealth;
+    return {
+      started: memory.started,
+      stopping: memory.stopping,
+      stop: async () => {
+        host.seams.memoryCompanionHealth = undefined;
+        await memory.stop();
+      },
+    };
   },
   "llm-wiki": async (host: RoleHost) =>
     (await import("./llm-wiki/service.js")).startLlmWikiService({
@@ -101,10 +115,12 @@ const roles = {
     });
     host.seams.modelCall = agent.modelCall;
     host.seams.companionLocalTts = agent.companionLocalTts;
+    host.seams.modelQueueHealth = agent.modelQueueHealth;
     return {
       stop: async () => {
         host.seams.modelCall = undefined;
         host.seams.companionLocalTts = undefined;
+        host.seams.modelQueueHealth = undefined;
         await agent.stop();
       },
     };
@@ -299,6 +315,9 @@ export async function main(overrides: MainOverrides = {}): Promise<void> {
           http,
           logger,
           modelCall: () => seams.modelCall,
+          memoryCompanionHealth: () => seams.memoryCompanionHealth?.(),
+          modelQueueHealth: (computerId) =>
+            seams.modelQueueHealth?.(computerId),
           signal: control.signal,
         });
         seams.hybridRouterBridge = localAiLab.runtimeBridge;

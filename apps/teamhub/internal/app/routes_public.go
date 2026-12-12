@@ -431,6 +431,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/local-benchmarks/recommendations", httpapi.GetLocalBenchmarkRecommendationsParams{}, session, a.getLocalBenchmarkRecommendations),
 		route(http.MethodGet, "/v0/local-computers/:computerId/compute-mesh", nil, session, a.getLocalComputerComputeMesh),
 		route(http.MethodPut, "/v0/local-computers/:computerId/compute-mesh/game-mode", nil, session, a.setLocalComputerComputeMeshGameMode),
+		route(http.MethodGet, "/v0/tenants/:tenantId/local-ai/companion-health", httpapi.GetLocalAiCompanionHealthParams{}, session, a.getLocalAiCompanionHealth),
 		route(http.MethodGet, "/v0/tenants/:tenantId/local-computers/:computerId/privacy-router", nil, session, a.getPrivacyRouterOverview),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/local-computers/:computerId/privacy-router/policy", nil, session, a.updatePrivacyRouterPolicy),
 		route(http.MethodPost, "/v0/tenants/:tenantId/local-computers/:computerId/privacy-router/compare", nil, session, a.comparePrivacyRouterClassifiers),

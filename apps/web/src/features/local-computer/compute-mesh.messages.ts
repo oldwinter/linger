@@ -45,4 +45,12 @@ export const computeMeshMessages = defineMessages("computeMesh", {
   peerLatency: "{ms} ms",
   peerSlots: "{active}/{max} slots",
   peerFailoverTarget: "Failover target",
+  meshVramTitle: "Aggregate Mesh VRAM",
+  meshVramSummary:
+    "{free} GB free · {used} / {total} GB used ({online} online)",
+  meshVramAria:
+    "Aggregate mesh VRAM: {used} GB used of {total} GB across {online} online peers",
+  meshVramFreeSegment: "Free Mesh VRAM",
+  meshVramPeerUsed: "{name} (used)",
+  gameModeActiveBannerTitle: "Auto-Yield active",
 });

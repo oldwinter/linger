@@ -31,6 +31,11 @@ import { setMemoryModelCall } from "./llm.js";
 import { updatePocketNoteTrackingItems } from "./tracking-items.js";
 import { syncProfileMemoryForOwner } from "./user-memory-sync.js";
 import type { HttpHost } from "../http-host.js";
+import {
+  unavailableDecisionHealth,
+  unavailableRetrievalHealth,
+  type MemoryCompanionHealth,
+} from "../companion-health.js";
 import { type JsonLogger } from "@linger/service-kit/node";
 
 export async function startMemoryService({
@@ -45,6 +50,8 @@ export async function startMemoryService({
 }): Promise<{
   /** Another Me flashback, which the host hands to the agent role. */
   flashback: Flashback;
+  /** Read-only companion retrieval & decision client health snapshot. */
+  companionHealth(): MemoryCompanionHealth;
   /** Starts the scheduler once every role in the process has started. */
   started(): void;
   /** Stops the scheduler's timer before the agent role stops. */
@@ -212,8 +219,50 @@ export async function startMemoryService({
     await sessionFacts.close();
     await closeMemoryDatabase();
   };
+  const companionHealth = (): MemoryCompanionHealth => {
+    const retrievalClient = chunkIndex.localRetrieval;
+    const retrieval = retrievalClient
+      ? (() => {
+          const stats = retrievalClient.getStats();
+          return {
+            available: true,
+            enabled: stats.enabled,
+            embedding_enabled: stats.embeddingEnabled,
+            rerank_enabled: stats.rerankEnabled,
+            ...(retrievalClient.embeddingModel
+              ? { embedding_model: retrievalClient.embeddingModel }
+              : {}),
+            ...(retrievalClient.rerankModel
+              ? { rerank_model: retrievalClient.rerankModel }
+              : {}),
+            circuit_open: stats.circuitOpen,
+            consecutive_failures: stats.consecutiveFailures,
+            in_flight: stats.inFlight,
+          };
+        })()
+      : unavailableRetrievalHealth();
+
+    const decisionClient = chunkIndex.localDecision;
+    const decision = decisionClient
+      ? (() => {
+          const stats = decisionClient.getStats();
+          return {
+            available: true,
+            enabled: stats.enabled,
+            ...(stats.model ? { model: stats.model } : {}),
+            circuit_open: stats.circuitOpen,
+            consecutive_failures: stats.consecutiveFailures,
+            in_flight: stats.inFlight,
+          };
+        })()
+      : unavailableDecisionHealth();
+
+    return { retrieval, decision };
+  };
+
   return {
     flashback,
+    companionHealth,
     // The agent role, which provides the model call, starts after Memory and
     // stops before it; the scheduler runs only while the model call can be
     // there.

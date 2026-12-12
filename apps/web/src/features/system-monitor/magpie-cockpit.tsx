@@ -120,6 +120,11 @@ export function MagpieCockpit({
           active: formatInteger(inference.active_requests_count, language),
         });
 
+  const deferredCount = inference.requests_deferred ?? 0;
+  const stalledModel = (
+    Array.isArray(inference.loaded_models) ? inference.loaded_models : []
+  ).find((model) => model.stalled === true);
+
   return (
     <LazyMotion features={domAnimation}>
       <div className="space-y-4" data-cockpit="magpie">
@@ -195,6 +200,18 @@ export function MagpieCockpit({
                       {t(m.queuedBadge, {
                         count: inference.queued_requests_count,
                       })}
+                    </StatusPill>
+                  ) : null}
+                  {deferredCount > 0 ? (
+                    <StatusPill tone="warning">
+                      {t(m.deferredBadge, {
+                        count: deferredCount,
+                      })}
+                    </StatusPill>
+                  ) : null}
+                  {stalledModel ? (
+                    <StatusPill tone="danger">
+                      {t(m.omlxStalledBadge)}
                     </StatusPill>
                   ) : null}
                 </div>

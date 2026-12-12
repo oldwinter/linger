@@ -10,6 +10,10 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  SegmentedBar,
+  type SegmentedBarSegment,
+} from "@/features/local-models/viz";
 import { teamHubData, type TeamHubApi } from "@/features/teamhub/teamhub-api";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -81,6 +85,14 @@ function formatGb(value: number | undefined): string {
   return value >= 10 ? value.toFixed(0) : value.toFixed(1);
 }
 
+const MESH_PEER_COLOR_VARS = [
+  "var(--telemetry-weights)",
+  "var(--telemetry-kv)",
+  "var(--telemetry-compute)",
+  "var(--telemetry-pinned)",
+  "var(--telemetry-multimodal)",
+] as const;
+
 export interface ComputeMeshSectionProps {
   readonly computerId: string;
   readonly online?: boolean;
@@ -145,6 +157,78 @@ export function ComputeMeshSection({
   const activeAction = gameMode
     ? gameModeActionLabel(gameMode.active_action, t)
     : null;
+  const reroutedPeer = gameMode?.rerouted_peer_id
+    ? peers.find((peer) => peer.id === gameMode.rerouted_peer_id)
+    : undefined;
+  const reroutedPeerLabel =
+    reroutedPeer?.display_name || gameMode?.rerouted_peer_id;
+  const isGameModeEngaged = Boolean(
+    gameMode &&
+    (gameMode.state === "yielding" ||
+      gameMode.state === "yielded" ||
+      gameMode.state === "cooldown" ||
+      gameMode.state === "recovering" ||
+      gameMode.trigger_process ||
+      gameMode.rerouted_peer_id ||
+      (typeof gameMode.cooldown_remaining_s === "number" &&
+        gameMode.cooldown_remaining_s > 0)),
+  );
+
+  // Aggregate Mesh VRAM across all healthy/online peers with reported VRAM.
+  const onlineVramPeers = peers.filter(
+    (peer) =>
+      peer.healthy &&
+      typeof peer.total_vram_gb === "number" &&
+      peer.total_vram_gb > 0,
+  );
+  const aggregateTotalVramGb = onlineVramPeers.reduce(
+    (sum, peer) => sum + (peer.total_vram_gb ?? 0),
+    0,
+  );
+  const aggregateFreeVramGb = onlineVramPeers.reduce((sum, peer) => {
+    const total = peer.total_vram_gb ?? 0;
+    const free =
+      typeof peer.free_vram_gb === "number" &&
+      Number.isFinite(peer.free_vram_gb)
+        ? Math.min(total, Math.max(0, peer.free_vram_gb))
+        : 0;
+    return sum + free;
+  }, 0);
+  const aggregateUsedVramGb = Math.max(
+    0,
+    aggregateTotalVramGb - aggregateFreeVramGb,
+  );
+  const aggregateVramSegments: SegmentedBarSegment[] = [];
+  onlineVramPeers.forEach((peer, idx) => {
+    const total = peer.total_vram_gb ?? 0;
+    const free =
+      typeof peer.free_vram_gb === "number" &&
+      Number.isFinite(peer.free_vram_gb)
+        ? Math.min(total, Math.max(0, peer.free_vram_gb))
+        : 0;
+    const used = Math.max(0, total - free);
+    if (used > 0) {
+      aggregateVramSegments.push({
+        colorVar: MESH_PEER_COLOR_VARS[idx % MESH_PEER_COLOR_VARS.length]!,
+        id: `peer-used-${peer.id}`,
+        interactive: false,
+        label: t(m.meshVramPeerUsed, {
+          name: peer.display_name || peer.id,
+        }),
+        value: used,
+      });
+    }
+  });
+  if (aggregateFreeVramGb > 0) {
+    aggregateVramSegments.push({
+      colorVar: "var(--telemetry-free)",
+      hatch: "free",
+      id: "mesh-free",
+      interactive: false,
+      label: t(m.meshVramFreeSegment),
+      value: aggregateFreeVramGb,
+    });
+  }
 
   return (
     <section
@@ -235,41 +319,65 @@ export function ComputeMeshSection({
                 </p>
                 {activeAction ||
                 gameMode.trigger_process ||
+                gameMode.rerouted_peer_id ||
                 (typeof gameMode.cooldown_remaining_s === "number" &&
                   gameMode.cooldown_remaining_s > 0) ||
                 typeof gameMode.gpu_utilization_pct === "number" ? (
-                  <div className="flex flex-wrap gap-2 pt-1 text-xs text-muted-foreground">
+                  <div
+                    className={cn(
+                      "mt-2 flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-xs tabular-nums",
+                      isGameModeEngaged
+                        ? gameMode.state === "cooldown" ||
+                          gameMode.state === "recovering"
+                          ? "border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-foreground"
+                          : "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/55 text-foreground"
+                        : "border-border/60 bg-muted/35 text-muted-foreground",
+                    )}
+                    data-game-mode-yield-banner=""
+                  >
                     {activeAction ? (
-                      <span className="rounded-md bg-muted px-2 py-0.5 text-foreground">
+                      <StatusPill
+                        tone={
+                          gameMode.state === "cooldown" ||
+                          gameMode.state === "recovering"
+                            ? "info"
+                            : "warning"
+                        }
+                      >
                         {activeAction}
-                      </span>
+                      </StatusPill>
                     ) : null}
                     {gameMode.trigger_process ? (
-                      <span className="rounded-md bg-muted px-2 py-0.5">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-card/80 px-2 py-0.5 font-medium text-foreground">
+                        <Icon
+                          className="shrink-0 text-app-warning"
+                          icon={Alert02Icon}
+                          size={12}
+                        />
                         {t(m.gameModeTrigger, {
                           process: gameMode.trigger_process,
                         })}
                       </span>
                     ) : null}
-                    {gameMode.rerouted_peer_id ? (
-                      <span className="rounded-md bg-muted px-2 py-0.5">
+                    {reroutedPeerLabel ? (
+                      <span className="rounded-md bg-card/80 px-2 py-0.5 font-medium text-foreground">
                         {t(m.gameModeReroutedPeer, {
-                          peer: gameMode.rerouted_peer_id,
+                          peer: reroutedPeerLabel,
                         })}
                       </span>
                     ) : null}
                     {typeof gameMode.cooldown_remaining_s === "number" &&
                     gameMode.cooldown_remaining_s > 0 ? (
-                      <span className="rounded-md bg-muted px-2 py-0.5 tabular-nums">
+                      <StatusPill tone="info">
                         {t(m.gameModeCooldown, {
                           seconds: String(
                             Math.round(gameMode.cooldown_remaining_s),
                           ),
                         })}
-                      </span>
+                      </StatusPill>
                     ) : null}
                     {typeof gameMode.gpu_utilization_pct === "number" ? (
-                      <span className="rounded-md bg-muted px-2 py-0.5 tabular-nums">
+                      <span className="rounded-md bg-card/70 px-2 py-0.5 font-mono text-muted-foreground">
                         {t(m.gameModeGpuUtilization, {
                           pct: String(Math.round(gameMode.gpu_utilization_pct)),
                         })}
@@ -307,6 +415,36 @@ export function ComputeMeshSection({
                 <FormFeedback tone="danger">
                   {errorMessage(gameModeMutation.error) || t(m.updateError)}
                 </FormFeedback>
+              </div>
+            ) : null}
+
+            {aggregateTotalVramGb > 0 ? (
+              <div className="space-y-2 px-4 py-3.5" data-mesh-vram-bar="">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                  <span className="font-medium text-foreground">
+                    {t(m.meshVramTitle)}
+                  </span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {t(m.meshVramSummary, {
+                      free: formatGb(aggregateFreeVramGb),
+                      online: String(onlineVramPeers.length),
+                      total: formatGb(aggregateTotalVramGb),
+                      used: formatGb(aggregateUsedVramGb),
+                    })}
+                  </span>
+                </div>
+                <SegmentedBar
+                  ariaLabel={t(m.meshVramAria, {
+                    online: String(onlineVramPeers.length),
+                    total: formatGb(aggregateTotalVramGb),
+                    used: formatGb(aggregateUsedVramGb),
+                  })}
+                  formatValue={(gb) => `${formatGb(gb)} GB`}
+                  segments={aggregateVramSegments}
+                  showLegend
+                  size="md"
+                  total={aggregateTotalVramGb}
+                />
               </div>
             ) : null}
 

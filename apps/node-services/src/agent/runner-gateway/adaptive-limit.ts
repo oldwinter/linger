@@ -199,6 +199,13 @@ export class AdaptiveLimit {
     return this.#ceiling;
   }
 
+  /** Remaining overload cooldown in milliseconds at `now` (pure read-only). */
+  cooldownRemainingMs(now: number): number {
+    return this.#cooldownUntil > now
+      ? Math.max(0, Math.round(this.#cooldownUntil - now))
+      : 0;
+  }
+
   get #isPinned(): boolean {
     return this.range.fixed === true || this.range.pinned === true;
   }

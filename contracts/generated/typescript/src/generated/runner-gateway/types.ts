@@ -1269,6 +1269,8 @@ export type CapabilityModelSourceSucceeded = LocalSkillCommandIdentity & {
   test_result?: ByokTestResult;
   model_list?: ByokModelList;
 };
+export type ByokDetectedBackend = "ollama" | "lmstudio" | "llamacpp";
+export type ByokModelState = "loaded" | "not_loaded";
 export type CapabilityModelSourceFailed = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "model_source";
@@ -3919,17 +3921,153 @@ export interface ByokTestResult {
   url: string;
   model_id: string;
   context_window: number;
+  detected_backend?: ByokDetectedBackend;
+  model_info?: ByokModel;
+}
+export interface ByokModel {
+  id: string;
+  name?: string;
+  context_window?: number;
+  detected_backend?: ByokDetectedBackend;
+  state?: ByokModelState;
+  loaded_context_window?: number;
+  max_context_window?: number;
+  size_bytes?: NonNegativeInteger;
+  vram_bytes?: NonNegativeInteger;
+  quantization?: string;
+  architecture?: string;
+  parameter_size?: string;
+  publisher?: string;
+  model_type?: string;
+  /**
+   * @maxItems 16
+   */
+  capabilities?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+  expires_at?: string;
+  build_info?: string;
 }
 export interface ByokModelList {
   url: string;
+  detected_backend?: ByokDetectedBackend;
   /**
    * @maxItems 1000
    */
-  models: {
-    id: string;
-    name?: string;
-    context_window?: number;
-  }[];
+  models: ByokModel[];
 }
 export interface DownloadSourceState {
   preference: "auto" | "cn" | "global";
@@ -3969,6 +4107,9 @@ export interface SystemTelemetryMemory {
   model_weights_bytes: NonNegativeInteger;
   kv_cache_bytes: NonNegativeInteger;
   compute_buffer_bytes: NonNegativeInteger;
+  pinned_retrieval_bytes?: NonNegativeInteger;
+  multimodal_bytes?: NonNegativeInteger;
+  voice_bytes?: NonNegativeInteger;
   os_wired_bytes?: NonNegativeInteger;
   active_apps_bytes: NonNegativeInteger;
   compressed_bytes?: NonNegativeInteger;
@@ -4058,9 +4199,11 @@ export interface SystemTelemetryInference {
   bandwidth_efficiency_pct?: number;
   active_requests_count: NonNegativeInteger;
   queued_requests_count: NonNegativeInteger;
+  requests_deferred?: NonNegativeInteger;
   active_slots: NonNegativeInteger;
   total_slots: NonNegativeInteger;
   kv_cache_used_pct?: number;
+  kv_cache_usage_ratio?: number;
   kv_cache_tokens_used: NonNegativeInteger;
   kv_cache_tokens_capacity: NonNegativeInteger;
   prefix_cache_hit_rate_pct?: number;
@@ -4082,7 +4225,7 @@ export interface SystemTelemetryInference {
 export interface SystemTelemetryLoadedModel {
   id: string;
   name: string;
-  engine: "llama.cpp" | "polystrata" | "strata" | "mlx" | "other";
+  engine: "llama.cpp" | "polystrata" | "strata" | "omlx" | "mlx" | "other";
   quant: string;
   vram_bytes: NonNegativeInteger;
   kv_bytes?: NonNegativeInteger;
@@ -4094,6 +4237,29 @@ export interface SystemTelemetryLoadedModel {
   status: "serving" | "prefilling" | "decoding" | "idle";
   warm_decode_tok_s?: number;
   warm_prefill_tok_s?: number;
+  trained_context_tokens?: NonNegativeInteger;
+  kv_cache_usage_ratio?: number;
+  requests_deferred?: NonNegativeInteger;
+  hot_cache_used_bytes?: NonNegativeInteger;
+  hot_cache_max_bytes?: NonNegativeInteger;
+  paged_ssd_cache_used_bytes?: NonNegativeInteger;
+  paged_ssd_cache_max_bytes?: NonNegativeInteger;
+  cache_efficiency?: number;
+  avg_prefill_tps?: number;
+  avg_generation_tps?: number;
+  ane_prefill_available?: boolean;
+  native_kernel_active?: boolean;
+  custom_kernels_available?: NonNegativeInteger;
+  custom_kernels_total?: NonNegativeInteger;
+  waiting_requests?: NonNegativeInteger;
+  prefilling_requests?: NonNegativeInteger;
+  generating_requests?: NonNegativeInteger;
+  preflight_rejections?: NonNegativeInteger;
+  oldest_active_seconds?: number;
+  stalled?: boolean;
+  memory_guard_mode?: string;
+  memory_guard_gb?: NonNegativeInteger;
+  memory_pressure_level?: string;
 }
 export interface SystemTelemetrySlot {
   id: number;

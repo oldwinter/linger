@@ -1,8 +1,10 @@
+import { Activity01Icon, ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
@@ -170,6 +172,18 @@ export function SystemModelsPage() {
     t(m.runtimeDefaultModel),
     { includeComputer: true },
   );
+  const workloadItems = Array.isArray(routes.data?.items)
+    ? routes.data.items
+    : [];
+  const customCount = workloadItems.filter(
+    (item) => item.mode === "custom",
+  ).length;
+  const fallbackCount = workloadItems.filter(
+    (item) => item.effective?.source === "another_me_fallback",
+  ).length;
+  const followingCount = Math.max(0, workloadItems.length - customCount);
+  const topologyUrl = `/t/${encodeURIComponent(tenantId)}/settings/models?section=topology`;
+  const systemMonitorUrl = `/t/${encodeURIComponent(tenantId)}/settings/system`;
 
   async function saveWorkload(
     workloadKind: TeamHubSystemWorkloadKind,
@@ -246,6 +260,56 @@ export function SystemModelsPage() {
                 ? t(m.defaultTargetHint)
                 : t(m.defaultTargetNotPlaced)}
             </p>
+            <div
+              className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs tabular-nums"
+              data-system-models-topology-summary=""
+            >
+              <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                <span className="font-medium text-foreground">
+                  {t(m.topologySummaryHeading)}:
+                </span>
+                <span>
+                  {t(m.topologySummaryCounts, {
+                    custom: customCount,
+                    following: followingCount,
+                  })}
+                </span>
+                {fallbackCount > 0 ? (
+                  <StatusPill tone="warning">
+                    {t(m.topologySummaryFallbacks, { count: fallbackCount })}
+                  </StatusPill>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Link
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 px-2 py-0.5 font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={topologyUrl}
+                >
+                  <span>{t(m.openLocalModelsTopology)}</span>
+                  <Icon
+                    className="text-muted-foreground"
+                    icon={ArrowUpRight01Icon}
+                    size={12}
+                  />
+                </Link>
+                <Link
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/40 px-2 py-0.5 font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  to={systemMonitorUrl}
+                >
+                  <Icon
+                    className="text-muted-foreground"
+                    icon={Activity01Icon}
+                    size={12}
+                  />
+                  <span>{t(m.openSystemMonitor)}</span>
+                  <Icon
+                    className="text-muted-foreground"
+                    icon={ArrowUpRight01Icon}
+                    size={12}
+                  />
+                </Link>
+              </div>
+            </div>
           </section>
 
           {computers.length === 0 && !computersQuery.isLoading ? (

@@ -24,7 +24,6 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusPill } from "@/components/ui/status-pill";
-import { appNames } from "@/features/local-computer/computer-readiness";
 import { localComputersQueryKey } from "@/features/local-computer/local-computer-queries";
 import {
   tenantAgentAvailabilityQueryKey,
@@ -34,7 +33,6 @@ import {
 } from "@/features/rooms/room-queries";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubLocalRuntimeType } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -80,15 +78,13 @@ import {
 } from "./local-models-queries";
 import { joinList } from "./local-models-rules";
 import { magpieGatewayMessages as m } from "./magpie-gateway.messages";
+import {
+  MagpieLocalBackendsStrip,
+  runtimeLabel,
+} from "./magpie-local-backends-strip";
 import { modelSourceQueryKey } from "./model-source-queries";
 
 export type MagpieGatewayCardPlacement = "banner" | "byok";
-
-function runtimeLabel(runtime: string): string {
-  return Object.hasOwn(appNames, runtime)
-    ? appNames[runtime as TeamHubLocalRuntimeType]
-    : runtime;
-}
 
 function capabilityReasonCopy(
   capability: LocalGatewayRuntimeCapability,
@@ -1237,6 +1233,8 @@ export function MagpieGatewayCard({
                 </div>
               </div>
             ) : null}
+
+            <MagpieLocalBackendsStrip models={modelsQuery.data?.models} />
 
             {managedAttributionAgents.length > 0 ? (
               <div>

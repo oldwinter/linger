@@ -9,6 +9,10 @@ import {
 } from "@linger/service-kit/node";
 
 import type { HttpHost } from "./http-host.js";
+import type {
+  MemoryCompanionHealth,
+  ModelQueueHealth,
+} from "./companion-health.js";
 import {
   createHybridRouterApp,
   createHybridRouterRuntimeBridge,
@@ -66,6 +70,12 @@ export interface MountLocalAiLabOptions {
   readonly cloudLlmCaller?: LocalLlmCaller;
   /** Optional lazy Agent Runtime model call seam backing hybrid `/jury` cloud jurors. */
   readonly modelCall?: () => ModelCall | undefined;
+  /** Optional lazy Memory companion health seam (retrieval + decision clients). */
+  readonly memoryCompanionHealth?: () => MemoryCompanionHealth | undefined;
+  /** Optional lazy Agent Runner Gateway ModelQueue health seam. */
+  readonly modelQueueHealth?: (
+    computerId?: string,
+  ) => ModelQueueHealth | undefined;
   /** Optional override controlling periodic loopback oMLX availability syncing. */
   readonly omlxAvailabilitySync?: boolean;
   /** Optional periodic poll interval in ms for oMLX availability syncing (default 15s). */
@@ -245,7 +255,16 @@ export async function mountLocalAiLabRoutes(
     LOCAL_ARENA_PREFIX,
   );
   const routerApp = createHybridRouterApp(
-    { ledger: savingsLedger, runtimeBridge },
+    {
+      ledger: savingsLedger,
+      runtimeBridge,
+      ...(options.memoryCompanionHealth
+        ? { getMemoryCompanionHealth: options.memoryCompanionHealth }
+        : {}),
+      ...(options.modelQueueHealth
+        ? { getModelQueueHealth: options.modelQueueHealth }
+        : {}),
+    },
     HYBRID_ROUTER_PREFIX,
   );
 

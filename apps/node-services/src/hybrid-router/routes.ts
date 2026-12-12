@@ -5,6 +5,14 @@ import type { ContentfulStatusCode } from "hono/utils/http-status";
 import type { HybridRouterRuntimeBridge } from "./runtime-bridge.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
+  unavailableDecisionHealth,
+  unavailableModelQueueHealth,
+  unavailableRetrievalHealth,
+  type CompanionHealthSummary,
+  type MemoryCompanionHealth,
+  type ModelQueueHealth,
+} from "../companion-health.js";
+import {
   hasAsciiControlChars,
   HybridRouterPayloadTooLargeError,
   isDangerousKey,
@@ -16,6 +24,10 @@ import {
 export interface HybridRouterRouteServices {
   readonly ledger: SavingsLedger;
   readonly runtimeBridge: HybridRouterRuntimeBridge;
+  readonly getMemoryCompanionHealth?: () => MemoryCompanionHealth | undefined;
+  readonly getModelQueueHealth?: (
+    computerId?: string,
+  ) => ModelQueueHealth | undefined;
 }
 
 const MAX_MODEL_ID_LENGTH = 128;
@@ -213,6 +225,26 @@ export function createHybridRouterApp(
         : {}),
     });
     return context.json(snapshot, 200);
+  });
+
+  app.get(`${prefix}/companion-health`, (context) => {
+    const rawComputerId = context.req.query("computer_id")?.trim();
+    const computerId =
+      rawComputerId &&
+      rawComputerId.length <= MAX_MODEL_ID_LENGTH &&
+      !hasAsciiControlChars(rawComputerId) &&
+      !isDangerousKey(rawComputerId)
+        ? rawComputerId
+        : undefined;
+    const memoryHealth = services.getMemoryCompanionHealth?.();
+    const queueHealth = services.getModelQueueHealth?.(computerId);
+    const payload: CompanionHealthSummary = {
+      observed_at: new Date().toISOString(),
+      retrieval: memoryHealth?.retrieval ?? unavailableRetrievalHealth(),
+      decision: memoryHealth?.decision ?? unavailableDecisionHealth(),
+      model_queue: queueHealth ?? unavailableModelQueueHealth(),
+    };
+    return context.json(payload, 200);
   });
 
   return app;

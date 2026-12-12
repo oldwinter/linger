@@ -19,6 +19,11 @@ export type ModelSourceSwitchRequest = Schemas["ModelSourceSwitchRequest"];
 export type ByokInput = Schemas["ByokInput"];
 export type ByokTestRequest = Schemas["ByokTestRequest"];
 export type ByokEndpointInput = Schemas["ByokEndpointInput"];
+export type ByokDetectedBackend = Schemas["ByokDetectedBackend"];
+export type ByokModelState = Schemas["ByokModelState"];
+export type ByokModel = Schemas["ByokModel"];
+export type ByokModelList = Schemas["ByokModelList"];
+export type ByokTestResult = Schemas["ByokTestResult"];
 
 const modelSourcePath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/model-source";

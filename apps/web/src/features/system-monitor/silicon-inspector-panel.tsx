@@ -16,11 +16,14 @@ import {
   formatDurationCompact,
   formatGiB,
   formatInteger,
+  formatRate,
+  formatTokenCapacity,
 } from "./system-monitor-format";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import type {
   SystemTelemetryHardware,
   SystemTelemetryInference,
+  SystemTelemetryLoadedModel,
   SystemTelemetryThermal,
 } from "./system-monitor-queries";
 
@@ -504,39 +507,13 @@ function VerboseHardwareDetails({
           {t(m.loadedModelsTitle)}
         </div>
         {inference.loaded_models.length > 0 ? (
-          <div className="space-y-1.5">
+          <div className="space-y-2.5">
             {inference.loaded_models.map((model) => (
-              <div
-                className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[11px] tabular-nums"
+              <LoadedModelRuntimeCard
                 key={model.id}
-              >
-                <div className="min-w-0 break-words">
-                  <span className="font-medium text-foreground">
-                    {model.name}
-                  </span>{" "}
-                  <span className="text-muted-foreground">
-                    ({model.engine}
-                    {model.quant ? ` · ${model.quant}` : ""})
-                  </span>
-                </div>
-                <div className="flex shrink-0 items-center gap-2 font-mono text-muted-foreground">
-                  <span>{formatGiB(model.vram_bytes, language)}</span>
-                  {model.slots > 0 ? (
-                    <span>
-                      {t(m.modelSlotsSummary, {
-                        active: model.active_slots,
-                        total: model.slots,
-                      })}
-                    </span>
-                  ) : null}
-                  {model.keep_alive_remaining_sec != null ? (
-                    <span className="inline-flex items-center gap-0.5 text-foreground">
-                      <Icon icon={Timer01Icon} size={11} />
-                      {formatDurationCompact(model.keep_alive_remaining_sec)}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
+                language={language}
+                model={model}
+              />
             ))}
           </div>
         ) : (
@@ -546,5 +523,355 @@ function VerboseHardwareDetails({
         )}
       </div>
     </>
+  );
+}
+
+function hasOmlxTelemetry(model: SystemTelemetryLoadedModel): boolean {
+  return (
+    model.engine === "omlx" ||
+    model.hot_cache_used_bytes != null ||
+    model.paged_ssd_cache_used_bytes != null ||
+    model.cache_efficiency != null ||
+    model.ane_prefill_available != null ||
+    model.custom_kernels_total != null ||
+    model.waiting_requests != null ||
+    model.prefilling_requests != null ||
+    model.generating_requests != null ||
+    model.stalled != null ||
+    model.memory_guard_mode != null
+  );
+}
+
+function pressureLevelTone(
+  level: string | null | undefined,
+): "danger" | "neutral" | "warning" {
+  const normalized = (level ?? "").toLowerCase();
+  if (normalized === "critical" || normalized === "high") return "danger";
+  if (normalized === "warning" || normalized === "warn") return "warning";
+  return "neutral";
+}
+
+function LoadedModelRuntimeCard({
+  language,
+  model,
+}: {
+  readonly language: Language;
+  readonly model: SystemTelemetryLoadedModel;
+}) {
+  const { t } = useTranslation();
+  const showOmlx = hasOmlxTelemetry(model);
+  const trainedCtx = model.trained_context_tokens ?? 0;
+  const activeCtx = model.context_window ?? 0;
+  const ctxRatioPct =
+    trainedCtx > 0 && activeCtx > 0
+      ? clampPct((activeCtx / trainedCtx) * 100)
+      : null;
+  const kvRatioPct =
+    model.kv_cache_usage_ratio != null &&
+    Number.isFinite(model.kv_cache_usage_ratio)
+      ? Math.round(clampPct(model.kv_cache_usage_ratio * 100))
+      : null;
+  const deferredCount = model.requests_deferred ?? 0;
+
+  const hotUsed = model.hot_cache_used_bytes ?? null;
+  const hotMax = model.hot_cache_max_bytes ?? null;
+  const hotPct =
+    hotUsed != null && hotMax != null && hotMax > 0
+      ? clampPct((hotUsed / hotMax) * 100)
+      : null;
+
+  const ssdUsed = model.paged_ssd_cache_used_bytes ?? null;
+  const ssdMax = model.paged_ssd_cache_max_bytes ?? null;
+  const ssdPct =
+    ssdUsed != null && ssdMax != null && ssdMax > 0
+      ? clampPct((ssdUsed / ssdMax) * 100)
+      : null;
+
+  const cacheHitPct =
+    model.cache_efficiency != null && Number.isFinite(model.cache_efficiency)
+      ? Math.round(
+          clampPct(
+            model.cache_efficiency <= 1
+              ? model.cache_efficiency * 100
+              : model.cache_efficiency,
+          ),
+        )
+      : null;
+
+  const hasQueueStages =
+    model.waiting_requests != null ||
+    model.prefilling_requests != null ||
+    model.generating_requests != null;
+
+  const hasThroughput =
+    (model.avg_prefill_tps != null && model.avg_prefill_tps > 0) ||
+    (model.avg_generation_tps != null && model.avg_generation_tps > 0);
+
+  const hasCustomKernels =
+    model.custom_kernels_total != null && model.custom_kernels_total > 0;
+
+  return (
+    <div
+      className="space-y-2 rounded-lg border border-border/70 bg-card/60 p-2.5 text-[11px] tabular-nums"
+      data-loaded-model={model.id}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <div className="min-w-0 break-words">
+          <span className="font-medium text-foreground">{model.name}</span>{" "}
+          <span className="text-muted-foreground">
+            ({model.engine}
+            {model.quant ? ` · ${model.quant}` : ""})
+          </span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-2 font-mono text-muted-foreground">
+          <span>{formatGiB(model.vram_bytes, language)}</span>
+          {model.slots > 0 ? (
+            <span>
+              {t(m.modelSlotsSummary, {
+                active: model.active_slots,
+                total: model.slots,
+              })}
+            </span>
+          ) : null}
+          {model.keep_alive_remaining_sec != null ? (
+            <span className="inline-flex items-center gap-0.5 text-foreground">
+              <Icon icon={Timer01Icon} size={11} />
+              {formatDurationCompact(model.keep_alive_remaining_sec)}
+            </span>
+          ) : null}
+        </div>
+      </div>
+
+      {ctxRatioPct != null || kvRatioPct != null || deferredCount > 0 ? (
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted-foreground">
+            {ctxRatioPct != null ? (
+              <span data-context-gauge={model.id}>
+                {t(m.modelContextGauge, {
+                  active: formatTokenCapacity(activeCtx),
+                  trained: formatTokenCapacity(trainedCtx),
+                })}
+              </span>
+            ) : (
+              <span />
+            )}
+            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+              {kvRatioPct != null ? (
+                <span className="rounded bg-muted px-1.5 py-0.5 text-foreground">
+                  {t(m.modelKvUsageBadge, {
+                    pct: formatInteger(kvRatioPct, language),
+                  })}
+                </span>
+              ) : null}
+              {deferredCount > 0 ? (
+                <StatusPill tone="warning">
+                  {t(m.modelDeferredBadge, {
+                    count: formatInteger(deferredCount, language),
+                  })}
+                </StatusPill>
+              ) : null}
+            </div>
+          </div>
+          {ctxRatioPct != null ? (
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${ctxRatioPct}%`,
+                  backgroundColor: "var(--telemetry-kv)",
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {showOmlx ? (
+        <div
+          className="space-y-2 border-t border-border/60 pt-2"
+          data-omlx-telemetry={model.id}
+        >
+          {hotUsed != null || ssdUsed != null ? (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {hotUsed != null ? (
+                <div>
+                  <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                    <span className="text-muted-foreground">
+                      {t(m.omlxHotCacheLabel)}
+                    </span>
+                    <span className="font-mono text-foreground">
+                      {formatGiB(hotUsed, language)}
+                      {hotMax != null && hotMax > 0
+                        ? ` / ${formatGiB(hotMax, language)}`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${hotPct ?? (hotUsed > 0 ? 100 : 0)}%`,
+                        backgroundColor: "var(--telemetry-weights)",
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              {ssdUsed != null ? (
+                <div>
+                  <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                    <span className="text-muted-foreground">
+                      {t(m.omlxSsdCacheLabel)}
+                    </span>
+                    <span className="font-mono text-foreground">
+                      {formatGiB(ssdUsed, language)}
+                      {ssdMax != null && ssdMax > 0
+                        ? ` / ${formatGiB(ssdMax, language)}`
+                        : ""}
+                    </span>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full"
+                      style={{
+                        width: `${ssdPct ?? (ssdUsed > 0 ? 100 : 0)}%`,
+                        backgroundColor: "var(--telemetry-kv)",
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {cacheHitPct != null || hasThroughput ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-muted-foreground">
+              {cacheHitPct != null ? (
+                <span className="font-mono text-foreground">
+                  {t(m.omlxCacheHitLabel, {
+                    pct: formatInteger(cacheHitPct, language),
+                  })}
+                </span>
+              ) : null}
+              {hasThroughput ? (
+                <span className="font-mono">
+                  {t(m.omlxAvgThroughput, {
+                    gen: formatRate(model.avg_generation_tps ?? 0, language),
+                    prefill: formatRate(model.avg_prefill_tps ?? 0, language),
+                  })}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {hasQueueStages ||
+          (model.preflight_rejections ?? 0) > 0 ||
+          model.stalled ? (
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              {hasQueueStages ? (
+                <span className="font-mono text-[10.5px] text-muted-foreground">
+                  {t(m.omlxQueueStages, {
+                    generating: formatInteger(
+                      model.generating_requests ?? 0,
+                      language,
+                    ),
+                    prefilling: formatInteger(
+                      model.prefilling_requests ?? 0,
+                      language,
+                    ),
+                    waiting: formatInteger(
+                      model.waiting_requests ?? 0,
+                      language,
+                    ),
+                  })}
+                </span>
+              ) : (
+                <span />
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(model.preflight_rejections ?? 0) > 0 ? (
+                  <StatusPill tone="warning">
+                    {t(m.omlxPreflightRejections, {
+                      count: formatInteger(
+                        model.preflight_rejections ?? 0,
+                        language,
+                      ),
+                    })}
+                  </StatusPill>
+                ) : null}
+                {model.stalled ? (
+                  <StatusPill tone="danger">
+                    {model.oldest_active_seconds != null &&
+                    model.oldest_active_seconds > 0
+                      ? t(m.omlxStalledSeconds, {
+                          seconds: formatInteger(
+                            Math.round(model.oldest_active_seconds),
+                            language,
+                          ),
+                        })
+                      : t(m.omlxStalledBadge)}
+                  </StatusPill>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
+          {model.ane_prefill_available ||
+          hasCustomKernels ||
+          model.native_kernel_active ||
+          model.memory_guard_mode ||
+          model.memory_pressure_level ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {model.ane_prefill_available ? (
+                <span className="town-badge town-badge-neutral">
+                  {t(m.omlxAnePrefillBadge)}
+                </span>
+              ) : null}
+              {hasCustomKernels ? (
+                <span className="town-badge town-badge-neutral font-mono">
+                  {t(m.omlxCustomKernelsBadge, {
+                    available: formatInteger(
+                      model.custom_kernels_available ?? 0,
+                      language,
+                    ),
+                    total: formatInteger(
+                      model.custom_kernels_total ?? 0,
+                      language,
+                    ),
+                  })}
+                </span>
+              ) : model.native_kernel_active ? (
+                <span className="town-badge town-badge-neutral">
+                  {t(m.omlxNativeKernelsBadge)}
+                </span>
+              ) : null}
+              {model.memory_guard_mode ? (
+                <span className="town-badge town-badge-neutral font-mono">
+                  {model.memory_guard_gb != null && model.memory_guard_gb > 0
+                    ? t(m.omlxMemoryGuardBadge, {
+                        gb: model.memory_guard_gb.toFixed(1),
+                        mode: model.memory_guard_mode,
+                      })
+                    : t(m.omlxMemoryGuardModeOnly, {
+                        mode: model.memory_guard_mode,
+                      })}
+                </span>
+              ) : null}
+              {model.memory_pressure_level &&
+              model.memory_pressure_level.toLowerCase() !== "normal" ? (
+                <StatusPill
+                  tone={pressureLevelTone(model.memory_pressure_level)}
+                >
+                  {t(m.omlxPressureBadge, {
+                    level: model.memory_pressure_level,
+                  })}
+                </StatusPill>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }

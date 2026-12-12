@@ -1318,4 +1318,111 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       screen.getByRole("progressbar", { name: /GPU Load/i }),
     ).toHaveAttribute("aria-valuenow", "64");
   });
+
+  it("renders oMLX deep telemetry, reconciled companion memory, live KV ratio, deferred requests, and cached-prefix waterfall shading", async () => {
+    const sse = createFakeEventSourceHarness();
+    const omlxSnap = umaSnapshot();
+    omlxSnap.hardware = {
+      ...omlxSnap.hardware,
+      memory: {
+        ...omlxSnap.hardware.memory,
+        pinned_retrieval_bytes: 1.3 * GiB,
+        multimodal_bytes: 2.0 * GiB,
+        voice_bytes: 0.5 * GiB,
+        active_apps_bytes: 0.2 * GiB,
+      },
+    };
+    omlxSnap.inference = {
+      ...omlxSnap.inference,
+      kv_cache_usage_ratio: 0.42,
+      requests_deferred: 3,
+      loaded_models: [
+        {
+          id: "qwen3-14b-omlx",
+          name: "Qwen3 14B oMLX",
+          engine: "omlx",
+          quant: "4bit",
+          vram_bytes: 9 * GiB,
+          context_window: 32_768,
+          trained_context_tokens: 131_072,
+          kv_cache_usage_ratio: 0.42,
+          requests_deferred: 3,
+          hot_cache_used_bytes: 1 * GiB,
+          hot_cache_max_bytes: 4 * GiB,
+          paged_ssd_cache_used_bytes: 2 * GiB,
+          paged_ssd_cache_max_bytes: 16 * GiB,
+          cache_efficiency: 0.87,
+          avg_prefill_tps: 420.5,
+          avg_generation_tps: 52.3,
+          ane_prefill_available: true,
+          native_kernel_active: true,
+          custom_kernels_available: 6,
+          custom_kernels_total: 8,
+          waiting_requests: 1,
+          prefilling_requests: 1,
+          generating_requests: 2,
+          preflight_rejections: 2,
+          oldest_active_seconds: 38.5,
+          stalled: true,
+          memory_guard_mode: "adaptive",
+          memory_guard_gb: 18,
+          memory_pressure_level: "warning",
+          slots: 4,
+          active_slots: 2,
+          keep_alive_remaining_sec: 180,
+          status: "decoding",
+        },
+      ],
+    };
+
+    const runtime = setupRuntime({
+      "comp-mac": makeView("comp-mac", "Mac Studio M4", {
+        telemetry: omlxSnap,
+      }),
+    });
+
+    const { container } = renderSystemMonitor({
+      eventSourceFactory: sse.factory,
+      runtime,
+    });
+
+    expect(await screen.findByText("Unified Memory Pool")).toBeVisible();
+
+    // Reconciled companion memory segments and live KV ratio badge
+    expect(screen.getByText("Pinned Retrieval")).toBeVisible();
+    expect(screen.getByText("Multimodal")).toBeVisible();
+    expect(screen.getByText("Voice STT/TTS")).toBeVisible();
+    expect(container.querySelector("[data-kv-usage-ratio]")).toHaveTextContent(
+      "KV 42% live",
+    );
+
+    // Command ribbon and slot grid deferred indicator + stalled badge
+    expect(screen.getAllByText("+3 deferred").length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelector("[data-requests-deferred]")).toBeVisible();
+    expect(screen.getByText("Stalled")).toBeVisible();
+
+    // oMLX deep telemetry strip & trained vs active context gauge
+    expect(
+      container.querySelector('[data-omlx-telemetry="qwen3-14b-omlx"]'),
+    ).toBeVisible();
+    expect(
+      container.querySelector('[data-context-gauge="qwen3-14b-omlx"]'),
+    ).toHaveTextContent("Context 32K / 128K trained");
+    expect(screen.getByText("Hot RAM Cache")).toBeVisible();
+    expect(screen.getByText("Paged SSD Cache")).toBeVisible();
+    expect(screen.getByText("Cache Hit 87%")).toBeVisible();
+    expect(screen.getByText("ANE Prefill")).toBeVisible();
+    expect(screen.getByText("Custom Kernels 6/8")).toBeVisible();
+    expect(screen.getByText("Wait 1 · Prefill 1 · Gen 2")).toBeVisible();
+    expect(screen.getByText("Stalled · 39s")).toBeVisible();
+    expect(screen.getByText("Guard adaptive · 18.0 GB")).toBeVisible();
+
+    // Request waterfall cached-prefix vs fresh-prefill visual split
+    expect(
+      container.querySelector('[data-waterfall-segment="cached-prefill"]'),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-waterfall-segment="fresh-prefill"]'),
+    ).toBeInTheDocument();
+  });
 });
