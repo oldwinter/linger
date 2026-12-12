@@ -1779,7 +1779,7 @@ a[href][aria-disabled="true"],
 
 .room-nav-rename-btn-confirm:hover {
   background: hsl(var(--town-foreground));
-  color: var(--app-action-foreground);
+  color: hsl(var(--town-primary-foreground));
 }
 
 .room-nav-rename-btn:disabled {
