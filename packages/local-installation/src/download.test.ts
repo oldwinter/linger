@@ -138,6 +138,42 @@ it("keeps a short resumable body private even when its prefix matches the checks
   expect(await readFile(output + ".part", "utf8")).toBe("part");
 });
 
+it("discards a streamed overrun before the next resumable download", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
+  roots.push(root);
+  const output = path.join(root, "kit.tgz");
+  const options = {
+    url: "https://example.com/kit",
+    output,
+    resumable: true,
+    digest: createHash("sha256").update("good").digest("hex"),
+    algorithm: "sha256" as const,
+    maxBytes: 4,
+    signal: new AbortController().signal,
+  };
+  await expect(
+    downloadVerified(
+      options,
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from("bad"));
+              controller.enqueue(Buffer.from("overflow"));
+              controller.close();
+            },
+          }),
+        ),
+    ),
+  ).rejects.toThrow(/size/);
+  expect(await readdir(root)).toEqual([]);
+  await downloadVerified(options, async (_, init) => {
+    expect(new Headers(init?.headers).has("range")).toBe(false);
+    return new Response("good");
+  });
+  expect(await readFile(output, "utf8")).toBe("good");
+});
+
 it("a bad checksum never publishes an executable archive", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
   roots.push(root);

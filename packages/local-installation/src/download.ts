@@ -569,7 +569,10 @@ export async function downloadVerified(
   } finally {
     await handle.close().catch(() => {});
     // A resumable download keeps what it received for the next call.
-    if (!published && (!options.resumable || completed === 0))
+    if (
+      !published &&
+      (!options.resumable || completed === 0 || completed > options.maxBytes)
+    )
       await rm(partial, { force: true });
   }
 }
