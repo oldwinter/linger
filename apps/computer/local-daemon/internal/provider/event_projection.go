@@ -625,11 +625,8 @@ var taskID = regexp.MustCompile(`\bworkitem_[0-9a-f]{32}\b`)
 // is left out of a model record rather than failing the event.
 var gatewayID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
-// modelResponded is the wire record of one model request.
-func modelResponded(response native.ModelResponse, respondedAt time.Time) map[string]any {
-	return modelRespondedWithKV(response, respondedAt, false)
-}
-
+// modelRespondedWithKV is the wire record of one model request, optionally
+// including Pi KV cache hit and degradation diagnostics.
 func modelRespondedWithKV(response native.ModelResponse, respondedAt time.Time, includeKV bool) map[string]any {
 	usage := map[string]any{
 		"input": max(response.Usage.Input, 0), "cache_read": max(response.Usage.CacheRead, 0),

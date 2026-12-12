@@ -81,7 +81,9 @@ export function MessageActivitiesPanelTab({
       !hidden && typeof client.listRoomRuntimePresentationRuns === "function",
     retry: false,
   });
-  const matchedRun = linkedRuns.data?.items.at(-1);
+  const matchedRun = Array.isArray(linkedRuns.data?.items)
+    ? linkedRuns.data.items.at(-1)
+    : undefined;
   const linkedPresentationEvents = useQuery({
     ...roomRuntimePresentationEventsQueryOptions(
       client,
@@ -96,7 +98,10 @@ export function MessageActivitiesPanelTab({
     retry: false,
   });
   const linkedUsage = useMemo(
-    () => latestRuntimeUsageEvent(linkedPresentationEvents.data?.items),
+    () =>
+      Array.isArray(linkedPresentationEvents.data?.items)
+        ? latestRuntimeUsageEvent(linkedPresentationEvents.data.items)
+        : undefined,
     [linkedPresentationEvents.data?.items],
   );
   const loading = activities.isPending;
