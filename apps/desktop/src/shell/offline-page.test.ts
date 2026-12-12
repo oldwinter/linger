@@ -335,7 +335,7 @@ describe("offline.html", () => {
 
   it("cancels server URL editing when Escape is pressed", () => {
     openOfflinePage(
-      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "?managed=1&server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
       "en",
     );
 
@@ -625,9 +625,30 @@ describe("offline.html", () => {
     ]);
   });
 
-  it("renders the full LingerX brand lockup and local-service recovery controls for loopback servers", () => {
+  it.each(["localhost", "127.0.0.1"])(
+    "reconnects an external %s server and allows another attempt",
+    (hostname) => {
+      vi.useFakeTimers();
+      const server = "http://" + hostname + ":41000";
+      const { navigations } = openOfflinePage(
+        "?managed=0&server=" + encodeURIComponent(server),
+        "en",
+      );
+      const retry = document.getElementById("retry") as HTMLButtonElement;
+      retry.click();
+      retry.click();
+      const connect =
+        "app://offline/connect?server=" + encodeURIComponent(server);
+      expect(navigations).toEqual([connect]);
+      vi.advanceTimersByTime(60_000);
+      retry.click();
+      expect(navigations).toEqual([connect, connect]);
+    },
+  );
+
+  it("renders the full LingerX brand lockup and recovery controls for a managed server", () => {
     const { navigations } = openOfflinePage(
-      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "?managed=1&server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
       "en",
     );
 
@@ -686,7 +707,7 @@ describe("offline.html", () => {
   it("never runs the 15s auto-reconnect countdown in localUnreachable mode and keeps the main CTA row to 1 primary + 1 secondary", () => {
     vi.useFakeTimers();
     const { navigations } = openOfflinePage(
-      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "?managed=1&server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
       "en",
     );
 
@@ -715,6 +736,11 @@ describe("offline.html", () => {
 
     vi.advanceTimersByTime(60_000);
     expect(navigations).toEqual(["app://offline/restart"]);
+    document.getElementById("retry")!.click();
+    expect(navigations).toEqual([
+      "app://offline/restart",
+      "app://offline/restart",
+    ]);
   });
 
   it("clears the 15s reconnect countdown on manual retry for remote unreachable servers", () => {

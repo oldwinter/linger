@@ -567,7 +567,7 @@ describe("WindowManagerModule", () => {
     const resolvers: Array<(value: boolean) => void> = [];
     let bootChecked = false;
     const { manager, host } = setup(
-      { serverUrl: local },
+      { serverUrl: local, localServer: true },
       {
         localServerResumable: () => {
           if (!bootChecked) {
@@ -614,7 +614,7 @@ describe("WindowManagerModule", () => {
     resolvers[1]!(false);
     await flush();
     expect(content.loadURL).toHaveBeenLastCalledWith(
-      `app://offline/?server=${encodeURIComponent(local)}&error=ERR_CONNECTION_REFUSED`,
+      `app://offline/?server=${encodeURIComponent(local)}&managed=1&error=ERR_CONNECTION_REFUSED`,
     );
     await host.stop("quit");
   });
@@ -672,10 +672,9 @@ describe("WindowManagerModule", () => {
     );
     await flush();
     expect(content.loadURL).toHaveBeenLastCalledWith(
-      `app://offline/?server=${encodeURIComponent(remote)}&error=ERR_NAME_NOT_RESOLVED`,
+      `app://offline/?server=${encodeURIComponent(remote)}&managed=0&error=ERR_NAME_NOT_RESOLVED`,
     );
-    // The local server, when it is the one shown, checks itself.
-    expect(unreachable).toHaveBeenCalledOnce();
+    expect(unreachable).not.toHaveBeenCalled();
 
     manager.loadServer("retry");
     expect(content.loadURL).toHaveBeenLastCalledWith(remote);
@@ -2749,9 +2748,10 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     const blockedRes = await appHandler!(attackConnect);
     expect(blockedRes.status).toBe(403);
     expect(config.get().serverUrl).toBe(server);
-
-    // 2. Enter the offline shell page and render offline.html to obtain the per-render CSRF token.
     manager.showStartFailed("offline");
+    content.url = server;
+    content.emit("did-finish-load");
+    content.url = "app://offline/?failed=offline";
     const offlinePageRes = await appHandler!(
       new Request("app://offline/?failed=offline"),
     );

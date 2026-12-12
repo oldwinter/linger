@@ -92,6 +92,7 @@ export interface WindowManagerOptions {
   readonly preload: string;
   readonly shellPreload: string;
   readonly background: boolean;
+  readonly localServerManaged?: (serverUrl: string) => Promise<boolean>;
   readonly localServerResumable?: (serverUrl: string) => Promise<boolean>;
   // macOS system microphone permission gate so getUserMedia asks or denies
   // instead of silently receiving zero-filled PCM buffers from CoreAudio.
@@ -1336,7 +1337,7 @@ export class WindowManagerModule implements Module {
     return this.#ctx!.config.get().serverUrl;
   }
 
-  #loadOffline(error?: string): void {
+  #loadOffline(error?: string, managed = false): void {
     this.#loadFailureSeq += 1;
     this.#pendingTargetOrigin = undefined;
     this.#showingShellPage = "offline";
@@ -1346,7 +1347,10 @@ export class WindowManagerModule implements Module {
     this.#awaitingFailedLoadCommit = false;
     const url = new URL(`${OFFLINE_ORIGIN}/`);
     const serverUrl = this.#serverUrl();
-    if (serverUrl) url.searchParams.set("server", serverUrl);
+    if (serverUrl) {
+      url.searchParams.set("server", serverUrl);
+      url.searchParams.set("managed", managed ? "1" : "0");
+    }
     if (error) url.searchParams.set("error", error);
     void this.#content?.webContents
       .loadURL(url.toString())
@@ -1597,7 +1601,12 @@ export class WindowManagerModule implements Module {
         serverUrl && this.#options.localServerResumable
           ? this.#options.localServerResumable(serverUrl).catch(() => false)
           : Promise.resolve(false);
-      void check.then((resumable) => {
+      const ownership =
+        this.#ctx!.config.get().localServer ??
+        (serverUrl && this.#options.localServerManaged
+          ? this.#options.localServerManaged(serverUrl).catch(() => false)
+          : false);
+      void Promise.all([check, ownership]).then(([resumable, managed]) => {
         if (
           this.#quitting ||
           seq !== this.#loadFailureSeq ||
@@ -1608,9 +1617,8 @@ export class WindowManagerModule implements Module {
           return;
         if (resumable) this.showStarting();
         else {
-          this.#loadOffline(description);
-          // A local server that stopped is started again from there.
-          this.#ctx!.bus.emit("local-server.unreachable");
+          this.#loadOffline(description, managed);
+          if (managed) this.#ctx!.bus.emit("local-server.unreachable");
         }
       });
     });
@@ -1623,6 +1631,9 @@ export class WindowManagerModule implements Module {
         this.#pushUpdatingProgress(contents, this.#updatingProgress);
       }
       if (!isOffline) {
+        // Chromium may finish its error document after loadURL has already
+        // selected the offline shell. Keep that page's actions available.
+        if (this.#showingShellPage !== "none") return;
         if (this.#awaitingFailedLoadCommit) {
           this.#awaitingFailedLoadCommit = false;
           return;
