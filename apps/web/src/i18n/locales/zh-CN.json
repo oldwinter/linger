@@ -5383,6 +5383,7 @@
     "byokUrl": "API 地址",
     "byokUrlInvalid": "请输入完整的 http(s) 地址，不要包含查询参数。",
     "cancelModel": "取消下载 {name}",
+    "cancelSwitch": "取消切换到 {name}",
     "capabilitiesHeading": "能力矩阵",
     "capabilityCoding": "代码",
     "capabilityMultilingual": "多语言",

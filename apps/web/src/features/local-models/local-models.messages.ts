@@ -145,6 +145,7 @@ export const localModelsMessages = defineMessages("localModels", {
   actionUnload: "Stop",
   downloadModel: "Download {name}",
   cancelModel: "Cancel {name}",
+  cancelSwitch: "Cancel switch to {name}",
   resumeDownloadModel: "Resume download {name}",
   removeModel: "Remove {name}",
   retryModel: "Retry {name}",
