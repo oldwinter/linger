@@ -15,6 +15,11 @@ func clonePinnedWidgets(src []api.PinnedWidget) []api.PinnedWidget {
 	}
 	out := make([]api.PinnedWidget, len(src))
 	for i, w := range src {
+		if b := w.SummaryJSON.Briefing; b != nil {
+			copy := *b
+			copy.RoomIDs = append([]string(nil), b.RoomIDs...)
+			w.SummaryJSON.Briefing = &copy
+		}
 		if len(w.SummaryJSON.Metrics) > 0 {
 			w.SummaryJSON.Metrics = append([]api.PinnedWidgetSummaryMetric(nil), w.SummaryJSON.Metrics...)
 		}
@@ -80,6 +85,8 @@ func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 		s.notify()
 		return errors.New("state: no connected tenant for pinned widgets")
 	}
+	s.pinnedWidgetsMutGen++
+	revision := s.pinnedWidgetsMutGen
 	s.pinnedWidgetsLoading = true
 	s.mu.Unlock()
 	s.notify()
@@ -88,6 +95,10 @@ func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 
 	s.mu.Lock()
 	if s.connGen != gen || s.client != client {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	if revision != s.pinnedWidgetsMutGen {
 		s.mu.Unlock()
 		return context.Canceled
 	}
@@ -143,6 +154,7 @@ func (s *AppStore) CreatePinnedWidget(ctx context.Context, req api.CreatePinnedW
 		s.pinnedWidgetsMaxDesktop = api.DefaultMaxDesktopPinnedWidgets
 	}
 	s.pinnedWidgetsErr = ""
+	s.pinnedWidgetsLoading = false
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
 	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
@@ -187,6 +199,7 @@ func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req 
 	s.pinnedWidgets = clonePinnedWidgets(next)
 	s.pinnedWidgetsDesktopCount = countDesktopPinnedWidgets(s.pinnedWidgets)
 	s.pinnedWidgetsErr = ""
+	s.pinnedWidgetsLoading = false
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
 	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
@@ -195,7 +208,7 @@ func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req 
 }
 
 // DeletePinnedWidget removes a pinned live card via DELETE /v0/tenants/{tenantId}/pinned-widgets/{id}.
-func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID string) error {
+func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID, expected string) error {
 	s.mu.Lock()
 	client := s.client
 	gen := s.connGen
@@ -205,7 +218,7 @@ func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID string) erro
 		return errors.New("state: no connected tenant for pinned widgets")
 	}
 
-	if err := client.DeletePinnedWidget(ctx, tenantID, widgetID); err != nil {
+	if err := client.DeletePinnedWidget(ctx, tenantID, widgetID, expected); err != nil {
 		return err
 	}
 
@@ -223,6 +236,7 @@ func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID string) erro
 	s.pinnedWidgets = clonePinnedWidgets(next)
 	s.pinnedWidgetsDesktopCount = countDesktopPinnedWidgets(s.pinnedWidgets)
 	s.pinnedWidgetsErr = ""
+	s.pinnedWidgetsLoading = false
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
 	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
@@ -243,4 +257,21 @@ func (s Snapshot) FindPinnedWidgetBySource(roomID, messageID string) (api.Pinned
 		}
 	}
 	return api.PinnedWidget{}, false
+}
+
+// Transcripts and WAVs never enter the snapshot or offline cache.
+func (s *AppStore) RenderPinnedBriefing(ctx context.Context, id string, req api.RenderBriefingRequest) (api.RenderBriefingResponse, error) {
+	s.mu.Lock()
+	client, tenant, gen := s.client, s.tenantID, s.connGen
+	s.mu.Unlock()
+	if client == nil {
+		return api.RenderBriefingResponse{}, errors.New("state: not connected")
+	}
+	out, err := client.RenderPinnedBriefing(ctx, tenant, id, req)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.connGen != gen || s.client != client {
+		return api.RenderBriefingResponse{}, context.Canceled
+	}
+	return out, err
 }

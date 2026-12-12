@@ -17,10 +17,11 @@ import (
 )
 
 type stubPinnedWidgetService struct {
-	listFn   func(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error)
-	createFn func(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error)
-	updateFn func(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error)
-	deleteFn func(ctx context.Context, tenantID, ownerActorID, widgetID string) error
+	outlineFn func(string, string, string, time.Time, *pinnedwidget.Briefing) ([]string, error)
+	listFn    func(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error)
+	createFn  func(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error)
+	updateFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error)
+	deleteFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error
 }
 
 func (s *stubPinnedWidgetService) List(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error) {
@@ -35,8 +36,8 @@ func (s *stubPinnedWidgetService) Update(ctx context.Context, tenantID, ownerAct
 	return s.updateFn(ctx, tenantID, ownerActorID, widgetID, input)
 }
 
-func (s *stubPinnedWidgetService) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string) error {
-	return s.deleteFn(ctx, tenantID, ownerActorID, widgetID)
+func (s *stubPinnedWidgetService) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error {
+	return s.deleteFn(ctx, tenantID, ownerActorID, widgetID, expected)
 }
 
 func newPinnedWidgetTestContext(method, path, body, tenantParam, widgetParam, sessionTenant, sessionActor string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -111,8 +112,8 @@ func TestPinnedWidgetsHandlersCRUDAndSecurityHeaders(t *testing.T) {
 				out.SizePreset = pinnedwidget.SizePresetWide
 				return out, nil
 			},
-			deleteFn: func(_ context.Context, _, _, widgetID string) error {
-				if widgetID != "pinned_widget_1" {
+			deleteFn: func(_ context.Context, _, _, widgetID string, expected *time.Time) error {
+				if widgetID != "pinned_widget_1" || expected != nil {
 					return pinnedwidget.ErrNotFound
 				}
 				return nil
@@ -161,6 +162,7 @@ func TestPinnedWidgetsHandlersCRUDAndSecurityHeaders(t *testing.T) {
 
 	// DELETE -> 204
 	c, rec = newPinnedWidgetTestContext(http.MethodDelete, "/v0/tenants/ten_1/pinned-widgets/pinned_widget_1", "", "ten_1", "pinned_widget_1", "ten_1", "actor_1")
+	c.Set(contractParamsKey, httpapi.DeletePinnedWidgetParams{})
 	app.deletePinnedWidget(c)
 	c.Writer.WriteHeaderNow()
 	if rec.Code != http.StatusNoContent {
@@ -218,5 +220,109 @@ func TestPinnedWidgetsHandlerErrorMappingAndPayloadLimit(t *testing.T) {
 	app.createPinnedWidget(c)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized request status=%d want 413", rec.Code)
+	}
+}
+
+func (s *stubPinnedWidgetService) Outline(_ context.Context, tenant, owner, id string, version time.Time, preview *pinnedwidget.Briefing) ([]string, error) {
+	return s.outlineFn(tenant, owner, id, version, preview)
+}
+
+func TestPinnedBriefingRequiresCurrentOutlineAndAccess(t *testing.T) {
+	t.Parallel()
+	revoked := false
+	app := &App{pinnedWidgets: &stubPinnedWidgetService{outlineFn: func(tenant, owner, id string, version time.Time, preview *pinnedwidget.Briefing) ([]string, error) {
+		if tenant != "ten" || owner != "owner" || id != "card" || version.Nanosecond() != 123456000 {
+			t.Fatal("incorrect scope or version")
+		}
+		if revoked {
+			return nil, pinnedwidget.ErrSourceNotFound
+		}
+		if preview != nil && preview.Seconds != 45 {
+			t.Fatal("lost preview settings")
+		}
+		return []string{"Build passed."}, nil
+	}}}
+	call := func(fields string, status int) httpapi.PinnedBriefingResponse {
+		t.Helper()
+		c, rec := newPinnedWidgetTestContext("POST", "/briefing", `{"expected_updated_at":"2026-12-12T00:00:00.123456Z",`+fields+`}`, "ten", "card", "ten", "owner")
+		app.renderPinnedBriefing(c)
+		if rec.Code != status {
+			t.Fatalf("got %d, want %d: %s", rec.Code, status, rec.Body.String())
+		}
+		var out httpapi.PinnedBriefingResponse
+		if status == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		} else if strings.Contains(rec.Body.String(), "Build passed") {
+			t.Fatal("leaked text on failure")
+		}
+		return out
+	}
+	preview := call(`"preview":{"days":7,"seconds":45,"room_ids":["room"]}`, 200)
+	if len(preview.Outline) != 1 || preview.AudioBase64 != nil || preview.OutlineId == "" {
+		t.Fatal(preview)
+	}
+	call(`"audio_index":0`, 400)
+	call(`"outline_id":"stale","audio_index":0`, 409)
+	call(`"outline_id":"`+preview.OutlineId+`","audio_index":1`, 400)
+	call(`"outline_id":"`+preview.OutlineId+`","preview":{},"audio_index":0`, 400)
+	revoked = true
+	call(`"outline_id":"`+preview.OutlineId+`","audio_index":0`, 404)
+}
+
+func TestPinnedWidgetDeleteRouteVersion(t *testing.T) {
+	t.Parallel()
+	const at = "2026-12-12T00:00:00.123456Z"
+	version := time.Date(2026, 12, 12, 0, 0, 0, 123456000, time.UTC)
+	for _, tc := range []struct {
+		name, tenant, query string
+		status              int
+		called              bool
+	}{
+		{"legacy", "ten", "", 204, true},
+		{"current", "ten", "?expected_updated_at=" + at, 204, true},
+		{"offset", "ten", "?expected_updated_at=2026-12-12T08:00:00.123456%2B08:00", 204, true},
+		{"stale", "ten", "?expected_updated_at=2026-12-12T00:00:00Z", 409, true},
+		{"invalid", "ten", "?expected_updated_at=oops", 400, false},
+		{"empty", "ten", "?expected_updated_at=", 400, false},
+		{"date only", "ten", "?expected_updated_at=2026-12-12", 400, false},
+		{"bad escape", "ten", "?expected_updated_at=%xx", 400, false},
+		{"duplicate", "ten", "?expected_updated_at=" + at + "&expected_updated_at=" + at, 400, false},
+		{"no tenant access", "other", "?expected_updated_at=" + at, 404, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			app := &App{pinnedWidgets: &stubPinnedWidgetService{deleteFn: func(_ context.Context, tenant, owner, id string, expected *time.Time) error {
+				called = true
+				if tenant != "ten" || owner != "owner" || id != "card" || (expected == nil) != (tc.query == "") {
+					t.Fatalf("wrong scope or version: %s/%s/%s %v", tenant, owner, id, expected)
+				}
+				if expected != nil && !expected.Equal(version) {
+					return pinnedwidget.ErrConflict
+				}
+				return nil
+			}}}
+			engine := gin.New()
+			engine.Use(func(c *gin.Context) { c.Set("request_id", "req_test") })
+			for _, r := range app.publicRoutes() {
+				if r.method != http.MethodDelete || r.path != "/v0/tenants/:tenantId/pinned-widgets/:widgetId" {
+					continue
+				}
+				// Supply only the session, exercising the production route binder and handler.
+				r.handlers[0] = func(c *gin.Context) {
+					c.Set(principalKey, principal{Session: store.GetActiveSessionRow{AccountID: "account", HumanTenantID: "ten", HumanActorID: "owner"}})
+				}
+				mountRouteGroup(engine, routeGroup{paramError: app.writeContractParamError, routes: []contractRoute{r}})
+			}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v0/tenants/"+tc.tenant+"/pinned-widgets/card"+tc.query, nil))
+			if rec.Code != tc.status || called != tc.called {
+				t.Fatalf("status=%d, called=%t, body=%s", rec.Code, called, rec.Body.String())
+			}
+			if tc.status == 409 && !strings.Contains(rec.Body.String(), "PINNED_WIDGET_CONFLICT") {
+				t.Fatalf("body=%s", rec.Body.String())
+			}
+		})
 	}
 }

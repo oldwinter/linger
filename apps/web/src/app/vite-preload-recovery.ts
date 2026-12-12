@@ -2,6 +2,24 @@ const recoveredBuildStorageKey = "linger.web.vite-preload-recovery.v1";
 
 let preloadRecoverySuppressionDepth = 0;
 
+let localImports = 0;
+const unclaimedFailures = new WeakSet<Error>();
+
+/** Let an optional surface retry its own import without reloading the page. */
+export async function withLocalPreloadRetry<T>(
+  load: () => Promise<T>,
+): Promise<T> {
+  localImports++;
+  try {
+    return await load();
+  } catch (error) {
+    if (error instanceof Error) unclaimedFailures.delete(error);
+    throw error;
+  } finally {
+    localImports--;
+  }
+}
+
 export async function withVitePreloadRecoverySuppressed<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
@@ -29,13 +47,7 @@ export function installVitePreloadRecovery({
   reload = () => globalThis.location.reload(),
   storage = globalThis.sessionStorage,
 }: VitePreloadRecoveryOptions) {
-  const handlePreloadError = (event: Event) => {
-    if (
-      preloadRecoverySuppressionDepth > 0 ||
-      (typeof navigator !== "undefined" && navigator.onLine === false)
-    ) {
-      return;
-    }
+  const recover = (event: Event) => {
     try {
       if (storage.getItem(recoveredBuildStorageKey) === buildId) {
         return;
@@ -47,6 +59,25 @@ export function installVitePreloadRecovery({
 
     event.preventDefault();
     reload();
+  };
+  const handlePreloadError = (event: Event) => {
+    if (
+      preloadRecoverySuppressionDepth > 0 ||
+      (typeof navigator !== "undefined" && navigator.onLine === false)
+    ) {
+      return;
+    }
+    const error = "payload" in event && event.payload;
+    if (localImports && error instanceof Error) {
+      // Vite dispatches before rejecting with the same error. Allow that
+      // rejection through, then recover any unrelated import next turn.
+      unclaimedFailures.add(error);
+      setTimeout(() => {
+        if (unclaimedFailures.delete(error)) recover(event);
+      }, 0);
+      return;
+    }
+    recover(event);
   };
 
   eventTarget.addEventListener("vite:preloadError", handlePreloadError);

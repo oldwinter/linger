@@ -4,6 +4,7 @@ import {
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
+  DragDropVerticalIcon,
   GitForkIcon,
   Link01Icon,
   Message01Icon,
@@ -29,7 +30,10 @@ import {
   useRef,
   useState,
 } from "react";
+import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
+import { openTearOff } from "@/features/pinned-widgets/tear-off";
+import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1315,6 +1319,20 @@ function ConversationMessageActions({
       },
     });
   }
+  const tearOff = () =>
+    openTearOff({
+      tenantId,
+      roomId: message.room_id,
+      messageId: message.id,
+      text: messagePlainText(rawMessage),
+    });
+  if (!hasCardPayload && rawMessage) {
+    overflowItems.push({
+      icon: <Icon icon={DragDropVerticalIcon} size={14} />,
+      label: t(tearOffMessages.action),
+      onSelect: tearOff,
+    });
+  }
   if (onTogglePin) {
     overflowItems.push({
       icon: <Icon icon={isPinned ? PinOffIcon : PinIcon} size={14} />,
@@ -1338,6 +1356,13 @@ function ConversationMessageActions({
       data-text-copy-status={copyFeedback?.status}
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
+      {!hasCardPayload && rawMessage ? (
+        <TearOffHandle
+          label={t(tearOffMessages.drag)}
+          releaseLabel={t(tearOffMessages.release)}
+          onOpen={tearOff}
+        />
+      ) : null}
       {onToggleReaction ? (
         <MessageActionButton
           aria-label={t(chatMessages.addReaction)}
@@ -1435,38 +1460,6 @@ function ConversationMessageActions({
         </span>
       ) : null}
     </div>
-  );
-}
-
-function MessageActionButton({
-  "aria-label": ariaLabel,
-  "aria-pressed": ariaPressed,
-  children,
-  onClick,
-  tooltip,
-}: {
-  "aria-label": string;
-  "aria-pressed"?: boolean;
-  children: React.ReactNode;
-  onClick: () => void;
-  tooltip: string;
-}) {
-  return (
-    <span className="message-action-tooltip-trigger relative inline-flex items-center leading-none">
-      <Button
-        aria-label={ariaLabel}
-        aria-pressed={ariaPressed}
-        className="message-inline-action-button !border-0 rounded-lg p-0.5 text-muted-foreground shadow-none hover:text-accent-foreground [&_svg]:!size-4 [&_svg]:shrink-0"
-        onClick={onClick}
-        size="compactIcon"
-        tone="ghost"
-      >
-        {children}
-      </Button>
-      <span className="message-action-tooltip" role="tooltip">
-        {tooltip}
-      </span>
-    </span>
   );
 }
 

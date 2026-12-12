@@ -6,16 +6,20 @@ export interface SanitizeNegativePersonaOptions {
   readonly locale?: NegativePersonaLocale;
 }
 
-export type BotFmDjEventKind =
-  | "idle"
-  | "working"
-  | "look_around"
-  | "needs_you"
-  | "error"
-  | "waiting_quota"
-  | "done"
-  | "milestone"
-  | "briefing_ack";
+export const DJ_EVENT_KINDS = [
+  "idle",
+  "working",
+  "look_around",
+  "needs_you",
+  "error",
+  "waiting_quota",
+  "done",
+  "milestone",
+  "briefing_ack",
+  "briefing_excerpt",
+] as const;
+
+export type BotFmDjEventKind = (typeof DJ_EVENT_KINDS)[number];
 
 export interface ComposeBotFmDjDropInput {
   readonly eventKind: BotFmDjEventKind;
@@ -301,6 +305,14 @@ export function composeBotFmDjDropText(input: ComposeBotFmDjDropInput): string {
     `${summary} ${actor ?? ""} ${room ?? ""}`,
     input.locale,
   );
+
+  if (input.eventKind === "briefing_excerpt") {
+    return sanitizeNegativePersonaText(summary, {
+      locale,
+      maxChineseChars: 60,
+      maxEnglishWords: 40,
+    });
+  }
 
   // Pre-composed briefing barge-in acknowledgements stay intact aside from guardrail sanitization.
   if (input.eventKind === "briefing_ack") {

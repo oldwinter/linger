@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -82,6 +83,7 @@ type SummaryMetric struct {
 // Summary holds structured, secret-free card summary fields projected for
 // mobile companion widgets and compact card lists.
 type Summary struct {
+	Briefing     *Briefing       `json:"briefing,omitempty"`
 	Headline     string          `json:"headline,omitempty"`
 	Metrics      []SummaryMetric `json:"metrics,omitempty"`
 	UpdatedLabel string          `json:"updated_label,omitempty"`
@@ -124,14 +126,17 @@ type CreateInput struct {
 
 // UpdateInput contains optional patch fields for an existing pinned live card.
 type UpdateInput struct {
-	Title         *string
-	SizePreset    *string
-	DesktopPinned *bool
-	Summary       *Summary
+	ExpectedUpdatedAt *time.Time
+	Title             *string
+	SizePreset        *string
+	DesktopPinned     *bool
+	Summary           *Summary
 }
 
 // Queries is the subset of sqlc store queries driven by Service.
 type Queries interface {
+	ListBriefingRooms(context.Context, store.ListBriefingRoomsParams) ([]string, error)
+	ListBriefingExcerpts(context.Context, store.ListBriefingExcerptsParams) ([]store.ListBriefingExcerptsRow, error)
 	LockPinnedWidgetsOwner(ctx context.Context, arg store.LockPinnedWidgetsOwnerParams) error
 	HasPinnedWidgetSourceAccess(ctx context.Context, arg store.HasPinnedWidgetSourceAccessParams) (string, error)
 	ListPinnedWidgetsByOwner(ctx context.Context, arg store.ListPinnedWidgetsByOwnerParams) ([]store.PinnedWidget, error)
@@ -213,13 +218,28 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 		return ListResult{}, err
 	}
 	items := make([]Widget, 0, len(rows))
-	desktopCount := 0
+	var ids []string
 	for _, row := range rows {
 		w := widgetFromRow(row)
+		if b := w.Summary.Briefing; b != nil {
+			ids = append(ids, w.SourceRoomID)
+			ids = append(ids, b.RoomIDs...)
+		}
+		items = append(items, w)
+	}
+	// Polling a wall costs at most one additional access query across all cards.
+	if len(ids) > 0 {
+		allowed, err := s.queries.ListBriefingRooms(ctx, store.ListBriefingRoomsParams{TenantID: tenantID, OwnerActorID: ownerActorID, RoomIds: ids})
+		if err != nil {
+			return ListResult{}, err
+		}
+		items = slices.DeleteFunc(items, func(w Widget) bool { return !w.canReadBriefing(allowed) })
+	}
+	desktopCount := 0
+	for _, w := range items {
 		if w.DesktopPinned {
 			desktopCount++
 		}
-		items = append(items, w)
 	}
 	return ListResult{
 		Items:              items,
@@ -282,6 +302,28 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 				return ErrSourceNotFound
 			}
 			return err
+		}
+		if input.Summary != nil && input.Summary.Briefing != nil {
+			b := input.Summary.Briefing
+			if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, b); err != nil {
+				return err
+			}
+			htmlFragment = "<div></div>"
+			// Re-dragging the same message opens the existing card without overwriting edits.
+			rows, err := q.ListPinnedWidgetsByOwner(ctx, store.ListPinnedWidgetsByOwnerParams{TenantID: tenantID, OwnerActorID: ownerActorID, LimitRows: MaxWidgetsPerOwner})
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				w := widgetFromRow(row)
+				if w.SourceMessageID == sourceMessageID && w.Summary.Briefing != nil {
+					if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, w.Summary.Briefing); err != nil {
+						return err
+					}
+					created = w
+					return nil
+				}
+			}
 		}
 		total, err := q.CountPinnedWidgetsByOwner(ctx, store.CountPinnedWidgetsByOwnerParams{
 			TenantID:     tenantID,
@@ -380,6 +422,23 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 			}
 			return err
 		}
+		w := widgetFromRow(existing)
+		if err := checkVersion(w, input.ExpectedUpdatedAt); err != nil {
+			return err
+		}
+		if input.Summary != nil && (input.Summary.Briefing != nil) != (w.Summary.Briefing != nil) {
+			return ErrConflict
+		}
+		if b := w.Summary.Briefing; b != nil {
+			if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, b); err != nil {
+				return err
+			}
+			if input.Summary != nil {
+				if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, input.Summary.Briefing); err != nil {
+					return err
+				}
+			}
+		}
 		title := existing.Title
 		if input.Title != nil {
 			title = nextTitle
@@ -436,22 +495,37 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 }
 
 // Delete removes one pinned live card owned by ownerActorID in tenantID.
-func (s *Service) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string) error {
+func (s *Service) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, expected *time.Time) error {
 	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(ownerActorID) == "" || strings.TrimSpace(widgetID) == "" {
 		return fmt.Errorf("%w: tenant_id, owner_actor_id, and widget_id are required", ErrInvalidInput)
 	}
-	affected, err := s.queries.DeletePinnedWidget(ctx, store.DeletePinnedWidgetParams{
-		ID:           widgetID,
-		TenantID:     tenantID,
-		OwnerActorID: ownerActorID,
+	return s.inTx(ctx, func(q Queries) error {
+		if err := q.LockPinnedWidgetsOwner(ctx, store.LockPinnedWidgetsOwnerParams{TenantID: tenantID, OwnerActorID: ownerActorID}); err != nil {
+			return err
+		}
+		row, err := q.GetPinnedWidgetByIDForOwner(ctx, store.GetPinnedWidgetByIDForOwnerParams{TenantID: tenantID, OwnerActorID: ownerActorID, ID: widgetID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if err := checkVersion(widgetFromRow(row), expected); err != nil {
+			return err
+		}
+		affected, err := q.DeletePinnedWidget(ctx, store.DeletePinnedWidgetParams{
+			ID:           widgetID,
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+		})
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrNotFound
+		}
+		return nil
 	})
-	if err != nil {
-		return err
-	}
-	if affected == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 func validateTitle(raw string) (string, error) {
@@ -503,7 +577,16 @@ func encodeAndValidateSummary(summary *Summary) ([]byte, error) {
 	if summary == nil {
 		return []byte("{}"), nil
 	}
+	if b := summary.Briefing; b != nil {
+		if err := b.validate(); err != nil {
+			return nil, err
+		}
+		if summary.Headline != "" || len(summary.Metrics) > 0 || summary.UpdatedLabel != "" {
+			return nil, ErrInvalidInput
+		}
+	}
 	normalized := Summary{
+		Briefing:     summary.Briefing,
 		Headline:     strings.TrimSpace(summary.Headline),
 		UpdatedLabel: strings.TrimSpace(summary.UpdatedLabel),
 	}

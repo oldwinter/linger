@@ -37,6 +37,7 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
+import { TearOffHost } from "@/features/pinned-widgets/tear-off-host";
 import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
 import { useOpenMeetingAtStart } from "@/features/memory/use-open-meeting-at-start";
@@ -994,6 +995,7 @@ function RoomShellContent({
                     <MeetingCarryBar key={carriedMeeting.meetingId} />
                   </Suspense>
                 ) : null}
+                <TearOffHost tenantId={tenantId} rooms={rooms} />
                 <BotFmMiniBar
                   needsYouCount={needsYouCount}
                   rooms={rooms}

@@ -3,6 +3,8 @@ package app
 import (
 	"errors"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pinnedwidget"
@@ -94,10 +96,11 @@ func (a *App) updatePinnedWidget(c *gin.Context) {
 		sizePreset = &v
 	}
 	updated, err := a.pinnedWidgets.Update(c.Request.Context(), tenantID, ownerID, c.Param("widgetId"), pinnedwidget.UpdateInput{
-		Title:         req.Title,
-		SizePreset:    sizePreset,
-		DesktopPinned: req.DesktopPinned,
-		Summary:       fromPublicPinnedWidgetSummary(req.SummaryJson),
+		ExpectedUpdatedAt: req.ExpectedUpdatedAt,
+		Title:             req.Title,
+		SizePreset:        sizePreset,
+		DesktopPinned:     req.DesktopPinned,
+		Summary:           fromPublicPinnedWidgetSummary(req.SummaryJson),
 	})
 	if a.writePinnedWidgetError(c, "update pinned widget", err) {
 		return
@@ -111,7 +114,16 @@ func (a *App) deletePinnedWidget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	err := a.pinnedWidgets.Delete(c.Request.Context(), tenantID, ownerID, c.Param("widgetId"))
+	params := contractParams[httpapi.DeletePinnedWidgetParams](c)
+	// The binder accepts date-only values and uses the first repeated value.
+	// A malformed query must never become an unconditional legacy deletion.
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	values := query["expected_updated_at"]
+	if err != nil || len(values) > 1 || (len(values) == 1 && (params.ExpectedUpdatedAt == nil || !strings.Contains(values[0], "T"))) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid card version")
+		return
+	}
+	err = a.pinnedWidgets.Delete(c.Request.Context(), tenantID, ownerID, c.Param("widgetId"), params.ExpectedUpdatedAt)
 	if a.writePinnedWidgetError(c, "delete pinned widget", err) {
 		return
 	}
@@ -137,6 +149,8 @@ func (a *App) writePinnedWidgetError(c *gin.Context, action string, err error) b
 		return false
 	}
 	switch {
+	case errors.Is(err, pinnedwidget.ErrConflict):
+		a.writeError(c, http.StatusConflict, "PINNED_WIDGET_CONFLICT", "Card or outline changed. Reload before trying again.")
 	case errors.Is(err, pinnedwidget.ErrInvalidInput):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
 	case errors.Is(err, pinnedwidget.ErrPayloadTooLarge):
@@ -166,7 +180,7 @@ func fromPublicPinnedWidgetSummary(src *httpapi.PinnedWidgetSummary) *pinnedwidg
 	if src == nil {
 		return nil
 	}
-	out := &pinnedwidget.Summary{}
+	out := &pinnedwidget.Summary{Briefing: fromPublicBriefing(src.Briefing)}
 	if src.Headline != nil {
 		out.Headline = *src.Headline
 	}
@@ -193,6 +207,9 @@ func fromPublicPinnedWidgetSummary(src *httpapi.PinnedWidgetSummary) *pinnedwidg
 
 func toPublicPinnedWidget(w pinnedwidget.Widget) httpapi.PinnedWidget {
 	var summary httpapi.PinnedWidgetSummary
+	if b := w.Summary.Briefing; b != nil {
+		summary.Briefing = &httpapi.CommuteBriefing{Days: b.Days, Seconds: b.Seconds, RoomIds: b.RoomIDs}
+	}
 	if w.Summary.Headline != "" {
 		headline := w.Summary.Headline
 		summary.Headline = &headline

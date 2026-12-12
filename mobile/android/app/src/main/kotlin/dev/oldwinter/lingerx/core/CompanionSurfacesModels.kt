@@ -277,7 +277,22 @@ data class PinnedWidgetMetricDto(
 }
 
 @Serializable
+data class CommuteSettings(
+    val days: Int,
+    val seconds: Int,
+    @SerialName("room_ids") val roomIds: List<String>,
+)
+
+@Serializable
+data class CommuteOutline(
+    val outline: List<String>,
+    @SerialName("outline_id") val outlineId: String,
+    @SerialName("audio_base64") val audio: String? = null,
+)
+
+@Serializable
 data class PinnedWidgetSummaryDto(
+    val briefing: CommuteSettings? = null,
     @SerialName("headline") val headline: String = "",
     @SerialName("metrics") val metrics: List<PinnedWidgetMetricDto> = emptyList(),
     @SerialName("updated_label") val updatedLabel: String = "",

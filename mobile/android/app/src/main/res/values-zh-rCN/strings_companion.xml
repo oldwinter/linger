@@ -146,4 +146,18 @@
     <string name="companion_pinned_err_delete">无法删除置顶卡片。</string>
     <string name="companion_pinned_no_summary">点击编辑指标摘要或前往关联房间。</string>
     <string name="companion_pinned_remove_metric_a11y">删除指标</string>
+    <string name="commute_title">通勤简报</string>
+    <string name="commute_action">撕下消息做通勤简报</string>
+    <string name="commute_unsupported">请写明范围和时长，例如过去 7 天、3 分钟。</string>
+    <string name="commute_summary">过去 %1$d 天 · %2$d 秒</string>
+    <string name="commute_days">过去 %1$d 天</string>
+    <string name="commute_seconds">目标时长 · %1$d 秒</string>
+    <string name="commute_short">45 秒</string>
+    <string name="commute_long">3 分钟</string>
+    <string name="commute_sources">来源房间 · 选择 1–8 个</string>
+    <string name="commute_offline">无法验证访问权限，请重新连接或检查卡片是否已移除。</string>
+    <string name="commute_conflict">另一台设备已修改卡片，请重新加载后再保存。</string>
+    <string name="commute_empty">暂无其他消息，请扩大范围或选择其他房间。</string>
+    <string name="commute_generate">生成并播放</string>
+    <string name="commute_voice_error">请检查本地朗读和访问权限，然后重试。</string>
 </resources>

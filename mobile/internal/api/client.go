@@ -707,6 +707,10 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody any, o
 
 // DoJSONWithHeaders sends a JSON HTTP request with custom headers (such as Idempotency-Key).
 func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, reqBody any, headers map[string]string, out any) error {
+	return c.doJSON(ctx, c.http, method, path, reqBody, headers, out)
+}
+
+func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path string, reqBody any, headers map[string]string, out any) error {
 	var bodyReader io.Reader
 	mergedHeaders := make(map[string]string, len(headers)+1)
 	for k, v := range headers {
@@ -731,7 +735,7 @@ func (c *Client) DoJSONWithHeaders(ctx context.Context, method, path string, req
 	}
 
 	start := time.Now()
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	rtt := time.Since(start)
 	if err != nil {
 		return err

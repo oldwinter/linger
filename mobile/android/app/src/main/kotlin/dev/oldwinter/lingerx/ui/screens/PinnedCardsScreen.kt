@@ -121,8 +121,10 @@ fun PinnedCardsScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (!state.loaded && !state.loading) {
-            controller.loadPinnedCards(refresh = true)
+        controller.loadPinnedCards(refresh = true)
+        while (true) {
+            kotlinx.coroutines.delay(5000)
+            controller.loadPinnedCards(refresh = true, quiet = true)
         }
     }
 
@@ -410,7 +412,23 @@ fun PinnedCardsScreen(
         }
 
         is PinnedCardSheet.Edit -> {
-            PinnedCardEditorSheet(
+            if (sheet.card.summary.briefing != null) {
+                val latest = state.items.find { it.id == sheet.card.id }
+                CommuteSheet(
+                    controller = controller,
+                    card = sheet.card,
+                    rooms = selectableRooms,
+                    latest = latest,
+                    saving = state.mutating,
+                    error = state.error,
+                    dismiss = { activeSheet = null },
+                    reload = {
+                        if (latest != null) activeSheet = PinnedCardSheet.Edit(latest)
+                        controller.loadPinnedCards()
+                    },
+                    remove = { activeSheet = PinnedCardSheet.ConfirmDelete(sheet.card) },
+                )
+            } else PinnedCardEditorSheet(
                 existing = sheet.card,
                 availableRooms = selectableRooms,
                 desktopCount = state.desktopPinnedCount,
@@ -453,7 +471,7 @@ fun PinnedCardsScreen(
                 loading = state.mutating,
                 onDismiss = { activeSheet = null },
                 onConfirm = {
-                    controller.deletePinnedCard(sheet.card.id) { ok ->
+                    controller.deletePinnedCard(sheet.card.id, sheet.card.updatedAt.takeIf { sheet.card.summary.briefing != null }) { ok ->
                         if (ok) activeSheet = null
                     }
                 },
@@ -516,7 +534,9 @@ private fun PinnedWidgetCardView(
         }
 
         // Summary headline or plain fallback
-        val subtitle = card.summary.headline.ifBlank {
+        val subtitle = card.summary.briefing?.let {
+            stringResource(R.string.commute_summary, it.days, it.seconds)
+        } ?: card.summary.headline.ifBlank {
             if (card.summary.metrics.isEmpty()) {
                 card.plainFallback.ifBlank { stringResource(R.string.companion_pinned_no_summary) }
             } else {

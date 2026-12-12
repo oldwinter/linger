@@ -54,6 +54,8 @@ import {
   type PinnedWidgetSizePreset,
   type PinnedWidgetSummaryMetric,
 } from "./pinned-widgets-api";
+import { openTearOff } from "./tear-off";
+import { tearOffMessages } from "./tear-off.messages";
 import { pinnedWidgetsMessages as m } from "./pinned-widgets.messages";
 
 const SIZE_PRESETS: readonly PinnedWidgetSizePreset[] = [
@@ -141,7 +143,10 @@ export function PinnedWidgetsPage() {
   const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const desktopState = useDesktopPinnedCardsState();
-  const wallQuery = useQuery(pinnedWidgetsQueryOptions(client, tenantId));
+  const wallQuery = useQuery({
+    ...pinnedWidgetsQueryOptions(client, tenantId),
+    refetchInterval: 5000,
+  });
 
   const [closingAll, setClosingAll] = useState(false);
   const [banner, setBanner] = useState<{
@@ -333,19 +338,44 @@ export function PinnedWidgetsPage() {
           className="grid grid-cols-1 gap-4 lg:grid-cols-2"
           data-testid="pinned-widgets-grid"
         >
-          {items.map((widget) => (
-            <PinnedWidgetCardTile
-              allDesktopWindows={desktopState.items}
-              allWidgets={items}
-              desktopAvailable={desktopState.available}
-              desktopWindow={desktopState.byWidgetId.get(widget.id)}
-              key={widget.id}
-              locale={locale}
-              onNotify={notify}
-              tenantId={tenantId}
-              widget={widget}
-            />
-          ))}
+          {items.map((widget) =>
+            widget.summary_json.briefing ? (
+              <article
+                key={widget.id}
+                className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-card p-5"
+              >
+                <h2 className="max-w-full font-semibold wrap-anywhere">
+                  {widget.title}
+                </h2>
+                <p className="text-sm text-muted-foreground">
+                  {t(tearOffMessages.days, {
+                    days: widget.summary_json.briefing.days,
+                  })}{" "}
+                  ·{" "}
+                  {t(tearOffMessages.seconds, {
+                    seconds: widget.summary_json.briefing.seconds,
+                  })}
+                </p>
+                <Button
+                  onClick={() => openTearOff({ tenantId, widgetId: widget.id })}
+                >
+                  {t(tearOffMessages.open)}
+                </Button>
+              </article>
+            ) : (
+              <PinnedWidgetCardTile
+                allDesktopWindows={desktopState.items}
+                allWidgets={items}
+                desktopAvailable={desktopState.available}
+                desktopWindow={desktopState.byWidgetId.get(widget.id)}
+                key={widget.id}
+                locale={locale}
+                onNotify={notify}
+                tenantId={tenantId}
+                widget={widget}
+              />
+            ),
+          )}
         </div>
       )}
     </LibrarySubpageShell>

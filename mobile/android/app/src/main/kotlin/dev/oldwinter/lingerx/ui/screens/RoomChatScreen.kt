@@ -216,6 +216,7 @@ fun RoomChatScreen(
     onOpenRunWatch: (runId: String) -> Unit = {},
     returnKeySends: Boolean = false,
     chatActions: ChatActionsController? = null,
+    onTearOff: ((String, String, dev.oldwinter.lingerx.core.CommuteSettings) -> Unit)? = null,
     rooms: List<RoomListItemDto> = emptyList(),
     currentActorId: String = "",
     parentRoomId: String? = null,
@@ -1071,6 +1072,8 @@ fun RoomChatScreen(
 
     actionTargetMessage?.let { target ->
         val pinned = chatActionsState.isPinned(detail.roomId, target.id)
+        val briefingTitle = stringResource(R.string.commute_title)
+        val unsupported = stringResource(R.string.commute_unsupported)
         MessageActionsSheet(
             message = target,
             effectiveReactions = chatActionsState.effectiveReactions(target),
@@ -1096,6 +1099,14 @@ fun RoomChatScreen(
                     } else {
                         onShowToast(if (nowPinned) msgPinnedToast else msgUnpinnedToast, null, null)
                     }
+                }
+            },
+            onTearOff = onTearOff?.let { open ->
+                {
+                    actionTargetMessage = null
+                    val settings = readCommuteSettings(target.rawMessage, detail.roomId)
+                    if (settings == null) onShowToast(unsupported, null, null)
+                    else open(target.id, briefingTitle, settings)
                 }
             },
             onForward = {

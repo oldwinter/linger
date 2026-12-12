@@ -46,6 +46,7 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v0/tenants/tenant_1/pinned-widgets"},
 		{"POST", "/v0/tenants/tenant_1/pinned-widgets"},
 		{"PATCH", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
+		{"POST", "/v0/tenants/tenant_1/pinned-widgets/pw_1/briefing"},
 		{"DELETE", "/v0/tenants/tenant_1/pinned-widgets/pw_1"},
 		// Stateless 3-turn Agent package blind-box trial (export/import remain blocked).
 		{"POST", "/v0/tenants/tenant_1/agents/package-preview-chat"},

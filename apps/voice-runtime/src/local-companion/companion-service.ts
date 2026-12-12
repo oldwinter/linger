@@ -30,6 +30,7 @@ import {
   VoiceCompanionError,
 } from "./loopback.js";
 import {
+  DJ_EVENT_KINDS,
   composeBotFmDjDropText,
   detectTextLocale,
   type BotFmDjEventKind,
@@ -262,18 +263,6 @@ const transcribeAudioBodySchema = z.object({
   mime_type: z.string().trim().min(1).max(128).optional(),
 });
 
-const DJ_EVENT_KINDS: readonly [BotFmDjEventKind, ...BotFmDjEventKind[]] = [
-  "idle",
-  "working",
-  "look_around",
-  "needs_you",
-  "error",
-  "waiting_quota",
-  "done",
-  "milestone",
-  "briefing_ack",
-];
-
 const djSpeakBodySchema = z.object({
   event_kind: z.enum(DJ_EVENT_KINDS),
   actor_name: z.string().trim().min(1).max(120).optional(),
@@ -285,6 +274,7 @@ const djSpeakBodySchema = z.object({
 const DJ_COOLDOWN_BYPASS_KINDS: ReadonlySet<BotFmDjEventKind> = new Set([
   "needs_you",
   "briefing_ack",
+  "briefing_excerpt",
 ]);
 
 function parseSingleByteRange(
@@ -902,6 +892,7 @@ export class VoiceCompanionService {
       locale: input.locale,
       roomName: input.roomName,
     });
+    if (!text) return { text, skipped_reason: "empty_excerpt" };
     const locale = detectTextLocale(text, input.locale);
     const nowMs = this.#now().getTime();
     const bypassCooldown = DJ_COOLDOWN_BYPASS_KINDS.has(input.eventKind);

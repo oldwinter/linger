@@ -37,6 +37,7 @@ import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import type { LanguageModule } from "./language.js";
 import type { Module, ModuleContext } from "./modules.js";
+import { floatingWindow } from "./floating-window.js";
 import { PreviewViews } from "./preview-views.js";
 import {
   currentShellColors,
@@ -64,7 +65,6 @@ import {
   windowLoadDecision,
   isVoiceIslandFrameName,
   isVoiceIslandInsetFrameName,
-  voiceWindowRequest,
 } from "./navigation.js";
 import {
   type VoiceWindowKind,
@@ -72,7 +72,6 @@ import {
   voiceIslandInset,
   voiceIslandMinSize,
   voiceIslandSupported,
-  voiceWindowOptions,
   acceptVoiceWindow,
   voiceWindowPosition,
 } from "./voice-window.js";
@@ -439,6 +438,7 @@ export class WindowManagerModule implements Module {
   #updatingPageLoaded = false;
   #offlineActionToken: string | undefined;
   // Tracks the active floating voice window, when there is one.
+  #closeBriefing?: () => void;
   #voiceWindow:
     | {
         readonly child: BrowserWindow;
@@ -1474,8 +1474,7 @@ export class WindowManagerModule implements Module {
         event.preventDefault();
       }
     });
-    // The one window the page may open: the floating voice window, which it
-    // fills itself so the call stays in this page.
+    // The trusted page fills blank voice and briefing windows itself.
     contents.setWindowOpenHandler((details) => {
       if (
         isSandboxedFragmentFrame({
@@ -1487,34 +1486,13 @@ export class WindowManagerModule implements Module {
       ) {
         return { action: "deny" };
       }
-      if (voiceWindowRequest(details, this.#serverUrl(), contents.getURL())) {
-        const kind: VoiceWindowKind =
-          isVoiceIslandFrameName(details.frameName) &&
-          voiceIslandSupported(process.platform)
-            ? "island"
-            : "recording";
-        // Only apply the transparent shadow inset when the page explicitly
-        // negotiated it via the `-inset` target prefix; older Web builds that
-        // open the legacy `-island` target keep tight 360x48 geometry.
-        const inset =
-          kind === "island" && isVoiceIslandInsetFrameName(details.frameName)
-            ? voiceIslandInset(process.platform)
-            : 0;
-        const main = this.#window;
-        const workArea =
-          main && !main.isDestroyed()
-            ? screen.getDisplayMatching(main.getBounds()).workArea
-            : undefined;
-        return {
-          action: "allow",
-          overrideBrowserWindowOptions: {
-            ...(kind === "recording"
-              ? { backgroundColor: currentShellColors().canvas }
-              : {}),
-            ...voiceWindowOptions(process.platform, kind, inset, workArea),
-          },
-        };
-      }
+      const floating = floatingWindow(
+        details,
+        this.#serverUrl(),
+        contents.getURL(),
+        this.#window,
+      );
+      if (floating) return floating;
       if (navigationDecision(details.url, this.#serverUrl()) !== "deny")
         this.#openExternal(details.url);
       return { action: "deny" };
@@ -1522,6 +1500,15 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      if (frameName === "linger-commute-card") {
+        this.#closeBriefing = acceptVoiceWindow(
+          child,
+          contents,
+          this.#closeBriefing,
+          process.platform,
+        );
+        return;
+      }
       const kind: VoiceWindowKind =
         isVoiceIslandFrameName(frameName) &&
         voiceIslandSupported(process.platform)

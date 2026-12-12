@@ -111,6 +111,13 @@ tenantPinnedWidget:
   delete:
     tags: [Pinned Widgets]
     operationId: deletePinnedWidget
+    parameters:
+      - name: expected_updated_at
+        in: query
+        description: Required for a commute briefing card.
+        schema:
+          type: string
+          format: date-time
     summary: Remove a pinned live card owned by the signed-in Human.
     responses:
       "204":
@@ -119,3 +126,49 @@ tenantPinnedWidget:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+tenantPinnedBriefing:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: widgetId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Pinned Widgets]
+    operationId: renderPinnedBriefing
+    summary: Preview a private Room outline or explicitly synthesize one confirmed chapter.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedBriefingRequest"
+    responses:
+      "200":
+        description: Current outline and optional local speech. Never cached.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/pinned-widgets.yaml#/components/schemas/PinnedBriefingResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        description: Local speech synthesis is unavailable.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/common.yaml#/components/schemas/ErrorResponse"

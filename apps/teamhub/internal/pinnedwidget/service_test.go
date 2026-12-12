@@ -216,7 +216,7 @@ func TestCreateListUpdateDeleteAndOwnerIsolation(t *testing.T) {
 	if _, err := svc.Update(ctx, "ten_2", "actor_a", created.ID, UpdateInput{Title: &newTitle}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross-tenant Update err = %v, want ErrNotFound", err)
 	}
-	if err := svc.Delete(ctx, "ten_1", "actor_b", created.ID); !errors.Is(err, ErrNotFound) {
+	if err := svc.Delete(ctx, "ten_1", "actor_b", created.ID, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross-owner Delete err = %v, want ErrNotFound", err)
 	}
 
@@ -251,10 +251,10 @@ func TestCreateListUpdateDeleteAndOwnerIsolation(t *testing.T) {
 		t.Fatalf("unexpected updated widget: %+v", updated)
 	}
 
-	if err := svc.Delete(ctx, "ten_1", "actor_a", created.ID); err != nil {
+	if err := svc.Delete(ctx, "ten_1", "actor_a", created.ID, nil); err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
-	if err := svc.Delete(ctx, "ten_1", "actor_a", created.ID); !errors.Is(err, ErrNotFound) {
+	if err := svc.Delete(ctx, "ten_1", "actor_a", created.ID, nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second Delete err = %v, want ErrNotFound", err)
 	}
 }

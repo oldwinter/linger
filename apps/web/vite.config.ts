@@ -356,6 +356,31 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       react(),
       {
+        name: "commute-editor-url",
+        apply: "build",
+        transformIndexHtml(_html, { bundle }) {
+          // The floating editor owns its retries. Point it at this build's
+          // exact chunk without preloading it or guessing a content hash.
+          const editor = Object.values(bundle ?? {}).find(
+            (chunk) =>
+              chunk.type === "chunk" &&
+              chunk.facadeModuleId?.endsWith(
+                "/pinned-widgets/tear-off-card.tsx",
+              ),
+          );
+          if (!editor) return;
+          return [
+            {
+              tag: "meta",
+              attrs: {
+                name: "linger-commute-editor",
+                content: editor.fileName,
+              },
+            },
+          ];
+        },
+      },
+      {
         buildStart() {
           roomChatReachability.reset();
         },

@@ -319,7 +319,7 @@ func (r *Runtime) Dispatch(actionJSON []byte) ([]byte, error) {
 		return r.encodeActionErr(req.ID, "INVALID_ACTION", err.Error()), err
 	}
 
-	ctx, cancel := context.WithTimeout(r.baseCtx, defaultDispatchTimeout)
+	ctx, cancel := context.WithTimeout(r.baseCtx, dispatchTimeout(req.Type))
 	defer cancel()
 
 	data, code, err := r.dispatchAction(ctx, req.Type, req.Payload)
