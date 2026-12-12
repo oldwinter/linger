@@ -77,6 +77,10 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
+import dev.oldwinter.lingerx.core.ContextGaugeMapper
+import dev.oldwinter.lingerx.core.ContextGaugePresentation
+import dev.oldwinter.lingerx.core.CoreBridge
+import dev.oldwinter.lingerx.core.CoreBridgeJson
 import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
@@ -89,16 +93,20 @@ import dev.oldwinter.lingerx.core.MessageAttachmentDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
+import dev.oldwinter.lingerx.core.RoomAgentContextTelemetryDto
+import dev.oldwinter.lingerx.core.RoomContextTelemetryResponseDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
 import dev.oldwinter.lingerx.core.SkillManifestDto
 import dev.oldwinter.lingerx.core.SkillPickerLogic
+import dev.oldwinter.lingerx.core.TelemetryPreviewFixtures
 import dev.oldwinter.lingerx.core.isComposerSendEnabled
 import dev.oldwinter.lingerx.core.parseJurySlashTopic
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
+import dev.oldwinter.lingerx.ui.components.ContextRingComposerPill
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
 import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
@@ -108,6 +116,7 @@ import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
+import dev.oldwinter.lingerx.ui.components.RoomContextBreakdownContent
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAvatars
@@ -121,6 +130,7 @@ import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
+import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
@@ -130,8 +140,13 @@ import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.put
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -245,6 +260,8 @@ fun RoomChatScreen(
     var forwardTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
     var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
     var showJurySheet by remember { mutableStateOf(false) }
+    var contextTelemetryItems by remember(detail.roomId) { mutableStateOf<List<RoomAgentContextTelemetryDto>>(emptyList()) }
+    var showContextSheet by remember(detail.roomId) { mutableStateOf(false) }
     val mailController = remember(nativeCoreActive) { MailCanvasController(coroutineScope, runCoreGateway(nativeCoreActive)) }
     val mailUi by mailController.state.collectAsState()
     val juryController = remember(nativeCoreActive) { JuryRunnerController(coroutineScope, runCoreGateway(nativeCoreActive)) }
@@ -258,6 +275,45 @@ fun RoomChatScreen(
     val justNowLabel = stringResource(R.string.common_just_now)
     val copiedToast = stringResource(R.string.common_copied)
     val longPressHint = stringResource(R.string.chat_actions_long_press_hint)
+
+    val activeRunSignature = remember(detail.runStatuses) {
+        detail.runStatuses.joinToString("|") { "${it.runId}:${it.status}:${it.eventOrdinal}" }
+    }
+    LaunchedEffect(detail.roomId, detail.room?.sideChatOfRoomId, detail.messages.size, activeRunSignature, nativeCoreActive) {
+        if (detail.roomId.isBlank()) {
+            contextTelemetryItems = emptyList()
+            return@LaunchedEffect
+        }
+        if (!nativeCoreActive) {
+            contextTelemetryItems = TelemetryPreviewFixtures.roomContextItems()
+            return@LaunchedEffect
+        }
+        val parentSideChatRoomId = detail.room?.sideChatOfRoomId?.trim().orEmpty()
+        val payload = buildJsonObject {
+            if (parentSideChatRoomId.isNotEmpty()) {
+                put("room_id", parentSideChatRoomId)
+                put("side_chat_id", detail.roomId)
+            } else {
+                put("room_id", detail.roomId)
+            }
+        }
+        val fetched = withContext(Dispatchers.IO) {
+            val resp = CoreBridge.dispatch("rooms.contextTelemetry", payload)
+            if (resp.ok && resp.data != null) {
+                runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<RoomContextTelemetryResponseDto>(resp.data)
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (fetched != null) {
+            contextTelemetryItems = if (fetched.supported) fetched.items else emptyList()
+        }
+    }
+    val composerContextGauge = remember(contextTelemetryItems) {
+        ContextGaugeMapper.selectPrimaryAgent(contextTelemetryItems)?.let { ContextGaugeMapper.fromAgent(it) }
+    }
     val approvedToast = stringResource(R.string.chat_approval_approved_toast)
     val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
     val pinnedToast = stringResource(R.string.rooms_pinned_toast)
@@ -911,6 +967,8 @@ fun RoomChatScreen(
                     onOpenAttach = { showAttachSheet = true },
                     onStartVoice = onStartVoice,
                     onSend = { sendCurrentDraft() },
+                    contextGauge = composerContextGauge,
+                    onOpenContextSheet = { showContextSheet = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
@@ -953,6 +1011,27 @@ fun RoomChatScreen(
         ) {
             chatHeaderAndStream(Modifier.weight(1f))
             composerDeck()
+        }
+    }
+
+    if (showContextSheet && contextTelemetryItems.isNotEmpty()) {
+        TownModalSheet(
+            onDismissRequest = { showContextSheet = false },
+            title = stringResource(R.string.telemetry_context_sheet_title),
+            subtitle = room?.name?.takeIf { it.isNotBlank() },
+            scrollable = true,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                RoomContextBreakdownContent(items = contextTelemetryItems)
+                TownSecondaryButton(
+                    label = stringResource(R.string.telemetry_context_open_inspector),
+                    onClick = {
+                        showContextSheet = false
+                        onOpenInspector()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 
@@ -1870,6 +1949,8 @@ private fun DesktopMinimalComposer(
     onStartVoice: () -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    contextGauge: ContextGaugePresentation? = null,
+    onOpenContextSheet: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -1937,6 +2018,13 @@ private fun DesktopMinimalComposer(
             )
 
             Spacer(Modifier.weight(1f))
+
+            if (contextGauge != null && onOpenContextSheet != null) {
+                ContextRingComposerPill(
+                    presentation = contextGauge,
+                    onClick = onOpenContextSheet,
+                )
+            }
 
             // Single dark circular waveform smoothly morphing into solid-ink send arrow when drafting or attached.
             Box(

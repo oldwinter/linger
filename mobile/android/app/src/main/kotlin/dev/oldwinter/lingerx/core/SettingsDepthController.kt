@@ -909,7 +909,9 @@ class SettingsDepthController(
                             reindexing = false,
                             busyModelId = null,
                             error = null,
-                            data = decoded.edge,
+                            data = decoded.edge.copy(
+                        usageSummary = decoded.edge.usageSummary ?: it.edge.data.usageSummary,
+                    ),
                         ),
                     )
                 }
@@ -951,7 +953,9 @@ class SettingsDepthController(
                     reindexing = false,
                     busyModelId = null,
                     error = null,
-                    data = decoded,
+                    data = decoded.copy(
+                        usageSummary = decoded.usageSummary ?: it.edge.data.usageSummary,
+                    ),
                 ),
             )
         }

@@ -130,6 +130,7 @@ type SettingsEdgeDTO struct {
 	ActiveBackendLabel string                      `json:"active_backend_label"`
 	DefaultBridgeURL   string                      `json:"default_bridge_url"`
 	CacheStats         SettingsEdgeCacheSummaryDTO `json:"cache_stats"`
+	UsageSummary       *api.TenantUsageSummary     `json:"usage_summary,omitempty"`
 	Demo               bool                        `json:"demo,omitempty"`
 }
 
@@ -288,7 +289,7 @@ func (r *Runtime) dispatchSettingsDepthAction(
 
 	// 4. Edge AI (On-Device Small Models)
 	case "settings.edge.get":
-		data, code, err := r.handleSettingsEdgeGet()
+		data, code, err := r.handleSettingsEdgeGet(ctx)
 		return data, code, true, err
 	case "settings.edge.setEnabled":
 		data, code, err := r.handleSettingsEdgeSetEnabled(payload)
@@ -1140,11 +1141,18 @@ func (r *Runtime) buildSettingsEdgeDTO() SettingsEdgeDTO {
 	}
 }
 
-func (r *Runtime) handleSettingsEdgeGet() (any, string, error) {
+func (r *Runtime) handleSettingsEdgeGet(ctx context.Context) (any, string, error) {
 	if d := r.demoRef(); d != nil {
 		return settingsDepthDemoFor(d).getEdge(), "", nil
 	}
-	return r.buildSettingsEdgeDTO(), "", nil
+	dto := r.buildSettingsEdgeDTO()
+	if client, tenantID, err := r.requireOpsClient(); err == nil {
+		if summary, uErr := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", ""); uErr == nil {
+			cp := summary
+			dto.UsageSummary = &cp
+		}
+	}
+	return dto, "", nil
 }
 
 func (r *Runtime) handleSettingsEdgeSetEnabled(payload json.RawMessage) (any, string, error) {
@@ -2477,6 +2485,7 @@ func (s *settingsDepthDemoState) edgeDTOLocked() SettingsEdgeDTO {
 		ActiveBackendLabel: edgemodel.BackendDisplayName(st.ActiveBackend),
 		DefaultBridgeURL:   edgemodel.DefaultLocalBridgeURL,
 		CacheStats:         s.edgeCache,
+		UsageSummary:       demoUsageSummary("7d"),
 		Demo:               true,
 	}
 }

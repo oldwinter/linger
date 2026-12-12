@@ -31,9 +31,50 @@ data class RunActivity(
     val isRunning: Boolean get() = outcome.isEmpty()
     val isSucceeded: Boolean get() = outcome == "succeeded" || outcome == "completed"
     val isFailed: Boolean get() = !isRunning && !isSucceeded
+    val isCompactionMilestone: Boolean
+        get() = kind == "compaction" || (kind == "recovery" && title == "context_compaction")
+    val isKvDegradedNotice: Boolean
+        get() = kind == "recovery" && title == "kv_cache_degraded"
 }
 
 enum class RunActivityFilter { ALL, RUNNING, FAILED }
+
+enum class TurnPhaseKind {
+    QUEUE_PREP,
+    FIRST_OUTPUT,
+    DECODE,
+    TOOLS,
+}
+
+data class TurnPhaseBar(
+    val kind: TurnPhaseKind,
+    val granularity: String, // "delta" | "block" | "item" | ""
+    val durationMs: Long,
+    val fraction: Float,
+)
+
+data class TurnTelemetrySummary(
+    val model: String? = null,
+    val provider: String? = null,
+    val granularity: String = "",
+    val inputTokens: Long = 0L,
+    val cacheReadTokens: Long = 0L,
+    val cacheWriteTokens: Long = 0L,
+    val outputTokens: Long = 0L,
+    val reasoningTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val cacheHitPct: Double? = null,
+    val compactionCount: Long = 0L,
+    val requestCount: Int = 0,
+    val toolCount: Int = 0,
+    val toolErrorCount: Int = 0,
+    val toolTotalMs: Long = 0L,
+    val totalDurationMs: Long? = null,
+    val kvHitRatio: Double? = null,
+    val kvDegradedReason: String? = null,
+    val phases: List<TurnPhaseBar> = emptyList(),
+    val tokenBar: NormalizedSegmentedBar = NormalizedSegmentedBar(0.0, emptyList(), emptyList()),
+)
 
 /** Folded view of a run's presentation events (mirrors the legacy run_watch.go fold). */
 data class RunWatchModel(
@@ -47,6 +88,7 @@ data class RunWatchModel(
     val outputText: String = "",
     val unconfirmedCount: Int = 0,
     val isLive: Boolean = true,
+    val turnTelemetry: TurnTelemetrySummary? = null,
 )
 
 object RunPresentationFold {
@@ -63,6 +105,7 @@ object RunPresentationFold {
         val output = StringBuilder()
         var unconfirmed = 0
         var stopped = false
+        var latestUsage: AgentRuntimeUsageUpdatedDto? = null
 
         events.sortedBy { it.ordinal }.forEach { ev ->
             when (ev.type) {
@@ -84,11 +127,30 @@ object RunPresentationFold {
                     if (code.isNotEmpty()) failureCode = code
                     unconfirmed = ev.unconfirmedInputIds.size
                 }
-                "plan_updated" -> {
+                "status.changed" -> {
+                    if (ev.status == "stopped" || ev.outcome.isNotEmpty()) {
+                        stopped = true
+                        statusKey = ev.outcome.ifEmpty { ev.status }.ifEmpty { "stopped" }
+                        statusDetail = ""
+                        val code = ev.failure?.code.orEmpty()
+                        tone = when {
+                            code.isNotEmpty() -> RunTone.DANGER
+                            statusKey == "completed" || statusKey == "succeeded" -> RunTone.SUCCESS
+                            else -> RunTone.WARNING
+                        }
+                        if (code.isNotEmpty()) failureCode = code
+                        unconfirmed = ev.unconfirmedInputIds.size
+                    } else {
+                        statusKey = ev.stage.ifEmpty { ev.status }.ifEmpty { statusKey }
+                        statusDetail = ev.title
+                        tone = RunTone.INFO
+                    }
+                }
+                "plan_updated", "plan.updated" -> {
                     planExplanation = ev.explanation
                     planSteps = ev.steps
                 }
-                "activity_started" -> {
+                "activity_started", "activity.started" -> {
                     val id = ev.activityId.ifEmpty { "ord_${ev.ordinal}" }
                     indexById[id] = activities.size
                     activities += RunActivity(
@@ -98,16 +160,19 @@ object RunPresentationFold {
                         blocks = ev.contentBlocks,
                     )
                 }
-                "activity_updated" -> indexById[ev.activityId]?.let { idx ->
+                "activity_updated", "activity.updated" -> indexById[ev.activityId]?.let { idx ->
                     activities[idx] = activities[idx].copy(detail = ev.detail)
                 }
-                "activity_finished" -> indexById[ev.activityId]?.let { idx ->
+                "activity_finished", "activity.finished" -> indexById[ev.activityId]?.let { idx ->
                     val act = activities[idx]
                     activities[idx] = act.copy(outcome = ev.outcome, blocks = act.blocks + ev.contentBlocks)
                 }
-                "presentation_output_created" -> if (ev.outputText.isNotEmpty()) {
+                "presentation_output_created", "presentation.output_created" -> if (ev.outputText.isNotEmpty()) {
                     if (output.isNotEmpty()) output.append("\n\n")
                     output.append(ev.outputText)
+                }
+                "usage.updated", "usage_updated" -> {
+                    if (ev.usage != null) latestUsage = ev.usage
                 }
             }
         }
@@ -117,6 +182,7 @@ object RunPresentationFold {
             tone = RunTone.DANGER
         }
         val isLive = meta?.isActive ?: !stopped
+        val turnTelemetry = buildTurnTelemetry(latestUsage, meta, activities)
 
         return RunWatchModel(
             statusKey = statusKey,
@@ -129,7 +195,158 @@ object RunPresentationFold {
             outputText = output.toString(),
             unconfirmedCount = unconfirmed,
             isLive = isLive,
+            turnTelemetry = turnTelemetry,
         )
+    }
+
+    private fun buildTurnTelemetry(
+        usageEv: AgentRuntimeUsageUpdatedDto?,
+        meta: RoomRunStatusDto?,
+        activities: List<RunActivity>,
+    ): TurnTelemetrySummary? {
+        val metaUsage = meta?.usage
+        if (usageEv == null && metaUsage == null) return null
+
+        val counts = usageEv?.let { ev ->
+            if (ev.cumulativeUsage.totalTokens > 0L) ev.cumulativeUsage else ev.lastUsage
+        }
+        val input = counts?.input ?: metaUsage?.input ?: 0L
+        val cacheRead = counts?.cacheRead ?: metaUsage?.cacheRead ?: 0L
+        val cacheWrite = counts?.cacheWrite ?: metaUsage?.cacheWrite ?: 0L
+        val output = counts?.output ?: metaUsage?.output ?: 0L
+        val reasoning = counts?.reasoning ?: metaUsage?.reasoning ?: 0L
+        val totalTokens = (input + cacheRead + cacheWrite + output + reasoning)
+            .takeIf { it > 0L }
+            ?: (metaUsage?.totalTokens ?: 0L)
+
+        val promptDenom = input + cacheRead
+        val cacheHitPct = if (promptDenom > 0L) (cacheRead.toDouble() / promptDenom.toDouble()) * 100.0 else null
+        val compactionFromActivities = activities.count { it.isCompactionMilestone }.toLong()
+        val compactionCount = maxOf(metaUsage?.compactionCount ?: 0L, compactionFromActivities)
+
+        val granularity = usageEv?.granularity?.takeIf { it.isNotBlank() }
+            ?: usageEv?.steps?.lastOrNull { it.granularity.isNotBlank() }?.granularity
+            ?: ""
+
+        // Compute honest phase latency waterfall from structured unix timestamps (no fabricated spans).
+        val firstStepStartMs = usageEv?.steps?.minOfOrNull { it.startedAtUnixMs }?.takeIf { it > 0L }
+            ?: usageEv?.startedAtUnixMs?.takeIf { it > 0L }
+        val lastStepEndMs = usageEv?.steps?.maxOfOrNull { it.respondedAtUnixMs }?.takeIf { it > 0L }
+            ?: usageEv?.respondedAtUnixMs?.takeIf { it > 0L }
+        val runCreatedMs = parseIsoEpochMs(meta?.createdAt)
+        val runFinishedMs = parseIsoEpochMs(meta?.finishedAt) ?: parseIsoEpochMs(meta?.updatedAt)
+
+        val queueMs = if (runCreatedMs != null && firstStepStartMs != null && firstStepStartMs > runCreatedMs) {
+            firstStepStartMs - runCreatedMs
+        } else {
+            0L
+        }
+        var firstOutputTotalMs = 0L
+        var decodeTotalMs = 0L
+        val steps = usageEv?.steps.orEmpty()
+        if (steps.isNotEmpty()) {
+            steps.forEach { step ->
+                val start = step.startedAtUnixMs
+                val end = step.respondedAtUnixMs
+                val first = step.firstItemAtUnixMs
+                if (start > 0L && end >= start) {
+                    if (first != null && first in start..end) {
+                        firstOutputTotalMs += (first - start)
+                        decodeTotalMs += (end - first)
+                    } else {
+                        decodeTotalMs += (end - start)
+                    }
+                }
+            }
+        } else if (usageEv != null) {
+            val start = usageEv.startedAtUnixMs ?: 0L
+            val end = usageEv.respondedAtUnixMs ?: 0L
+            val first = usageEv.firstItemAtUnixMs
+            if (start > 0L && end >= start) {
+                if (first != null && first in start..end) {
+                    firstOutputTotalMs = first - start
+                    decodeTotalMs = end - first
+                } else {
+                    decodeTotalMs = end - start
+                }
+            }
+        }
+
+        val toolTotalMs = (usageEv?.toolTotalMs ?: 0L).coerceAtLeast(0L)
+        val rawTotalMs = when {
+            runCreatedMs != null && lastStepEndMs != null && lastStepEndMs >= runCreatedMs ->
+                lastStepEndMs - runCreatedMs
+            firstStepStartMs != null && lastStepEndMs != null && lastStepEndMs >= firstStepStartMs ->
+                lastStepEndMs - firstStepStartMs
+            runCreatedMs != null && runFinishedMs != null && runFinishedMs >= runCreatedMs && meta?.isActive == false ->
+                runFinishedMs - runCreatedMs
+            else -> {
+                val sum = queueMs + firstOutputTotalMs + decodeTotalMs + toolTotalMs
+                if (sum > 0L) sum else null
+            }
+        }
+
+        val phaseDenom = maxOf(1L, queueMs + firstOutputTotalMs + decodeTotalMs + toolTotalMs)
+        val phases = buildList {
+            if (queueMs > 0L) {
+                add(TurnPhaseBar(TurnPhaseKind.QUEUE_PREP, granularity, queueMs, (queueMs.toFloat() / phaseDenom).coerceIn(0f, 1f)))
+            }
+            if (firstOutputTotalMs > 0L) {
+                add(TurnPhaseBar(TurnPhaseKind.FIRST_OUTPUT, granularity, firstOutputTotalMs, (firstOutputTotalMs.toFloat() / phaseDenom).coerceIn(0f, 1f)))
+            }
+            if (decodeTotalMs > 0L) {
+                add(TurnPhaseBar(TurnPhaseKind.DECODE, granularity, decodeTotalMs, (decodeTotalMs.toFloat() / phaseDenom).coerceIn(0f, 1f)))
+            }
+            if (toolTotalMs > 0L) {
+                add(TurnPhaseBar(TurnPhaseKind.TOOLS, granularity, toolTotalMs, (toolTotalMs.toFloat() / phaseDenom).coerceIn(0f, 1f)))
+            }
+        }
+
+        val tokenBar = SegmentedBarMath.normalize(
+            segments = listOf(
+                SegmentedBarSegmentData("cache_read", cacheRead.toDouble(), TelemetryColorKey.OK),
+                SegmentedBarSegmentData("uncached", input.toDouble(), TelemetryColorKey.KV),
+                SegmentedBarSegmentData("cache_write", cacheWrite.toDouble(), TelemetryColorKey.WEIGHTS),
+                SegmentedBarSegmentData("output", (output + reasoning).toDouble(), TelemetryColorKey.COMPUTE),
+            ),
+            total = totalTokens.toDouble(),
+        )
+
+        val fallbackToolCount = activities.count { it.kind == "tool" || it.kind == "command" }
+        val toolCount = maxOf(usageEv?.toolCount ?: 0, fallbackToolCount)
+        val toolErrorCount = usageEv?.toolErrorCount ?: 0
+
+        return TurnTelemetrySummary(
+            model = usageEv?.model?.takeIf { it.isNotBlank() } ?: metaUsage?.model?.takeIf { it.isNotBlank() },
+            provider = metaUsage?.provider?.takeIf { it.isNotBlank() },
+            granularity = granularity,
+            inputTokens = input,
+            cacheReadTokens = cacheRead,
+            cacheWriteTokens = cacheWrite,
+            outputTokens = output,
+            reasoningTokens = reasoning,
+            totalTokens = totalTokens,
+            cacheHitPct = cacheHitPct,
+            compactionCount = compactionCount,
+            requestCount = usageEv?.requestCount ?: 0,
+            toolCount = toolCount,
+            toolErrorCount = toolErrorCount,
+            toolTotalMs = toolTotalMs,
+            totalDurationMs = rawTotalMs,
+            kvHitRatio = usageEv?.kvHitRatio ?: usageEv?.cumulativeKvHitRatio,
+            kvDegradedReason = usageEv?.kvDegradedReason?.takeIf { it.isNotBlank() },
+            phases = phases,
+            tokenBar = tokenBar,
+        )
+    }
+
+    private fun parseIsoEpochMs(raw: String?): Long? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val inst = runCatching { OffsetDateTime.parse(trimmed).toInstant() }
+            .getOrElse { runCatching { Instant.parse(trimmed) }.getOrNull() }
+            ?: return null
+        return inst.toEpochMilli().takeIf { it > 0L }
     }
 
     fun filter(activities: List<RunActivity>, filter: RunActivityFilter): List<RunActivity> = when (filter) {

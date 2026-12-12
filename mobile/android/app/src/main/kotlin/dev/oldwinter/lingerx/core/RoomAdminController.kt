@@ -774,6 +774,10 @@ class RoomAdminController(
             documents = docs,
             teamMd = teamMd,
             shares = emptyList(),
+            contextTelemetry = RoomContextTelemetryListDto(
+                roomId = roomId,
+                items = TelemetryPreviewFixtures.roomContextItems(),
+            ),
             actorAvatars = st.libraryScope.actorAvatars + st.roomsScope.actorAvatars,
         )
     }

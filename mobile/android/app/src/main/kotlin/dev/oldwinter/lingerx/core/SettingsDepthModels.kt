@@ -440,6 +440,7 @@ data class SettingsEdgeResponseDto(
     @SerialName("active_backend_label") val activeBackendLabel: String = "Built-in",
     @SerialName("default_bridge_url") val defaultBridgeUrl: String = "http://127.0.0.1:11435",
     @SerialName("cache_stats") val cacheStats: EdgeCacheSummaryDto = EdgeCacheSummaryDto(),
+    @SerialName("usage_summary") val usageSummary: TenantUsageSummaryDto? = null,
     val demo: Boolean = false,
 )
 

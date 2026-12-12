@@ -78,16 +78,18 @@ type OpsComputeErrorsDTO struct {
 
 // OpsComputeSnapshotDTO is returned by ops.compute.refresh.
 type OpsComputeSnapshotDTO struct {
-	Computers          []api.LocalComputer  `json:"computers"`
-	SelectedComputerID string               `json:"selected_computer_id,omitempty"`
-	LocalModels        *api.LocalModelsView `json:"local_models,omitempty"`
-	ModelSource        *api.ModelSourceView `json:"model_source,omitempty"`
-	CompanionStatus    *api.CompanionStatus `json:"companion_status,omitempty"`
-	CompanionHealth    *api.CompanionHealth `json:"companion_health,omitempty"`
-	RTTMs              int                  `json:"rtt_ms"`
-	Errors             OpsComputeErrorsDTO  `json:"errors,omitempty"`
-	Offline            bool                 `json:"offline,omitempty"`
-	Demo               bool                 `json:"demo,omitempty"`
+	Computers          []api.LocalComputer      `json:"computers"`
+	SelectedComputerID string                   `json:"selected_computer_id,omitempty"`
+	LocalModels        *api.LocalModelsView     `json:"local_models,omitempty"`
+	ModelSource        *api.ModelSourceView     `json:"model_source,omitempty"`
+	SystemTelemetry    *api.SystemTelemetryView `json:"system_telemetry,omitempty"`
+	UsageSummary       *api.TenantUsageSummary  `json:"usage_summary,omitempty"`
+	CompanionStatus    *api.CompanionStatus     `json:"companion_status,omitempty"`
+	CompanionHealth    *api.CompanionHealth     `json:"companion_health,omitempty"`
+	RTTMs              int                      `json:"rtt_ms"`
+	Errors             OpsComputeErrorsDTO      `json:"errors,omitempty"`
+	Offline            bool                     `json:"offline,omitempty"`
+	Demo               bool                     `json:"demo,omitempty"`
 }
 
 // OpsPermissionsDTO is returned by ops.computer.permissions.{get,act}.
@@ -176,10 +178,11 @@ type OpsByokTestDTO struct {
 
 // OpsByokModelsDTO is returned by ops.modelSource.byokModels.
 type OpsByokModelsDTO struct {
-	ComputerID string          `json:"computer_id"`
-	Models     []api.ByokModel `json:"models"`
-	URL        string          `json:"url,omitempty"`
-	Demo       bool            `json:"demo,omitempty"`
+	ComputerID      string          `json:"computer_id"`
+	Models          []api.ByokModel `json:"models"`
+	URL             string          `json:"url,omitempty"`
+	DetectedBackend *string         `json:"detected_backend,omitempty"`
+	Demo            bool            `json:"demo,omitempty"`
 }
 
 // --- Dispatch Router ---
@@ -762,15 +765,16 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 
 	tenantID := snap.TenantID
 	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		computers  []api.LocalComputer
-		compStatus *api.CompanionStatus
-		compHealth *api.CompanionHealth
-		errs       OpsComputeErrorsDTO
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		computers    []api.LocalComputer
+		compStatus   *api.CompanionStatus
+		compHealth   *api.CompanionHealth
+		usageSummary *api.TenantUsageSummary
+		errs         OpsComputeErrorsDTO
 	)
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		items, err := client.ListLocalComputers(ctx, tenantID)
@@ -813,16 +817,29 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		cp := h
 		compHealth = &cp
 	}()
+	go func() {
+		defer wg.Done()
+		u, err := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", "")
+		if err != nil {
+			// Best-effort: older servers or restricted gateway proxies omit usage-summary.
+			return
+		}
+		cp := u
+		mu.Lock()
+		usageSummary = &cp
+		mu.Unlock()
+	}()
 	wg.Wait()
 
 	selectedID := resolveSelectedComputerID(requestedID, computers, snap.LocalModels)
 	var (
-		localModels *api.LocalModelsView
-		modelSource *api.ModelSourceView
+		localModels     *api.LocalModelsView
+		modelSource     *api.ModelSourceView
+		systemTelemetry *api.SystemTelemetryView
 	)
 
 	if selectedID != "" {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			lm, err := client.GetLocalComputerModels(ctx, tenantID, selectedID)
@@ -853,6 +870,18 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 			cp := ms
 			modelSource = &cp
 		}()
+		go func() {
+			defer wg.Done()
+			st, err := client.GetLocalComputerSystemTelemetry(ctx, tenantID, selectedID)
+			if err != nil {
+				// Best-effort: older servers or unsupported platforms omit system-telemetry.
+				return
+			}
+			cp := st
+			mu.Lock()
+			systemTelemetry = &cp
+			mu.Unlock()
+		}()
 		wg.Wait()
 	}
 
@@ -861,6 +890,8 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		SelectedComputerID: selectedID,
 		LocalModels:        localModels,
 		ModelSource:        modelSource,
+		SystemTelemetry:    systemTelemetry,
+		UsageSummary:       usageSummary,
 		CompanionStatus:    compStatus,
 		CompanionHealth:    compHealth,
 		RTTMs:              snap.RTTMs,
@@ -1419,10 +1450,11 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 	if d := r.demoRef(); d != nil {
 		list := opsDemoFor(d).listByokModels(byok)
 		return OpsByokModelsDTO{
-			ComputerID: computerID,
-			Models:     nonNilSlice(list.Models),
-			URL:        list.URL,
-			Demo:       true,
+			ComputerID:      computerID,
+			Models:          nonNilSlice(list.Models),
+			URL:             list.URL,
+			DetectedBackend: list.DetectedBackend,
+			Demo:            true,
 		}, "", nil
 	}
 	client, tenantID, err := r.requireOpsClient()
@@ -1434,9 +1466,10 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 		return nil, "", err
 	}
 	return OpsByokModelsDTO{
-		ComputerID: computerID,
-		Models:     nonNilSlice(list.Models),
-		URL:        list.URL,
+		ComputerID:      computerID,
+		Models:          nonNilSlice(list.Models),
+		URL:             list.URL,
+		DetectedBackend: list.DetectedBackend,
 	}, "", nil
 }
 
@@ -1986,6 +2019,31 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 	canForceTrue := true
 	shortfall2GiB := 2 * giB
 	errDetail := "Insufficient free unified memory to load alongside Qwen3 4B."
+	bpw45 := 4.5
+	bpw48 := 4.8
+	quality82 := 82
+	quality89 := 89
+	quality93 := 93
+	prefill612 := float32(612.0)
+	decode74 := float32(74.5)
+	prefill310 := float32(310.0)
+	decode34 := float32(34.2)
+	estDecode21 := 21.8
+	params4B := "4B"
+	params14B := "14B"
+	params30B := "30B"
+	active3B := "3B"
+	archDense := "dense"
+	archMoE := "moe"
+	quantK := "k-quant"
+	quantFidelityHigh := "high"
+	quantFidelityRef := "near_lossless"
+	engineOmlx := "omlx"
+	degradedTrue := true
+	kvQ8 := "q8_0"
+	kvQ4 := "q4_0"
+	degradeReason := "stepped_down_context_for_headroom"
+
 	macModels := api.LocalModelsView{
 		Available: true,
 		Computer: api.LocalModelsComputer{
@@ -2006,18 +2064,28 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 		Models: []api.LocalModelView{
 			{
 				Model: api.LocalModel{
-					ID:            "qwen3-4b:Q4_K_M",
-					Name:          "Qwen3 4B",
-					Description:   "Fast general local assistant with low memory footprint.",
-					Quant:         "Q4_K_M",
-					Fit:           "comfortable",
-					State:         "loaded",
-					Pool:          &poolID,
-					ContextTokens: 32768,
-					DownloadBytes: 2_800_000_000,
-					MemoryBytes:   4 * giB,
-					Recommended:   true,
-					Availability:  api.LocalModelAvailability{Downloadable: true},
+					ID:                    "qwen3-4b:Q4_K_M",
+					Name:                  "Qwen3 4B",
+					Description:           "Fast general local assistant with low memory footprint.",
+					Quant:                 "Q4_K_M",
+					Fit:                   "comfortable",
+					State:                 "loaded",
+					Pool:                  &poolID,
+					ContextTokens:         32768,
+					DownloadBytes:         2_800_000_000,
+					MemoryBytes:           4 * giB,
+					Recommended:           true,
+					Engine:                &engineOmlx,
+					Architecture:          &archDense,
+					Parameters:            &params4B,
+					BitsPerWeight:         &bpw45,
+					QuantMethod:           &quantK,
+					QuantFidelity:         &quantFidelityHigh,
+					Capabilities:          []string{"tool_use", "reasoning", "coding", "multilingual"},
+					PromptTokensPerSecond: &prefill612,
+					TokensPerSecond:       &decode74,
+					QualityScore:          &quality82,
+					Availability:          api.LocalModelAvailability{Downloadable: true},
 					Storage: &api.LocalModelStorage{
 						Dir:          "~/Library/Application Support/Linger/models/qwen3-4b",
 						PrimaryPath:  "qwen3-4b-q4_k_m.gguf",
@@ -2031,17 +2099,39 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 			},
 			{
 				Model: api.LocalModel{
-					ID:            "qwen3-14b:Q4_K_M",
-					Name:          "Qwen3 14B",
-					Description:   "Balanced coding and reasoning model; fits when Qwen3 4B is unloaded.",
-					Quant:         "Q4_K_M",
-					Fit:           "tight",
-					State:         "idle",
-					Pool:          &poolID,
-					ContextTokens: 32768,
-					DownloadBytes: 9_100_000_000,
-					MemoryBytes:   12 * giB,
-					Availability:  api.LocalModelAvailability{Downloadable: true},
+					ID:                    "qwen3-14b:Q4_K_M",
+					Name:                  "Qwen3 14B",
+					Description:           "Balanced coding and reasoning model; fits when Qwen3 4B is unloaded.",
+					Quant:                 "Q4_K_M",
+					Fit:                   "tight",
+					State:                 "idle",
+					Pool:                  &poolID,
+					ContextTokens:         32768,
+					DownloadBytes:         9_100_000_000,
+					MemoryBytes:           12 * giB,
+					Engine:                &engineOmlx,
+					Architecture:          &archDense,
+					Parameters:            &params14B,
+					BitsPerWeight:         &bpw48,
+					QuantMethod:           &quantK,
+					QuantFidelity:         &quantFidelityRef,
+					Capabilities:          []string{"vision", "tool_use", "reasoning", "coding", "multilingual"},
+					PromptTokensPerSecond: &prefill310,
+					TokensPerSecond:       &decode34,
+					QualityScore:          &quality89,
+					Degraded:              &degradedTrue,
+					RequestedPosture: &api.LocalModelPosture{
+						ContextTokens: 65536,
+						Slots:         4,
+						KvCacheQuant:  &kvQ8,
+					},
+					EffectivePosture: &api.LocalModelPosture{
+						ContextTokens: 32768,
+						Slots:         2,
+						KvCacheQuant:  &kvQ4,
+					},
+					DegradationReason: &degradeReason,
+					Availability:      api.LocalModelAvailability{Downloadable: true},
 					Storage: &api.LocalModelStorage{
 						Dir:          "~/Library/Application Support/Linger/models/qwen3-14b",
 						PrimaryPath:  "qwen3-14b-q4_k_m.gguf",
@@ -2052,17 +2142,24 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 			},
 			{
 				Model: api.LocalModel{
-					ID:            "qwen3-32b:Q4_K_M",
-					Name:          "Qwen3 32B",
-					Description:   "High-capacity local reasoning model.",
-					Quant:         "Q4_K_M",
-					Fit:           "tight",
-					State:         "absent",
-					Pool:          &poolID,
-					ContextTokens: 32768,
-					DownloadBytes: 19_800_000_000,
-					MemoryBytes:   22 * giB,
-					Availability:  api.LocalModelAvailability{Downloadable: true},
+					ID:                       "qwen3-32b:Q4_K_M",
+					Name:                     "Qwen3 32B",
+					Description:              "High-capacity local reasoning model.",
+					Quant:                    "Q4_K_M",
+					Fit:                      "tight",
+					State:                    "absent",
+					Pool:                     &poolID,
+					ContextTokens:            32768,
+					DownloadBytes:            19_800_000_000,
+					MemoryBytes:              22 * giB,
+					Architecture:             &archMoE,
+					Parameters:               &params30B,
+					ActiveParameters:         &active3B,
+					BitsPerWeight:            &bpw45,
+					Capabilities:             []string{"tool_use", "reasoning", "coding", "multilingual"},
+					EstimatedTokensPerSecond: &estDecode21,
+					QualityScore:             &quality93,
+					Availability:             api.LocalModelAvailability{Downloadable: true},
 				},
 			},
 			{
@@ -2473,6 +2570,8 @@ func (s *opsDemoState) computeSnapshot(requestedID string) OpsComputeSnapshotDTO
 		SelectedComputerID: selected,
 		LocalModels:        lmPtr,
 		ModelSource:        msPtr,
+		SystemTelemetry:    demoSystemTelemetry(selected),
+		UsageSummary:       demoUsageSummary("7d"),
 		CompanionStatus:    &cs,
 		CompanionHealth:    &ch,
 		RTTMs:              12,
@@ -2952,6 +3051,7 @@ func cloneLocalModelsView(in api.LocalModelsView) api.LocalModelsView {
 	for i, mv := range in.Models {
 		cp := mv
 		cp.UsedBy = slices.Clone(mv.UsedBy)
+		cp.Model.Capabilities = slices.Clone(mv.Model.Capabilities)
 		if mv.Model.Download != nil {
 			dl := *mv.Model.Download
 			cp.Model.Download = &dl

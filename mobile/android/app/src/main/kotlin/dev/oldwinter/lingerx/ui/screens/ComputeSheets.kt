@@ -503,6 +503,7 @@ fun ByokConfigSheet(
     onTestConnection: (ByokFormDraft) -> Unit,
     onBrowseModels: (ByokFormDraft) -> Unit,
     onApplyByok: (ByokFormDraft) -> Unit,
+    detectedBackend: String? = null,
 ) {
     val colors = TownTheme.colors
     // Key on upstream protocol rather than full status so background compute polls
@@ -560,6 +561,13 @@ fun ByokConfigSheet(
                     stringResource(R.string.ops_byok_test_not_ok)
                 }
                 TownNoticeBanner(message = msg, isError = !testResult.ok)
+                val backend = testResult.detectedBackend?.takeIf { it.isNotBlank() } ?: detectedBackend
+                if (!backend.isNullOrBlank()) {
+                    TownBadge(
+                        label = stringResource(R.string.telemetry_byok_backend_badge, formatByokBackendLabel(backend)),
+                        dotColor = TownTheme.telemetry.weights,
+                    )
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -709,6 +717,7 @@ fun ByokConfigSheet(
         ByokProviderModelsSheet(
             models = providerModels,
             selectedModelId = draft.modelId,
+            detectedBackend = detectedBackend ?: testResult?.detectedBackend,
             onDismiss = onDismissBrowser,
             onSelectModel = { picked ->
                 draft = draft.copy(modelId = picked.id)
@@ -725,6 +734,7 @@ fun ByokProviderModelsSheet(
     selectedModelId: String,
     onDismiss: () -> Unit,
     onSelectModel: (ByokModelDto) -> Unit,
+    detectedBackend: String? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -754,6 +764,16 @@ fun ByokProviderModelsSheet(
                 .imePadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (!detectedBackend.isNullOrBlank()) {
+                TownBadge(
+                    label = stringResource(
+                        R.string.telemetry_byok_backend_badge,
+                        formatByokBackendLabel(detectedBackend),
+                    ),
+                    dotColor = TownTheme.telemetry.weights,
+                )
+            }
+
             TownTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -806,9 +826,27 @@ fun ByokProviderModelsSheet(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                model.contextWindow?.takeIf { it > 0 }?.let { ctx ->
+                                val metaParts = buildList {
+                                    model.state?.takeIf { it.isNotBlank() }?.let { st ->
+                                        add(
+                                            stringResource(
+                                                if (st.equals("loaded", ignoreCase = true)) {
+                                                    R.string.telemetry_byok_model_loaded
+                                                } else {
+                                                    R.string.telemetry_byok_model_unloaded
+                                                },
+                                            ),
+                                        )
+                                    }
+                                    model.parameterSize?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                    model.quantization?.takeIf { it.isNotBlank() }?.let { add(it) }
+                                    model.effectiveContextWindow?.takeIf { it > 0 }?.let { ctx ->
+                                        add(stringResource(R.string.ops_byok_browser_ctx, ctx))
+                                    }
+                                }
+                                if (metaParts.isNotEmpty()) {
                                     Text(
-                                        text = stringResource(R.string.ops_byok_browser_ctx, ctx),
+                                        text = metaParts.joinToString(" · "),
                                         style = TownTheme.typography.code,
                                         color = colors.inkMuted,
                                     )

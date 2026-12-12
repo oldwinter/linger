@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Room Context Occupancy & Session Telemetry -->
+    <string name="telemetry_context_a11y">上下文占用 %1$s</string>
+    <string name="telemetry_context_unavailable_a11y">上下文占用不可用</string>
+    <string name="telemetry_context_card_title">上下文与会话</string>
+    <string name="telemetry_context_sheet_title">房间上下文</string>
+    <string name="telemetry_context_open_inspector">打开房间检视器</string>
+    <string name="telemetry_context_headline_exact">%1$s / %2$s · %3$s</string>
+    <string name="telemetry_context_headline_stale">已压缩 · 等待下一轮更新</string>
+    <string name="telemetry_context_headline_unavailable">不可用（BYOR）</string>
+    <string name="telemetry_context_unavailable_hint">该运行时未上报上下文窗口 token 占用。</string>
+    <string name="telemetry_context_stale_hint">上下文刚刚完成压缩，下一次回复后将更新精确占用。</string>
+    <string name="telemetry_context_compaction_marker">压缩阈值 %1$s</string>
+    <string name="telemetry_context_seg_cache_read">缓存命中</string>
+    <string name="telemetry_context_seg_uncached">未缓存</string>
+    <string name="telemetry_context_seg_cache_write">缓存写入</string>
+    <string name="telemetry_context_seg_output">输出与推理</string>
+    <string name="telemetry_context_metric_cache_hit">缓存命中率</string>
+    <string name="telemetry_context_metric_session_total">会话总计</string>
+    <string name="telemetry_context_metric_compactions">压缩次数</string>
+    <string name="telemetry_context_metric_tier">指令层级</string>
+    <string name="telemetry_context_tier_full">完整</string>
+    <string name="telemetry_context_tier_compact">紧凑</string>
+    <string name="telemetry_context_tier_minimal">精简</string>
+    <string name="telemetry_context_badge_local">本地</string>
+    <string name="telemetry_context_badge_cloud">云端</string>
+    <string name="telemetry_context_kv_degraded">KV 降级 · %1$s</string>
+    <string name="telemetry_context_kv_reason_prefix_eviction">前缀被逐出</string>
+    <string name="telemetry_context_kv_reason_hit_ratio_drop">命中率骤降</string>
+    <string name="telemetry_context_kv_reason_consecutive_low_hit">连续低命中</string>
+    <string name="telemetry_context_kv_reason_deferred_tools_loaded">延迟工具已加载</string>
+    <string name="telemetry_context_kv_hit">KV 命中 %1$s</string>
+
+    <!-- Run Watch Turn Telemetry -->
+    <string name="telemetry_turn_title">轮次遥测</string>
+    <string name="telemetry_turn_tokens_total">%1$s tokens</string>
+    <string name="telemetry_turn_cache_hit">%1$s 缓存命中</string>
+    <string name="telemetry_turn_tools_summary">%1$d 次工具 · %2$s</string>
+    <string name="telemetry_turn_tools_count">%1$d 次工具</string>
+    <string name="telemetry_turn_tools_errors">%1$d 错误</string>
+    <string name="telemetry_turn_phase_queue">排队</string>
+    <string name="telemetry_turn_phase_ttft">首字延迟</string>
+    <string name="telemetry_turn_phase_first_block">首块输出</string>
+    <string name="telemetry_turn_phase_first_item">首项输出</string>
+    <string name="telemetry_turn_phase_decode">生成解码</string>
+    <string name="telemetry_turn_phase_tools">工具执行</string>
+    <string name="telemetry_turn_compaction_milestone">已压缩上下文</string>
+    <string name="telemetry_turn_kv_milestone">KV 缓存降级</string>
+
+    <!-- Live Compute Hardware Memory, oMLX Cache & Model Specs -->
+    <string name="telemetry_memory_title_unified">统一内存</string>
+    <string name="telemetry_memory_title_vram">内存与显存</string>
+    <string name="telemetry_memory_used_total">%1$s / %2$s</string>
+    <string name="telemetry_memory_safe_ceiling">安全上限 %1$s</string>
+    <string name="telemetry_memory_free_headroom">可用 %1$s</string>
+    <string name="telemetry_memory_seg_pinned">常驻检索</string>
+    <string name="telemetry_memory_seg_weights">模型权重</string>
+    <string name="telemetry_memory_seg_kv">KV 缓存</string>
+    <string name="telemetry_memory_seg_compute">计算缓冲</string>
+    <string name="telemetry_memory_seg_multimodal">多模态</string>
+    <string name="telemetry_memory_seg_voice">语音</string>
+    <string name="telemetry_memory_seg_wired">系统联动</string>
+    <string name="telemetry_memory_seg_apps">外部应用</string>
+    <string name="telemetry_memory_seg_compressed">已压缩</string>
+    <string name="telemetry_memory_seg_free">空闲</string>
+    <string name="telemetry_omlx_title">oMLX 前缀缓存</string>
+    <string name="telemetry_omlx_hot_ram">热内存 %1$s / %2$s</string>
+    <string name="telemetry_omlx_ssd_cache">SSD 缓存 %1$s / %2$s</string>
+    <string name="telemetry_omlx_efficiency">缓存效率 %1$s</string>
+    <string name="telemetry_omlx_ane_badge">ANE 预填充</string>
+    <string name="telemetry_omlx_metal_badge">Metal 原生</string>
+    <string name="telemetry_omlx_guard_badge">内存保护 %1$d GB</string>
+    <string name="telemetry_model_moe_chip">MoE %1$s / %2$s</string>
+    <string name="telemetry_model_bpw_chip">%1$s · %2$s bpw</string>
+    <string name="telemetry_model_speed_chip">预填 %1$s · 生成 %2$s</string>
+    <string name="telemetry_model_decode_chip">约 %1$s</string>
+    <string name="telemetry_model_quality_chip">质量 %1$d</string>
+    <string name="telemetry_model_posture_stepdown">降档 %1$s → %2$s</string>
+    <string name="telemetry_model_used_by_count">%1$d 个智能体</string>
+    <string name="telemetry_model_cap_vision">视觉</string>
+    <string name="telemetry_model_cap_tools">工具</string>
+    <string name="telemetry_model_cap_reasoning">推理</string>
+    <string name="telemetry_model_cap_coding">编程</string>
+    <string name="telemetry_model_cap_multilingual">多语</string>
+    <string name="telemetry_byok_backend_badge">后端：%1$s</string>
+    <string name="telemetry_byok_model_loaded">已加载</string>
+    <string name="telemetry_byok_model_unloaded">磁盘就绪</string>
+
+    <!-- 7-Day Usage & Local Savings -->
+    <string name="telemetry_usage_title_7d">近 7 天用量与节省</string>
+    <string name="telemetry_usage_title_30d">近 30 天用量与节省</string>
+    <string name="telemetry_usage_total_tokens">总用量</string>
+    <string name="telemetry_usage_cache_hit">缓存命中</string>
+    <string name="telemetry_usage_local_savings">预计节省</string>
+    <string name="telemetry_usage_local_share">本地 %1$s</string>
+    <string name="telemetry_usage_cloud_share">云端 %1$s</string>
+    <string name="telemetry_usage_runs_meta">%1$d 次运行 · %2$d 次压缩</string>
+</resources>

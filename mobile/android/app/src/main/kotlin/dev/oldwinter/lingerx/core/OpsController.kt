@@ -83,6 +83,8 @@ data class OpsUiState(
     val selectedComputerId: String = "",
     val localModels: LocalModelsViewDto? = null,
     val modelSource: ModelSourceViewDto? = null,
+    val systemTelemetry: SystemTelemetryViewDto? = null,
+    val usageSummary: TenantUsageSummaryDto? = null,
     val companionStatus: CompanionStatusDto? = null,
     val companionHealth: CompanionHealthDto? = null,
     val rttMs: Int = 0,
@@ -129,6 +131,7 @@ data class OpsUiState(
     val byokError: String? = null,
     val byokProviderModels: List<ByokModelDto> = emptyList(),
     val byokProviderModelsUrl: String = "",
+    val byokDetectedBackend: String? = null,
     val byokBrowserSheetOpen: Boolean = false,
 ) {
     val activeComputerId: String
@@ -549,6 +552,8 @@ class OpsController(
                         selectedComputerId = dto.selectedComputerId,
                         localModels = dto.localModels,
                         modelSource = dto.modelSource,
+                        systemTelemetry = dto.systemTelemetry,
+                        usageSummary = dto.usageSummary,
                         companionStatus = dto.companionStatus,
                         companionHealth = dto.companionHealth,
                         rttMs = dto.rttMs,
@@ -1162,6 +1167,7 @@ class OpsController(
                     it.copy(
                         byokBusy = false,
                         byokTestResult = dto?.result,
+                        byokDetectedBackend = dto?.result?.detectedBackend ?: it.byokDetectedBackend,
                         byokError = null,
                     )
                 }
@@ -1195,6 +1201,7 @@ class OpsController(
                         byokBusy = false,
                         byokProviderModels = dto?.models ?: emptyList(),
                         byokProviderModelsUrl = dto?.url.orEmpty(),
+                        byokDetectedBackend = dto?.detectedBackend ?: it.byokDetectedBackend,
                         byokBrowserSheetOpen = true,
                         byokError = null,
                     )

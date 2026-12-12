@@ -31,6 +31,7 @@ import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.components.UsageSummaryStrip
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -96,6 +97,11 @@ fun SettingsEdgeAiScreen(
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadEdge() },
             )
+        }
+
+        // 0. 7-Day Usage & Local Savings Summary Strip
+        state.data.usageSummary?.let { summary ->
+            UsageSummaryStrip(summary = summary)
         }
 
         // 1. Master Opt-In & Backend Mode

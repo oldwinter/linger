@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Room Context Occupancy & Session Telemetry -->
+    <string name="telemetry_context_a11y">Context occupancy %1$s</string>
+    <string name="telemetry_context_unavailable_a11y">Context occupancy unavailable</string>
+    <string name="telemetry_context_card_title">Context &amp; Session</string>
+    <string name="telemetry_context_sheet_title">Room Context</string>
+    <string name="telemetry_context_open_inspector">Open Room Inspector</string>
+    <string name="telemetry_context_headline_exact">%1$s / %2$s · %3$s</string>
+    <string name="telemetry_context_headline_stale">Compacted · pending next turn</string>
+    <string name="telemetry_context_headline_unavailable">Unavailable (BYOR)</string>
+    <string name="telemetry_context_unavailable_hint">This runtime does not report context window token occupancy.</string>
+    <string name="telemetry_context_stale_hint">Context was recently compacted; exact occupancy updates after the next reply.</string>
+    <string name="telemetry_context_compaction_marker">Compaction trigger %1$s</string>
+    <string name="telemetry_context_seg_cache_read">Cache Read</string>
+    <string name="telemetry_context_seg_uncached">Uncached</string>
+    <string name="telemetry_context_seg_cache_write">Cache Write</string>
+    <string name="telemetry_context_seg_output">Output + Reasoning</string>
+    <string name="telemetry_context_metric_cache_hit">Cache Hit</string>
+    <string name="telemetry_context_metric_session_total">Session Total</string>
+    <string name="telemetry_context_metric_compactions">Compactions</string>
+    <string name="telemetry_context_metric_tier">Context Tier</string>
+    <string name="telemetry_context_tier_full">Full</string>
+    <string name="telemetry_context_tier_compact">Compact</string>
+    <string name="telemetry_context_tier_minimal">Minimal</string>
+    <string name="telemetry_context_badge_local">Local</string>
+    <string name="telemetry_context_badge_cloud">Cloud</string>
+    <string name="telemetry_context_kv_degraded">KV degraded · %1$s</string>
+    <string name="telemetry_context_kv_reason_prefix_eviction">prefix evicted</string>
+    <string name="telemetry_context_kv_reason_hit_ratio_drop">hit ratio drop</string>
+    <string name="telemetry_context_kv_reason_consecutive_low_hit">low hit streak</string>
+    <string name="telemetry_context_kv_reason_deferred_tools_loaded">deferred tools loaded</string>
+    <string name="telemetry_context_kv_hit">KV hit %1$s</string>
+
+    <!-- Run Watch Turn Telemetry -->
+    <string name="telemetry_turn_title">Turn Telemetry</string>
+    <string name="telemetry_turn_tokens_total">%1$s tokens</string>
+    <string name="telemetry_turn_cache_hit">%1$s cache hit</string>
+    <string name="telemetry_turn_tools_summary">%1$d tools · %2$s</string>
+    <string name="telemetry_turn_tools_count">%1$d tools</string>
+    <string name="telemetry_turn_tools_errors">%1$d err</string>
+    <string name="telemetry_turn_phase_queue">Queue</string>
+    <string name="telemetry_turn_phase_ttft">TTFT</string>
+    <string name="telemetry_turn_phase_first_block">First block</string>
+    <string name="telemetry_turn_phase_first_item">First item</string>
+    <string name="telemetry_turn_phase_decode">Decode</string>
+    <string name="telemetry_turn_phase_tools">Tools</string>
+    <string name="telemetry_turn_compaction_milestone">Context compacted</string>
+    <string name="telemetry_turn_kv_milestone">KV cache degraded</string>
+
+    <!-- Live Compute Hardware Memory, oMLX Cache & Model Specs -->
+    <string name="telemetry_memory_title_unified">Unified Memory</string>
+    <string name="telemetry_memory_title_vram">Memory &amp; VRAM</string>
+    <string name="telemetry_memory_used_total">%1$s / %2$s</string>
+    <string name="telemetry_memory_safe_ceiling">Safe ceiling %1$s</string>
+    <string name="telemetry_memory_free_headroom">Free %1$s</string>
+    <string name="telemetry_memory_seg_pinned">Pinned</string>
+    <string name="telemetry_memory_seg_weights">LLM Weights</string>
+    <string name="telemetry_memory_seg_kv">KV Cache</string>
+    <string name="telemetry_memory_seg_compute">Compute</string>
+    <string name="telemetry_memory_seg_multimodal">Multimodal</string>
+    <string name="telemetry_memory_seg_voice">Voice</string>
+    <string name="telemetry_memory_seg_wired">OS Wired</string>
+    <string name="telemetry_memory_seg_apps">External Apps</string>
+    <string name="telemetry_memory_seg_compressed">Compressed</string>
+    <string name="telemetry_memory_seg_free">Free</string>
+    <string name="telemetry_omlx_title">oMLX Prefix Cache</string>
+    <string name="telemetry_omlx_hot_ram">Hot RAM %1$s / %2$s</string>
+    <string name="telemetry_omlx_ssd_cache">SSD %1$s / %2$s</string>
+    <string name="telemetry_omlx_efficiency">Efficiency %1$s</string>
+    <string name="telemetry_omlx_ane_badge">ANE Prefill</string>
+    <string name="telemetry_omlx_metal_badge">Metal Native</string>
+    <string name="telemetry_omlx_guard_badge">Guard %1$d GB</string>
+    <string name="telemetry_model_moe_chip">MoE %1$s / %2$s</string>
+    <string name="telemetry_model_bpw_chip">%1$s · %2$s bpw</string>
+    <string name="telemetry_model_speed_chip">P %1$s · D %2$s</string>
+    <string name="telemetry_model_decode_chip">~%1$s</string>
+    <string name="telemetry_model_quality_chip">Q%1$d</string>
+    <string name="telemetry_model_posture_stepdown">Stepped down %1$s → %2$s</string>
+    <string name="telemetry_model_used_by_count">%1$d agents</string>
+    <string name="telemetry_model_cap_vision">Vision</string>
+    <string name="telemetry_model_cap_tools">Tools</string>
+    <string name="telemetry_model_cap_reasoning">Reason</string>
+    <string name="telemetry_model_cap_coding">Code</string>
+    <string name="telemetry_model_cap_multilingual">Multi</string>
+    <string name="telemetry_byok_backend_badge">Backend: %1$s</string>
+    <string name="telemetry_byok_model_loaded">Loaded</string>
+    <string name="telemetry_byok_model_unloaded">On disk</string>
+
+    <!-- 7-Day Usage & Local Savings -->
+    <string name="telemetry_usage_title_7d">7-Day Usage &amp; Savings</string>
+    <string name="telemetry_usage_title_30d">30-Day Usage &amp; Savings</string>
+    <string name="telemetry_usage_total_tokens">Total Tokens</string>
+    <string name="telemetry_usage_cache_hit">Cache Hit</string>
+    <string name="telemetry_usage_local_savings">Est. Savings</string>
+    <string name="telemetry_usage_local_share">Local %1$s</string>
+    <string name="telemetry_usage_cloud_share">Cloud %1$s</string>
+    <string name="telemetry_usage_runs_meta">%1$d runs · %2$d compactions</string>
+</resources>

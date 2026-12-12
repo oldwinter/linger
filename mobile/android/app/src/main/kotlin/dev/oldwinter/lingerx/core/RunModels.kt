@@ -10,6 +10,68 @@ data class RoomRunStatusAgentRefDto(
     @SerialName("display_name") val displayName: String = "",
 )
 
+/** Mirrors api.RoomRunUsageSummary attached to RoomRunStatus. */
+@Serializable
+data class RoomRunUsageSummaryDto(
+    val input: Long = 0L,
+    @SerialName("cache_read") val cacheRead: Long = 0L,
+    @SerialName("cache_write") val cacheWrite: Long = 0L,
+    val output: Long = 0L,
+    val reasoning: Long = 0L,
+    @SerialName("total_tokens") val totalTokens: Long = 0L,
+    @SerialName("compaction_count") val compactionCount: Long = 0L,
+    val model: String? = null,
+    val provider: String? = null,
+)
+
+/** Mirrors api.AgentRuntimeUsageTokenCounts. */
+@Serializable
+data class AgentRuntimeUsageTokenCountsDto(
+    val input: Long = 0L,
+    @SerialName("cache_read") val cacheRead: Long = 0L,
+    @SerialName("cache_write") val cacheWrite: Long = 0L,
+    val output: Long = 0L,
+    val reasoning: Long = 0L,
+) {
+    val totalTokens: Long get() = input + cacheRead + cacheWrite + output + reasoning
+}
+
+/** Mirrors api.AgentRuntimeTurnMetricsStep. */
+@Serializable
+data class AgentRuntimeTurnMetricsStepDto(
+    val sequence: Int = 0,
+    val model: String? = null,
+    val granularity: String = "",
+    @SerialName("started_at_unix_ms") val startedAtUnixMs: Long = 0L,
+    @SerialName("first_item_at_unix_ms") val firstItemAtUnixMs: Long? = null,
+    @SerialName("responded_at_unix_ms") val respondedAtUnixMs: Long = 0L,
+    val usage: AgentRuntimeUsageTokenCountsDto = AgentRuntimeUsageTokenCountsDto(),
+    @SerialName("kv_hit_ratio") val kvHitRatio: Double? = null,
+    @SerialName("cumulative_kv_hit_ratio") val cumulativeKvHitRatio: Double? = null,
+    @SerialName("kv_degraded_reason") val kvDegradedReason: String? = null,
+)
+
+/** Mirrors api.AgentRuntimeUsageUpdated decoded from usage.updated events. */
+@Serializable
+data class AgentRuntimeUsageUpdatedDto(
+    val model: String? = null,
+    val granularity: String? = null,
+    @SerialName("started_at_unix_ms") val startedAtUnixMs: Long? = null,
+    @SerialName("first_item_at_unix_ms") val firstItemAtUnixMs: Long? = null,
+    @SerialName("responded_at_unix_ms") val respondedAtUnixMs: Long? = null,
+    @SerialName("last_usage") val lastUsage: AgentRuntimeUsageTokenCountsDto = AgentRuntimeUsageTokenCountsDto(),
+    @SerialName("cumulative_usage") val cumulativeUsage: AgentRuntimeUsageTokenCountsDto = AgentRuntimeUsageTokenCountsDto(),
+    @SerialName("request_count") val requestCount: Int = 0,
+    @SerialName("tool_count") val toolCount: Int = 0,
+    @SerialName("tool_error_count") val toolErrorCount: Int = 0,
+    @SerialName("tool_total_ms") val toolTotalMs: Long = 0L,
+    @SerialName("kv_hit_ratio") val kvHitRatio: Double? = null,
+    @SerialName("cumulative_kv_hit_ratio") val cumulativeKvHitRatio: Double? = null,
+    @SerialName("kv_degraded_reason") val kvDegradedReason: String? = null,
+    val final: Boolean? = null,
+    val steps: List<AgentRuntimeTurnMetricsStepDto> = emptyList(),
+)
+
 /** Mirrors api.RoomRunStatus (an active, completed, or aborted Agent Run in a Room). */
 @Serializable
 data class RoomRunStatusDto(
@@ -22,6 +84,9 @@ data class RoomRunStatusDto(
     @SerialName("stop_reason") val stopReason: String? = null,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("finished_at") val finishedAt: String? = null,
+    val failure: AgentRuntimeExecutionFailureDto? = null,
+    val usage: RoomRunUsageSummaryDto? = null,
 ) {
     val isActive: Boolean get() = status == RunStatus.ACTIVE
 }
@@ -100,6 +165,7 @@ data class ParsedPresentationEventDto(
     @SerialName("Continues") val continues: Boolean = false,
     @SerialName("UnconfirmedInputIDs") val unconfirmedInputIds: List<String> = emptyList(),
     @SerialName("Failure") val failure: AgentRuntimeExecutionFailureDto? = null,
+    @SerialName("Usage") val usage: AgentRuntimeUsageUpdatedDto? = null,
 )
 
 /** Snapshot scope "run:<id>". */

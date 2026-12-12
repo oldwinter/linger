@@ -52,6 +52,7 @@ import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.RemoteDocumentDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomAdminController
+import dev.oldwinter.lingerx.core.RoomContextTelemetryListDto
 import dev.oldwinter.lingerx.core.RoomHistoryShareDto
 import dev.oldwinter.lingerx.core.RoomInspectDto
 import dev.oldwinter.lingerx.core.RoomInspectorUiState
@@ -71,6 +72,7 @@ import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
+import dev.oldwinter.lingerx.ui.components.RoomContextBreakdownContent
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
@@ -309,6 +311,7 @@ fun RoomInspectorScreen(
                         item(key = "settings_tab") {
                             SettingsTabContent(
                                 room = room,
+                                contextTelemetry = inspect?.contextTelemetry,
                                 editName = editName,
                                 editDesc = editDesc,
                                 onEditNameChange = { editName = it },
@@ -416,6 +419,7 @@ fun RoomInspectorScreen(
 @Composable
 private fun SettingsTabContent(
     room: RoomListItemDto?,
+    contextTelemetry: RoomContextTelemetryListDto?,
     editName: String,
     editDesc: String,
     onEditNameChange: (String) -> Unit,
@@ -440,6 +444,13 @@ private fun SettingsTabContent(
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (roomError.isNotBlank()) {
             InspectorErrorBanner(message = roomError, onRetry = onRetry)
+        }
+
+        val contextItems = contextTelemetry?.items.orEmpty()
+        if (contextItems.isNotEmpty()) {
+            InspectorSectionCard(title = stringResource(R.string.telemetry_context_card_title)) {
+                RoomContextBreakdownContent(items = contextItems)
+            }
         }
 
         InspectorSectionCard(title = stringResource(R.string.room_admin_settings_section)) {

@@ -255,6 +255,54 @@ object TownNaturePalette {
     val HumanTileSwatches: List<Color> = listOf(Lake, Bluebell, Acorn, Grass, Fawn)
 }
 
+/**
+ * Semantic Town telemetry palette aligned verbatim with Web's visual-theme.css
+ * (--telemetry-weights, --telemetry-kv, --telemetry-compute, --telemetry-wired,
+ * --telemetry-apps, --telemetry-compressed, plus pinned/multimodal/voice).
+ */
+@Immutable
+data class TownTelemetryColors(
+    val pinned: Color,
+    val weights: Color,
+    val kv: Color,
+    val compute: Color,
+    val multimodal: Color,
+    val voice: Color,
+    val wired: Color,
+    val apps: Color,
+    val compressed: Color,
+    val free: Color,
+    val ringTrack: Color,
+    val ringMuted: Color,
+    val ringWarn: Color,
+    val ringBad: Color,
+    val ok: Color,
+    val warn: Color,
+    val bad: Color,
+    val marker: Color,
+)
+
+fun townTelemetryColors(colors: TownColors): TownTelemetryColors = TownTelemetryColors(
+    pinned = Color(0xFF509578),
+    weights = Color(0xFF4E9BA2),
+    kv = Color(0xFF698CC7),
+    compute = Color(0xFFA17CB9),
+    multimodal = Color(0xFF5E9662),
+    voice = Color(0xFF839127),
+    wired = Color(0xFFB07F77),
+    apps = Color(0xFFB88022),
+    compressed = Color(0xFFA08E00),
+    free = colors.muted,
+    ringTrack = colors.borderHairline,
+    ringMuted = colors.inkMuted,
+    ringWarn = colors.warn,
+    ringBad = colors.danger,
+    ok = colors.successDot,
+    warn = colors.warn,
+    bad = colors.danger,
+    marker = colors.inkSecondary,
+)
+
 @Immutable
 data class TownShapes(
     val badge: RoundedCornerShape = RoundedCornerShape(4.dp),
@@ -439,6 +487,7 @@ class TownHaptics(
 }
 
 val LocalTownColors = staticCompositionLocalOf { TownLightColors }
+val LocalTownTelemetryColors = staticCompositionLocalOf { townTelemetryColors(TownLightColors) }
 val LocalTownShapes = staticCompositionLocalOf { TownShapes() }
 val LocalTownTypography = staticCompositionLocalOf { TownTypography() }
 val LocalTownSpacing = staticCompositionLocalOf { TownSpacing() }
@@ -450,6 +499,11 @@ object TownTheme {
         @Composable
         @ReadOnlyComposable
         get() = LocalTownColors.current
+
+    val telemetry: TownTelemetryColors
+        @Composable
+        @ReadOnlyComposable
+        get() = LocalTownTelemetryColors.current
 
     val shapes: TownShapes
         @Composable
@@ -485,6 +539,7 @@ fun TownTheme(
     content: @Composable () -> Unit,
 ) {
     val colors = if (darkTheme) TownDarkColors else TownLightColors
+    val telemetry = remember(colors) { townTelemetryColors(colors) }
     val shapes = TownShapes()
     val typography = TownTypography()
     val spacing = TownSpacing()
@@ -567,6 +622,7 @@ fun TownTheme(
 
     CompositionLocalProvider(
         LocalTownColors provides colors,
+        LocalTownTelemetryColors provides telemetry,
         LocalTownShapes provides shapes,
         LocalTownTypography provides typography,
         LocalTownSpacing provides spacing,

@@ -202,6 +202,8 @@ data class LocalComputerAgentModelDto(
     val id: String = "",
     val label: String = "",
     @SerialName("is_default") val isDefault: Boolean? = null,
+    @SerialName("context_window") val contextWindow: Long? = null,
+    val link: String? = null,
 )
 
 @Serializable
@@ -361,6 +363,12 @@ data class LocalModelAvailabilityDto(
 )
 
 @Serializable
+data class LocalModelPoolExternalHolderDto(
+    val name: String = "",
+    val bytes: Long = 0L,
+)
+
+@Serializable
 data class LocalModelPoolDto(
     val id: String = "",
     val kind: String = "",
@@ -368,36 +376,79 @@ data class LocalModelPoolDto(
     val label: String = "",
     @SerialName("total_bytes") val totalBytes: Long = 0L,
     @SerialName("used_bytes") val usedBytes: Long = 0L,
+    @SerialName("external_holders") val externalHolders: List<LocalModelPoolExternalHolderDto> = emptyList(),
+)
+
+@Serializable
+data class LocalModelBaselineComparisonDto(
+    @SerialName("reference_quant") val referenceQuant: String = "",
+    @SerialName("download_saved_bytes") val downloadSavedBytes: Long = 0L,
+    @SerialName("memory_saved_bytes") val memorySavedBytes: Long = 0L,
+    @SerialName("context_delta_tokens") val contextDeltaTokens: Long = 0L,
 )
 
 @Serializable
 data class LocalModelDto(
     val id: String = "",
     val name: String = "",
+    @SerialName("display_name") val displayNameRaw: String? = null,
     val description: String = "",
     val quant: String = "",
+    @SerialName("quant_method") val quantMethod: String? = null,
+    @SerialName("bits_per_weight") val bitsPerWeight: Double? = null,
+    @SerialName("quant_fidelity") val quantFidelity: String? = null,
     val fit: String = "",
+    @SerialName("fits_now") val fitsNow: Boolean? = null,
     val state: String = "absent",
+    val architecture: String? = null,
     val parameters: String? = null,
+    @SerialName("active_parameters") val activeParameters: String? = null,
+    val capabilities: List<String> = emptyList(),
+    val engine: String? = null,
+    @SerialName("engine_label") val engineLabel: String? = null,
+    @SerialName("engine_display_name") val engineDisplayName: String? = null,
     val pool: String? = null,
     @SerialName("context_tokens") val contextTokens: Long = 0L,
     @SerialName("download_bytes") val downloadBytes: Long = 0L,
     @SerialName("memory_bytes") val memoryBytes: Long = 0L,
     @SerialName("minimum_memory_bytes") val minimumMemoryBytes: Long? = null,
     val degraded: Boolean? = null,
+    @SerialName("requested_posture") val requestedPosture: LocalModelPostureDto? = null,
     @SerialName("effective_posture") val effectivePosture: LocalModelPostureDto? = null,
+    @SerialName("degradation_reason") val degradationReason: String? = null,
     @SerialName("memory_pressure_warning") val memoryPressureWarning: LocalModelMemoryPressureDto? = null,
     val forced: Boolean? = null,
     val vision: Boolean = false,
     val recommended: Boolean = false,
+    @SerialName("best_for_host") val bestForHost: Boolean? = null,
+    @SerialName("best_for_tier") val bestForTier: Boolean? = null,
+    @SerialName("quality_score") val qualityScore: Int? = null,
+    @SerialName("tokens_per_second") val tokensPerSecond: Float? = null,
+    @SerialName("prompt_tokens_per_second") val promptTokensPerSecond: Float? = null,
+    @SerialName("estimated_tokens_per_second") val estimatedTokensPerSecond: Double? = null,
+    @SerialName("baseline_comparison") val baselineComparison: LocalModelBaselineComparisonDto? = null,
     val availability: LocalModelAvailabilityDto = LocalModelAvailabilityDto(),
     val download: LocalModelDownloadProgressDto? = null,
     val storage: LocalModelStorageDto? = null,
     val error: LocalModelErrorDto? = null,
 ) {
-    val displayName: String get() = name.ifBlank { id }
+    val displayName: String get() = displayNameRaw?.takeIf { it.isNotBlank() } ?: name.ifBlank { id }
     val canForceLoad: Boolean get() = error?.canForce == true
     val errorShortfallBytes: Long get() = error?.shortfallBytes ?: 0L
+    val isMoE: Boolean get() = architecture.equals("moe", ignoreCase = true) || !activeParameters.isNullOrBlank()
+    val hasPostureStepDown: Boolean
+        get() = degraded == true ||
+            (requestedPosture != null && effectivePosture != null &&
+                (requestedPosture.contextTokens > effectivePosture.contextTokens ||
+                    requestedPosture.slots > effectivePosture.slots))
+    val effectiveCapabilities: Set<String>
+        get() = buildSet {
+            capabilities.forEach { cap ->
+                val clean = cap.trim().lowercase(Locale.ROOT)
+                if (clean.isNotEmpty()) add(clean)
+            }
+            if (vision) add("vision")
+        }
 }
 
 @Serializable
@@ -482,6 +533,8 @@ data class ByokTestResultDto(
     val protocol: String = "",
     val url: String = "",
     @SerialName("context_window") val contextWindow: Int = 0,
+    @SerialName("detected_backend") val detectedBackend: String? = null,
+    @SerialName("model_info") val modelInfo: ByokModelDto? = null,
 )
 
 @Serializable
@@ -489,9 +542,23 @@ data class ByokModelDto(
     val id: String = "",
     val name: String? = null,
     @SerialName("context_window") val contextWindow: Int? = null,
+    val state: String? = null,
+    @SerialName("loaded_context_window") val loadedContextWindow: Int? = null,
+    @SerialName("max_context_window") val maxContextWindow: Int? = null,
+    @SerialName("size_bytes") val sizeBytes: Long? = null,
+    @SerialName("vram_bytes") val vramBytes: Long? = null,
+    val quantization: String? = null,
+    val architecture: String? = null,
+    @SerialName("parameter_size") val parameterSize: String? = null,
+    val publisher: String? = null,
+    @SerialName("model_type") val modelType: String? = null,
+    val capabilities: List<String> = emptyList(),
+    @SerialName("expires_at") val expiresAt: String? = null,
 ) {
     val displayLabel: String
         get() = name?.takeIf { it.isNotBlank() && it != id }?.let { "$it ($id)" } ?: id
+    val isLoaded: Boolean get() = state.equals("loaded", ignoreCase = true)
+    val effectiveContextWindow: Int? get() = loadedContextWindow ?: contextWindow ?: maxContextWindow
 }
 
 // --- Compute Action Response Envelopes ---
@@ -511,6 +578,8 @@ data class OpsComputeSnapshotDto(
     @SerialName("selected_computer_id") val selectedComputerId: String = "",
     @SerialName("local_models") val localModels: LocalModelsViewDto? = null,
     @SerialName("model_source") val modelSource: ModelSourceViewDto? = null,
+    @SerialName("system_telemetry") val systemTelemetry: SystemTelemetryViewDto? = null,
+    @SerialName("usage_summary") val usageSummary: TenantUsageSummaryDto? = null,
     @SerialName("companion_status") val companionStatus: CompanionStatusDto? = null,
     @SerialName("companion_health") val companionHealth: CompanionHealthDto? = null,
     @SerialName("rtt_ms") val rttMs: Int = 0,
@@ -606,6 +675,7 @@ data class OpsByokModelsDto(
     @SerialName("computer_id") val computerId: String = "",
     val models: List<ByokModelDto> = emptyList(),
     val url: String = "",
+    @SerialName("detected_backend") val detectedBackend: String? = null,
     val demo: Boolean = false,
 )
 
