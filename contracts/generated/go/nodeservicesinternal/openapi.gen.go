@@ -3531,6 +3531,26 @@ type LocalComputerHerdrCoreCallResponse struct {
 	Result map[string]interface{} `json:"result"`
 }
 
+// LocalComputerRoutinePrecheckRequest defines model for LocalComputerRoutinePrecheckRequest.
+type LocalComputerRoutinePrecheckRequest struct {
+	Command          string     `json:"command"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	TimeoutMs        *int       `json:"timeout_ms,omitempty"`
+	WorkspaceGrantId string     `json:"workspace_grant_id"`
+}
+
+// LocalComputerRoutinePrecheckResult defines model for LocalComputerRoutinePrecheckResult.
+type LocalComputerRoutinePrecheckResult struct {
+	Detail           *string `json:"detail,omitempty"`
+	DurationMs       int     `json:"duration_ms"`
+	ExitCode         int     `json:"exit_code"`
+	Output           *string `json:"output,omitempty"`
+	Passed           bool    `json:"passed"`
+	RejectedByPolicy *bool   `json:"rejected_by_policy,omitempty"`
+	TimedOut         *bool   `json:"timed_out,omitempty"`
+	Truncated        bool    `json:"truncated"`
+}
+
 // LocalComputerToolCall defines model for LocalComputerToolCall.
 type LocalComputerToolCall struct {
 	AgentId    string                 `json:"agent_id"`
@@ -5227,6 +5247,9 @@ type BadRequest = ErrorResponse
 // Conflict defines model for Conflict.
 type Conflict = ErrorResponse
 
+// Forbidden defines model for Forbidden.
+type Forbidden = ErrorResponse
+
 // MemoryError defines model for MemoryError.
 type MemoryError = MemoryErrorResponse
 
@@ -5431,6 +5454,9 @@ type TestLocalComputerByokJSONRequestBody = ByokTestRequest
 
 // ActOnLocalComputerPermissionJSONRequestBody defines body for ActOnLocalComputerPermission for application/json ContentType.
 type ActOnLocalComputerPermissionJSONRequestBody = ComputerPermissionAction
+
+// ExecuteLocalComputerRoutinePrecheckJSONRequestBody defines body for ExecuteLocalComputerRoutinePrecheck for application/json ContentType.
+type ExecuteLocalComputerRoutinePrecheckJSONRequestBody = LocalComputerRoutinePrecheckRequest
 
 // ActOnLocalComputerRuntimeSetupJSONRequestBody defines body for ActOnLocalComputerRuntimeSetup for application/json ContentType.
 type ActOnLocalComputerRuntimeSetupJSONRequestBody = RuntimeSetupRequest
@@ -6785,6 +6811,11 @@ type ClientInterface interface {
 
 	ActOnLocalComputerPermission(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerPermissionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// ExecuteLocalComputerRoutinePrecheckWithBody request with any body
+	ExecuteLocalComputerRoutinePrecheckWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	ExecuteLocalComputerRoutinePrecheck(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ExecuteLocalComputerRoutinePrecheckJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// ActOnLocalComputerRuntimeSetupWithBody request with any body
 	ActOnLocalComputerRuntimeSetupWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8070,6 +8101,30 @@ func (c *Client) ActOnLocalComputerPermissionWithBody(ctx context.Context, tenan
 
 func (c *Client) ActOnLocalComputerPermission(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerPermissionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewActOnLocalComputerPermissionRequest(c.Server, tenantId, ownerActorId, computerId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ExecuteLocalComputerRoutinePrecheckWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewExecuteLocalComputerRoutinePrecheckRequestWithBody(c.Server, tenantId, ownerActorId, computerId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ExecuteLocalComputerRoutinePrecheck(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ExecuteLocalComputerRoutinePrecheckJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewExecuteLocalComputerRoutinePrecheckRequest(c.Server, tenantId, ownerActorId, computerId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -11174,6 +11229,67 @@ func NewActOnLocalComputerPermissionRequestWithBody(server string, tenantId Tena
 	return req, nil
 }
 
+// NewExecuteLocalComputerRoutinePrecheckRequest calls the generic ExecuteLocalComputerRoutinePrecheck builder with application/json body
+func NewExecuteLocalComputerRoutinePrecheckRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ExecuteLocalComputerRoutinePrecheckJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewExecuteLocalComputerRoutinePrecheckRequestWithBody(server, tenantId, ownerActorId, computerId, "application/json", bodyReader)
+}
+
+// NewExecuteLocalComputerRoutinePrecheckRequestWithBody generates requests for ExecuteLocalComputerRoutinePrecheck with any type of body
+func NewExecuteLocalComputerRoutinePrecheckRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/routine-precheck:execute", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewActOnLocalComputerRuntimeSetupRequest calls the generic ActOnLocalComputerRuntimeSetup builder with application/json body
 func NewActOnLocalComputerRuntimeSetupRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerRuntimeSetupJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -11770,6 +11886,11 @@ type ClientWithResponsesInterface interface {
 	ActOnLocalComputerPermissionWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ActOnLocalComputerPermissionResponse, error)
 
 	ActOnLocalComputerPermissionWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ActOnLocalComputerPermissionJSONRequestBody, reqEditors ...RequestEditorFn) (*ActOnLocalComputerPermissionResponse, error)
+
+	// ExecuteLocalComputerRoutinePrecheckWithBodyWithResponse request with any body
+	ExecuteLocalComputerRoutinePrecheckWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ExecuteLocalComputerRoutinePrecheckResponse, error)
+
+	ExecuteLocalComputerRoutinePrecheckWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ExecuteLocalComputerRoutinePrecheckJSONRequestBody, reqEditors ...RequestEditorFn) (*ExecuteLocalComputerRoutinePrecheckResponse, error)
 
 	// ActOnLocalComputerRuntimeSetupWithBodyWithResponse request with any body
 	ActOnLocalComputerRuntimeSetupWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ActOnLocalComputerRuntimeSetupResponse, error)
@@ -13929,6 +14050,44 @@ func (r ActOnLocalComputerPermissionResponse) ContentType() string {
 	return ""
 }
 
+type ExecuteLocalComputerRoutinePrecheckResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalComputerRoutinePrecheckResult
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON404      *NotFound
+	JSON409      *Conflict
+	JSON502      *BadGateway
+	JSON503      *ServiceUnavailable
+	JSON504      *ErrorResponse
+}
+
+// Status returns HTTPResponse.Status
+func (r ExecuteLocalComputerRoutinePrecheckResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ExecuteLocalComputerRoutinePrecheckResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ExecuteLocalComputerRoutinePrecheckResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type ActOnLocalComputerRuntimeSetupResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -15043,6 +15202,23 @@ func (c *ClientWithResponses) ActOnLocalComputerPermissionWithResponse(ctx conte
 		return nil, err
 	}
 	return ParseActOnLocalComputerPermissionResponse(rsp)
+}
+
+// ExecuteLocalComputerRoutinePrecheckWithBodyWithResponse request with arbitrary body returning *ExecuteLocalComputerRoutinePrecheckResponse
+func (c *ClientWithResponses) ExecuteLocalComputerRoutinePrecheckWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ExecuteLocalComputerRoutinePrecheckResponse, error) {
+	rsp, err := c.ExecuteLocalComputerRoutinePrecheckWithBody(ctx, tenantId, ownerActorId, computerId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseExecuteLocalComputerRoutinePrecheckResponse(rsp)
+}
+
+func (c *ClientWithResponses) ExecuteLocalComputerRoutinePrecheckWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ExecuteLocalComputerRoutinePrecheckJSONRequestBody, reqEditors ...RequestEditorFn) (*ExecuteLocalComputerRoutinePrecheckResponse, error) {
+	rsp, err := c.ExecuteLocalComputerRoutinePrecheck(ctx, tenantId, ownerActorId, computerId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseExecuteLocalComputerRoutinePrecheckResponse(rsp)
 }
 
 // ActOnLocalComputerRuntimeSetupWithBodyWithResponse request with arbitrary body returning *ActOnLocalComputerRuntimeSetupResponse
@@ -18423,6 +18599,88 @@ func ParseActOnLocalComputerPermissionResponse(rsp *http.Response) (*ActOnLocalC
 			return nil, err
 		}
 		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseExecuteLocalComputerRoutinePrecheckResponse parses an HTTP response from a ExecuteLocalComputerRoutinePrecheckWithResponse call
+func ParseExecuteLocalComputerRoutinePrecheckResponse(rsp *http.Response) (*ExecuteLocalComputerRoutinePrecheckResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ExecuteLocalComputerRoutinePrecheckResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalComputerRoutinePrecheckResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
 
 	}
 

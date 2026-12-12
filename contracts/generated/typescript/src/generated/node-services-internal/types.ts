@@ -466,6 +466,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/routine-precheck:execute": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Execute one read-only Routine precheck command inside an authorized WorkspaceGrant on an owned Local Computer */
+    post: operations["executeLocalComputerRoutinePrecheck"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/runtime-setup": {
     parameters: {
       query?: never;
@@ -1969,6 +1990,23 @@ export interface components {
       timeout_ms?: number;
       /** @description True when pre-warming a resident Live session without expecting user-facing speech or tool calls. */
       warmup?: boolean;
+    };
+    LocalComputerRoutinePrecheckRequest: {
+      workspace_grant_id: string;
+      command: string;
+      timeout_ms?: number;
+      /** Format: date-time */
+      expires_at?: string;
+    };
+    LocalComputerRoutinePrecheckResult: {
+      passed: boolean;
+      exit_code: number;
+      output?: string;
+      truncated: boolean;
+      detail?: string;
+      rejected_by_policy?: boolean;
+      timed_out?: boolean;
+      duration_ms: number;
     };
     /**
      * @description Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -3722,6 +3760,15 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
+    /** @description The authenticated principal cannot perform this action in the Tenant or Run. */
+    Forbidden: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
     /** @description Typed internal service failure. */
     DocumentInternalError: {
       headers: {
@@ -4644,6 +4691,50 @@ export interface operations {
       409: components["responses"]["Conflict"];
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  executeLocalComputerRoutinePrecheck: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalComputerRoutinePrecheckRequest"];
+      };
+    };
+    responses: {
+      /** @description Bounded read-only Routine precheck result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalComputerRoutinePrecheckResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Routine precheck timed out on the Local Computer. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
     };
   };
   actOnLocalComputerRuntimeSetup: {

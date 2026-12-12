@@ -203,18 +203,125 @@ func claimedRunResult(ctx context.Context, queries *store.Queries, owner context
 		}
 	}
 	var reasoningEffortOverride string
+	var modelOverride string
 	if owner.ContextKind == "meta" && owner.RoomID.Valid && owner.RoomID.String != "" {
 		override, overrideErr := queries.GetRoomReasoningEffortOverride(ctx, owner.RoomID.String)
 		if overrideErr != nil && !isNoRows(overrideErr) {
 			return ClaimLocalRunResult{}, overrideErr
 		}
 		reasoningEffortOverride = override
+		routineModelOverride, modelErr := resolveRoutineModelOverride(ctx, queries, owner, initial)
+		if modelErr != nil {
+			return ClaimLocalRunResult{}, modelErr
+		}
+		modelOverride = routineModelOverride
 	}
 	return ClaimLocalRunResult{Run: &ClaimedLocalRun{
 		RunID: run.RunID, AttemptCount: int(run.AttemptCount), Inputs: initial,
 		CancellationRequested: run.CancellationRequested, ContinuesContext: continues,
 		RecentMessages: recentMessages, ReasoningEffortOverride: reasoningEffortOverride,
+		ModelOverride: modelOverride,
 	}}, nil
+}
+
+// resolveRoutineModelOverride resolves the structured model_override for a Meta
+// Local Run whose initial inputs are exclusively fired Routine wakes. Interactive
+// conversation inputs short-circuit in memory without issuing an extra query.
+func resolveRoutineModelOverride(
+	ctx context.Context,
+	queries *store.Queries,
+	owner contextRecord,
+	initial []StoredRuntimeInput,
+) (string, error) {
+	if owner.ContextKind != "meta" {
+		return "", nil
+	}
+	messageIDs := routineCandidateMessageIDs(initial)
+	if len(messageIDs) == 0 {
+		return "", nil
+	}
+	rows, err := queries.ListMessagesRoutineModelOverrides(ctx, store.ListMessagesRoutineModelOverridesParams{
+		TenantID:   owner.TenantID,
+		MessageIds: messageIDs,
+	})
+	if err != nil {
+		return "", err
+	}
+	return selectUnanimousRoutineModelOverride(messageIDs, rows), nil
+}
+
+// routineCandidateMessageIDs returns the message IDs of initial inputs when
+// every input is an acceptedNotification carrying exclusively firedRoutine
+// messages. Any interactive human message or non-notification input returns nil
+// immediately without touching the database.
+func routineCandidateMessageIDs(initial []StoredRuntimeInput) []string {
+	if len(initial) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(initial))
+	ids := make([]string, 0, len(initial))
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		if _, exists := seen[id]; exists {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, input := range initial {
+		var envelope struct {
+			AcceptedNotification *struct {
+				Messages []struct {
+					ID           string `json:"id"`
+					FiredRoutine bool   `json:"firedRoutine"`
+				} `json:"messages"`
+			} `json:"acceptedNotification"`
+		}
+		if json.Unmarshal(input.Payload, &envelope) != nil || envelope.AcceptedNotification == nil {
+			return nil
+		}
+		if len(envelope.AcceptedNotification.Messages) == 0 {
+			return nil
+		}
+		for _, msg := range envelope.AcceptedNotification.Messages {
+			if !msg.FiredRoutine {
+				return nil
+			}
+			add(msg.ID)
+		}
+	}
+	for _, id := range runInputMessageIDs(initial) {
+		add(id)
+	}
+	return ids
+}
+
+func selectUnanimousRoutineModelOverride(
+	messageIDs []string,
+	rows []store.ListMessagesRoutineModelOverridesRow,
+) string {
+	if len(messageIDs) == 0 || len(rows) != len(messageIDs) {
+		return ""
+	}
+	resolved := ""
+	for _, row := range rows {
+		if strings.TrimSpace(row.FiredRoutineID) == "" {
+			return ""
+		}
+		override := strings.TrimSpace(row.ModelOverride)
+		if override == "" {
+			return ""
+		}
+		if resolved == "" {
+			resolved = override
+		} else if resolved != override {
+			return ""
+		}
+	}
+	return resolved
 }
 
 // continuesContext reports whether the Context received input before this

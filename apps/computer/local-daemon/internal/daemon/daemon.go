@@ -55,15 +55,18 @@ type Options struct {
 	TeamHubCLIBin string
 	// WindowsGitBash reports whether a usable non-WSL Git Bash executable is
 	// available on this Windows Computer. Nil indicates a non-Windows Computer.
-	WindowsGitBash      *bool
-	ComputerID          string
-	OperationResolver   OperationResolver
-	RetryDelay          func(attempt int) time.Duration
-	DisplayName         string
-	Runtimes            []string
-	EnabledRuntimes     []string
-	RuntimeDiagnostics  json.RawMessage
-	WorkspaceGrants     json.RawMessage
+	WindowsGitBash     *bool
+	ComputerID         string
+	OperationResolver  OperationResolver
+	RetryDelay         func(attempt int) time.Duration
+	DisplayName        string
+	Runtimes           []string
+	EnabledRuntimes    []string
+	RuntimeDiagnostics json.RawMessage
+	WorkspaceGrants    json.RawMessage
+	// WorkspaceGrantRoots maps grant_id to its authorized host RootPath for
+	// sandboxed local capability RPCs such as Routine prechecks.
+	WorkspaceGrantRoots map[string]lingercontext.WorkspaceGrant
 	StateDirectory      string
 	RuntimeHomeRoot     string
 	AntigravityHome     string
@@ -365,6 +368,10 @@ type Daemon struct {
 	// runnerDraining holds whether the current Agent Service declared
 	// serviceFeatureRunnerDraining in its welcome.
 	runnerDraining atomic.Bool
+	// routinePrecheck holds whether the current Agent Service declared
+	// serviceFeatureRoutinePrecheck in its welcome.
+	routinePrecheck     atomic.Bool
+	workspaceGrantRoots map[string]lingercontext.WorkspaceGrant
 	// authorityRevision counts, under admissionMu, the commands that can change
 	// what an accepted Operation may start with: Registration snapshots, Agent
 	// Runner commands and Context commands. A start whose revision is unchanged
@@ -581,6 +588,7 @@ func New(options Options) (*Daemon, error) {
 		runtimes:                 append([]string(nil), options.Runtimes...),
 		runtimeDiagnostics:       append(json.RawMessage(nil), options.RuntimeDiagnostics...),
 		workspaceGrants:          append(json.RawMessage(nil), options.WorkspaceGrants...),
+		workspaceGrantRoots:      cloneWorkspaceGrantRoots(options.WorkspaceGrantRoots),
 		stateDirectory:           options.StateDirectory,
 		runtimeHomeRoot:          options.RuntimeHomeRoot,
 		antigravityHome:          options.AntigravityHome,

@@ -51,6 +51,7 @@ import {
   registerLocalComputerAntigravityVaultRoutes,
   registerLocalComputerGoogleDirectRoutes,
   registerLocalComputerLookAroundRoutes,
+  registerLocalComputerRoutinePrecheckRoutes,
   registerLocalComputerSystemTelemetryRoutes,
   registerLocalComputerTtsRoutes,
 } from "./local-computer-http.js";
@@ -868,6 +869,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerAiControlRoutes(app, handlers);
   registerLocalComputerAntigravityVaultRoutes(app, handlers);
   registerLocalComputerGoogleDirectRoutes(app, handlers);
+  registerLocalComputerRoutinePrecheckRoutes(app, handlers);
   registerLocalComputerLookAroundRoutes(app, handlers);
 
   app.notFound((context) =>

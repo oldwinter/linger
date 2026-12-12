@@ -865,6 +865,14 @@ components:
             Optional per-Side-Chat reasoning effort override read atomically
             when this Local Run was claimed. Omitted when using the Agent's
             primary effort.
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Optional per-Run model or tier override from a fired Routine, read
+            atomically when this Local Run was claimed. Omitted when using the
+            Agent's configured model.
     AgentLocalRunRecentMessage:
       type: object
       additionalProperties: false

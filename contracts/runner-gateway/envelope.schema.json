@@ -87,6 +87,9 @@
           "$ref": "#/$defs/CapabilityRuntimeSetup"
         },
         {
+          "$ref": "#/$defs/CapabilityRoutinePrecheck"
+        },
+        {
           "$ref": "#/$defs/OperationPrepare"
         },
         {
@@ -277,6 +280,12 @@
           "$ref": "#/$defs/CapabilityRuntimeSetupFailed"
         },
         {
+          "$ref": "#/$defs/CapabilityRoutinePrecheckSucceeded"
+        },
+        {
+          "$ref": "#/$defs/CapabilityRoutinePrecheckFailed"
+        },
+        {
           "$ref": "#/$defs/OperationPrepared"
         },
         {
@@ -381,7 +390,8 @@
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
-        "runner_draining"
+        "runner_draining",
+        "routine_precheck"
       ]
     },
     "ReasoningEffort": {
@@ -3609,6 +3619,135 @@
             },
             "outcome": {
               "const": "failed"
+            }
+          }
+        }
+      ]
+    },
+    "RoutinePrecheckResult": {
+      "description": "Outcome of executing a read-only Routine precheck command inside an authorized WorkspaceGrant on the Local Computer Daemon.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "exit_code", "truncated", "duration_ms"],
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": -1,
+          "maximum": 255
+        },
+        "output": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "rejected_by_policy": {
+          "type": "boolean"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/NonNegativeInteger"
+        }
+      }
+    },
+    "CapabilityRoutinePrecheck": {
+      "description": "Runs one lexically validated read-only Routine precheck command inside the specified authorized WorkspaceGrant on the Local Computer Daemon.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "workspace_grant_id", "command"],
+          "properties": {
+            "type": {
+              "const": "execute"
+            },
+            "kind": {
+              "const": "routine_precheck"
+            },
+            "workspace_grant_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1000
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 500,
+              "maximum": 30000
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityRoutinePrecheckSucceeded": {
+      "description": "Returns the bounded read-only Routine precheck execution result.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "outcome", "result"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "routine_precheck"
+            },
+            "outcome": {
+              "const": "succeeded"
+            },
+            "result": {
+              "$ref": "#/$defs/RoutinePrecheckResult"
+            }
+          }
+        }
+      ]
+    },
+    "CapabilityRoutinePrecheckFailed": {
+      "description": "Reports why the Daemon could not evaluate the Routine precheck command.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "$ref": "#/$defs/LocalSkillCommandIdentity"
+        },
+        {
+          "type": "object",
+          "required": ["type", "kind", "outcome", "error"],
+          "properties": {
+            "type": {
+              "const": "executed"
+            },
+            "kind": {
+              "const": "routine_precheck"
+            },
+            "outcome": {
+              "const": "failed"
+            },
+            "error": {
+              "$ref": "#/$defs/AgentRunnerError"
             }
           }
         }

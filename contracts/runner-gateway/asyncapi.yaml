@@ -25,7 +25,7 @@ info:
     local_asr_transcribe, local_tts_action, local_tts_synthesize,
     local_tts_stream, model_source, download_source, runtime_setup,
     system_telemetry, local_ai_control, antigravity_vault, google_direct,
-    debug_history or cli_credential), local_tts.stream_chunk, agent_runner.state
+    routine_precheck, debug_history or cli_credential), local_tts.stream_chunk, agent_runner.state
     (state ready, removed or failed) and
     operation.input_result (outcome accepted, rejected or closed); the
     Operation family carries operation.start, operation.input, operation.ack,
@@ -235,6 +235,11 @@ info:
     expected_session_instance_id on execute:model_invoke and context_id on
     execute:local_tts_synthesize / execute:local_tts_stream travel only to
     Computer 0.78.0 and later.
+    execute with kind routine_precheck runs one lexically validated read-only
+    Routine precheck command inside an authorized WorkspaceGrant on the Local
+    Computer Daemon without starting a Runtime Operation or consuming LLM
+    tokens. The service sends it only to Computer 0.80.0 and later after
+    advertising routine_precheck in runner.welcome's service_features.
 x-frame-limits:
   maxBytes: 4194304
   maxDepth: 32

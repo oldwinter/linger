@@ -416,6 +416,21 @@ func parseSweepCommand(command string) ([]string, string) {
 	return words, ""
 }
 
+// ValidateReadOnlyGit checks whether git arguments satisfy the read-only allowlist.
+func ValidateReadOnlyGit(args []string) (bool, string) {
+	return validateReadOnlyGit(args)
+}
+
+// ValidateReadOnlyGH checks whether gh arguments satisfy the read-only allowlist.
+func ValidateReadOnlyGH(args []string) (bool, string) {
+	return validateReadOnlyGH(args)
+}
+
+// ValidateReadOnlyTeamHub checks whether teamhub arguments satisfy the read-only allowlist.
+func ValidateReadOnlyTeamHub(args []string) (bool, string) {
+	return validateReadOnlyTeamHub(args)
+}
+
 // validateReadOnlyGit permits only safe read-only git subcommands and rejects
 // configuration injection, arbitrary command execution, output redirection flags,
 // and all repository mutations.

@@ -194,6 +194,8 @@ export interface ExecutionSpec {
   onQueueWait?: (queueAhead: number) => void;
   /** Optional per-Run reasoning effort override (same harness and model). */
   reasoningEffortOverride?: string;
+  /** Optional per-Run model override (same harness, e.g. Routine model_override). */
+  modelOverride?: string;
   signal?: AbortSignal;
   resources?: ProviderResourceBundle;
   runContext?: ProviderRunContext;

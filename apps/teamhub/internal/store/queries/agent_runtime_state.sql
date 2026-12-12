@@ -2102,3 +2102,14 @@ WHERE run.context_key = ANY(sqlc.arg(context_keys)::text[])
   AND run.usage IS NOT NULL
   AND run.usage <> '{}'::jsonb
 ORDER BY run.context_key, run.created_at, run.run_id;
+
+-- name: ListMessagesRoutineModelOverrides :many
+SELECT m.id AS message_id,
+       coalesce(m.fired_routine_id, '')::text AS fired_routine_id,
+       coalesce(rr.model_override, '')::text AS model_override
+FROM messages m
+LEFT JOIN room_reminders rr
+  ON rr.id = m.fired_routine_id
+ AND rr.tenant_id = m.tenant_id
+WHERE m.tenant_id = sqlc.arg(tenant_id)::text
+  AND m.id = ANY(sqlc.arg(message_ids)::text[]);

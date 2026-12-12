@@ -216,6 +216,7 @@ describe("Runner Gateway local models", () => {
         "local_ai_control",
         "antigravity_vault",
         "google_direct",
+        "routine_precheck",
         "local_model_unavailable",
         "model_gateway_unavailable",
         "byok_authentication_failed",
