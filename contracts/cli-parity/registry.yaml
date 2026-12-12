@@ -1037,6 +1037,13 @@ operations:
       - stop
     server_action: stop_task
   - method: GET
+    path: /v0/rooms/{roomId}/context-telemetry
+    operation_id: getRoomContextTelemetry
+    domain: message
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human chat composer context ring and runtime telemetry popover inspection.
+  - method: GET
     path: /v0/rooms/{roomId}/documents
     operation_id: listRoomDocuments
     domain: docs

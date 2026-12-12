@@ -515,4 +515,43 @@ describe("WikiRefreshDiagnosticsBar", () => {
     ).toHaveAttribute("href", "/t/tenant-northstar/settings/system-models");
     expect(await screen.findByText("Following Another Me")).toBeVisible();
   });
+
+  it("renders a 4-segment source pipeline bar for published, pending, deferred, and excluded counts", () => {
+    const { container } = renderBar({
+      diagnostics: {
+        ...failedDiagnostics,
+        latest_refresh: {
+          ...failedDiagnostics.latest_refresh!,
+          status: "settled",
+          error_code: undefined,
+        },
+        sources: {
+          ...failedDiagnostics.sources,
+          published_count: 10,
+          pending_count: 3,
+          deferred_count: 2,
+          excluded_count: 5,
+        },
+      },
+      failed: false,
+      failureReason: undefined,
+    });
+
+    expect(screen.getByTestId("wiki-source-pipeline-bar")).toBeVisible();
+    expect(
+      screen.getByRole("img", { name: "Wiki source pipeline breakdown" }),
+    ).toBeVisible();
+    expect(
+      container.querySelector('[data-segment-id="published"]'),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-segment-id="pending"]'),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-segment-id="deferred"]'),
+    ).toBeInTheDocument();
+    expect(
+      container.querySelector('[data-segment-id="excluded"]'),
+    ).toBeInTheDocument();
+  });
 });

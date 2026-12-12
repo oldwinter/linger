@@ -207,6 +207,203 @@ describe("MessageActivitiesPanelTab", () => {
     expect(screen.getByText("Checking the latest output")).toBeVisible();
     expect(getMessageActivities.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
+
+  it("renders Turn Telemetry Header with usage bar, sparkline, tool durations, and inline compaction milestone", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/rooms/{roomId}/messages/{messageId}/activities",
+      () => ({
+        has_native_turn: true,
+        provider_kind: "codex",
+        records: [
+          {
+            category: "usage",
+            native_record: {
+              type: "event_msg",
+              payload: {
+                type: "token_count",
+                info: {
+                  model_context_window: 200_000,
+                  last_token_usage: {
+                    input_tokens: 10_000,
+                    cached_input_tokens: 8_000,
+                    output_tokens: 400,
+                  },
+                },
+              },
+            },
+            native_type: "event_msg.token_count",
+            ordinal: 0,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:00.000Z",
+          },
+          {
+            category: "tool_call",
+            native_record: {
+              type: "response_item",
+              payload: {
+                call_id: "call-read",
+                name: "read_file",
+                arguments: JSON.stringify({ path: "README.md" }),
+                type: "function_call",
+              },
+            },
+            native_type: "response_item.function_call",
+            ordinal: 1,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:00.200Z",
+            tool_call_id: "call-read",
+            tool_name: "read_file",
+          },
+          {
+            category: "tool_result",
+            native_record: {
+              type: "response_item",
+              payload: {
+                call_id: "call-read",
+                output: "hello",
+                type: "function_call_output",
+              },
+            },
+            native_type: "response_item.function_call_output",
+            ordinal: 2,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:00.350Z",
+            tool_call_id: "call-read",
+            tool_name: "read_file",
+          },
+          {
+            category: "usage",
+            native_record: {
+              type: "event_msg",
+              payload: {
+                type: "token_count",
+                info: {
+                  model_context_window: 200_000,
+                  last_token_usage: {
+                    input_tokens: 24_000,
+                    cached_input_tokens: 18_000,
+                    output_tokens: 600,
+                  },
+                },
+              },
+            },
+            native_type: "event_msg.token_count",
+            ordinal: 3,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:01.200Z",
+          },
+          {
+            category: "compaction",
+            native_record: {
+              type: "compacted",
+              tokens_before: 142_000,
+              tokens_after: 28_000,
+            },
+            native_type: "compacted",
+            ordinal: 4,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:01.500Z",
+          },
+          {
+            category: "tool_call",
+            native_record: {
+              type: "response_item",
+              payload: {
+                call_id: "call-bash",
+                name: "exec_command",
+                arguments: JSON.stringify({ cmd: "go test ./..." }),
+                type: "function_call",
+              },
+            },
+            native_type: "response_item.function_call",
+            ordinal: 5,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:01.600Z",
+            tool_call_id: "call-bash",
+            tool_name: "exec_command",
+          },
+          {
+            category: "tool_result",
+            native_record: {
+              type: "response_item",
+              payload: {
+                call_id: "call-bash",
+                output: "ok",
+                type: "function_call_output",
+              },
+            },
+            native_type: "response_item.function_call_output",
+            ordinal: 6,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:03.400Z",
+            tool_call_id: "call-bash",
+            tool_name: "exec_command",
+          },
+          {
+            category: "usage",
+            native_record: {
+              type: "event_msg",
+              payload: {
+                type: "token_count",
+                info: {
+                  model_context_window: 200_000,
+                  last_token_usage: {
+                    input_tokens: 30_000,
+                    cached_input_tokens: 22_000,
+                    output_tokens: 1_000,
+                  },
+                },
+              },
+            },
+            native_type: "event_msg.token_count",
+            ordinal: 7,
+            redacted_fields: [],
+            timestamp: "2026-12-12T10:00:03.600Z",
+          },
+        ],
+        status: "available",
+        truncated: false,
+      }),
+    );
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <MessageActivitiesPanelTab
+              hidden={false}
+              message={message()}
+              roomId="room-1"
+              tenantId="tenant-1"
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const header = await screen.findByTestId("turn-telemetry-header");
+    expect(header).toHaveTextContent("66K tok");
+    expect(header).toHaveTextContent("Cache 75%");
+    expect(header).toHaveTextContent("3.6s");
+    expect(header).toHaveTextContent("2 tools");
+    expect(header).toHaveTextContent("1 compaction");
+    expect(
+      screen.getByRole("img", { name: "Context usage growth across 3 steps" }),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("activity-compaction-milestone"),
+    ).toHaveTextContent("Compacted context · 142K → 28K");
+    const chips = screen.getAllByTestId("turn-tool-duration-chip");
+    expect(chips).toHaveLength(2);
+    expect(chips[0]).toHaveTextContent("150ms");
+    expect(chips[1]).toHaveTextContent("1.8s");
+  });
 });
 
 function message(): TeamHubMessage {

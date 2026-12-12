@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -50,6 +51,8 @@ type storedRuntimeDiagnostic struct {
 		AllowedReasoningEffort []string `json:"allowed_reasoning_effort"`
 		DefaultReasoningEffort string   `json:"default_reasoning_effort"`
 		IsDefault              bool     `json:"is_default"`
+		ContextWindow          int64    `json:"context_window"`
+		Link                   string   `json:"link"`
 	} `json:"models"`
 	ModelCatalogError json.RawMessage `json:"model_catalog_error"`
 	Preferred         bool            `json:"preferred"`
@@ -74,7 +77,13 @@ func listOwnedLocalComputers(ctx context.Context, queries *store.Queries, tenant
 	}
 	items := make([]httpapi.LocalComputer, 0, len(rows))
 	for _, row := range rows {
-		item, listed, err := projectStoredLocalComputer(row, tenantID, now)
+		var localSnapshot []byte
+		if snap, snapErr := queries.GetLocalComputerModelSnapshot(ctx, row.ComputerID); snapErr == nil {
+			localSnapshot = snap.Snapshot
+		} else if !errors.Is(snapErr, pgx.ErrNoRows) {
+			return nil, snapErr
+		}
+		item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, localSnapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -86,7 +95,7 @@ func listOwnedLocalComputers(ctx context.Context, queries *store.Queries, tenant
 }
 
 func projectStoredLocalComputer(row store.RuntimeLocalComputer, tenantID string, now time.Time) (httpapi.LocalComputer, bool, error) {
-	item, listed, err := projectStoredLocalComputerWithGrants(row, tenantID, now, true)
+	item, listed, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, true, nil)
 	if err != nil || !listed {
 		return httpapi.LocalComputer{}, false, err
 	}
@@ -98,11 +107,11 @@ func projectStoredLocalComputer(row store.RuntimeLocalComputer, tenantID string,
 // diagnostics can distinguish a missing writable grant from an offline or
 // unlisted Computer.
 func projectStoredLocalComputerForPlacement(row store.RuntimeLocalComputer, tenantID string, now time.Time) (httpapi.LocalComputer, error) {
-	item, _, err := projectStoredLocalComputerWithGrants(row, tenantID, now, false)
+	item, _, err := projectStoredLocalComputerWithGrantsAndSnapshot(row, tenantID, now, false, nil)
 	return item, err
 }
 
-func projectStoredLocalComputerWithGrants(row store.RuntimeLocalComputer, tenantID string, now time.Time, requireGrant bool) (httpapi.LocalComputer, bool, error) {
+func projectStoredLocalComputerWithGrantsAndSnapshot(row store.RuntimeLocalComputer, tenantID string, now time.Time, requireGrant bool, localSnapshot []byte) (httpapi.LocalComputer, bool, error) {
 	var storedGrants []storedWorkspaceGrant
 	if err := json.Unmarshal(row.WorkspaceGrants, &storedGrants); err != nil {
 		return httpapi.LocalComputer{}, false, err
@@ -129,7 +138,7 @@ func projectStoredLocalComputerWithGrants(row store.RuntimeLocalComputer, tenant
 	// 20s heartbeat keeps a connected Computer inside the freshness window.
 	online := row.Status == "online" && row.LastSeenAt.Valid &&
 		!row.LastSeenAt.Time.After(now) && now.Sub(row.LastSeenAt.Time) <= LocalComputerObservationFreshness
-	runtimes, err := projectStoredRuntimes(row.RuntimeDiagnostics)
+	runtimes, err := projectStoredRuntimesWithLocalSnapshot(row.RuntimeDiagnostics, localSnapshot)
 	if err != nil {
 		return httpapi.LocalComputer{}, false, err
 	}
@@ -159,6 +168,10 @@ func projectStoredLocalComputerWithGrants(row store.RuntimeLocalComputer, tenant
 }
 
 func projectStoredRuntimes(raw []byte) ([]httpapi.LocalComputerRuntime, error) {
+	return projectStoredRuntimesWithLocalSnapshot(raw, nil)
+}
+
+func projectStoredRuntimesWithLocalSnapshot(raw, localSnapshot []byte) ([]httpapi.LocalComputerRuntime, error) {
 	active, err := agentruntimestate.ActiveLocalRuntimeDiagnostics(raw)
 	if err != nil {
 		return nil, err
@@ -167,6 +180,7 @@ func projectStoredRuntimes(raw []byte) ([]httpapi.LocalComputerRuntime, error) {
 	if err := json.Unmarshal(active, &diagnostics); err != nil {
 		return nil, err
 	}
+	localModels := agentruntimestate.ParseLocalModelContextWindows(localSnapshot)
 	runtimes := make([]httpapi.LocalComputerRuntime, 0, len(diagnostics))
 	for _, diagnostic := range diagnostics {
 		status := httpapi.LocalRuntimeDiagnosticStatus(diagnostic.Status)
@@ -174,7 +188,7 @@ func projectStoredRuntimes(raw []byte) ([]httpapi.LocalComputerRuntime, error) {
 			continue
 		}
 		runtime := httpapi.LocalComputerRuntime{
-			Type: httpapi.LocalRuntimeType(diagnostic.Type), Status: status, Models: storedRuntimeModels(diagnostic),
+			Type: httpapi.LocalRuntimeType(diagnostic.Type), Status: status, Models: storedRuntimeModelsWithLocalModels(diagnostic, localModels),
 		}
 		if diagnostic.Version != "" {
 			runtime.Version = &diagnostic.Version
@@ -241,6 +255,13 @@ func isValidReasoningEffortToken(value string) bool {
 const maxRuntimeModelReasoningEfforts = 32
 
 func storedRuntimeModels(diagnostic storedRuntimeDiagnostic) []httpapi.AgentModel {
+	return storedRuntimeModelsWithLocalModels(diagnostic, nil)
+}
+
+func storedRuntimeModelsWithLocalModels(
+	diagnostic storedRuntimeDiagnostic,
+	localModels map[string]agentruntimestate.LocalModelContextEntry,
+) []httpapi.AgentModel {
 	if len(diagnostic.ModelCatalogError) > 0 && string(diagnostic.ModelCatalogError) != "null" {
 		return []httpapi.AgentModel{}
 	}
@@ -266,7 +287,15 @@ func storedRuntimeModels(diagnostic storedRuntimeDiagnostic) []httpapi.AgentMode
 			}
 		}
 		if stored.IsDefault {
-			model.IsDefault = &stored.IsDefault
+			isDefault := true
+			model.IsDefault = &isDefault
+		}
+		link := strings.TrimSpace(stored.Link)
+		if link != "" && len(link) <= 32 {
+			model.Link = &link
+		}
+		if cw := agentruntimestate.ResolveModelContextWindow(diagnostic.Type, stored.ID, stored.ContextWindow, link, localModels); cw > 0 {
+			model.ContextWindow = &cw
 		}
 		models = append(models, model)
 	}

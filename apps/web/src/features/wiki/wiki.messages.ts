@@ -431,6 +431,7 @@ export const wikiMessages = defineMessages("wiki", {
   diagRejectNoText: "No extractable text",
   diagRejectImportPending: "Import in progress",
   diagRejectTextPending: "Text indexing in progress",
+  diagSourcePipelineAria: "Wiki source pipeline breakdown",
   moreWikiPageActions: "More Wiki page actions",
   couldNotSend: "Could not send",
   introduceInRoom: "Introduce you in a Room",

@@ -54,6 +54,10 @@ const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
 }));
 
+const ComposerContextGauge = lazy(async () => ({
+  default: (await import("./composer-context-gauge")).ComposerContextGauge,
+}));
+
 const ComposerPrivacyShield = lazy(async () => ({
   default: (await import("@/features/local-jury/composer-privacy-shield"))
     .ComposerPrivacyShield,
@@ -812,21 +816,41 @@ export function RoomChatComposerSection({
         onOpenProfile={openActorProfile}
         onRemoveContextMessage={interactions.removeContext}
         modelSwitch={
-          directAgentRegistration ? (
-            <Suspense fallback={null}>
-              <DirectAgentModelSwitch
-                client={client}
-                currentActorId={currentActorId}
-                registration={directAgentRegistration}
-                busy={
-                  (agentAvailability.data?.items.find(
-                    (item) =>
-                      item.actor_id === directAgentRegistration.actor.id,
-                  )?.availability.active_task_count ?? 0) > 0
-                }
-                tenantId={tenantId}
-              />
-            </Suspense>
+          directAgentRegistration ||
+          (!room.archived_at &&
+            !room.channel &&
+            members.items.some((member) => member.actor.kind === "agent")) ? (
+            <div className="flex min-w-0 items-center gap-0.5">
+              <Suspense fallback={null}>
+                <ComposerContextGauge
+                  agentActorId={directAgentRegistration?.actor.id}
+                  agentWorking={agentWorking}
+                  client={client}
+                  computerId={
+                    directAgentRegistration?.runtime?.placement?.computer_id
+                  }
+                  enabled={!room.archived_at && !room.channel}
+                  roomId={roomId}
+                  tenantId={tenantId}
+                />
+              </Suspense>
+              {directAgentRegistration ? (
+                <Suspense fallback={null}>
+                  <DirectAgentModelSwitch
+                    client={client}
+                    currentActorId={currentActorId}
+                    registration={directAgentRegistration}
+                    busy={
+                      (agentAvailability.data?.items.find(
+                        (item) =>
+                          item.actor_id === directAgentRegistration.actor.id,
+                      )?.availability.active_task_count ?? 0) > 0
+                    }
+                    tenantId={tenantId}
+                  />
+                </Suspense>
+              ) : null}
+            </div>
           ) : undefined
         }
         onSend={handleSend}

@@ -1855,6 +1855,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/context-telemetry": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get per-Agent context occupancy and session token telemetry for a Room or Side Chat */
+    get: operations["getRoomContextTelemetry"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/work-items": {
     parameters: {
       query?: never;
@@ -8606,6 +8623,13 @@ export interface components {
       default_reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
       /** @description The model the Runtime runs when none is selected. */
       is_default?: boolean;
+      /**
+       * Format: int64
+       * @description Effective model context window size in tokens when reported by the Runtime or loaded local model posture.
+       */
+      context_window?: number;
+      /** @description Runtime credential link mode (such as api or subscription) when reported. */
+      link?: string;
     };
     LocalComputerRuntime: {
       type: components["schemas"]["LocalRuntimeType"];
@@ -12087,6 +12111,101 @@ export interface components {
       status: "canceled" | "already_claimed" | "not_queued";
       canceled_count: number;
     };
+    /**
+     * @description Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
+     * @enum {string}
+     */
+    RoomContextTelemetryAvailability:
+      | "exact"
+      | "stale_post_compaction"
+      | "unavailable";
+    RoomContextLastUsage: {
+      /** Format: int64 */
+      input: number;
+      /** Format: int64 */
+      cache_read: number;
+      /** Format: int64 */
+      cache_write: number;
+      /** Format: int64 */
+      output: number;
+      /** Format: int64 */
+      reasoning?: number;
+      /**
+       * Format: int64
+       * @description Total tokens occupying the context window on the latest step (input + cache_read + cache_write + output).
+       */
+      context_used_tokens: number;
+      /**
+       * Format: double
+       * @description Clamped context window occupancy percentage when context_window is known.
+       */
+      occupancy_pct?: number;
+      /**
+       * Format: double
+       * @description Prompt prefix cache hit ratio (cache_read / prompt_tokens * 100) when prompt tokens are non-zero.
+       */
+      cache_hit_pct?: number;
+    };
+    RoomContextSessionUsage: {
+      /** Format: int64 */
+      input: number;
+      /** Format: int64 */
+      cache_read: number;
+      /** Format: int64 */
+      cache_write: number;
+      /** Format: int64 */
+      output: number;
+      /** Format: int64 */
+      reasoning: number;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int32 */
+      run_count: number;
+    };
+    RoomContextCompactionState: {
+      /** Format: int64 */
+      period_started_at_ms?: number;
+      last_compacted_at?: components["schemas"]["Timestamp"];
+      /** Format: int32 */
+      succeeded_runs?: number;
+      notice_pending?: boolean;
+    };
+    /**
+     * @description Prompt sizing tier derived from the resolved context window.
+     * @enum {string}
+     */
+    RoomContextInstructionTier: "full" | "compact" | "minimal";
+    RoomAgentContextTelemetry: {
+      agent_actor_id: components["schemas"]["Id"];
+      agent_display_name?: string;
+      runtime_type?: components["schemas"]["LocalRuntimeType"];
+      model?: string;
+      link?: string;
+      availability: components["schemas"]["RoomContextTelemetryAvailability"];
+      /**
+       * Format: int64
+       * @description Resolved effective context window size in tokens; omitted when unknown.
+       */
+      context_window?: number;
+      /**
+       * Format: int64
+       * @description Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
+       */
+      compaction_threshold_tokens?: number;
+      last_usage?: components["schemas"]["RoomContextLastUsage"];
+      session_usage?: components["schemas"]["RoomContextSessionUsage"];
+      /** Format: int64 */
+      compaction_count: number;
+      compaction_state?: components["schemas"]["RoomContextCompactionState"];
+      instruction_tier: components["schemas"]["RoomContextInstructionTier"];
+      is_local: boolean;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    RoomContextTelemetryList: {
+      /** @description Effective Room or Side Chat Room ID the telemetry entries belong to. */
+      room_id: components["schemas"]["Id"];
+      items: components["schemas"]["RoomAgentContextTelemetry"][];
+    };
     WorkItemPage: {
       items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
@@ -12696,6 +12815,24 @@ export interface components {
      * @enum {string}
      */
     RoomRunStatusState: "active" | "completed" | "aborted";
+    RoomRunUsageSummary: {
+      /** Format: int64 */
+      input: number;
+      /** Format: int64 */
+      cache_read: number;
+      /** Format: int64 */
+      cache_write: number;
+      /** Format: int64 */
+      output: number;
+      /** Format: int64 */
+      reasoning?: number;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int64 */
+      compaction_count?: number;
+      model?: string;
+      provider?: string;
+    };
     RoomRunStatus: {
       run_id: components["schemas"]["Id"];
       /** @description The Room or Thread that shows this Run's status. */
@@ -12730,6 +12867,8 @@ export interface components {
       finished_at?: components["schemas"]["Timestamp"];
       /** @description Structured public failure recorded on a failed Run's terminal state, omitted for non-failed Runs or when no structured failure is present. */
       failure?: components["schemas"]["AgentRuntimeExecutionFailure"];
+      /** @description Compact token and compaction usage recorded on this Run when available. */
+      usage?: components["schemas"]["RoomRunUsageSummary"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
     };
@@ -21228,6 +21367,34 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getRoomContextTelemetry: {
+    parameters: {
+      query?: {
+        /** @description Optional Side Chat Room ID owned by this Room to inspect that Side Chat's isolated Agent execution context. */
+        side_chat_id?: string;
+      };
+      header?: never;
+      path: {
+        roomId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Per-Agent context occupancy, session usage, and compaction telemetry for active Room Agent members. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomContextTelemetryList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
     };
   };

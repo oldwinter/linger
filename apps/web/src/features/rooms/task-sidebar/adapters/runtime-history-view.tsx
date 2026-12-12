@@ -2,6 +2,10 @@ import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
 import { useId, useMemo, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import {
+  formatCompactTokens,
+  formatDurationMs,
+} from "@/components/ui/telemetry-viz";
 import { ActivityMessageOutput } from "@/features/rooms/runtime-status/activity-message-output";
 import { ActivityThoughtBlock } from "@/features/rooms/runtime-status/activity-thought-block";
 import { ActivityAccordion } from "@/features/rooms/runtime-status/runtime-activity-morph";
@@ -26,6 +30,7 @@ import { cn } from "@/lib/cn";
 import {
   activityMessageText,
   asObject,
+  extractCompactionInfo,
   indexToolCalls,
   isAssistantMessage,
   isEventRecord,
@@ -34,9 +39,11 @@ import {
   nativeCommand,
   nativeOutput,
   nativePayload,
+  pairDurationMs,
   reasoningText,
   stringValue,
   nativeToolResultFailed,
+  type ActivityCompactionInfo,
   type IndexedActivityRecord,
 } from "./native-activity-records";
 import { runPanelMessages as m } from "./run-panel.messages";
@@ -76,6 +83,8 @@ export function RuntimeHistoryView({
           <li className="mb-5 text-xs text-app-muted last:mb-0" key={item.key}>
             {t(m.recordOmittedTooLarge)}
           </li>
+        ) : item.kind === "compaction" ? (
+          <CompactionMilestoneRow info={item.info} key={item.key} />
         ) : (
           <RuntimeActivityRecord key={item.key} record={item.record} />
         ),
@@ -99,6 +108,7 @@ type ActivityTimelineItem =
     }
   | { key: string; kind: "message_output"; text: string }
   | { key: string; kind: "omitted" }
+  | { info: ActivityCompactionInfo; key: string; kind: "compaction" }
   | {
       kind: "record";
       key: string;
@@ -144,6 +154,23 @@ function activityTimelineItems(
         (isUserMessage(record) && activityMessageText(t, record).length > 240)
       )
         continue;
+    } else if (record.category === "compaction") {
+      const info = extractCompactionInfo(record);
+      const previous = items.at(-1);
+      if (previous?.kind === "compaction") {
+        previous.info = {
+          preTokens: previous.info.preTokens ?? info.preTokens,
+          postTokens: previous.info.postTokens ?? info.postTokens,
+          summary: previous.info.summary ?? info.summary,
+        };
+      } else {
+        items.push({
+          info,
+          key: `compaction-${record.ordinal}-${items.length}`,
+          kind: "compaction",
+        });
+      }
+      continue;
     } else if (
       record.category !== "tool_result" &&
       record.category !== "tool_call"
@@ -285,6 +312,7 @@ function presentHistoryCall(
       active: false,
     }),
     position,
+    durationMs: pairDurationMs(record, result),
     failed: nativeToolResultFailed(result ?? record),
     name: shownName,
     summary: toolNameLabel(shownName),
@@ -301,7 +329,16 @@ function HistoryToolRow({
   single?: boolean;
 }) {
   const t = useT();
-  const { glyph, label, name, summary, failed, deliveryCommand, output } = call;
+  const {
+    glyph,
+    label,
+    name,
+    summary,
+    durationMs,
+    failed,
+    deliveryCommand,
+    output,
+  } = call;
   const rowClass =
     "-ml-0.5 inline-flex max-w-full items-center gap-[7px] py-[3px] pr-1.5 pl-0.5 text-[13.5px] leading-[21px]";
   const content = (
@@ -314,6 +351,14 @@ function HistoryToolRow({
         <Icon icon={glyph} size={14} />
       </span>
       <span className="truncate">{single ? summary : name}</span>
+      {durationMs !== undefined ? (
+        <span
+          className="shrink-0 font-mono text-[11px] text-app-muted tabular-nums"
+          data-testid="activity-tool-duration"
+        >
+          {formatDurationMs(durationMs)}
+        </span>
+      ) : null}
       {failed && (
         <span className="text-xs text-app-danger">
           {t(runtimeStatusMessages.outcomeFailed)}
@@ -383,5 +428,41 @@ function RuntimeActivityRecord({
       phase={record.phase}
       text={activityMessageText(t, record)}
     />
+  );
+}
+
+function CompactionMilestoneRow({ info }: { info: ActivityCompactionInfo }) {
+  const t = useT();
+  const label =
+    info.preTokens && info.postTokens
+      ? t(m.compactedContextRange, {
+          before: formatCompactTokens(info.preTokens),
+          after: formatCompactTokens(info.postTokens),
+        })
+      : info.preTokens
+        ? t(m.compactedContextBefore, {
+            before: formatCompactTokens(info.preTokens),
+          })
+        : t(m.compactedContext);
+
+  return (
+    <li
+      className="mb-5 flex items-center gap-2 last:mb-0"
+      data-testid="activity-compaction-milestone"
+    >
+      <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+      <span
+        className="inline-flex items-center gap-1.5 rounded-[4px] bg-muted px-2 py-0.5 text-[11px] font-medium text-secondary-foreground tabular-nums"
+        title={info.summary}
+      >
+        <span
+          aria-hidden="true"
+          className="size-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: "var(--telemetry-compressed)" }}
+        />
+        <span>{label}</span>
+      </span>
+      <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+    </li>
   );
 }

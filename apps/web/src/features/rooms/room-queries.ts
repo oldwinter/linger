@@ -7,6 +7,7 @@ import type {
   TeamHubDocument,
   TeamHubMessage,
   TeamHubMessagePinList,
+  TeamHubRoomContextTelemetryList,
   TeamHubRoomQueuedMessageList,
   TeamHubRunStatusList,
 } from "@/features/teamhub/teamhub-types";
@@ -100,6 +101,54 @@ export function roomQueuedMessagesQueryKey(tenantId: string, roomId: string) {
     roomId,
     "queued-messages",
   ] as const;
+}
+
+export function roomContextTelemetryQueryKey(
+  tenantId: string,
+  roomId: string,
+  sideChatId?: string,
+) {
+  return sideChatId
+    ? ([
+        ...teamHubQueryRoot,
+        tenantId,
+        "room",
+        roomId,
+        "context-telemetry",
+        sideChatId,
+      ] as const)
+    : ([
+        ...teamHubQueryRoot,
+        tenantId,
+        "room",
+        roomId,
+        "context-telemetry",
+      ] as const);
+}
+
+export function roomContextTelemetryQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  roomId: string,
+  sideChatId?: string,
+) {
+  return queryOptions<TeamHubRoomContextTelemetryList>({
+    queryKey: roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
+    queryFn: async () => {
+      const list = await teamHubData(
+        client.api.GET("/v0/rooms/{roomId}/context-telemetry", {
+          params: {
+            path: { roomId },
+            ...(sideChatId ? { query: { side_chat_id: sideChatId } } : {}),
+          },
+        }),
+      );
+      const expectedRoomId = sideChatId ?? roomId;
+      return requireScope(list.room_id === expectedRoomId, list);
+    },
+    staleTime: 15_000,
+    retry: false,
+  });
 }
 
 export function roomRuntimePresentationEventsQueryKey(

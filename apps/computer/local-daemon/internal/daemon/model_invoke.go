@@ -215,6 +215,8 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 			if reportedModel == "" {
 				reportedModel = invokeModel
 			}
+			promptTokens := max(result.Usage.InputTokens, max(result.Usage.CachedInputTokens, 0)+max(result.Usage.CacheWriteInputTokens, 0))
+			contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, reportedModel)
 			d.telemetryTracker.RecordModelResponse(
 				entry.id,
 				telemetryClientLabel(command.RuntimeType),
@@ -223,11 +225,11 @@ func (d *Daemon) runModelInvoke(ctx context.Context, stream transport.Stream, co
 				receivedAt,
 				time.Time{},
 				time.Now(),
-				result.Usage.InputTokens,
-				result.Usage.CachedInputTokens,
-				result.Usage.OutputTokens,
+				promptTokens,
+				max(result.Usage.CachedInputTokens, 0),
+				max(result.Usage.OutputTokens, 0),
 				gatewayMs,
-				0,
+				contextWindow,
 			)
 		} else {
 			d.telemetryTracker.FinishRequest(entry.id)

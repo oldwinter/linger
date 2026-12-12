@@ -1870,6 +1870,10 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
+    .on("GET", "/v0/rooms/{roomId}/context-telemetry", ({ params, query }) => ({
+      items: [],
+      room_id: query.get("side_chat_id") || params.roomId!,
+    }))
     .on(
       "POST",
       "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",

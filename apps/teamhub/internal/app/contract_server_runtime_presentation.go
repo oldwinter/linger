@@ -16,6 +16,21 @@ func (a *App) listRoomRunStatuses(c *gin.Context) {
 	c.JSON(http.StatusOK, httpapi.RoomRunStatusList{Items: items})
 }
 
+func (a *App) getRoomContextTelemetry(c *gin.Context) {
+	params := contractParams[httpapi.GetRoomContextTelemetryParams](c)
+	result, err := a.collaboration.RoomContextTelemetry(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("roomId"),
+		stringValue(params.SideChatId),
+	)
+	if a.notFoundOrError(c, "load Room context telemetry", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
 func (a *App) listRoomRuntimePresentationRuns(c *gin.Context) {
 	params := contractParams[httpapi.ListRoomRuntimePresentationRunsParams](c)
 	roomID := c.Param("roomId")

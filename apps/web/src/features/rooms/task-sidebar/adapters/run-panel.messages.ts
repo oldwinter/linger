@@ -29,4 +29,8 @@ export const runPanelMessages = defineMessages("runPanel", {
   files: "files",
   // A search and the folder it looked in.
   searchIn: "{query} in {scope}",
+  // Inline compaction milestones inside native activity timelines.
+  compactedContext: "Compacted context",
+  compactedContextRange: "Compacted context · {before} → {after}",
+  compactedContextBefore: "Compacted context · {before} before",
 });

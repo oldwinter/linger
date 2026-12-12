@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -139,9 +140,10 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			FirstItemAtUnixMs int64  `json:"first_item_at_unix_ms"`
 			RespondedAtUnixMs int64  `json:"responded_at_unix_ms"`
 			Usage             struct {
-				Input     int64 `json:"input"`
-				CacheRead int64 `json:"cache_read"`
-				Output    int64 `json:"output"`
+				Input      int64 `json:"input"`
+				CacheRead  int64 `json:"cache_read"`
+				CacheWrite int64 `json:"cache_write"`
+				Output     int64 `json:"output"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(payload, &frame) != nil {
@@ -161,6 +163,8 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 		if frame.RespondedAtUnixMs > 0 {
 			completedAt = time.UnixMilli(frame.RespondedAtUnixMs)
 		}
+		promptTokens := max(frame.Usage.Input, 0) + max(frame.Usage.CacheRead, 0) + max(frame.Usage.CacheWrite, 0)
+		contextWindow := d.resolveTelemetryContextWindow(command.RuntimeType, modelID)
 		d.telemetryTracker.RecordModelResponse(
 			command.OperationID,
 			telemetryClientLabel(command.RuntimeType),
@@ -169,13 +173,85 @@ func (d *Daemon) observeOperationTelemetry(command protocol.Command, payload jso
 			startedAt,
 			firstAt,
 			completedAt,
-			frame.Usage.Input,
-			frame.Usage.CacheRead,
-			frame.Usage.Output,
+			promptTokens,
+			max(frame.Usage.CacheRead, 0),
+			max(frame.Usage.Output, 0),
 			0,
-			0,
+			contextWindow,
 		)
 	}
+}
+
+func (d *Daemon) resolveTelemetryContextWindow(runtimeType, modelID string) uint64 {
+	rt := strings.TrimSpace(runtimeType)
+	model := strings.TrimSpace(modelID)
+	if rt == "" {
+		return 0
+	}
+	if localWindow := d.resolveLocalModelContextWindow(rt, model, 0); localWindow > 0 {
+		return uint64(localWindow)
+	}
+	d.inventoryMu.RLock()
+	rawDiag := append([]byte(nil), d.runtimeDiagnostics...)
+	d.inventoryMu.RUnlock()
+	if len(rawDiag) == 0 {
+		return 0
+	}
+	var diagnostics []struct {
+		Type   string `json:"type"`
+		Models []struct {
+			ID            string `json:"id"`
+			IsDefault     bool   `json:"is_default"`
+			ContextWindow int64  `json:"context_window"`
+			Link          string `json:"link"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(rawDiag, &diagnostics) != nil {
+		return 0
+	}
+	normalizedTarget := model
+	if rt == "pi" {
+		normalizedTarget = localmodels.NormalizeLocalPiModel(model)
+	}
+	for _, entry := range diagnostics {
+		if entry.Type != rt || len(entry.Models) == 0 {
+			continue
+		}
+		matchedIndex := -1
+		for i, candidate := range entry.Models {
+			if candidate.ID == model ||
+				(rt == "pi" && normalizedTarget != "" && localmodels.NormalizeLocalPiModel(candidate.ID) == normalizedTarget) {
+				matchedIndex = i
+				break
+			}
+		}
+		if matchedIndex == -1 && (model == "" || model == rt || model == rt+"-default") {
+			for i, candidate := range entry.Models {
+				if candidate.IsDefault {
+					matchedIndex = i
+					break
+				}
+			}
+			if matchedIndex == -1 {
+				matchedIndex = 0
+			}
+		}
+		if matchedIndex == -1 {
+			return 0
+		}
+		matched := entry.Models[matchedIndex]
+		if matched.ContextWindow > 0 {
+			return uint64(matched.ContextWindow)
+		}
+		if rt == "claude" && strings.TrimSpace(matched.Link) == "subscription" {
+			if strings.HasSuffix(matched.ID, "[1m]") {
+				return 1_000_000
+			}
+			return 200_000
+		}
+		return 0
+	}
+	return 0
 }
 
 func telemetryClientLabel(runtimeType string) string {

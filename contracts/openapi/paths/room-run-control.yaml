@@ -227,3 +227,32 @@ cancelQueuedMessage:
         $ref: "../components/common.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+contextTelemetry:
+  get:
+    operationId: getRoomContextTelemetry
+    summary: Get per-Agent context occupancy and session token telemetry for a Room or Side Chat
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: side_chat_id
+        in: query
+        required: false
+        description: Optional Side Chat Room ID owned by this Room to inspect that Side Chat's isolated Agent execution context.
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Per-Agent context occupancy, session usage, and compaction telemetry for active Room Agent members.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/RoomContextTelemetryList"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

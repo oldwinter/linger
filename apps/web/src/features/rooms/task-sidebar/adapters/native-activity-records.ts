@@ -620,3 +620,409 @@ export function asObject(value: unknown): JsonObject | undefined {
 export function stringValue(value: unknown) {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
+
+export interface ActivityCompactionInfo {
+  readonly preTokens?: number;
+  readonly postTokens?: number;
+  readonly summary?: string;
+}
+
+export interface TurnToolTiming {
+  readonly id: string;
+  readonly toolCallId?: string;
+  readonly name: string;
+  readonly durationMs: number;
+  readonly offsetMs: number;
+  readonly failed: boolean;
+}
+
+export interface TurnUsageStep {
+  readonly ordinal: number;
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly contextUsedTokens: number;
+  readonly contextWindow?: number;
+}
+
+export interface TurnTelemetrySummary {
+  readonly hasUsage: boolean;
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly totalTokens: number;
+  readonly lastContextUsedTokens: number;
+  readonly contextWindow?: number;
+  readonly cacheHitPct?: number;
+  readonly contextGrowthSeries: readonly number[];
+  readonly totalDurationMs?: number;
+  readonly toolCount: number;
+  readonly failedToolCount: number;
+  readonly toolTimings: readonly TurnToolTiming[];
+  readonly compactionCount: number;
+}
+
+function nonNegativeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function parseTimestampMs(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/** Duration in milliseconds between a paired tool_call and its tool_result. */
+export function pairDurationMs(
+  callRecord: TeamHubMessageActivityRecord,
+  resultRecord: TeamHubMessageActivityRecord | undefined,
+): number | undefined {
+  if (!resultRecord || resultRecord === callRecord) return undefined;
+  const start = parseTimestampMs(callRecord.timestamp);
+  const end = parseTimestampMs(resultRecord.timestamp);
+  if (start === undefined || end === undefined || end < start) return undefined;
+  return end - start;
+}
+
+/** Extracts pre/post token metadata from any Runtime's compaction record. */
+export function extractCompactionInfo(
+  record: TeamHubMessageActivityRecord,
+): ActivityCompactionInfo {
+  const native = asObject(record.native_record);
+  const payload = nativePayload(record);
+  const compactMeta =
+    asObject(native?.compactMetadata) ??
+    asObject(native?.compact_metadata) ??
+    asObject(payload?.compactMetadata) ??
+    asObject(payload?.compact_metadata);
+
+  const preTokens =
+    nonNegativeNumber(compactMeta?.preTokens) ??
+    nonNegativeNumber(compactMeta?.pre_tokens) ??
+    nonNegativeNumber(native?.tokensBefore) ??
+    nonNegativeNumber(native?.pre_tokens) ??
+    nonNegativeNumber(native?.tokens_before) ??
+    nonNegativeNumber(payload?.tokensBefore) ??
+    nonNegativeNumber(payload?.pre_tokens) ??
+    nonNegativeNumber(payload?.tokens_before);
+
+  const postTokens =
+    nonNegativeNumber(compactMeta?.postTokens) ??
+    nonNegativeNumber(compactMeta?.post_tokens) ??
+    nonNegativeNumber(native?.tokensAfter) ??
+    nonNegativeNumber(native?.post_tokens) ??
+    nonNegativeNumber(native?.tokens_after) ??
+    nonNegativeNumber(payload?.tokensAfter) ??
+    nonNegativeNumber(payload?.post_tokens) ??
+    nonNegativeNumber(payload?.tokens_after);
+
+  const summary = stringValue(native?.summary) ?? stringValue(payload?.summary);
+
+  return {
+    ...(preTokens !== undefined && preTokens > 0 ? { preTokens } : {}),
+    ...(postTokens !== undefined && postTokens > 0 ? { postTokens } : {}),
+    ...(summary ? { summary } : {}),
+  };
+}
+
+interface ParsedUsageSample {
+  readonly step: TurnUsageStep;
+  readonly isCumulativeCodexSnapshot: boolean;
+  readonly cumulativeTotal?: {
+    readonly input: number;
+    readonly cacheRead: number;
+    readonly cacheWrite: number;
+    readonly output: number;
+    readonly reasoning: number;
+  };
+}
+
+function parseTokenObject(obj: JsonObject): {
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
+  readonly reasoning: number;
+} | null {
+  const rawInput =
+    nonNegativeNumber(obj.input_tokens) ??
+    nonNegativeNumber(obj.inputTokens) ??
+    nonNegativeNumber(obj.prompt_tokens) ??
+    nonNegativeNumber(obj.input);
+  const cacheRead =
+    nonNegativeNumber(obj.cache_read_input_tokens) ??
+    nonNegativeNumber(obj.cached_input_tokens) ??
+    nonNegativeNumber(obj.cachedReadTokens) ??
+    nonNegativeNumber(obj.cache_read) ??
+    nonNegativeNumber(obj.cacheRead) ??
+    0;
+  const cacheWrite =
+    nonNegativeNumber(obj.cache_creation_input_tokens) ??
+    nonNegativeNumber(obj.cache_write_input_tokens) ??
+    nonNegativeNumber(obj.cachedWriteTokens) ??
+    nonNegativeNumber(obj.cache_write) ??
+    nonNegativeNumber(obj.cacheWrite) ??
+    0;
+  const output =
+    nonNegativeNumber(obj.output_tokens) ??
+    nonNegativeNumber(obj.outputTokens) ??
+    nonNegativeNumber(obj.completion_tokens) ??
+    nonNegativeNumber(obj.output) ??
+    0;
+  const reasoning =
+    nonNegativeNumber(obj.reasoning_output_tokens) ??
+    nonNegativeNumber(obj.reasoning_tokens) ??
+    nonNegativeNumber(obj.thinking_tokens) ??
+    nonNegativeNumber(obj.thoughtTokens) ??
+    nonNegativeNumber(obj.reasoning) ??
+    0;
+
+  if (
+    rawInput === undefined &&
+    cacheRead === 0 &&
+    cacheWrite === 0 &&
+    output === 0
+  ) {
+    return null;
+  }
+
+  // Codex `input_tokens` includes `cached_input_tokens`; Anthropic / Pi /
+  // Antigravity report uncached input separately.
+  const isCodexStyle =
+    obj.cached_input_tokens !== undefined &&
+    obj.cache_read_input_tokens === undefined &&
+    obj.cache_creation_input_tokens === undefined;
+  const input = isCodexStyle
+    ? Math.max(0, (rawInput ?? 0) - cacheRead - cacheWrite)
+    : (rawInput ?? 0);
+
+  return { input, cacheRead, cacheWrite, output, reasoning };
+}
+
+function extractUsageSample(
+  record: TeamHubMessageActivityRecord,
+): ParsedUsageSample | null {
+  const native = asObject(record.native_record);
+  const payload = nativePayload(record);
+  const message = asObject(native?.message);
+
+  // 1. Codex `event_msg.token_count` carries `payload.info.last_token_usage`
+  //    and `payload.info.total_token_usage`.
+  const info = asObject(payload?.info) ?? asObject(native?.info);
+  if (info) {
+    const contextWindow =
+      nonNegativeNumber(info.model_context_window) ??
+      nonNegativeNumber(info.context_window);
+    const lastObj = asObject(info.last_token_usage);
+    const totalObj = asObject(info.total_token_usage);
+    const parsedLast = lastObj ? parseTokenObject(lastObj) : null;
+    const parsedTotal = totalObj ? parseTokenObject(totalObj) : null;
+    const stepCounts = parsedLast ?? parsedTotal;
+    if (!stepCounts) return null;
+    const contextUsedTokens =
+      stepCounts.input +
+      stepCounts.cacheRead +
+      stepCounts.cacheWrite +
+      stepCounts.output;
+    if (contextUsedTokens <= 0) return null;
+    return {
+      isCumulativeCodexSnapshot: parsedTotal !== null,
+      ...(parsedTotal ? { cumulativeTotal: parsedTotal } : {}),
+      step: {
+        ordinal: record.ordinal,
+        ...stepCounts,
+        contextUsedTokens,
+        ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
+      },
+    };
+  }
+
+  // 2. Explicit `category === "usage"` or embedded `message.usage` / `usage`.
+  const usageObj =
+    asObject(message?.usage) ??
+    asObject(payload?.usage) ??
+    asObject(native?.usage) ??
+    (record.category === "usage" ? (payload ?? native) : undefined);
+  if (!usageObj) return null;
+
+  // Avoid double counting if a Claude/Pi assistant line is already expanded,
+  // because extractTurnTelemetry inspects the raw records before expansion.
+  const parsed = parseTokenObject(usageObj);
+  if (!parsed) return null;
+  const contextUsedTokens =
+    parsed.input + parsed.cacheRead + parsed.cacheWrite + parsed.output;
+  if (contextUsedTokens <= 0) return null;
+
+  const contextWindow =
+    nonNegativeNumber(payload?.context_window) ??
+    nonNegativeNumber(native?.context_window) ??
+    nonNegativeNumber(usageObj.context_window);
+
+  return {
+    isCumulativeCodexSnapshot: false,
+    step: {
+      ordinal: record.ordinal,
+      ...parsed,
+      contextUsedTokens,
+      ...(contextWindow && contextWindow > 0 ? { contextWindow } : {}),
+    },
+  };
+}
+
+/**
+ * Extracts turn-level token usage, cache hit ratio, multi-step context growth
+ * series, compaction count, total duration, and paired per-tool durations from
+ * native Message activity records.
+ */
+export function extractTurnTelemetry(
+  records: readonly TeamHubMessageActivityRecord[],
+): TurnTelemetrySummary {
+  const ordered = [...records].sort((a, b) => a.ordinal - b.ordinal);
+
+  let minTs: number | undefined;
+  let maxTs: number | undefined;
+  for (const record of ordered) {
+    const ts = parseTimestampMs(record.timestamp);
+    if (ts === undefined) continue;
+    if (minTs === undefined || ts < minTs) minTs = ts;
+    if (maxTs === undefined || ts > maxTs) maxTs = ts;
+  }
+
+  // Extract usage steps (deduplicating identical consecutive Codex snapshots).
+  const steps: TurnUsageStep[] = [];
+  let codexTotals: ParsedUsageSample["cumulativeTotal"] | undefined;
+  let lastStepSignature = "";
+  let contextWindow: number | undefined;
+  let compactionCount = 0;
+  let prevWasCompaction = false;
+
+  for (const record of ordered) {
+    if (record.category === "compaction") {
+      if (!prevWasCompaction) {
+        compactionCount += 1;
+      }
+      prevWasCompaction = true;
+      continue;
+    }
+    prevWasCompaction = false;
+
+    const sample = extractUsageSample(record);
+    if (!sample) continue;
+    if (sample.step.contextWindow) {
+      contextWindow = sample.step.contextWindow;
+    }
+    if (sample.cumulativeTotal) {
+      codexTotals = sample.cumulativeTotal;
+    }
+    const sig = `${sample.step.input}:${sample.step.cacheRead}:${sample.step.cacheWrite}:${sample.step.output}:${sample.step.reasoning}`;
+    if (sample.isCumulativeCodexSnapshot && sig === lastStepSignature) {
+      continue;
+    }
+    lastStepSignature = sig;
+    steps.push(sample.step);
+  }
+
+  let input = 0;
+  let cacheRead = 0;
+  let cacheWrite = 0;
+  let output = 0;
+  let reasoning = 0;
+
+  if (codexTotals && steps.length > 0) {
+    // When Codex provides per-step last_token_usage across distinct steps, sum
+    // those steps for turn totals so prior turns in the session are not double-counted.
+    for (const step of steps) {
+      input += step.input;
+      cacheRead += step.cacheRead;
+      cacheWrite += step.cacheWrite;
+      output += step.output;
+      reasoning += step.reasoning;
+    }
+  } else {
+    for (const step of steps) {
+      input += step.input;
+      cacheRead += step.cacheRead;
+      cacheWrite += step.cacheWrite;
+      output += step.output;
+      reasoning += step.reasoning;
+    }
+  }
+
+  const totalTokens = input + cacheRead + cacheWrite + output;
+  const lastStep = steps.at(-1);
+  const promptTotal = input + cacheRead + cacheWrite;
+  const cacheHitPct =
+    promptTotal > 0
+      ? Math.round((cacheRead / promptTotal) * 1000) / 10
+      : undefined;
+
+  // Pair tool calls and measure durations.
+  const indexed = indexToolCalls(ordered);
+  let toolCount = 0;
+  let failedToolCount = 0;
+  const toolTimings: TurnToolTiming[] = [];
+
+  for (const entry of indexed) {
+    if (entry.record.category !== "tool_call") continue;
+    const cmd = nativeCommand(entry.record);
+    // Skip internal TeamHub message delivery shell commands when counting tools.
+    if (cmd?.messageDelivery) continue;
+    toolCount += 1;
+    const failed = nativeToolResultFailed(entry.result ?? entry.record);
+    if (failed) failedToolCount += 1;
+    const durationMs = pairDurationMs(entry.record, entry.result);
+    if (durationMs !== undefined) {
+      const startTs = parseTimestampMs(entry.record.timestamp);
+      const offsetMs =
+        startTs !== undefined && minTs !== undefined
+          ? Math.max(0, startTs - minTs)
+          : 0;
+      const invocation = asObject(nativePayload(entry.record)?.invocation);
+      const name =
+        stringValue(invocation?.tool) ??
+        entry.record.tool_name ??
+        entry.record.native_type.split(".").at(-1) ??
+        "tool";
+      toolTimings.push({
+        id: `${entry.record.ordinal}-${entry.position}`,
+        ...(entry.record.tool_call_id
+          ? { toolCallId: entry.record.tool_call_id }
+          : {}),
+        name,
+        durationMs,
+        offsetMs,
+        failed,
+      });
+    }
+  }
+
+  const totalDurationMs =
+    minTs !== undefined && maxTs !== undefined && maxTs > minTs
+      ? maxTs - minTs
+      : undefined;
+
+  return {
+    hasUsage: steps.length > 0 && totalTokens > 0,
+    input,
+    cacheRead,
+    cacheWrite,
+    output,
+    reasoning,
+    totalTokens,
+    lastContextUsedTokens: lastStep?.contextUsedTokens ?? 0,
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
+    contextGrowthSeries: steps.map((step) => step.contextUsedTokens),
+    ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+    toolCount,
+    failedToolCount,
+    toolTimings,
+    compactionCount,
+  };
+}

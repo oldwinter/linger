@@ -2479,6 +2479,8 @@ paths:
     $ref: '../paths/room-run-control.yaml#/steerQueuedMessage'
   /v0/rooms/{roomId}/queued-messages/{messageId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelQueuedMessage'
+  /v0/rooms/{roomId}/context-telemetry:
+    $ref: '../paths/room-run-control.yaml#/contextTelemetry'
   /v0/rooms/{roomId}/work-items:
     parameters:
       - $ref: '#/components/parameters/RoomId'

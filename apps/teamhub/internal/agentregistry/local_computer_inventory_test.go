@@ -294,3 +294,85 @@ func TestResolveSubscriptionModelTargetValidatesCatalogAndEffort(t *testing.T) {
 		t.Fatalf("uncataloged runtime = (%q,%q,%v), want (gemini-4-neon,xhigh,nil)", model, effort, err)
 	}
 }
+
+func TestProjectStoredRuntimesProjectsContextWindowLinkAndFallbacks(t *testing.T) {
+	rawDiag := []byte(`[
+		{"type":"claude","status":"ready","protocol":"stream-json","checked_at":"2026-12-12T00:00:00Z","models":[
+			{"id":"claude-sonnet-4-6","label":"Claude Sonnet 4.6","link":"subscription"},
+			{"id":"claude-opus-4-6[1m]","label":"Claude Opus 4.6 1M","link":"subscription"},
+			{"id":"claude-api-model","label":"Claude API","context_window":250000,"link":"api"}
+		]},
+		{"type":"codex","status":"ready","protocol":"app-server","checked_at":"2026-12-12T00:00:00Z","models":[
+			{"id":"gpt-5.4","label":"GPT-5.4","context_window":400000,"link":"api"}
+		]},
+		{"type":"pi","status":"ready","protocol":"rpc","checked_at":"2026-12-12T00:00:00Z","models":[
+			{"id":"localmodels-lib-qwen3/Qwen3-32B","label":"Qwen3 32B","context_window":65536},
+			{"id":"localmodels-lib-llama3/Llama3-8B","label":"Llama3 8B"}
+		]}
+	]`)
+	localSnap := []byte(`{
+		"available": true,
+		"models": [
+			{
+				"pi_model": "localmodels-lib-qwen3/Qwen3-32B",
+				"state": "loaded",
+				"context_tokens": 65536,
+				"effective_posture": {"context_tokens": 32768}
+			},
+			{
+				"pi_model": "localmodels-lib-llama3/Llama3-8B",
+				"state": "downloaded",
+				"context_tokens": 16384
+			}
+		]
+	}`)
+
+	runtimes, err := projectStoredRuntimesWithLocalSnapshot(rawDiag, localSnap)
+	if err != nil {
+		t.Fatalf("projectStoredRuntimesWithLocalSnapshot err=%v", err)
+	}
+	if len(runtimes) != 3 {
+		t.Fatalf("runtimes len = %d, want 3", len(runtimes))
+	}
+
+	byType := map[httpapi.LocalRuntimeType]httpapi.LocalComputerRuntime{}
+	for _, rt := range runtimes {
+		byType[rt.Type] = rt
+	}
+
+	claudeModels := byType[httpapi.LocalRuntimeTypeClaude].Models
+	if len(claudeModels) != 3 {
+		t.Fatalf("claude models = %+v", claudeModels)
+	}
+	if claudeModels[0].ContextWindow == nil || *claudeModels[0].ContextWindow != 200_000 ||
+		claudeModels[0].Link == nil || *claudeModels[0].Link != "subscription" {
+		t.Fatalf("claude sonnet fallback = %+v, want 200000 subscription", claudeModels[0])
+	}
+	if claudeModels[1].ContextWindow == nil || *claudeModels[1].ContextWindow != 1_000_000 ||
+		claudeModels[1].Link == nil || *claudeModels[1].Link != "subscription" {
+		t.Fatalf("claude 1m fallback = %+v, want 1000000 subscription", claudeModels[1])
+	}
+	if claudeModels[2].ContextWindow == nil || *claudeModels[2].ContextWindow != 250_000 ||
+		claudeModels[2].Link == nil || *claudeModels[2].Link != "api" {
+		t.Fatalf("claude api = %+v, want 250000 api", claudeModels[2])
+	}
+
+	codexModels := byType[httpapi.LocalRuntimeTypeCodex].Models
+	if len(codexModels) != 1 || codexModels[0].ContextWindow == nil || *codexModels[0].ContextWindow != 400_000 ||
+		codexModels[0].Link == nil || *codexModels[0].Link != "api" {
+		t.Fatalf("codex model = %+v, want 400000 api", codexModels)
+	}
+
+	piModels := byType[httpapi.LocalRuntimeTypePi].Models
+	if len(piModels) != 2 {
+		t.Fatalf("pi models = %+v", piModels)
+	}
+	// Loaded Pi model prefers effective_posture.context_tokens (32768) over nominal 65536.
+	if piModels[0].ContextWindow == nil || *piModels[0].ContextWindow != 32768 {
+		t.Fatalf("pi loaded model = %+v, want effective posture 32768", piModels[0])
+	}
+	// Downloaded (non-loaded) Pi model falls back to nominal context_tokens (16384).
+	if piModels[1].ContextWindow == nil || *piModels[1].ContextWindow != 16384 {
+		t.Fatalf("pi downloaded model = %+v, want nominal 16384", piModels[1])
+	}
+}

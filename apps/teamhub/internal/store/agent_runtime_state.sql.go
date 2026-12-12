@@ -2702,6 +2702,61 @@ func (q *Queries) ListAgentLocalRunReplyInboxes(ctx context.Context, arg ListAge
 	return items, nil
 }
 
+const listAgentLocalRunUsagesByContextKeys = `-- name: ListAgentLocalRunUsagesByContextKeys :many
+SELECT run.context_key,
+       run.run_id,
+       run.status,
+       run.usage,
+       run.created_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+WHERE run.context_key = ANY($1::text[])
+  AND run.usage IS NOT NULL
+  AND run.usage <> '{}'::jsonb
+ORDER BY run.context_key, run.created_at, run.run_id
+`
+
+type ListAgentLocalRunUsagesByContextKeysRow struct {
+	ContextKey string             `json:"context_key"`
+	RunID      string             `json:"run_id"`
+	Status     string             `json:"status"`
+	Usage      []byte             `json:"usage"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	FinishedAt pgtype.Timestamptz `json:"finished_at"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Persisted non-empty usage payloads for the given Execution Contexts, oldest
+// first so callers can aggregate cumulative session usage and take the latest turn.
+func (q *Queries) ListAgentLocalRunUsagesByContextKeys(ctx context.Context, contextKeys []string) ([]ListAgentLocalRunUsagesByContextKeysRow, error) {
+	rows, err := q.db.Query(ctx, listAgentLocalRunUsagesByContextKeys, contextKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentLocalRunUsagesByContextKeysRow{}
+	for rows.Next() {
+		var i ListAgentLocalRunUsagesByContextKeysRow
+		if err := rows.Scan(
+			&i.ContextKey,
+			&i.RunID,
+			&i.Status,
+			&i.Usage,
+			&i.CreatedAt,
+			&i.FinishedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentPerRoomMetaContextCandidates = `-- name: ListAgentPerRoomMetaContextCandidates :many
 SELECT registration.tenant_id,registration.actor_id AS agent_actor_id,
        registration.agent_management_id,membership.room_id,
@@ -3334,6 +3389,110 @@ func (q *Queries) ListRetirableWorkRoomPerRoomMetaContexts(ctx context.Context, 
 	return items, nil
 }
 
+const listRoomAgentContextTelemetryBaseForAccount = `-- name: ListRoomAgentContextTelemetryBaseForAccount :many
+SELECT agent_actor.id AS agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       computer.runtime_diagnostics,
+       model_snapshot.snapshot AS local_model_snapshot,
+       coalesce(context.context_key, '')::text AS context_key,
+       (context.session IS NOT NULL)::boolean AS has_session,
+       context.session_updated_at,
+       context.compaction_state,
+       context.updated_at AS context_updated_at
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN active_room_members caller_member
+  ON caller_member.room_id = collaboration_membership_room_id(room.id)
+ AND caller_member.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN active_room_members agent_member
+  ON agent_member.room_id = collaboration_membership_room_id(room.id)
+ AND agent_member.tenant_id = room.tenant_id
+JOIN actors agent_actor
+  ON agent_actor.id = agent_member.actor_id
+ AND agent_actor.tenant_id = room.tenant_id
+ AND agent_actor.kind = 'agent'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = agent_actor.id
+ AND registration.tenant_id = room.tenant_id
+ AND registration.status = 'active'
+LEFT JOIN runtime_local_computers computer
+  ON computer.computer_id = registration.computer_id
+ AND computer.status <> 'removed'
+LEFT JOIN local_computer_model_snapshots model_snapshot
+  ON model_snapshot.computer_id = computer.computer_id
+LEFT JOIN agent_execution_contexts context
+  ON context.tenant_id = room.tenant_id
+ AND context.agent_actor_id = agent_actor.id
+ AND context.context_kind = 'meta'
+ AND context.room_id = collaboration_membership_room_id(room.id)
+ AND context.membership_epoch_id = agent_member.membership_epoch_id
+ AND context.terminal_reason IS NULL
+WHERE room.id = $2::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+ORDER BY agent_member.joined_at, agent_actor.id
+`
+
+type ListRoomAgentContextTelemetryBaseForAccountParams struct {
+	AccountID string `json:"account_id"`
+	RoomID    string `json:"room_id"`
+}
+
+type ListRoomAgentContextTelemetryBaseForAccountRow struct {
+	AgentActorID       string             `json:"agent_actor_id"`
+	AgentDisplayName   string             `json:"agent_display_name"`
+	RuntimeType        string             `json:"runtime_type"`
+	RuntimeModel       string             `json:"runtime_model"`
+	RuntimeDiagnostics []byte             `json:"runtime_diagnostics"`
+	LocalModelSnapshot []byte             `json:"local_model_snapshot"`
+	ContextKey         string             `json:"context_key"`
+	HasSession         bool               `json:"has_session"`
+	SessionUpdatedAt   pgtype.Timestamptz `json:"session_updated_at"`
+	CompactionState    []byte             `json:"compaction_state"`
+	ContextUpdatedAt   pgtype.Timestamptz `json:"context_updated_at"`
+}
+
+// Active Agent members of a Room or Side Chat visible to the signed-in Account,
+// paired with their active registration, placed Local Computer diagnostics,
+// local model snapshot, and current Meta Execution Context when materialized.
+func (q *Queries) ListRoomAgentContextTelemetryBaseForAccount(ctx context.Context, arg ListRoomAgentContextTelemetryBaseForAccountParams) ([]ListRoomAgentContextTelemetryBaseForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listRoomAgentContextTelemetryBaseForAccount, arg.AccountID, arg.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRoomAgentContextTelemetryBaseForAccountRow{}
+	for rows.Next() {
+		var i ListRoomAgentContextTelemetryBaseForAccountRow
+		if err := rows.Scan(
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.RuntimeDiagnostics,
+			&i.LocalModelSnapshot,
+			&i.ContextKey,
+			&i.HasSession,
+			&i.SessionUpdatedAt,
+			&i.CompactionState,
+			&i.ContextUpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRoomChannelsByIDs = `-- name: ListRoomChannelsByIDs :many
 SELECT id, channel_kind::text AS channel_kind
 FROM rooms
@@ -3518,7 +3677,7 @@ func (q *Queries) ListRuntimeAgentExecutionContextsByManagementID(ctx context.Co
 
 const listRuntimePresentationRunsForAccountByRoom = `-- name: ListRuntimePresentationRunsForAccountByRoom :many
 WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
+  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
          context.tenant_id,context.agent_actor_id,
          COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
          coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
@@ -3566,7 +3725,7 @@ WITH latest AS (
   ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.agent_actor_id,latest.stop_reason,
+SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.usage,latest.agent_actor_id,latest.stop_reason,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
@@ -3592,6 +3751,7 @@ type ListRuntimePresentationRunsForAccountByRoomRow struct {
 	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
 	AttemptCount     int32              `json:"attempt_count"`
 	Terminal         []byte             `json:"terminal"`
+	Usage            []byte             `json:"usage"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	StopReason       string             `json:"stop_reason"`
 	AgentKind        string             `json:"agent_kind"`
@@ -3629,6 +3789,7 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 			&i.FinishedAt,
 			&i.AttemptCount,
 			&i.Terminal,
+			&i.Usage,
 			&i.AgentActorID,
 			&i.StopReason,
 			&i.AgentKind,
@@ -3776,7 +3937,7 @@ func (q *Queries) ListUnfinishedAgentContextLocalRuns(ctx context.Context, conte
 }
 
 const listVisibleRoomRunStatusesForAccount = `-- name: ListVisibleRoomRunStatusesForAccount :many
-SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
+SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
@@ -3840,6 +4001,7 @@ type ListVisibleRoomRunStatusesForAccountRow struct {
 	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
 	AttemptCount     int32              `json:"attempt_count"`
 	Terminal         []byte             `json:"terminal"`
+	Usage            []byte             `json:"usage"`
 	AgentActorID     string             `json:"agent_actor_id"`
 	AgentKind        string             `json:"agent_kind"`
 	AgentDisplayName string             `json:"agent_display_name"`
@@ -3872,6 +4034,7 @@ func (q *Queries) ListVisibleRoomRunStatusesForAccount(ctx context.Context, arg 
 			&i.FinishedAt,
 			&i.AttemptCount,
 			&i.Terminal,
+			&i.Usage,
 			&i.AgentActorID,
 			&i.AgentKind,
 			&i.AgentDisplayName,
