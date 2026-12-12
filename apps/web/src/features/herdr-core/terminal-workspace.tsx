@@ -54,6 +54,11 @@ import { terminalDisplayName } from "./tree";
 import type { HerdrCoreTerminal } from "./types";
 
 const Xterm = lazy(() => import("./lazy-xterm-view"));
+export interface ListSelection {
+  onSelect: (address: string) => void;
+  selectedAddress: string | null;
+}
+
 interface Props {
   client: HerdrCoreClient;
   storageKey?: string;
@@ -64,10 +69,7 @@ interface Props {
   roomId?: string;
   error: boolean;
   refresh: () => void;
-  renderList: (
-    select: (address: string) => void,
-    highlighted: string | null,
-  ) => ReactNode;
+  renderList: (selection: ListSelection) => ReactNode;
   renderLaunch: (
     cwd: string,
     onCreated: (term: HerdrCoreTerminal, own: boolean) => void,
@@ -409,10 +411,13 @@ export function TerminalWorkspace({
       <div className="flex min-h-0 flex-1">
         {list ? (
           <aside className="flex min-h-0 w-full max-w-lg flex-col p-2">
-            {renderList((address) => {
-              const term = visible.find((item) => item.address === address);
-              if (term) attach(term);
-            }, current?.address ?? null)}
+            {renderList({
+              onSelect: (address) => {
+                const term = visible.find((item) => item.address === address);
+                if (term) attach(term);
+              },
+              selectedAddress: current?.address ?? null,
+            })}
           </aside>
         ) : null}
         <div

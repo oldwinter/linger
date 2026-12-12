@@ -1,4 +1,4 @@
-import { TerminalWorkspace } from "./terminal-workspace";
+import { TerminalWorkspace, type ListSelection } from "./terminal-workspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Add01Icon,
@@ -651,10 +651,7 @@ export function HerdrCoreWorkbench({
     setSelectedAddress(address);
     setNarrowPane("detail");
   }
-  const renderList = (
-    select: (address: string) => void,
-    highlighted: string | null,
-  ) => (
+  const renderList = (selection: ListSelection) => (
     <TerminalSidebarList
       allTerminals={allTerminals}
       filters={filters}
@@ -667,11 +664,10 @@ export function HerdrCoreWorkbench({
         !directOpen && canWrite ? selectedTerminal?.address : undefined
       }
       onQuickKeys={handleQuickKeys}
-      onSelect={select}
+      {...selection}
       onSyncToSpace={handleSyncToSpace}
       quickKeyBusyAddress={quickKeyBusyAddress}
       roomId={roomId}
-      selectedAddress={highlighted}
       syncingAddress={syncingAddress}
       terminals={filteredTerminals}
     />
@@ -972,7 +968,10 @@ export function HerdrCoreWorkbench({
               narrowPane === "list" ? "flex" : "hidden",
             )}
           >
-            {renderList(inspectTerminal, activeAddress)}
+            {renderList({
+              onSelect: inspectTerminal,
+              selectedAddress: activeAddress,
+            })}
           </aside>
 
           {/* Main terminal inspection & interactive pane */}
