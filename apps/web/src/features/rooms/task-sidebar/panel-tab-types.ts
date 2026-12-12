@@ -9,6 +9,7 @@ export interface PanelTabScope {
 
 export type PanelTabKind =
   | "agentInfo"
+  | "agentTasks"
   | "agentActivity"
   | "thread"
   | "file"
@@ -20,9 +21,18 @@ export type PanelTabKind =
   | "terminals"
   | "url";
 
+export type PanelAgentInfoSubTab =
+  | "basic"
+  | "tasks"
+  | "routines"
+  | "look-around"
+  | "connectors"
+  | "memory";
+
 export interface PanelTab {
   id: string;
   kind: PanelTabKind;
+  agentInfoTab?: PanelAgentInfoSubTab;
   activityRunStatusId?: string;
   activityRunId?: string;
   activityRoomId?: string;
@@ -47,6 +57,7 @@ export interface PanelTabState {
 }
 
 export const PANEL_COLLECTION_TAB_IDS = {
+  agentTasks: "agentTasks:current",
   file: "file:library",
   thread: "thread:draft",
   roomSettings: "roomSettings:current",
@@ -63,6 +74,7 @@ export const PANEL_COLLECTION_TAB_IDS = {
  * (see panel-tab-label.ts).
  */
 export const PANEL_COLLECTION_TAB_TITLES = {
+  agentTasks: "Tasks",
   file: "Files",
   thread: "Another Me",
   roomSettings: "Room settings",
@@ -91,6 +103,11 @@ export function panelTabKey(
     if (!ref.actorId) throw new Error(`panelTabKey: ${kind} requires actorId`);
     return `${kind}:${ref.actorId}`;
   }
+  if (kind === "agentTasks") {
+    return ref.actorId
+      ? `agentTasks:${ref.actorId}`
+      : PANEL_COLLECTION_TAB_IDS.agentTasks;
+  }
   if (kind === "file") {
     return ref.documentId
       ? `file:${ref.documentId}`
@@ -111,6 +128,7 @@ export function panelTabKey(
 
 export function isPanelCollectionTab(tab: PanelTab): boolean {
   if (tab.kind === "file") return !tab.documentId;
+  if (tab.kind === "agentTasks") return !tab.actorId;
   if (
     tab.kind === "thread" ||
     tab.kind === "roomSettings" ||

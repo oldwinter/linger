@@ -12,6 +12,7 @@ import { sidePanelMessages as m } from "./side-panel.messages";
 
 /** Collection tabs are named after their kind, so the name follows the language. */
 const collectionTitles: Partial<Record<PanelTabKind, Message>> = {
+  agentTasks: m.tasksTab,
   file: m.filesTab,
   roomSettings: roomSurfaceMessages.roomSettings,
   roomInfo: m.roomInfo,
@@ -21,6 +22,7 @@ const collectionTitles: Partial<Record<PanelTabKind, Message>> = {
 
 // Tabs saved by earlier versions carry the English wording in their title.
 const savedAgentPrefix = /^Agent · /;
+const savedTasksPrefix = /^Tasks · /;
 const savedActivityPrefix = /^Activity · /;
 const savedUntitled = "Untitled";
 
@@ -36,6 +38,13 @@ export function panelTabText(
   tab: PanelTab,
   t: Translate = translate,
 ): { label: string; name: string } {
+  if (tab.kind === "agentTasks" && tab.actorId) {
+    const storedName = tab.title.replace(savedTasksPrefix, "");
+    const name = storedName
+      ? agentDisplayName(storedName, t)
+      : t(m.agentFallbackName);
+    return { label: t(m.agentTasksTab, { name }), name };
+  }
   if (tab.kind === "agentInfo" || tab.kind === "agentActivity") {
     const agent = tab.kind === "agentInfo";
     const storedName = tab.title.replace(

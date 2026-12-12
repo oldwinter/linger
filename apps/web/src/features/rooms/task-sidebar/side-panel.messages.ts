@@ -16,8 +16,10 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   closeTab: "Close {title}",
   // Tab titles. A tab is saved with a name only; these word it on screen.
   agentTab: "Agent · {name}",
+  agentTasksTab: "Tasks · {name}",
   activityTab: "Activity · {name}",
   agentFallbackName: "Agent",
+  tasksTab: "Tasks",
   filesTab: "Files",
   roomInfo: "Room info",
   collaboration: "Collaboration",
@@ -28,6 +30,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   agentInfo: "Agent info",
   launcherTitle: "Conversation details",
   agentInfoHint: "{name} · Settings & activity",
+  agentTasksHint: "Live work items, decisions, and automations",
   sharedDocumentCount: {
     one: "{count} shared document",
     other: "{count} shared documents",
@@ -38,6 +41,7 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   terminalsHint: "Live local terminals and coding agents",
   // Loading and error states around a panel.
   loadingTask: "Loading task",
+  loadingAgentTasks: "Loading tasks",
   loadingCollaboration: "Loading collaboration",
   loadingTerminals: "Loading terminals",
   loadingFile: "Loading file",

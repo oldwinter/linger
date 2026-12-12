@@ -51,6 +51,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Avatar choices cached for display, not a setting this section offers.",
   "features/rooms/pocket-notes/pocket-note-draft.ts":
     "Unsynced local Pocket Note drafts and cross-tab sync signals, owned and deliberately discarded inside the Pocket Notes panel.",
+  "features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-storage.ts":
+    "Per-Account pinned preference for the Agent Tasks sidebar (`linger.agent-task-sidebar.pinned.v1:*`), layout state toggled inline from the Room header.",
   "features/rooms/task-sidebar/panel-tab-store.ts":
     "The task sidebar's last open tab, per-Room layout state.",
   "features/rooms/task-sidebar/panel-width.ts":
