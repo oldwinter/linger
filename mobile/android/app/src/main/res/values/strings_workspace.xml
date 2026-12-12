@@ -113,4 +113,5 @@
     <!-- Errors & notices -->
     <string name="workspace_err_generic">Request failed. Tap refresh to retry.</string>
     <string name="workspace_dismiss_a11y">Dismiss notice</string>
+    <string name="workspace_count_subtitle_singular">%1$d workspace</string>
 </resources>

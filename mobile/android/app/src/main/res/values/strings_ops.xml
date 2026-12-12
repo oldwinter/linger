@@ -91,6 +91,7 @@
     <string name="ops_compute_url_unconfigured">Unconfigured</string>
     <string name="ops_compute_awake_guard">Awake Guard On</string>
     <string name="ops_compute_models_degraded">Local Models Degraded</string>
+    <string name="ops_compute_paired_device_one">%1$d paired device</string>
     <string name="ops_compute_paired_devices">%1$d paired devices</string>
     <string name="ops_compute_host_telemetry">%1$d CPUs &#183; Load %2$s &#183; RAM %3$s / %4$s</string>
 
@@ -251,4 +252,7 @@
     <string name="ops_browser_notice_pairing_started">Chrome pairing started - enter the 4-digit code in Chrome.</string>
     <string name="ops_browser_notice_connected">Desktop Chrome connection updated.</string>
     <string name="ops_browser_dismiss">Dismiss</string>
+    <string name="ops_compute_computer_meta_singular">%1$d active task &#183; %2$d runtime</string>
+    <string name="ops_compute_computer_meta_task_plural_runtime_singular">%1$d active tasks &#183; %2$d runtime</string>
+    <string name="ops_compute_computer_meta_task_singular_runtime_plural">%1$d active task &#183; %2$d runtimes</string>
 </resources>

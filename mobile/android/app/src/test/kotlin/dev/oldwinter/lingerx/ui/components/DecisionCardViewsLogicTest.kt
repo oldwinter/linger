@@ -7,6 +7,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DecisionCardDto
+import dev.oldwinter.lingerx.core.DecisionVerb
+import dev.oldwinter.lingerx.core.ExternalConnectionDto
 import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
 import dev.oldwinter.lingerx.ui.theme.TownDarkColors
@@ -173,5 +175,29 @@ class DecisionCardViewsLogicTest {
             Offset(-250f, 400f),
             clampLightboxOffset(Offset(-250f, 400f), scale = 2f, containerSize = box),
         )
+    }
+
+    @Test
+    fun connectionAuth_requiresSelectedConnectedConnectionIdAndHumanizesIntent() {
+        val connections = listOf(
+            ExternalConnectionDto(id = "conn_1", provider = "google_calendar", status = "connected", identityLabel = "alex@example.com"),
+            ExternalConnectionDto(id = "conn_2", provider = "google_calendar", status = "disconnected", identityLabel = "old@example.com"),
+            ExternalConnectionDto(id = "conn_3", provider = "github", status = "connected", identityLabel = "alex"),
+        )
+        val matched = matchConnectedExternalConnections("google_calendar", connections)
+        assertEquals(listOf("conn_1"), matched.map { it.id })
+
+        // Never build a bare Approve submission with null/blank connectionId (#AUDIT-10).
+        assertNull(buildConnectionAuthApproveSubmission(null, expectedVersion = 3L))
+        assertNull(buildConnectionAuthApproveSubmission("   ", expectedVersion = 3L))
+        val submission = buildConnectionAuthApproveSubmission("conn_1", expectedVersion = 3L)
+        assertEquals(DecisionVerb.APPROVE, submission?.decision)
+        assertEquals(3L, submission?.expectedVersion)
+        assertEquals("conn_1", submission?.connectionId)
+
+        // Humanize known decision intents rather than leaking snake_case slugs.
+        assertEquals(R.string.decisions_intent_decision_requested, decisionIntentLabelRes("decision_requested"))
+        assertEquals(R.string.decisions_intent_connection_auth, decisionIntentLabelRes("connection_auth"))
+        assertNull(decisionIntentLabelRes("Custom freeform intent"))
     }
 }

@@ -164,10 +164,10 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 	if host != nil && strings.EqualFold(strings.TrimSpace(cfg.Platform), "android") {
 		progressNotifier = hostAndroidProgressNotifier{host: host}
 	}
-
 	rt.store = state.NewAppStore(state.Options{
 		ConfigStore:             cfgStore,
 		DataDir:                 dataDir,
+		DeviceName:              strings.TrimSpace(cfg.DeviceName),
 		CacheOpener:             opts.CacheOpener,
 		Updater:                 updMgr,
 		PushProvider:            rt.pushProv,

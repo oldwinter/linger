@@ -3,7 +3,10 @@ package realtime_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,5 +266,96 @@ func TestRunPresentationTrackerAndVoiceSessionStream(t *testing.T) {
 	}
 	if vs.Cursor() != "cur_42" {
 		t.Fatalf("expected voice cursor cur_42, got %q", vs.Cursor())
+	}
+}
+
+func TestStreamManagerResetsBackoffAfterHealthySession(t *testing.T) {
+	var reqCount atomic.Int32
+	var timestampsMu sync.Mutex
+	var timestamps []time.Time
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		timestampsMu.Lock()
+		timestamps = append(timestamps, time.Now())
+		timestampsMu.Unlock()
+
+		// Attempts 1-4 fail immediately to drive exponential backoff toward MaxBackoff.
+		if n <= 4 {
+			http.Error(w, "upstream restarting", http.StatusServiceUnavailable)
+			return
+		}
+		// Attempt 5 succeeds, sends a heartbeat comment, then drops cleanly.
+		if n == 5 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				_, _ = w.Write([]byte(": keepalive\n\n"))
+				fl.Flush()
+			}
+			return
+		}
+		// Attempt 6 succeeds and holds open until test cancellation.
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte(": ready\n\n"))
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer ts.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        ts.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	connected6 := make(chan struct{}, 1)
+	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
+		OnState: func(st realtime.StreamState, _ error) {
+			if st == realtime.StateConnected && reqCount.Load() >= 6 {
+				select {
+				case connected6 <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}, realtime.StreamOptions{
+		BaseBackoff:       60 * time.Millisecond,
+		MaxBackoff:        3 * time.Second,
+		HealthyResetAfter: 50 * time.Millisecond,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = mgr.Run(ctx)
+	}()
+
+	select {
+	case <-connected6:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for reconnect after healthy session (reqCount=%d)", reqCount.Load())
+	}
+	cancel()
+	<-done
+
+	timestampsMu.Lock()
+	defer timestampsMu.Unlock()
+	if len(timestamps) < 6 {
+		t.Fatalf("expected >= 6 attempts, got %d", len(timestamps))
+	}
+	gapAfterHealthy := timestamps[5].Sub(timestamps[4])
+	if gapAfterHealthy > 500*time.Millisecond {
+		t.Fatalf("expected backoff reset after healthy session (<500ms), got %v (latched near MaxBackoff)", gapAfterHealthy)
 	}
 }

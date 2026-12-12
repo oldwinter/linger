@@ -121,4 +121,6 @@ export const phonesMessages = defineMessages("phones", {
   companionPortError: "Port must be an integer between 1024 and 65535.",
   companionCopyFailed: "Could not copy to clipboard.",
   companionLoadFailed: "Could not load Mobile Companion status.",
+  desktopTabLocal: "Local Companion",
+  desktopTabRemote: "Remote Relay (Away from Wi-Fi)",
 });

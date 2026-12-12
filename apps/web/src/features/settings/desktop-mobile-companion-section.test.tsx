@@ -117,4 +117,90 @@ describe("DesktopMobileCompanionSection lifecycle", () => {
     unmount();
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("copies the full TLS SPKI fingerprint when clicking Copy TLS Pin", async () => {
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+    const fullPin = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE";
+    const bridge = createBridge(
+      makeCompanionState({
+        tlsFingerprint: fullPin,
+        shortFingerprint: "ABCD-EFGH-IJKL-MNOP",
+      }),
+    );
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const copyPinBtn = screen.getByRole("button", { name: "Copy TLS Pin" });
+    await act(async () => {
+      fireEvent.click(copyPinBtn);
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledWith(fullPin);
+  });
+
+  it("syncs non-dirty gateway form fields on external onState updates without clobbering dirty edits", async () => {
+    let pushState: ((next: DesktopMobileCompanionState) => void) | undefined;
+    const initial = makeCompanionState();
+    const bridge: DesktopMobileCompanionBridge = {
+      getState: vi.fn(async () => initial),
+      onState: vi.fn((cb) => {
+        pushState = cb;
+        return () => {
+          if (pushState === cb) pushState = undefined;
+        };
+      }),
+      run: vi.fn(async () => initial),
+      openWindow: vi.fn(async () => undefined),
+    };
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const portInput = screen.getByLabelText<HTMLInputElement>("Listen Port");
+    expect(portInput.value).toBe("48210");
+
+    // External tray update while clean -> form updates automatically.
+    await act(async () => {
+      pushState?.(
+        makeCompanionState({
+          listenPort: 49100,
+          config: {
+            enabled: true,
+            port: 49100,
+            advertiseMdns: false,
+            tls: true,
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(portInput.value).toBe("49100");
+
+    // User edits port -> form is now dirty and external updates must not clobber it.
+    fireEvent.change(portInput, { target: { value: "50000" } });
+    expect(portInput.value).toBe("50000");
+
+    await act(async () => {
+      pushState?.(
+        makeCompanionState({
+          listenPort: 49200,
+          config: {
+            enabled: true,
+            port: 49200,
+            advertiseMdns: true,
+            tls: true,
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+    expect(portInput.value).toBe("50000");
+  });
 });

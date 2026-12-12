@@ -11,6 +11,7 @@ export interface HostValidationOptions {
   readonly localIps: ReadonlySet<string>;
   readonly hostname: string;
   readonly customHost?: string;
+  readonly tailscaleDnsNames?: readonly string[] | ReadonlySet<string>;
 }
 
 const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
@@ -88,14 +89,23 @@ export function isBenchmarkOrProxyTunIpv4(ip: string): boolean {
 
 const VIRTUAL_NON_LAN_PREFIXES = [
   "utun",
+  "tun",
+  "tap",
   "awdl",
   "llw",
   "bridge",
+  "br-",
   "anpi",
   "docker",
   "veth",
   "virbr",
   "vmnet",
+  "vmenet",
+  "vboxnet",
+  "cni",
+  "podman",
+  "tailscale",
+  "wg",
 ] as const;
 
 export function isVirtualOrNonLanInterface(name: string): boolean {
@@ -337,6 +347,19 @@ export function isAllowedHostHeader(
     if (shortHost && bareHost.endsWith(".ts.net") && isValidDnsName(bareHost)) {
       const labels = bareHost.slice(0, -".ts.net".length).split(".");
       if (labels.length >= 2 && labels[0] === shortHost) {
+        return true;
+      }
+    }
+  }
+
+  if (options.tailscaleDnsNames) {
+    for (const rawTsName of options.tailscaleDnsNames) {
+      const normalized = rawTsName.trim().toLowerCase().replace(/\.$/u, "");
+      if (
+        normalized &&
+        isTailscaleDnsName(normalized) &&
+        bareHost === normalized
+      ) {
         return true;
       }
     }

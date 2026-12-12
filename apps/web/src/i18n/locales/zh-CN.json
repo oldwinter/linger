@@ -7074,6 +7074,8 @@
     "confirmTitle": "这是你的手机吗？",
     "connectedNow": "当前已连接",
     "creatingCode": "正在生成配对码",
+    "desktopTabLocal": "局域网伴侣",
+    "desktopTabRemote": "远程中继（离开 Wi-Fi 时）",
     "directReady": "已就绪",
     "directUnavailable": "不可用",
     "empty": "还没有手机。",

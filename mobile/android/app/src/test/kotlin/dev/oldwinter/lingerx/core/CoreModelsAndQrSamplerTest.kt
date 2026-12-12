@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,5 +154,89 @@ class CoreModelsAndQrSamplerTest {
         assertEquals("in_progress", ui[1].status)
         assertEquals("Scout", ui[2].assigneeName)
         assertEquals("Check 16KB align", ui[3].title)
+    }
+
+    @Test
+    fun `startConfigDto encodes default v platform auto_connect start_discovery and device_name`() {
+        val raw = CoreBridgeJson.encodeToString(
+            StartConfigDto(
+                dataDir = "/data/user/0/dev.oldwinter.lingerx/files/linger-core",
+                deviceName = "Pixel 9",
+            ),
+        )
+        assertTrue("expected v=1 in $raw", raw.contains("\"v\":1"))
+        assertTrue("expected platform=android in $raw", raw.contains("\"platform\":\"android\""))
+        assertTrue("expected auto_connect=true in $raw", raw.contains("\"auto_connect\":true"))
+        assertTrue("expected start_discovery=true in $raw", raw.contains("\"start_discovery\":true"))
+        assertTrue("expected device_name in $raw", raw.contains("\"device_name\":\"Pixel 9\""))
+    }
+
+    @Test
+    fun `coreScopeDto decodes relay_pending_code and formats 6-digit code`() {
+        val dto = CoreBridgeJson.decodeFromString<CoreScopeDto>(
+            """{"phase":"connecting","relay_pending_code":"886200"}""",
+        )
+        assertEquals("886200", dto.relayPendingCode)
+        assertEquals("886 200", formatRelayConfirmationCode(dto.relayPendingCode))
+    }
+
+    @Test
+    fun `resolveBannerErrorOnCoreSnapshot preserves UI action errors when core error unchanged`() {
+        // Background snapshot.changed with unchanged null transient_error must not wipe UI error.
+        assertEquals(
+            "Incorrect pairing PIN",
+            resolveBannerErrorOnCoreSnapshot(
+                previousBannerError = "Incorrect pairing PIN",
+                previousCoreError = null,
+                incomingCoreError = null,
+            ),
+        )
+        // New core error replaces banner error.
+        assertEquals(
+            "Session expired",
+            resolveBannerErrorOnCoreSnapshot(
+                previousBannerError = "Incorrect pairing PIN",
+                previousCoreError = null,
+                incomingCoreError = "Session expired",
+            ),
+        )
+        // Core error clearing resets banner error.
+        assertNull(
+            resolveBannerErrorOnCoreSnapshot(
+                previousBannerError = "Session expired",
+                previousCoreError = "Session expired",
+                incomingCoreError = null,
+            ),
+        )
+    }
+
+    @Test
+    fun `error sanitization pin url normalization markdown preview and device name helpers`() {
+        assertEquals(
+            "Incorrect pairing code or PIN.",
+            sanitizeCoreErrorMessage("api 401 INVALID_CODE: Incorrect pairing code or PIN."),
+        )
+        assertEquals(
+            "Path is not allowed.",
+            sanitizeCoreErrorMessage("api 403 FORBIDDEN_PATH: Path is not allowed."),
+        )
+        assertEquals(
+            "invalid pairing URI",
+            sanitizeCoreErrorMessage("Details: discovery: invalid pairing URI"),
+        )
+        assertEquals("https://192.168.1.42:48210", normalizePinHostUrl("192.168.1.42:48210"))
+        assertEquals("https://mac.tailnet.ts.net:48210", normalizePinHostUrl("https://mac.tailnet.ts.net:48210/"))
+        assertEquals("http://192.168.1.42:48210", normalizePinHostUrl("http://192.168.1.42:48210/"))
+        assertEquals(
+            "Mobile Companion Live QA Checklist bold code link",
+            stripMarkdownPreview("## Mobile Companion Live QA Checklist **bold** `code` [link](https://example.com)"),
+        )
+        assertEquals("Google Calendar", formatConnectorDisplayName("google_calendar"))
+        assertEquals("GitHub", formatConnectorDisplayName("github"))
+        assertEquals("Custom Connector", formatConnectorDisplayName("custom_connector"))
+        assertEquals("Google Pixel 9", formatAndroidDeviceName("Google", "Pixel 9"))
+        assertEquals("Pixel 9", formatAndroidDeviceName("Google", "Google Pixel 9").removePrefix("Google "))
+        assertEquals("Google Pixel 9", formatAndroidDeviceName("Google", "Google Pixel 9"))
+        assertEquals("", formatAndroidDeviceName("unknown", "localhost"))
     }
 }

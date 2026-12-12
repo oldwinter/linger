@@ -552,7 +552,9 @@ func (f *FakeServer) serveWaveC1Route(w http.ResponseWriter, r *http.Request) bo
 		return true
 
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.Contains(path, "/messages/") && strings.HasSuffix(path, "/thread") && r.Method == http.MethodPost:
-		writeJSON(w, http.StatusOK, api.Room{ID: "thread_msg_3", TenantID: f.TenantID, Kind: "thread", Name: "Thread", CreatedBy: human, CreatedAt: now, UpdatedAt: now})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"room": api.Room{ID: "thread_msg_3", TenantID: f.TenantID, Kind: "thread", Name: "Thread", CreatedBy: human, CreatedAt: now, UpdatedAt: now},
+		})
 		return true
 
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.Contains(path, "/reactions/") && (r.Method == http.MethodPut || r.Method == http.MethodDelete):

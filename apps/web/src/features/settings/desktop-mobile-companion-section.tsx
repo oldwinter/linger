@@ -146,6 +146,26 @@ export function DesktopMobileCompanionSection({
   const [draftTls, setDraftTls] = useState(true);
   const [draftMdns, setDraftMdns] = useState(true);
   const draftInitializedRef = useRef(false);
+  const lastConfigRef = useRef<{
+    port: string;
+    customHost: string;
+    tls: boolean;
+    advertiseMdns: boolean;
+  } | null>(null);
+  const draftRef = useRef({
+    port: "48210",
+    customHost: "",
+    tls: true,
+    advertiseMdns: true,
+  });
+  useEffect(() => {
+    draftRef.current = {
+      port: draftPort,
+      customHost: draftCustomHost,
+      tls: draftTls,
+      advertiseMdns: draftMdns,
+    };
+  }, [draftPort, draftCustomHost, draftTls, draftMdns]);
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<number | null>(null);
 
@@ -170,12 +190,27 @@ export function DesktopMobileCompanionSection({
       if (!active) return;
       setState(next);
       setNowMs(Date.now());
-      if (!draftInitializedRef.current) {
+      const nextCfg = {
+        port: String(next.config.port),
+        customHost: next.config.customHost ?? "",
+        tls: next.config.tls,
+        advertiseMdns: next.config.advertiseMdns,
+      };
+      const prevCfg = lastConfigRef.current;
+      const curDraft = draftRef.current;
+      const isDirty =
+        prevCfg !== null &&
+        (curDraft.port !== prevCfg.port ||
+          curDraft.customHost !== prevCfg.customHost ||
+          curDraft.tls !== prevCfg.tls ||
+          curDraft.advertiseMdns !== prevCfg.advertiseMdns);
+      lastConfigRef.current = nextCfg;
+      if (!draftInitializedRef.current || !isDirty) {
         draftInitializedRef.current = true;
-        setDraftPort(String(next.config.port));
-        setDraftCustomHost(next.config.customHost ?? "");
-        setDraftTls(next.config.tls);
-        setDraftMdns(next.config.advertiseMdns);
+        setDraftPort(nextCfg.port);
+        setDraftCustomHost(nextCfg.customHost);
+        setDraftTls(nextCfg.tls);
+        setDraftMdns(nextCfg.advertiseMdns);
       }
     };
 
@@ -568,12 +603,12 @@ export function DesktopMobileCompanionSection({
                     : t(m.companionTlsDisabled)}
                 </span>
                 {state.config.tls &&
-                (state.shortFingerprint || state.tlsFingerprint) ? (
+                (state.tlsFingerprint || state.shortFingerprint) ? (
                   <Button
                     onClick={() =>
                       void handleCopyValue(
                         "tls",
-                        state.shortFingerprint || state.tlsFingerprint,
+                        state.tlsFingerprint || state.shortFingerprint,
                       )
                     }
                     size="compact"

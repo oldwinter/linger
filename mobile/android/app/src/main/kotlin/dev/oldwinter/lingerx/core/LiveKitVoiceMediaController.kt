@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.ConnectOptions
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
 import io.livekit.android.RoomOptions
 import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.events.DisconnectReason
@@ -45,9 +46,17 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.util.Base64 as JavaBase64
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
+import okhttp3.OkHttpClient
 
 const val VOICE_LIVE_DATA_TOPIC: String = "linger.voice.live"
 const val VOICE_LIVE_REPLY_TRACK_NAME: String = "linger-live-reply"
@@ -459,6 +468,7 @@ class LiveKitVoiceMediaController(
     private val tokenRefresher: suspend (sessionId: String) -> VoiceConnectionCredentialDto? = { sessionId ->
         dispatchRefreshVoiceToken(sessionId)
     },
+    private val tlsFingerprintProvider: () -> String? = { null },
     private val onRemoteEndCall: () -> Unit = {},
 ) : VoiceMediaController {
 
@@ -805,6 +815,10 @@ class LiveKitVoiceMediaController(
             val endpoint = latestEndpoint.ifBlank { route.endpoint }
             val token = latestToken.ifBlank { route.token }
 
+            val pinnedOkHttp = CompanionLiveKitTls.buildPinnedOkHttpClient(
+                endpoint = endpoint,
+                tlsFingerprint = tlsFingerprintProvider(),
+            )
             val room = try {
                 withContext(Dispatchers.Main) {
                     LiveKit.create(
@@ -818,6 +832,11 @@ class LiveKitVoiceMediaController(
                                 autoGainControl = true,
                             ),
                         ),
+                        overrides = if (pinnedOkHttp != null) {
+                            LiveKitOverrides(okHttpClient = pinnedOkHttp)
+                        } else {
+                            LiveKitOverrides()
+                        },
                     )
                 }
             } catch (ce: CancellationException) {

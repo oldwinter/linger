@@ -44,13 +44,57 @@ const toastMs = 4_000;
 /** Settings › Phones: pair the Mobile App with this computer and manage phones. */
 export function PhonesSettingsPage() {
   const companion = desktopMobileCompanion();
+  const [desktopTab, setDesktopTab] = useState<"companion" | "relay">(
+    "companion",
+  );
+  const t = useT();
   if (companion) {
-    return <DesktopMobileCompanionSection bridge={companion} />;
+    return (
+      <div className="mx-auto flex w-full max-w-(--app-settings-width) flex-col gap-6 pb-6">
+        <div
+          aria-label={t(settingsMessages.phones)}
+          className="inline-flex w-fit items-center gap-1 rounded-xl border border-border bg-muted/40 p-1"
+          role="tablist"
+        >
+          <button
+            aria-selected={desktopTab === "companion"}
+            className={
+              desktopTab === "companion"
+                ? "rounded-lg bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs"
+                : "rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
+            }
+            onClick={() => setDesktopTab("companion")}
+            role="tab"
+            type="button"
+          >
+            {t(m.desktopTabLocal)}
+          </button>
+          <button
+            aria-selected={desktopTab === "relay"}
+            className={
+              desktopTab === "relay"
+                ? "rounded-lg bg-background px-3 py-1.5 text-sm font-medium text-foreground shadow-xs"
+                : "rounded-lg px-3 py-1.5 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground"
+            }
+            onClick={() => setDesktopTab("relay")}
+            role="tab"
+            type="button"
+          >
+            {t(m.desktopTabRemote)}
+          </button>
+        </div>
+        {desktopTab === "companion" ? (
+          <DesktopMobileCompanionSection bridge={companion} />
+        ) : (
+          <RelayPhonesSettingsPage embedded />
+        )}
+      </div>
+    );
   }
   return <RelayPhonesSettingsPage />;
 }
 
-function RelayPhonesSettingsPage() {
+function RelayPhonesSettingsPage({ embedded = false }: { embedded?: boolean }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
@@ -66,23 +110,21 @@ function RelayPhonesSettingsPage() {
   }, [pairedName]);
 
   const phoneItems = Array.isArray(phones.data?.items) ? phones.data.items : [];
-  return (
-    <SettingsPage
-      actions={
-        <Button
-          disabled={!phones.data}
-          onClick={() => {
-            setPairedName(undefined);
-            setPairing(true);
-          }}
-          tone="primary"
-        >
-          <Icon icon={Add01Icon} size={14} />
-          {t(m.pairPhone)}
-        </Button>
-      }
-      title={t(settingsMessages.phones)}
+  const pairButton = (
+    <Button
+      disabled={!phones.data}
+      onClick={() => {
+        setPairedName(undefined);
+        setPairing(true);
+      }}
+      tone="primary"
     >
+      <Icon icon={Add01Icon} size={14} />
+      {t(m.pairPhone)}
+    </Button>
+  );
+  const content = (
+    <>
       {phones.isPending ? (
         <Skeleton className="h-18 w-full rounded-2xl" />
       ) : phones.isError ? (
@@ -113,7 +155,7 @@ function RelayPhonesSettingsPage() {
 
       {phones.data ? (
         <>
-          <SameWifiSection />
+          {!embedded ? <SameWifiSection /> : null}
           <AwayFromWifiSection />
         </>
       ) : null}
@@ -154,6 +196,30 @@ function RelayPhonesSettingsPage() {
           </p>
         </div>
       ) : null}
+    </>
+  );
+
+  if (embedded) {
+    return (
+      <section
+        aria-label={t(m.awayFromWifiTitle)}
+        className="flex flex-col gap-4 border-t border-border pt-6"
+        data-desktop-relay-phones="true"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-semibold text-foreground">
+            {t(m.awayFromWifiTitle)}
+          </h2>
+          {pairButton}
+        </div>
+        {content}
+      </section>
+    );
+  }
+
+  return (
+    <SettingsPage actions={pairButton} title={t(settingsMessages.phones)}>
+      {content}
     </SettingsPage>
   );
 }

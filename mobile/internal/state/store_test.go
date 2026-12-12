@@ -2,10 +2,18 @@ package state_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/relaytransport"
@@ -169,5 +177,263 @@ func TestUpdateSavedHostRelaySetsLocalizedStatusMessage(t *testing.T) {
 		if got == "" || got == "state.toast.host_updated" || got != want {
 			t.Fatalf("locale %s: StatusMessage = %q, want localized %q (never raw i18n key)", lang, got, want)
 		}
+	}
+}
+
+func TestPairWithURIFailsOverToTailscaleAndNeverRetries4xx(t *testing.T) {
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	// Primary host uses a closed localhost port (fast ECONNREFUSED) while ts= points
+	// to the real TLS FakeServer; PairWithURI must fail over to ts= and succeed.
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+		DeviceName:  "Pixel 9 Pro",
+	})
+	defer store.Disconnect()
+
+	var capturedDeviceName string
+	var capMu sync.Mutex
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/companion/v1/pair" && r.Method == http.MethodPost {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			var body api.PairRequest
+			if json.Unmarshal(raw, &body) == nil {
+				capMu.Lock()
+				capturedDeviceName = body.DeviceName
+				capMu.Unlock()
+			}
+		}
+		return false
+	})
+
+	pairURI := fmt.Sprintf("lingerx://pair?v=1&host=192.0.2.1&port=%s&tls=1&fp=%s&code=%s&ts=%s",
+		u.Port(), url.QueryEscape(srv.Fingerprint), url.QueryEscape(srv.PairCode), url.QueryEscape(u.Hostname()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	prof, err := store.PairWithURI(ctx, pairURI, false)
+	if err != nil {
+		t.Fatalf("PairWithURI with Tailscale failover failed: %v", err)
+	}
+	if prof.ID != srv.HostID {
+		t.Fatalf("HostID = %q, want %q", prof.ID, srv.HostID)
+	}
+	capMu.Lock()
+	gotName := capturedDeviceName
+	capMu.Unlock()
+	if gotName != "Pixel 9 Pro" {
+		t.Fatalf("captured PairRequest.DeviceName = %q, want %q", gotName, "Pixel 9 Pro")
+	}
+
+	// Verify 401 INVALID_CODE on reachable primary is NOT retried against ts=.
+	var pairHits atomic.Int32
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/companion/v1/pair" {
+			pairHits.Add(1)
+		}
+		return false
+	})
+	badURI := fmt.Sprintf("lingerx://pair?v=1&host=%s&port=%s&tls=1&fp=%s&code=wrong_code&ts=%s",
+		url.QueryEscape(u.Hostname()), u.Port(), url.QueryEscape(srv.Fingerprint), url.QueryEscape(u.Hostname()))
+	if _, err := store.PairWithURI(ctx, badURI, false); err == nil {
+		t.Fatal("expected error for invalid pairing code")
+	}
+	if got := pairHits.Load(); got != 1 {
+		t.Fatalf("expected 1 pair attempt on 401 INVALID_CODE (no fallback retry), got %d", got)
+	}
+}
+
+func TestPairWithURISucceedsWhenInitialRefreshHangsOr503s(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hangTen   bool
+		failMe503 bool
+	}{
+		{name: "me_returns_503", failMe503: true},
+		{name: "tenants_hangs", hangTen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := testutil.NewFakeServer(true)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			defer srv.Close()
+
+			unblock := make(chan struct{})
+			defer close(unblock)
+			srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+				if tc.failMe503 && r.URL.Path == "/v0/me" {
+					http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+					return true
+				}
+				if tc.hangTen && r.URL.Path == "/v0/tenants" {
+					select {
+					case <-unblock:
+					case <-r.Context().Done():
+					}
+					return true
+				}
+				return false
+			})
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("url.Parse: %v", err)
+			}
+			pairURI := fmt.Sprintf("lingerx://pair?v=1&host=%s&port=%s&tls=1&fp=%s&code=%s",
+				url.QueryEscape(u.Hostname()), u.Port(), url.QueryEscape(srv.Fingerprint), url.QueryEscape(srv.PairCode))
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			store := state.NewAppStore(state.Options{
+				ConfigStore: cfgStore,
+				DataDir:     t.TempDir(),
+			})
+			defer store.Disconnect()
+
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			prof, err := store.PairWithURI(ctx, pairURI, false)
+			if err != nil {
+				t.Fatalf("PairWithURI should succeed even when post-pair refresh fails/hangs: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Fatalf("PairWithURI blocked for %v; expected quick return", elapsed)
+			}
+			if prof.ID != srv.HostID {
+				t.Fatalf("profile.ID = %q, want %q", prof.ID, srv.HostID)
+			}
+			tok, err := cfgStore.LoadSecret(prof.ID)
+			if err != nil || tok == "" {
+				t.Fatalf("expected minted secret saved, got %q (%v)", tok, err)
+			}
+		})
+	}
+}
+
+func TestPairWithPINHandlesIPv6TailscaleAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		tailscale []string
+		wantHost  string
+	}{
+		{
+			name:      "ipv6_only_bracketed",
+			tailscale: []string{"fd7a:115c:a1e0::1"},
+			wantHost:  "[fd7a:115c:a1e0::1]",
+		},
+		{
+			name:      "prefers_ipv4_before_ipv6",
+			tailscale: []string{"fd7a:115c:a1e0::1", "100.88.12.34"},
+			wantHost:  "100.88.12.34",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := testutil.NewFakeServer(true)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			defer srv.Close()
+
+			srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/companion/v1/info" && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"protocol_version": 1,
+						"host_id":          srv.HostID,
+						"host_name":        srv.HostName,
+						"desktop_version":  "0.16.20",
+						"pairing_open":     true,
+						"tls":              true,
+						"tls_fingerprint":  srv.Fingerprint,
+						"addresses": map[string]any{
+							"lan":       []string{"127.0.0.1"},
+							"tailscale": tc.tailscale,
+						},
+					})
+					return true
+				}
+				return false
+			})
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			store := state.NewAppStore(state.Options{
+				ConfigStore: cfgStore,
+				DataDir:     t.TempDir(),
+			})
+			defer store.Disconnect()
+
+			prof, err := store.PairWithPIN(context.Background(), srv.URL, srv.PairPIN, srv.Fingerprint, false)
+			if err != nil {
+				t.Fatalf("PairWithPIN: %v", err)
+			}
+			parsed, err := url.Parse(prof.TailscaleURL)
+			if err != nil {
+				t.Fatalf("TailscaleURL %q is invalid URL: %v", prof.TailscaleURL, err)
+			}
+			if !strings.HasPrefix(parsed.Host, tc.wantHost+":") {
+				t.Fatalf("TailscaleURL = %q (host=%q), want prefix %q", prof.TailscaleURL, parsed.Host, tc.wantHost+":")
+			}
+		})
+	}
+}
+
+func TestUnpairInactiveCompanionHostNotifiesRemote(t *testing.T) {
+	srvA, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer A: %v", err)
+	}
+	defer srvA.Close()
+	srvA.HostID = "host_alpha"
+
+	srvB, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer B: %v", err)
+	}
+	defer srvB.Close()
+	srvB.HostID = "host_beta"
+
+	var unpairAHits atomic.Int32
+	srvA.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/companion/v1/unpair" && r.Method == http.MethodPost {
+			unpairAHits.Add(1)
+		}
+		return false
+	})
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	ctx := context.Background()
+	profA, err := store.PairWithPIN(ctx, srvA.URL, srvA.PairPIN, srvA.Fingerprint, false)
+	if err != nil {
+		t.Fatalf("PairWithPIN A: %v", err)
+	}
+	// Pair B so A becomes inactive.
+	if _, err := store.PairWithPIN(ctx, srvB.URL, srvB.PairPIN, srvB.Fingerprint, false); err != nil {
+		t.Fatalf("PairWithPIN B: %v", err)
+	}
+
+	if err := store.UnpairHost(ctx, profA.ID); err != nil {
+		t.Fatalf("UnpairHost(inactive A): %v", err)
+	}
+	if got := unpairAHits.Load(); got != 1 {
+		t.Fatalf("expected 1 POST /companion/v1/unpair to inactive host A, got %d", got)
 	}
 }

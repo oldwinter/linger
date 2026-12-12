@@ -3,9 +3,23 @@ package herdr
 import (
 	"bufio"
 	"context"
+	"errors"
 	"net"
+	"net/http"
 	"testing"
 )
+
+func TestDialWebSocketSkipsRelayMobileInvalid(t *testing.T) {
+	ws, err := dialWebSocket(context.Background(), "wss://mobile.invalid/companion/v1/herdr-core/attach?address=a", nil)
+	if ws != nil {
+		_ = ws.Close()
+		t.Fatal("expected nil wsConn for mobile.invalid")
+	}
+	var upErr *wsUpgradeError
+	if !errors.As(err, &upErr) || upErr.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("expected HTTP 501 wsUpgradeError for mobile.invalid, got %v", err)
+	}
+}
 
 func TestAttachClientSetModeDoesNotMutateObserveOnWriteError(t *testing.T) {
 	c1, c2 := net.Pipe()

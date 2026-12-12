@@ -294,10 +294,23 @@ func (c *Client) CreateMessage(ctx context.Context, roomID string, req CreateMes
 }
 
 // CreateOrGetMessageThread opens or fetches a message's Thread via POST /v0/rooms/:roomId/messages/:messageId/thread.
+// TeamHub returns {"room": {...}}; fall back to a flat Room payload for older servers.
 func (c *Client) CreateOrGetMessageThread(ctx context.Context, roomID, messageID string) (Room, error) {
+	var raw json.RawMessage
+	if err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/messages/%s/thread", url.PathEscape(roomID), url.PathEscape(messageID)), struct{}{}, &raw); err != nil {
+		return Room{}, err
+	}
+	var envelope struct {
+		Room *Room `json:"room"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Room != nil && envelope.Room.ID != "" {
+		return *envelope.Room, nil
+	}
 	var out Room
-	err := c.DoJSON(ctx, http.MethodPost, fmt.Sprintf("/v0/rooms/%s/messages/%s/thread", url.PathEscape(roomID), url.PathEscape(messageID)), struct{}{}, &out)
-	return out, err
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return Room{}, err
+	}
+	return out, nil
 }
 
 // PutMessageReaction adds a reaction via PUT /v0/rooms/:roomId/messages/:messageId/reactions/:reactionId.

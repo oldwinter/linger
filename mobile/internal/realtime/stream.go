@@ -23,6 +23,9 @@ const (
 	DefaultBaseBackoff = 1 * time.Second
 	// DefaultMaxBackoff caps exponential SSE reconnect backoff.
 	DefaultMaxBackoff = 30 * time.Second
+	// DefaultHealthyResetAfter resets SSE reconnect backoff once a connected
+	// stream stays healthy for this duration (or receives an SSE frame).
+	DefaultHealthyResetAfter = 5 * time.Second
 )
 
 // StreamState describes the current lifecycle state of the SSE engine.
@@ -58,10 +61,11 @@ type StreamCallbacks struct {
 // StreamManager maintains a single /v0/events SSE connection with room cursors,
 // contiguous room_seq gap backfill, jittered exponential backoff, and pause/resume.
 type StreamManager struct {
-	client      *api.Client
-	callbacks   StreamCallbacks
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
+	client            *api.Client
+	callbacks         StreamCallbacks
+	baseBackoff       time.Duration
+	maxBackoff        time.Duration
+	healthyResetAfter time.Duration
 
 	mu          sync.Mutex
 	cursors     map[string]int64
@@ -76,8 +80,9 @@ type StreamManager struct {
 
 // StreamOptions configures optional backoff parameters for StreamManager.
 type StreamOptions struct {
-	BaseBackoff time.Duration
-	MaxBackoff  time.Duration
+	BaseBackoff       time.Duration
+	MaxBackoff        time.Duration
+	HealthyResetAfter time.Duration
 }
 
 // NewStreamManager constructs a StreamManager bound to client.
@@ -90,15 +95,20 @@ func NewStreamManager(client *api.Client, cb StreamCallbacks, opts StreamOptions
 	if maxB <= 0 {
 		maxB = DefaultMaxBackoff
 	}
+	healthyAfter := opts.HealthyResetAfter
+	if healthyAfter <= 0 {
+		healthyAfter = DefaultHealthyResetAfter
+	}
 	return &StreamManager{
-		client:      client,
-		callbacks:   cb,
-		baseBackoff: base,
-		maxBackoff:  maxB,
-		cursors:     map[string]int64{},
-		online:      true,
-		state:       StateDisconnected,
-		wakeCh:      make(chan struct{}, 1),
+		client:            client,
+		callbacks:         cb,
+		baseBackoff:       base,
+		maxBackoff:        maxB,
+		healthyResetAfter: healthyAfter,
+		cursors:           map[string]int64{},
+		online:            true,
+		state:             StateDisconnected,
+		wakeCh:            make(chan struct{}, 1),
 	}
 }
 
@@ -278,7 +288,7 @@ func (m *StreamManager) Run(ctx context.Context) error {
 		m.streamDrop = cancel
 		m.mu.Unlock()
 
-		expired, err := m.runOnce(streamCtx)
+		healthy, expired, err := m.runOnce(streamCtx)
 		cancel()
 
 		m.mu.Lock()
@@ -296,6 +306,12 @@ func (m *StreamManager) Run(ctx context.Context) error {
 		if m.isPaused() {
 			attempt = 0
 			continue
+		}
+
+		// Reset backoff if the stream was healthy before dropping so a later
+		// disconnect starts fresh at baseBackoff instead of latching at maxBackoff.
+		if healthy {
+			attempt = 0
 		}
 
 		// If connection dropped cleanly after being active, reset backoff if a wake triggered it.
@@ -341,23 +357,26 @@ func (m *StreamManager) backoffDelay(attempt int) time.Duration {
 	return d
 }
 
-func (m *StreamManager) runOnce(ctx context.Context) (expired bool, err error) {
+func (m *StreamManager) runOnce(ctx context.Context) (healthy bool, expired bool, err error) {
 	resp, err := m.client.OpenSSE(ctx, m.BuildStreamPath())
 	if err != nil {
 		if errors.Is(err, api.ErrUnauthorized) {
 			if m.callbacks.OnSessionExpired != nil {
 				m.callbacks.OnSessionExpired("SESSION_EXPIRED", err.Error())
 			}
-			return true, err
+			return false, true, err
 		}
-		return false, err
+		return false, false, err
 	}
 	defer resp.Body.Close()
 
+	connectedAt := time.Now()
+	receivedFrame := false
 	m.setState(StateConnected, nil)
 
 	var sessionExpiredErr error
 	readErr := ReadSSE(resp.Body, func(frame SSEEvent) bool {
+		receivedFrame = true
 		now := time.Now()
 		m.mu.Lock()
 		m.lastHB = now
@@ -420,9 +439,10 @@ func (m *StreamManager) runOnce(ctx context.Context) (expired bool, err error) {
 	})
 
 	if sessionExpiredErr != nil {
-		return true, sessionExpiredErr
+		return false, true, sessionExpiredErr
 	}
-	return false, readErr
+	wasHealthy := receivedFrame || time.Since(connectedAt) >= m.healthyResetAfter
+	return wasHealthy, false, readErr
 }
 
 // deliverRoomEventWithBackfill enforces strict contiguous room_seq ordering.

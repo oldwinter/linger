@@ -282,7 +282,8 @@ export class PairingManager {
   readonly #devices = new Map<string, PairedDeviceRecord>();
   readonly #sessions = new Map<string, DeviceSessionRecord>();
   #activePairing: ActivePairingWindow | undefined;
-  #pairingCompleting = false;
+  readonly #inflightPairIds = new Set<string>();
+  #latestPairId: string | undefined;
   #lastPairingOutcome: MobileCompanionPairingOutcome | undefined;
   #touchTimer: NodeJS.Timeout | undefined;
   #touchDirty = false;
@@ -311,7 +312,7 @@ export class PairingManager {
       failed_attempts: 0,
     };
     this.#activePairing = window;
-    this.#pairingCompleting = false;
+    this.#latestPairId = window.pair_id;
     this.#lastPairingOutcome = undefined;
     this.#options.log?.info("companion.pairing_opened", {
       pair_id: window.pair_id,
@@ -325,7 +326,6 @@ export class PairingManager {
     if (!this.#activePairing) return;
     const closedId = this.#activePairing.pair_id;
     this.#activePairing = undefined;
-    this.#pairingCompleting = false;
     this.#lastPairingOutcome = { kind: "closed", at: this.#now() };
     this.#options.log?.info("companion.pairing_closed", { pair_id: closedId });
     this.#options.onChanged?.();
@@ -351,7 +351,7 @@ export class PairingManager {
   }
 
   isPairingCompleting(): boolean {
-    return this.#pairingCompleting;
+    return this.#inflightPairIds.size > 0;
   }
 
   lastPairingOutcome(): MobileCompanionPairingOutcome | undefined {
@@ -451,21 +451,27 @@ export class PairingManager {
     }
 
     // Consume atomically before async session minting so concurrent requests
-    // cannot reuse the same single-use window, and mark completion in progress
-    // so UI subscribers never misclassify this transition as expiry.
+    // cannot reuse the same single-use window, and track in-flight pair_ids
+    // so reopening or closing a newer window cannot clobber completion state.
+    const pairId = active.pair_id;
     this.#activePairing = undefined;
-    this.#pairingCompleting = true;
+    this.#inflightPairIds.add(pairId);
     this.#options.onChanged?.();
+
+    const shouldRecordOutcome = (): boolean =>
+      this.#activePairing === undefined && this.#latestPairId === pairId;
 
     let minted: MintedDeviceSession | undefined;
     try {
       minted = await this.#options.mintDeviceSession();
     } catch (error) {
-      this.#pairingCompleting = false;
-      this.#lastPairingOutcome = {
-        kind: "session_unavailable",
-        at: this.#now(),
-      };
+      this.#inflightPairIds.delete(pairId);
+      if (shouldRecordOutcome()) {
+        this.#lastPairingOutcome = {
+          kind: "session_unavailable",
+          at: this.#now(),
+        };
+      }
       this.#options.log?.warn("companion.session_mint_failed", {
         error: String(error),
       });
@@ -479,11 +485,13 @@ export class PairingManager {
     }
 
     if (!minted || !minted.sessionCookie) {
-      this.#pairingCompleting = false;
-      this.#lastPairingOutcome = {
-        kind: "session_unavailable",
-        at: this.#now(),
-      };
+      this.#inflightPairIds.delete(pairId);
+      if (shouldRecordOutcome()) {
+        this.#lastPairingOutcome = {
+          kind: "session_unavailable",
+          at: this.#now(),
+        };
+      }
       this.#options.onChanged?.();
       return {
         ok: false,
@@ -517,13 +525,15 @@ export class PairingManager {
     this.#sessions.set(deviceId, sessionRecord);
     this.#persistDevices();
     this.#persistSessions();
-    this.#pairingCompleting = false;
-    this.#lastPairingOutcome = {
-      kind: "paired",
-      at: this.#now(),
-      deviceId,
-      deviceName: parsed.deviceName,
-    };
+    this.#inflightPairIds.delete(pairId);
+    if (shouldRecordOutcome()) {
+      this.#lastPairingOutcome = {
+        kind: "paired",
+        at: this.#now(),
+        deviceId,
+        deviceName: parsed.deviceName,
+      };
+    }
 
     this.#options.log?.info("companion.device_paired", {
       device_id: deviceId,

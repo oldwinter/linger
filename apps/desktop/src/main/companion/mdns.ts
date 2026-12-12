@@ -410,6 +410,7 @@ export class MdnsResponder {
   readonly #stopTimeoutMs: number;
   #socket: Socket | undefined;
   #announcement: MdnsAnnouncement | undefined;
+  #multicastInterface: string | undefined;
   #repeatTimer: NodeJS.Timeout | undefined;
   #active = false;
   #generation = 0;
@@ -471,8 +472,21 @@ export class MdnsResponder {
             finish(false);
             return;
           }
+          const primaryIpv4 = this.#primaryIpv4();
           try {
-            socket.addMembership(MDNS_ADDRESS);
+            if (primaryIpv4) {
+              try {
+                socket.addMembership(MDNS_ADDRESS, primaryIpv4);
+              } catch {
+                socket.addMembership(MDNS_ADDRESS);
+              }
+              if (typeof socket.setMulticastInterface === "function") {
+                socket.setMulticastInterface(primaryIpv4);
+                this.#multicastInterface = primaryIpv4;
+              }
+            } else {
+              socket.addMembership(MDNS_ADDRESS);
+            }
             socket.setMulticastTTL(255);
             socket.setMulticastLoopback(true);
           } catch (error) {
@@ -508,8 +522,39 @@ export class MdnsResponder {
   update(announcement: MdnsAnnouncement): void {
     this.#announcement = announcement;
     if (this.#active && this.#socket) {
+      const nextPrimaryIpv4 = this.#primaryIpv4();
+      if (
+        nextPrimaryIpv4 &&
+        nextPrimaryIpv4 !== this.#multicastInterface &&
+        typeof this.#socket.setMulticastInterface === "function"
+      ) {
+        try {
+          try {
+            this.#socket.addMembership(MDNS_ADDRESS, nextPrimaryIpv4);
+          } catch {
+            // Membership may already exist on this interface or default.
+          }
+          this.#socket.setMulticastInterface(nextPrimaryIpv4);
+          this.#multicastInterface = nextPrimaryIpv4;
+        } catch (error) {
+          this.#log?.warn("companion.mdns_multicast_warning", {
+            error: String(error),
+          });
+        }
+      }
       this.#send(false);
     }
+  }
+
+  #primaryIpv4(): string | undefined {
+    const addrs = this.#announcement?.addresses ?? [];
+    for (const addr of addrs) {
+      const cleaned = addr.trim();
+      if (net.isIPv4(cleaned) && !cleaned.startsWith("127.")) {
+        return cleaned;
+      }
+    }
+    return undefined;
   }
 
   async stop(): Promise<void> {

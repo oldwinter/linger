@@ -37,6 +37,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,6 +51,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -78,7 +80,10 @@ import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNavigationRail
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
@@ -195,8 +200,11 @@ class MainActivity : FragmentActivity() {
                 enableEdgeToEdge(statusBarStyle = statusStyle, navigationBarStyle = navStyle)
             }
 
-            val interceptBack = state.route !is AppRoute.Main ||
-                (state.route as? AppRoute.Main)?.tab != RootTab.ROOMS
+            val interceptBack = when (val currentRoute = state.route) {
+                is AppRoute.Main -> currentRoute.tab != RootTab.ROOMS
+                is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
+                else -> true
+            }
             BackHandler(enabled = interceptBack) {
                 viewModel.navigateBack()
             }
@@ -234,6 +242,11 @@ class MainActivity : FragmentActivity() {
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
                     )
+
+                    val showSessionExpiredBanner = !state.core.demoMode &&
+                        state.core.phase == "expired" &&
+                        state.route !is AppRoute.Connect &&
+                        state.route !is AppRoute.Voice
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
@@ -283,12 +296,20 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
 
+                            if (showSessionExpiredBanner) {
+                                SessionExpiredRecoveryBanner(
+                                    applyStatusBarPadding = !showMinimizedVoice,
+                                    onRePair = { viewModel.openConnect(returnTo = state.route) },
+                                    onReconnect = { viewModel.reconnectActiveHost() },
+                                )
+                            }
+
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice) {
+                                        if (showMinimizedVoice || showSessionExpiredBanner) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -1272,10 +1293,15 @@ private fun RenderConnectDestination(
         isDark = isDark,
         busy = state.busy,
         errorMessage = state.bannerError,
+        relayPendingCode = state.core.relayPendingCode,
+        canNavigateBack = state.connectReturnRoute != null,
         pinProbe = state.pinProbe,
         pinProbeBusy = state.pinProbeBusy,
         cameraPermissionGranted = cameraGranted,
         isActiveDestination = state.route is AppRoute.Connect,
+        onNavigateBack = { viewModel.navigateBack() },
+        onClearError = { viewModel.clearBannerError() },
+        onCancelRelayPairing = { viewModel.cancelRelayPairing() },
         onPairHost = { viewModel.enableDemoAndEnter() },
         onPairWithPin = { url, pin, confirmedFp, allowHttp ->
             viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
@@ -1308,6 +1334,7 @@ private fun RenderRoomsDestination(
     RoomsScreen(
         hostName = state.core.activeHost?.name.orEmpty(),
         online = state.core.online,
+        connectionPhase = state.core.phase,
         isDemo = state.core.demoMode,
         isRefreshing = state.isRefreshing,
         scope = state.roomsScope,
@@ -1322,7 +1349,7 @@ private fun RenderRoomsDestination(
         onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
         onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
         onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
-        onOpenHostConnect = { viewModel.openConnect() },
+        onOpenHostConnect = { viewModel.openConnect(returnTo = state.route) },
         onShowToast = { msg, actionLabel, onAction ->
             viewModel.showToast(
                 message = msg,
@@ -1556,7 +1583,8 @@ private fun RenderMoreDestination(
         onSelectLanguage = { viewModel.setLanguagePreference(it) },
         onToggleHaptics = { viewModel.setHapticsEnabled(it) },
         onRefresh = { viewModel.refreshAll() },
-        onOpenConnect = { viewModel.openConnect() },
+        onReconnect = { viewModel.reconnectActiveHost() },
+        onOpenConnect = { viewModel.openConnect(returnTo = state.route) },
         onOpenWorkspace = { viewModel.openWorkspace() },
         onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
         onOpenBriefing = { viewModel.openBriefing() },
@@ -1669,56 +1697,5 @@ private fun RenderTerminalDetailDestination(
         onShowToast = { msg -> viewModel.showToast(msg) },
         showBackButton = showBackButton,
         onOpenWorkspace = { cwd -> viewModel.openWorkspace(cwd) },
-    )
-}
-
-@Composable
-private fun RenderBriefingDestination(viewModel: LingerAppViewModel) {
-    BriefingScreen(
-        controller = viewModel.companion,
-        onBack = { viewModel.navigateBack() },
-        onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
-    )
-}
-
-@Composable
-private fun RenderPinnedCardsDestination(
-    state: LingerUiState,
-    viewModel: LingerAppViewModel,
-) {
-    PinnedCardsScreen(
-        controller = viewModel.companion,
-        availableRooms = state.roomsScope.rooms,
-        onBack = { viewModel.navigateBack() },
-        onOpenRoom = { roomId -> viewModel.openRoom(roomId) },
-    )
-}
-
-@Composable
-private fun RenderVoiceDestination(
-    state: LingerUiState,
-    viewModel: LingerAppViewModel,
-    roomId: String,
-    roomName: String,
-    agentId: String,
-) {
-    val room = state.roomsScope.rooms.firstOrNull { it.id == roomId }
-    val agentDisplay = room?.directPeer?.takeIf { it.id == agentId || agentId.isBlank() }?.displayName
-        ?: room?.memberPreview?.firstOrNull { it.id == agentId }?.displayName
-        ?: state.libraryScope.agents.firstOrNull { it.actor.id == agentId }?.actor?.displayName
-        ?: room?.directPeer?.displayName
-        ?: stringResource(R.string.common_default_agent)
-    VoiceScreen(
-        roomName = roomName,
-        agentId = agentId,
-        agentName = agentDisplay,
-        agentAvatar = state.roomsScope.actorAvatars[agentId]
-            ?: state.libraryScope.actorAvatars[agentId],
-        preparedSession = state.activeVoiceSession,
-        mediaController = viewModel.voiceController,
-        onMinimize = { viewModel.minimizeVoice() },
-        onSwitchToKeyboard = { viewModel.openRoom(roomId) },
-        onEndCall = { viewModel.endVoice() },
-        onRetry = { viewModel.openVoice(roomId) },
     )
 }

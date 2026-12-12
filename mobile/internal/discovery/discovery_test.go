@@ -212,6 +212,63 @@ func TestParseMDNSPacketAndBrowser(t *testing.T) {
 	}
 }
 
+func TestParseMDNSPacketPrefersPrimaryLANOverTailscaleA(t *testing.T) {
+	fp := testFingerprint("multi-a-spki")
+	buildMultiA := func(ips ...net.IP) []byte {
+		var pkt []byte
+		var hdr [12]byte
+		binary.BigEndian.PutUint16(hdr[2:4], 0x8400)
+		binary.BigEndian.PutUint16(hdr[6:8], uint16(3+len(ips)))
+		pkt = append(pkt, hdr[:]...)
+		appendRR := func(name string, rtype uint16, ttl uint32, rdata []byte) {
+			pkt = appendDNSName(pkt, name)
+			var meta [10]byte
+			binary.BigEndian.PutUint16(meta[0:2], rtype)
+			binary.BigEndian.PutUint16(meta[2:4], 1)
+			binary.BigEndian.PutUint32(meta[4:8], ttl)
+			binary.BigEndian.PutUint16(meta[8:10], uint16(len(rdata)))
+			pkt = append(pkt, meta[:]...)
+			pkt = append(pkt, rdata...)
+		}
+		inst := "studio._linger._tcp.local."
+		target := "studio.local."
+		appendRR(ServiceType, dnsTypePTR, 120, appendDNSName(nil, inst))
+		var srvData []byte
+		var srvHdr [6]byte
+		binary.BigEndian.PutUint16(srvHdr[4:6], 48210)
+		srvData = append(srvData, srvHdr[:]...)
+		srvData = appendDNSName(srvData, target)
+		appendRR(inst, dnsTypeSRV, 120, srvData)
+		var txtData []byte
+		for _, s := range []string{"v=1", "host_id=host_multi_a", "name=Studio", "tls=1", "fp=" + fp, "pair=1"} {
+			txtData = append(txtData, byte(len(s)))
+			txtData = append(txtData, s...)
+		}
+		appendRR(inst, dnsTypeTXT, 120, txtData)
+		for _, ip := range ips {
+			appendRR(target, dnsTypeA, 120, ip.To4())
+		}
+		return pkt
+	}
+
+	now := time.Now()
+	// LAN first, Tailscale second -> must keep LAN (not clobber with last A record).
+	hosts, err := ParseMDNSPacket(buildMultiA(net.ParseIP("192.168.1.55"), net.ParseIP("100.69.249.28")), now)
+	if err != nil || len(hosts) != 1 || hosts[0].Host != "192.168.1.55" {
+		t.Fatalf("LAN-then-Tailscale: got %+v (err=%v), want 192.168.1.55", hosts, err)
+	}
+	// Tailscale first, LAN second -> must upgrade to LAN.
+	hosts, err = ParseMDNSPacket(buildMultiA(net.ParseIP("100.69.249.28"), net.ParseIP("192.168.1.55")), now)
+	if err != nil || len(hosts) != 1 || hosts[0].Host != "192.168.1.55" {
+		t.Fatalf("Tailscale-then-LAN: got %+v (err=%v), want 192.168.1.55", hosts, err)
+	}
+	// Two RFC1918 LAN IPs -> must keep first LAN IP.
+	hosts, err = ParseMDNSPacket(buildMultiA(net.ParseIP("192.168.1.55"), net.ParseIP("192.168.64.1")), now)
+	if err != nil || len(hosts) != 1 || hosts[0].Host != "192.168.1.55" {
+		t.Fatalf("LAN-then-VM-LAN: got %+v (err=%v), want 192.168.1.55", hosts, err)
+	}
+}
+
 func TestResolveReachableEndpointFailover(t *testing.T) {
 	lan := &EndpointTarget{URL: "https://192.168.1.42:48210", TLS: true, Via: "lan"}
 	ts := &EndpointTarget{URL: "https://100.64.1.8:48210", TLS: true, Via: "tailscale"}

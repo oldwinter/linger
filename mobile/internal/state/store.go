@@ -4,19 +4,14 @@ package state
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
@@ -136,6 +131,7 @@ type Snapshot struct {
 type Options struct {
 	ConfigStore             *config.Store
 	DataDir                 string
+	DeviceName              string
 	OnNotify                func() // invokes Window.Update / redraw on state mutation
 	OnNavigate              func(tab int, path string)
 	OnHTTPClientReady       func(client *http.Client)
@@ -156,6 +152,7 @@ type Options struct {
 type AppStore struct {
 	cfg               *config.Store
 	dataDir           string
+	deviceName        string
 	onNotify          func()
 	onNavigate        func(tab int, path string)
 	onHTTPClientReady func(client *http.Client)
@@ -290,6 +287,7 @@ type AppStore struct {
 	pinnedWidgetsLoading      bool
 	pinnedWidgetsErr          string
 	pinnedWidgetsSyncedAt     time.Time
+	pinnedWidgetsMutGen       uint64
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -325,6 +323,7 @@ func NewAppStore(opts Options) *AppStore {
 	s := &AppStore{
 		cfg:                   cfgStore,
 		dataDir:               opts.DataDir,
+		deviceName:            sanitizeDeviceName(opts.DeviceName),
 		onNotify:              opts.OnNotify,
 		onNavigate:            opts.OnNavigate,
 		onHTTPClientReady:     opts.OnHTTPClientReady,
@@ -965,287 +964,15 @@ func (s *AppStore) InjectDiscoveredHosts(hosts []discovery.DiscoveredHost) {
 	s.notify()
 }
 
-// PairWithURI parses either a TeamHub Noise_XK pairing URI (`linger://pair?d=...`)
-// or a Companion Gateway pairing URI (`lingerx://pair?v=1&...`), saves profile &
-// keychain secrets, and connects.
-func (s *AppStore) PairWithURI(ctx context.Context, rawURI string, allowPlainHTTP bool) (config.HostProfile, error) {
-	if discovery.IsRelayPairingURI(rawURI) {
-		return s.PairWithRelayURI(ctx, rawURI)
-	}
-	payload, err := discovery.ParsePairingURI(rawURI)
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	if !payload.TLS && !allowPlainHTTP {
-		err := errors.New(i18n.T("state.err.plain_http_required"))
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-
-	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:        payload.PrimaryURL(),
-		FallbackURL:    payload.TailscaleURL(),
-		Mode:           api.AuthModeNone,
-		TLSFingerprint: payload.TLSFingerprint,
-		AllowPlainHTTP: !payload.TLS && allowPlainHTTP,
-	})
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	defer client.CloseIdleConnections()
-
-	pairResp, err := client.Pair(ctx, api.PairRequest{
-		Code:       payload.Code,
-		DeviceName: defaultDeviceName(),
-		Platform:   runtime.GOOS,
-		AppVersion: s.currentAppVersion(),
-	})
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-
-	relayHostID := ""
-	if payload.HostKey != "" {
-		if pub, kErr := relaytransport.ParseKey(payload.HostKey); kErr == nil {
-			relayHostID = relaytransport.HostIDOf(pub)
-		}
-	}
-	profile := config.HostProfile{
-		ID:             pairResp.HostID,
-		Name:           firstNonEmpty(pairResp.HostName, payload.Name),
-		Mode:           config.HostModeCompanion,
-		PrimaryURL:     payload.PrimaryURL(),
-		TailscaleURL:   payload.TailscaleURL(),
-		RelayURL:       payload.RelayURL,
-		HostPublicKey:  payload.HostKey,
-		RelayHostID:    relayHostID,
-		PreferredRoute: config.RoutePreferenceAuto,
-		PushServiceURL: derivePushServiceURL(payload.RelayURL),
-		TLS:            payload.TLS,
-		TLSFingerprint: firstNonEmpty(payload.TLSFingerprint, pairResp.TLSFingerprint),
-		AllowPlainHTTP: !payload.TLS && allowPlainHTTP,
-		DeviceID:       pairResp.DeviceID,
-		TenantID:       pairResp.TenantID,
-		SessionMode:    pairResp.SessionMode,
-		AddedAt:        time.Now().UTC(),
-	}
-	if profile.HasRelayConfig() {
-		if _, kErr := s.cfg.LoadNoisePrivateKey(profile.ID); kErr != nil {
-			if kp, genErr := relaytransport.GenerateKeyPair(); genErr == nil {
-				_ = s.cfg.SaveNoisePrivateKey(profile.ID, kp.Private)
-			}
-		}
-	}
-	if err := s.saveAndActivateHost(ctx, profile, pairResp.Token); err != nil {
-		return config.HostProfile{}, err
-	}
-	return profile, nil
-}
-
-// ProbePINHost probes a LAN/Tailscale host via TOFU so the user can visually
-// verify ShortFingerprint (XXXX-XXXX-XXXX-XXXX) before submitting a 6-digit PIN.
-func (s *AppStore) ProbePINHost(ctx context.Context, baseURL string, allowPlainHTTP bool) (api.TOFUProbeResult, error) {
-	res, err := api.ProbeCompanionTOFU(ctx, baseURL, allowPlainHTTP)
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return api.TOFUProbeResult{}, err
-	}
-	s.ClearTransientError()
-	return res, nil
-}
-
-// NormalizePairingPIN strips whitespace and hyphens from a user-entered
-// pairing PIN (such as "482 915" or "482-915") before validation or submission.
-func NormalizePairingPIN(raw string) string {
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
-		if unicode.IsSpace(r) || r == '-' || r == '\u2010' || r == '\u2013' || r == '\u2014' {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// IsValidPairingPIN reports whether raw normalizes to exactly 6 ASCII digits.
-func IsValidPairingPIN(raw string) bool {
-	pin := NormalizePairingPIN(raw)
-	if len(pin) != 6 {
-		return false
-	}
-	for i := 0; i < len(pin); i++ {
-		if pin[i] < '0' || pin[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// PairWithPIN completes PIN pairing after the user confirms the host fingerprint.
-func (s *AppStore) PairWithPIN(ctx context.Context, baseURL, pin, confirmedFP string, allowPlainHTTP bool) (config.HostProfile, error) {
-	pin = NormalizePairingPIN(pin)
-	if !IsValidPairingPIN(pin) {
-		err := errors.New(i18n.T("state.err.pin_six_digits"))
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	isTLS := strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseURL)), "https://")
-	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:        baseURL,
-		Mode:           api.AuthModeNone,
-		TLSFingerprint: confirmedFP,
-		AllowPlainHTTP: !isTLS && allowPlainHTTP,
-	})
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	defer client.CloseIdleConnections()
-
-	pairResp, err := client.Pair(ctx, api.PairRequest{
-		PIN:        pin,
-		DeviceName: defaultDeviceName(),
-		Platform:   runtime.GOOS,
-		AppVersion: s.currentAppVersion(),
-	})
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-
-	var tsURL string
-	if info, infoErr := client.GetCompanionInfo(ctx); infoErr == nil && len(info.Addresses.Tailscale) > 0 {
-		if u, uErr := url.Parse(baseURL); uErr == nil {
-			port := u.Port()
-			if port == "" {
-				port = fmt.Sprintf("%d", discovery.DefaultCompanionPort)
-			}
-			tsURL = fmt.Sprintf("%s://%s:%s", u.Scheme, info.Addresses.Tailscale[0], port)
-		}
-	}
-
-	profile := config.HostProfile{
-		ID:             pairResp.HostID,
-		Name:           firstNonEmpty(pairResp.HostName, baseURL),
-		Mode:           config.HostModeCompanion,
-		PrimaryURL:     strings.TrimRight(baseURL, "/"),
-		TailscaleURL:   tsURL,
-		TLS:            isTLS,
-		TLSFingerprint: firstNonEmpty(confirmedFP, pairResp.TLSFingerprint),
-		AllowPlainHTTP: !isTLS && allowPlainHTTP,
-		DeviceID:       pairResp.DeviceID,
-		TenantID:       pairResp.TenantID,
-		SessionMode:    pairResp.SessionMode,
-		AddedAt:        time.Now().UTC(),
-	}
-	if err := s.saveAndActivateHost(ctx, profile, pairResp.Token); err != nil {
-		return config.HostProfile{}, err
-	}
-	return profile, nil
-}
-
-// LoginDirect signs in directly to a remote or self-hosted TeamHub URL with email + password.
-func (s *AppStore) LoginDirect(ctx context.Context, rawURL, email, password string, allowPlainHTTP bool) (config.HostProfile, error) {
-	rawURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
-	isTLS := strings.HasPrefix(strings.ToLower(rawURL), "https://")
-	var capturedCookie string
-	client, err := api.NewClient(api.ClientConfig{
-		BaseURL:        rawURL,
-		Mode:           api.AuthModeDirect,
-		AllowPlainHTTP: !isTLS && allowPlainHTTP,
-		OnTokenChanged: func(tok string) { capturedCookie = tok },
-	})
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	defer client.CloseIdleConnections()
-
-	sess, err := client.Login(ctx, strings.TrimSpace(email), password)
-	if err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-	if capturedCookie == "" {
-		err := errors.New(i18n.T("state.err.no_session_cookie"))
-		s.SetTransientError(api.PresentError(err))
-		return config.HostProfile{}, err
-	}
-
-	hostLabel := rawURL
-	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
-		hostLabel = u.Host
-	}
-	h := sha256.Sum256([]byte(rawURL + "|" + strings.ToLower(strings.TrimSpace(email))))
-	hostID := "direct_" + hex.EncodeToString(h[:6])
-	tenantID := ""
-	if len(sess.Identity.Actors) > 0 {
-		tenantID = sess.Identity.Actors[0].TenantID
-	}
-
-	profile := config.HostProfile{
-		ID:             hostID,
-		Name:           hostLabel,
-		Mode:           config.HostModeDirect,
-		PrimaryURL:     rawURL,
-		TLS:            isTLS,
-		AllowPlainHTTP: !isTLS && allowPlainHTTP,
-		TenantID:       tenantID,
-		SessionMode:    "direct",
-		AccountEmail:   sess.Identity.Account.Email,
-		AddedAt:        time.Now().UTC(),
-	}
-	if err := s.saveAndActivateHost(ctx, profile, capturedCookie); err != nil {
-		return config.HostProfile{}, err
-	}
-	return profile, nil
-}
-
-// ConfigurePreviewHost connects directly with CLI preview flags (--host-url, --token).
-func (s *AppStore) ConfigurePreviewHost(ctx context.Context, hostURL, token, tlsFP string, allowPlainHTTP bool) error {
-	hostURL = strings.TrimRight(strings.TrimSpace(hostURL), "/")
-	isTLS := strings.HasPrefix(strings.ToLower(hostURL), "https://")
-	profile := config.HostProfile{
-		ID:             "preview_host",
-		Name:           "Preview Desktop",
-		Mode:           config.HostModeCompanion,
-		PrimaryURL:     hostURL,
-		TLS:            isTLS,
-		TLSFingerprint: tlsFP,
-		AllowPlainHTTP: !isTLS && allowPlainHTTP,
-		SessionMode:    "dedicated",
-		AddedAt:        time.Now().UTC(),
-	}
-	return s.saveAndActivateHost(ctx, profile, token)
-}
-
-func (s *AppStore) saveAndActivateHost(ctx context.Context, profile config.HostProfile, secret string) error {
-	if err := s.cfg.UpsertHost(profile); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	if err := s.cfg.SaveSecret(profile.ID, secret); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	if err := s.cfg.SetActiveHost(profile.ID); err != nil {
-		s.SetTransientError(api.PresentError(err))
-		return err
-	}
-	s.ClearTransientError()
-	s.SetStatusMessage(i18n.Tf("state.toast.connected_to", map[string]any{"name": profile.Name}))
-	return s.ConnectHost(ctx, profile.ID)
-}
-
 // ConnectHost activates a saved host, opens its SQLite cache, hydrates offline
 // rows, probes LAN->Tailscale, fetches live data, and starts the single SSE engine.
 // Concurrent ConnectHost calls are generation-guarded so superseded attempts cancel
 // and close their resources cleanly without leaking streams or SQLite handles.
 func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
+	return s.connectHost(ctx, hostID, false)
+}
+
+func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPair bool) error {
 	profile, ok := s.cfg.Host(hostID)
 	if !ok {
 		return errors.New(i18n.Tf("state.err.host_not_found", map[string]any{"id": hostID}))
@@ -1415,6 +1142,92 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.relayEncrypted = client.IsRelayEncrypted()
 	s.mu.Unlock()
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
+
+	if asyncAfterPair {
+		profile.LastConnectedAt = time.Now().UTC()
+		profile.LastRTTMs = int(client.LastRTT().Milliseconds())
+		_ = s.cfg.UpsertHost(profile)
+
+		s.mu.Lock()
+		if s.connGen != myGen {
+			s.mu.Unlock()
+			connCancel()
+			return context.Canceled
+		}
+		s.phase = PhaseConnected
+		s.offlineViewingCache = false
+		if !s.rttPinned {
+			s.rttMs = profile.LastRTTMs
+		}
+		s.activeVia = client.ActiveVia()
+		s.activeRouteTier = client.ActiveRouteTier()
+		s.activeEndpoint = client.ActiveEndpoint()
+		s.relayEncrypted = client.IsRelayEncrypted()
+		s.transientError = ""
+		s.mu.Unlock()
+		s.notify()
+
+		refreshDone := make(chan struct{})
+		go func(bgCtx context.Context, prof config.HostProfile) {
+			defer close(refreshDone)
+			if err := s.RefreshActiveHost(bgCtx); err != nil {
+				if isSuperseded() || bgCtx.Err() != nil {
+					return
+				}
+				if errors.Is(err, api.ErrUnauthorized) {
+					s.mu.Lock()
+					if s.connGen == myGen {
+						s.phase = PhaseExpired
+						s.transientError = i18n.T("state.err.session_expired_device")
+					}
+					s.mu.Unlock()
+					s.notify()
+					return
+				}
+				s.mu.Lock()
+				if s.connGen == myGen {
+					s.phase = PhaseReconnecting
+					s.offlineViewingCache = len(s.rooms) > 0
+					s.transientError = api.PresentError(err)
+				}
+				s.mu.Unlock()
+				s.notify()
+				return
+			}
+			if isSuperseded() || bgCtx.Err() != nil {
+				return
+			}
+			prof.LastConnectedAt = time.Now().UTC()
+			prof.LastRTTMs = int(client.LastRTT().Milliseconds())
+			snapAfter := s.Snapshot()
+			if snapAfter.TenantID != "" {
+				prof.TenantID = snapAfter.TenantID
+			}
+			if snapAfter.Identity != nil && strings.TrimSpace(snapAfter.Identity.Account.ID) != "" {
+				prof.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
+			}
+			_ = s.cfg.UpsertHost(prof)
+			_, _ = s.DrainMessageOutbox(bgCtx)
+			_, _ = s.DrainEdgeHandoffOutbox(bgCtx)
+			_, _ = s.DrainQuickAskOutbox(bgCtx)
+			if prof.PushEnabled {
+				_, _ = s.SyncPushGrant(bgCtx)
+			}
+		}(sessCtx, profile)
+
+		timer := time.NewTimer(pairInitialRefreshWait)
+		defer timer.Stop()
+		select {
+		case <-refreshDone:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		connCancel()
+		if !isSuperseded() {
+			s.startRealtime(client, myGen)
+		}
+		return nil
+	}
 
 	if err := s.RefreshActiveHost(connCtx); err != nil {
 		if isSuperseded() {
@@ -1639,74 +1452,126 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	var studioSyncedAt time.Time
 	var pinnedList *api.PinnedWidgetListResponse
 	var pinnedSyncedAt time.Time
+	s.mu.RLock()
+	pinnedStartGen := s.pinnedWidgetsMutGen
+	s.mu.RUnlock()
 
 	if tenantID != "" {
-		if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
-			needsYouAvailable = true
-			needsYouCounts = ny.Counts
-			needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
-			waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
-			blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
-		}
-		if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
-			rooms = rp.Items
-		}
-		if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
-			runningTasks = NormalizeRunningTasks(act.RunningTasks)
-			for _, rid := range act.RunningRoomIDs {
-				if rid == "" {
-					continue
+		const maxRefreshConcurrency = 6
+		sem := make(chan struct{}, maxRefreshConcurrency)
+		var wg sync.WaitGroup
+		runBounded := func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
 				}
-				runningRoomSet[rid] = true
-				if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
-					activeRuns = append(activeRuns, runs...)
+				fn()
+			}()
+		}
+
+		runBounded(func() {
+			if ny, nyErr := client.GetNeedsYouInbox(ctx, tenantID, true, 100); nyErr == nil {
+				needsYouAvailable = true
+				needsYouCounts = ny.Counts
+				needsYouDecisions, snoozedDecisions = partitionNeedsYouDecisions(ny.Decisions)
+				waitingWorkItems, snoozedWorkItems = partitionNeedsYouWorkItems(ny.WaitingWorkItems)
+				blockedTerminals, snoozedTerminals = partitionNeedsYouTerminals(ny.HerdrTerminals)
+			}
+		})
+		runBounded(func() {
+			if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
+				rooms = rp.Items
+			}
+		})
+		runBounded(func() {
+			if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
+				runningTasks = NormalizeRunningTasks(act.RunningTasks)
+				for _, rid := range act.RunningRoomIDs {
+					if rid == "" {
+						continue
+					}
+					runningRoomSet[rid] = true
+					if runs, rsErr := client.ListRoomRunStatuses(ctx, rid); rsErr == nil {
+						activeRuns = append(activeRuns, runs...)
+					}
 				}
 			}
-		}
-		if ap, aErr := client.ListActors(ctx, tenantID, 100, ""); aErr == nil {
-			actors = ap.Items
-		}
-		if ag, aErr := client.ListTenantAgents(ctx, tenantID); aErr == nil {
-			agents = ag.Items
-		}
-		if av, aErr := client.ListTenantAgentAvailability(ctx, tenantID); aErr == nil {
-			avail = av
-		}
-		if sk, sErr := client.ListSkillManifests(ctx, tenantID); sErr == nil {
-			skills = sk.Items
-		}
-		if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
-			workItems = wp.Items
-		}
-		if np, nErr := client.ListPocketNotes(ctx, tenantID, 14, ""); nErr == nil {
-			notes = np.Items
-		}
-		if cs, cErr := client.ListLocalComputers(ctx, tenantID); cErr == nil {
-			computers = cs
-			if len(cs) > 0 {
-				if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
-					localModels = &lm
-				}
-				if ms, msErr := client.GetLocalComputerModelSource(ctx, tenantID, cs[0].ComputerID); msErr == nil {
-					modelSource = &ms
+		})
+		runBounded(func() {
+			if ap, aErr := client.ListActors(ctx, tenantID, 100, ""); aErr == nil {
+				actors = ap.Items
+			}
+		})
+		runBounded(func() {
+			if ag, aErr := client.ListTenantAgents(ctx, tenantID); aErr == nil {
+				agents = ag.Items
+			}
+		})
+		runBounded(func() {
+			if av, aErr := client.ListTenantAgentAvailability(ctx, tenantID); aErr == nil {
+				avail = av
+			}
+		})
+		runBounded(func() {
+			if sk, sErr := client.ListSkillManifests(ctx, tenantID); sErr == nil {
+				skills = sk.Items
+			}
+		})
+		runBounded(func() {
+			if wp, wErr := client.ListWorkItems(ctx, tenantID, "", 50, ""); wErr == nil {
+				workItems = wp.Items
+			}
+		})
+		runBounded(func() {
+			if np, nErr := client.ListPocketNotes(ctx, tenantID, 14, ""); nErr == nil {
+				notes = np.Items
+			}
+		})
+		runBounded(func() {
+			if cs, cErr := client.ListLocalComputers(ctx, tenantID); cErr == nil {
+				computers = cs
+				if len(cs) > 0 {
+					if lm, lmErr := client.GetLocalComputerModels(ctx, tenantID, cs[0].ComputerID); lmErr == nil {
+						localModels = &lm
+					}
+					if ms, msErr := client.GetLocalComputerModelSource(ctx, tenantID, cs[0].ComputerID); msErr == nil {
+						modelSource = &ms
+					}
 				}
 			}
-		}
+		})
+		runBounded(func() {
+			if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
+				studioSnap = cloneStudioSnapshot(&stSnap)
+				studioSyncedAt = time.Now().UTC()
+			}
+		})
+		runBounded(func() {
+			if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
+				cp := pwList
+				pinnedList = &cp
+				pinnedSyncedAt = time.Now().UTC()
+			}
+		})
+		runBounded(func() {
+			if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
+				docs = dp.Items
+			}
+		})
+		wg.Wait()
+
 		if len(rooms) > 0 {
 			routines = fetchAllRoomRoutines(ctx, client, rooms)
 		}
-		if stSnap, stErr := client.GetLiveStudioSnapshot(ctx, tenantID); stErr == nil {
-			studioSnap = cloneStudioSnapshot(&stSnap)
-			studioSyncedAt = time.Now().UTC()
+	} else {
+		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
+			docs = dp.Items
 		}
-		if pwList, pwErr := client.ListPinnedWidgets(ctx, tenantID); pwErr == nil {
-			cp := pwList
-			pinnedList = &cp
-			pinnedSyncedAt = time.Now().UTC()
-		}
-	}
-	if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
-		docs = dp.Items
 	}
 
 	// Legacy fallback: only scan the first 12 rooms when connected to an older host
@@ -1724,13 +1589,15 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	}
 
 	s.mu.Lock()
+	if s.connGen != connGen || s.client != client {
+		s.mu.Unlock()
+		return context.Canceled
+	}
 	s.identity = &me
-	if s.connGen == connGen && s.client == client {
-		if ah, ok := s.cfg.ActiveHost(); ok {
-			s.identityHostID = strings.TrimSpace(ah.ID)
-		} else {
-			s.identityHostID = ""
-		}
+	if ah, ok := s.cfg.ActiveHost(); ok {
+		s.identityHostID = strings.TrimSpace(ah.ID)
+	} else {
+		s.identityHostID = ""
 	}
 	s.tenants = tenants
 	s.tenantID = tenantID
@@ -1761,7 +1628,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.studioErr = ""
 		s.studioLastSyncedAt = studioSyncedAt
 	}
-	if pinnedList != nil {
+	if pinnedList != nil && s.pinnedWidgetsMutGen == pinnedStartGen {
 		s.applyPinnedWidgetListLocked(*pinnedList, pinnedSyncedAt)
 	}
 	s.workItems = append([]api.WorkItem(nil), workItems...)
@@ -1813,7 +1680,15 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			stream.SetRoomCursor(r.ID, r.LatestRoomSeq)
 		}
 	}
-	if cs != nil {
+	if cs != nil && ctx.Err() == nil {
+		// Re-verify generation before touching SQLite cache so a concurrent
+		// Disconnect() cannot race with cache writes or stats updates.
+		s.mu.RLock()
+		stillCurrent := s.connGen == connGen && s.client == client && s.cacheStore == cs
+		s.mu.RUnlock()
+		if !stillCurrent {
+			return context.Canceled
+		}
 		_ = cs.UpsertRooms(ctx, rooms)
 		_ = cs.UpsertWorkItems(ctx, workItems)
 		_ = cs.UpsertRoutines(ctx, routines)
@@ -1826,7 +1701,9 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		}
 		if st, err := cs.Stats(ctx); err == nil {
 			s.mu.Lock()
-			s.cacheStats = st
+			if s.connGen == connGen && s.client == client {
+				s.cacheStats = st
+			}
 			s.mu.Unlock()
 		}
 	}
@@ -1861,17 +1738,21 @@ func (s *AppStore) UnpairHost(ctx context.Context, hostID string) error {
 	if !ok {
 		return nil
 	}
+	unpairCtx, unpairCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer unpairCancel()
 	if ah, hasActive := s.cfg.ActiveHost(); hasActive && ah.ID == hostID {
 		if client := s.Client(); client != nil {
 			if host.Mode == config.HostModeCompanion {
-				_, _ = client.UnpairCompanion(ctx)
+				_, _ = client.UnpairCompanion(unpairCtx)
 			} else if host.Mode == config.HostModeRelay {
-				_ = client.DeletePhonePushGrant(ctx)
+				_ = client.DeletePhonePushGrant(unpairCtx)
 			} else {
-				_ = client.Logout(ctx)
+				_ = client.Logout(unpairCtx)
 			}
 		}
 		s.Disconnect()
+	} else {
+		s.bestEffortRemoteUnpairInactive(unpairCtx, host)
 	}
 	if err := s.cfg.RemoveHost(hostID); err != nil {
 		s.SetTransientError(api.PresentError(err))
@@ -2191,21 +2072,4 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	s.pendingQuickAsks = len(quickAsks)
 	s.mu.Unlock()
 	s.notify()
-}
-
-func defaultDeviceName() string {
-	host, err := os.Hostname()
-	if err == nil && strings.TrimSpace(host) != "" {
-		return i18n.WindowTitle(strings.TrimSpace(host))
-	}
-	return i18n.T("app.title")
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }

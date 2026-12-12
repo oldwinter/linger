@@ -376,4 +376,67 @@ describe("PairingManager", () => {
       kind: "session_unavailable",
     });
   });
+
+  it("preserves in-flight completing state and prevents stale mint from clobbering newer pairing windows (#821)", async () => {
+    let releaseFirstMint!: () => void;
+    let releaseSecondMint!: () => void;
+    let mintCall = 0;
+    const { manager } = createManager({
+      mintSession: async () => {
+        mintCall += 1;
+        if (mintCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstMint = resolve;
+          });
+          return { sessionCookie: "sess_first", sessionMode: "dedicated" };
+        }
+        await new Promise<void>((resolve) => {
+          releaseSecondMint = resolve;
+        });
+        return { sessionCookie: "sess_second", sessionMode: "dedicated" };
+      },
+    });
+
+    const w1 = manager.openPairingWindow();
+    const firstPair = manager.pair({
+      code: w1.pair_secret,
+      device_name: "Phone 1",
+      platform: "android",
+    });
+    expect(manager.isPairingCompleting()).toBe(true);
+    expect(manager.isPairingOpen()).toBe(false);
+
+    // Reopen a fresh pairing window while first mint is still in flight.
+    const w2 = manager.openPairingWindow();
+    expect(manager.isPairingOpen()).toBe(true);
+    expect(manager.isPairingCompleting()).toBe(true);
+    expect(manager.lastPairingOutcome()).toBeUndefined();
+
+    // First mint finishes while w2 is still open: completing clears, w2 outcome stays undefined.
+    releaseFirstMint();
+    const firstResult = await firstPair;
+    expect(firstResult.ok).toBe(true);
+    expect(manager.isPairingOpen()).toBe(true);
+    expect(manager.isPairingCompleting()).toBe(false);
+    expect(manager.lastPairingOutcome()).toBeUndefined();
+
+    // Start second mint, then open+close a third window before second mint finishes.
+    const secondPair = manager.pair({
+      code: w2.pair_secret,
+      device_name: "Phone 2",
+      platform: "android",
+    });
+    expect(manager.isPairingCompleting()).toBe(true);
+    manager.openPairingWindow();
+    manager.closePairingWindow();
+    expect(manager.lastPairingOutcome()?.kind).toBe("closed");
+    expect(manager.isPairingCompleting()).toBe(true);
+
+    releaseSecondMint();
+    const secondResult = await secondPair;
+    expect(secondResult.ok).toBe(true);
+    expect(manager.isPairingCompleting()).toBe(false);
+    // Stale second mint must not overwrite the explicit closed outcome of window 3.
+    expect(manager.lastPairingOutcome()?.kind).toBe("closed");
+  });
 });

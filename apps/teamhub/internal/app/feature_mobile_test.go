@@ -52,3 +52,25 @@ func TestPublicMobileRoutesRequireSession(t *testing.T) {
 		t.Fatalf("found %d public mobile routes, want 14", mobileRouteCount)
 	}
 }
+
+func TestIsLoopbackRemoteAddr(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:54321", true},
+		{"[::1]:54321", true},
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"192.168.1.42:54321", false},
+		{"100.88.12.34:443", false},
+		{"", false},
+		{"not-an-ip:123", false},
+	}
+	for _, tc := range cases {
+		if got := isLoopbackRemoteAddr(tc.addr); got != tc.want {
+			t.Errorf("isLoopbackRemoteAddr(%q) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+}

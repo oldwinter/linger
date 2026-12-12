@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -117,6 +118,8 @@ data class LingerUiState(
     val libraryDocs: List<LibraryDocDto> = emptyList(),
     val isRefreshing: Boolean = false,
     val bannerError: String? = null,
+    val lastCoreTransientError: String? = null,
+    val connectReturnRoute: AppRoute? = null,
     val busy: Boolean = false,
     val pinProbe: PairProbeDto? = null,
     val pinProbeBusy: Boolean = false,
@@ -149,6 +152,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         appContext = application.applicationContext,
         scope = viewModelScope,
         demoTurnsProvider = { localizedDemoVoiceTurns() },
+        tlsFingerprintProvider = { _uiState.value.core.activeHost?.tlsFingerprint },
         onRemoteEndCall = { endVoice() },
     )
 
@@ -355,6 +359,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 appVersion = BuildConfig.VERSION_NAME,
                 versionCode = BuildConfig.VERSION_CODE.toLong(),
                 platform = "android",
+                deviceName = formatAndroidDeviceName(Build.MANUFACTURER, Build.MODEL),
                 locale = localeTag,
                 isDark = osIsDark,
                 autoConnect = !startInDemo,
@@ -375,11 +380,15 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 refreshScopes(initialScopes)
                 // Route cleanly based on whether a saved host / demo session exists (#620).
+                // Stay on Connect while awaiting desktop approval of a Noise_XK 6-digit Relay code.
                 val booted = _uiState.value
-                val hasSavedOrActiveHost = booted.core.demoMode ||
-                    booted.core.isConnected ||
-                    booted.core.activeHost != null ||
-                    booted.settingsScope.hosts.isNotEmpty()
+                val awaitingRelayApproval = booted.core.relayPendingCode.isNotBlank()
+                val hasSavedOrActiveHost = !awaitingRelayApproval && (
+                    booted.core.demoMode ||
+                        booted.core.isConnected ||
+                        booted.core.activeHost != null ||
+                        booted.settingsScope.hosts.isNotEmpty()
+                    )
                 val targetRoute = if (hasSavedOrActiveHost) {
                     AppRoute.Main(RootTab.fromIndex(booted.core.activeTab))
                 } else {
@@ -496,9 +505,23 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                         if (prev.core.demoMode && !core.demoMode) {
                             clearDemoRuntimeCaches()
                         }
+                        val sanitizedCoreErr = sanitizeCoreErrorMessage(core.transientError)
+                        val resolvedBanner = resolveBannerErrorOnCoreSnapshot(
+                            previousBannerError = prev.bannerError,
+                            previousCoreError = prev.lastCoreTransientError,
+                            incomingCoreError = sanitizedCoreErr,
+                        )
+                        val relayJustApproved = prev.route is AppRoute.Connect &&
+                            prev.core.relayPendingCode.isNotBlank() &&
+                            core.relayPendingCode.isBlank() &&
+                            !core.demoMode &&
+                            core.phase == "connected"
                         next = next.copy(
                             core = core,
-                            bannerError = core.transientError?.takeIf { it.isNotBlank() },
+                            lastCoreTransientError = sanitizedCoreErr,
+                            bannerError = if (relayJustApproved) null else resolvedBanner,
+                            route = if (relayJustApproved) AppRoute.Main(RootTab.ROOMS) else next.route,
+                            connectReturnRoute = if (relayJustApproved) null else next.connectReturnRoute,
                         )
                     }
             }
@@ -607,8 +630,14 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         dispatchAsync("lifecycle.setActiveTab", buildJsonObject { put("tab", tab.index) })
     }
 
-    fun openConnect() {
-        _uiState.update { it.copy(route = AppRoute.Connect) }
+    fun openConnect(returnTo: AppRoute? = null) {
+        _uiState.update {
+            it.copy(
+                route = AppRoute.Connect,
+                connectReturnRoute = returnTo,
+                bannerError = null,
+            )
+        }
     }
 
     fun openSearch(returnTab: RootTab, initialQuery: String = "") {
@@ -962,11 +991,17 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 true
             }
             is AppRoute.Connect -> {
-                if (_uiState.value.core.isConnected) {
-                    _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS)) }
-                    true
-                } else {
-                    false
+                val returnDest = _uiState.value.connectReturnRoute
+                when {
+                    returnDest != null -> {
+                        _uiState.update { it.copy(route = returnDest, connectReturnRoute = null, bannerError = null) }
+                        true
+                    }
+                    _uiState.value.core.isConnected -> {
+                        _uiState.update { it.copy(route = AppRoute.Main(RootTab.ROOMS), bannerError = null) }
+                        true
+                    }
+                    else -> false
                 }
             }
             is AppRoute.Main -> {
@@ -989,7 +1024,11 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         isError: Boolean = false,
         onAction: (() -> Unit)? = null,
     ) {
-        val trimmed = message.trim()
+        val trimmed = if (isError) {
+            sanitizeCoreErrorMessage(message).orEmpty()
+        } else {
+            message.trim()
+        }
         if (trimmed.isEmpty()) return
         toastDismissJob?.cancel()
         val nextId = ++toastSeq
@@ -1701,18 +1740,24 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 clearDemoRuntimeCaches()
             }
             refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
-            _uiState.update {
-                it.copy(
+            _uiState.update { st ->
+                val awaitingRelayCode = resp.ok && st.core.relayPendingCode.isNotBlank()
+                st.copy(
                     busy = false,
-                    bannerError = if (resp.ok) null else resp.message,
-                    route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
+                    route = if (resp.ok && !awaitingRelayCode) AppRoute.Main(RootTab.ROOMS) else st.route,
+                    connectReturnRoute = if (resp.ok && !awaitingRelayCode) null else st.connectReturnRoute,
                 )
             }
         }
     }
 
+    fun cancelRelayPairing() {
+        disconnectHost()
+    }
+
     fun pairWithPin(baseUrl: String, pin: String, confirmedFp: String = "", allowPlainHttp: Boolean = false) {
-        val cleanUrl = baseUrl.trim()
+        val cleanUrl = normalizePinHostUrl(baseUrl)
         val cleanPin = pin.trim()
         if (cleanUrl.isEmpty() || cleanPin.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
@@ -1735,8 +1780,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     busy = false,
                     pinProbe = if (resp.ok) null else it.pinProbe,
-                    bannerError = if (resp.ok) null else resp.message,
+                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
                     route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                    connectReturnRoute = if (resp.ok) null else it.connectReturnRoute,
                 )
             }
         }
@@ -1747,7 +1793,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
      * fingerprint before the user confirms pairing (#620).
      */
     fun probePin(baseUrl: String, allowPlainHttp: Boolean) {
-        val cleanUrl = baseUrl.trim()
+        val cleanUrl = normalizePinHostUrl(baseUrl)
         if (cleanUrl.isEmpty()) return
         if (!_uiState.value.nativeCoreActive) {
             _uiState.update { it.copy(bannerError = appString(R.string.connect_core_unavailable)) }
@@ -1770,7 +1816,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     pinProbeBusy = false,
                     pinProbe = probe,
-                    bannerError = if (resp.ok) null else resp.message,
+                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
                 )
             }
         }
@@ -1800,8 +1846,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             _uiState.update {
                 it.copy(
                     busy = false,
-                    bannerError = if (resp.ok) null else resp.message,
+                    bannerError = if (resp.ok) null else sanitizeCoreErrorMessage(resp.message),
                     route = if (resp.ok) AppRoute.Main(RootTab.ROOMS) else it.route,
+                    connectReturnRoute = if (resp.ok) null else it.connectReturnRoute,
                 )
             }
         }
@@ -1833,6 +1880,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 workItems = emptyList(),
                 libraryDocs = emptyList(),
                 pinProbe = null,
+                connectReturnRoute = null,
                 route = AppRoute.Connect,
             )
         }
@@ -1854,7 +1902,42 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun reconnectActiveHost() {
+        val st = _uiState.value
+        val hostId = (st.core.activeHost ?: st.settingsScope.activeHost)?.id?.trim().orEmpty()
+        if (!st.nativeCoreActive || hostId.isEmpty()) {
+            refreshAll()
+            return
+        }
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshing = true, bannerError = null) }
+            try {
+                withContext(Dispatchers.IO) {
+                    val resp = CoreBridge.dispatch(
+                        "host.connect",
+                        buildJsonObject { put("host_id", hostId) },
+                    )
+                    if (!resp.ok && !resp.message.isNullOrBlank()) {
+                        _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
+                    }
+                    refreshScopes(listOf("core", "rooms", "live", "work", "library", "settings"))
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshing = false) }
+            }
+        }
+    }
+
     fun refreshAll() {
+        val current = _uiState.value
+        if (!current.core.demoMode && current.core.phase != "connected") {
+            val hostId = (current.core.activeHost ?: current.settingsScope.activeHost)?.id?.trim().orEmpty()
+            if (current.nativeCoreActive && hostId.isNotEmpty()) {
+                reconnectActiveHost()
+                return
+            }
+        }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _uiState.update { it.copy(isRefreshing = true) }
@@ -1864,7 +1947,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     withContext(Dispatchers.IO) {
                         val resp = CoreBridge.dispatch("host.refresh", null)
                         if (!resp.ok && !resp.message.isNullOrBlank()) {
-                            _uiState.update { it.copy(bannerError = resp.message) }
+                            _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
                         }
                         val openRoomId = (_uiState.value.route as? AppRoute.RoomChat)?.roomId
                         val scopes = buildList {
@@ -1966,7 +2049,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 val opened = CoreBridge.dispatch("lifecycle.openUrl", buildJsonObject { put("url", link) })
                 if (!opened.ok) {
                     refreshScopes(listOf("core"))
-                    _uiState.update { it.copy(bannerError = opened.message ?: appString(R.string.connect_core_unavailable)) }
+                    _uiState.update {
+                        it.copy(
+                            bannerError = sanitizeCoreErrorMessage(opened.message)
+                                ?: appString(R.string.connect_core_unavailable),
+                        )
+                    }
                     return@launch
                 }
                 val kind = (opened.data as? JsonObject)?.get("kind")?.let { (it as? JsonPrimitive)?.contentOrNull }
@@ -2029,7 +2117,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch(Dispatchers.IO) {
             val resp = CoreBridge.dispatch(type, payload)
             if (!resp.ok && !resp.message.isNullOrBlank()) {
-                _uiState.update { it.copy(bannerError = resp.message) }
+                _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
             }
             if (scopes.isNotEmpty()) {
                 refreshScopes(scopes)
@@ -2384,199 +2472,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ),
         )
 
-        fun seedPreviewState(osDark: Boolean): LingerUiState {
-            val scout = ActorRefDto("act_scout", "ten_demo", "agent", "Scout")
-            val modeler = ActorRefDto("act_modeler", "ten_demo", "agent", "Deal Modeler")
-            val analyst = ActorRefDto("act_analyst", "ten_demo", "agent", "Research Analyst")
-            val ops = ActorRefDto("act_ops", "ten_demo", "agent", "Release Ops")
-            val design = ActorRefDto("act_axolotl", "ten_demo", "agent", "Design Critic")
-            val notes = ActorRefDto("act_crane", "ten_demo", "agent", "Notes Clerk")
-            val avatars = defaultAvatars()
-            val card = defaultApprovalCard()
-            val host = HostProfileDto(
-                id = "host_studio_mac",
-                name = "Studio Mac",
-                mode = "companion",
-                primaryUrl = "https://192.168.1.42:48210",
-                tls = true,
-                tlsFingerprint = "DEMO-7A4C-9E21-5F08",
-                desktopVersion = "0.3.2",
-                lastRttMs = 12,
-            )
-            val discovered = listOf(
-                DiscoveredHostDto(
-                    instanceName = "Studio Mac._linger._tcp.local.",
-                    hostId = "host_studio_mac",
-                    name = "Studio Mac",
-                    host = "192.168.1.42",
-                    port = 48210,
-                    tls = true,
-                    tlsFingerprint = "DEMO-7A4C-9E21-5F08",
-                    pairingOpen = true,
-                    baseUrl = "https://192.168.1.42:48210",
-                ),
-            )
-            val rooms = listOf(
-                RoomListItemDto(
-                    id = "room_acme",
-                    tenantId = "ten_demo",
-                    kind = "group",
-                    name = "Acme Launch",
-                    description = "Android native release coordination",
-                    memberPreview = listOf(scout, modeler, analyst, ops),
-                    latestMessage = LatestMessageSummaryDto("msg_acme_4", 4L, "Waiting approval: Run mobile unit tests", "decision_requested", scout, "14:10"),
-                    latestRoomSeq = 4L,
-                    readThroughRoomSeq = 2L,
-                    unreadMessageCount = 2L,
-                    pinnedAt = "2026-12-08T00:00:00Z",
-                    updatedAt = "14:10",
-                ),
-                RoomListItemDto(
-                    id = "room_scout",
-                    tenantId = "ten_demo",
-                    kind = "direct",
-                    name = "Scout",
-                    directPeer = scout,
-                    memberPreview = listOf(scout),
-                    latestMessage = LatestMessageSummaryDto("msg_scout_3", 3L, "Indexing local cache changes and standing by for live voice briefing.", "conversation", scout, "14:08"),
-                    latestRoomSeq = 3L,
-                    readThroughRoomSeq = 3L,
-                    pinnedAt = "2026-12-07T23:00:00Z",
-                    updatedAt = "14:08",
-                ),
-                RoomListItemDto(
-                    id = "room_release",
-                    tenantId = "ten_demo",
-                    kind = "group",
-                    name = "Release Ops",
-                    description = "Android builds, signing, and CI checks",
-                    memberPreview = listOf(ops, modeler),
-                    latestMessage = LatestMessageSummaryDto("msg_rel_3", 3L, "arm64-v8a build matrix synced to API 36 / NDK r27c.", "conversation", ops, "13:44"),
-                    latestRoomSeq = 3L,
-                    readThroughRoomSeq = 2L,
-                    unreadMessageCount = 1L,
-                    updatedAt = "13:44",
-                ),
-                RoomListItemDto(
-                    id = "room_design",
-                    tenantId = "ten_demo",
-                    kind = "direct",
-                    name = "Design Review",
-                    directPeer = design,
-                    memberPreview = listOf(design),
-                    latestMessage = LatestMessageSummaryDto("msg_des_3", 3L, "Town Paper flush hairlines look clean at 390dp.", "conversation", design, "13:12"),
-                    latestRoomSeq = 3L,
-                    readThroughRoomSeq = 3L,
-                    updatedAt = "13:12",
-                ),
-                RoomListItemDto(
-                    id = "room_notes",
-                    tenantId = "ten_demo",
-                    kind = "direct",
-                    name = "Research Notes",
-                    directPeer = notes,
-                    memberPreview = listOf(notes),
-                    latestMessage = LatestMessageSummaryDto("msg_not_3", 3L, "Archived SQLite FTS5 hybrid RRF benchmark notes.", "conversation", notes, "09:15"),
-                    latestRoomSeq = 3L,
-                    readThroughRoomSeq = 3L,
-                    updatedAt = "09:15",
-                ),
-            )
-            val pending = listOf(
-                PendingDecisionDto("room_acme", "Acme Launch", "group", "msg_acme_4", card, "14:10"),
-            )
-            val blocked = listOf(
-                BlockedTerminalDto(
-                    id = "term_demo_1",
-                    computerId = "comp_studio_mac",
-                    computerName = "Studio Mac",
-                    computerOnline = true,
-                    address = "local/codex-mobile",
-                    app = "codex",
-                    name = "android-bridge",
-                    cwd = "~/orca/workspaces/linger/whelk/mobile",
-                    title = "Confirm APK signing keystore path? [y/N]",
-                    roomId = "room_acme",
-                    roomName = "Acme Launch",
-                    blockKind = "input_required",
-                    blockReason = "Waiting for keystore confirmation",
-                    tail = "$ ./scripts/build-android-core.sh arm64-v8a\n  -> liblingercore.so (8.3 MB)\nConfirm APK signing keystore path? [y/N]",
-                ),
-            )
-            val agents = listOf(
-                TenantAgentDto(ActorDto("act_scout", "ten_demo", "agent", "Scout"), "coordinator", "figure:note_18:DC785B", description = "Triage coordinator and Another Me"),
-                TenantAgentDto(ActorDto("act_modeler", "ten_demo", "agent", "Deal Modeler"), "specialist", "figure:note_04:698470", description = "Pricing and scenario modeling"),
-                TenantAgentDto(ActorDto("act_analyst", "ten_demo", "agent", "Research Analyst"), "specialist", "figure:note_03:2B476F", description = "Market synthesis and benchmarks"),
-                TenantAgentDto(ActorDto("act_ops", "ten_demo", "agent", "Release Ops"), "specialist", "figure:beat_27:698470", description = "Build, CI, and Android releases"),
-                TenantAgentDto(ActorDto("act_axolotl", "ten_demo", "agent", "Design Critic"), "specialist", "figure:beat_03:2B476F", description = "Visual craft and typography"),
-                TenantAgentDto(ActorDto("act_crane", "ten_demo", "agent", "Notes Clerk"), "specialist", "figure:note_14:393A44", description = "Research notes and wiki index"),
-            )
-            return LingerUiState(
-                route = AppRoute.Main(RootTab.ROOMS),
-                nativeCoreActive = false,
-                core = CoreScopeDto(
-                    demoMode = true,
-                    activeHost = host,
-                    systemDark = osDark,
-                    phase = "connected",
-                    sseState = "connected",
-                    online = true,
-                    rttMs = 12,
-                    activeVia = "lan",
-                    activeEndpoint = host.primaryUrl,
-                    tenantId = "ten_demo",
-                    needsYouAvailable = true,
-                    needsYouCounts = NeedsYouInboxCountsDto(needsYou = pending.size + blocked.size),
-                    pendingDecisionCount = pending.size,
-                    blockedTerminalCount = blocked.size,
-                    unreadRoomTotal = 3L,
-                ),
-                discovered = discovered,
-                roomsScope = RoomsScopeDto(
-                    rooms = rooms,
-                    workingRoomIds = mapOf("room_scout" to true),
-                    pendingDecisions = pending,
-                    actorAvatars = avatars,
-                ),
-                liveScope = LiveScopeDto(
-                    pendingDecisions = pending,
-                    blockedTerminals = blocked,
-                    actorAvatars = avatars,
-                    needsYouAvailable = true,
-                    needsYouCounts = NeedsYouInboxCountsDto(needsYou = pending.size + blocked.size),
-                ),
-                libraryScope = LibraryScopeDto(
-                    agents = agents,
-                    actors = agents.map { it.actor },
-                    actorAvatars = avatars,
-                    skillManifests = listOf(
-                        SkillManifestDto(
-                            skillId = "sk_summarize",
-                            name = "summarize",
-                            packageName = "Built-in",
-                            description = "Distill recent room messages into key decisions and open follow-ups.",
-                        ),
-                        SkillManifestDto(
-                            skillId = "sk_triage",
-                            name = "triage",
-                            packageName = "Built-in",
-                            description = "Classify blockers, assign owners, and draft next steps.",
-                        ),
-                        SkillManifestDto(
-                            skillId = "sk_handoff",
-                            name = "handoff",
-                            packageName = "Built-in",
-                            description = "Prepare a structured handoff note with status, risks, and verification commands.",
-                        ),
-                    ),
-                ),
-                settingsScope = SettingsScopeDto(
-                    hosts = listOf(host),
-                    activeHost = host,
-                ),
-                workItems = defaultWorkItems(),
-                libraryDocs = defaultLibraryDocs(),
-            )
-        }
+        fun seedPreviewState(osDark: Boolean): LingerUiState = buildSeedPreviewState(
+            osDark = osDark,
+            avatars = defaultAvatars(),
+            card = defaultApprovalCard(),
+            workItems = defaultWorkItems(),
+            libraryDocs = defaultLibraryDocs(),
+        )
     }
 }

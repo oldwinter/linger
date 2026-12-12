@@ -55,6 +55,12 @@ func dialWebSocket(ctx context.Context, rawURL string, ac *api.Client) (*wsConn,
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(u.Hostname(), "mobile.invalid") || (ac != nil && (ac.Mode() == api.AuthModeRelay || ac.IsRelayEncrypted())) {
+		return nil, &wsUpgradeError{
+			StatusCode: http.StatusNotImplemented,
+			Status:     "501 Relay transport does not support raw WebSocket attach",
+		}
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "ws" && scheme != "wss" {
 		return nil, fmt.Errorf("herdr ws: unsupported scheme %q", u.Scheme)

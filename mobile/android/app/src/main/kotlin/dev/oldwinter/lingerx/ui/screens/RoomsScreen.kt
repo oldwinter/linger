@@ -81,6 +81,7 @@ import dev.oldwinter.lingerx.core.RoomParticipation
 import dev.oldwinter.lingerx.core.RoomSectionKind
 import dev.oldwinter.lingerx.core.RoomSectionUi
 import dev.oldwinter.lingerx.core.RoomsScopeDto
+import dev.oldwinter.lingerx.core.stripMarkdownPreview
 import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
@@ -139,6 +140,7 @@ fun RoomsScreen(
     onOpenHostConnect: () -> Unit,
     onShowToast: (message: String, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     modifier: Modifier = Modifier,
+    connectionPhase: String = "connected",
     currentActorId: String? = null,
     roomAdmin: RoomAdminController? = null,
     onOpenQuickTalk: (() -> Unit)? = null,
@@ -246,7 +248,9 @@ fun RoomsScreen(
     }
     val hostDotColor = when {
         isDemo -> colors.inkSubtle
-        online -> colors.successDot
+        !online -> colors.dangerDot
+        connectionPhase == "connected" -> colors.successDot
+        connectionPhase == "connecting" || connectionPhase == "reconnecting" -> colors.warn
         else -> colors.dangerDot
     }
 
@@ -1166,7 +1170,7 @@ private fun FlushRoomRow(
         isWorking && room.latestMessage == null -> stringResource(R.string.rooms_status_working)
         room.latestMessage != null -> {
             val author = room.latestMessage.author.displayName
-            val body = room.latestMessage.rawMessage
+            val body = stripMarkdownPreview(room.latestMessage.rawMessage)
             if (room.isGroup && author.isNotBlank()) "$author: $body" else body
         }
         else -> ""
@@ -1473,33 +1477,5 @@ private fun CreateRoomSheet(
                 )
             }
         }
-    }
-}
-
-@Preview(showBackground = true, widthDp = 390, heightDp = 844)
-@Composable
-private fun RoomsScreenPreview() {
-    val seed = LingerAppViewModel.seedPreviewState(osDark = false)
-    TownTheme(darkTheme = false) {
-        RoomsScreen(
-            hostName = "Studio Mac",
-            online = true,
-            isDemo = true,
-            isRefreshing = false,
-            scope = seed.roomsScope,
-            onRefresh = {},
-            onOpenRoom = {},
-            onTogglePin = { _, _ -> },
-            onToggleUnread = {},
-            onRestoreUnread = { _, _ -> },
-            onMarkAllRead = {},
-            onRestoreAllUnread = {},
-            onCreateRoom = { _, _ -> },
-            onSetParticipation = { _, _ -> },
-            onOpenGlobalSearch = {},
-            onOpenLiveApprovals = {},
-            onOpenHostConnect = {},
-            onShowToast = { _, _, _ -> },
-        )
     }
 }

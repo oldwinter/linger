@@ -55,6 +55,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ATTACHMENT_FULL_MAX_SIDE
 import dev.oldwinter.lingerx.core.ATTACHMENT_THUMB_MAX_SIDE
+import dev.oldwinter.lingerx.core.CoreBridge
+import dev.oldwinter.lingerx.core.CoreBridgeJson
 import dev.oldwinter.lingerx.core.DecisionAnswerSubmission
 import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionCardPayload
@@ -64,11 +66,17 @@ import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
 import dev.oldwinter.lingerx.core.DecodedDecisionCard
 import dev.oldwinter.lingerx.core.ExpiryUrgency
+import dev.oldwinter.lingerx.core.ExternalConnectionDto
+import dev.oldwinter.lingerx.core.SettingsIntegrationsResponseDto
 import dev.oldwinter.lingerx.core.decodeTyped
+import dev.oldwinter.lingerx.core.formatConnectorDisplayName
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.core.truncateCodePoints
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.time.Instant
 import java.util.Locale
 
@@ -245,11 +253,13 @@ fun DecisionCardView(
             if (card.requester.displayName.isNotBlank()) {
                 val actorName = decoded.safeRequesterDisplayName()
                 if (actorName.isNotEmpty()) {
+                    val localizedIntent = decisionIntentLabelRes(card.intent)?.let { stringResource(it) }
+                        ?: card.intent.trim()
                     val reqLine = buildString {
                         append(stringResource(R.string.decisions_requested_by, actorName))
-                        if (!isCliAction && card.intent.isNotBlank() && card.intent != card.title) {
+                        if (!isCliAction && localizedIntent.isNotBlank() && localizedIntent != card.title) {
                             append(" · ")
-                            append(card.intent)
+                            append(localizedIntent)
                         }
                     }
                     Text(
@@ -1278,42 +1288,6 @@ private fun RoomCreationBody(
 }
 
 @Composable
-private fun ConnectionAuthBody(
-    card: DecisionCardDto,
-    payload: DecisionCardPayload.ConnectionAuth,
-    pending: Boolean,
-    busy: Boolean,
-    busyAction: String?,
-    onDispatch: (String, DecisionSubmission) -> Unit,
-) {
-    val colors = TownTheme.colors
-    val appDisplay = buildString {
-        append(payload.appKey)
-        if (!payload.account.isNullOrBlank()) append(" (${payload.account})")
-    }
-    if (appDisplay.isNotBlank()) {
-        Text(
-            text = stringResource(R.string.decisions_app_line, appDisplay),
-            style = TownTheme.typography.meta.copy(fontSize = 13.sp),
-            color = colors.ink,
-        )
-    }
-    if (pending) {
-        DecisionDesktopRequiredNote(text = stringResource(R.string.decisions_desktop_apps_note))
-    }
-    ApproveDenyActionBar(
-        card = card,
-        pending = pending,
-        busy = busy,
-        busyAction = busyAction,
-        approveLabel = stringResource(R.string.decisions_approve_access),
-        denyLabel = stringResource(R.string.decisions_deny),
-        requireDenyReason = false,
-        onDispatch = onDispatch,
-    )
-}
-
-@Composable
 private fun ProviderKeyBody(
     card: DecisionCardDto,
     payload: DecisionCardPayload.ProviderKey,
@@ -1493,7 +1467,7 @@ private fun ProfileSetupAppsBody(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            payload.apps.forEach { appKey -> TownBadge(label = appKey) }
+            payload.apps.forEach { appKey -> TownBadge(label = formatConnectorDisplayName(appKey)) }
         }
     }
     if (!pending) return
@@ -2259,7 +2233,7 @@ private fun DecisionDetailsToggleRow(
 }
 
 @Composable
-private fun DecisionDesktopRequiredNote(text: String) {
+internal fun DecisionDesktopRequiredNote(text: String) {
     val colors = TownTheme.colors
     Row(
         modifier = Modifier

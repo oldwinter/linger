@@ -129,7 +129,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 		return config.HostProfile{}, err
 	}
 
-	sess, welcome, err := client.PairViaRelay(connCtx, payload.Invite, defaultDeviceName(), relaytransport.DefaultPlatform())
+	sess, welcome, err := client.PairViaRelay(connCtx, payload.Invite, s.deviceNameForPairing(), relaytransport.DefaultPlatform())
 	if err != nil {
 		_ = client.Close()
 		connCancel()

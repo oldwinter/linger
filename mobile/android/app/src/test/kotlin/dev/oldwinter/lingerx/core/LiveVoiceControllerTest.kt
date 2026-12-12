@@ -461,4 +461,39 @@ class LiveVoiceControllerTest {
         preview.disconnect()
         assertFalse(preview.state.value.micPermanentlyDenied)
     }
+
+    @Test
+    fun `companion LiveKit TLS helper pins only Companion WSS proxy endpoints with valid 32-byte SPKI`() {
+        val validPin = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { it.toByte() })
+        assertTrue(
+            CompanionLiveKitTls.shouldUseCompanionPin(
+                "wss://192.168.1.42:48210/companion/v1/livekit-rtc",
+                validPin,
+            ),
+        )
+        assertFalse(
+            CompanionLiveKitTls.shouldUseCompanionPin(
+                "wss://livekit.cloud.example.com",
+                validPin,
+            ),
+        )
+        assertFalse(
+            CompanionLiveKitTls.shouldUseCompanionPin(
+                "ws://192.168.1.42:48210/companion/v1/livekit-rtc",
+                validPin,
+            ),
+        )
+        assertNotNull(
+            CompanionLiveKitTls.buildPinnedOkHttpClient(
+                "wss://192.168.1.42:48210/companion/v1/livekit-rtc",
+                validPin,
+            ),
+        )
+        assertNull(
+            CompanionLiveKitTls.buildPinnedOkHttpClient(
+                "wss://192.168.1.42:48210/companion/v1/livekit-rtc",
+                "not-32-bytes",
+            ),
+        )
+    }
 }

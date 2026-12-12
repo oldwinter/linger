@@ -111,4 +111,32 @@ describe("companion TLS certificate builder", () => {
       "IP Address:FD7A:115C:A1E0:0:0:0:0:1",
     );
   });
+
+  it("re-signs certificate reusing the same keypair and SPKI fingerprint when LAN/customHost SANs change", () => {
+    const dir = path.join(tempDirectory(), "companion-dhcp-san");
+    const initial = ensureTlsMaterial(dir, {
+      hostname: "dev-box",
+      extraIpAddresses: ["192.168.0.107"],
+    });
+    const initialCert = new X509Certificate(initial.certPem);
+    expect(initialCert.subjectAltName).toContain("IP Address:192.168.0.107");
+
+    // Simulate DHCP changing the host LAN IP from .107 to .100.
+    const refreshed = ensureTlsMaterial(dir, {
+      hostname: "dev-box",
+      extraIpAddresses: ["192.168.0.100"],
+      extraDnsNames: ["mac-studio.tail1234.ts.net"],
+    });
+    const refreshedCert = new X509Certificate(refreshed.certPem);
+
+    expect(refreshed.fingerprint).toBe(initial.fingerprint);
+    expect(refreshed.shortFingerprint).toBe(initial.shortFingerprint);
+    expect(refreshed.keyPem).toBe(initial.keyPem);
+    expect(refreshed.certPem).not.toBe(initial.certPem);
+    expect(refreshedCert.verify(refreshedCert.publicKey)).toBe(true);
+    expect(refreshedCert.subjectAltName).toContain("IP Address:192.168.0.100");
+    expect(refreshedCert.subjectAltName).toContain(
+      "DNS:mac-studio.tail1234.ts.net",
+    );
+  });
 });

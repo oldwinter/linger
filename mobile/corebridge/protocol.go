@@ -43,6 +43,7 @@ type StartConfig struct {
 	AppVersion     string `json:"app_version,omitempty"`
 	VersionCode    int64  `json:"version_code,omitempty"`
 	Platform       string `json:"platform,omitempty"` // "android" | "ios" | "desktop"
+	DeviceName     string `json:"device_name,omitempty"`
 	Locale         string `json:"locale,omitempty"`
 	IsDark         bool   `json:"is_dark,omitempty"`
 	AutoConnect    bool   `json:"auto_connect,omitempty"`
