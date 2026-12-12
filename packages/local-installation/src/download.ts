@@ -368,8 +368,13 @@ export async function downloadVerified(
             return { status: "retry", bytes: received, bytesPerSecond: 0 };
           }
           const { done, value } = chunk;
-          if (done)
+          if (done) {
+            if (size !== undefined && completed < size) {
+              failure = "truncated";
+              return { status: "retry", bytes: received, bytesPerSecond: 0 };
+            }
             return { status: "done", bytes: received, bytesPerSecond: 0 };
+          }
           watch();
           received += value.byteLength;
           windowBytes += value.byteLength;

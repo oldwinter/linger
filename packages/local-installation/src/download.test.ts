@@ -9,6 +9,7 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { downloadVerified, type DownloadDiagnosticEvent } from "./download.js";
@@ -40,6 +41,103 @@ it("verifies streamed bytes before publishing a file and reports byte progress",
   expect(await readFile(output)).toEqual(bytes);
   expect(events.at(-1)).toBe(bytes.length);
 });
+it.each([0, 8])(
+  "resumes a clean early EOF on a healthy mirror with %i saved bytes",
+  async (saved) => {
+    const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
+    roots.push(root);
+    const output = path.join(root, "kit.tgz");
+    const bytes = Buffer.from(Array.from({ length: 64 }, (_, i) => i));
+    if (saved) await writeFile(output + ".part", bytes.subarray(0, saved));
+    const requests: (string | undefined)[] = [];
+    const server = createServer((req, res) => {
+      requests.push(req.headers.range);
+      const start = Number(req.headers.range?.slice(6, -1) ?? 0);
+      if (start) {
+        res.statusCode = 206;
+        res.setHeader("Content-Range", `bytes ${start}-63/64`);
+      }
+      res.end(bytes.subarray(start, req.url === "/primary" ? 16 : 64));
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string")
+        throw new Error("Expected TCP");
+      const events: DownloadDiagnosticEvent[] = [];
+      const mirror = "https://mirror.example.com/kit";
+      const served = await downloadVerified(
+        {
+          url: "https://example.com/kit",
+          mirrors: [mirror],
+          output,
+          resumable: true,
+          digest: createHash("sha256").update(bytes).digest("hex"),
+          algorithm: "sha256",
+          maxBytes: bytes.length,
+          signal: new AbortController().signal,
+          onDiagnostic: (event) => events.push(event),
+        },
+        async (url, init) => {
+          const primary = url instanceof URL && url.hostname === "example.com";
+          const response = await fetch(
+            `http://127.0.0.1:${address.port}/${primary ? "primary" : "mirror"}`,
+            init,
+          );
+          if (!primary) return response;
+          // Native fetch rejects wire truncation. Model a transport that instead
+          // exposes the original length and ends the shortened body cleanly.
+          const headers = new Headers(response.headers);
+          headers.set("Content-Length", String(bytes.length - saved));
+          return new Response(response.body, {
+            status: response.status,
+            headers,
+          });
+        },
+        { ...fast, attempts: 1 },
+      );
+      expect(served).toBe(mirror);
+      expect(requests).toEqual([saved ? "bytes=8-" : undefined, "bytes=16-"]);
+      expect(events).toEqual([
+        expect.objectContaining({
+          reason: "truncated",
+          completed: 16,
+          total: 64,
+        }),
+      ]);
+      expect(await readFile(output)).toEqual(bytes);
+      expect(await readdir(root)).toEqual(["kit.tgz"]);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+);
+
+it("keeps a short resumable body private even when its prefix matches the checksum", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
+  roots.push(root);
+  const output = path.join(root, "kit.tgz");
+  await expect(
+    downloadVerified(
+      {
+        url: "https://example.com/kit",
+        output,
+        resumable: true,
+        digest: createHash("sha256").update("part").digest("hex"),
+        algorithm: "sha256",
+        maxBytes: 64,
+        signal: new AbortController().signal,
+      },
+      async () => new Response("part", { headers: { "Content-Length": "64" } }),
+      { ...fast, attempts: 1 },
+    ),
+  ).rejects.toThrow(/truncated/);
+  expect(await readdir(root)).toEqual(["kit.tgz.part"]);
+  expect(await readFile(output + ".part", "utf8")).toBe("part");
+});
+
 it("a bad checksum never publishes an executable archive", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "linger-download-"));
   roots.push(root);
