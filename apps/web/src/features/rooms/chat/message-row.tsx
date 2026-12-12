@@ -1,7 +1,6 @@
 /* oxlint-disable react-doctor/no-giant-component -- ConversationMessageRow still owns card, attachment, Thread, and runtime presentation; splitting that ownership is a separate refactor. */
 import {
   AlarmClockIcon,
-  AtIcon,
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
@@ -83,6 +82,8 @@ import {
 } from "../files/message-file-item";
 import { ActorAvatar } from "../members/actor-avatar";
 import { AgentStatusAvatar } from "../members/agent-status-avatar";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import { MessageAuthorHeader } from "./message-author-header";
 import { saveMessageToPocketNote } from "../pocket-notes/save-message-to-pocket-note";
 import { roomMessageUrl } from "../room-routes";
 import { useRoomRenderTiming } from "../room-render-timing";
@@ -202,6 +203,8 @@ export interface PendingRoomMessage {
 
 interface MessageRowProps {
   actorDisplayNames: Readonly<Record<string, string>>;
+  /** Resolved host computer identity for Agent authors when multi-computer disambiguation applies. */
+  authorComputerIdentity?: AgentComputerIdentity;
   currentActorId?: string;
   /** Direct Room or Side Chat peer Agent whose primary color tints outgoing own bubbles. */
   directAgentPeer?: TeamHubActorRef;
@@ -404,6 +407,7 @@ const EMPTY_SEGMENTS: TeamHubMessageSegment[] = [];
 
 function ConversationMessageRow({
   actorDisplayNames,
+  authorComputerIdentity,
   currentActorId,
   directAgentPeer,
   canMentionAuthor = false,
@@ -884,40 +888,15 @@ function ConversationMessageRow({
       </div>
       <div className="room-message-content min-w-0 flex-1">
         {!isOwn && showAuthor ? (
-          <div className="room-message-header flex min-w-0 items-center gap-2">
-            {!isOwn && showAuthor ? (
-              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
-                <button
-                  className="room-message-author actor-profile-inline-trigger inline-flex max-w-full items-center truncate rounded text-sm leading-5 text-app-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-                  onClick={() => onMentionAuthor?.(message.author)}
-                  disabled={!onMentionAuthor || !canMentionAuthor}
-                  title={
-                    !onMentionAuthor
-                      ? undefined
-                      : canMentionAuthor
-                        ? t(chatMessages.mentionAuthor, { name: authorName })
-                        : isAuthorMember
-                          ? t(chatMessages.authorUnavailable, {
-                              name: authorName,
-                            })
-                          : t(chatMessages.authorNotInRoom, {
-                              name: authorName,
-                            })
-                  }
-                  type="button"
-                >
-                  {onMentionAuthor && canMentionAuthor ? (
-                    <Icon
-                      icon={AtIcon}
-                      className="room-message-mention-icon shrink-0"
-                      size={14}
-                    />
-                  ) : null}
-                  <span className="truncate">{authorName}</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
+          <MessageAuthorHeader
+            author={message.author}
+            authorComputerIdentity={authorComputerIdentity}
+            authorName={authorName}
+            canMentionAuthor={canMentionAuthor}
+            isAgent={isAgent}
+            isAuthorMember={isAuthorMember}
+            onMentionAuthor={onMentionAuthor}
+          />
         ) : null}
         {isAgent && message.routine_name ? (
           <div

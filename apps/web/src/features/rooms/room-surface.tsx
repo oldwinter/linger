@@ -80,9 +80,9 @@ import { RoomRealtimeSync } from "./chat/room-realtime-sync";
 import { PinnedMessagesControl } from "./chat/message-pins/pinned-messages-control";
 import { handOffPath } from "./hand-off";
 import { rememberLastRoom } from "./last-room";
-import { AgentStatusDot } from "./members/agent-status";
-import { RoomAvatar } from "./members/room-avatar";
-import { ActorAvatar } from "./members/actor-avatar";
+import type { AgentComputerIdentity } from "./agent-computer-identity";
+import { RoomHeaderIdentityPill } from "./room-header-identity";
+import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 import {
   RoomChromeProvider,
   type MainRunSteerableInfo,
@@ -415,6 +415,20 @@ function RoomSurfaceContent({
       )
     : undefined;
   const directAgentAvailability = directAgentSnapshot?.availability;
+  const { agentComputerByActorId } = useAgentComputerDirectory({
+    agents: tenantAgentItems,
+    availability: availabilityItems,
+    client,
+    currentActorId,
+    enabled: isDirectRoom && room.direct_peer?.kind === "agent",
+    tenantId,
+  });
+  const directAgentComputer =
+    isDirectRoom &&
+    room.direct_peer?.kind === "agent" &&
+    room.direct_peer_active !== false
+      ? agentComputerByActorId.get(room.direct_peer.id)
+      : undefined;
   const livePeerName = actorItems.find(
     (actor) => actor.id === room.direct_peer?.id,
   )?.display_name;
@@ -771,6 +785,7 @@ function RoomSurfaceContent({
                 currentActorIsOwner={currentActorIsOwner}
                 directAgent={directAgent}
                 directAgentAvailability={directAgentAvailability}
+                directAgentComputer={directAgentComputer}
                 initialRoomSeq={initialRoomSeq}
                 pendingBootstrap={pendingBootstrap}
                 isChatView={isChatView}
@@ -1100,6 +1115,7 @@ function RoomHeader({
   currentActorIsOwner,
   directAgent,
   directAgentAvailability,
+  directAgentComputer,
   initialRoomSeq,
   pendingBootstrap,
   isChatView,
@@ -1131,6 +1147,7 @@ function RoomHeader({
   currentActorIsOwner: boolean;
   directAgent?: TeamHubTenantAgent;
   directAgentAvailability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
+  directAgentComputer?: AgentComputerIdentity;
   initialRoomSeq: number;
   pendingBootstrap?: Promise<{ initialRoomSeq: number }>;
   isChatView: boolean;
@@ -1314,56 +1331,18 @@ function RoomHeader({
             {/* Avatar + name chip; the avatar button covers the whole chip and
                 opens the Agent or Room page in the side panel, collapsing only
                 when that page is already active. */}
-            <div
-              className="relative flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full bg-app-surface pl-1 pr-3 shadow-outline transition-colors duration-150 hover:bg-app-hover"
-              title={room.name}
-            >
-              <button
-                type="button"
-                aria-expanded={detailsOpen}
-                aria-label={t(
-                  detailsOpen
-                    ? roomSurfaceMessages.closeDetails
-                    : roomSurfaceMessages.openDetails,
-                  { name: room.name },
-                )}
-                className="flex shrink-0 items-center justify-center rounded-full after:absolute after:inset-0 after:rounded-full after:content-[''] focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:outline-app-focus"
-                data-voice-close={detailsOpen || undefined}
-                onClick={() => {
-                  if (detailsOpen) onTogglePanel();
-                  else if (headerPeer) onOpenAgent(headerPeer.id);
-                  else onOpenSettings();
-                }}
-              >
-                {headerPeer ? (
-                  <span className="relative block">
-                    <ActorAvatar
-                      actorId={headerPeer.id}
-                      kind="agent"
-                      name={room.name}
-                      size="xs"
-                    />
-                    {directAgent && directAgentAvailability ? (
-                      <AgentStatusDot
-                        availability={directAgentAvailability}
-                        className="absolute -right-0.5 -bottom-0.5"
-                      />
-                    ) : null}
-                  </span>
-                ) : (
-                  <RoomAvatar
-                    members={members.map((member) => member.actor)}
-                    size="header"
-                  />
-                )}
-              </button>
-              <h1
-                aria-label={room.name}
-                className="pointer-events-none min-w-0 max-w-80 truncate text-sm leading-[18px] font-medium text-foreground [[data-desktop-shell]_&]:max-w-56"
-              >
-                {room.name}
-              </h1>
-            </div>
+            <RoomHeaderIdentityPill
+              detailsOpen={detailsOpen}
+              directAgent={directAgent}
+              directAgentAvailability={directAgentAvailability}
+              directAgentComputer={directAgentComputer}
+              headerPeer={headerPeer}
+              members={members}
+              onOpenAgent={onOpenAgent}
+              onOpenSettings={onOpenSettings}
+              onTogglePanel={onTogglePanel}
+              roomName={room.name}
+            />
             {isDirectRoom && room.direct_peer_active === false ? (
               <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-2xs font-medium text-muted-foreground">
                 {t(roomSurfaceMessages.roomDeleted)}

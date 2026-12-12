@@ -57,6 +57,7 @@ import {
 import { chatMessages } from "./chat.messages";
 import { collectPendingVoiceTurnIds } from "./voice-mode/voice-turn-key";
 import type { RoomCardDecision } from "../cards/room-message-card-contract";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { displayAgentOpeningGreeting } from "../cards/agent-opening";
 import type { DocumentCardMetadata } from "../files/document-card-metadata";
 import {
@@ -105,6 +106,7 @@ type LinkedSourceMessage =
 
 interface MessageTimelineProps {
   actorDisplayNames?: Readonly<Record<string, string>>;
+  agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
   canLoadOlder: boolean;
   currentActorId?: string;
@@ -185,6 +187,7 @@ interface MessageTimelineProps {
 
 export function MessageTimeline({
   actorDisplayNames = EMPTY_LABELS,
+  agentComputerByActorId,
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
   canLoadOlder,
   currentActorId,
@@ -503,6 +506,7 @@ export function MessageTimeline({
           isRoomNotice(previous)
         }
         actorDisplayNames={actorDisplayNames}
+        authorComputerIdentity={agentComputerByActorId?.get(message.author.id)}
         currentActorId={currentActorId}
         directAgentPeer={directAgentPeer}
         documentTitles={referenceTitles}
@@ -567,6 +571,7 @@ export function MessageTimeline({
       {linkedSource ? (
         <LinkedSourceMessagePanel
           actorDisplayNames={actorDisplayNames}
+          agentComputerByActorId={agentComputerByActorId}
           currentActorId={currentActorId}
           directAgentPeer={directAgentPeer}
           documentTitles={referenceTitles}
@@ -816,6 +821,7 @@ export {
 
 function LinkedSourceMessagePanel({
   actorDisplayNames,
+  agentComputerByActorId,
   currentActorId,
   directAgentPeer,
   documentTitles,
@@ -841,6 +847,7 @@ function LinkedSourceMessagePanel({
   workspaceAgentIds,
 }: {
   actorDisplayNames: Readonly<Record<string, string>>;
+  agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
   currentActorId?: string;
   directAgentPeer?: TeamHubActorRef;
   documentTitles: Readonly<Record<string, string>>;
@@ -921,6 +928,9 @@ function LinkedSourceMessagePanel({
         ) : (
           <MessageRow
             actorDisplayNames={actorDisplayNames}
+            authorComputerIdentity={agentComputerByActorId?.get(
+              linkedSource.message.author.id,
+            )}
             currentActorId={currentActorId}
             directAgentPeer={directAgentPeer}
             documentTitles={documentTitles}

@@ -7,16 +7,19 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubLocalComputerPage,
   TeamHubRoomListItem,
   TeamHubTenantAgent,
+  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 
+import { OTHER_COMPUTER_GROUP_ID } from "./agent-computer-identity";
 import { RoomSecondaryNavigation } from "./room-secondary-navigation";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
@@ -50,7 +53,13 @@ function makeDirectRoom(
   actorId: string,
   displayName: string,
   latestMessage?: string,
+  options?: {
+    latestAt?: string;
+    pinnedAt?: string;
+    unreadCount?: number;
+  },
 ): TeamHubRoomListItem {
+  const latestAt = options?.latestAt ?? "2026-12-10T02:30:00Z";
   return {
     created_at: "2026-12-10T01:00:00Z",
     created_by: {
@@ -77,7 +86,7 @@ function makeDirectRoom(
             kind: "agent",
             tenant_id: TENANT.id,
           },
-          created_at: "2026-12-10T02:30:00Z",
+          created_at: latestAt,
           id: `msg-${id}`,
           raw_message: latestMessage,
           room_seq: 2,
@@ -85,11 +94,12 @@ function makeDirectRoom(
       : undefined,
     latest_room_seq: 2,
     name: displayName,
-    read_through_room_seq: 2,
+    ...(options?.pinnedAt ? { pinned_at: options.pinnedAt } : {}),
+    read_through_room_seq: options?.unreadCount ? 1 : 2,
     tenant_id: TENANT.id,
     unread_mention_count: 0,
-    unread_message_count: 0,
-    updated_at: "2026-12-10T02:30:00Z",
+    unread_message_count: options?.unreadCount ?? 0,
+    updated_at: latestAt,
   };
 }
 
@@ -118,8 +128,12 @@ function makeGroupRoom(id: string, name: string): TeamHubRoomListItem {
 function makeAgent(
   actorId: string,
   displayName: string,
-  computerId: string,
+  computerId?: string,
   runtimeType: "claude" | "codex" = "claude",
+  createdBy: { id: string; display_name: string } = {
+    display_name: "Jenny",
+    id: "actor-jenny",
+  },
 ): TeamHubTenantAgent {
   return {
     actor: {
@@ -135,8 +149,8 @@ function makeAgent(
     configuration_revision: 1,
     created_at: "2026-12-10T00:00:00Z",
     created_by: {
-      display_name: "Jenny",
-      id: "actor-jenny",
+      display_name: createdBy.display_name,
+      id: createdBy.id,
       kind: "human",
       tenant_id: TENANT.id,
     },
@@ -144,12 +158,16 @@ function makeAgent(
     instructions: "Assist.",
     runtime: {
       model: "claude-sonnet-4-6",
-      placement: {
-        computer_id: computerId,
-        runtime_type: runtimeType,
-        type: "local",
-        workspace_grant_id: "grant-1",
-      },
+      ...(computerId
+        ? {
+            placement: {
+              computer_id: computerId,
+              runtime_type: runtimeType,
+              type: "local",
+              workspace_grant_id: "grant-1",
+            },
+          }
+        : {}),
     },
     skill_bindings: [],
     updated_at: "2026-12-10T00:00:00Z",
@@ -173,12 +191,18 @@ function installDesktopComputer(computerId: string) {
 }
 
 function renderSidebar({
+  activeRoomId,
   agents,
+  anotherMeRoomId,
+  availability = [],
   computers,
   inert = false,
   rooms,
 }: {
+  activeRoomId?: string;
   agents: TeamHubTenantAgent[];
+  anotherMeRoomId?: string;
+  availability?: TeamHubTenantAgentAvailabilitySnapshot[];
   computers: LocalComputer[];
   inert?: boolean;
   rooms: TeamHubRoomListItem[];
@@ -192,21 +216,28 @@ function renderSidebar({
       items: agents,
       page: { has_more: false },
     }))
+    .on("GET", "/v0/tenants/{tenantId}/agent-availability", () => ({
+      items: availability,
+      page: { has_more: false },
+    }))
     .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }));
 
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  const selectedId = activeRoomId ?? rooms[0]?.id;
 
   return {
     ...render(
       <QueryClientProvider client={queryClient}>
         <TeamHubRuntimeProvider runtime={runtime}>
           <MemoryRouter
-            initialEntries={[`/t/${TENANT.id}/rooms/${rooms[0]?.id}/chat`]}
+            initialEntries={[`/t/${TENANT.id}/rooms/${selectedId}/chat`]}
           >
             <RoomSecondaryNavigation
-              activeRoomId={rooms[0]?.id}
+              activeRoomId={selectedId}
+              actorId="actor-jenny"
+              anotherMeRoomId={anotherMeRoomId}
               inert={inert}
               onCloseMobile={() => undefined}
               onCreateRoom={() => undefined}
@@ -221,12 +252,41 @@ function renderSidebar({
   };
 }
 
-afterEach(() => {
-  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    clear: () => map.clear(),
+    getItem: (key) => map.get(key) ?? null,
+    key: (index) => [...map.keys()][index] ?? null,
+    get length() {
+      return map.size;
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
+    setItem: (key, value) => {
+      map.set(key, String(value));
+    },
+  };
+}
+
+let testStorage: Storage;
+
+beforeEach(() => {
+  testStorage = createMemoryStorage();
+  defineGlobalProperty(window, "localStorage", {
+    configurable: true,
+    value: testStorage,
+  });
 });
 
-describe("RoomSecondaryNavigation multi-computer identification", () => {
-  it("hides all computer signets, tags, and the lens when only one Computer is registered", async () => {
+afterEach(() => {
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  testStorage.clear();
+});
+
+describe("RoomSecondaryNavigation multi-computer grouping (Proposal A)", () => {
+  it("stays 100% flat with zero group headers, signets, or host tags when only one Computer exists", async () => {
     installDesktopComputer("comp-mini");
     const rooms = [
       makeDirectRoom("room-1", "actor-a1", "Alpha Agent", "Ready to help"),
@@ -237,39 +297,48 @@ describe("RoomSecondaryNavigation multi-computer identification", () => {
       rooms,
     });
 
-    await waitFor(() =>
-      expect(screen.getByRole("link", { name: "Alpha Agent" })).toBeVisible(),
-    );
-    expect(screen.queryByTestId("sidebar-computer-lens")).toBeNull();
+    const link = await screen.findByRole("link", { name: "Alpha Agent" });
+    expect(link).toBeVisible();
+    expect(container.querySelector("[data-computer-group]")).toBeNull();
+    expect(container.querySelector("[data-computer-group-header]")).toBeNull();
     expect(container.querySelector("[data-computer-signet]")).toBeNull();
-    expect(container.querySelector("[data-computer-tag]")).toBeNull();
+    expect(container.querySelector("[data-agent-host-tag]")).toBeNull();
+    // Direct-child avatar preserves 36x36px `.workspace-nav-row > [role="img"]` parity.
+    expect(link.firstElementChild).toHaveAttribute("role", "img");
   });
 
-  it("uses local-first asymmetry on Desktop, supports hover spotlight and click filter, and leaves Group Rooms untouched", async () => {
+  it("groups Specialist Agents by Computer Space (local -> remote online -> offline -> Other), eliminates avatar signets, and keeps avatars 36px direct children", async () => {
     installDesktopComputer("comp-mini");
     const rooms = [
+      makeDirectRoom("room-am", "actor-am", "Another Me", "Standing by"),
       makeGroupRoom("room-group", "Design Sync"),
       makeDirectRoom(
         "room-remote",
         "actor-remote",
-        "New Agent",
-        "@New Agent ok",
+        "Remote Coder",
+        "Tests green",
+        { latestAt: "2026-12-10T04:00:00Z" },
       ),
-      makeDirectRoom("room-local", "actor-local", "Local Helper", "Tests pass"),
-      makeDirectRoom(
-        "room-local-empty",
-        "actor-local-empty",
-        "Brand New Local",
-      ),
-      makeDirectRoom("room-offline", "actor-offline", "GPU Worker", "Queued"),
+      makeDirectRoom("room-local", "actor-local", "Local Helper", "Ready now", {
+        latestAt: "2026-12-10T02:00:00Z",
+      }),
+      makeDirectRoom("room-offline", "actor-offline", "GPU Worker", "Queued", {
+        latestAt: "2026-12-10T05:00:00Z",
+      }),
+      makeDirectRoom("room-cloud", "actor-cloud", "Cloud Analyst", "Synced", {
+        latestAt: "2026-12-10T06:00:00Z",
+      }),
     ];
     const { container } = renderSidebar({
+      activeRoomId: "room-group",
       agents: [
-        makeAgent("actor-remote", "New Agent", "comp-pro", "claude"),
+        makeAgent("actor-am", "Another Me", "comp-mini", "claude"),
+        makeAgent("actor-remote", "Remote Coder", "comp-pro", "claude"),
         makeAgent("actor-local", "Local Helper", "comp-mini", "codex"),
-        makeAgent("actor-local-empty", "Brand New Local", "comp-mini", "codex"),
         makeAgent("actor-offline", "GPU Worker", "comp-win", "claude"),
+        makeAgent("actor-cloud", "Cloud Analyst"),
       ],
+      anotherMeRoomId: "room-am",
       computers: [
         makeComputer("comp-mini", "cdddeMac-Mini.local", "online"),
         makeComputer("comp-pro", "cdddeMacBook-Pro.local", "online"),
@@ -278,141 +347,191 @@ describe("RoomSecondaryNavigation multi-computer identification", () => {
       rooms,
     });
 
-    // Wait for lens pills to appear once computers + agents resolve.
-    const lens = await screen.findByTestId("sidebar-computer-lens");
-    const miniPill = within(lens).getByRole("button", {
-      name: /cdddeMac-Mini\.local/,
-    });
-    const proPill = within(lens).getByRole("button", {
-      name: /cdddeMacBook-Pro\.local/,
-    });
-    const winPill = within(lens).getByRole("button", {
-      name: /Win-RTX4090/,
-    });
-
-    expect(miniPill).toHaveTextContent("Mac-Mini");
-    expect(proPill).toHaveTextContent("MacBook-Pro");
-    expect(winPill).toHaveTextContent("Win-RTX4090");
-
-    // Remote online Agent: signet + Row 2 inline tag.
-    const remoteLink = screen.getByRole("link", { name: "New Agent" });
-    expect(
-      remoteLink.querySelector('[data-computer-signet="comp-pro"]'),
-    ).toHaveTextContent("P");
-    expect(
-      remoteLink.querySelector('[data-computer-tag="comp-pro"]'),
-    ).toHaveTextContent("MacBook-Pro");
-
-    // Local online Agent with preview: quiet signet only, no Row 2 tag clutter.
-    const localLink = screen.getByRole("link", { name: "Local Helper" });
-    expect(
-      localLink.querySelector('[data-computer-signet="comp-mini"]'),
-    ).toHaveTextContent("M");
-    expect(
-      localLink.querySelector('[data-computer-tag="comp-mini"]'),
-    ).toBeNull();
-
-    // Local online Agent without preview: shows quiet Row 2 tag so line 2 isn't empty.
-    const localEmptyLink = screen.getByRole("link", {
-      name: "Brand New Local",
-    });
-    expect(
-      localEmptyLink.querySelector('[data-computer-tag="comp-mini"]'),
-    ).toHaveTextContent("Mac-Mini");
-
-    // Offline Computer Agent: offline signet + offline Row 2 tag.
-    const offlineLink = screen.getByRole("link", { name: "GPU Worker" });
-    const offlineTag = offlineLink.querySelector(
-      '[data-computer-tag="comp-win"]',
+    await waitFor(() =>
+      expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(
+        4,
+      ),
     );
-    expect(offlineTag).toHaveAttribute("data-computer-online", "false");
-    expect(offlineTag).toHaveTextContent("Win-RTX4090 · Offline");
 
-    // Group Room has no computer signet or tag.
+    const groupIds = Array.from(
+      container.querySelectorAll<HTMLElement>("[data-computer-group]"),
+    ).map((el) => el.dataset.computerGroup);
+    expect(groupIds).toEqual([
+      "comp-mini",
+      "comp-pro",
+      "comp-win",
+      OTHER_COMPUTER_GROUP_ID,
+    ]);
+
+    // Zero bottom-right computer signets anywhere (including DirectRoomLink & AnotherMeCard).
+    expect(container.querySelector("[data-computer-signet]")).toBeNull();
+
+    // AnotherMeCard shows quiet host tag on the title line and zero overlay on its hero avatar.
+    const anotherMeLink = screen.getByRole("link", { name: "Another Me chat" });
+    const anotherMeTag = anotherMeLink.querySelector("[data-agent-host-tag]");
+    expect(anotherMeTag).toHaveAttribute("data-host-tag-variant", "quiet");
+    expect(anotherMeTag).toHaveTextContent("This computer");
+    expect(anotherMeLink.querySelector("[data-computer-signet]")).toBeNull();
+
+    // Every DirectRoomLink keeps <ActorAvatar> as direct first child of `.workspace-nav-row`
+    // so CSS `.app-secondary-navigation .workspace-nav-row > [role="img"]` renders full 36x36px.
+    for (const label of [
+      "Local Helper",
+      "Remote Coder",
+      "GPU Worker",
+      "Cloud Analyst",
+    ]) {
+      const link = screen.getByRole("link", { name: label });
+      expect(link.firstElementChild).toHaveAttribute("role", "img");
+      // Inside a computer group, rows have zero redundant host tags and pure Row-2 previews.
+      expect(link.querySelector("[data-agent-host-tag]")).toBeNull();
+    }
+
+    // Offline computer group header & row show quiet muted treatment.
+    const offlineHeader = container.querySelector(
+      '[data-computer-group-header="comp-win"]',
+    );
+    expect(offlineHeader).toHaveAttribute("data-computer-online", "false");
+    expect(offlineHeader).toHaveTextContent("Win-RTX4090");
+    expect(offlineHeader).toHaveTextContent("Offline");
+    const offlineLink = screen.getByRole("link", { name: "GPU Worker" });
+    expect(offlineLink).toHaveAttribute("data-computer-offline", "true");
+    expect(offlineLink).toHaveClass("opacity-60");
+
+    // Local group header displays shortLabel + "This computer" chip + count.
+    const localHeader = container.querySelector(
+      '[data-computer-group-header="comp-mini"]',
+    );
+    expect(localHeader).toHaveTextContent("Mac-Mini");
+    expect(localHeader).toHaveTextContent("This computer");
+
+    // Group Rooms stay completely untouched.
     const groupLink = screen.getByRole("link", { name: "Design Sync" });
-    expect(groupLink.querySelector("[data-computer-signet]")).toBeNull();
-    expect(groupLink.querySelector("[data-computer-tag]")).toBeNull();
-
-    // Hover Spotlight: focusing/hovering Pro dims Mini rows and keeps Pro undimmed.
-    fireEvent.focus(proPill);
-    expect(
-      container.querySelector('[data-room-row="room-local"]'),
-    ).toHaveAttribute("data-computer-dimmed", "true");
-    expect(
-      container.querySelector('[data-room-row="room-remote"]'),
-    ).not.toHaveAttribute("data-computer-dimmed");
-
-    fireEvent.blur(proPill);
-    expect(
-      container.querySelector('[data-room-row="room-local"]'),
-    ).not.toHaveAttribute("data-computer-dimmed");
-
-    // Click filter: show only MacBook-Pro Specialist Agents, then toggle off.
-    fireEvent.click(proPill);
-    expect(proPill).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByRole("link", { name: "New Agent" })).toBeVisible();
-    expect(screen.queryByRole("link", { name: "Local Helper" })).toBeNull();
-
-    fireEvent.click(proPill);
-    expect(proPill).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByRole("link", { name: "Local Helper" })).toBeVisible();
+    expect(groupLink.closest("[data-computer-group]")).toBeNull();
   });
 
-  it("shows compact Row 2 tags for every Computer in Web mode when no local Desktop Computer is known", async () => {
-    const rooms = [
-      makeDirectRoom("room-1", "actor-1", "Mini Agent", "Hi"),
-      makeDirectRoom("room-2", "actor-2", "Pro Agent", "Hello"),
-    ];
-    renderSidebar({
-      agents: [
-        makeAgent("actor-1", "Mini Agent", "comp-mini"),
-        makeAgent("actor-2", "Pro Agent", "comp-pro"),
-      ],
-      computers: [
-        makeComputer("comp-mini", "Mac-Mini", "online"),
-        makeComputer("comp-pro", "MacBook-Pro", "online"),
-      ],
-      rooms,
-    });
-
-    await screen.findByTestId("sidebar-computer-lens");
-    expect(
-      screen
-        .getByRole("link", { name: "Mini Agent" })
-        .querySelector('[data-computer-tag="comp-mini"]'),
-    ).toHaveTextContent("Mac-Mini");
-    expect(
-      screen
-        .getByRole("link", { name: "Pro Agent" })
-        .querySelector('[data-computer-tag="comp-pro"]'),
-    ).toHaveTextContent("MacBook-Pro");
-  });
-
-  it("keeps the lens visible with an inline reset when filtering to a Computer with no Specialist Agents", async () => {
+  it("persists collapse/expand state, auto-reveals the active chat, and auto-expands during sidebar filters", async () => {
     installDesktopComputer("comp-mini");
     const rooms = [
-      makeDirectRoom("room-local", "actor-local", "Local Helper", "Ready"),
+      makeDirectRoom("room-local", "actor-local", "Local Helper", "Ready", {
+        unreadCount: 0,
+      }),
+      makeDirectRoom("room-remote", "actor-remote", "Remote Coder", "Unread!", {
+        unreadCount: 2,
+      }),
     ];
-    renderSidebar({
-      agents: [makeAgent("actor-local", "Local Helper", "comp-mini")],
-      computers: [
-        makeComputer("comp-mini", "Mac-Mini", "online"),
-        makeComputer("comp-empty", "Linux-Box", "online"),
-      ],
+    const agents = [
+      makeAgent("actor-local", "Local Helper", "comp-mini"),
+      makeAgent("actor-remote", "Remote Coder", "comp-pro"),
+    ];
+    const computers = [
+      makeComputer("comp-mini", "Mac-Mini", "online"),
+      makeComputer("comp-pro", "MacBook-Pro", "online"),
+    ];
+
+    const first = renderSidebar({
+      activeRoomId: "room-local",
+      agents,
+      computers,
       rooms,
     });
 
-    const lens = await screen.findByTestId("sidebar-computer-lens");
-    const emptyPill = within(lens).getByRole("button", { name: /Linux-Box/ });
-    fireEvent.click(emptyPill);
+    const proHeader = await waitFor(() => {
+      const el = first.container.querySelector<HTMLButtonElement>(
+        '[data-computer-group-header="comp-pro"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
 
-    const emptyNotice = screen.getByTestId("computer-lens-empty");
-    expect(emptyNotice).toHaveTextContent("No Specialist Agents on Linux-Box");
+    // Collapse MacBook-Pro group -> hides Remote Coder and persists to localStorage.
+    expect(proHeader).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(proHeader);
+    expect(proHeader).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: "Remote Coder" })).toBeNull();
 
+    // Switching sidebar filter to Unread auto-reveals matching rows inside collapsed groups.
+    const filterGroup = screen.getByRole("group", { name: "Room filter" });
     fireEvent.click(
-      within(emptyNotice).getByRole("button", { name: "Show all computers" }),
+      within(filterGroup).getByRole("button", { name: "Unread" }),
     );
-    expect(screen.getByRole("link", { name: "Local Helper" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Remote Coder" })).toBeVisible();
+    // Return to All filter -> stays collapsed as persisted.
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "All" }));
+    expect(screen.queryByRole("link", { name: "Remote Coder" })).toBeNull();
+
+    first.unmount();
+
+    // Remount with room-remote active -> guardrail keeps the active room's collapsed group open!
+    const second = renderSidebar({
+      activeRoomId: "room-remote",
+      agents,
+      computers,
+      rooms,
+    });
+
+    await waitFor(() => {
+      const remountedHeader = second.container.querySelector<HTMLButtonElement>(
+        '[data-computer-group-header="comp-pro"]',
+      );
+      expect(remountedHeader).not.toBeNull();
+      expect(remountedHeader).toHaveAttribute("aria-expanded", "true");
+    });
+    expect(screen.getByRole("link", { name: "Remote Coder" })).toBeVisible();
+  });
+
+  it("triggers multi-computer grouping for multiplayer teammates' computers via availability fallback", async () => {
+    installDesktopComputer("comp-mini");
+    const rooms = [
+      makeDirectRoom("room-mine", "actor-mine", "My Helper", "Local ready"),
+      makeDirectRoom(
+        "room-alice",
+        "actor-alice",
+        "Alice Agent",
+        "Teammate ready",
+      ),
+    ];
+    const { container } = renderSidebar({
+      activeRoomId: "room-mine",
+      agents: [
+        makeAgent("actor-mine", "My Helper", "comp-mini", "codex", {
+          display_name: "Jenny",
+          id: "actor-jenny",
+        }),
+        makeAgent("actor-alice", "Alice Agent", "comp-alice", "claude", {
+          display_name: "Alice Wang",
+          id: "actor-alice-human",
+        }),
+      ],
+      availability: [
+        {
+          actor_id: "actor-alice",
+          availability: {
+            active_task_count: 0,
+            label: "Online",
+            status: "online",
+          },
+          local_runtime_status: {
+            computer_id: "comp-alice",
+            computer_status: "online",
+            display_name: "Alice-Studio.local",
+            runtime_type: "claude",
+            status: "ready",
+          },
+        },
+      ],
+      computers: [makeComputer("comp-mini", "Mac-Mini.local", "online")],
+      rooms,
+    });
+
+    const teammateHeader = await waitFor(() => {
+      const el = container.querySelector<HTMLButtonElement>(
+        '[data-computer-group-header="comp-alice"]',
+      );
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(teammateHeader).toHaveTextContent("Alice · Studio");
   });
 
   it("defers computer inventory queries while inert under a blocking gate or when no Agent rooms exist", async () => {

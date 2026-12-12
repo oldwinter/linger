@@ -19,7 +19,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { HighlightedText } from "@/features/search/search-highlight";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -42,6 +41,9 @@ import {
   tenantAgentsQueryOptions,
 } from "../room-queries";
 import { eligibleRoomAgents } from "../agent-admission";
+import { AgentHostTag } from "../agent-computer-badge";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import { useAgentComputerDirectory } from "../use-agent-computer-directory";
 import { roomSettingsMessages as m } from "../room-settings.messages";
 import { roomSurfaceMessages } from "../room-surface.messages";
 import { ActorAvatar } from "./actor-avatar";
@@ -138,17 +140,14 @@ export function RoomMembersSection({
     refetchOnMount: "always",
     retry: false,
   });
-  const localComputers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    retry: false,
+  const { agentComputerByActorId } = useAgentComputerDirectory({
+    agents: agentDirectory.data?.items,
+    availability: agentAvailability.data?.items,
+    client,
+    currentActorId,
+    enabled: true,
+    tenantId,
   });
-  const computerNameById = useMemo(() => {
-    const items = localComputers.data?.items ?? [];
-    if (items.length < 2) return undefined;
-    return new Map(
-      items.map((computer) => [computer.computer_id, computer.display_name]),
-    );
-  }, [localComputers.data?.items]);
   const availabilityByActorId = useMemo(
     () =>
       new Map(
@@ -283,10 +282,9 @@ export function RoomMembersSection({
             const agent = agentDirectory.data?.items.find(
               (candidate) => candidate.actor.id === member.actor.id,
             );
-            const agentPlacement = agent?.runtime?.placement;
-            const agentComputerName =
-              agentPlacement?.type === "local" && agentPlacement.computer_id
-                ? computerNameById?.get(agentPlacement.computer_id)
+            const agentComputer =
+              member.actor.kind === "agent"
+                ? agentComputerByActorId.get(member.actor.id)
                 : undefined;
             const role = ROLE_LABELS[member.role];
             const status =
@@ -346,13 +344,8 @@ export function RoomMembersSection({
                         {t(agentInfoMessages.agent)}
                       </span>
                     ) : null}
-                    {agentComputerName ? (
-                      <span
-                        className="max-w-28 shrink-0 truncate rounded-sm bg-muted/70 px-1.5 py-0.5 text-2xs text-muted-foreground"
-                        title={agentComputerName}
-                      >
-                        {agentComputerName}
-                      </span>
+                    {agentComputer ? (
+                      <AgentHostTag identity={agentComputer} />
                     ) : null}
                   </span>
                 </button>
@@ -412,6 +405,7 @@ export function RoomMembersSection({
       {addOpen ? (
         <AddMemberDialog
           addedCount={addedCount}
+          agentComputerByActorId={agentComputerByActorId}
           agentDirectoryError={agentDirectory.isError}
           agentDirectoryLoading={agentDirectory.isPending}
           actors={availableActors}
@@ -500,6 +494,7 @@ function RemoveMemberDialog({
 
 function AddMemberDialog({
   addedCount,
+  agentComputerByActorId,
   agentDirectoryError,
   agentDirectoryLoading,
   actors,
@@ -512,6 +507,7 @@ function AddMemberDialog({
   onRetryAgentDirectory,
 }: {
   addedCount: number;
+  agentComputerByActorId: ReadonlyMap<string, AgentComputerIdentity>;
   agentDirectoryError: boolean;
   agentDirectoryLoading: boolean;
   actors: TeamHubActor[];
@@ -637,53 +633,64 @@ function AddMemberDialog({
             </Button>
           </div>
         ) : (
-          filteredActors.map((actor) => (
-            <button
-              className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 text-left transition-colors duration-300 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
-              disabled={isPending}
-              key={actor.id}
-              onClick={() => onAdd(actor)}
-              type="button"
-            >
-              <ActorAvatar
-                actorId={actor.id}
-                kind={actor.kind}
-                name={actor.display_name}
-                size="sm"
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-sm font-medium">
-                  <HighlightedText
-                    query={searchQuery}
-                    text={actorDisplayName(actor, t)}
-                  />
-                </span>
-                <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="truncate">
-                    {t(
-                      actor.kind === "human"
-                        ? agentInfoMessages.human
-                        : agentInfoMessages.agent,
-                    )}
-                  </span>
-                  {availabilityByActorId.has(actor.id) ? (
-                    <>
-                      <span aria-hidden>·</span>
-                      <AgentStatus
-                        availability={availabilityByActorId.get(actor.id)!}
-                        showDetails
+          filteredActors.map((actor) => {
+            const actorComputer =
+              actor.kind === "agent"
+                ? agentComputerByActorId.get(actor.id)
+                : undefined;
+            return (
+              <button
+                className="flex min-h-13 w-full items-center gap-3 rounded-lg px-2 text-left transition-colors duration-300 hover:bg-muted/70 focus-visible:outline-2 focus-visible:outline-app-focus disabled:opacity-50"
+                disabled={isPending}
+                key={actor.id}
+                onClick={() => onAdd(actor)}
+                type="button"
+              >
+                <ActorAvatar
+                  actorId={actor.id}
+                  kind={actor.kind}
+                  name={actor.display_name}
+                  size="sm"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="min-w-0 truncate text-sm font-medium">
+                      <HighlightedText
+                        query={searchQuery}
+                        text={actorDisplayName(actor, t)}
                       />
-                    </>
-                  ) : null}
+                    </span>
+                    {actorComputer ? (
+                      <AgentHostTag identity={actorComputer} />
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                    <span className="truncate">
+                      {t(
+                        actor.kind === "human"
+                          ? agentInfoMessages.human
+                          : agentInfoMessages.agent,
+                      )}
+                    </span>
+                    {availabilityByActorId.has(actor.id) ? (
+                      <>
+                        <span aria-hidden>·</span>
+                        <AgentStatus
+                          availability={availabilityByActorId.get(actor.id)!}
+                          showDetails
+                        />
+                      </>
+                    ) : null}
+                  </span>
                 </span>
-              </span>
-              <Icon
-                className="text-muted-foreground"
-                icon={PlusSignIcon}
-                size={16}
-              />
-            </button>
-          ))
+                <Icon
+                  className="text-muted-foreground"
+                  icon={PlusSignIcon}
+                  size={16}
+                />
+              </button>
+            );
+          })
         )}
       </div>
     </ModalDialog>

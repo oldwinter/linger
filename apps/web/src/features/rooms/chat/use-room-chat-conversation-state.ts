@@ -17,6 +17,7 @@ import {
   roomDocumentsQueryKey,
   tenantRoomsQueryOptions,
 } from "../room-queries";
+import { useAgentComputerDirectory } from "../use-agent-computer-directory";
 import { useRoomActivity, type TenantRunningTask } from "../use-room-activity";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import {
@@ -120,6 +121,21 @@ export function useRoomChatConversationState({
       client,
       currentActorId,
       members,
+      tenantId,
+    });
+  const hasAgentParticipants = useMemo(
+    () =>
+      room.direct_peer?.kind === "agent" ||
+      members.items.some((member) => member.actor.kind === "agent"),
+    [members.items, room.direct_peer?.kind],
+  );
+  const { agentComputerByActorId, directory: computerDirectory } =
+    useAgentComputerDirectory({
+      agents: agentDirectory.data?.items,
+      availability: agentAvailability.data?.items,
+      client,
+      currentActorId,
+      enabled: hasAgentParticipants,
       tenantId,
     });
   const { metadata: documentMetadata, loadingIds: loadingDocumentIds } =
@@ -546,9 +562,11 @@ export function useRoomChatConversationState({
   }, [activeVoiceSourceId, timeline]);
   return {
     agentAvailability,
+    agentComputerByActorId,
     agentDirectory,
     agentStreaming,
     backgroundTasks,
+    computerDirectory,
     conversation,
     currentActor,
     currentActorId,
