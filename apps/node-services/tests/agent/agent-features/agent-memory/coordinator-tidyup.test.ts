@@ -146,6 +146,51 @@ function createTidyupFixture() {
 }
 
 describe("Agent memory coordinator tidy-up and concurrency", () => {
+  it.each(["resume", "extract"])(
+    "awaits one consolidation when two wakes overlap %s",
+    async (mode) => {
+      const f = createTidyupFixture();
+      const key = "a".repeat(64);
+      f.documents.set("A", {
+        revision: 1,
+        memory: "",
+        summary: "",
+        cursors: {},
+        sessions: { [key]: waitingSession("Remember lantern-482", 1) },
+      });
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      try {
+        if (mode === "extract") {
+          for (let run = 0; run < 4; run += 1)
+            await f.coordinator.recordRun("A");
+        }
+        f.memory.read.mockImplementationOnce(async () => {
+          await held;
+          return structuredClone(f.documents.get("A")!);
+        });
+        const pass =
+          mode === "resume"
+            ? f.coordinator.reconcile()
+            : f.coordinator.recordRun("A");
+        await vi.waitFor(() => expect(f.memory.read).toHaveBeenCalledOnce());
+        const first = f.coordinator.wake("A");
+        const second = f.coordinator.wake("A");
+        release();
+        await first;
+        expect(f.documents.get("A")!.sessions[key]!.raw_memory).toBe("");
+        await Promise.all([pass, second]);
+        expect(f.respond).toHaveBeenCalledOnce();
+        expect(f.respond.mock.calls[0]![0].input).toContain("lantern-482");
+      } finally {
+        release();
+        await f.coordinator.close();
+      }
+    },
+  );
+
   it("runs Stage-0 deterministic status-line salvage before consolidation LLM and shrinks prompt", async () => {
     const now = Date.UTC(2026, 11, 12, 12, 0, 0);
     const initialMemory = [

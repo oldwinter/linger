@@ -25,6 +25,27 @@ import {
   type RetiredMemoryEntry,
 } from "./tidyup.js";
 
+/**
+ * Normalizes a consolidation input so `max_memory_bytes` sits at the end with
+ * the current enforced limit, covering both legacy checkpoints persisted
+ * without the field and resumed checkpoints after a budget change.
+ */
+export function withConsolidateMemoryLimit(
+  prompt: string,
+  memoryLimit: number,
+): string {
+  try {
+    const parsed: unknown = JSON.parse(prompt);
+    if (isRecord(parsed)) {
+      const { max_memory_bytes: _previous, ...rest } = parsed;
+      return JSON.stringify({ ...rest, max_memory_bytes: memoryLimit });
+    }
+  } catch {
+    // Non-JSON legacy checkpoint: leave untouched.
+  }
+  return prompt;
+}
+
 function utf8Bytes(value: string): number {
   return Buffer.byteLength(value, "utf8");
 }
