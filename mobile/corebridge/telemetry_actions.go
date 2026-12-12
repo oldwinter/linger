@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -440,20 +441,20 @@ func demoSystemTelemetry(computerID string) *api.SystemTelemetryView {
 				},
 			},
 			Inference: api.SystemTelemetryInference{
-				ActiveRequestsCount:          1,
-				QueuedRequestsCount:          0,
-				ActiveSlots:                  1,
-				TotalSlots:                   4,
-				DecodeTokS:                   74.5,
-				PrefillTokS:                  612.0,
-				TheoreticalDecodeCeilingTokS: &decodeCeiling,
-				BandwidthEfficiencyPct:       &bwEff,
-				KvCacheTokensUsed:            13420,
-				KvCacheTokensCapacity:        32768,
-				KvCacheUsageRatio:            &kvRatio,
-				PrefixCacheHitRatePct:        &prefixHit,
-				TtftP50Ms:                    &ttftP50,
-				TotalTokensSession:           82600,
+				ActiveRequestsCount:    1,
+				QueuedRequestsCount:    0,
+				ActiveSlots:            1,
+				TotalSlots:             4,
+				DecodeTokS:             74.5,
+				PrefillTokS:            612.0,
+				DecodeCeilingTokS:      &decodeCeiling,
+				BandwidthEfficiencyPct: &bwEff,
+				KvCacheTokensUsed:      13420,
+				KvCacheTokensCapacity:  32768,
+				KvCacheUsageRatio:      &kvRatio,
+				PrefixCacheHitRatePct:  &prefixHit,
+				TtftP50Ms:              &ttftP50,
+				TotalTokensSession:     82600,
 				Bottleneck: api.SystemTelemetryBottleneck{
 					Kind:       "memory_bandwidth",
 					Severity:   "nominal",
@@ -611,4 +612,140 @@ func demoUsageSummary(rng string) *api.TenantUsageSummary {
 		},
 		ByFailureCode: []api.TenantUsageFailureCodeCount{},
 	}
+}
+
+func (r *Runtime) attachEdgeUsageSummary(ctx context.Context, dto *SettingsEdgeDTO) {
+	if dto == nil {
+		return
+	}
+	if client, tenantID, err := r.requireOpsClient(); err == nil {
+		if summary, uErr := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", ""); uErr == nil {
+			cp := summary
+			dto.UsageSummary = &cp
+		}
+	}
+}
+
+func fetchOptionalUsageSummary(ctx context.Context, client *api.Client, tenantID string) *api.TenantUsageSummary {
+	if client == nil || tenantID == "" {
+		return nil
+	}
+	u, err := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", "")
+	if err != nil {
+		return nil
+	}
+	return &u
+}
+
+func fetchOptionalSystemTelemetry(ctx context.Context, client *api.Client, tenantID, computerID string) *api.SystemTelemetryView {
+	if client == nil || tenantID == "" || computerID == "" {
+		return nil
+	}
+	st, err := client.GetLocalComputerSystemTelemetry(ctx, tenantID, computerID)
+	if err != nil {
+		return nil
+	}
+	return &st
+}
+
+func enrichDemoMacLocalModels(view *api.LocalModelsView) {
+	if view == nil {
+		return
+	}
+	bpw45, bpw48 := 4.5, 4.8
+	quality82, quality89, quality93 := 82, 89, 93
+	prefill612, decode74 := float32(612.0), float32(74.5)
+	prefill310, decode34 := float32(310.0), float32(34.2)
+	estDecode21 := 21.8
+	params4B, params14B, params30B, active3B := "4B", "14B", "30B", "3B"
+	archDense, archMoE := "dense", "moe"
+	quantK, fidelityHigh, fidelityRef := "k-quant", "high", "near_lossless"
+	engineOmlx := "omlx"
+	degradedTrue := true
+	kvQ8, kvQ4 := "q8_0", "q4_0"
+	degradeReason := "stepped_down_context_for_headroom"
+
+	for i := range view.Models {
+		m := &view.Models[i].Model
+		switch m.ID {
+		case "qwen3-4b:Q4_K_M":
+			m.Engine = &engineOmlx
+			m.Architecture = &archDense
+			m.Parameters = &params4B
+			m.BitsPerWeight = &bpw45
+			m.QuantMethod = &quantK
+			m.QuantFidelity = &fidelityHigh
+			m.Capabilities = []string{"tool_use", "reasoning", "coding", "multilingual"}
+			m.PromptTokensPerSecond = &prefill612
+			m.TokensPerSecond = &decode74
+			m.QualityScore = &quality82
+		case "qwen3-14b:Q4_K_M":
+			m.Engine = &engineOmlx
+			m.Architecture = &archDense
+			m.Parameters = &params14B
+			m.BitsPerWeight = &bpw48
+			m.QuantMethod = &quantK
+			m.QuantFidelity = &fidelityRef
+			m.Capabilities = []string{"vision", "tool_use", "reasoning", "coding", "multilingual"}
+			m.PromptTokensPerSecond = &prefill310
+			m.TokensPerSecond = &decode34
+			m.QualityScore = &quality89
+			m.Degraded = &degradedTrue
+			m.RequestedPosture = &api.LocalModelPosture{ContextTokens: 65536, Slots: 4, KvCacheQuant: &kvQ8}
+			m.EffectivePosture = &api.LocalModelPosture{ContextTokens: 32768, Slots: 2, KvCacheQuant: &kvQ4}
+			m.DegradationReason = &degradeReason
+		case "qwen3-32b:Q4_K_M":
+			m.Architecture = &archMoE
+			m.Parameters = &params30B
+			m.ActiveParameters = &active3B
+			m.BitsPerWeight = &bpw45
+			m.Capabilities = []string{"tool_use", "reasoning", "coding", "multilingual"}
+			m.EstimatedTokensPerSecond = &estDecode21
+			m.QualityScore = &quality93
+		}
+	}
+}
+
+func (r *Runtime) handleSettingsEdgeGet(ctx context.Context) (any, string, error) {
+	if d := r.demoRef(); d != nil {
+		return settingsDepthDemoFor(d).getEdge(), "", nil
+	}
+	dto := r.buildSettingsEdgeDTO()
+	r.attachEdgeUsageSummary(ctx, &dto)
+	return dto, "", nil
+}
+
+func cloneLocalModelsView(in api.LocalModelsView) api.LocalModelsView {
+	out := in
+	out.Pools = slices.Clone(in.Pools)
+	out.Models = make([]api.LocalModelView, len(in.Models))
+	for i, mv := range in.Models {
+		cp := mv
+		cp.UsedBy = slices.Clone(mv.UsedBy)
+		cp.Model.Capabilities = slices.Clone(mv.Model.Capabilities)
+		if mv.Model.Download != nil {
+			dl := *mv.Model.Download
+			cp.Model.Download = &dl
+		}
+		if mv.Model.Error != nil {
+			e := *mv.Model.Error
+			cp.Model.Error = &e
+		}
+		if mv.Model.Storage != nil {
+			st := *mv.Model.Storage
+			st.Files = slices.Clone(mv.Model.Storage.Files)
+			cp.Model.Storage = &st
+		}
+		out.Models[i] = cp
+	}
+	return out
+}
+
+func cloneModelSourceView(in api.ModelSourceView) api.ModelSourceView {
+	out := in
+	if in.Status != nil {
+		st := *in.Status
+		out.Status = &st
+	}
+	return out
 }

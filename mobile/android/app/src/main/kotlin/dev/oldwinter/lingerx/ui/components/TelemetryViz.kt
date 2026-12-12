@@ -43,6 +43,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -231,7 +232,7 @@ fun ContextRingComposerPill(
             if (presentation.showNumericPercentInComposer && pctText != null) {
                 Text(
                     text = pctText,
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
+                    style = telemetryBadgeStyle(FontWeight.Medium),
                     color = pctColor,
                     maxLines = 1,
                 )
@@ -363,7 +364,7 @@ fun SegmentedBar(
                         )
                         Text(
                             text = item.valueText,
-                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
+                            style = telemetryBadgeStyle(FontWeight.Medium),
                             color = colors.inkSecondary,
                             maxLines = 1,
                         )
@@ -545,7 +546,7 @@ fun RoomContextBreakdownContent(
                         R.string.telemetry_context_compaction_marker,
                         TelemetryFormat.compactTokens(trig),
                     ),
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                    style = telemetryBadgeStyle(),
                     color = colors.inkSubtle,
                 )
             }
@@ -656,7 +657,7 @@ fun TurnTelemetryStrip(
             telemetry.totalDurationMs?.takeIf { it > 0L }?.let { ms ->
                 Text(
                     text = TelemetryFormat.durationMs(ms),
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                    style = telemetryBadgeStyle(FontWeight.SemiBold),
                     color = colors.inkSecondary,
                 )
             }
@@ -809,7 +810,7 @@ fun TurnTelemetryStrip(
                         }
                         Text(
                             text = TelemetryFormat.durationMs(phase.durationMs),
-                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
+                            style = telemetryBadgeStyle(FontWeight.Medium),
                             color = colors.inkSecondary,
                             maxLines = 1,
                         )
@@ -883,7 +884,7 @@ fun HardwareMemoryLedgerSection(
                         TelemetryFormat.compactBytes(ledger.totalBytes),
                     )
                 } · $usedPct%",
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = telemetryBadgeStyle(),
                 color = colors.inkMuted,
             )
         }
@@ -901,7 +902,7 @@ fun HardwareMemoryLedgerSection(
         if (footnotes.isNotEmpty()) {
             Text(
                 text = footnotes.joinToString(" · "),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = telemetryBadgeStyle(),
                 color = colors.inkSubtle,
             )
         }
@@ -942,7 +943,7 @@ fun OmlxCacheStrip(
                 val pct = if (eff <= 1.0) eff * 100.0 else eff
                 Text(
                     text = stringResource(R.string.telemetry_omlx_efficiency, TelemetryFormat.percent(pct)),
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                    style = telemetryBadgeStyle(FontWeight.SemiBold),
                     color = if (pct >= 70.0) colors.successText else colors.warnText,
                 )
             }
@@ -975,7 +976,7 @@ fun OmlxCacheStrip(
         if (cacheParts.isNotEmpty()) {
             Text(
                 text = cacheParts.joinToString(" · "),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = telemetryBadgeStyle(),
                 color = colors.inkSecondary,
             )
         }
@@ -1063,7 +1064,7 @@ fun UsageSummaryStrip(
                     kpi.totalRuns.toInt(),
                     kpi.compactionCount.toInt(),
                 ),
-                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                style = telemetryBadgeStyle(),
                 color = colors.inkMuted,
             )
         }
@@ -1127,6 +1128,12 @@ fun UsageSummaryStrip(
             )
         }
     }
+}
+
+@Composable
+private fun telemetryBadgeStyle(weight: FontWeight = FontWeight.Normal): TextStyle {
+    val tabularBadge = TownTheme.typography.badge.tabular()
+    return tabularBadge.copy(fontWeight = weight)
 }
 
 @Composable

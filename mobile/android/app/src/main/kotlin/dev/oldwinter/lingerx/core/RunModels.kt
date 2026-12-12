@@ -47,7 +47,8 @@ data class AgentRuntimeTurnMetricsStepDto(
     @SerialName("responded_at_unix_ms") val respondedAtUnixMs: Long = 0L,
     val usage: AgentRuntimeUsageTokenCountsDto = AgentRuntimeUsageTokenCountsDto(),
     @SerialName("kv_hit_ratio") val kvHitRatio: Double? = null,
-    @SerialName("cumulative_kv_hit_ratio") val cumulativeKvHitRatio: Double? = null,
+    @SerialName("cumulative_kv_hit_ratio")
+    val cumulativeKvHitRatio: Double? = null,
     @SerialName("kv_degraded_reason") val kvDegradedReason: String? = null,
 )
 
@@ -66,7 +67,8 @@ data class AgentRuntimeUsageUpdatedDto(
     @SerialName("tool_error_count") val toolErrorCount: Int = 0,
     @SerialName("tool_total_ms") val toolTotalMs: Long = 0L,
     @SerialName("kv_hit_ratio") val kvHitRatio: Double? = null,
-    @SerialName("cumulative_kv_hit_ratio") val cumulativeKvHitRatio: Double? = null,
+    @SerialName("cumulative_kv_hit_ratio")
+    val cumulativeKvHitRatio: Double? = null,
     @SerialName("kv_degraded_reason") val kvDegradedReason: String? = null,
     val final: Boolean? = null,
     val steps: List<AgentRuntimeTurnMetricsStepDto> = emptyList(),

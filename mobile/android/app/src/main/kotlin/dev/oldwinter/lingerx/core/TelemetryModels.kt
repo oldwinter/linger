@@ -696,6 +696,29 @@ data class ContextBarModel(
     val compactionMarkerTokens: Long?,
 )
 
+object TelemetryBarBuilders {
+    fun tokenUsageBar(
+        cacheReadTokens: Long,
+        uncachedInputTokens: Long,
+        cacheWriteTokens: Long,
+        outputAndReasoningTokens: Long,
+        totalTokens: Long,
+        compactionMarkerTokens: Long? = null,
+    ): NormalizedSegmentedBar {
+        val segments = listOf(
+            SegmentedBarSegmentData("cache_read", max(0L, cacheReadTokens).toDouble(), TelemetryColorKey.OK),
+            SegmentedBarSegmentData("uncached", max(0L, uncachedInputTokens).toDouble(), TelemetryColorKey.KV),
+            SegmentedBarSegmentData("cache_write", max(0L, cacheWriteTokens).toDouble(), TelemetryColorKey.WEIGHTS),
+            SegmentedBarSegmentData("output", max(0L, outputAndReasoningTokens).toDouble(), TelemetryColorKey.COMPUTE),
+        )
+        val markers = compactionMarkerTokens
+            ?.takeIf { it > 0L && totalTokens > 0L && it <= totalTokens }
+            ?.let { listOf(SegmentedBarMarkerData("compaction", it.toDouble())) }
+            ?: emptyList()
+        return SegmentedBarMath.normalize(segments, total = max(0L, totalTokens).toDouble(), markers = markers)
+    }
+}
+
 object ContextBarMapper {
     fun build(item: RoomAgentContextTelemetryDto): ContextBarModel {
         val usage = item.lastUsage
@@ -707,16 +730,15 @@ object ContextBarMapper {
         val window = item.contextWindow?.takeIf { it > 0L } ?: sum
         val marker = item.compactionThresholdTokens?.takeIf { it > 0L && window > 0L && it <= window }
 
-        val segments = listOf(
-            SegmentedBarSegmentData("cache_read", cacheRead.toDouble(), TelemetryColorKey.OK),
-            SegmentedBarSegmentData("uncached", uncached.toDouble(), TelemetryColorKey.KV),
-            SegmentedBarSegmentData("cache_write", cacheWrite.toDouble(), TelemetryColorKey.WEIGHTS),
-            SegmentedBarSegmentData("output", outputPlusReasoning.toDouble(), TelemetryColorKey.COMPUTE),
-        )
-        val markers = marker?.let { listOf(SegmentedBarMarkerData("compaction", it.toDouble())) } ?: emptyList()
-
         return ContextBarModel(
-            bar = SegmentedBarMath.normalize(segments, total = window.toDouble(), markers = markers),
+            bar = TelemetryBarBuilders.tokenUsageBar(
+                cacheReadTokens = cacheRead,
+                uncachedInputTokens = uncached,
+                cacheWriteTokens = cacheWrite,
+                outputAndReasoningTokens = outputPlusReasoning,
+                totalTokens = window,
+                compactionMarkerTokens = marker,
+            ),
             cacheReadTokens = cacheRead,
             uncachedInputTokens = uncached,
             cacheWriteTokens = cacheWrite,

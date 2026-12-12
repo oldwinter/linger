@@ -302,14 +302,12 @@ object RunPresentationFold {
             }
         }
 
-        val tokenBar = SegmentedBarMath.normalize(
-            segments = listOf(
-                SegmentedBarSegmentData("cache_read", cacheRead.toDouble(), TelemetryColorKey.OK),
-                SegmentedBarSegmentData("uncached", input.toDouble(), TelemetryColorKey.KV),
-                SegmentedBarSegmentData("cache_write", cacheWrite.toDouble(), TelemetryColorKey.WEIGHTS),
-                SegmentedBarSegmentData("output", (output + reasoning).toDouble(), TelemetryColorKey.COMPUTE),
-            ),
-            total = totalTokens.toDouble(),
+        val tokenBar = TelemetryBarBuilders.tokenUsageBar(
+            cacheReadTokens = cacheRead,
+            uncachedInputTokens = input,
+            cacheWriteTokens = cacheWrite,
+            outputAndReasoningTokens = output + reasoning,
+            totalTokens = totalTokens,
         )
 
         val fallbackToolCount = activities.count { it.kind == "tool" || it.kind == "command" }

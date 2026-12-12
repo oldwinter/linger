@@ -194,27 +194,27 @@ type SystemTelemetryRequest struct {
 
 // SystemTelemetryInference aggregates local LLM runtime throughput and slot occupancy.
 type SystemTelemetryInference struct {
-	ActiveRequestsCount          int                          `json:"active_requests_count"`
-	QueuedRequestsCount          int                          `json:"queued_requests_count"`
-	RequestsDeferred             *int                         `json:"requests_deferred,omitempty"`
-	ActiveSlots                  int                          `json:"active_slots"`
-	TotalSlots                   int                          `json:"total_slots"`
-	DecodeTokS                   float32                      `json:"decode_tok_s"`
-	PrefillTokS                  float32                      `json:"prefill_tok_s"`
-	TheoreticalDecodeCeilingTokS *float64                     `json:"theoretical_decode_ceiling_tok_s,omitempty"`
-	BandwidthEfficiencyPct       *float64                     `json:"bandwidth_efficiency_pct,omitempty"`
-	KvCacheTokensUsed            int64                        `json:"kv_cache_tokens_used"`
-	KvCacheTokensCapacity        int64                        `json:"kv_cache_tokens_capacity"`
-	KvCacheUsedPct               *float32                     `json:"kv_cache_used_pct,omitempty"`
-	KvCacheUsageRatio            *float64                     `json:"kv_cache_usage_ratio,omitempty"`
-	PrefixCacheHitRatePct        *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
-	TtftLiveMs                   *float32                     `json:"ttft_live_ms,omitempty"`
-	TtftP50Ms                    *float32                     `json:"ttft_p50_ms,omitempty"`
-	TtftP95Ms                    *float32                     `json:"ttft_p95_ms,omitempty"`
-	TotalTokensSession           int64                        `json:"total_tokens_session"`
-	Bottleneck                   SystemTelemetryBottleneck    `json:"bottleneck"`
-	LoadedModels                 []SystemTelemetryLoadedModel `json:"loaded_models,omitempty"`
-	Requests                     []SystemTelemetryRequest     `json:"requests,omitempty"`
+	ActiveRequestsCount    int                          `json:"active_requests_count"`
+	QueuedRequestsCount    int                          `json:"queued_requests_count"`
+	RequestsDeferred       *int                         `json:"requests_deferred,omitempty"`
+	ActiveSlots            int                          `json:"active_slots"`
+	TotalSlots             int                          `json:"total_slots"`
+	DecodeTokS             float32                      `json:"decode_tok_s"`
+	PrefillTokS            float32                      `json:"prefill_tok_s"`
+	DecodeCeilingTokS      *float64                     `json:"theoretical_decode_ceiling_tok_s,omitempty"`
+	BandwidthEfficiencyPct *float64                     `json:"bandwidth_efficiency_pct,omitempty"`
+	KvCacheTokensUsed      int64                        `json:"kv_cache_tokens_used"`
+	KvCacheTokensCapacity  int64                        `json:"kv_cache_tokens_capacity"`
+	KvCacheUsedPct         *float32                     `json:"kv_cache_used_pct,omitempty"`
+	KvCacheUsageRatio      *float64                     `json:"kv_cache_usage_ratio,omitempty"`
+	PrefixCacheHitRatePct  *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
+	TtftLiveMs             *float32                     `json:"ttft_live_ms,omitempty"`
+	TtftP50Ms              *float32                     `json:"ttft_p50_ms,omitempty"`
+	TtftP95Ms              *float32                     `json:"ttft_p95_ms,omitempty"`
+	TotalTokensSession     int64                        `json:"total_tokens_session"`
+	Bottleneck             SystemTelemetryBottleneck    `json:"bottleneck"`
+	LoadedModels           []SystemTelemetryLoadedModel `json:"loaded_models,omitempty"`
+	Requests               []SystemTelemetryRequest     `json:"requests,omitempty"`
 }
 
 // SystemTelemetrySnapshot is one point-in-time hardware + inference telemetry sample.

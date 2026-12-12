@@ -1141,20 +1141,6 @@ func (r *Runtime) buildSettingsEdgeDTO() SettingsEdgeDTO {
 	}
 }
 
-func (r *Runtime) handleSettingsEdgeGet(ctx context.Context) (any, string, error) {
-	if d := r.demoRef(); d != nil {
-		return settingsDepthDemoFor(d).getEdge(), "", nil
-	}
-	dto := r.buildSettingsEdgeDTO()
-	if client, tenantID, err := r.requireOpsClient(); err == nil {
-		if summary, uErr := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", ""); uErr == nil {
-			cp := summary
-			dto.UsageSummary = &cp
-		}
-	}
-	return dto, "", nil
-}
-
 func (r *Runtime) handleSettingsEdgeSetEnabled(payload json.RawMessage) (any, string, error) {
 	var p struct {
 		Enabled bool `json:"enabled"`

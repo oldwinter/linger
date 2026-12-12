@@ -266,7 +266,7 @@ func (r *Runtime) dispatchOpsAction(
 		data, code, err := r.handleOpsModelSourceByokModels(ctx, payload)
 		return data, code, true, err
 	default:
-		return nil, "", false, nil
+		return r.dispatchTelemetryAction(ctx, actionType, payload)
 	}
 }
 
@@ -819,14 +819,9 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 	}()
 	go func() {
 		defer wg.Done()
-		u, err := client.GetTenantUsageSummary(ctx, tenantID, "7d", "", "")
-		if err != nil {
-			// Best-effort: older servers or restricted gateway proxies omit usage-summary.
-			return
-		}
-		cp := u
+		u := fetchOptionalUsageSummary(ctx, client, tenantID)
 		mu.Lock()
-		usageSummary = &cp
+		usageSummary = u
 		mu.Unlock()
 	}()
 	wg.Wait()
@@ -872,14 +867,9 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		}()
 		go func() {
 			defer wg.Done()
-			st, err := client.GetLocalComputerSystemTelemetry(ctx, tenantID, selectedID)
-			if err != nil {
-				// Best-effort: older servers or unsupported platforms omit system-telemetry.
-				return
-			}
-			cp := st
+			st := fetchOptionalSystemTelemetry(ctx, client, tenantID, selectedID)
 			mu.Lock()
-			systemTelemetry = &cp
+			systemTelemetry = st
 			mu.Unlock()
 		}()
 		wg.Wait()
@@ -2019,31 +2009,6 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 	canForceTrue := true
 	shortfall2GiB := 2 * giB
 	errDetail := "Insufficient free unified memory to load alongside Qwen3 4B."
-	bpw45 := 4.5
-	bpw48 := 4.8
-	quality82 := 82
-	quality89 := 89
-	quality93 := 93
-	prefill612 := float32(612.0)
-	decode74 := float32(74.5)
-	prefill310 := float32(310.0)
-	decode34 := float32(34.2)
-	estDecode21 := 21.8
-	params4B := "4B"
-	params14B := "14B"
-	params30B := "30B"
-	active3B := "3B"
-	archDense := "dense"
-	archMoE := "moe"
-	quantK := "k-quant"
-	quantFidelityHigh := "high"
-	quantFidelityRef := "near_lossless"
-	engineOmlx := "omlx"
-	degradedTrue := true
-	kvQ8 := "q8_0"
-	kvQ4 := "q4_0"
-	degradeReason := "stepped_down_context_for_headroom"
-
 	macModels := api.LocalModelsView{
 		Available: true,
 		Computer: api.LocalModelsComputer{
@@ -2064,28 +2029,18 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 		Models: []api.LocalModelView{
 			{
 				Model: api.LocalModel{
-					ID:                    "qwen3-4b:Q4_K_M",
-					Name:                  "Qwen3 4B",
-					Description:           "Fast general local assistant with low memory footprint.",
-					Quant:                 "Q4_K_M",
-					Fit:                   "comfortable",
-					State:                 "loaded",
-					Pool:                  &poolID,
-					ContextTokens:         32768,
-					DownloadBytes:         2_800_000_000,
-					MemoryBytes:           4 * giB,
-					Recommended:           true,
-					Engine:                &engineOmlx,
-					Architecture:          &archDense,
-					Parameters:            &params4B,
-					BitsPerWeight:         &bpw45,
-					QuantMethod:           &quantK,
-					QuantFidelity:         &quantFidelityHigh,
-					Capabilities:          []string{"tool_use", "reasoning", "coding", "multilingual"},
-					PromptTokensPerSecond: &prefill612,
-					TokensPerSecond:       &decode74,
-					QualityScore:          &quality82,
-					Availability:          api.LocalModelAvailability{Downloadable: true},
+					ID:            "qwen3-4b:Q4_K_M",
+					Name:          "Qwen3 4B",
+					Description:   "Fast general local assistant with low memory footprint.",
+					Quant:         "Q4_K_M",
+					Fit:           "comfortable",
+					State:         "loaded",
+					Pool:          &poolID,
+					ContextTokens: 32768,
+					DownloadBytes: 2_800_000_000,
+					MemoryBytes:   4 * giB,
+					Recommended:   true,
+					Availability:  api.LocalModelAvailability{Downloadable: true},
 					Storage: &api.LocalModelStorage{
 						Dir:          "~/Library/Application Support/Linger/models/qwen3-4b",
 						PrimaryPath:  "qwen3-4b-q4_k_m.gguf",
@@ -2099,39 +2054,17 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 			},
 			{
 				Model: api.LocalModel{
-					ID:                    "qwen3-14b:Q4_K_M",
-					Name:                  "Qwen3 14B",
-					Description:           "Balanced coding and reasoning model; fits when Qwen3 4B is unloaded.",
-					Quant:                 "Q4_K_M",
-					Fit:                   "tight",
-					State:                 "idle",
-					Pool:                  &poolID,
-					ContextTokens:         32768,
-					DownloadBytes:         9_100_000_000,
-					MemoryBytes:           12 * giB,
-					Engine:                &engineOmlx,
-					Architecture:          &archDense,
-					Parameters:            &params14B,
-					BitsPerWeight:         &bpw48,
-					QuantMethod:           &quantK,
-					QuantFidelity:         &quantFidelityRef,
-					Capabilities:          []string{"vision", "tool_use", "reasoning", "coding", "multilingual"},
-					PromptTokensPerSecond: &prefill310,
-					TokensPerSecond:       &decode34,
-					QualityScore:          &quality89,
-					Degraded:              &degradedTrue,
-					RequestedPosture: &api.LocalModelPosture{
-						ContextTokens: 65536,
-						Slots:         4,
-						KvCacheQuant:  &kvQ8,
-					},
-					EffectivePosture: &api.LocalModelPosture{
-						ContextTokens: 32768,
-						Slots:         2,
-						KvCacheQuant:  &kvQ4,
-					},
-					DegradationReason: &degradeReason,
-					Availability:      api.LocalModelAvailability{Downloadable: true},
+					ID:            "qwen3-14b:Q4_K_M",
+					Name:          "Qwen3 14B",
+					Description:   "Balanced coding and reasoning model; fits when Qwen3 4B is unloaded.",
+					Quant:         "Q4_K_M",
+					Fit:           "tight",
+					State:         "idle",
+					Pool:          &poolID,
+					ContextTokens: 32768,
+					DownloadBytes: 9_100_000_000,
+					MemoryBytes:   12 * giB,
+					Availability:  api.LocalModelAvailability{Downloadable: true},
 					Storage: &api.LocalModelStorage{
 						Dir:          "~/Library/Application Support/Linger/models/qwen3-14b",
 						PrimaryPath:  "qwen3-14b-q4_k_m.gguf",
@@ -2142,24 +2075,17 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 			},
 			{
 				Model: api.LocalModel{
-					ID:                       "qwen3-32b:Q4_K_M",
-					Name:                     "Qwen3 32B",
-					Description:              "High-capacity local reasoning model.",
-					Quant:                    "Q4_K_M",
-					Fit:                      "tight",
-					State:                    "absent",
-					Pool:                     &poolID,
-					ContextTokens:            32768,
-					DownloadBytes:            19_800_000_000,
-					MemoryBytes:              22 * giB,
-					Architecture:             &archMoE,
-					Parameters:               &params30B,
-					ActiveParameters:         &active3B,
-					BitsPerWeight:            &bpw45,
-					Capabilities:             []string{"tool_use", "reasoning", "coding", "multilingual"},
-					EstimatedTokensPerSecond: &estDecode21,
-					QualityScore:             &quality93,
-					Availability:             api.LocalModelAvailability{Downloadable: true},
+					ID:            "qwen3-32b:Q4_K_M",
+					Name:          "Qwen3 32B",
+					Description:   "High-capacity local reasoning model.",
+					Quant:         "Q4_K_M",
+					Fit:           "tight",
+					State:         "absent",
+					Pool:          &poolID,
+					ContextTokens: 32768,
+					DownloadBytes: 19_800_000_000,
+					MemoryBytes:   22 * giB,
+					Availability:  api.LocalModelAvailability{Downloadable: true},
 				},
 			},
 			{
@@ -2194,6 +2120,7 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 		ObservedAt:    &now,
 		ViewerIsOwner: true,
 	}
+	enrichDemoMacLocalModels(&macModels)
 
 	linuxPoolID := "system_ram"
 	linuxModels := api.LocalModelsView{
@@ -3040,41 +2967,6 @@ func cloneBrowserStatus(st api.BrowserConnectionStatus) api.BrowserConnectionSta
 	if st.Pairing != nil {
 		p := *st.Pairing
 		out.Pairing = &p
-	}
-	return out
-}
-
-func cloneLocalModelsView(in api.LocalModelsView) api.LocalModelsView {
-	out := in
-	out.Pools = slices.Clone(in.Pools)
-	out.Models = make([]api.LocalModelView, len(in.Models))
-	for i, mv := range in.Models {
-		cp := mv
-		cp.UsedBy = slices.Clone(mv.UsedBy)
-		cp.Model.Capabilities = slices.Clone(mv.Model.Capabilities)
-		if mv.Model.Download != nil {
-			dl := *mv.Model.Download
-			cp.Model.Download = &dl
-		}
-		if mv.Model.Error != nil {
-			e := *mv.Model.Error
-			cp.Model.Error = &e
-		}
-		if mv.Model.Storage != nil {
-			st := *mv.Model.Storage
-			st.Files = slices.Clone(mv.Model.Storage.Files)
-			cp.Model.Storage = &st
-		}
-		out.Models[i] = cp
-	}
-	return out
-}
-
-func cloneModelSourceView(in api.ModelSourceView) api.ModelSourceView {
-	out := in
-	if in.Status != nil {
-		st := *in.Status
-		out.Status = &st
 	}
 	return out
 }
