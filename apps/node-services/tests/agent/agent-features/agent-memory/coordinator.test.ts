@@ -1011,10 +1011,10 @@ describe("Agent memory sized to the model's context window", () => {
         { thread_id: "thread", through: 19 },
       ]);
       // The window is the one of the model the stages run on.
-      expect(f.contextWindow).toHaveBeenCalledOnce();
-      expect(f.contextWindow.mock.calls[0]![0]).toEqual({
-        placement: extractions[0]!.placement,
-      });
+      const calls = f.contextWindow.mock.calls;
+      expect(calls).toHaveLength(1);
+      const target = { placement: extractions[0]!.placement };
+      expect(calls[0]![0]).toEqual({ ...target, workloadKind: "agent_memory" });
     } finally {
       await f.coordinator.close();
     }

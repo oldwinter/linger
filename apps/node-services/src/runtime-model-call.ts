@@ -38,11 +38,16 @@ import {
   modelCallPolicies,
   type ModelCallKind,
 } from "./model-tasks.js";
+import {
+  resolveWorkloadPlacement,
+  workloadKindForModelCall,
+} from "./runtime-model-call-workload.js";
 
 export {
   createTeamHubAnotherMePlacementSource,
   createTeamHubBackgroundOutcomeReporter,
   createTeamHubModelCallUsageReporter,
+  workloadKindForModelCall,
   type AnotherMePlacementSource,
   type BackgroundCallOutcome,
   type BackgroundFailureReason,
@@ -717,59 +722,6 @@ interface Entry {
   overridden?: boolean;
 }
 
-export function workloadKindForModelCall(
-  kind: ModelCallKind,
-  explicit?: SystemWorkloadKind,
-): SystemWorkloadKind | undefined {
-  if (explicit) return explicit;
-  switch (kind) {
-    case "wiki":
-      return "wiki";
-    case "memory":
-      return "memory";
-    case "profile":
-    case "insight":
-      return "profile_insight";
-    case "meeting_notes":
-    case "voice_ask":
-      return "voice";
-    case "approval":
-      return "approval";
-    case "agent_memory":
-      return undefined;
-  }
-}
-
-function applyWorkloadOverride(
-  placement: ModelPlacement,
-  kind: ModelCallKind | undefined,
-  target: ModelTarget,
-): { readonly placement: ModelPlacement; readonly overridden: boolean } {
-  if (target.placement) return { placement, overridden: false };
-  const workload =
-    target.workloadKind ?? (kind ? workloadKindForModelCall(kind) : undefined);
-  if (!workload) return { placement, overridden: false };
-  const override = placement.workloadOverrides?.[workload];
-  if (!override) return { placement, overridden: false };
-  const {
-    model: _baseModel,
-    reasoningEffort: _baseEffort,
-    ...rest
-  } = placement;
-  return {
-    overridden: true,
-    placement: {
-      ...rest,
-      computerId: override.computerId,
-      runtimeType: override.runtimeType,
-      ...(override.model ? { model: override.model } : {}),
-      ...(override.reasoningEffort
-        ? { reasoningEffort: override.reasoningEffort }
-        : {}),
-    },
-  };
-}
-
 function targetOf(request: ModelTarget): ModelTarget {
   return {
     ...(request.owner ? { owner: request.owner } : {}),
@@ -954,11 +906,16 @@ export function createRuntimeModelCall(
         });
         return undefined;
       }
-      const { placement, overridden } = applyWorkloadOverride(
+      const { placement, overridden } = await resolveWorkloadPlacement({
         basePlacement,
-        undefined,
+        kind: undefined,
         target,
-      );
+        allowPlacementOverride: target.workloadKind !== undefined,
+        requireExplicitWorkloadForLookup: true,
+        resolveOwnerPlacement: async (owner, s) =>
+          (await resolvePlacement(state, { owner }, s)).placement,
+        signal: lookupSignal,
+      });
       const { offline, model } = resolveTarget(
         options.gateway,
         placement,
@@ -1517,16 +1474,18 @@ async function invokeAttempt(
   const signal = entry.controller.signal;
   entry.placement = undefined;
   entry.overridden = undefined;
-  const { placement: basePlacement, key: resolvedKey } = await resolvePlacement(
-    state,
-    call.target,
-    signal,
-  );
-  const { placement, overridden: callOverridden } = applyWorkloadOverride(
-    basePlacement,
-    call.kind,
-    call.target,
-  );
+  const { placement: rawBasePlacement, key: resolvedKey } =
+    await resolvePlacement(state, call.target, signal);
+  const { placement, overridden: callOverridden } =
+    await resolveWorkloadPlacement({
+      basePlacement: rawBasePlacement,
+      kind: call.kind,
+      target: call.target,
+      allowPlacementOverride: !entry.chain,
+      resolveOwnerPlacement: async (owner, s) =>
+        (await resolvePlacement(state, { owner }, s)).placement,
+      signal,
+    });
   const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
   const preference = call.target.preferHeterogeneousFrom;
@@ -2181,13 +2140,18 @@ async function runModelChain<T>(
   };
   try {
     controller.signal.throwIfAborted();
-    const { placement: basePlacement, key: placementCacheKey } =
-      await resolvePlacement(state, targetOf(spec), controller.signal);
-    const { placement, overridden } = applyWorkloadOverride(
-      basePlacement,
-      spec.kind,
-      targetOf(spec),
-    );
+    const chainTarget = targetOf(spec);
+    const { placement: rawBasePlacement, key: placementCacheKey } =
+      await resolvePlacement(state, chainTarget, controller.signal);
+    const { placement, overridden } = await resolveWorkloadPlacement({
+      basePlacement: rawBasePlacement,
+      kind: spec.kind,
+      target: chainTarget,
+      allowPlacementOverride: true,
+      resolveOwnerPlacement: async (owner, s) =>
+        (await resolvePlacement(state, { owner }, s)).placement,
+      signal: controller.signal,
+    });
     const resolved = resolveTarget(
       state.options.gateway,
       placement,

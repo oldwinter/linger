@@ -91,6 +91,7 @@ func TestReadOnlySweepActionAllowlist(t *testing.T) {
 		"write_personal_profile",
 		"update_account_profile",
 		"generate_local_media",
+		"forget_memory",
 	}
 	for _, action := range denied {
 		if ReadOnlySweepAllowedAction(context.Background(), action) {

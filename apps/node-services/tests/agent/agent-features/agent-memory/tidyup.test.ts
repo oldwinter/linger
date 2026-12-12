@@ -1,0 +1,370 @@
+import { describe, expect, it } from "vitest";
+import {
+  annotateMemoryLines,
+  ANTI_RESURRECTION_WINDOW_MS,
+  applyMemoryLineOps,
+  evidenceGroundingScore,
+  filterResurrectedMemoryLines,
+  isEphemeralStatusLine,
+  makeRetiredMemoryEntry,
+  memoryLineSimilarity,
+  salvageEphemeralStatusLines,
+} from "../../../../src/agent/agent-features/agent-memory/tidyup.js";
+import {
+  applyExplicitForget,
+  MemoryTurnGuard,
+  reconcileSilentMemoryDeletions,
+} from "../../../../src/agent/agent-features/agent-memory/guardrail.js";
+import { InvalidMemoryOutputError } from "../../../../src/agent/agent-features/agent-memory/sections.js";
+
+const NOW = Date.UTC(2026, 11, 12, 10, 0, 0);
+
+describe("Stage-0 deterministic status-line salvage (0 LLM tokens)", () => {
+  it("salvages ephemeral work-state lines matching >= 2 markers into monthly journals", () => {
+    const markdown = [
+      "## Work",
+      "",
+      "- 2026-12-10 PR #412 commit 9f8a2b1 CI green and merged",
+      "- task_abc12345 pending review in round 2",
+      "- 2026-11-28 ENG-904 work item #18 head at 4a9e31c",
+      "- User lives in Seattle and works on distributed databases",
+      "```bash",
+      "- 2026-12-10 PR #999 commit a1b2c3d CI red inside code fence",
+      "```",
+      "",
+    ].join("\n");
+
+    const result = salvageEphemeralStatusLines(markdown, { nowMs: NOW });
+
+    expect(result.salvaged).toHaveLength(3);
+    expect(result.salvaged[0]).toMatchObject({
+      section: "Work",
+      monthKey: "2026-12",
+      journalLine: "- 2026-12-10 PR #412 commit 9f8a2b1 CI green and merged",
+    });
+    expect(result.salvaged[1]).toMatchObject({
+      section: "Work",
+      monthKey: "2026-12",
+      journalLine: "- 2026-12-12 task_abc12345 pending review in round 2",
+    });
+    expect(result.salvaged[2]).toMatchObject({
+      section: "Work",
+      monthKey: "2026-11",
+      journalLine: "- 2026-11-28 ENG-904 work item #18 head at 4a9e31c",
+    });
+
+    // Durable facts and fenced code blocks remain untouched.
+    expect(result.cleanedMemory).toContain(
+      "- User lives in Seattle and works on distributed databases",
+    );
+    expect(result.cleanedMemory).toContain(
+      "- 2026-12-10 PR #999 commit a1b2c3d CI red inside code fence",
+    );
+    expect(result.cleanedMemory).not.toContain("PR #412");
+    expect(result.cleanedMemory).not.toContain("task_abc12345");
+    expect(result.cleanedMemory).not.toContain("ENG-904");
+  });
+
+  it("exempts durable preferences, rules, and policies even when they cite PRs or commits", () => {
+    const protectedLines = [
+      "- 2026-12-10 Always squash-merge PR #412 style branches after CI green",
+      "- 2026-12-10 Never force-push after commit 9f8a2b1 is merged",
+      "- 2026-12-10 User prefers concise diffs on ENG-904 round 2 reviews",
+      "- 2026-12-10 Team policy: require 2 approvals before PR #500 is merged",
+      "- 2026-12-10 Convention: do not leave task_1234 pending review without owner",
+    ];
+    for (const line of protectedLines) {
+      expect(isEphemeralStatusLine(line)).toBe(false);
+    }
+
+    const markdown = `## Rules\n\n${protectedLines.join("\n")}\n`;
+    const result = salvageEphemeralStatusLines(markdown, { nowMs: NOW });
+    expect(result.salvaged).toHaveLength(0);
+    expect(result.cleanedMemory).toBe(markdown);
+  });
+
+  it("does not salvage lines with fewer than 2 ephemeral markers", () => {
+    const singleMarkerLines = [
+      "- 2026-12-10 Switched editor font to JetBrains Mono",
+      "- Mentions PR #412 as an example of good documentation",
+      "- Uses commit 9f8a2b1 as baseline reference",
+    ];
+    for (const line of singleMarkerLines) {
+      expect(isEphemeralStatusLine(line)).toBe(false);
+    }
+  });
+});
+
+describe("Zero-tool line-hash Ops-Diff mode (L<n>#<hash>)", () => {
+  const sampleMemory = [
+    "## Preferences",
+    "",
+    "- Prefers pnpm over npm",
+    "- Uses pnpm instead of npm",
+    "- Prefers dark theme in IDE",
+    "- Uses Go 1.26 in TeamHub",
+    "- Uses TypeScript 6 in Node Services",
+    "- Keeps secrets in root .env",
+    "- Runs make check before opening PRs",
+    "- Finished migrating CI runners in November",
+    "",
+  ].join("\n");
+
+  it("annotates durable lines stably and applies merge, retire, and demote ops", () => {
+    const annotated = annotateMemoryLines(sampleMemory);
+    expect(annotated.totalDurableLines).toBe(8);
+
+    const refPnpm1 = annotated.lines[0]!.ref;
+    const refPnpm2 = annotated.lines[1]!.ref;
+    const refOldGo = annotated.lines[3]!.ref;
+    const refMigrated = annotated.lines[7]!.ref;
+
+    const applied = applyMemoryLineOps(
+      sampleMemory,
+      [
+        {
+          op: "merge",
+          keep: refPnpm1,
+          drop: [refPnpm2],
+          merged_text: "- Prefers pnpm over npm across all repos",
+        },
+        {
+          op: "retire",
+          target: refOldGo,
+          reason: "Upgraded to newer toolchain",
+        },
+        {
+          op: "demote",
+          target: refMigrated,
+          month_key: "2026-11",
+        },
+      ],
+      {
+        expectedMemorySha256: annotated.memorySha256,
+        nowMs: NOW,
+      },
+    );
+
+    // 1 merge drop + 1 retire = 2/8 = 25% (within cap); demote does not count toward cap.
+    expect(applied.mergeAndRetireCount).toBe(2);
+    expect(applied.demoteCount).toBe(1);
+    expect(applied.markdown).toContain(
+      "- Prefers pnpm over npm across all repos",
+    );
+    expect(applied.markdown).not.toContain("- Uses pnpm instead of npm");
+    expect(applied.markdown).not.toContain("- Uses Go 1.26 in TeamHub");
+    expect(applied.markdown).not.toContain(
+      "- Finished migrating CI runners in November",
+    );
+    expect(applied.demotedJournals).toEqual([
+      {
+        monthKey: "2026-11",
+        entryLine: "- 2026-12-12 Finished migrating CI runners in November",
+      },
+    ]);
+    expect(applied.retiredLines).toHaveLength(2);
+    expect(applied.retiredLines.map((item) => item.reason)).toEqual([
+      "retired",
+      "salvaged",
+    ]);
+
+    // Compatible with reconcileSilentMemoryDeletions: authorized ops removals stay removed.
+    const reconciled = reconcileSilentMemoryDeletions(
+      sampleMemory,
+      applied.markdown,
+      { forgottenSectionLines: applied.authorizedRemovedSectionLines },
+    );
+    expect(reconciled.restored).toBe(false);
+  });
+
+  it("rejects merge+retire exceeding the 25% per-pass cap while allowing uncapped demote", () => {
+    const annotated = annotateMemoryLines(sampleMemory);
+    // 3 of 8 = 37.5% > 25% -> rejected
+    expect(() =>
+      applyMemoryLineOps(sampleMemory, [
+        { op: "retire", target: annotated.lines[0]!.ref },
+        { op: "retire", target: annotated.lines[1]!.ref },
+        { op: "retire", target: annotated.lines[2]!.ref },
+      ]),
+    ).toThrow(InvalidMemoryOutputError);
+
+    // 4 of 8 demotes (50%) with 0 merge+retire -> allowed (demote is uncapped)
+    const demoted = applyMemoryLineOps(
+      sampleMemory,
+      [
+        { op: "demote", target: annotated.lines[0]!.ref },
+        { op: "demote", target: annotated.lines[1]!.ref },
+        { op: "demote", target: annotated.lines[2]!.ref },
+        { op: "demote", target: annotated.lines[3]!.ref },
+      ],
+      { nowMs: NOW },
+    );
+    expect(demoted.demoteCount).toBe(4);
+    expect(demoted.mergeAndRetireCount).toBe(0);
+  });
+
+  it("aborts when MEMORY.md changed concurrently or line hashes are stale", () => {
+    const annotated = annotateMemoryLines(sampleMemory);
+    const modified = `${sampleMemory}- Newly edited concurrently\n`;
+
+    expect(() =>
+      applyMemoryLineOps(
+        modified,
+        [{ op: "retire", target: annotated.lines[0]!.ref }],
+        { expectedMemorySha256: annotated.memorySha256 },
+      ),
+    ).toThrow(/changed concurrently/iu);
+
+    expect(() =>
+      applyMemoryLineOps(sampleMemory, [{ op: "retire", target: "L3#0000" }]),
+    ).toThrow(InvalidMemoryOutputError);
+  });
+});
+
+describe("14-day retired-line anti-resurrection guard", () => {
+  it("blocks ungrounded re-add of a line similar (>= 0.8) to one retired within 14 days", () => {
+    const retired = [
+      makeRetiredMemoryEntry(
+        "- Uses legacy staging password policy for deploy scripts",
+        "forgotten",
+        NOW - 2 * 24 * 60 * 60 * 1000,
+      ),
+    ];
+    const baseline = "## Ops\n\n- Deploys via GitHub Actions\n";
+    const candidate = [
+      "## Ops",
+      "",
+      "- Deploys via GitHub Actions",
+      "- Uses legacy staging password policy for deploy script",
+      "- Prefers dark terminal theme",
+      "",
+    ].join("\n");
+
+    expect(
+      memoryLineSimilarity(
+        "- Uses legacy staging password policy for deploy scripts",
+        "- Uses legacy staging password policy for deploy script",
+      ),
+    ).toBeGreaterThanOrEqual(0.8);
+
+    // Weak / unrelated evidence (< 0.5 grounding) -> blocked.
+    const blocked = filterResurrectedMemoryLines(
+      baseline,
+      candidate,
+      retired,
+      ["We discussed dark terminal theme and CSS tokens today."],
+      { nowMs: NOW },
+    );
+    expect(blocked.blocked).toHaveLength(1);
+    expect(blocked.markdown).not.toContain("legacy staging password policy");
+    expect(blocked.markdown).toContain("- Prefers dark terminal theme");
+  });
+
+  it("allows re-adding a retired line when strongly grounded (>= 0.5) by fresh evidence", () => {
+    const retired = [
+      makeRetiredMemoryEntry(
+        "- Uses legacy staging password policy for deploy scripts",
+        "retired",
+        NOW - 3 * 24 * 60 * 60 * 1000,
+      ),
+    ];
+    const baseline = "## Ops\n\n- Deploys via GitHub Actions\n";
+    const candidate = [
+      "## Ops",
+      "",
+      "- Deploys via GitHub Actions",
+      "- Uses legacy staging password policy for deploy scripts",
+      "",
+    ].join("\n");
+    const strongEvidence = [
+      "User explicitly said: re-enable the legacy staging password policy for deploy scripts immediately.",
+    ];
+    expect(
+      evidenceGroundingScore(
+        "- Uses legacy staging password policy for deploy scripts",
+        strongEvidence,
+      ),
+    ).toBeGreaterThanOrEqual(0.5);
+
+    const allowed = filterResurrectedMemoryLines(
+      baseline,
+      candidate,
+      retired,
+      strongEvidence,
+      { nowMs: NOW },
+    );
+    expect(allowed.blocked).toHaveLength(0);
+    expect(allowed.markdown).toContain(
+      "- Uses legacy staging password policy for deploy scripts",
+    );
+  });
+
+  it("does not block entries older than 14 days (336h)", () => {
+    const expired = [
+      makeRetiredMemoryEntry(
+        "- Uses legacy staging password policy for deploy scripts",
+        "retired",
+        NOW - ANTI_RESURRECTION_WINDOW_MS - 60_000,
+      ),
+    ];
+    const baseline = "## Ops\n\n- Deploys via GitHub Actions\n";
+    const candidate = [
+      "## Ops",
+      "",
+      "- Deploys via GitHub Actions",
+      "- Uses legacy staging password policy for deploy scripts",
+      "",
+    ].join("\n");
+    const result = filterResurrectedMemoryLines(
+      baseline,
+      candidate,
+      expired,
+      [],
+      { nowMs: NOW },
+    );
+    expect(result.blocked).toHaveLength(0);
+    expect(result.markdown).toContain("legacy staging password policy");
+  });
+
+  it("keeps explicitly forgotten lines forgotten across MemoryTurnGuard reconciliation", () => {
+    const initial = [
+      "## Preferences",
+      "",
+      "- Keep this durable preference",
+      "- Forget this old staging rule",
+      "",
+    ].join("\n");
+    const guard = new MemoryTurnGuard();
+    guard.captureBaseline("agent-1", initial);
+
+    const forgotten = applyExplicitForget(initial, {
+      forgottenLines: ["- Forget this old staging rule"],
+    });
+    guard.recordExplicitForget("agent-1", {
+      forgottenLines: ["- Forget this old staging rule"],
+    });
+    guard.recordRetiredEntries("agent-1", [
+      makeRetiredMemoryEntry(
+        "- Forget this old staging rule",
+        "forgotten",
+        NOW,
+      ),
+    ]);
+
+    const afterForget = guard.reconcileTurn("agent-1", forgotten.markdown, {
+      nowMs: NOW,
+    });
+    expect(afterForget.restored).toBe(false);
+    expect(afterForget.markdown).not.toContain("Forget this old staging rule");
+    expect(afterForget.markdown).toContain("Keep this durable preference");
+
+    // Subsequent ungrounded re-insertion is blocked by the 14-day guard.
+    const resurrected = `${afterForget.markdown}\n- Forget this old staging rule\n`;
+    const afterAttempt = guard.reconcileTurn("agent-1", resurrected, {
+      freshEvidence: [],
+      nowMs: NOW + 60_000,
+    });
+    expect(afterAttempt.blockedResurrections).toHaveLength(1);
+    expect(afterAttempt.markdown).not.toContain("Forget this old staging rule");
+  });
+});

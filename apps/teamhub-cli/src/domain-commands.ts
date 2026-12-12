@@ -37,6 +37,7 @@ import { privacyCommandDefinitions } from "./privacy-commands.js";
 import { modelsCommandDefinitions } from "./models-commands.js";
 import { systemCommandDefinitions } from "./system-commands.js";
 import { juryCommandDefinitions } from "./jury-commands.js";
+import { memoryCommandDefinitions } from "./memory-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -68,6 +69,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...modelsCommandDefinitions,
   ...systemCommandDefinitions,
   ...juryCommandDefinitions,
+  ...memoryCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

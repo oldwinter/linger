@@ -16,18 +16,23 @@ import type { AgentLogger } from "../../observability/agent-log.js";
 import { ModelCallError, type ModelCall } from "../../../runtime-model-call.js";
 import type { MemoryClient } from "./client.js";
 import { memoryInstructions, memoryOutputSchema } from "./prompts.js";
-import {
-  applyMemoryEdits,
-  extractExplicitForgetsFromEdits,
-  InvalidMemoryOutputError,
-  memorySectionHeadings,
-} from "./sections.js";
-import {
-  nextFenceState,
-  reconcileSilentMemoryDeletions,
-  type MemoryTurnGuard,
-  type SilentDeleteReconcileResult,
+import { InvalidMemoryOutputError, memorySectionHeadings } from "./sections.js";
+import type {
+  MemoryTurnGuard,
+  SilentDeleteReconcileResult,
 } from "./guardrail.js";
+import {
+  abortStaleConsolidateCheckpoint,
+  buildConsolidateBaseShell,
+  buildConsolidateCommitExtras,
+  parseConsolidatePromptMetadata,
+  runStage0Salvage,
+  verifyConsolidateCandidate,
+} from "./coordinator-tidyup.js";
+import type {
+  ApplyMemoryLineOpsResult,
+  BlockedResurrection,
+} from "./tidyup.js";
 import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 
@@ -231,70 +236,6 @@ function clipJsonStringToBytes(value: string, maxJsonBytes: number): string {
     candidate = clipStringToBytes(value, bound);
   }
   return candidate;
-}
-
-const MEMORY_SECTION_HEADING = /^## +(.*\S)\s*$/u;
-const MEMORY_OMITTED_MARKER =
-  "[earlier memory sections omitted to fit context budget]\n\n";
-
-/**
- * Trims markdown memory to fit within `maxJsonBytes` (as a JSON string),
- * preserving the most recent `## ` sections when possible.
- */
-function clipMemoryToJsonBytes(memory: string, maxJsonBytes: number): string {
-  if (maxJsonBytes <= 2) return "";
-  if (bytes(JSON.stringify(memory)) <= maxJsonBytes) return memory;
-  const sections: string[][] = [];
-  let fence: string | undefined;
-  for (const line of memory.split("\n")) {
-    const state = nextFenceState(line, fence);
-    fence = state.fence;
-    const isHeading =
-      !state.fence && !state.isFenceLine && MEMORY_SECTION_HEADING.test(line);
-    if (isHeading) sections.push([line]);
-    else if (sections.length > 0) sections.at(-1)!.push(line);
-  }
-  if (sections.length > 1) {
-    const kept: string[] = [];
-    for (let i = sections.length - 1; i >= 0; i -= 1) {
-      const candidate =
-        MEMORY_OMITTED_MARKER + [sections[i]!.join("\n"), ...kept].join("\n");
-      if (bytes(JSON.stringify(candidate)) > maxJsonBytes) break;
-      kept.unshift(sections[i]!.join("\n"));
-    }
-    if (kept.length > 0) {
-      return MEMORY_OMITTED_MARKER + kept.join("\n");
-    }
-  }
-  return clipJsonStringToBytes(memory, maxJsonBytes);
-}
-
-interface PreviousMemory {
-  summary: string;
-  memory: string;
-}
-
-/**
- * Trims `previous.summary` and `previous.memory` so `JSON.stringify(result)`
- * fits within `maxBytes`.
- */
-function fitPreviousMemory(
-  previous: PreviousMemory,
-  maxBytes: number,
-): PreviousMemory {
-  if (bytes(JSON.stringify(previous)) <= maxBytes) return previous;
-  const emptyShell = bytes(JSON.stringify({ summary: "", memory: "" }));
-  if (maxBytes <= emptyShell) return { summary: "", memory: "" };
-  const contentBudget = maxBytes - emptyShell;
-  const summaryBudget = Math.min(
-    bytes(JSON.stringify(previous.summary)),
-    Math.max(2, Math.floor(contentBudget / 4) + 2),
-  );
-  const summary = clipJsonStringToBytes(previous.summary, summaryBudget);
-  const usedBySummary = bytes(JSON.stringify(summary)) - 2;
-  const memoryJsonBudget = Math.max(2, contentBudget - usedBySummary + 2);
-  const memory = clipMemoryToJsonBytes(previous.memory, memoryJsonBudget);
-  return { summary, memory };
 }
 
 /**
@@ -737,7 +678,7 @@ export class AgentMemoryCoordinator {
     const budgetOf = async (): Promise<MemoryBudget> => {
       resolvedWindow ??= {
         value: await this.options.modelCall.contextWindow?.(
-          { placement },
+          { placement, workloadKind: "agent_memory" },
           signal,
         ),
       };
@@ -1000,6 +941,20 @@ export class AgentMemoryCoordinator {
             relaxAdaptiveCap();
             return settled;
           }
+          // Stage-0 deterministic status-line salvage (0 LLM tokens): strip
+          // ephemeral work-state lines to monthly journals before building the
+          // consolidation prompt so the LLM sees a leaner MEMORY.md.
+          document = await runStage0Salvage({
+            agentId,
+            document,
+            memory,
+            nowMs: this.#now(),
+            signal,
+            logger: this.options.logger,
+            ...(this.options.memoryTurnGuard
+              ? { memoryTurnGuard: this.options.memoryTurnGuard }
+              : {}),
+          });
           const currentBudget = await budgetOf();
           const memoryLimit = consolidationMemoryLimit(
             currentBudget.memory,
@@ -1009,42 +964,16 @@ export class AgentMemoryCoordinator {
           const consolidateOverhead =
             bytes(memoryInstructions("consolidate")) +
             bytes(JSON.stringify(memoryOutputSchema("consolidate")));
-          const available = Math.max(
-            0,
-            currentBudget.input - consolidateOverhead,
-          );
-          const shellWithoutPrev = bytes(
-            JSON.stringify({
-              previous: { summary: "", memory: "" },
-              memory_sections: memorySections,
-              extractions: [],
-              max_memory_bytes: memoryLimit,
-            }),
-          );
-          const emptyPrevBytes = bytes(
-            JSON.stringify({ summary: "", memory: "" }),
-          );
-          const previousBudget = Math.max(
-            emptyPrevBytes,
-            Math.floor(
-              (Math.max(0, available - shellWithoutPrev + emptyPrevBytes) * 2) /
-                3,
-            ),
-          );
-          const previousMemory = fitPreviousMemory(
-            { summary: document.summary, memory: document.memory },
-            previousBudget,
-          );
-          let size =
-            consolidateOverhead +
-            bytes(
-              JSON.stringify({
-                previous: previousMemory,
-                memory_sections: memorySections,
-                extractions: [],
-                max_memory_bytes: memoryLimit,
-              }),
-            );
+          const { shell: baseConsolidateShell, size: initialSize } =
+            buildConsolidateBaseShell<ConsolidateExtraction>({
+              document,
+              memorySections,
+              memoryLimit,
+              consolidateOverhead,
+              inputBudget: currentBudget.input,
+              clipJsonStringToBytes,
+            });
+          let size = initialSize;
           // Sessions least recently extracted go first. Those that do not fit
           // wait for the next consolidation of this pass. A consolidation
           // always takes at least one session; when a sole extraction exceeds
@@ -1099,10 +1028,8 @@ export class AgentMemoryCoordinator {
             if (clipped) break;
           }
           const prompt = JSON.stringify({
-            previous: previousMemory,
-            memory_sections: memorySections,
+            ...baseConsolidateShell,
             extractions,
-            max_memory_bytes: memoryLimit,
           });
           document = await memory.commit(
             agentId,
@@ -1125,9 +1052,31 @@ export class AgentMemoryCoordinator {
         let output: Record<string, unknown>;
         let consolidated: string;
         let guardedResult: SilentDeleteReconcileResult | undefined;
+        let opsResult: ApplyMemoryLineOpsResult | undefined;
+        let blockedResurrections: readonly BlockedResurrection[];
+        let explicitForgetLines: readonly string[];
         const { stage } = pending;
         const currentBudget = await budgetOf();
         const previous = document.memory;
+        const parsedConsolidatePrompt =
+          stage === "consolidate"
+            ? parseConsolidatePromptMetadata(pending.prompt)
+            : undefined;
+        if (stage === "consolidate") {
+          const abortedDoc = await abortStaleConsolidateCheckpoint({
+            agentId,
+            document,
+            promptMeta: parsedConsolidatePrompt,
+            memory,
+            signal,
+            logger: this.options.logger,
+          });
+          if (abortedDoc) {
+            document = abortedDoc;
+            rebuildStage = "consolidate";
+            break;
+          }
+        }
         const memoryLimit =
           stage === "consolidate"
             ? consolidationMemoryLimit(currentBudget.memory, previous)
@@ -1214,36 +1163,36 @@ export class AgentMemoryCoordinator {
             `Memory ${pending.stage} produced no valid output in ${MAX_STAGE_ATTEMPTS} attempts`,
           );
         }
-        // Throws what the output schema cannot express; a consolidation
-        // returns the memory its edits produce after restoring any lines
-        // silently removed without an explicit `forget` edit.
         const checked = (
           candidate: Record<string, unknown>,
-        ): { markdown: string; guarded?: SilentDeleteReconcileResult } => {
+        ): {
+          markdown: string;
+          guarded?: SilentDeleteReconcileResult;
+          ops?: ApplyMemoryLineOpsResult;
+          blocked?: readonly BlockedResurrection[];
+          forgottenLines?: readonly string[];
+        } => {
           if (stage === "extract") {
             outputText(candidate, "session_summary", 32_000);
             outputText(candidate, "raw_memory", 32_000);
             return { markdown: "" };
           }
           outputText(candidate, "summary", 8_000);
-          const edited = applyMemoryEdits(previous, candidate.edits);
-          const explicitForgets = extractExplicitForgetsFromEdits(
-            candidate.edits,
-          );
-          const guarded = reconcileSilentMemoryDeletions(
+          return verifyConsolidateCandidate({
             previous,
-            edited,
-            explicitForgets,
-          );
-          if (bytes(guarded.markdown) > memoryLimit)
-            throw new InvalidMemoryOutputError("Memory exceeds its limit");
-          return { markdown: guarded.markdown, guarded };
+            candidate,
+            promptMeta: parsedConsolidatePrompt,
+            retiredEntries: document.retired_entries,
+            memoryLimit,
+            nowMs: this.#now(),
+          });
         };
         try {
           ({ output } = await this.options.modelCall.call({
             kind: "agent_memory",
             key: `agent-memory:${agentId}:${stage}`,
             placement,
+            workloadKind: "agent_memory",
             instructions,
             input: sendInput,
             schemaName: `memory_${stage}`,
@@ -1266,6 +1215,9 @@ export class AgentMemoryCoordinator {
           const verified = checked(output);
           consolidated = verified.markdown;
           guardedResult = verified.guarded;
+          opsResult = verified.ops;
+          blockedResurrections = verified.blocked ?? [];
+          explicitForgetLines = verified.forgottenLines ?? [];
         } catch (error) {
           if (
             error instanceof ModelCallError &&
@@ -1505,6 +1457,19 @@ export class AgentMemoryCoordinator {
             },
           );
         }
+        if (blockedResurrections.length > 0) {
+          this.options.logger.log(
+            "info",
+            "agent_memory.anti_resurrection_blocked",
+            { agentId, blockedCount: blockedResurrections.length },
+          );
+        }
+        const commitExtras = buildConsolidateCommitExtras({
+          existingRetired: document.retired_entries,
+          opsResult,
+          explicitForgetLines,
+          nowMs: this.#now(),
+        });
         document = await memory.commit(
           agentId,
           {
@@ -1512,10 +1477,17 @@ export class AgentMemoryCoordinator {
             sessions,
             summary: outputText(output, "summary", 8_000),
             memory: consolidated,
+            ...commitExtras,
           },
           signal,
         );
         this.options.memoryTurnGuard?.captureBaseline(agentId, document.memory);
+        if (document.retired_entries) {
+          this.options.memoryTurnGuard?.captureRetiredEntries(
+            agentId,
+            document.retired_entries,
+          );
+        }
       }
     }
   }

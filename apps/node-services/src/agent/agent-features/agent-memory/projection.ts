@@ -1,12 +1,17 @@
 import type { RuntimeViewMapping } from "../../executor/workspace.js";
 import type { MemoryClient } from "./client.js";
+import type { RetiredMemoryEntry } from "./tidyup.js";
 
 export interface AgentMemoryProjection {
   /** Both are absent before the first publication. */
   prepare(
     agentId: string,
     signal: AbortSignal,
-  ): Promise<{ mapping?: RuntimeViewMapping; summary?: string }>;
+  ): Promise<{
+    mapping?: RuntimeViewMapping;
+    summary?: string;
+    retiredEntries?: readonly RetiredMemoryEntry[];
+  }>;
 }
 
 export function createMemoryProjection(
@@ -17,9 +22,10 @@ export function createMemoryProjection(
       const document = await client.read(agentId, signal);
       const journals = document.journals ?? {};
       const journalEntries = Object.entries(journals);
+      const retiredEntries = document.retired_entries;
       // Before the first publication or work journal there is nothing to read or describe.
       if (!document.summary && !document.memory && journalEntries.length === 0)
-        return {};
+        return retiredEntries?.length ? { retiredEntries } : {};
       const files: Record<string, string> = {
         "summary.md": document.summary,
         "MEMORY.md": document.memory,
@@ -43,6 +49,7 @@ export function createMemoryProjection(
           access: "read_only",
         },
         ...(document.summary ? { summary: document.summary } : {}),
+        ...(retiredEntries?.length ? { retiredEntries } : {}),
       };
     },
   };

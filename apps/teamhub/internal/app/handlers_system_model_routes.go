@@ -62,3 +62,33 @@ func (a *App) putSystemModelRoute(c *gin.Context) {
 		c.JSON(http.StatusOK, result)
 	}
 }
+
+func (a *App) applySystemModelRoutePreset(c *gin.Context) {
+	var request httpapi.ApplySystemModelRoutePresetRequest
+	if err := decodeStrictJSON(
+		http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10),
+		&request,
+		"request body must contain one JSON object",
+	); err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "System model route preset request is invalid")
+		return
+	}
+	result, err := a.agents.ApplySystemModelRoutePreset(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("tenantId"),
+		request,
+	)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		a.writeError(c, http.StatusNotFound, "TENANT_NOT_FOUND", "Space was not found")
+	case errors.Is(err, agentregistry.ErrInvalidSystemModelRoute):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "System model route preset configuration is invalid")
+	case errors.Is(err, agentregistry.ErrSystemModelRouteComputerNotFound):
+		a.writeError(c, http.StatusNotFound, "COMPUTER_NOT_FOUND", "Local Computer was not found")
+	case err != nil:
+		a.internalError(c, "apply system model route preset", err)
+	default:
+		c.JSON(http.StatusOK, result)
+	}
+}

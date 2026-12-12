@@ -51,6 +51,8 @@ paths:
     $ref: "../paths/agent-cli-capabilities.yaml#/knowledgeSearch"
   /api/agent/v1/knowledge/read:
     $ref: "../paths/agent-cli-capabilities.yaml#/knowledgeRead"
+  /api/agent/v1/memory/forget:
+    $ref: "../paths/agent-memory-forget.yaml#/forget"
   /api/agent/v1/personal-profile/query:
     $ref: "../paths/agent-personal-profile.yaml#/personalProfileQuery"
   /api/agent/v1/personal-profile/builds:
