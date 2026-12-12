@@ -545,6 +545,7 @@ function ModelControlRow({
  */
 export function MultimodalBudgetSection({
   actionError,
+  hideSummaryBar = false,
   liveStatus,
   offline = false,
   onManageAction,
@@ -553,6 +554,8 @@ export function MultimodalBudgetSection({
   view,
 }: {
   actionError?: string | null;
+  /** Hide the top memory bar when `HardwareBudgetBar` already renders it above. */
+  hideSummaryBar?: boolean;
   liveStatus?: LocalMultimodalStatusView | null;
   offline?: boolean;
   onManageAction?: (request: LocalMultimodalActionRequest) => void;
@@ -689,91 +692,104 @@ export function MultimodalBudgetSection({
         </div>
       ) : null}
 
-      <div className="relative mt-3">
-        <div
-          aria-label={t(m.multimodalBudgetBarAria, {
-            active: activeText,
-            ceiling: ceilingText,
-            total: totalText,
-          })}
-          className="relative flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
-          role="img"
-        >
-          {budget.hostReservePercent > 0 ? (
-            <span
-              className="pointer-events-none absolute inset-y-0 right-0 bg-muted-foreground/20"
-              style={{ width: `${budget.hostReservePercent}%` }}
-              title={t(m.multimodalLegendReserve, { size: reserveText })}
-            />
-          ) : null}
-          {budget.pinnedPercent > 0 ? (
-            <span
-              className="relative z-10 h-full shrink-0 border-r border-card bg-lichen-500"
-              style={{ width: `${budget.pinnedPercent}%` }}
-              title={t(m.multimodalLegendPinned, { size: pinnedText })}
-            />
-          ) : null}
-          {budget.llmPercent > 0 ? (
-            <span
-              className={cn(
-                "relative z-10 h-full shrink-0 border-r border-card",
-                budget.overSafeCeiling ? "bg-app-warning" : "bg-rain-500",
-              )}
-              style={{ width: `${budget.llmPercent}%` }}
-              title={t(m.multimodalLegendLlm, { size: llmText })}
-            />
-          ) : null}
-          {budget.multimodalPercent > 0 ? (
-            <span
-              className="relative z-10 h-full shrink-0 border-r border-card bg-primary"
-              style={{ width: `${budget.multimodalPercent}%` }}
-              title={t(m.multimodalLegendActiveBurst, {
-                size: activeBurstText,
+      {hideSummaryBar ? null : (
+        <>
+          <div className="relative mt-3">
+            <div
+              aria-label={t(m.multimodalBudgetBarAria, {
+                active: activeText,
+                ceiling: ceilingText,
+                total: totalText,
               })}
+              className="relative flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
+              role="img"
+            >
+              {budget.hostReservePercent > 0 ? (
+                <span
+                  className="pointer-events-none absolute inset-y-0 right-0 bg-muted-foreground/20"
+                  style={{ width: `${budget.hostReservePercent}%` }}
+                  title={t(m.multimodalLegendReserve, { size: reserveText })}
+                />
+              ) : null}
+              {budget.pinnedPercent > 0 ? (
+                <span
+                  className="relative z-10 h-full shrink-0 border-r border-card bg-lichen-500"
+                  style={{ width: `${budget.pinnedPercent}%` }}
+                  title={t(m.multimodalLegendPinned, { size: pinnedText })}
+                />
+              ) : null}
+              {budget.llmPercent > 0 ? (
+                <span
+                  className={cn(
+                    "relative z-10 h-full shrink-0 border-r border-card",
+                    budget.overSafeCeiling ? "bg-app-warning" : "bg-rain-500",
+                  )}
+                  style={{ width: `${budget.llmPercent}%` }}
+                  title={t(m.multimodalLegendLlm, { size: llmText })}
+                />
+              ) : null}
+              {budget.multimodalPercent > 0 ? (
+                <span
+                  className="relative z-10 h-full shrink-0 border-r border-card bg-primary"
+                  style={{ width: `${budget.multimodalPercent}%` }}
+                  title={t(m.multimodalLegendActiveBurst, {
+                    size: activeBurstText,
+                  })}
+                />
+              ) : null}
+            </div>
+            <span
+              aria-hidden
+              className="pointer-events-none absolute -top-0.5 z-20 h-3.5 w-0.5 -translate-x-1/2 rounded-full bg-app-danger"
+              style={{ left: `${budget.safeCeilingPercent}%` }}
+              title={t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
             />
-          ) : null}
-        </div>
-        <span
-          aria-hidden
-          className="pointer-events-none absolute -top-0.5 z-20 h-3.5 w-0.5 -translate-x-1/2 rounded-full bg-app-danger"
-          style={{ left: `${budget.safeCeilingPercent}%` }}
-          title={t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
-        />
-      </div>
+          </div>
 
-      <div className="mt-2 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] tabular-nums text-muted-foreground">
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden className="size-1.5 rounded-full bg-lichen-500" />
-          {t(m.multimodalLegendPinned, { size: pinnedText })}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span
-            aria-hidden
-            className={cn(
-              "size-1.5 rounded-full",
-              budget.overSafeCeiling ? "bg-app-warning" : "bg-rain-500",
-            )}
-          />
-          {t(m.multimodalLegendLlm, { size: llmText })}
-        </span>
-        {budget.activeMultimodalBytes > 0 ? (
-          <span className="inline-flex items-center gap-1.5">
-            <span aria-hidden className="size-1.5 rounded-full bg-primary" />
-            {t(m.multimodalLegendActiveBurst, { size: activeBurstText })}
-          </span>
-        ) : null}
-        <span className="inline-flex items-center gap-1.5">
-          <span aria-hidden className="size-1.5 rounded-full bg-app-danger" />
-          {t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span
-            aria-hidden
-            className="size-1.5 rounded-full bg-muted-foreground/30"
-          />
-          {t(m.multimodalLegendReserve, { size: reserveText })}
-        </span>
-      </div>
+          <div className="mt-2 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] tabular-nums text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                aria-hidden
+                className="size-1.5 rounded-full bg-lichen-500"
+              />
+              {t(m.multimodalLegendPinned, { size: pinnedText })}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                aria-hidden
+                className={cn(
+                  "size-1.5 rounded-full",
+                  budget.overSafeCeiling ? "bg-app-warning" : "bg-rain-500",
+                )}
+              />
+              {t(m.multimodalLegendLlm, { size: llmText })}
+            </span>
+            {budget.activeMultimodalBytes > 0 ? (
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className="size-1.5 rounded-full bg-primary"
+                />
+                {t(m.multimodalLegendActiveBurst, { size: activeBurstText })}
+              </span>
+            ) : null}
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                aria-hidden
+                className="size-1.5 rounded-full bg-app-danger"
+              />
+              {t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                aria-hidden
+                className="size-1.5 rounded-full bg-muted-foreground/30"
+              />
+              {t(m.multimodalLegendReserve, { size: reserveText })}
+            </span>
+          </div>
+        </>
+      )}
 
       <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2">
         <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">

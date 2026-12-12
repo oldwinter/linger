@@ -1,5 +1,6 @@
 import {
   ArrowDown01Icon,
+  BotIcon,
   Download01Icon,
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
@@ -18,6 +19,7 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { downloadSourceMessage } from "./download-source-label";
 import {
   type AssignableLocalModelAgent,
   usedByAgentNames,
@@ -28,6 +30,7 @@ import {
   ModelFacts,
   modelIssue,
   type ModelIssue,
+  type VariantRowControls,
 } from "./local-model-details";
 import { localModelsMessages as m } from "./local-models.messages";
 import type {
@@ -38,15 +41,23 @@ import type {
 import { useSteadyModelDownload } from "./steady-download";
 import {
   blockedReason,
+  computeDownloadEtaSeconds,
   downloadPercent,
   downloadStopped,
+  formatDownloadTransferSpeed,
+  formatGigabytes,
+  formatRemainingTime,
+  isModelOnComputer,
   isStandbyNoRoomModel,
+  joinList,
   modelBaseName,
+  quantFidelityMeta,
   type BlockedReason,
   type ModelEntry,
   type ModelRecommendation,
   type ModelStatus,
 } from "./local-models-rules";
+import { CapabilityMatrix } from "./viz";
 
 function recommendationLabel(
   recommendation: ModelRecommendation,
@@ -129,6 +140,10 @@ function stopRowClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
+function formatCompactSpeed(value: number): string {
+  return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+}
+
 // One short label for the row's state; a model that can simply be
 // downloaded, or sits in standby, needs none.
 function RowStatusLine({
@@ -171,6 +186,96 @@ function RowStatusLine({
   );
 }
 
+function RowSpecStrip({
+  model,
+  t,
+}: {
+  readonly model: LocalModel;
+  readonly t: Translate;
+}) {
+  const isMoe =
+    model.architecture === "moe" && Boolean(model.active_parameters);
+  const archText =
+    isMoe && model.active_parameters && model.parameters
+      ? t(m.archMoeSummary, {
+          active: model.active_parameters,
+          total: model.parameters,
+        })
+      : model.architecture === "dense" && model.parameters
+        ? `${t(m.archDense)} ${model.parameters}`
+        : null;
+
+  const quantText =
+    model.bits_per_weight !== undefined && model.bits_per_weight > 0
+      ? `${model.quant} · ${t(m.quantBpw, { bpw: model.bits_per_weight.toFixed(2) })}`
+      : model.quant_fidelity
+        ? model.quant
+        : null;
+  const fidelity = quantFidelityMeta(model.quant_fidelity, t);
+
+  const speedText =
+    model.tokens_per_second !== undefined && model.tokens_per_second > 0
+      ? t(m.speedTokensPerSec, {
+          value: formatCompactSpeed(model.tokens_per_second),
+        })
+      : model.estimated_tokens_per_second !== undefined &&
+          model.estimated_tokens_per_second > 0
+        ? t(m.speedEstimatedShort, {
+            value: formatCompactSpeed(model.estimated_tokens_per_second),
+          })
+        : null;
+
+  const qualityText =
+    model.quality_score !== undefined && Number.isFinite(model.quality_score)
+      ? t(m.qualityScoreShort, { score: Math.round(model.quality_score) })
+      : null;
+
+  const hasCapabilities =
+    (Array.isArray(model.capabilities) && model.capabilities.length > 0) ||
+    model.vision;
+
+  const parts: string[] = [];
+  if (archText) parts.push(archText);
+  if (quantText) parts.push(quantText);
+  if (fidelity) parts.push(fidelity.label);
+  if (speedText) parts.push(speedText);
+  if (qualityText) parts.push(qualityText);
+
+  if (parts.length === 0 && !hasCapabilities) return null;
+
+  return (
+    <span
+      className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] tabular-nums text-muted-foreground"
+      data-row-spec-strip=""
+    >
+      {parts.length > 0 ? (
+        <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px]">
+          {parts.map((part, idx) => (
+            <span className="inline-flex items-center gap-1.5" key={part}>
+              {idx > 0 ? <span aria-hidden="true">·</span> : null}
+              <span>{part}</span>
+            </span>
+          ))}
+        </span>
+      ) : null}
+      {hasCapabilities ? (
+        <CapabilityMatrix
+          capabilities={model.capabilities}
+          compact
+          labels={{
+            coding: t(m.capabilityCoding),
+            multilingual: t(m.capabilityMultilingual),
+            reasoning: t(m.capabilityReasoning),
+            tool_use: t(m.capabilityTools),
+            vision: t(m.capabilityVision),
+          }}
+          vision={model.vision}
+        />
+      ) : null}
+    </span>
+  );
+}
+
 function RowMetadataPills({
   inlineMeta,
   status,
@@ -203,12 +308,37 @@ function DownloadProgress({
   progress: number;
 }) {
   const t = useT();
-  const shownProgress =
-    model.download?.step === "verify" && !model.download.total_bytes
-      ? 100
-      : progress;
+  const download = model.download;
+  const isVerifying = download?.step === "verify";
+  const shownProgress = isVerifying && !download?.total_bytes ? 100 : progress;
+
+  const bytesText =
+    download && download.total_bytes > 0
+      ? t(m.downloadBytesProgress, {
+          done: formatGigabytes(download.done_bytes, t),
+          total: formatGigabytes(download.total_bytes, t),
+        })
+      : undefined;
+  const speedText = !isVerifying
+    ? formatDownloadTransferSpeed(download?.bytes_per_second, t)
+    : undefined;
+  const etaSeconds = computeDownloadEtaSeconds(download);
+  const etaText =
+    etaSeconds !== undefined ? formatRemainingTime(etaSeconds, t) : undefined;
+  const sourceMessage = downloadSourceMessage(download?.source);
+  const sourceText = sourceMessage ? t(sourceMessage) : undefined;
+  const stepText = isVerifying ? t(m.downloadVerifying) : undefined;
+
+  const metaItems = [
+    bytesText,
+    speedText,
+    etaText,
+    sourceText,
+    stepText,
+  ].filter((item): item is string => Boolean(item));
+
   return (
-    <div className="px-4 pb-3">
+    <div className="space-y-1.5 px-4 pb-3" data-download-telemetry="">
       <span
         aria-label={t(m.downloadProgress, { name: model.name })}
         aria-valuemax={100}
@@ -220,19 +350,29 @@ function DownloadProgress({
         <span
           className={cn(
             "block h-full origin-left rounded-full bg-app-info transition-transform duration-200 motion-reduce:transition-none",
-            model.download?.step === "verify" &&
-              "animate-pulse motion-reduce:animate-none",
+            isVerifying && "animate-pulse motion-reduce:animate-none",
           )}
           style={{ transform: `scaleX(${shownProgress / 100})` }}
         />
       </span>
+      {metaItems.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+          {metaItems.map((item, idx) => (
+            <span className="inline-flex items-center gap-2" key={item}>
+              {idx > 0 ? <span aria-hidden="true">·</span> : null}
+              <span>{item}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 /**
  * One catalog model on one Computer: a full-width Connectors-style card whose
- * header carries the status and one action, and which expands to the details.
+ * header carries the status and one action, and which expands to the full
+ * Tier-A Model Anatomy & Variant Explorer.
  */
 export function ModelRow({
   assignableAgents = [],
@@ -247,6 +387,8 @@ export function ModelRow({
   requested,
   selectedForAgents = false,
   switchingForAgents = false,
+  variantControls,
+  variants,
   view,
   ...handlers
 }: Handlers & {
@@ -266,6 +408,8 @@ export function ModelRow({
   /** Whether this model is currently selected as the Computer's active local model. */
   selectedForAgents?: boolean;
   switchingForAgents?: boolean;
+  variantControls?: VariantRowControls;
+  variants?: readonly ModelEntry[];
   view: LocalModelsView;
 }) {
   const t = useT();
@@ -306,10 +450,12 @@ export function ModelRow({
           ? "standby_no_room"
           : "active";
   const ending = requested && endingLabels[requested];
-  const agentsUse =
-    selectedForAgents ||
-    usedByAgentNames(entry, assignableAgents, view.computer.computer_id)
-      .length > 0;
+  const boundAgentNames = usedByAgentNames(
+    entry,
+    assignableAgents,
+    view.computer.computer_id,
+  );
+  const agentsUse = selectedForAgents || boundAgentNames.length > 0;
   // A stopped model the Agents use resumes; one no Agent uses, or one short
   // of memory (which may never have run), starts, as its info icon says.
   const resumable = status === "idle" && agentsUse && !standbyNoRoom;
@@ -351,13 +497,28 @@ export function ModelRow({
   // Short of disk space is temporary, so only models this computer can never
   // run are dimmed.
   const mutedRow = status === "unavailable" && blockedReason(model) !== "disk";
-  // How a loaded model runs shows on the info icon; rows carry no other pills.
   const hasMeta = showFeaturedPill;
   const damagedFiles =
     status === "failed" &&
     (model.error?.code === "CHECKSUM_MISMATCH" ||
       model.error?.code === "MODEL_FILES_MISSING" ||
       model.error?.code === "INVALID_STATE");
+
+  const variantCount = variants ? variants.length : 0;
+  const showUsedByChip =
+    isModelOnComputer(model, status) && boundAgentNames.length > 0;
+  const rowPostureAlert =
+    status === "loaded"
+      ? model.oom_retries && model.oom_retries > 0
+        ? t(m.postureOomRetriesBadge, { count: model.oom_retries })
+        : model.forced
+          ? t(m.postureForcedBadge)
+          : model.degraded
+            ? t(m.postureDegradedBadge)
+            : model.memory_pressure_warning
+              ? t(m.tightMemoryIndicator)
+              : null
+      : null;
 
   // The button's word, what it does, the action it asks for, and its name
   // with the model for assistive technology.
@@ -452,7 +613,7 @@ export function ModelRow({
         >
           <ModelBrandIcon model={model} muted={mutedRow} />
           <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-1.5">
+            <span className="flex min-w-0 flex-wrap items-center gap-1.5">
               <span className="truncate text-sm font-medium text-foreground">
                 {displayName}
               </span>
@@ -497,6 +658,41 @@ export function ModelRow({
                   {t(m.recommended)}
                 </span>
               ) : null}
+              {rowPostureAlert ? (
+                <StatusPill
+                  tone={
+                    model.memory_pressure_warning?.level === "high"
+                      ? "danger"
+                      : "warning"
+                  }
+                >
+                  {rowPostureAlert}
+                </StatusPill>
+              ) : null}
+              {variantCount > 1 ? (
+                <span
+                  className="town-badge town-badge-neutral tabular-nums"
+                  data-variant-count-badge=""
+                >
+                  {t(m.variantCountBadge, { count: variantCount })}
+                </span>
+              ) : null}
+              {showUsedByChip ? (
+                <Hint
+                  align="start"
+                  floating
+                  placement="top"
+                  text={joinList(boundAgentNames, t)}
+                >
+                  <span
+                    className="town-badge town-badge-neutral inline-flex items-center gap-1 tabular-nums"
+                    data-used-by-chip=""
+                  >
+                    <Icon icon={BotIcon} size={11} />
+                    {t(m.usedByRowChip, { count: boundAgentNames.length })}
+                  </span>
+                </Hint>
+              ) : null}
             </span>
             {/* The unavailable group already says why; the featured card does not. */}
             {mutedRow && !inSpotlight ? null : (
@@ -512,6 +708,7 @@ export function ModelRow({
                 tag={tag}
               />
             )}
+            <RowSpecStrip model={model} t={t} />
           </span>
         </button>
         {issue ? (
@@ -604,11 +801,15 @@ export function ModelRow({
           role="region"
         >
           <ModelFacts
+            boundAgentNames={boundAgentNames}
             disabled={disabled}
             entry={entry}
+            expanded={expanded}
             onCancelEngineUpgrade={onCancelEngineUpgrade}
             onUpdateDriver={onUpdateDriver}
             onUpgradeEngine={onUpgradeEngine}
+            variantControls={variantControls}
+            variants={variants}
             view={view}
           />
           {/* One quiet line: the API address on request, then Remove. */}

@@ -41,6 +41,11 @@ import {
 } from "./voice-model-choice";
 import { voiceSettingsMessages as m } from "./voice-settings.messages";
 import {
+  SpeechModelSpecStrip,
+  VoiceFallbackBanner,
+  VoiceRuntimeTelemetryBar,
+} from "./voice-runtime-telemetry";
+import {
   activateLocalSpeechModel,
   actOnLocalComputerSpeech,
   DEFAULT_VOICE_SETTINGS,
@@ -673,9 +678,14 @@ export function VoiceLocalModelsSection({
       ) : null}
 
       {showFallbackNotice && runtime?.fallback_reason ? (
-        <FormFeedback tone="warning">
-          {fallbackReasonCopy(runtime.fallback_reason, t)}
-        </FormFeedback>
+        <VoiceFallbackBanner
+          message={fallbackReasonCopy(runtime.fallback_reason, t)}
+          runtime={runtime}
+        />
+      ) : null}
+
+      {view?.available && runtime && !isOffline ? (
+        <VoiceRuntimeTelemetryBar runtime={runtime} />
       ) : null}
 
       {actionError ? (
@@ -916,6 +926,7 @@ function SpeechModelRow({
         (isIdle || isLoaded) &&
         !isLoadFailed
       }
+      specs={<SpeechModelSpecStrip model={model} />}
     />
   );
 }

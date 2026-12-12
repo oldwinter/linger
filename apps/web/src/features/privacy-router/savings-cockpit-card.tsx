@@ -1,5 +1,6 @@
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
+import { SegmentedBar } from "@/features/local-models/viz";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
@@ -116,6 +117,20 @@ export function SavingsCockpitCard({
         safeNonNegativeCount(b.localInputTokens) -
           safeNonNegativeCount(a.localInputTokens),
     );
+  const maxRowSavedUsd = activeRows.reduce(
+    (max, row) =>
+      Math.max(max, Number.isFinite(row.savedUsd) ? row.savedUsd : 0),
+    0,
+  );
+  const maxRowCalls = activeRows.reduce(
+    (max, row) =>
+      Math.max(
+        max,
+        safeNonNegativeCount(row.localCalls) +
+          safeNonNegativeCount(row.cloudCalls),
+      ),
+    0,
+  );
 
   return (
     <section
@@ -194,20 +209,38 @@ export function SavingsCockpitCard({
             <span>{t(m.savingsCloudShare, { pct: cloudPct })}</span>
           </span>
         </div>
-        <div
-          aria-label={t(m.savingsOffloadRatioLabel)}
-          aria-valuemax={100}
-          aria-valuemin={0}
-          aria-valuenow={Math.round(localPct)}
-          className="h-2.5 w-full overflow-hidden rounded-full bg-muted"
+        <SegmentedBar
+          ariaLabel={t(m.savingsOffloadRatioLabel)}
+          formatValue={(value) => `${value}%`}
           role="progressbar"
-        >
-          <div
-            className="h-full rounded-full bg-telemetry-weights transition-[width] duration-300 motion-reduce:transition-none"
-            data-savings-local-bar="true"
-            style={{ width: `${String(localPct)}%` }}
-          />
-        </div>
+          segments={
+            hasTrackedCalls
+              ? [
+                  {
+                    colorVar: "var(--telemetry-weights)",
+                    dataAttributes: { "data-savings-local-bar": "true" },
+                    id: "local",
+                    interactive: false,
+                    label: t(m.savingsLocalSegment),
+                    title: t(m.savingsLocalShare, { pct: localPct }),
+                    value: localPct,
+                  },
+                  {
+                    colorVar: "var(--telemetry-apps)",
+                    dataAttributes: { "data-savings-cloud-bar": "true" },
+                    id: "cloud",
+                    interactive: false,
+                    label: t(m.savingsCloudSegment),
+                    title: t(m.savingsCloudShare, { pct: cloudPct }),
+                    value: cloudPct,
+                  },
+                ]
+              : []
+          }
+          size="md"
+          total={100}
+          valueNow={Math.round(localPct)}
+        />
       </div>
 
       <div className="grid grid-cols-2 divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card sm:grid-cols-4 sm:divide-x sm:divide-y-0">
@@ -282,13 +315,62 @@ export function SavingsCockpitCard({
                     safeNonNegativeCount(row.localOutputTokens);
                   const rowLocalCalls = safeNonNegativeCount(row.localCalls);
                   const rowCloudCalls = safeNonNegativeCount(row.cloudCalls);
+                  const rowTotalCalls = rowLocalCalls + rowCloudCalls;
+                  const rowLocalPct =
+                    rowTotalCalls > 0
+                      ? Math.round((rowLocalCalls / rowTotalCalls) * 100)
+                      : 0;
+                  const rowSavedVal = Number.isFinite(row.savedUsd)
+                    ? Math.max(0, row.savedUsd)
+                    : 0;
+                  const rowVolumePct =
+                    maxRowSavedUsd > 0
+                      ? Math.round((rowSavedVal / maxRowSavedUsd) * 100)
+                      : maxRowCalls > 0
+                        ? Math.round((rowTotalCalls / maxRowCalls) * 100)
+                        : 0;
                   return (
                     <tr
                       className="grid grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2.5 sm:table-row sm:p-0"
                       key={row.taskKind}
                     >
-                      <td className="order-1 min-w-0 truncate font-medium text-app-ink sm:order-none sm:table-cell sm:whitespace-nowrap sm:px-3 sm:py-2">
-                        {formatWorkloadLabel(row.taskKind, t)}
+                      <td className="order-1 min-w-0 font-medium text-app-ink sm:order-none sm:table-cell sm:px-3 sm:py-2">
+                        <div className="flex items-baseline justify-between gap-2">
+                          <span className="truncate">
+                            {formatWorkloadLabel(row.taskKind, t)}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] font-normal tabular-nums text-muted-foreground">
+                            {t(m.savingsWorkloadLocalPct, { pct: rowLocalPct })}
+                          </span>
+                        </div>
+                        <div
+                          aria-label={`${formatWorkloadLabel(row.taskKind, t)} ${t(m.savingsWorkloadShareLabel)}`}
+                          aria-valuemax={100}
+                          aria-valuemin={0}
+                          aria-valuenow={rowLocalPct}
+                          className="mt-1 flex h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                          data-savings-workload-bar={row.taskKind}
+                          role="progressbar"
+                        >
+                          {rowLocalPct > 0 ? (
+                            <span
+                              className="h-full shrink-0 transition-[width] duration-200 motion-reduce:transition-none"
+                              style={{
+                                backgroundColor: "var(--telemetry-weights)",
+                                width: `${rowLocalPct}%`,
+                              }}
+                            />
+                          ) : null}
+                          {rowLocalPct < 100 && rowCloudCalls > 0 ? (
+                            <span
+                              className="h-full shrink-0 transition-[width] duration-200 motion-reduce:transition-none"
+                              style={{
+                                backgroundColor: "var(--telemetry-apps)",
+                                width: `${100 - rowLocalPct}%`,
+                              }}
+                            />
+                          ) : null}
+                        </div>
                       </td>
                       <td className="order-3 min-w-0 tabular-nums text-app-muted sm:order-none sm:table-cell sm:whitespace-nowrap sm:px-3 sm:py-2 sm:text-right">
                         <span className="block text-[11px] font-normal text-muted-foreground sm:hidden">
@@ -306,7 +388,21 @@ export function SavingsCockpitCard({
                         <span>{formatTokenVolume(localTokens, tokenUnit)}</span>
                       </td>
                       <td className="order-2 whitespace-nowrap text-right font-medium tabular-nums text-app-success sm:order-none sm:table-cell sm:px-3 sm:py-2">
-                        {formatUsdAmount(row.savedUsd)}
+                        <div>{formatUsdAmount(row.savedUsd)}</div>
+                        {rowVolumePct > 0 ? (
+                          <div
+                            aria-hidden="true"
+                            className="ml-auto mt-1 h-1 w-16 overflow-hidden rounded-full bg-muted"
+                          >
+                            <div
+                              className="h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none"
+                              style={{
+                                backgroundColor: "var(--telemetry-ok)",
+                                width: `${Math.max(8, rowVolumePct)}%`,
+                              }}
+                            />
+                          </div>
+                        ) : null}
                       </td>
                     </tr>
                   );

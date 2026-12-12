@@ -1,0 +1,278 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { translate } from "@/i18n/language";
+
+import {
+  buildPageStorageSegments,
+  HardwareBudgetBar,
+} from "./hardware-budget-bar";
+import type {
+  LocalModelsView,
+  LocalMultimodalStatusView,
+} from "./local-models-queries";
+import {
+  gb,
+  gpuPool,
+  labView,
+  localModel,
+  memoryPool,
+  modelView,
+} from "./local-models-test-support";
+import { DEFAULT_24GB_SAFE_CEILING_BYTES } from "./multimodal-budget";
+
+afterEach(cleanup);
+
+function renderWithRouter(ui: React.ReactElement) {
+  return render(<MemoryRouter>{ui}</MemoryRouter>);
+}
+
+describe("HardwareBudgetBar", () => {
+  it("renders unified memory segments, Safe Ceiling/Redline markers, external holders, and System Monitor link on Apple Silicon UMA", () => {
+    const view: LocalModelsView = {
+      available: true,
+      computer: {
+        computer_id: "comp-mac-24",
+        display_name: "Studio Mac",
+        host: {
+          arch: "arm64",
+          disk_free_bytes: gb(220),
+          engine_label: "oMLX · Apple Silicon",
+          gpus: [],
+          os_label: "macOS 26",
+          platform: "darwin",
+          ram_total_bytes: gb(24),
+        },
+        status: "online",
+      },
+      models: [
+        modelView(
+          localModel({
+            engine: "omlx",
+            fit: "unified",
+            id: "qwen3-8b:4bit",
+            memory_bytes: gb(6.5),
+            memory_pressure_warning: { level: "soft" },
+            name: "Qwen3 8B",
+            pool: "unified",
+            state: "loaded",
+          }),
+        ),
+      ],
+      observed_at: "2026-12-09T10:00:00Z",
+      pools: [
+        {
+          ...memoryPool("unified", 18, [
+            { gb: 6.5, id: "qwen3-8b:4bit", name: "Qwen3 8B" },
+          ]),
+          external_holders: [
+            { bytes: gb(3.2), name: "Google Chrome" },
+            { bytes: gb(1.1), name: "Docker Desktop" },
+          ],
+          used_bytes: gb(10.8),
+        },
+      ],
+      viewer_is_owner: true,
+    };
+
+    const liveStatus: LocalMultimodalStatusView = {
+      arbiter: {
+        active_leases: 1,
+        active_multimodal_bytes: gb(2.0),
+        exclusive_active: false,
+        host_total_memory_bytes: gb(24),
+        loaded_llm_bytes: gb(6.5),
+        pinned_bytes: gb(1.3),
+        queued_waiters: 0,
+        safe_budget_bytes: DEFAULT_24GB_SAFE_CEILING_BYTES,
+      },
+      available: true,
+      computer_id: "comp-mac-24",
+      online: true,
+    };
+
+    const { container } = renderWithRouter(
+      <HardwareBudgetBar
+        computerId="comp-mac-24"
+        liveMultimodalStatus={liveStatus}
+        tenantId="tenant-northstar"
+        view={view}
+      />,
+    );
+
+    expect(
+      container.querySelector('[data-hardware-budget-bar="uma"]'),
+    ).toBeVisible();
+    expect(screen.getByText("Unified memory budget")).toBeVisible();
+    expect(
+      container.querySelector('[data-bar-marker="safe-ceiling"]'),
+    ).toBeVisible();
+    expect(
+      container.querySelector('[data-bar-marker="safe-redline"]'),
+    ).toBeVisible();
+
+    const monitorLink = screen.getByRole("link", { name: "System Monitor" });
+    expect(monitorLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/settings/system?computer=comp-mac-24",
+    );
+
+    // Pressure hint highlights reclaimable memory from external holders.
+    expect(
+      screen.getByText(/closing external apps frees up to 4.3 GB/u),
+    ).toBeVisible();
+
+    // Clicking external apps expands the interactive external_holders[] breakdown.
+    fireEvent.click(
+      screen.getByRole("button", { name: /External apps · 2 apps/u }),
+    );
+    expect(screen.getByText("Google Chrome")).toBeVisible();
+    expect(screen.getByText("Docker Desktop")).toBeVisible();
+    expect(screen.getByText("3.2 GB")).toBeVisible();
+  });
+
+  it("renders Primary GPU VRAM pool, System RAM offload pool, and external holders on Discrete GPU hosts", () => {
+    const gpu0 = {
+      ...gpuPool(0, 24, [{ gb: 12, id: "coder", name: "Qwen3 Coder 30B" }]),
+      external_holders: [
+        { bytes: gb(4.5), name: "Blender" },
+        { bytes: gb(1.5), name: "Chrome GPU" },
+      ],
+      used_bytes: gb(18),
+    };
+    const sysPool = memoryPool("system", 64, [
+      { gb: 8, id: "coder-ram", name: "Qwen3 Coder 30B (RAM)" },
+    ]);
+    const view = labView({
+      pools: [gpu0, sysPool],
+    });
+
+    const { container } = renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        tenantId="tenant-northstar"
+        view={view}
+      />,
+    );
+
+    expect(
+      container.querySelector('[data-hardware-budget-bar="discrete"]'),
+    ).toBeVisible();
+    expect(screen.getByText("GPU and memory budget")).toBeVisible();
+    expect(screen.getByText(/RTX 4090 · 24 GB VRAM/u)).toBeVisible();
+    expect(screen.getByText("System RAM offload pool")).toBeVisible();
+
+    // Clicking the GPU External apps segment reveals Blender & Chrome GPU.
+    const externalSeg = container.querySelector<HTMLButtonElement>(
+      '[data-external-apps-segment="gpu:0"]',
+    );
+    expect(externalSeg).not.toBeNull();
+    fireEvent.click(externalSeg!);
+    expect(screen.getByText("Blender")).toBeVisible();
+    expect(screen.getByText("Chrome GPU")).toBeVisible();
+  });
+
+  it("computes page storage segments with shared-file deduplication for owners and safe fallback for non-owners", () => {
+    const t = translate;
+
+    const ownerView = labView({
+      models: [
+        modelView(
+          localModel({
+            download_bytes: gb(6),
+            id: "m1",
+            name: "Model 1",
+            state: "loaded",
+            storage: {
+              dedicated_dir: false,
+              dir: "/models",
+              disk_bytes: gb(6),
+              files: [
+                {
+                  path: "/models/m1.gguf",
+                  present: true,
+                  role: "weights",
+                  shared: false,
+                  size_bytes: gb(5),
+                },
+                {
+                  path: "/models/mmproj.gguf",
+                  present: true,
+                  role: "mmproj",
+                  shared: false,
+                  size_bytes: gb(0.6),
+                },
+                {
+                  path: "/models/shared-tok.bin",
+                  present: true,
+                  role: "other",
+                  shared: true,
+                  size_bytes: gb(0.4),
+                },
+              ],
+              files_present: true,
+              primary_path: "/models/m1.gguf",
+            },
+          }),
+        ),
+        modelView(
+          localModel({
+            download_bytes: gb(4),
+            id: "m2",
+            name: "Model 2",
+            state: "idle",
+            storage: {
+              dedicated_dir: false,
+              dir: "/models",
+              disk_bytes: gb(4),
+              files: [
+                {
+                  path: "/models/m2.gguf",
+                  present: true,
+                  role: "weights",
+                  shared: false,
+                  size_bytes: gb(3.6),
+                },
+                {
+                  path: "/models/shared-tok.bin",
+                  present: true,
+                  role: "other",
+                  shared: true,
+                  size_bytes: gb(0.4),
+                },
+              ],
+              files_present: true,
+              primary_path: "/models/m2.gguf",
+            },
+          }),
+        ),
+      ],
+      viewer_is_owner: true,
+    });
+
+    const ownerResult = buildPageStorageSegments(ownerView, null, t);
+    const byId = new Map(ownerResult.segments.map((s) => [s.id, s.bytes]));
+    expect(byId.get("llm_weights")).toBe(gb(8.6));
+    expect(byId.get("mmproj")).toBe(gb(0.6));
+    // Shared file counted only once across m1 and m2.
+    expect(byId.get("other")).toBe(gb(0.4));
+    expect(byId.get("free")).toBe(gb(412));
+
+    // Non-owner has storage omitted; falls back cleanly to download_bytes.
+    const nonOwnerView: LocalModelsView = {
+      ...ownerView,
+      models: ownerView.models.map((item) => ({
+        ...item,
+        model: { ...item.model, storage: undefined },
+      })),
+      viewer_is_owner: false,
+    };
+    const nonOwnerResult = buildPageStorageSegments(nonOwnerView, null, t);
+    const nonOwnerById = new Map(
+      nonOwnerResult.segments.map((s) => [s.id, s.bytes]),
+    );
+    expect(nonOwnerById.get("llm_weights")).toBe(gb(10));
+    expect(nonOwnerById.get("mmproj")).toBeUndefined();
+  });
+});

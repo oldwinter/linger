@@ -1249,3 +1249,206 @@ export function diskStorageSummary(
     reclaimableBytes,
   };
 }
+
+/** Parses display parameter counts like "30B", "3.4B", or "600M" into billions. */
+export function parseParameterBillions(
+  raw: string | undefined,
+): number | undefined {
+  if (!raw) return undefined;
+  const match = /^\s*([0-9]+(?:\.[0-9]+)?)\s*([bmBM])\s*$/u.exec(raw);
+  if (!match) return undefined;
+  const value = Number.parseFloat(match[1]!);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  return match[2]!.toLowerCase() === "m" ? value / 1000 : value;
+}
+
+/** Formats download transfer throughput as MB/s or KB/s, or undefined when inactive. */
+export function formatDownloadTransferSpeed(
+  bytesPerSecond: number | undefined,
+  t: Translate,
+): string | undefined {
+  if (
+    !bytesPerSecond ||
+    !Number.isFinite(bytesPerSecond) ||
+    bytesPerSecond <= 0
+  ) {
+    return undefined;
+  }
+  const mbPerSec = bytesPerSecond / (1024 * 1024);
+  if (mbPerSec >= 1) {
+    return t(m.downloadSpeedMb, { speed: mbPerSec.toFixed(1) });
+  }
+  const kbPerSec = Math.max(1, Math.round(bytesPerSecond / 1024));
+  return t(m.downloadSpeedKb, { speed: kbPerSec });
+}
+
+/** Computes remaining download seconds from live progress bytes and speed. */
+export function computeDownloadEtaSeconds(
+  download:
+    | Pick<
+        DownloadProgressInfo,
+        "bytes_per_second" | "done_bytes" | "step" | "total_bytes"
+      >
+    | undefined,
+): number | undefined {
+  if (!download || download.step === "verify") return undefined;
+  const speed = download.bytes_per_second;
+  if (!speed || !Number.isFinite(speed) || speed <= 0) return undefined;
+  const remaining = download.total_bytes - download.done_bytes;
+  if (!Number.isFinite(remaining) || remaining <= 0) return undefined;
+  return Math.max(1, Math.ceil(remaining / speed));
+}
+
+export function quantMethodLabel(
+  method: LocalModel["quant_method"],
+  t: Translate,
+): string | undefined {
+  switch (method) {
+    case "gsq_rco":
+      return t(m.quantMethodGsqRco);
+    case "unsloth_dynamic":
+      return t(m.quantMethodUnslothDynamic);
+    case "qat":
+      return t(m.quantMethodQat);
+    case "mlx":
+      return t(m.quantMethodMlx);
+    case "standard":
+      return t(m.quantMethodStandard);
+    default:
+      return undefined;
+  }
+}
+
+export function quantFidelityMeta(
+  fidelity: LocalModel["quant_fidelity"],
+  t: Translate,
+): { readonly label: string; readonly level: number } | undefined {
+  switch (fidelity) {
+    case "near_lossless":
+      return { label: t(m.quantFidelityNearLossless), level: 5 };
+    case "high_fidelity_compact":
+      return { label: t(m.quantFidelityHighFidelityCompact), level: 4 };
+    case "balanced":
+      return { label: t(m.quantFidelityBalanced), level: 3 };
+    case "compact":
+      return { label: t(m.quantFidelityCompact), level: 2 };
+    case "ultra_compact":
+      return { label: t(m.quantFidelityUltraCompact), level: 1 };
+    default:
+      return undefined;
+  }
+}
+
+export function offloadModeLabel(
+  mode: LocalModel["offload_mode"],
+  t: Translate,
+): string | undefined {
+  switch (mode) {
+    case "gpu_resident":
+      return t(m.offloadGpuResident);
+    case "hybrid_gpu_ram":
+      return t(m.offloadHybridGpuRam);
+    case "unified":
+      return t(m.offloadUnified);
+    case "cpu":
+      return t(m.offloadCpu);
+    default:
+      return undefined;
+  }
+}
+
+export function recommendationReasonLabel(
+  reason: NonNullable<LocalModel["recommendation_reasons"]>[number],
+  t: Translate,
+): string | undefined {
+  switch (reason) {
+    case "polystrata_engine":
+      return t(m.recReasonPolystrataEngine);
+    case "high_fidelity_compact_quant":
+      return t(m.recReasonHighFidelityCompactQuant);
+    case "near_lossless_quant":
+      return t(m.recReasonNearLosslessQuant);
+    case "hybrid_gpu_ram_offload":
+      return t(m.recReasonHybridGpuRamOffload);
+    case "fits_low_vram":
+      return t(m.recReasonFitsLowVram);
+    case "smaller_footprint":
+      return t(m.recReasonSmallerFootprint);
+    case "long_context":
+      return t(m.recReasonLongContext);
+    case "best_quality_for_hardware":
+      return t(m.recReasonBestQualityForHardware);
+    case "prefix_cache":
+      return t(m.recReasonPrefixCache);
+    default:
+      return undefined;
+  }
+}
+
+export function degradationReasonLabel(
+  reason: LocalModel["degradation_reason"],
+  t: Translate,
+): string | undefined {
+  switch (reason) {
+    case "reduced_slots":
+      return t(m.degradationReducedSlots);
+    case "reduced_context":
+      return t(m.degradationReducedContext);
+    case "above_soft_budget":
+      return t(m.degradationAboveSoftBudget);
+    case "oom_retry":
+      return t(m.degradationOomRetry);
+    case "forced_overcommit":
+      return t(m.degradationForcedOvercommit);
+    default:
+      return undefined;
+  }
+}
+
+/** Full posture string including optional KV-cache quantization: "2 slots · 32K · KV q8_0". */
+export function formatPostureFull(
+  posture: NonNullable<LocalModel["effective_posture"]>,
+  t: Translate,
+): string {
+  const base = postureSummary(posture, t);
+  if (!posture.kv_cache_quant) return base;
+  return `${base} · ${t(m.postureKvQuant, { quant: posture.kv_cache_quant })}`;
+}
+
+/** Compact delta tags derived from `model.baseline_comparison`. */
+export function baselineDeltaChips(
+  comparison: LocalModel["baseline_comparison"],
+  t: Translate,
+): readonly string[] {
+  if (!comparison) return [];
+  const chips: string[] = [];
+  if (comparison.memory_saved_bytes > 0) {
+    chips.push(
+      t(m.variantsBaselineRamSaved, {
+        quant: comparison.reference_quant,
+        size: formatGigabytes(comparison.memory_saved_bytes, t),
+      }),
+    );
+  }
+  if (comparison.download_saved_bytes > 0) {
+    chips.push(
+      t(m.variantsBaselineDiskSaved, {
+        size: formatGigabytes(comparison.download_saved_bytes, t),
+      }),
+    );
+  }
+  if (comparison.context_delta_tokens !== 0) {
+    const absK = Math.round(Math.abs(comparison.context_delta_tokens) / 1024);
+    if (absK > 0) {
+      chips.push(
+        t(
+          comparison.context_delta_tokens > 0
+            ? m.variantsBaselineContextDelta
+            : m.variantsBaselineContextDeltaMinus,
+          { thousands: absK },
+        ),
+      );
+    }
+  }
+  return chips;
+}

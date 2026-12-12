@@ -29,7 +29,12 @@ import {
   formatSpeechSize,
   useSteadyModelDownload,
 } from "./voice-speech-copy";
-import { ttsUnavailableMessage } from "./voice-tts-copy";
+import { ttsFallbackReasonCopy, ttsUnavailableMessage } from "./voice-tts-copy";
+import {
+  TtsModelSpecStrip,
+  VoiceFallbackBanner,
+  VoiceRuntimeTelemetryBar,
+} from "./voice-runtime-telemetry";
 
 export interface VoiceTtsModelRowProps {
   canAct: boolean;
@@ -222,12 +227,29 @@ export function VoiceTtsModelRow({
     });
   }
 
+  const runtime = view?.available ? view.runtime : undefined;
+  const ttsFallbackMessage =
+    localEngineActive &&
+    runtime?.fallback_reason &&
+    runtime.fallback_reason !== "cpu_optimal_for_int8" &&
+    (!selectedModel ||
+      !runtime.active_model ||
+      selectedModel.id === runtime.active_model)
+      ? ttsFallbackReasonCopy(runtime.fallback_reason, t)
+      : undefined;
+
   return (
     <div className="space-y-2" data-tts-model-row>
       {view?.available && !view.viewer_is_owner ? (
         <p className="px-1 text-xs text-muted-foreground">
           {t(m.ttsUnavailableReadOnly)}
         </p>
+      ) : null}
+      {ttsFallbackMessage ? (
+        <VoiceFallbackBanner message={ttsFallbackMessage} runtime={runtime} />
+      ) : null}
+      {runtime && !computerOffline ? (
+        <VoiceRuntimeTelemetryBar runtime={runtime} />
       ) : null}
       <div
         aria-label={t(m.ttsModelLabel)}
@@ -397,6 +419,7 @@ function TtsModelListItem({
       selectable={
         isDownloaded && !savingSettings && pendingAction === undefined
       }
+      specs={<TtsModelSpecStrip model={model} />}
     />
   );
 }

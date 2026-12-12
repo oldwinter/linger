@@ -1,17 +1,23 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  Alert02Icon,
   BookOpenTextIcon,
+  BotIcon,
   BrainCircuitIcon,
   Copy01Icon,
+  CpuIcon,
+  Download01Icon,
   Download04Icon,
+  LinkSquare02Icon,
   RamMemoryIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { StatusPill } from "@/components/ui/status-pill";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
@@ -31,29 +37,62 @@ import {
 } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import { LocalModelsKitDetailsSection } from "./local-models-kit-update";
-import type { LocalModelPool, LocalModelsView } from "./local-models-queries";
+import type {
+  LocalModelAction,
+  LocalModelPool,
+  LocalModelsView,
+} from "./local-models-queries";
 import {
+  baselineDeltaChips,
   blockedReason,
-  requiredLoadBytes,
   contextLabel,
   contextThousands,
+  degradationReasonLabel,
   formatGigabytes,
+  formatPostureFull,
   hasMemoryFitShortfall,
   isModelOnComputer,
   isStandbyNoRoomModel,
   memoryReclaimable,
+  offloadModeLabel,
+  parseParameterBillions,
   placeName,
   poolFreeBytes,
   poolLabel,
   poolOtherBytes,
   poolUnaccountedBytes,
+  quantFidelityMeta,
+  quantMethodLabel,
+  recommendationReasonLabel,
+  requiredLoadBytes,
+  safeModelSourceUrl,
   type ModelEntry,
 } from "./local-models-rules";
+import {
+  CapabilityMatrix,
+  ComparisonBar,
+  ModelStorageBreakdown,
+  SegmentedBar,
+  type ComparisonBarItem,
+} from "./viz";
 
 /** Category colors from the Nature palette, one per model holding memory. */
 const segmentColors = ["bg-rain-500", "bg-lichen-500", "bg-sun-500"] as const;
 /** Foundation components hold memory too, but are not models of the list. */
 const componentColor = "bg-muted-foreground/40";
+
+export interface VariantRowControls {
+  readonly canUseForAgents: (entry: ModelEntry) => boolean;
+  readonly isBusy: (modelId: string) => boolean;
+  readonly isSelectedForAgents: (entry: ModelEntry) => boolean;
+  readonly onCancel: (modelId: string) => void;
+  readonly onDownload: (modelId: string) => void;
+  readonly onLoad: (entry: ModelEntry) => void;
+  readonly onUnload: (entry: ModelEntry) => void;
+  readonly onUseForAgents: (entry: ModelEntry) => void;
+  readonly requestedOf: (modelId: string) => LocalModelAction | undefined;
+  readonly switchingModelId?: string | null;
+}
 
 function Fact({
   bordered = true,
@@ -372,19 +411,310 @@ export function modelIssue(
   return degraded ? { text: degraded, tone: "info" } : undefined;
 }
 
+function formatTokensPerSec(value: number): string {
+  return value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+}
+
+function FidelityPips({ level }: { readonly level: number }) {
+  return (
+    <span aria-hidden="true" className="inline-flex items-center gap-0.5">
+      {[1, 2, 3, 4, 5].map((step) => (
+        <span
+          className={cn(
+            "h-1.5 w-2 rounded-[1px]",
+            step <= level ? "bg-telemetry-weights" : "bg-border",
+          )}
+          key={step}
+        />
+      ))}
+    </span>
+  );
+}
+
+function VariantComparisonTable({
+  controls,
+  defaultModelId,
+  disabled,
+  t,
+  variants,
+}: {
+  readonly controls?: VariantRowControls;
+  readonly defaultModelId: string;
+  readonly disabled: boolean;
+  readonly t: Translate;
+  readonly variants: readonly ModelEntry[];
+}) {
+  if (variants.length <= 1) return null;
+
+  return (
+    <div
+      className="rounded-xl border border-border/70 bg-card/70"
+      data-variant-comparison=""
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3.5 py-2">
+        <span className="text-xs font-medium text-foreground">
+          {t(m.variantsHeading, { count: variants.length })}
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[560px] text-left text-xs">
+          <thead className="bg-muted/40 text-[11px] text-muted-foreground">
+            <tr>
+              <th className="whitespace-nowrap px-3 py-2 font-medium">
+                {t(m.variantsColVariant)}
+              </th>
+              <th className="whitespace-nowrap px-3 py-2 font-medium">
+                {t(m.variantsColEngine)}
+              </th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                {t(m.variantsColMemoryDisk)}
+              </th>
+              <th className="whitespace-nowrap px-3 py-2 font-medium">
+                {t(m.variantsColBaseline)}
+              </th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                {t(m.variantsColSpeedQuality)}
+              </th>
+              <th className="whitespace-nowrap px-3 py-2 text-right font-medium">
+                {t(m.variantsColAction)}
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border/50">
+            {variants.map((variant) => {
+              const vm = variant.model;
+              const isDefault = vm.id === defaultModelId;
+              const fidelity = quantFidelityMeta(vm.quant_fidelity, t);
+              const engineName = engineNameCopy(vm);
+              const deltas = baselineDeltaChips(vm.baseline_comparison, t);
+              const speedValue =
+                vm.tokens_per_second ?? vm.estimated_tokens_per_second;
+              const speedEstimated =
+                vm.tokens_per_second === undefined &&
+                vm.estimated_tokens_per_second !== undefined;
+              const isRecommendedPick =
+                vm.suitability_rank === 1 ||
+                Boolean(vm.best_for_host) ||
+                vm.recommended;
+              const rowDisabled = disabled || Boolean(controls?.isBusy(vm.id));
+              const requested = controls?.requestedOf(vm.id);
+              const selectedForAgents =
+                controls?.isSelectedForAgents(variant) ?? false;
+              const canUse =
+                !selectedForAgents &&
+                Boolean(controls?.canUseForAgents(variant));
+              const switchingThis = controls?.switchingModelId === vm.id;
+
+              return (
+                <tr
+                  className={cn(
+                    isDefault ? "bg-muted/25" : "bg-transparent",
+                    variant.status === "unavailable" && "opacity-60",
+                  )}
+                  data-variant-row={vm.id}
+                  key={vm.id}
+                >
+                  <td className="px-3 py-2.5 align-middle">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono font-medium text-foreground">
+                        {vm.quant}
+                      </span>
+                      {vm.bits_per_weight ? (
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          {t(m.quantBpw, {
+                            bpw: vm.bits_per_weight.toFixed(2),
+                          })}
+                        </span>
+                      ) : null}
+                      {isRecommendedPick ? (
+                        <StatusPill tone="info">{t(m.recommended)}</StatusPill>
+                      ) : isDefault ? (
+                        <span className="town-badge town-badge-neutral">
+                          {t(m.variantsCurrentBadge)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {fidelity ? (
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <FidelityPips level={fidelity.level} />
+                        <span>{fidelity.label}</span>
+                      </div>
+                    ) : null}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 align-middle text-muted-foreground">
+                    {engineName ?? "—"}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-mono tabular-nums text-foreground">
+                    <div>
+                      {formatGigabytes(
+                        variant.status === "loaded"
+                          ? vm.memory_bytes
+                          : requiredLoadBytes(vm),
+                        t,
+                      )}
+                      {vm.host_ram_bytes && vm.host_ram_bytes > 0
+                        ? ` + ${formatGigabytes(vm.host_ram_bytes, t)}`
+                        : ""}
+                    </div>
+                    <div className="text-[11px] text-muted-foreground">
+                      {formatGigabytes(vm.download_bytes, t)}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2.5 align-middle">
+                    {deltas.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {deltas.map((delta) => (
+                          <span
+                            className="inline-flex rounded-sm bg-muted px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground/85"
+                            key={delta}
+                          >
+                            {delta}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground/60">—</span>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-mono tabular-nums">
+                    {speedValue !== undefined ? (
+                      <div
+                        className={
+                          speedEstimated
+                            ? "text-muted-foreground"
+                            : "text-foreground"
+                        }
+                      >
+                        {speedEstimated
+                          ? t(m.speedEstimatedShort, {
+                              value: formatTokensPerSec(speedValue),
+                            })
+                          : t(m.speedTokensPerSec, {
+                              value: formatTokensPerSec(speedValue),
+                            })}
+                      </div>
+                    ) : null}
+                    {vm.quality_score !== undefined ? (
+                      <div className="text-[11px] text-muted-foreground">
+                        {t(m.qualityScoreShort, {
+                          score: Math.round(vm.quality_score),
+                        })}
+                      </div>
+                    ) : speedValue === undefined ? (
+                      <span className="text-muted-foreground/60">—</span>
+                    ) : null}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle">
+                    {isDefault ? (
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t(m.variantsCurrentBadge)}
+                      </span>
+                    ) : controls ? (
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {canUse ? (
+                          <Button
+                            aria-label={t(m.useModelNamed, { name: vm.name })}
+                            disabled={rowDisabled}
+                            loading={switchingThis}
+                            onClick={() => controls.onUseForAgents(variant)}
+                            size="compact"
+                            tone="primary"
+                          >
+                            {t(m.useModel)}
+                          </Button>
+                        ) : null}
+                        {variant.status === "available" ? (
+                          <Button
+                            aria-label={t(m.downloadModel, { name: vm.name })}
+                            disabled={rowDisabled}
+                            loading={requested === "download"}
+                            onClick={() => controls.onDownload(vm.id)}
+                            size="compact"
+                            tone={isRecommendedPick ? "primary" : "subtle"}
+                          >
+                            <Icon icon={Download01Icon} size={12} />
+                            {t(m.actionDownload)}
+                          </Button>
+                        ) : variant.status === "downloading" ? (
+                          <Button
+                            aria-label={t(m.cancelModel, { name: vm.name })}
+                            disabled={rowDisabled}
+                            loading={requested === "cancel"}
+                            onClick={() => controls.onCancel(vm.id)}
+                            size="compact"
+                            tone="ghost"
+                          >
+                            {t(commonMessages.cancel)}
+                          </Button>
+                        ) : variant.status === "idle" ? (
+                          <Button
+                            aria-label={t(m.loadModel, { name: vm.name })}
+                            disabled={rowDisabled}
+                            loading={requested === "load"}
+                            onClick={() => controls.onLoad(variant)}
+                            size="compact"
+                            tone="subtle"
+                          >
+                            {t(m.actionLoad)}
+                          </Button>
+                        ) : variant.status === "loaded" ? (
+                          <Button
+                            aria-label={t(m.unloadModel, { name: vm.name })}
+                            disabled={rowDisabled}
+                            loading={requested === "unload"}
+                            onClick={() => controls.onUnload(variant)}
+                            size="compact"
+                            tone="subtle"
+                          >
+                            {t(m.actionUnload)}
+                          </Button>
+                        ) : variant.status === "loading" ? (
+                          <span className="text-[11px] text-app-info">
+                            {t(m.statusLoading)}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] text-muted-foreground">
+                            {t(m.statusUnavailable)}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-[11px] text-muted-foreground">
+                        {variant.status}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export function ModelFacts({
+  boundAgentNames = [],
   disabled = false,
   entry,
+  expanded = true,
   onCancelEngineUpgrade,
   onUpdateDriver,
   onUpgradeEngine,
+  variantControls,
+  variants,
   view,
 }: {
+  boundAgentNames?: readonly string[];
   disabled?: boolean;
   entry: ModelEntry;
+  expanded?: boolean;
   onCancelEngineUpgrade?: () => void;
   onUpdateDriver?: () => void;
   onUpgradeEngine?: () => void;
+  variantControls?: VariantRowControls;
+  variants?: readonly ModelEntry[];
   view: LocalModelsView;
 }) {
   const t = useT();
@@ -392,14 +722,164 @@ export function ModelFacts({
   // A stopped download holds only a partial file, so it reads like a model
   // not yet on the Computer.
   const onComputer = isModelOnComputer(model, status);
-  // Avoid repeating "Unified memory" under Engine when the Memory column already names it.
   // Until it runs, the figure is what loading needs, as the load check and
   // the info icon count it; once loaded, what it holds.
-  const memorySize = formatGigabytes(
-    status === "loaded" ? model.memory_bytes : requiredLoadBytes(model),
-    t,
-  );
+  const primaryMemBytes =
+    status === "loaded" ? model.memory_bytes : requiredLoadBytes(model);
+  const memorySize = formatGigabytes(primaryMemBytes, t);
   const contextK = contextThousands(model.context_tokens);
+
+  // Architecture & MoE active fraction.
+  const isMoe =
+    model.architecture === "moe" || Boolean(model.active_parameters);
+  const totalBillions = parseParameterBillions(model.parameters);
+  const activeBillions = parseParameterBillions(model.active_parameters);
+  const moeActiveRatio =
+    isMoe &&
+    totalBillions &&
+    activeBillions &&
+    totalBillions > 0 &&
+    activeBillions <= totalBillions
+      ? Math.min(
+          100,
+          Math.max(4, Math.round((activeBillions / totalBillions) * 100)),
+        )
+      : undefined;
+
+  // Quantization spec & fidelity.
+  const fidelity = quantFidelityMeta(model.quant_fidelity, t);
+  const methodLabel = quantMethodLabel(model.quant_method, t);
+  const hasCapabilities =
+    (Array.isArray(model.capabilities) && model.capabilities.length > 0) ||
+    model.vision;
+
+  // Speed & quality metrics.
+  const speedItems: ComparisonBarItem[] = [];
+  const measuredPrefill = model.prompt_tokens_per_second;
+  const measuredDecode = model.tokens_per_second;
+  const estimatedDecode =
+    measuredDecode === undefined
+      ? model.estimated_tokens_per_second
+      : undefined;
+  const maxSpeed = Math.max(
+    measuredPrefill ?? 0,
+    measuredDecode ?? 0,
+    estimatedDecode ?? 0,
+    1,
+  );
+  if (measuredPrefill !== undefined && measuredPrefill > 0) {
+    speedItems.push({
+      colorVar: "var(--telemetry-kv)",
+      displayValue: t(m.speedTokensPerSec, {
+        value: formatTokensPerSec(measuredPrefill),
+      }),
+      id: "prefill",
+      label: t(m.speedPrefill),
+      max: maxSpeed,
+      value: measuredPrefill,
+    });
+  }
+  if (measuredDecode !== undefined && measuredDecode > 0) {
+    speedItems.push({
+      colorVar: "var(--telemetry-weights)",
+      displayValue: t(m.speedTokensPerSec, {
+        value: formatTokensPerSec(measuredDecode),
+      }),
+      id: "decode",
+      label: t(m.speedDecode),
+      max: maxSpeed,
+      value: measuredDecode,
+    });
+  } else if (estimatedDecode !== undefined && estimatedDecode > 0) {
+    speedItems.push({
+      colorVar: "var(--telemetry-weights)",
+      displayValue: t(m.speedEstimatedShort, {
+        value: formatTokensPerSec(estimatedDecode),
+      }),
+      estimated: true,
+      id: "estimated-decode",
+      label: t(m.speedEstimatedDecode),
+      max: Math.max(estimatedDecode, 100),
+      value: estimatedDecode,
+    });
+  }
+
+  const qualityItem: ComparisonBarItem | null =
+    model.quality_score !== undefined && Number.isFinite(model.quality_score)
+      ? {
+          colorVar: "var(--telemetry-compute)",
+          displayValue: t(m.qualityScoreValue, {
+            score: Math.round(model.quality_score),
+          }),
+          id: "quality",
+          label: t(m.qualityScoreLabel),
+          max: 100,
+          value: model.quality_score,
+        }
+      : null;
+
+  const recReasons = (model.recommendation_reasons ?? [])
+    .map((reason) => recommendationReasonLabel(reason, t))
+    .filter((label): label is string => Boolean(label));
+  const deltas = baselineDeltaChips(model.baseline_comparison, t);
+  const showPerformanceSection =
+    speedItems.length > 0 ||
+    qualityItem !== null ||
+    recReasons.length > 0 ||
+    deltas.length > 0;
+
+  // Execution engine, offload & concurrency.
+  const engineDisplay = engineNameCopy(model);
+  const offloadText = offloadModeLabel(model.offload_mode, t);
+  const hostRamBytes =
+    model.host_ram_bytes && model.host_ram_bytes > 0 ? model.host_ram_bytes : 0;
+  const isHybridOffload =
+    model.offload_mode === "hybrid_gpu_ram" || hostRamBytes > 0;
+  const showEngineSection = Boolean(
+    engineDisplay ||
+    model.engine_label ||
+    offloadText ||
+    hostRamBytes > 0 ||
+    model.concurrency !== undefined ||
+    model.concurrency_probing,
+  );
+
+  // Posture diff & degradation.
+  const effectivePosture = model.effective_posture;
+  const requestedPosture = model.requested_posture;
+  const posturesDiffer =
+    Boolean(effectivePosture && requestedPosture) &&
+    (effectivePosture!.context_tokens !== requestedPosture!.context_tokens ||
+      effectivePosture!.slots !== requestedPosture!.slots ||
+      effectivePosture!.kv_cache_quant !== requestedPosture!.kv_cache_quant);
+  const hasDegradationAlert = Boolean(
+    model.degraded ||
+    (model.oom_retries && model.oom_retries > 0) ||
+    model.forced ||
+    model.memory_pressure_warning,
+  );
+  const degradationLabel = degradationReasonLabel(model.degradation_reason, t);
+  const pressureCopy = pressureWarningCopy(model.memory_pressure_warning, t);
+  const showPostureSection = Boolean(
+    effectivePosture || requestedPosture || hasDegradationAlert,
+  );
+
+  // Provenance.
+  const safeSourceHref = safeModelSourceUrl(model.source_url);
+  const descriptionText = model.description?.trim();
+  const showProvenance = Boolean(
+    descriptionText || model.publisher || model.license || safeSourceHref,
+  );
+
+  const showAnatomyMetaStrip = Boolean(
+    model.architecture ||
+    model.active_parameters ||
+    model.quant ||
+    model.bits_per_weight ||
+    fidelity ||
+    methodLabel ||
+    hasCapabilities,
+  );
 
   return (
     <div className="space-y-4">
@@ -443,6 +923,350 @@ export function ModelFacts({
         />
       </div>
 
+      {expanded && showAnatomyMetaStrip ? (
+        <div
+          className="grid gap-3 rounded-xl border border-border/70 bg-card/70 px-3.5 py-3 @lg:grid-cols-2"
+          data-model-anatomy-spec=""
+        >
+          <div className="space-y-2.5">
+            {model.quant ? (
+              <div>
+                <span className="block text-[11px] font-medium text-muted-foreground">
+                  {t(m.quantSpecHeading)}
+                </span>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="rounded-md border border-border/80 bg-muted/65 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                    {model.bits_per_weight
+                      ? `${model.quant} · ${t(m.quantBpw, { bpw: model.bits_per_weight.toFixed(2) })}`
+                      : model.quant}
+                  </span>
+                  {methodLabel ? (
+                    <span className="town-badge town-badge-neutral">
+                      {methodLabel}
+                    </span>
+                  ) : null}
+                  {fidelity ? (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <FidelityPips level={fidelity.level} />
+                      <span>{fidelity.label}</span>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {isMoe && model.active_parameters && model.parameters ? (
+              <div data-moe-active-bar="">
+                <div className="flex items-baseline justify-between gap-2 text-[11px]">
+                  <span className="font-medium text-foreground">
+                    {t(m.archMoeSummary, {
+                      active: model.active_parameters,
+                      total: model.parameters,
+                    })}
+                  </span>
+                  <span className="text-muted-foreground">
+                    {t(m.archActiveRatio, { active: model.active_parameters })}
+                  </span>
+                </div>
+                {moeActiveRatio !== undefined ? (
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none"
+                      style={{
+                        backgroundColor: "var(--telemetry-weights)",
+                        width: `${moeActiveRatio}%`,
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : model.architecture === "dense" ? (
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span className="town-badge town-badge-neutral">
+                  {t(m.archDense)}
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          {hasCapabilities ? (
+            <div>
+              <span className="block text-[11px] font-medium text-muted-foreground">
+                {t(m.capabilitiesHeading)}
+              </span>
+              <CapabilityMatrix
+                ariaLabel={t(m.capabilitiesHeading)}
+                capabilities={model.capabilities}
+                className="mt-1.5"
+                labels={{
+                  coding: t(m.capabilityCoding),
+                  multilingual: t(m.capabilityMultilingual),
+                  reasoning: t(m.capabilityReasoning),
+                  tool_use: t(m.capabilityTools),
+                  vision: t(m.capabilityVision),
+                }}
+                vision={model.vision}
+              />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {expanded && (showPerformanceSection || showEngineSection) ? (
+        <div className="grid gap-3 @lg:grid-cols-2">
+          {showPerformanceSection ? (
+            <div
+              className="space-y-2.5 rounded-xl border border-border/70 bg-card/70 px-3.5 py-3"
+              data-model-performance=""
+            >
+              <span className="block text-xs font-medium text-foreground">
+                {t(m.performanceHeading)}
+              </span>
+              {speedItems.length > 0 ? (
+                <ComparisonBar compact items={speedItems} />
+              ) : null}
+              {qualityItem ? (
+                <ComparisonBar compact items={[qualityItem]} />
+              ) : null}
+              {deltas.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {deltas.map((delta) => (
+                    <span
+                      className="rounded-sm border border-border/60 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground"
+                      key={delta}
+                    >
+                      {delta}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              {recReasons.length > 0 ? (
+                <div className="border-t border-border/50 pt-2">
+                  <span className="block text-[11px] text-muted-foreground">
+                    {t(m.recommendationReasonsHeading)}
+                  </span>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {recReasons.map((reason) => (
+                      <span
+                        className="town-badge town-badge-neutral"
+                        key={reason}
+                      >
+                        {reason}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {showEngineSection ? (
+            <div
+              className="space-y-2.5 rounded-xl border border-border/70 bg-card/70 px-3.5 py-3"
+              data-model-engine-placement=""
+            >
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Icon
+                  className="text-muted-foreground"
+                  icon={CpuIcon}
+                  size={13}
+                />
+                {t(m.engineAndOffloadHeading)}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {engineDisplay ? (
+                  <span className="rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground">
+                    {engineDisplay}
+                  </span>
+                ) : null}
+                {offloadText ? (
+                  <span className="town-badge town-badge-neutral">
+                    {offloadText}
+                  </span>
+                ) : null}
+                {model.concurrency_probing ? (
+                  <StatusPill tone="info">{t(m.concurrencyProbing)}</StatusPill>
+                ) : model.concurrency !== undefined && model.concurrency > 0 ? (
+                  <span className="town-badge town-badge-neutral tabular-nums">
+                    {t(m.concurrencySlots, { count: model.concurrency })}
+                  </span>
+                ) : null}
+              </div>
+              {model.engine_label && model.engine_label !== engineDisplay ? (
+                <p className="text-[11px] text-muted-foreground">
+                  {model.engine_label}
+                </p>
+              ) : null}
+              {isHybridOffload && hostRamBytes > 0 ? (
+                <div data-hybrid-offload-bar="">
+                  <SegmentedBar
+                    ariaLabel={t(m.offloadHybridGpuRam)}
+                    formatValue={(bytes) => formatGigabytes(bytes, t)}
+                    segments={[
+                      {
+                        colorVar: "var(--telemetry-weights)",
+                        id: "vram",
+                        interactive: false,
+                        label: t(m.offloadVramLabel),
+                        value: primaryMemBytes,
+                      },
+                      {
+                        colorVar: "var(--telemetry-kv)",
+                        id: "host-ram",
+                        interactive: false,
+                        label: t(m.offloadHostRamLabel),
+                        value: hostRamBytes,
+                      },
+                    ]}
+                    showLegend
+                    size="sm"
+                    total={primaryMemBytes + hostRamBytes}
+                  />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {expanded && showPostureSection ? (
+        <div
+          className={cn(
+            "rounded-xl border px-3.5 py-3 text-xs",
+            hasDegradationAlert
+              ? "border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/45"
+              : "border-border/70 bg-card/70",
+          )}
+          data-model-posture-diff=""
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+              {hasDegradationAlert ? (
+                <Icon
+                  className="text-app-warning"
+                  icon={Alert02Icon}
+                  size={13}
+                />
+              ) : null}
+              {t(m.postureHeading)}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {model.degraded ? (
+                <StatusPill tone="warning">
+                  {t(m.postureDegradedBadge)}
+                </StatusPill>
+              ) : null}
+              {model.oom_retries && model.oom_retries > 0 ? (
+                <StatusPill tone="warning">
+                  {t(m.postureOomRetriesBadge, { count: model.oom_retries })}
+                </StatusPill>
+              ) : null}
+              {model.forced ? (
+                <StatusPill tone="warning">
+                  {t(m.postureForcedBadge)}
+                </StatusPill>
+              ) : null}
+              {pressureCopy ? (
+                <StatusPill
+                  tone={
+                    model.memory_pressure_warning?.level === "high"
+                      ? "danger"
+                      : "warning"
+                  }
+                >
+                  {pressureCopy.label}
+                </StatusPill>
+              ) : null}
+            </div>
+          </div>
+
+          {effectivePosture || requestedPosture ? (
+            <div className="mt-2 grid gap-2 sm:grid-cols-2">
+              {effectivePosture ? (
+                <div className="rounded-lg bg-background/70 px-2.5 py-1.5">
+                  <span className="block text-[10px] text-muted-foreground">
+                    {t(m.postureEffectiveLabel)}
+                  </span>
+                  <span className="font-mono text-xs tabular-nums text-foreground">
+                    {formatPostureFull(effectivePosture, t)}
+                  </span>
+                </div>
+              ) : null}
+              {requestedPosture && (posturesDiffer || !effectivePosture) ? (
+                <div className="rounded-lg bg-background/70 px-2.5 py-1.5">
+                  <span className="block text-[10px] text-muted-foreground">
+                    {t(m.postureRequestedLabel)}
+                  </span>
+                  <span className="font-mono text-xs tabular-nums text-muted-foreground">
+                    {formatPostureFull(requestedPosture, t)}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {degradationLabel || pressureCopy ? (
+            <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+              {[degradationLabel, pressureCopy?.detail]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {expanded && onComputer && boundAgentNames.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-card/70 px-3.5 py-2.5 text-xs"
+          data-model-bound-agents=""
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+            <Icon icon={BotIcon} size={13} />
+            {t(m.usedByHeading)}
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {boundAgentNames.map((agentName) => (
+              <span className="town-badge town-badge-neutral" key={agentName}>
+                {agentName}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {expanded && view.viewer_is_owner && model.storage ? (
+        <ModelStorageBreakdown
+          ariaLabel={t(m.modelStorageHeading)}
+          copiedLabel={t(m.modelStorageCopiedPath)}
+          copyFailedLabel={t(commonMessages.copyFailed)}
+          copyPathLabel={t(m.modelStorageCopyPath)}
+          dir={model.storage.dir}
+          diskBytes={model.storage.disk_bytes}
+          files={model.storage.files}
+          formatBytes={(bytes) => formatGigabytes(bytes, t)}
+          headingLabel={t(m.modelStorageHeading)}
+          missingLabel={t(m.modelStorageMissing)}
+          primaryPath={model.storage.primary_path}
+          roleLabels={{
+            mmproj: t(m.modelStorageRoleMmproj),
+            other: t(m.modelStorageRoleOther),
+            weights: t(m.modelStorageRoleWeights),
+          }}
+          sharedLabel={t(m.modelStorageShared)}
+          viewerIsOwner={view.viewer_is_owner}
+        />
+      ) : null}
+
+      {expanded && variants && variants.length > 1 ? (
+        <VariantComparisonTable
+          controls={variantControls}
+          defaultModelId={model.id}
+          disabled={disabled}
+          t={t}
+          variants={variants}
+        />
+      ) : null}
+
       <LocalModelEngineUpgradeSection
         disabled={disabled}
         entry={entry}
@@ -451,6 +1275,54 @@ export function ModelFacts({
         onUpgradeEngine={onUpgradeEngine}
         view={view}
       />
+
+      {expanded && showProvenance ? (
+        <footer
+          className="space-y-1.5 border-t border-border/50 pt-3 text-xs text-muted-foreground"
+          data-model-provenance=""
+        >
+          {descriptionText ? (
+            <p className="leading-relaxed text-foreground/85">
+              {descriptionText}
+            </p>
+          ) : null}
+          {model.publisher || model.license || safeSourceHref ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              {model.publisher ? (
+                <span>
+                  <span className="text-muted-foreground/80">
+                    {t(m.provenancePublisher)}:
+                  </span>{" "}
+                  <span className="font-medium text-foreground/90">
+                    {model.publisher}
+                  </span>
+                </span>
+              ) : null}
+              {model.license ? (
+                <span>
+                  <span className="text-muted-foreground/80">
+                    {t(m.provenanceLicense)}:
+                  </span>{" "}
+                  <span className="font-medium text-foreground/90">
+                    {model.license}
+                  </span>
+                </span>
+              ) : null}
+              {safeSourceHref ? (
+                <a
+                  className="inline-flex items-center gap-1 font-medium text-foreground underline underline-offset-2 transition-colors hover:text-app-info"
+                  href={safeSourceHref}
+                  rel="noopener noreferrer"
+                  target="_blank"
+                >
+                  <span>{t(m.provenanceSourceLink)}</span>
+                  <Icon icon={LinkSquare02Icon} size={11} />
+                </a>
+              ) : null}
+            </div>
+          ) : null}
+        </footer>
+      ) : null}
     </div>
   );
 }

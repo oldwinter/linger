@@ -408,7 +408,7 @@ describe("LocalModelsPage", () => {
       within(details).getByRole("button", { name: "Show API address" }),
     );
     expect(details).toHaveTextContent("http://127.0.0.1:18100/v1");
-    expect(details).not.toHaveTextContent("Qwen3 Coder 30B for tests.");
+    expect(details).toHaveTextContent("Qwen3 Coder 30B for tests.");
 
     // The chevron opens a row too, and opening one leaves the others open.
     fireEvent.click(card("Gemma 3 4B").querySelector("button[aria-hidden]")!);
@@ -999,9 +999,9 @@ describe("LocalModelsPage", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Gemma 3 27B" }));
     const details = screen.getByRole("region", { name: "Gemma 3 27B details" });
-    // The row says it starts again on its own; the details repeat nothing.
+    // The row says it starts again on its own; bound Agents surface in the row chip and expanded anatomy.
     expect(statusOf("Gemma 3 27B")).toBe("Stopped · starts when needed");
-    expect(details).not.toHaveTextContent("Writer");
+    expect(details).toHaveTextContent("Writer");
     fireEvent.click(
       within(details).getByRole("button", { name: "Remove from computer" }),
     );
@@ -1543,11 +1543,17 @@ describe("LocalModelsPage", () => {
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
-    // Details carry the key figures only; the catalog metadata stays out.
+    // Expanded details awaken Tier-A anatomy, provenance, and model card link.
     expect(details).toHaveTextContent("30BParameters21.4 GBMemory");
-    expect(details).not.toHaveTextContent("Alibaba Cloud");
-    expect(details).not.toHaveTextContent("Apache-2.0");
-    expect(within(details).queryByRole("link")).not.toBeInTheDocument();
+    expect(details).toHaveTextContent("MoE 3B / 30B");
+    expect(details).toHaveTextContent("Alibaba Cloud");
+    expect(details).toHaveTextContent("Apache-2.0");
+    expect(
+      within(details).getByRole("link", { name: "Model card" }),
+    ).toHaveAttribute(
+      "href",
+      "https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    );
   });
 
   it("distinguishes card states and keeps a single-node responsive header without competing utilities", async () => {
@@ -3228,7 +3234,7 @@ describe("Model source", () => {
     fireEvent.click(screen.getByRole("button", { name: "Idle Used 8B" }));
     expect(
       screen.getByRole("region", { name: "Idle Used 8B details" }),
-    ).not.toHaveTextContent("Research agent");
+    ).toHaveTextContent("Research agent");
 
     // Details modal includes Other apps in the legend when external apps hold memory.
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
@@ -5628,13 +5634,13 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ).toBeNull();
     expect(screen.queryByText(modelsDir)).toBeNull();
 
-    // Expanded model facts count On disk from storage and show no file path.
+    // Expanded model facts show owner-only storage breakdown with copyable primary path.
     fireEvent.click(screen.getByRole("button", { name: "Qwen3 Coder 30B" }));
     const details = screen.getByRole("region", {
       name: "Qwen3 Coder 30B details",
     });
     expect(details).toHaveTextContent("19.2 GB");
-    expect(within(details).queryByText(primaryPath)).toBeNull();
+    expect(within(details).getByText(primaryPath)).toBeVisible();
     expect(openFolder).not.toHaveBeenCalled();
   });
 
@@ -5672,8 +5678,8 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await findModels();
 
     const row = card("Qwen3 8B");
-    // The info icon explains it; the row carries no posture pill.
-    expect(within(row).queryByText(/Low-memory mode/u)).toBeNull();
+    // Row surfaces an explicit neutral-amber posture badge alongside the info tooltip.
+    expect(within(row).getByText(/Low-memory mode/u)).toBeVisible();
     expect(infoOf("Qwen3 8B")).toEqual({
       text: "Running under tight memory — closing unused apps improves responsiveness.",
       tone: "warning",
@@ -6754,8 +6760,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     expect(within(inklingCard).queryByRole("combobox")).toBeNull();
     expect(statusOf("Inkling 2 Mini")).toBe("");
 
-    // With nothing wrong, the info icon shows the description, which the
-    // details no longer repeat.
+    // Expanded details awaken Tier-A anatomy, provenance, quant spec, and sibling variants.
     expect(infoOf("Inkling 2 Mini")).toEqual({
       text: "Fast local coding and reasoning model tuned for desktop GPUs.",
       tone: undefined,
@@ -6764,11 +6769,11 @@ describe("Featured Inkling 2 Mini spotlight", () => {
       within(inklingCard).getByRole("button", { name: "Inkling 2 Mini" }),
     );
     const details = within(inklingCard).getByRole("region");
-    expect(details).not.toHaveTextContent(
+    expect(details).toHaveTextContent(
       "Fast local coding and reasoning model tuned for desktop GPUs.",
     );
-    expect(details).not.toHaveTextContent("GSQ-RCO-IQ3_S");
-    expect(details).not.toHaveTextContent("tokens/s");
+    expect(details).toHaveTextContent("GSQ-RCO-IQ3_S");
+    expect(details).toHaveTextContent("~96.0 tok/s est.");
 
     // Once loaded, best_for_host keeps the same Recommended pill.
     cleanup();

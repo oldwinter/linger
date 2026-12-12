@@ -38,7 +38,6 @@ import {
   sortLocalTtsVoices,
   resolveSelectedTtsModel,
   ttsActionErrorCopy,
-  ttsFallbackReasonCopy,
 } from "./voice-tts-copy";
 import { TtsModelDialogs, VoiceTtsModelRow } from "./voice-tts-model-row";
 import {
@@ -567,13 +566,6 @@ export function VoiceTtsSection({
     (!ttsRuntime.active_model ||
       ttsRuntime.active_model === library.selectedModel?.id),
   );
-  const ttsFallbackNotice =
-    localEngineActive &&
-    ttsRuntime?.fallback_reason &&
-    library.selectedModel &&
-    library.selectedModel.id === ttsRuntime.active_model
-      ? ttsFallbackReasonCopy(ttsRuntime.fallback_reason, t)
-      : undefined;
 
   return (
     <SettingsSection title={t(m.speakingHeading)}>
@@ -591,13 +583,6 @@ export function VoiceTtsSection({
                   {ttsRuntime?.fallback_detail || t(m.statusLoadFailed)}
                 </FormFeedback>
               </div>
-            ) : ttsFallbackNotice ? (
-              <p
-                className="mb-2.5 px-1 text-xs text-muted-foreground"
-                role="status"
-              >
-                {ttsFallbackNotice}
-              </p>
             ) : null}
             <VoiceTtsModelRow
               canAct={library.canAct}
