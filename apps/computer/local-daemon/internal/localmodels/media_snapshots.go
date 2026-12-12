@@ -6,18 +6,18 @@ import (
 
 // Snapshot returns a copy of the latest cached local speech snapshot, or nil
 // when none has been observed yet.
-func (l *SpeechLibrary) Snapshot() *wire.LocalSpeechSnapshot {
-	if l == nil {
+func (s *SpeechLibrary) Snapshot() *wire.LocalSpeechSnapshot {
+	if s == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.current == nil {
 		return nil
 	}
-	copied := *l.current
-	if l.current.Runtime != nil {
-		rt := *l.current.Runtime
+	copied := *s.current
+	if s.current.Runtime != nil {
+		rt := *s.current.Runtime
 		copied.Runtime = &rt
 	}
 	return &copied
@@ -25,18 +25,18 @@ func (l *SpeechLibrary) Snapshot() *wire.LocalSpeechSnapshot {
 
 // Snapshot returns a copy of the latest cached local TTS snapshot, or nil
 // when none has been observed yet.
-func (l *TtsLibrary) Snapshot() *wire.LocalTtsSnapshot {
-	if l == nil {
+func (t *TtsLibrary) Snapshot() *wire.LocalTtsSnapshot {
+	if t == nil {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.current == nil {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current == nil {
 		return nil
 	}
-	copied := *l.current
-	if l.current.Runtime != nil {
-		rt := *l.current.Runtime
+	copied := *t.current
+	if t.current.Runtime != nil {
+		rt := *t.current.Runtime
 		copied.Runtime = &rt
 	}
 	return &copied
