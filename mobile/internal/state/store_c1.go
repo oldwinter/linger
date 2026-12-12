@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
@@ -990,21 +989,8 @@ func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, e
 		s.SetTransientError(api.PresentError(err))
 		return api.Routine{}, err
 	}
-	s.mu.Lock()
-	replaced := false
-	for i := range s.routines {
-		if s.routines[i].ID == updated.ID {
-			s.routines[i] = updated
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		s.routines = append([]api.Routine{updated}, s.routines...)
-	}
-	s.transientError = ""
-	s.mu.Unlock()
-	s.notify()
+	s.ApplyRoutineChange(ctx, client, targetID, &updated)
+	s.ClearTransientError()
 	return updated, nil
 }
 
@@ -1110,60 +1096,6 @@ func (s *AppStore) currentAppVersion() string {
 		}
 	}
 	return updater.CurrentVersion()
-}
-
-func fetchAllRoomRoutines(ctx context.Context, client *api.Client, rooms []api.RoomListItem) []api.Routine {
-	if client == nil || len(rooms) == 0 {
-		return nil
-	}
-	const maxConcurrent = 4
-	sem := make(chan struct{}, maxConcurrent)
-	type roomResult struct {
-		idx      int
-		routines []api.Routine
-	}
-	results := make([]roomResult, len(rooms))
-	var wg sync.WaitGroup
-	for i, rm := range rooms {
-		if strings.TrimSpace(rm.ID) == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(idx int, roomID string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			if rts, err := client.ListRoomRoutines(ctx, roomID); err == nil && len(rts) > 0 {
-				results[idx] = roomResult{idx: idx, routines: rts}
-			}
-		}(i, rm.ID)
-	}
-	wg.Wait()
-
-	seen := make(map[string]struct{})
-	var all []api.Routine
-	for _, res := range results {
-		for _, rt := range res.routines {
-			if rt.ID != "" {
-				if _, ok := seen[rt.ID]; ok {
-					continue
-				}
-				seen[rt.ID] = struct{}{}
-			}
-			all = append(all, rt)
-		}
-	}
-	sort.SliceStable(all, func(i, j int) bool {
-		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
-			return all[i].UpdatedAt.After(all[j].UpdatedAt)
-		}
-		return all[i].ID < all[j].ID
-	})
-	return all
 }
 
 // SyncRunPresentation pulls latest incremental runtime presentation events for runID.

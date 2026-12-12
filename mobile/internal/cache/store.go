@@ -268,6 +268,43 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("cache: migrate v3: %w", v3Err)
 		}
 	}
+	// A v3 upsert could replace the payload and indexes but leave room_id
+	// unchanged. Require agreement with the cached directory before inferring
+	// a source. Newer pages carry explicit sources, including shared Rooms.
+	if maxVer < 4 {
+		v4 := []Statement{
+			{SQL: `CREATE TABLE IF NOT EXISTS routine_pages (
+				tenant_id TEXT NOT NULL,
+				room_id TEXT NOT NULL,
+				payload_json TEXT NOT NULL,
+				PRIMARY KEY (tenant_id, room_id)
+			)`},
+			{SQL: `DELETE FROM routines WHERE NOT EXISTS (
+				SELECT 1 FROM rooms r WHERE r.room_id=routines.room_id
+				AND trim(r.tenant_id)<>'' AND trim(r.room_id)<>'' AND trim(routines.routine_id)<>''
+				AND CASE WHEN json_valid(r.payload_json) AND json_valid(routines.payload_json) THEN
+					json_extract(r.payload_json, '$.id')=r.room_id
+					AND json_extract(r.payload_json, '$.tenant_id')=r.tenant_id
+					AND json_extract(routines.payload_json, '$.id')=routines.routine_id
+					AND json_extract(routines.payload_json, '$.room_id')=r.room_id
+				END
+			)`},
+			{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND NOT EXISTS (
+				SELECT 1 FROM routines WHERE routine_id=search_fts.entity_id AND room_id=search_fts.room_id
+			)`},
+			{SQL: `DELETE FROM entity_embeddings WHERE entity_type='routine' AND NOT EXISTS (
+				SELECT 1 FROM routines WHERE routine_id=entity_embeddings.entity_id AND room_id=entity_embeddings.room_id
+			)`},
+			{SQL: `INSERT OR IGNORE INTO routine_pages(tenant_id, room_id, payload_json)
+				SELECT rooms.tenant_id, rooms.room_id, json_group_array(json(routines.payload_json))
+				FROM routines JOIN rooms ON rooms.room_id=routines.room_id
+				GROUP BY rooms.tenant_id, rooms.room_id`},
+			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
+		}
+		if err := s.db.Transaction(ctx, v4); err != nil {
+			return fmt.Errorf("cache: migrate v4: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -469,41 +506,6 @@ func (s *Store) ListWorkItems(ctx context.Context, tenantID string) ([]api.WorkI
 		}
 	}
 	return out, nil
-}
-
-// UpsertRoutines stores routines and updates search_fts.
-func (s *Store) UpsertRoutines(ctx context.Context, routines []api.Routine) error {
-	if len(routines) == 0 {
-		return nil
-	}
-	stmts := make([]Statement, 0, len(routines)*3)
-	for _, rt := range routines {
-		raw, err := json.Marshal(rt)
-		if err != nil {
-			return err
-		}
-		enabledInt := 0
-		if rt.Enabled {
-			enabledInt = 1
-		}
-		stmts = append(stmts,
-			Statement{
-				SQL: `INSERT INTO routines(routine_id, room_id, name, instruction, enabled, payload_json, updated_at)
-				      VALUES (?, ?, ?, ?, ?, ?, ?)
-				      ON CONFLICT(routine_id) DO UPDATE SET
-				        name=excluded.name, instruction=excluded.instruction, enabled=excluded.enabled,
-				        payload_json=excluded.payload_json, updated_at=excluded.updated_at`,
-				Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction, enabledInt, string(raw), rt.UpdatedAt.UTC().Format(time.RFC3339Nano)},
-			},
-			Statement{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND entity_id=?`, Args: []any{rt.ID}},
-			Statement{SQL: `INSERT INTO search_fts(entity_type, entity_id, room_id, title, body) VALUES ('routine', ?, ?, ?, ?)`, Args: []any{rt.ID, rt.RoomID, rt.Name, rt.Instruction}},
-		)
-		if embStmt, ok := s.buildEmbeddingStatement("routine", rt.ID, rt.RoomID, rt.Name, rt.Instruction); ok {
-			stmts = append(stmts, embStmt)
-		}
-	}
-	err := s.db.Transaction(ctx, stmts)
-	return err
 }
 
 // UpsertPocketNotes stores pocket notes and updates search_fts.
@@ -932,6 +934,7 @@ func (s *Store) Clear(ctx context.Context) error {
 		{SQL: `DELETE FROM actors`},
 		{SQL: `DELETE FROM work_items`},
 		{SQL: `DELETE FROM routines`},
+		{SQL: `DELETE FROM routine_pages`},
 		{SQL: `DELETE FROM pocket_notes`},
 		{SQL: `DELETE FROM documents`},
 		{SQL: `DELETE FROM local_models_snapshot`},

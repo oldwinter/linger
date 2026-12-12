@@ -73,6 +73,7 @@ type memoryDB struct {
 	actors      map[string]memPayloadRow
 	workItems   map[string]memPayloadRow
 	routines    map[string]memPayloadRow
+	rtPages     map[[2]string]string
 	pocketNotes map[string]memPocketNoteRow
 	documents   map[string]memPayloadRow
 	localModels map[string]string
@@ -92,6 +93,7 @@ func newMemoryDB() *memoryDB {
 		actors:      map[string]memPayloadRow{},
 		workItems:   map[string]memPayloadRow{},
 		routines:    map[string]memPayloadRow{},
+		rtPages:     map[[2]string]string{},
 		pocketNotes: map[string]memPocketNoteRow{},
 		documents:   map[string]memPayloadRow{},
 		localModels: map[string]string{},
@@ -129,6 +131,7 @@ type memoryDBSnapshot struct {
 	actors      map[string]memPayloadRow
 	workItems   map[string]memPayloadRow
 	routines    map[string]memPayloadRow
+	rtPages     map[[2]string]string
 	pocketNotes map[string]memPocketNoteRow
 	documents   map[string]memPayloadRow
 	localModels map[string]string
@@ -154,6 +157,7 @@ func (m *memoryDB) snapshotLocked() memoryDBSnapshot {
 		actors:      maps.Clone(m.actors),
 		workItems:   maps.Clone(m.workItems),
 		routines:    maps.Clone(m.routines),
+		rtPages:     maps.Clone(m.rtPages),
 		pocketNotes: maps.Clone(m.pocketNotes),
 		documents:   maps.Clone(m.documents),
 		localModels: maps.Clone(m.localModels),
@@ -174,6 +178,7 @@ func (m *memoryDB) restoreLocked(s memoryDBSnapshot) {
 	m.actors = s.actors
 	m.workItems = s.workItems
 	m.routines = s.routines
+	m.rtPages = s.rtPages
 	m.pocketNotes = s.pocketNotes
 	m.documents = s.documents
 	m.localModels = s.localModels
@@ -252,6 +257,15 @@ func (m *memoryDB) Query(ctx context.Context, rawSQL string, args ...any) (Rows,
 
 	case strings.HasPrefix(norm, "SELECT payload_json FROM work_items"):
 		return queryPayloadTable(m.workItems, optionalStringArg(args, 0)), nil
+
+	case norm == "SELECT room_id, payload_json FROM routine_pages WHERE tenant_id=?":
+		var rows Rows
+		for key, payload := range m.rtPages {
+			if key[0] == asString(args, 0) {
+				rows.Values = append(rows.Values, []any{key[1], payload})
+			}
+		}
+		return rows, nil
 
 	case strings.HasPrefix(norm, "SELECT payload_json FROM routines"):
 		return queryPayloadTable(m.routines, ""), nil
@@ -360,6 +374,24 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		m.workItems[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 7), updatedAt: asString(args, 8)}
 		return nil
 
+	case strings.HasPrefix(norm, "DELETE FROM routines WHERE NOT EXISTS ("),
+		strings.HasPrefix(norm, "DELETE FROM search_fts WHERE entity_type='routine' AND NOT EXISTS ("),
+		strings.HasPrefix(norm, "DELETE FROM entity_embeddings WHERE entity_type='routine' AND NOT EXISTS ("),
+		strings.HasPrefix(norm, "INSERT OR IGNORE INTO routine_pages("):
+		// The in-memory database is always created empty and has no v3 rows.
+		return nil
+	case strings.HasPrefix(norm, "INSERT OR REPLACE INTO routine_pages("):
+		m.rtPages[[2]string{asString(args, 0), asString(args, 1)}] = asString(args, 2)
+		return nil
+	case norm == "DELETE FROM routine_pages WHERE tenant_id=? AND room_id=?":
+		delete(m.rtPages, [2]string{asString(args, 0), asString(args, 1)})
+		return nil
+	case norm == "DELETE FROM routines WHERE routine_id=?":
+		delete(m.routines, asString(args, 0))
+		return nil
+	case norm == deleteRoutineEmbedding:
+		delete(m.embeddings, "routine\x00"+asString(args, 0))
+		return nil
 	case strings.HasPrefix(norm, "INSERT INTO routines("):
 		m.routines[asString(args, 0)] = memPayloadRow{payload: asString(args, 5), updatedAt: asString(args, 6)}
 		return nil
@@ -533,6 +565,8 @@ func (m *memoryDB) clearTableLocked(table string) {
 		clear(m.actors)
 	case "work_items":
 		clear(m.workItems)
+	case "routine_pages":
+		clear(m.rtPages)
 	case "routines":
 		clear(m.routines)
 	case "pocket_notes":

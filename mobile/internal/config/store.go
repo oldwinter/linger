@@ -596,26 +596,51 @@ func (s *Store) UpdateHostMeta(id, name, tailscaleURL string) (bool, error) {
 	return false, nil
 }
 
-// UpdateHostAccountID atomically records the hydrated TeamHub account ID on an
-// existing host profile without clobbering concurrent metadata updates.
-func (s *Store) UpdateHostAccountID(id, accountID string) (bool, error) {
-	id = strings.TrimSpace(id)
+// UpdateActiveHostIdentity records a verified account and tenant together. An
+// authoritative empty tenant clears the previous offline selection. The
+// boolean reports whether this host is still active, even on a no-op.
+func (s *Store) UpdateActiveHostIdentity(id, accountID, tenantID string) (current bool, err error) {
 	accountID = strings.TrimSpace(accountID)
-	if id == "" || accountID == "" {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" || id != s.app.ActiveHostID {
 		return false, nil
 	}
+	for i := range s.hosts {
+		h := &s.hosts[i]
+		if h.ID != id {
+			continue
+		}
+		if accountID == "" {
+			accountID = h.AccountID
+		}
+		if h.AccountID == accountID && h.TenantID == tenantID {
+			return true, nil
+		}
+		oldAccount, oldTenant := h.AccountID, h.TenantID
+		h.AccountID, h.TenantID = accountID, tenantID
+		if err := s.prefs.Set(prefsHostsKey, s.hosts); err != nil {
+			h.AccountID, h.TenantID = oldAccount, oldTenant
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// RecordHostConnection updates only connection metrics. An activation can
+// finish after a later identity refresh or a profile edit.
+func (s *Store) RecordHostConnection(id string, rttMs int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.hosts {
 		if s.hosts[i].ID == id {
-			if s.hosts[i].AccountID == accountID {
-				return false, nil
-			}
-			s.hosts[i].AccountID = accountID
-			return true, s.prefs.Set(prefsHostsKey, s.hosts)
+			s.hosts[i].LastConnectedAt = time.Now().UTC()
+			s.hosts[i].LastRTTMs = rttMs
+			return s.prefs.Set(prefsHostsKey, s.hosts)
 		}
 	}
-	return false, nil
+	return nil
 }
 
 // UpdateHostRelayConfig atomically updates a saved host's E2EE Relay URL,

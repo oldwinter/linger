@@ -750,8 +750,9 @@ func TestRoomOrgCloudSyncMultiHostSwitchAndCloseZeroLeak(t *testing.T) {
 	cfgStore := config.NewStore(prefs, secrets)
 
 	for _, entry := range []struct {
-		srv *testutil.FakeServer
-	}{{srvA}, {srvB}} {
+		srv       *testutil.FakeServer
+		accountID string
+	}{{srvA, ""}, {srvB, "acc_b"}} {
 		if err := cfgStore.UpsertHost(config.HostProfile{
 			ID:             entry.srv.HostID,
 			Name:           entry.srv.HostName,
@@ -760,6 +761,7 @@ func TestRoomOrgCloudSyncMultiHostSwitchAndCloseZeroLeak(t *testing.T) {
 			TLS:            true,
 			TLSFingerprint: entry.srv.Fingerprint,
 			TenantID:       entry.srv.TenantID,
+			AccountID:      entry.accountID,
 		}); err != nil {
 			t.Fatalf("UpsertHost %s: %v", entry.srv.HostID, err)
 		}
@@ -768,11 +770,8 @@ func TestRoomOrgCloudSyncMultiHostSwitchAndCloseZeroLeak(t *testing.T) {
 		}
 	}
 
-	// Pre-seed local Host B organization under host_b + acc_b (also set Host B AccountID)
+	// Pre-seed local Host B organization under host_b + acc_b
 	// to verify instant local-first render on switch without Account A bleeding into Host B.
-	if _, err := cfgStore.UpdateHostAccountID("host_b", "acc_b"); err != nil {
-		t.Fatalf("UpdateHostAccountID host_b: %v", err)
-	}
 	if err := cfgStore.SetRoomSidebarOrganization(config.RoomOrganizationScopeKey("host_b", "acc_b"), config.RoomSidebarOrganization{
 		SortMode: config.RoomSortModeRunningFirst,
 	}); err != nil {

@@ -168,7 +168,7 @@ internal fun WorkRoutinesSegment(
 
         PullToRefreshBox(
             isRefreshing = ui.routinesLoading && ui.routinesLoaded,
-            onRefresh = { controller.refreshRoutines() },
+            onRefresh = { controller.refreshRoutines(refresh = true) },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),

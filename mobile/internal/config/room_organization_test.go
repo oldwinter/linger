@@ -141,8 +141,14 @@ func TestStorePersistsRoomOrganizationPerHostAndCleansUpOnRemoveHost(t *testing.
 	if err := s1.UpsertHost(HostProfile{ID: "h2", Name: "Mac 2", Mode: HostModeCompanion, PrimaryURL: "https://h2.local"}); err != nil {
 		t.Fatalf("UpsertHost h2: %v", err)
 	}
-	if updated, err := s1.UpdateHostAccountID("h1", "acc_1"); err != nil || !updated {
-		t.Fatalf("UpdateHostAccountID: updated=%v err=%v", updated, err)
+	if err := s1.SetActiveHost("h1"); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := s1.UpdateActiveHostIdentity("h1", "acc_1", "ten_1"); err != nil || !current {
+		t.Fatalf("UpdateActiveHostIdentity: current=%v err=%v", current, err)
+	}
+	if err := s1.RecordHostConnection("h1", 42); err != nil {
+		t.Fatal(err)
 	}
 
 	k1 := RoomOrganizationScopeKey("h1", "acc_1")
@@ -167,7 +173,7 @@ func TestStorePersistsRoomOrganizationPerHostAndCleansUpOnRemoveHost(t *testing.
 	// Reload from disk into a fresh Store instance.
 	s2 := NewStore(NewFilePreferencesBackend(prefsPath), NewFileSecretsBackend(secretsPath))
 	h1, ok := s2.Host("h1")
-	if !ok || h1.AccountID != "acc_1" {
+	if !ok || h1.AccountID != "acc_1" || h1.TenantID != "ten_1" || h1.LastRTTMs != 42 || h1.LastConnectedAt.IsZero() {
 		t.Fatalf("reloaded host h1 = %+v (ok=%v)", h1, ok)
 	}
 	org1, ok := s2.RoomSidebarOrganization(k1)

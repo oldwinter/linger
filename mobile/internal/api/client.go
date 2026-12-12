@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,7 @@ type ErrorDetail struct {
 
 // APIError represents the structured error envelope returned by TeamHub and Companion Gateway.
 type APIError struct {
+	RetryAfter time.Time `json:"-"`
 	StatusCode int
 	Code       string          `json:"code"`
 	Message    string          `json:"message"`
@@ -759,7 +761,15 @@ func (c *Client) doJSON(ctx context.Context, client *http.Client, method, path s
 		return fmt.Errorf("api: response exceeds maximum allowed size (%d bytes)", maxJSONResponseBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parseAPIError(resp.StatusCode, raw)
+		apiErr := parseAPIError(resp.StatusCode, raw)
+		if value := resp.Header.Get("Retry-After"); value != "" {
+			if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+				apiErr.RetryAfter = time.Now().Add(time.Duration(seconds) * time.Second)
+			} else if until, err := http.ParseTime(value); err == nil {
+				apiErr.RetryAfter = until
+			}
+		}
+		return apiErr
 	}
 	if out == nil || len(bytes.TrimSpace(raw)) == 0 {
 		return nil
