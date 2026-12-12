@@ -2,5 +2,5 @@
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": "src" },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/**/*.test.ts", "src/test-support"]
+  "exclude": ["src/**/*.test.ts", "src/**/*.tear.ts", "src/test-support"]
 }
