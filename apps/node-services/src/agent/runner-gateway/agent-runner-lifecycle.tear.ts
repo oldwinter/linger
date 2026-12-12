@@ -210,12 +210,12 @@ class LifecycleHarness {
       }
 
       case "deleteAgent": {
+        // Like ensure and placement, record intent in mutation submission order.
+        // A delayed completion must not undo a later queued ensure.
+        this.agentDeleted = true;
         this.pendingMutations += 1;
         void this.lifecycle
           .finalizeDeletedLocalAgentRunner(AGENT_ID)
-          .then(() => {
-            this.agentDeleted = true;
-          })
           .catch(() => undefined)
           .finally(() => {
             this.pendingMutations -= 1;
