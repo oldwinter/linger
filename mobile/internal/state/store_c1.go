@@ -144,19 +144,23 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	if roomID == "" {
 		return nil
 	}
-	client := s.Client()
-	s.mu.RLock()
+	s.mu.Lock()
+	client, gen := s.client, s.connGen
 	cs := s.cacheStore
 	cursor := ""
 	if older {
 		cursor = s.roomNextCursor[roomID]
+	} else {
+		// Record the selection before I/O. Neither pagination nor a late
+		// response from another room should move the live detail target.
+		s.roomBodies.current = roomID
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	if !older && cs != nil {
 		if cached, err := cs.ListMessages(ctx, roomID, 100); err == nil && len(cached) > 0 {
 			s.mu.Lock()
-			if len(s.roomMessages[roomID]) == 0 {
+			if s.connGen == gen && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) == 0 {
 				s.roomMessages[roomID] = cached
 				s.rebuildPendingDecisionsLocked()
 			}
@@ -167,7 +171,9 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 
 	if client == nil {
 		s.mu.Lock()
-		s.offlineViewingCache = true
+		if s.connGen == gen {
+			s.offlineViewingCache = true
+		}
 		s.mu.Unlock()
 		s.notify()
 		return errors.New(i18n.T("state.toast.offline_cached_messages"))
@@ -176,7 +182,7 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	page, err := client.ListMessages(ctx, roomID, 50, cursor)
 	if err != nil {
 		s.mu.Lock()
-		if len(s.roomMessages[roomID]) > 0 {
+		if s.connGen == gen && s.roomBodies.current == roomID && len(s.roomMessages[roomID]) > 0 {
 			s.offlineViewingCache = true
 		}
 		s.mu.Unlock()
@@ -188,30 +194,17 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	runs, _ := client.ListRoomRunStatuses(ctx, roomID)
 
 	s.mu.Lock()
-	if older {
-		existing := s.roomMessages[roomID]
-		seen := make(map[string]bool, len(existing))
-		for _, m := range existing {
-			seen[m.ID] = true
-		}
-		merged := make([]api.Message, 0, len(page.Items)+len(existing))
-		for _, m := range page.Items {
-			if !seen[m.ID] {
-				merged = append(merged, m)
-			}
-		}
-		merged = append(merged, existing...)
-		s.roomMessages[roomID] = merged
-	} else {
-		// Clone so post-unlock cs.UpsertMessages(ctx, page.Items) cannot race with
-		// concurrent mutations to s.roomMessages[roomID].
-		s.roomMessages[roomID] = append([]api.Message(nil), page.Items...)
+	if s.connGen != gen || s.client != client || (!older && s.roomBodies.current != roomID) {
+		s.mu.Unlock()
+		return context.Canceled
 	}
-	s.roomHasMore[roomID] = page.Page.HasMore
-	if page.Page.NextCursor != nil {
-		s.roomNextCursor[roomID] = *page.Page.NextCursor
-	} else {
-		s.roomNextCursor[roomID] = ""
+	if older {
+		s.prependRoomHistoryLocked(roomID, page)
+	} else if !s.applyRoomBodyLocked(roomID, page, false) {
+		s.mu.Unlock()
+		return nil
+	} else if s.stream != nil {
+		s.stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
 	}
 	if len(runs) > 0 {
 		s.mergeRoomRunsLocked(roomID, runs)
@@ -219,12 +212,8 @@ func (s *AppStore) LoadRoomMessages(ctx context.Context, roomID string, older bo
 	s.rebuildPendingDecisionsLocked()
 	s.offlineViewingCache = false
 	s.transientError = ""
-	stream := s.stream
 	s.mu.Unlock()
 
-	if stream != nil && page.SnapshotRoomSeq > 0 {
-		stream.SetRoomCursor(roomID, page.SnapshotRoomSeq)
-	}
 	if cs != nil {
 		_ = cs.UpsertMessages(ctx, page.Items)
 	}
@@ -1501,13 +1490,12 @@ func (s *AppStore) appendRunPresentationEvent(runID string, ev api.RuntimePresen
 	s.runPresEvents[runID] = cur
 }
 
-func (s *AppStore) handleLiveRoomEvent(ctx context.Context, ev api.RoomEventEnvelope) {
+func (s *AppStore) handleLiveRoomEvent(ctx context.Context, gen uint64, ev api.RoomEventEnvelope) {
 	switch ev.EventType {
 	case "message.created", "card.changed", "message.reactions.changed", "message.thread_summary.updated":
-		// Refresh messages for the affected room in background so projection matches server truth.
-		go func() {
-			_ = s.LoadRoomMessages(ctx, ev.RoomID, false)
-		}()
+		s.mu.Lock()
+		s.queueRoomBodyLocked(ctx, gen, ev.RoomID, ev.RoomSeq)
+		s.mu.Unlock()
 		s.ScheduleStudioSnapshotRefresh()
 	case "agent_run.status_changed":
 		var p struct {

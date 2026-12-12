@@ -239,6 +239,7 @@ type AppStore struct {
 	skillManifests      []api.SkillManifest
 	modelSource         *api.ModelSourceView
 	roomMessages        map[string][]api.Message
+	roomBodies          roomBodySync
 	roomHasMore         map[string]bool
 	roomNextCursor      map[string]string
 	roomDrafts          map[string]string
@@ -1009,6 +1010,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.roomBodies = roomBodySync{}
 	s.presentation = nil
 	prevClient := s.client
 	s.client = nil
@@ -1325,6 +1327,7 @@ func (s *AppStore) Disconnect() {
 	cancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.roomBodies = roomBodySync{}
 	s.presentation = nil
 	client := s.client
 	s.client = nil
@@ -1602,8 +1605,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	s.tenants = tenants
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
-	// Clone slices stored under s.mu so post-unlock cache upserts and stream cursor
-	// updates on the local slices cannot race with concurrent in-place store mutations.
+	// Clone slices so post-unlock cache upserts cannot race with store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	s.activeRuns = activeRuns
 	s.runningTasks = runningTasks
@@ -1653,7 +1655,10 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		}
 	}
 	for roomID, msgs := range scannedMsgs {
-		s.roomMessages[roomID] = msgs
+		// The legacy inbox scan can finish after a newer detail page.
+		if roomID != s.roomBodies.current {
+			s.roomMessages[roomID] = msgs
+		}
 	}
 	s.rebuildPendingDecisionsLocked()
 	if !s.rttPinned {
@@ -1662,7 +1667,6 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	s.offlineViewingCache = false
 	s.transientError = ""
 	cs := s.cacheStore
-	stream := s.stream
 	s.mu.Unlock()
 
 	if strings.TrimSpace(me.Account.ID) != "" {
@@ -1675,11 +1679,6 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
 	}
 
-	if stream != nil {
-		for _, r := range rooms {
-			stream.SetRoomCursor(r.ID, r.LatestRoomSeq)
-		}
-	}
 	if cs != nil && ctx.Err() == nil {
 		// Re-verify generation before touching SQLite cache so a concurrent
 		// Disconnect() cannot race with cache writes or stats updates.
@@ -1884,16 +1883,25 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
 		OnState: func(st realtime.StreamState, err error) {
 			s.applyRealtimeState(ctx, gen, st, err)
+			if st == realtime.StateConnected {
+				s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{})
+			}
 		},
 		OnRoomEvent: func(ev api.RoomEventEnvelope) {
-			s.handleLiveRoomEvent(ctx, ev)
+			s.handleLiveRoomEvent(ctx, gen, ev)
 			_ = tracker.HandleRoomEvent(ctx, ev)
 			s.notify()
 		},
-		OnInvalidated: func(_ realtime.ResourceInvalidation) {
+		OnInvalidated: func(inv realtime.ResourceInvalidation) {
+			if inv.Resource == "room" && inv.ID != "" {
+				s.catchUpCurrentRoom(ctx, gen, inv)
+			}
 			s.scheduleCoalescedRefresh(ctx, gen)
 		},
-		OnResync: func(_ string) {
+		OnResync: func(reason string) {
+			if reason != "connected" {
+				s.catchUpCurrentRoom(ctx, gen, realtime.ResourceInvalidation{})
+			}
 			s.scheduleCoalescedRefresh(ctx, gen)
 		},
 		OnHeartbeat: func(at time.Time) {
@@ -1924,8 +1932,15 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		return
 	}
 	prevCancel := s.streamCancel
+	// A list watermark can seed a subscription, but cannot acknowledge a
+	// later event or a message page on an established stream.
 	for _, r := range s.rooms {
-		mgr.SetRoomCursor(r.ID, r.LatestRoomSeq)
+		if r.ID != s.roomBodies.current {
+			mgr.SetRoomCursor(r.ID, r.LatestRoomSeq)
+		}
+	}
+	if id := s.roomBodies.current; id != "" {
+		mgr.SetRoomCursor(id, s.roomBodies.applied[id])
 	}
 	online := s.online
 	suspended := s.suspended

@@ -458,7 +458,8 @@ func (m *StreamManager) deliverRoomEventWithBackfill(ctx context.Context, ev api
 		return
 	}
 
-	if tracked && cur > 0 && ev.RoomSeq > cur+1 {
+	// Zero is a real cursor for a room opened before its first message.
+	if tracked && ev.RoomSeq > cur+1 {
 		after := cur
 		for after < ev.RoomSeq {
 			page, err := m.client.ListRoomEvents(ctx, ev.RoomID, after, 100)

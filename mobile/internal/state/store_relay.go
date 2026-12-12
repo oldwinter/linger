@@ -77,6 +77,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	prevStreamCancel := s.streamCancel
 	s.streamCancel = nil
 	s.stream = nil
+	s.roomBodies = roomBodySync{}
 	s.presentation = nil
 	prevClient := s.client
 	s.client = nil
