@@ -3581,6 +3581,9 @@ type AgentCreateTaskRequest struct {
 	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	AgentId *Id `json:"agent_id,omitempty"`
 
+	// BaseBranch Optional Git base branch or ref used when worktree is true. Defaults to the repository HEAD.
+	BaseBranch *string `json:"base_branch,omitempty"`
+
 	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
 	InvocationId AgentInvocationId `json:"invocation_id"`
 
@@ -3592,6 +3595,9 @@ type AgentCreateTaskRequest struct {
 
 	// Skills Effective Skill names the Task must follow. Duplicates are removed in first-seen order.
 	Skills *[]string `json:"skills,omitempty"`
+
+	// Worktree When true, provision an isolated Git worktree on the assigned Local Computer for this Task so concurrent Tasks never collide on disk.
+	Worktree *bool `json:"worktree,omitempty"`
 }
 
 // AgentCreateTaskResponse The created and started delegated Task.
@@ -3954,6 +3960,18 @@ type AgentExternalChannelBindingDeleteRequest struct {
 type AgentExternalConversationLinkListRequest struct {
 	IncludeMuted *bool `json:"include_muted,omitempty"`
 	Limit        *int  `json:"limit,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// AgentExternalThreadBindWorkItemRequest defines model for AgentExternalThreadBindWorkItemRequest.
+type AgentExternalThreadBindWorkItemRequest struct {
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId Id `json:"link_id"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
 }
 
 // AgentExternalThreadLeaveRequest defines model for AgentExternalThreadLeaveRequest.
@@ -5731,7 +5749,8 @@ type AgentTaskDetail struct {
 	WakeSource *string     `json:"wake_source,omitempty"`
 
 	// WorkRoomId The Task's execution Room; read-only for Humans.
-	WorkRoomId string `json:"work_room_id"`
+	WorkRoomId      string                    `json:"work_room_id"`
+	WorktreeSummary *AgentTaskWorktreeSummary `json:"worktree_summary,omitempty"`
 }
 
 // AgentTaskId A delegated Task created by this Room's Meta.
@@ -5781,6 +5800,15 @@ type AgentTaskSummary struct {
 	UpdatedAt  time.Time   `json:"updated_at"`
 	WaitReason *string     `json:"wait_reason,omitempty"`
 	WakeSource *string     `json:"wake_source,omitempty"`
+}
+
+// AgentTaskWorktreeSummary defines model for AgentTaskWorktreeSummary.
+type AgentTaskWorktreeSummary struct {
+	Branch            string  `json:"branch"`
+	ChangedFilesCount int     `json:"changed_files_count"`
+	DiffStat          *string `json:"diff_stat,omitempty"`
+	Dirty             *bool   `json:"dirty,omitempty"`
+	HeadSha           string  `json:"head_sha"`
 }
 
 // AgentTeamMdResponse The Room's current team.md. A readable Room where none has been published yet, the normal state of a new Room, answers published false and revision 0 without raw_markdown or updated_at.
@@ -7849,6 +7877,9 @@ type DeleteAgentCliExternalChannelBindingJSONRequestBody = AgentExternalChannelB
 
 // PrepareAgentCliExternalReplyJSONRequestBody defines body for PrepareAgentCliExternalReply for application/json ContentType.
 type PrepareAgentCliExternalReplyJSONRequestBody = ExternalReplyPrepareRequest
+
+// BindAgentCliExternalThreadWorkItemJSONRequestBody defines body for BindAgentCliExternalThreadWorkItem for application/json ContentType.
+type BindAgentCliExternalThreadWorkItemJSONRequestBody = AgentExternalThreadBindWorkItemRequest
 
 // LeaveAgentCliExternalThreadJSONRequestBody defines body for LeaveAgentCliExternalThread for application/json ContentType.
 type LeaveAgentCliExternalThreadJSONRequestBody = AgentExternalThreadLeaveRequest

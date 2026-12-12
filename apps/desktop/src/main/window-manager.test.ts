@@ -1008,13 +1008,13 @@ describe("WindowManagerModule", () => {
       const titlebar = titlebarView()!;
       const content = contentView();
 
-      expect(win.options.backgroundColor).toBe("#161614");
+      expect(win.options.backgroundColor).toBe("#07080a");
       expect(win.options.titleBarOverlay).toMatchObject({
-        color: "#161614",
-        symbolColor: "#e8e7e2",
+        color: "#07080a",
+        symbolColor: "#f5f5f7",
       });
-      expect(titlebar.setBackgroundColor).toHaveBeenCalledWith("#161614");
-      expect(content.setBackgroundColor).toHaveBeenCalledWith("#161614");
+      expect(titlebar.setBackgroundColor).toHaveBeenCalledWith("#07080a");
+      expect(content.setBackgroundColor).toHaveBeenCalledWith("#07080a");
 
       state.theme.shouldUseDarkColors = false;
       state.theme.emit("updated");

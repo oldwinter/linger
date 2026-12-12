@@ -218,6 +218,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/agents/:agentId/external-channels/:bindingId", nil, session, a.deleteAgentExternalChannelBinding),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/external-threads", httpapi.ListAgentExternalConversationLinksParams{}, session, a.listAgentExternalConversationLinks),
 		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/external-threads/:linkId/leave", nil, session, a.leaveAgentExternalThread),
+		route(http.MethodPost, "/v0/tenants/:tenantId/agents/:agentId/external-threads/:linkId/bind-work-item", nil, session, a.bindAgentExternalThreadWorkItem),
 		route(http.MethodGet, "/v0/tenants/:tenantId/agents/:agentId/external-threads/:linkId/context", httpapi.ListAgentExternalThreadContextParams{}, session, a.listAgentExternalThreadContext),
 		route(http.MethodGet, "/v0/tenants/:tenantId/mcp-servers", nil, session, a.listTenantSharedMcpServers),
 		route(http.MethodPost, "/v0/tenants/:tenantId/mcp-servers", nil, session, a.createTenantSharedMcpServer),

@@ -262,6 +262,11 @@ export const FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION = "0.80.0";
 // probes inside authorized WorkspaceGrants on the Local Computer Daemon.
 export const FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION = "0.81.0";
 
+// The first release that understands `agent_task_worktree`: decodes
+// `run_context.worktree_isolation` on `run.start` and reports optional
+// `RunResult.worktree_summary` upon completion.
+export const FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION = "0.82.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

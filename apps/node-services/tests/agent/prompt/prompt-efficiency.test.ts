@@ -232,4 +232,36 @@ describe("Phase 1A cloud prompt efficiency and prefix cache invariants", () => {
     expect(metaInstructions.dynamic).toContain("room-secret-id");
     expect(metaInstructions.dynamic).toContain("actor:am");
   });
+
+  it("relaxes OWN_BROWSER to delegate heavy browser work to AlterEgo with zero net prompt bloat", () => {
+    const bundle = renderStaticPrefixBundle({
+      connectedApps: true,
+      permissionReview: true,
+    });
+
+    for (const tier of ["full", "compact"] as const) {
+      const prefix = bundle.prefixes.meta[tier];
+      expect(prefix).not.toContain("humanlike-browse");
+      expect(prefix).toContain("quick one-step checks inline");
+      expect(prefix).toContain("multi-step browsing, scraping, form flows");
+      expect(prefix).toContain("teamhub task create");
+    }
+
+    const minimal = bundle.prefixes.meta.minimal;
+    expect(minimal).not.toContain("Run humanlike-browse directly here.");
+    expect(minimal).toContain("multi-step browsing/scraping/forms");
+    expect(minimal).toContain("1-step browser checks inline");
+
+    // Zero net prompt bloat relative to Phase 1A compact/minimal prefix budgets
+    // (old OWN_BROWSER was 189 chars -> new guidance is 171 chars, -18 chars net).
+    const compactBrowserLine = bundle.prefixes.meta.compact
+      .split("\n")
+      .find((line) => line.startsWith("- Browser work:"));
+    expect(compactBrowserLine).toBeDefined();
+    expect(compactBrowserLine!.length).toBeLessThanOrEqual(189);
+    expect(bundle.prefixes.meta.compact.length).toBeLessThan(14_038);
+    expect(bundle.prefixes.meta.minimal.length).toBeLessThan(
+      bundle.prefixes.meta.compact.length,
+    );
+  });
 });

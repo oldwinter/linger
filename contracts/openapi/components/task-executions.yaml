@@ -36,6 +36,17 @@ components:
           type: boolean
         retry_on_timeout:
           type: boolean
+    TaskWorktreeSpecV1:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+        base_branch:
+          type: string
+          minLength: 1
+          maxLength: 128
     TaskRunSpecV1:
       type: object
       additionalProperties: false
@@ -50,6 +61,8 @@ components:
           description: The Actor of the Agent whose AlterEgo runs the Task.
         attempt_policy:
           $ref: "#/components/schemas/TaskAttemptPolicyV1"
+        worktree:
+          $ref: "#/components/schemas/TaskWorktreeSpecV1"
     TaskExecutionParticipant:
       type: object
       additionalProperties: false

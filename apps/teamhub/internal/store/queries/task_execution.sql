@@ -32,6 +32,19 @@ INSERT INTO task_execution_generations(
 ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 RETURNING *;
 
+-- name: GetTaskExecutionGeneration :one
+SELECT * FROM task_execution_generations
+WHERE task_id=sqlc.arg(task_id)::text
+  AND generation=sqlc.arg(generation)::bigint;
+
+-- name: UpdateTaskExecutionGenerationSpec :execrows
+UPDATE task_execution_generations
+SET spec=sqlc.arg(spec)::jsonb,
+    spec_hash=sqlc.arg(spec_hash)::bytea
+WHERE task_id=sqlc.arg(task_id)::text
+  AND tenant_id=sqlc.arg(tenant_id)::text
+  AND generation=sqlc.arg(generation)::bigint;
+
 -- name: InsertTaskExecutionParticipant :one
 INSERT INTO task_execution_participants(
     task_id,tenant_id,generation,actor_id,agent_management_id,execution_context_ref

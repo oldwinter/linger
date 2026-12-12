@@ -41,6 +41,13 @@ func (d *Daemon) operationMCPProxies(ctx context.Context, command protocol.Comma
 }
 
 func (d *Daemon) openOperationMCP(ctx context.Context, spec provider.OperationSpec, identity mcpproxy.OperationIdentity) (*mcpproxy.Set, error) {
+	if identity.OutputSpillDir == "" {
+		identity.OutputSpillDir = mcpproxy.OperationSpillDir(
+			spec.ContextWorkspaceDir(),
+			".mcp-outputs",
+			identity.OperationID+":"+identity.ExecutionLeaseID,
+		)
+	}
 	proxies, err := d.openMCPProxies(ctx, d.rewriteLoopbackMCPRelays(spec.MCPRelays), identity)
 	if err != nil {
 		return nil, err

@@ -219,6 +219,11 @@ export interface ContextCompactionState {
   readonly noticeMessageId?: string;
 }
 
+export interface TaskWorktreeSpec {
+  readonly enabled: boolean;
+  readonly baseBranch?: string;
+}
+
 export interface ExecutionContextRecord {
   readonly ref: ExecutionContextRef;
   readonly roomKind?: MetaRoomKind;
@@ -227,6 +232,7 @@ export interface ExecutionContextRecord {
   readonly roomChannel?: MetaRoomChannel;
   readonly taskSkills?: readonly TaskSkill[];
   readonly taskThinkingEffort?: TaskThinkingEffort;
+  readonly taskWorktree?: TaskWorktreeSpec;
   readonly reasoningEffortOverride?: string;
   readonly sharedTaskScope?: SharedTaskScope;
   readonly targetResidency: ContextTargetResidency;
@@ -275,3 +281,39 @@ export interface ExecutionContextStore {
   releaseIfIdle?(ref: ExecutionContextRef): Promise<boolean>;
   close(): Promise<void>;
 }
+
+export interface TaskExecutionOverrides {
+  readonly taskThinkingEffort?: TaskThinkingEffort;
+  readonly taskWorktree?: TaskWorktreeSpec;
+}
+
+export const optionalTaskExecutionFields = (
+  source: TaskExecutionOverrides,
+): TaskExecutionOverrides => ({
+  ...(source.taskThinkingEffort === undefined
+    ? {}
+    : { taskThinkingEffort: source.taskThinkingEffort }),
+  ...(source.taskWorktree === undefined
+    ? {}
+    : { taskWorktree: source.taskWorktree }),
+});
+
+export const optionalActivationTaskFields = (source: {
+  readonly taskThinkingEffort?: TaskThinkingEffort;
+  readonly taskWorktree?: TaskWorktreeSpec;
+  readonly sharedTaskScope?: SharedTaskScope;
+}): TaskExecutionOverrides & {
+  readonly sharedTaskScope?: SharedTaskScope;
+} => ({
+  ...optionalTaskExecutionFields(source),
+  ...(source.sharedTaskScope
+    ? { sharedTaskScope: source.sharedTaskScope }
+    : {}),
+});
+
+export const freezeOptionalWorktreeSummary = <T extends object>(
+  summary: T | undefined,
+): { readonly worktreeSummary?: Readonly<T> } =>
+  summary === undefined
+    ? {}
+    : { worktreeSummary: Object.freeze({ ...summary }) };

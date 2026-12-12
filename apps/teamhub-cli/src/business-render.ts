@@ -152,6 +152,7 @@ function taskCheck(result: Json): string {
   const activity = task.recent_activity as Json[];
   const report = task.last_report as Json | undefined;
   const links = (task.external_links as Json[] | undefined) ?? [];
+  const worktreeSummary = task.worktree_summary as Json | undefined;
   return [
     `Task: ${singleLine(task.name)} (${singleLine(task.task_id)})`,
     ...optionalLine("Assignee", task.assignee_agent_id),
@@ -161,6 +162,15 @@ function taskCheck(result: Json): string {
     ...optionalLine("Wake source", task.wake_source),
     ...optionalLine("Snoozed until", task.snoozed_until),
     `Queued messages: ${String(task.queued_message_count)}`,
+    ...(worktreeSummary
+      ? [
+          `Worktree: ${singleLine(worktreeSummary.branch)} @ ${singleLine(worktreeSummary.head_sha)} (${String(worktreeSummary.changed_files_count)} changed${worktreeSummary.dirty ? ", dirty" : ""})`,
+          ...(typeof worktreeSummary.diff_stat === "string" &&
+          worktreeSummary.diff_stat.trim()
+            ? [worktreeSummary.diff_stat.trim()]
+            : []),
+        ]
+      : []),
     ...(links.length
       ? [
           "External links:",

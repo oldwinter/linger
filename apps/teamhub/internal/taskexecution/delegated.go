@@ -526,6 +526,7 @@ type TaskView struct {
 	PendingApprovals   []TaskApproval
 	LastReport         *TaskReport
 	QueuedMessageCount int
+	WorktreeSummary    *TaskWorktreeSummary
 }
 
 type TaskActivity struct {
@@ -564,6 +565,7 @@ func ReadTask(ctx context.Context, queries *store.Queries, taskID string) (TaskV
 		view.RecentActivity = append(view.RecentActivity, taskActivity(execution.Facts[index]))
 	}
 	view.QueuedMessageCount = queuedTaskMessages(execution)
+	view.WorktreeSummary = ExtractWorktreeSummaryFromFacts(execution.Facts)
 	if len(execution.Participants) != 1 {
 		return TaskView{}, ErrConflict
 	}

@@ -781,15 +781,29 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
     (context.room_channel === "imessage" || context.room_channel === "wechat")
       ? context.room_channel
       : undefined;
-  const { task_skills: taskSkills, task_thinking_effort: taskThinkingEffort } =
-    context;
+  const {
+    task_skills: taskSkills,
+    task_thinking_effort: taskThinkingEffort,
+    task_worktree: taskWorktreeRaw,
+  } = context;
   if (
     ref.kind !== "alter_ego" &&
-    (taskSkills !== undefined || taskThinkingEffort !== undefined)
+    (taskSkills !== undefined ||
+      taskThinkingEffort !== undefined ||
+      taskWorktreeRaw !== undefined)
   )
     throw new Error(
-      "Task Skills and effort are allowed only for an AlterEgo Context",
+      "Task Skills, effort, and worktree are allowed only for an AlterEgo Context",
     );
+  const taskWorktree =
+    taskWorktreeRaw?.enabled === true
+      ? Object.freeze({
+          enabled: true as const,
+          ...(taskWorktreeRaw.base_branch !== undefined
+            ? { baseBranch: taskWorktreeRaw.base_branch }
+            : {}),
+        })
+      : undefined;
   const sharedTaskScope = contextSharedTaskScope(ref, context);
   const compactionState = contextCompactionState(context.compaction_state);
   return Object.freeze({
@@ -810,6 +824,7 @@ function contextRecord(context: RuntimeContext): ExecutionContextRecord {
           ),
         }),
     ...(taskThinkingEffort === undefined ? {} : { taskThinkingEffort }),
+    ...(taskWorktree === undefined ? {} : { taskWorktree }),
     ...(context.reasoning_effort_override !== undefined
       ? { reasoningEffortOverride: context.reasoning_effort_override }
       : {}),

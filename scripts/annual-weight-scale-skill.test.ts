@@ -413,15 +413,28 @@ describe("annual-weight-scale built-in Skill package", () => {
       ],
     ];
 
-    // Town Dark tokens from apps/web/src/app/visual-theme.css
-    const darkBgPrimary = hslToRgb(60, 5.3, 11.2);
-    const darkBgSecondary = hslToRgb(60, 5.6, 14.1);
-    const darkFgPrimary = hslToRgb(50, 11.5, 89.8);
-    const darkFgSecondary = hslToRgb(52, 9, 81.6);
-    const darkFgTertiary = hslToRgb(53, 4.7, 62.2);
-    const darkOnAccent = hslToRgb(60, 4.8, 8.2);
-    const darkSuccess = hslToRgb(102, 45, 54);
-    const darkWarning = hslToRgb(39, 95, 58);
+    const darkCss = readFileSync(
+      path.join(REPO_ROOT, "apps/web/src/app/visual-theme.css"),
+      "utf8",
+    ).split(':root[data-theme="dark"]')[1]!;
+    const darkToken = (name: string) => {
+      const match = darkCss.match(
+        new RegExp(
+          String.raw`--town-${name}:\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%`,
+          "u",
+        ),
+      );
+      if (!match) throw new Error(`Missing Town Dark token: ${name}`);
+      return hslToRgb(Number(match[1]), Number(match[2]), Number(match[3]));
+    };
+    const darkBgPrimary = darkToken("card");
+    const darkBgSecondary = darkToken("muted");
+    const darkFgPrimary = darkToken("foreground");
+    const darkFgSecondary = darkToken("secondary-foreground");
+    const darkFgTertiary = darkToken("muted-foreground");
+    const darkOnAccent = darkToken("primary-foreground");
+    const darkSuccess = darkToken("success");
+    const darkWarning = darkToken("warning");
 
     const darkPairs: [
       string,

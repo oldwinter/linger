@@ -157,7 +157,7 @@ export function GlobalSearchField({
         ) : null}
         <button
           aria-label={t(m.closeSearch)}
-          className="inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+          className="global-search-escape inline-flex h-8 shrink-0 items-center rounded-full border border-app-border px-2.5 text-xs font-medium text-app-subtle transition-colors duration-150 hover:border-app-border-strong hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-voice-close
           onClick={onClose}
           type="button"

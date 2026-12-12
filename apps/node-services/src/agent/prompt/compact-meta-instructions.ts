@@ -2,6 +2,7 @@ import type { AgentType } from "../executor/types.js";
 import type { MetaRoomKind } from "../executor/context-ref.js";
 import {
   EXTERNAL_CHANNEL_LABELS,
+  OWN_BROWSER,
   type MetaInstructionsInput,
 } from "./meta-instructions.js";
 import {
@@ -79,8 +80,6 @@ const PROGRESS = `## Progress and delivery
 const TASK_COMMAND = `teamhub task create --name "<title>" --requirement "<brief>" [--skill <name> ...] [--agent-id <actor-id>] (--requirement-file for a long brief). Starts at once (up to 10 parallel per executing Agent); give each piece its own Task. Pass --skill <name> for installed Skills the Task needs; use --agent-id for a Sponsor-owned specialist.`;
 
 const TASK_BRIEF = `- The AlterEgo can't see this conversation or message anyone. Write a self-contained brief: the goal, the context it needs (quote it), Document IDs or paths, what done means, and what to report back.`;
-
-const OWN_BROWSER = `- Browsing a site in the Computer's own browser, the humanlike-browse way, is the exception: the person watches that window and a Task takes a minute to start, so do it yourself in this turn.`;
 
 const renderTaskCoordination = (
   shellDialect: ShellDialect,

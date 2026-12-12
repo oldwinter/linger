@@ -885,6 +885,13 @@ func agentExecutionContextToContract(value agentruntimestate.Context) (teamhubin
 	if value.TaskThinkingEffort != "" {
 		result.TaskThinkingEffort = ptr(teamhubinternal.TaskSkillThinkingEffort(value.TaskThinkingEffort))
 	}
+	if value.TaskWorktree != nil && value.TaskWorktree.Enabled {
+		wt := &teamhubinternal.AgentRuntimeTaskWorktree{Enabled: true}
+		if value.TaskWorktree.BaseBranch != "" {
+			wt.BaseBranch = ptr(value.TaskWorktree.BaseBranch)
+		}
+		result.TaskWorktree = wt
+	}
 	if value.ReasoningEffortOverride != "" {
 		effort := value.ReasoningEffortOverride
 		result.ReasoningEffortOverride = &effort

@@ -33,9 +33,7 @@ export interface BotBubblePresentation {
   readonly tone: BotBubbleTone;
 }
 
-const DARK_SURFACE_RGB: readonly [number, number, number] = [24, 24, 21];
-const DARK_NEON_MIX_RGB: readonly [number, number, number] = [30, 30, 27];
-const DARK_LIFT_RGB: readonly [number, number, number] = [58, 58, 53];
+const GRAPHITE_RGB: readonly [number, number, number] = [37, 40, 48];
 
 /**
  * Resolves the primary Agent recipient for an outgoing Human message:
@@ -139,10 +137,7 @@ const LIGHT_DARK_INK = "#1A1A16";
 const LIGHT_DARK_INK_RGB: readonly [number, number, number] = [26, 26, 22];
 const LIGHT_WHITE_INK = "#FFFFFF";
 const LIGHT_WHITE_INK_RGB: readonly [number, number, number] = [255, 255, 255];
-const DARK_WHITE_INK = "#F7F7F3";
-const DARK_WHITE_INK_RGB: readonly [number, number, number] = [247, 247, 243];
-const DARK_DARK_INK = "#161614";
-const DARK_DARK_INK_RGB: readonly [number, number, number] = [22, 22, 20];
+const DARK_WHITE_INK_RGB: readonly [number, number, number] = [245, 245, 247];
 const MIN_AA_CONTRAST = 4.5;
 
 function contrastRatio(bgLum: number, fgLum: number): number {
@@ -253,45 +248,15 @@ export function computeBotBubblePalette(
     };
   }
 
-  // Dark mode: calibrate bright hues into rich jewel tones and gently lift
-  // near-black hues so every bot's signature color stays vivid and AA readable
-  // with crisp light ink on Town Dark's obsidian canvas.
-  let calibrated: [number, number, number];
-  if (lum > 0.25) {
-    calibrated = mixRgb(rgb, DARK_NEON_MIX_RGB, 0.56);
-  } else if (lum < 0.04) {
-    calibrated = mixRgb(rgb, DARK_LIFT_RGB, 0.82);
-  } else {
-    calibrated = mixRgb(rgb, DARK_SURFACE_RGB, 0.78);
-  }
-
-  const lightInkLum = relativeLuminance(247, 247, 243);
-  let darkLum = relativeLuminance(calibrated[0], calibrated[1], calibrated[2]);
-  for (
-    let step = 0;
-    step < 12 && contrastRatio(darkLum, lightInkLum) < MIN_AA_CONTRAST;
-    step += 1
-  ) {
-    calibrated = mixRgb(calibrated, DARK_SURFACE_RGB, 0.86);
-    darkLum = relativeLuminance(calibrated[0], calibrated[1], calibrated[2]);
-  }
-
-  const darkHex = formatHexRgb(calibrated[0], calibrated[1], calibrated[2]);
-  const tone: BotBubbleTone =
-    contrastRatio(darkLum, lightInkLum) >=
-    contrastRatio(darkLum, relativeLuminance(22, 22, 20))
-      ? "dark"
-      : "light";
-
-  const darkInkRgb = tone === "light" ? DARK_DARK_INK_RGB : DARK_WHITE_INK_RGB;
-
+  // Match Android. Even pure white at 32% over graphite stays AA with light ink.
+  const tinted = mixRgb(rgb, GRAPHITE_RGB, 0.32);
   return {
-    background: darkHex,
+    background: formatHexRgb(...tinted),
     border: "inset 0 0 0 1px rgba(255, 255, 255, 0.10)",
-    codeBg: computeAccessibleCodeBg(calibrated, darkInkRgb, tone),
+    codeBg: computeAccessibleCodeBg(tinted, DARK_WHITE_INK_RGB, "dark"),
     color: normalizedHex,
-    text: tone === "light" ? DARK_DARK_INK : DARK_WHITE_INK,
-    tone,
+    text: formatHexRgb(...DARK_WHITE_INK_RGB),
+    tone: "dark",
   };
 }
 

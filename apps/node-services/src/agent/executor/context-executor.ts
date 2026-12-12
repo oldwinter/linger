@@ -42,6 +42,8 @@ import {
 } from "./context-features.js";
 import {
   encodeExecutionContextRef,
+  freezeOptionalWorktreeSummary,
+  optionalActivationTaskFields,
   type ContextTargetResidency,
   type ExecutionContextRecord,
   type ExecutionContextRef,
@@ -1881,12 +1883,7 @@ export class ContextExecutor<TRuntimeSettings> {
       const savedResources = await state.getExecutionResources?.();
       activated = await this.#services.activator.activate({
         ref: this.ref,
-        ...(this.record.taskThinkingEffort === undefined
-          ? {}
-          : { taskThinkingEffort: this.record.taskThinkingEffort }),
-        ...(this.record.sharedTaskScope
-          ? { sharedTaskScope: this.record.sharedTaskScope }
-          : {}),
+        ...optionalActivationTaskFields(this.record),
         ...(this.record.reasoningEffortOverride
           ? { reasoningEffortOverride: this.record.reasoningEffortOverride }
           : {}),
@@ -2685,6 +2682,7 @@ const snapshotTerminal = (terminal: LocalTurnTerminal): LocalTurnTerminal =>
         ...(terminal.finalResponse === undefined
           ? {}
           : { finalResponse: terminal.finalResponse }),
+        ...freezeOptionalWorktreeSummary(terminal.worktreeSummary),
       })
     : terminal.type === "failed"
       ? Object.freeze({

@@ -240,7 +240,6 @@ describe("Runner Gateway local models", () => {
 
   // A Computer sends runner.local_models only when welcome names the family;
   // pre-0.52.0 releases reject unknown keys and keep receiving target_release.
-  // BYOK paths are named only to a release that decodes them.
   it.each([
     [
       "dev",
@@ -258,6 +257,7 @@ describe("Runner Gateway local models", () => {
         "google_direct",
         "routine_precheck",
         "look_around_probe",
+        "agent_task_worktree",
         ...EXPECTED_UNGATED_SERVICE_FEATURES,
       ],
     ],

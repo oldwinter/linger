@@ -11,8 +11,9 @@ import type {
 import {
   type ExecutionContextRef,
   encodeExecutionContextRef,
+  optionalTaskExecutionFields,
   type SharedTaskScope,
-  type TaskThinkingEffort,
+  type TaskExecutionOverrides,
 } from "./context-ref.js";
 import {
   type AgentLogger,
@@ -73,17 +74,15 @@ export const isUnconfirmedContextRuntimeCleanup = (error: unknown): boolean =>
   (error instanceof AggregateError &&
     error.errors.some(isUnconfirmedContextRuntimeCleanup));
 
-export interface ContextRuntimeBackendRequest<TRuntimeSettings> {
+export interface ContextRuntimeBackendRequest<
+  TRuntimeSettings,
+> extends TaskExecutionOverrides {
   readonly ref: ExecutionContextRef;
-  readonly taskThinkingEffort?: TaskThinkingEffort;
   readonly tenantId: string;
   readonly actorId: string;
   readonly runtimeInstanceKey: string;
   readonly executionEpoch?: ProviderRunContext["executionEpoch"];
-  /**
-   * Runs review Runtime permission prompts through TeamHub's judge. Absent,
-   * a Run declares no review and the Runtime's own rules decide alone.
-   */
+  /** Runs review Runtime permission prompts through TeamHub's judge; absent, the Runtime decides alone. */
   readonly permissionReview?: true;
   /** Runs invoke Runtime stop hooks before finishing a turn. */
   readonly stopHook?: true;
@@ -223,9 +222,10 @@ export class ContextActivationError extends Error {
   }
 }
 
-export interface ContextRuntimeActivationRequest<TRuntimeSettings> {
+export interface ContextRuntimeActivationRequest<
+  TRuntimeSettings,
+> extends TaskExecutionOverrides {
   readonly ref: ExecutionContextRef;
-  readonly taskThinkingEffort?: TaskThinkingEffort;
   /** TeamHub-trusted shared Task directory identity of this Context. */
   readonly sharedTaskScope?: SharedTaskScope;
   /** Initial per-Side-Chat reasoning effort override for pre-run preparation. */
@@ -772,9 +772,7 @@ const activationBackendRequest = <TRuntimeSettings>(
   },
 ): Omit<ContextRuntimeBackendRequest<TRuntimeSettings>, "viewPlan"> => ({
   ref: request.ref,
-  ...(request.taskThinkingEffort === undefined
-    ? {}
-    : { taskThinkingEffort: request.taskThinkingEffort }),
+  ...optionalTaskExecutionFields(request),
   tenantId: request.tenantId,
   actorId: request.actorId,
   runtimeInstanceKey: activation.runtimeInstanceKey,

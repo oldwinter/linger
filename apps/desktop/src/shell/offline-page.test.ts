@@ -321,11 +321,11 @@ describe("offline.html", () => {
 
     // Verify dark primary background and foreground lightness stay high-contrast (>= 80% delta).
     const darkPrimaryLightness = Number(
-      darkTokens.match(/--town-primary:\s*\d+\s+\d+%?\s+([\d.]+)%/)?.[1],
+      darkTokens.match(/--town-primary:\s*[\d.]+\s+[\d.]+%\s+([\d.]+)%/)?.[1],
     );
     const darkPrimaryFgLightness = Number(
       darkTokens.match(
-        /--town-primary-foreground:\s*\d+\s+\d+%?\s+([\d.]+)%/,
+        /--town-primary-foreground:\s*[\d.]+\s+[\d.]+%\s+([\d.]+)%/,
       )?.[1],
     );
     expect(

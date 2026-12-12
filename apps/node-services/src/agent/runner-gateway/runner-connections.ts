@@ -46,6 +46,7 @@ import {
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
+  FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -627,6 +628,10 @@ export class RunnerConnections {
             {
               feature: "look_around_probe",
               minVersion: FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
+            },
+            {
+              feature: "agent_task_worktree",
+              minVersion: FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
             },
           ],
         );

@@ -98,7 +98,8 @@ export type ServiceFeature =
   | "antigravity_model_source"
   | "runner_draining"
   | "routine_precheck"
-  | "look_around_probe";
+  | "look_around_probe"
+  | "agent_task_worktree";
 export type JsonValue =
   | null
   | boolean
@@ -2364,11 +2365,20 @@ export interface ContextRunContext {
    * Hard local permission policy mode enforced by the Daemon for this Run. read_only_sweep restricts execution to read-only file inspection, strict allowlisted read-only git/gh/teamhub commands, and suggestion creation.
    */
   policy_mode?: "default" | "read_only_sweep";
+  worktree_isolation?: WorktreeIsolation;
   execution_run_ref: Id;
   /**
    * @maxItems 1024
    */
   source_inbox_ids: Id[];
+}
+/**
+ * Requests an isolated Git worktree for a native Agent Task under <StateDirectory>/worktrees/agent-tasks/<task_id>. Sent only to Computer 0.82.0 and later.
+ */
+export interface WorktreeIsolation {
+  enabled: boolean;
+  task_id: Id;
+  base_branch?: string;
 }
 export interface CliRunContext {
   run_id?: Id;
@@ -4961,6 +4971,17 @@ export interface RunResult {
   native_resume?: NativeResumeMeasurement;
   prepare_native_resume?: NativeResumeMeasurement;
   usage?: RunUsage;
+  worktree_summary?: WorktreeSummary;
+}
+/**
+ * Compact deterministic Git summary captured from an Agent Task's isolated worktree upon completion. Sent only after a runner.welcome whose service_features names agent_task_worktree.
+ */
+export interface WorktreeSummary {
+  branch: string;
+  head_sha: string;
+  changed_files_count: number;
+  diff_stat?: string;
+  dirty?: boolean;
 }
 export interface RuntimeExecutionFailure {
   code:

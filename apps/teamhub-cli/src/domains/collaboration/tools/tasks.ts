@@ -160,6 +160,38 @@ const taskDetailSchema = z
       .int()
       .min(0)
       .describe("Messages waiting behind the running turn."),
+    worktree_summary: z
+      .object({
+        branch: z
+          .string()
+          .min(1)
+          .max(128)
+          .describe("Isolated Git branch created for the Task."),
+        head_sha: z
+          .string()
+          .min(1)
+          .max(64)
+          .describe("HEAD commit SHA recorded when the Task finished."),
+        changed_files_count: z
+          .number()
+          .int()
+          .min(0)
+          .describe("Number of changed files in the Task worktree."),
+        diff_stat: z
+          .string()
+          .max(4096)
+          .optional()
+          .describe("Bounded Git diffstat summary for the Task worktree."),
+        dirty: z
+          .boolean()
+          .optional()
+          .describe("Whether uncommitted changes remained in the worktree."),
+      })
+      .strict()
+      .optional()
+      .describe(
+        "Compact Git summary from the Task's isolated worktree when --worktree was enabled.",
+      ),
   })
   .strict()
   .describe("One Task's current state.");

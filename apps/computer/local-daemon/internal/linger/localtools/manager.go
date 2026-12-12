@@ -292,6 +292,7 @@ type operation struct {
 	cuaMu          sync.Mutex
 	cuaUnconfirmed bool
 	pauseGate      *pauseGate
+	outputGuard    *toolOutputGuard
 	unknown        bool
 	// chromeInputs counts the inputs this task sent the Computer's own
 	// Chrome, chromeBlocked names the check it reported there, and
@@ -333,7 +334,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if m.pauseGateEnabled() {
 		gate = newPauseGate(defaultMaxPauseBudget)
 	}
-	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate}
+	op := &operation{manager: m, set: set, spec: spec, identity: identity, directory: directory, ctx: opCtx, cancel: cancel, label: "linger-" + rand.Text(), pauseGate: gate, outputGuard: newToolOutputGuard(spec, directory)}
 	var err error
 	// The owner's saved connection, read now, applies to this whole task.
 	// Capture the owner's disconnect generation under browserMu so a disconnect
@@ -377,7 +378,7 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 		{"computer", computerTools, computerCall, op.computerEvidence, nil, computerResolveTarget},
 		{"browser", browserTools, browserCall, op.browserEvidence, op.browserAllowed, nil},
 	} {
-		server, err := openToolServerWithPauseGate(opCtx, identity, binding.tools, op.wrap(binding.call), mcpproxy.LocalToolTimeout, op.pauseGate)
+		server, err := openToolServerWithOptions(opCtx, identity, binding.tools, op.wrap(binding.call), mcpproxy.LocalToolTimeout, op.pauseGate, op.outputGuard)
 		if err != nil {
 			return errors.Join(err, op.close())
 		}
@@ -880,6 +881,9 @@ func (op *operation) close() error {
 		if op.pauseGate != nil {
 			op.pauseGate.Close()
 		}
+		if op.outputGuard != nil {
+			op.outputGuard.Close()
+		}
 		op.cancel()
 		for _, server := range op.servers {
 			_ = server.server.Close()
@@ -1038,3 +1042,17 @@ func (op *operation) ended() bool {
 	defer op.mu.Unlock()
 	return op.closing
 }
+
+func (m *Manager) resolveUIOutputGuard(spec provider.OperationSpec, identity mcpproxy.OperationIdentity) *toolOutputGuard {
+	if op := m.operationForIdentity(identity); op != nil && op.outputGuard != nil {
+		return op.outputGuard
+	}
+	return newToolOutputGuard(spec, "")
+}
+
+var (
+	guardOperationSpillDir  = mcpproxy.OperationSpillDir
+	guardWriteSpillFile     = mcpproxy.WriteSpillFile
+	guardFormatMaskedNotice = mcpproxy.FormatMaskedOutputNotice
+	guardHeadTailExcerpt    = mcpproxy.HeadTailExcerpt
+)
