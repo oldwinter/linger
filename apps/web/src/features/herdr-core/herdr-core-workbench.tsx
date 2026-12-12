@@ -647,7 +647,14 @@ export function HerdrCoreWorkbench({
   const selectedWorktreeBranch =
     selectedTerminal?.labels?.["linger.worktree_branch"]?.trim();
 
-  const renderList = (select: (address: string) => void) => (
+  function inspectTerminal(address: string) {
+    setSelectedAddress(address);
+    setNarrowPane("detail");
+  }
+  const renderList = (
+    select: (address: string) => void,
+    highlighted: string | null,
+  ) => (
     <TerminalSidebarList
       allTerminals={allTerminals}
       filters={filters}
@@ -664,7 +671,7 @@ export function HerdrCoreWorkbench({
       onSyncToSpace={handleSyncToSpace}
       quickKeyBusyAddress={quickKeyBusyAddress}
       roomId={roomId}
-      selectedAddress={activeAddress}
+      selectedAddress={highlighted}
       syncingAddress={syncingAddress}
       terminals={filteredTerminals}
     />
@@ -965,10 +972,7 @@ export function HerdrCoreWorkbench({
               narrowPane === "list" ? "flex" : "hidden",
             )}
           >
-            {renderList((address) => {
-              setSelectedAddress(address);
-              setNarrowPane("detail");
-            })}
+            {renderList(inspectTerminal, activeAddress)}
           </aside>
 
           {/* Main terminal inspection & interactive pane */}

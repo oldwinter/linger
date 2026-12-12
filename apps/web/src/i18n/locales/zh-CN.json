@@ -6747,6 +6747,7 @@
   },
   "navigation": {
     "terminal": "终端",
+    "taskTerminal": "打开任务终端",
     "terminalWaiting": "终端等待输入",
     "terminalShortcut": "项目终端（Ctrl + `）",
     "actionCenter": "实时中心",

@@ -24,7 +24,7 @@ export function TaskTerminalButton({
         })
       }
     >
-      {t(navigationMessages.terminal)}
+      {t(navigationMessages.taskTerminal)}
     </Button>
   );
 }

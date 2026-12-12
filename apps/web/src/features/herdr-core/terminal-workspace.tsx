@@ -64,7 +64,10 @@ interface Props {
   roomId?: string;
   error: boolean;
   refresh: () => void;
-  renderList: (select: (address: string) => void) => ReactNode;
+  renderList: (
+    select: (address: string) => void,
+    highlighted: string | null,
+  ) => ReactNode;
   renderLaunch: (
     cwd: string,
     onCreated: (term: HerdrCoreTerminal, own: boolean) => void,
@@ -409,7 +412,7 @@ export function TerminalWorkspace({
             {renderList((address) => {
               const term = visible.find((item) => item.address === address);
               if (term) attach(term);
-            })}
+            }, current?.address ?? null)}
           </aside>
         ) : null}
         <div
