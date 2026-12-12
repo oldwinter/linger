@@ -97,35 +97,18 @@ import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
 import { sideChatMessages } from "../side-chat/side-chat.messages";
+import { OwnMessageReceipts } from "./own-message-receipts";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
-import {
-  useVolatileAirlockMessage,
-  useVolatileAirlockRunReceipt,
-} from "@/features/local-jury/volatile-airlock-store";
+import { useVolatileAirlockRunReceipt } from "@/features/local-jury/volatile-airlock-store";
 import { MessageMarkdown } from "./message-markdown";
-
-const MessageAirlockDualViewBadge = lazy(async () => ({
-  default: (await import("@/features/local-jury/composer-privacy-shield"))
-    .MessageAirlockDualViewBadge,
-}));
 
 const AgentMessageAirlockReceiptBadge = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .AgentMessageAirlockReceiptBadge,
 }));
-
-function OwnMessageAirlockSlot({ messageId }: { readonly messageId: string }) {
-  const record = useVolatileAirlockMessage(messageId);
-  if (!record) return null;
-  return (
-    <Suspense fallback={null}>
-      <MessageAirlockDualViewBadge messageId={messageId} />
-    </Suspense>
-  );
-}
 
 function AgentMessageAirlockReceiptSlot({
   messageId,
@@ -1048,7 +1031,12 @@ function ConversationMessageRow({
           {bubbled ? null : messageSideMeta}
         </div>
         {isOwn && message.author.kind === "human" ? (
-          <OwnMessageAirlockSlot messageId={message.id} />
+          <OwnMessageReceipts
+            message={message}
+            allowReplay={
+              Boolean(onOpenThread) && tenantId === message.tenant_id
+            }
+          />
         ) : null}
         {message.author.kind === "agent" &&
         message.message_kind === "conversation" ? (

@@ -832,12 +832,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
 
 	case "rooms.sendMessage":
-		var p struct {
-			RoomID    string   `json:"room_id"`
-			Text      string   `json:"text"`
-			ReplyToID *string  `json:"reply_to_id,omitempty"`
-			UploadIDs []string `json:"upload_ids,omitempty"`
-		}
+		var p roomSendPayload
 		if err := decodePayload(payload, &p); err != nil {
 			return nil, "INVALID_PAYLOAD", err
 		}
@@ -850,7 +845,7 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		}
 		msg, err := r.store.SendMessage(ctx, p.RoomID, p.Text, p.ReplyToID, p.UploadIDs)
 		if err != nil {
-			return nil, "", err
+			return nil, observedSendCode(p.ObserveDelivery, err), err
 		}
 		r.coalescer.MarkDirty("rooms", "room:"+p.RoomID)
 		return map[string]any{"message": msg}, "", nil

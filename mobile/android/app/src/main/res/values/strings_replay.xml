@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="replay_title">Instant Replay</string>
+    <string name="replay_consent">Use this Room alone for a test. Disconnect, tap Send once, then reconnect. For a control, send online and wait for the message before disconnecting. For 5 minutes we keep up to 64 network changes, taps and visible own messages as times, event types and aliases in memory. Leaving clears everything. No content or recording of the screen.</string>
+    <string name="replay_start">Record in this test Room</string>
+    <string name="replay_empty">No recording. Recording is off.</string>
+    <string name="replay_online">Online · %1$d</string>
+    <string name="replay_offline">Offline · %1$d</string>
+    <string name="replay_stop">Stop and clear</string>
+    <string name="replay_clear">Clear</string>
+    <string name="replay_unavailable">Cannot observe network changes. Check access and retry.</string>
+    <string name="replay_insufficient">No complete attempt yet. Reconnect after a single offline send or after a confirmed online send.</string>
+    <string name="replay_window">At %1$d ms · Offline → Send +%2$d ms → Online +%3$d ms · %4$d new own rows</string>
+    <string name="replay_expect">Replay · Expect one message</string>
+    <string name="replay_failed">Could not complete this step. Try again.</string>
+    <string name="replay_missing">No receipt observed. Duplicate not reproduced. Use your last message as context on Desktop.</string>
+    <string name="replay_single">One row. Duplicate not reproduced.</string>
+    <string name="replay_multiple">Multiple rows. Check for other sends from your devices before reporting.</string>
+    <string name="replay_result">Mobile %1$s · Rows per frame %2$s · Candidate not run</string>
+    <string name="replay_unbound">No matching message. This case can only be used for local intake.</string>
+    <string name="replay_export">Prepare repair request</string>
+    <string name="replay_confirm">Save a sanitized case, expectation and baseline for self-evolution intake. Open the file under the linked message on Desktop. This file outlives clearing. Nothing is submitted automatically.</string>
+    <string name="replay_save">Save case</string>
+    <string name="replay_saved">Case saved. No fix has been applied.</string>
+    <string name="replay_control">Control · Accepted at %1$d ms → Offline +%2$d ms → Online +%3$d ms · Matching rows after reconnect · %4$d</string>
+    <string name="replay_not_sent">Not accepted. The connection failed before sending. This attempt was not queued.</string>
+    <string name="replay_rejected">The host rejected this attempt. It was not queued.</string>
+    <string name="replay_queued">A queue write was requested. Storage and delivery are unconfirmed.</string>
+    <string name="replay_accepted">The host accepted this send. Check the timeline after reconnect.</string>
+    <string name="replay_unknown">No acceptance confirmation. Check the Room before sending again.</string>
+</resources>
