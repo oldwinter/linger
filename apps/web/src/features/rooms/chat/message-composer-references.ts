@@ -1,3 +1,4 @@
+import type { IconSvgElement } from "@/components/ui/icon";
 import { startsMentionToken } from "@/features/teamhub/mention-boundary";
 import {
   findTeamHubMessageTokenMatches,
@@ -42,6 +43,8 @@ export interface ComposerSlashCommand {
   readonly title: string;
   readonly description: string;
   readonly hint?: string;
+  readonly icon?: IconSvgElement;
+  readonly shortcut?: string;
   readonly keywords?: readonly string[];
   readonly onSelect: (remainder: string) => void;
 }

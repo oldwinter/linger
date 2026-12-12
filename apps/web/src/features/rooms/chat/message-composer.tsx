@@ -282,6 +282,8 @@ export interface MessageComposerProps {
   };
   /** Direct Agent chats render model and thinking-effort controls here. */
   modelSwitch?: ReactNode;
+  /** Shows quiet empty-state `/` and `@` discovery keycaps inside the editor. */
+  commandHints?: boolean;
   /** Optional room-level `/` slash commands displayed in their own layered section. */
   slashCommands?: readonly ComposerSlashCommand[];
   /** Accessible header label for the room-level slash command section. */
@@ -340,6 +342,7 @@ function useMessageComposer(
     attachmentDraftKey,
     attachmentEnabled = false,
     autoFocus = false,
+    commandHints = false,
     disabled = false,
     documentMentionsEnabled = true,
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
@@ -471,6 +474,13 @@ function useMessageComposer(
     picker.closePicker();
     command.onSelect(remainder);
   }
+  function triggerCommandPrefix(prefix: "/" | "@") {
+    if (disabled || draft.submitting || voice.voiceMode.entered) return;
+    draft.pendingCaretRef.current = prefix.length;
+    draft.updateBody(prefix);
+    picker.updateMentionQuery(prefix, prefix.length);
+    draft.textareaRef.current?.focus();
+  }
   const { handleKeyDown } = useComposerKeyDown({
     agentWorking,
     clearReplyContext,
@@ -520,8 +530,10 @@ function useMessageComposer(
     autoFocus,
     body,
     closePicker: picker.closePicker,
+    commandHints,
     deliveryMode: activeDeliveryMode,
     disabled,
+    documentMentionsEnabled,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
     dismissQuoteReply: quoteReply.dismissQuoteReply,
@@ -539,6 +551,7 @@ function useMessageComposer(
     matchingSlashCommands: picker.matchingSlashCommands,
     mentionComputerLabels,
     mentionListId: picker.mentionListId,
+    mentionOptionsCount: mentionOptions.length,
     mentionQuery: picker.mentionQuery,
     mentionTab: picker.mentionTab,
     mentions: currentReferences.mentions,
@@ -572,6 +585,7 @@ function useMessageComposer(
     stagedQuoteReply: quoteReply.stagedQuoteReply,
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
+    triggerCommandPrefix,
     updateBody,
     updateMentionQuery: picker.updateMentionQuery,
     voiceMode: voice.voiceMode,
@@ -827,7 +841,9 @@ function ComposerEditor({
     body,
     chatComposer,
     closePicker,
+    commandHints,
     disabled,
+    documentMentionsEnabled,
     documentOptions,
     documentReferences,
     handleKeyDown,
@@ -836,6 +852,7 @@ function ComposerEditor({
     isComposing,
     lengthStatusId,
     mentionListId,
+    mentionOptionsCount,
     mentionQuery,
     mentions,
     messageError,
@@ -844,8 +861,10 @@ function ComposerEditor({
     skillQuery,
     skillReferences,
     slashCommandQuery,
+    slashCommands,
     submitting,
     textareaRef,
+    triggerCommandPrefix,
     updateBody,
     updateMentionQuery,
     visibleBody,
@@ -865,6 +884,20 @@ function ComposerEditor({
   // keyboards do when the caret backs into a word, so the composed range is
   // read from the caret after each input, never from where composition began.
   const composedLength = useRef(0);
+  const showSlashHint = Boolean(commandHints && slashCommands?.length);
+  const showMentionHint = Boolean(
+    commandHints && (mentionOptionsCount > 0 || documentMentionsEnabled),
+  );
+  const showCommandHints =
+    (showSlashHint || showMentionHint) &&
+    !visibleBody &&
+    !composition &&
+    !disabled &&
+    !submitting &&
+    !voiceMode.entered &&
+    !mentionQuery &&
+    !skillQuery &&
+    !slashCommandQuery;
   return (
     <div className="message-composer-editor relative">
       <textarea
@@ -888,6 +921,7 @@ function ComposerEditor({
             : undefined
         }
         data-chat-composer={chatComposer ? "" : undefined}
+        data-command-hints={showCommandHints ? "true" : undefined}
         className="message-composer-input relative z-[1] block w-full resize-none bg-transparent outline-none"
         maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
         onChange={(event) => {
@@ -953,6 +987,82 @@ function ComposerEditor({
         skillOptions={skillOptions}
         skillReferences={skillReferences}
       />
+      {showCommandHints ? (
+        <ComposerCommandHints
+          onTrigger={triggerCommandPrefix}
+          showMention={showMentionHint}
+          showSlash={showSlashHint}
+          slashCommands={slashCommands}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** Quiet empty-state `/` and `@` discovery triggers aligned to the first editor line. */
+function ComposerCommandHints({
+  onTrigger,
+  showMention,
+  showSlash,
+  slashCommands,
+}: {
+  onTrigger: (prefix: "/" | "@") => void;
+  showMention: boolean;
+  showSlash: boolean;
+  slashCommands?: readonly ComposerSlashCommand[];
+}) {
+  const t = useT();
+  const slashCommandsSummary = slashCommands
+    ?.map((item) => item.command)
+    .join(" · ");
+  const slashTooltip = slashCommandsSummary
+    ? t(composerMessages.commandHintSlashTooltip, {
+        commands: slashCommandsSummary,
+      })
+    : t(composerMessages.commandHintSlashAria);
+  return (
+    <div
+      className="composer-command-hints pointer-events-none absolute right-1.5 top-[4px] z-[2] flex items-center gap-1 select-none"
+      data-composer-command-hints="true"
+    >
+      {showSlash ? (
+        <button
+          aria-label={t(composerMessages.commandHintSlashAria)}
+          className="group/hint pointer-events-auto inline-flex h-7 items-center gap-1.5 rounded-lg px-1.5 text-[12px] leading-none text-app-placeholder transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover/70 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="composer-slash-hint"
+          data-voice-risk="never"
+          onClick={() => onTrigger("/")}
+          onMouseDown={(event) => event.preventDefault()}
+          title={slashTooltip}
+          type="button"
+        >
+          <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] border border-app-border/80 bg-app-surface-soft/75 px-1 font-mono text-[11px] font-medium leading-none text-app-muted transition-colors duration-150 motion-reduce:transition-none group-hover/hint:border-app-border-strong group-hover/hint:bg-app-surface group-hover/hint:text-app-ink">
+            /
+          </kbd>
+          <span className="composer-command-hint-label">
+            {t(composerMessages.commandHintSlashLabel)}
+          </span>
+        </button>
+      ) : null}
+      {showMention ? (
+        <button
+          aria-label={t(composerMessages.commandHintMentionAria)}
+          className="group/hint pointer-events-auto inline-flex h-7 items-center gap-1.5 rounded-lg px-1.5 text-[12px] leading-none text-app-placeholder transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover/70 hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="composer-mention-hint"
+          data-voice-risk="never"
+          onClick={() => onTrigger("@")}
+          onMouseDown={(event) => event.preventDefault()}
+          title={t(composerMessages.commandHintMentionTooltip)}
+          type="button"
+        >
+          <kbd className="inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] border border-app-border/80 bg-app-surface-soft/75 px-1 font-mono text-[11px] font-medium leading-none text-app-muted transition-colors duration-150 motion-reduce:transition-none group-hover/hint:border-app-border-strong group-hover/hint:bg-app-surface group-hover/hint:text-app-ink">
+            @
+          </kbd>
+          <span className="composer-command-hint-label">
+            {t(composerMessages.commandHintMentionLabel)}
+          </span>
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -2641,26 +2751,33 @@ function SlashCommandMenu({
   sectionLabel?: string;
 }) {
   const t = useT();
+  const listRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex]);
   const heading = sectionLabel ?? t(composerMessages.roomActions);
   const selected = items[activeIndex];
   return (
     <div
-      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
       data-composer-slash-menu="true"
     >
-      <div className="border-b border-border/60 px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-app-muted">
+      <div className="border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
         {heading}
       </div>
       <div
         aria-label={heading}
-        className="max-h-56 overflow-y-auto p-1.5"
+        className="workspace-scrollbar max-h-60 overflow-y-auto p-1.5"
         id={listId}
+        ref={listRef}
         role="listbox"
       >
         {items.map((command, index) => (
           <button
             aria-selected={index === activeIndex}
-            className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+            className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
             id={`${listId}-${index}`}
             key={command.id}
             onClick={() => onSelect(command)}
@@ -2670,19 +2787,26 @@ function SlashCommandMenu({
             tabIndex={-1}
             type="button"
           >
-            <span className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-ink">
-              <Icon icon={MagicWand01Icon} size={14} />
+            <span
+              className={`mt-0.5 grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft ${index === activeIndex ? "text-app-ink" : "text-app-muted"}`}
+            >
+              <Icon icon={command.icon ?? MagicWand01Icon} size={15} />
             </span>
             <span className="min-w-0 flex-1">
               <span className="flex items-center gap-2">
-                <span className="font-mono text-xs font-semibold text-app-ink">
+                <span className="font-mono text-[13px] font-semibold text-app-ink">
                   {command.command}
                 </span>
                 <span className="truncate text-xs font-medium text-app-muted">
                   {command.title}
                 </span>
+                {command.shortcut ? (
+                  <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
+                    {command.shortcut}
+                  </kbd>
+                ) : null}
               </span>
-              <span className="mt-0.5 block text-[11px] leading-4 text-app-subtle">
+              <span className="mt-0.5 block text-[12px] leading-4 text-app-subtle">
                 {command.description}
               </span>
             </span>
@@ -2690,7 +2814,7 @@ function SlashCommandMenu({
         ))}
       </div>
       {selected?.hint ? (
-        <div className="border-t border-border/60 bg-app-surface-soft px-3 py-1.5 text-[11px] text-app-muted">
+        <div className="border-t border-border/60 bg-app-surface-soft/80 px-3 py-2 text-[12px] leading-4 text-app-muted">
           {selected.hint}
         </div>
       ) : null}

@@ -3,12 +3,10 @@ import { defineMessages } from "@/i18n/messages";
 /** Stealth /btw Side Cabin overlay and slash command messages. */
 export const btwSideCabinMessages = defineMessages("btwSideCabin", {
   slashCommand: "/btw",
-  slashTitle: "/btw Side Cabin",
+  slashTitle: "Side Cabin",
   slashDescription:
     "Ask privately without saving to memory or notifying this Room",
-  slashHint: "Side Cabin",
-  toolbarButton: "/btw",
-  toolbarTooltip: "Private /btw aside · not saved to memory ({shortcut})",
+  slashHint: "Tip: type /btw followed by a quick question, or press {shortcut}",
   regionLabel: "/btw Side Cabin",
   title: "/btw Side Cabin",
   stealthLine: "Only visible to you · Not saved to memory · Muted",

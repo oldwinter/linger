@@ -3202,4 +3202,97 @@ describe("MessageComposer history", () => {
       );
     });
   });
+
+  it("shows empty-state / and @ command hints only when enabled and empty, and triggers their pickers on click", () => {
+    const onSelectBtw = vi.fn();
+    const alice = {
+      display_name: "Alice",
+      id: "actor-alice",
+      kind: "human" as const,
+      tenant_id: "tenant-1",
+    };
+    const slashCommands = [
+      {
+        id: "btw",
+        command: "/btw",
+        title: "Side Cabin",
+        description:
+          "Ask privately without saving to memory or notifying this Room",
+        hint: "Tip: type /btw followed by a quick question, or press ⌘⌥B",
+        shortcut: "⌘⌥B",
+        onSelect: onSelectBtw,
+      },
+    ];
+
+    const { rerender } = render(
+      <MessageComposer
+        mentionOptions={[alice]}
+        onSend={vi.fn()}
+        slashCommands={slashCommands}
+      />,
+    );
+    // Compact/default composers stay free of command hints unless opted in.
+    expect(screen.queryByTestId("composer-slash-hint")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("composer-mention-hint"),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <MessageComposer
+        commandHints
+        mentionOptions={[alice]}
+        onSend={vi.fn()}
+        slashCommands={slashCommands}
+      />,
+    );
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox");
+    expect(editor).toHaveAttribute("data-command-hints", "true");
+    const slashHint = screen.getByTestId("composer-slash-hint");
+    const mentionHint = screen.getByTestId("composer-mention-hint");
+    expect(slashHint).toHaveAttribute("title", "Type / for commands (/btw)");
+    expect(mentionHint).toBeVisible();
+
+    // Clicking `/` inserts `/` into the editor, hides the empty hints, opens the
+    // slash menu with `/btw` and its shortcut badge, and selecting runs it.
+    fireEvent.click(slashHint);
+    expect(editor).toHaveValue("/");
+    expect(screen.queryByTestId("composer-slash-hint")).not.toBeInTheDocument();
+    const btwOption = screen.getByRole("option", { name: /\/btw/i });
+    expect(btwOption).toHaveTextContent("Side Cabin");
+    expect(btwOption).toHaveTextContent("⌘⌥B");
+
+    fireEvent.click(btwOption);
+    expect(onSelectBtw).toHaveBeenCalledWith("");
+    expect(editor).toHaveValue("");
+    // Once cleared, the quiet empty-state hints return.
+    expect(screen.getByTestId("composer-slash-hint")).toBeVisible();
+
+    // Clicking `@` inserts `@`, hides the hints, and opens the mention picker.
+    fireEvent.click(screen.getByTestId("composer-mention-hint"));
+    expect(editor).toHaveValue("@");
+    expect(
+      screen.queryByTestId("composer-mention-hint"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
+
+    // Typing ordinary text keeps the hints hidden; disabled hides them too.
+    fireEvent.keyDown(editor, { key: "Escape" });
+    fireEvent.change(editor, { target: { value: "Hello", selectionStart: 5 } });
+    expect(screen.queryByTestId("composer-slash-hint")).not.toBeInTheDocument();
+    expect(editor).not.toHaveAttribute("data-command-hints");
+
+    fireEvent.change(editor, { target: { value: "", selectionStart: 0 } });
+    expect(screen.getByTestId("composer-slash-hint")).toBeVisible();
+
+    rerender(
+      <MessageComposer
+        commandHints
+        disabled
+        mentionOptions={[alice]}
+        onSend={vi.fn()}
+        slashCommands={slashCommands}
+      />,
+    );
+    expect(screen.queryByTestId("composer-slash-hint")).not.toBeInTheDocument();
+  });
 });

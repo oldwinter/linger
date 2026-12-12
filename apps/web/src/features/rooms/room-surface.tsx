@@ -702,7 +702,6 @@ function RoomSurfaceContent({
         : {}),
       ...(canOpenBtwCabin
         ? {
-            btwCabinOpen: btwCabinState.open,
             openBtwCabin,
             reportMainRunSteerable,
           }
@@ -713,7 +712,6 @@ function RoomSurfaceContent({
       status: realtimeStatus,
     }),
     [
-      btwCabinState.open,
       canCreateSideChat,
       canOpenBtwCabin,
       focusMessageId,

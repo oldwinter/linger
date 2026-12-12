@@ -87,11 +87,14 @@ export function repliedRunScenario() {
 export const openPanelTab = vi.fn<RoomOutletContext["openPanelTab"]>();
 export const openRoomSearch =
   vi.fn<NonNullable<RoomOutletContext["openRoomSearch"]>>();
+export const openBtwCabin =
+  vi.fn<NonNullable<RoomOutletContext["openBtwCabin"]>>();
 
 const testRoomChrome: RoomOutletContext = {
   focusPanelMessageId: null,
   lastAppliedRoomSeq: 0,
   messagePresentations: {},
+  openBtwCabin,
   openPanelTab,
   openProfile: () => undefined,
   openRoomSearch,

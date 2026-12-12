@@ -1,3 +1,4 @@
+import { BubbleChatLockIcon, JudgeIcon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -22,7 +23,6 @@ import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 
 import { ChannelBrandIcon } from "../channel-icon";
 import { RoomArchivedBanner } from "../room-archived-banner";
@@ -125,8 +125,7 @@ export function RoomChatComposerSection({
   state,
 }: RoomChatComposerSectionProps) {
   const t = useT();
-  const { btwCabinOpen, openBtwCabin, reportMainRunSteerable } =
-    useRoomOutletContext();
+  const { openBtwCabin, reportMainRunSteerable } = useRoomOutletContext();
   const {
     client,
     documentsPending,
@@ -399,6 +398,7 @@ export function RoomChatComposerSection({
     setJuryDialogState({ open: true, seedTopic: seedTopic ?? "" });
   }, []);
 
+  const btwShortcut = btwCabinShortcutLabel();
   const slashCommands = useMemo<readonly ComposerSlashCommand[]>(
     () => [
       ...(openBtwCabin
@@ -408,7 +408,11 @@ export function RoomChatComposerSection({
               command: t(btwSideCabinMessages.slashCommand),
               title: t(btwSideCabinMessages.slashTitle),
               description: t(btwSideCabinMessages.slashDescription),
-              hint: t(btwSideCabinMessages.slashHint),
+              hint: t(btwSideCabinMessages.slashHint, {
+                shortcut: btwShortcut,
+              }),
+              icon: BubbleChatLockIcon,
+              shortcut: btwShortcut,
               keywords: [
                 "btw",
                 "side",
@@ -433,11 +437,12 @@ export function RoomChatComposerSection({
         title: t(localJuryMessages.slashJuryTitle),
         description: t(localJuryMessages.slashJuryDescription),
         hint: t(localJuryMessages.slashJuryHint),
+        icon: JudgeIcon,
         keywords: ["jury", "debate", "vote", "verdict", "arena"],
         onSelect: (remainder) => openJuryDialog(remainder),
       },
     ],
-    [activeSteerableAgentId, openBtwCabin, openJuryDialog, t],
+    [activeSteerableAgentId, btwShortcut, openBtwCabin, openJuryDialog, t],
   );
 
   const commitSend = useCallback(
@@ -780,54 +785,25 @@ export function RoomChatComposerSection({
             </Suspense>
           ) : undefined
         }
+        commandHints
         slashCommands={slashCommands}
         slashSectionLabel={t(localJuryMessages.slashSectionRoomActions)}
         toolbarAddon={
-          <div className="flex items-center gap-1">
-            {openBtwCabin ? (
-              <button
-                aria-label={t(btwSideCabinMessages.toolbarTooltip, {
-                  shortcut: btwCabinShortcutLabel(),
-                })}
-                aria-pressed={Boolean(btwCabinOpen)}
-                className={cn(
-                  "inline-flex min-h-11 items-center rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-7",
-                  btwCabinOpen
-                    ? "border-foreground/25 bg-muted text-foreground"
-                    : "border-border/80 bg-muted/50 text-muted-foreground hover:border-border-hover hover:bg-muted hover:text-foreground",
-                )}
-                data-testid="composer-btw-trigger"
-                onClick={() =>
-                  openBtwCabin(
-                    activeSteerableAgentId
-                      ? { targetAgentActorId: activeSteerableAgentId }
-                      : undefined,
-                  )
-                }
-                title={t(btwSideCabinMessages.toolbarTooltip, {
-                  shortcut: btwCabinShortcutLabel(),
-                })}
-                type="button"
-              >
-                {t(btwSideCabinMessages.toolbarButton)}
-              </button>
-            ) : null}
-            <Suspense fallback={null}>
-              <ComposerPrivacyShield
-                agentWorking={agentWorking}
-                directAgentRuntime={directAgentRegistration?.runtime}
-                draftBody={deferredDraftBody}
-                onChannelSync={handleChannelSync}
-                onDraftCheckerSync={handleDraftCheckerSync}
-                onOpenJury={openJuryDialog}
-                onOverviewSync={handleOverviewSync}
-                onReplaceDraftBody={handleReplaceDraftBody}
-                roomId={roomId}
-                teamHubClient={client}
-                tenantId={tenantId}
-              />
-            </Suspense>
-          </div>
+          <Suspense fallback={null}>
+            <ComposerPrivacyShield
+              agentWorking={agentWorking}
+              directAgentRuntime={directAgentRegistration?.runtime}
+              draftBody={deferredDraftBody}
+              onChannelSync={handleChannelSync}
+              onDraftCheckerSync={handleDraftCheckerSync}
+              onOpenJury={openJuryDialog}
+              onOverviewSync={handleOverviewSync}
+              onReplaceDraftBody={handleReplaceDraftBody}
+              roomId={roomId}
+              teamHubClient={client}
+              tenantId={tenantId}
+            />
+          </Suspense>
         }
         onVoiceModePresentation={updateVoiceLiveDraft}
         onCancelAttachment={delivery.cancelAttachment}

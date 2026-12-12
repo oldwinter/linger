@@ -24,6 +24,7 @@ import {
   servePeerActive,
   readTenantAgents,
   readAgentAvailability,
+  openBtwCabin,
   openPanelTab,
 } from "./room-chat.fixtures";
 
@@ -40,6 +41,7 @@ beforeEach(() => {
 
 describe("Room Chat", () => {
   beforeEach(async () => {
+    openBtwCabin.mockReset();
     openPanelTab.mockReset();
     await browserRoomMessageOutbox.clearAccount("account-jenny");
   });
@@ -758,5 +760,31 @@ describe("Room Chat", () => {
     expect(
       await screen.findByText("Offline computer is offline."),
     ).toBeVisible();
+  });
+
+  it("keeps /btw inside the / command menu with quiet / and @ hints instead of a permanent toolbar button", async () => {
+    const runtime = createTestTeamHubRuntime();
+
+    await renderRoomChat(
+      runtime,
+      testQueryClient(),
+      "/t/tenant-northstar/rooms/room-dm-codex/chat",
+    );
+
+    await screen.findByLabelText("Message Room");
+    expect(
+      screen.queryByTestId("composer-btw-trigger"),
+    ).not.toBeInTheDocument();
+
+    const slashHint = screen.getByTestId("composer-slash-hint");
+    expect(slashHint).toBeVisible();
+    expect(screen.getByTestId("composer-mention-hint")).toBeVisible();
+
+    fireEvent.click(slashHint);
+    const btwOption = screen.getByRole("option", { name: /\/btw/i });
+    expect(btwOption).toHaveTextContent("Side Cabin");
+
+    fireEvent.click(btwOption);
+    expect(openBtwCabin).toHaveBeenCalledWith({});
   });
 });
