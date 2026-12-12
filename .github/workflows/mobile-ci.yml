@@ -237,7 +237,8 @@ jobs:
             }
           }
           EOF
-          ./gradlew --no-daemon --max-workers=2 --init-script "$init_script" \
+          # Compiling both Compose variants at once can exhaust the Kotlin daemon heap.
+          ./gradlew --no-daemon --max-workers=1 --init-script "$init_script" \
             -Dorg.gradle.internal.repository.max.retries=5 \
             -Dorg.gradle.internal.repository.initial.backoff=2000 \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
