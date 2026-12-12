@@ -1,3 +1,6 @@
+// Package precheck lexically validates and executes read-only Routine
+// precheck commands confined to an authorized WorkspaceGrant without invoking
+// an interactive shell.
 package precheck
 
 import (
@@ -23,19 +26,28 @@ const (
 // ChainOp describes how a clause connects to the previous clause.
 type ChainOp int
 
+// Supported clause chaining operators between sequential precheck commands.
 const (
+	// ChainNone marks the first clause in a precheck command chain.
 	ChainNone ChainOp = iota
-	ChainSeq          // ;
-	ChainAnd          // &&
-	ChainOr           // ||
+	// ChainSeq runs the next clause unconditionally (;).
+	ChainSeq
+	// ChainAnd runs the next clause only when the previous clause exited 0 (&&).
+	ChainAnd
+	// ChainOr runs the next clause only when the previous clause exited non-zero (||).
+	ChainOr
 )
 
 // StderrMode describes the optional trailing stderr redirection on a clause.
 type StderrMode int
 
+// Supported trailing stderr redirection modes on a validated precheck clause.
 const (
+	// StderrDefault captures stderr separately from stdout.
 	StderrDefault StderrMode = iota
+	// StderrToStdout merges stderr into stdout (2>&1).
 	StderrToStdout
+	// StderrDiscard drops stderr output (2>/dev/null).
 	StderrDiscard
 )
 
