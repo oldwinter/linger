@@ -1257,7 +1257,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         })
     }
 
-    fun sendMessage(roomId: String, text: String, uploadIds: List<String> = emptyList()) {
+    fun sendMessage(roomId: String, text: String, uploadIds: List<String> = emptyList(),
+        observe: ((ActionResponseDto) -> Unit)? = null) {
         val trimmed = text.trim()
         val cleanUploads = uploadIds.map { it.trim() }.filter { it.isNotEmpty() }
         if (trimmed.isEmpty() && cleanUploads.isEmpty()) return
@@ -1338,12 +1339,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         dispatchAsync("rooms.sendMessage", buildJsonObject {
+            if (observe != null) put("observe_delivery", true)
             put("room_id", roomId)
             put("text", trimmed)
             if (cleanUploads.isNotEmpty()) {
                 put("upload_ids", buildJsonArray { cleanUploads.forEach { add(JsonPrimitive(it)) } })
             }
-        }, scopes = listOf("rooms", "room:$roomId"))
+        }, scopes = listOf("rooms", "room:$roomId"), observe = observe)
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -2112,10 +2114,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         type: String,
         payload: JsonObject? = null,
         scopes: List<String> = emptyList(),
+        observe: ((ActionResponseDto) -> Unit)? = null,
     ) {
         if (!_uiState.value.nativeCoreActive) return
         viewModelScope.launch(Dispatchers.IO) {
             val resp = CoreBridge.dispatch(type, payload)
+            if (observe != null) withContext(Dispatchers.Main) { observe(resp) }
             if (!resp.ok && !resp.message.isNullOrBlank()) {
                 _uiState.update { it.copy(bannerError = sanitizeCoreErrorMessage(resp.message)) }
             }

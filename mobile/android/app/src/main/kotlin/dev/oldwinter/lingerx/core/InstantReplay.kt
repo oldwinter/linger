@@ -8,6 +8,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
@@ -71,6 +73,7 @@ internal class ReplayRecorder(private val clock: () -> Long) {
     private var salt = ""
     private var watermark: Long? = null
     private var online: Boolean? = null
+    private var acceptedAlias = ""
     private var started = 0L
     var active by mutableStateOf(false)
         private set
@@ -93,6 +96,7 @@ internal class ReplayRecorder(private val clock: () -> Long) {
         salt = ""
         watermark = null
         online = null
+        acceptedAlias = ""
     }
 
     fun current(): Boolean {
@@ -109,33 +113,81 @@ internal class ReplayRecorder(private val clock: () -> Long) {
         if (!current() || online == available) return
         if (!available || online != null) add(if (available) "online" else "offline")
         online = available
-        if (!available) watermark = null
+        if (!available) {
+            val ack = marks.getOrNull(marks.lastIndex - 1)
+            acceptedAlias = if (ack?.kind == "accepted") ack.alias else ""
+            if (acceptedAlias.isEmpty()) watermark = null
+        }
     }
 
-    fun send(latestSeq: Long) {
-        if (!current()) return
+    // Keep a reference to this exact tap. A late completion must not annotate
+    // a new recording, a subsequent attempt, or a different Room.
+    fun send(latestSeq: Long): ((ActionResponseDto) -> Unit)? {
+        if (!current()) return null
         add("send")
-        watermark = if (online == false) latestSeq else null
+        val tap = marks.last()
+        val wasOffline = online == false
+        watermark = latestSeq
+        acceptedAlias = ""
+        return result@{ response ->
+            if (!current()) return@result
+            val index = marks.indexOfFirst { it === tap }
+            if (index < 0) return@result
+            val message = (response.data as? JsonObject)?.get("message") as? JsonObject
+            val id = (message?.get("id") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val kind = when {
+                !response.ok && response.code == "SEND_NOT_CONNECTED" -> "not_sent"
+                !response.ok && response.code == "SEND_REJECTED" -> "rejected"
+                !response.ok || id == null -> "unconfirmed"
+                id.isEmpty() -> "queue_requested"
+                else -> "accepted"
+            }
+            // A control starts only on a real acknowledgement *before* loss.
+            if (!wasOffline && index != marks.lastIndex) return@result
+            val time = if (!wasOffline && kind == "accepted") clock() - started else tap.time
+            val alias = if (kind == "accepted") alias(requireNotNull(id)) else ""
+            marks = marks.toMutableList().also { it[index] = Mark(time, kind, alias) }
+            evidence = null
+        }
     }
 
     // Observe only new visible own rows. Multiple own devices can post, so
     // users explicitly review the observation window before handing it off.
     fun visible(seq: Long, id: String) {
         if (!current() || online != true || seq <= (watermark ?: return) || id.isBlank()) return
+        val ref = alias(id)
+        val reconnect = marks.indexOfLast { it.kind != "seen" }
+        if (marks.getOrNull(reconnect)?.kind != "online") return
+        val previous = marks.getOrNull(reconnect - 1) ?: return
+        if (previous.kind == "offline") {
+            if (acceptedAlias != ref) return
+        } else if (previous.kind in listOf("not_sent", "rejected") ||
+            (previous.kind == "accepted" && previous.alias != ref)) return
         watermark = seq
-        add("seen", alias(id))
+        add("seen", ref)
     }
 
     fun alias(messageId: String): String = replayDigest(salt, messageId)
 
     fun clips(): List<Clip> = marks.indices.mapNotNull { i ->
         val first = marks[i]
-        if (first.kind != "offline" || marks.getOrNull(i+1)?.kind != "send" ||
-            marks.getOrNull(i+2)?.kind != "online") return@mapNotNull null
-        val window = marks.subList(i, i+3) + marks.drop(i+3).takeWhile { it.kind == "seen" }
+        val second = marks.getOrNull(i + 1) ?: return@mapNotNull null
+        val control = first.kind == "accepted" && second.kind == "offline"
+        val attempt = first.kind == "offline" && second.kind in
+            listOf("send", "not_sent", "rejected", "unconfirmed", "queue_requested", "accepted")
+        if ((!attempt && !control) || marks.getOrNull(i + 2)?.kind != "online") return@mapNotNull null
+        // A response may arrive after the first post-reconnect refresh.
+        // Reconcile rows already observed before the tap was classified.
+        val rows = marks.drop(i + 3).takeWhile { it.kind == "seen" }
+        val window = marks.subList(i, i + 3) + when (second.kind) {
+            "not_sent", "rejected" -> emptyList()
+            "accepted" -> rows.filter { it.alias == second.alias }
+            else -> rows
+        }
         val aliases = window.drop(3).map { it.alias }.distinct()
         Clip(first.time, ReplayInput(window.map {
-            ReplayEvent((it.time-first.time).toInt(), it.kind, aliases.indexOf(it.alias)+1)
+            ReplayEvent((it.time - first.time).toInt(), it.kind,
+                if (it.kind == "seen") aliases.indexOf(it.alias) + 1 else 0)
         }), aliases)
     }
 

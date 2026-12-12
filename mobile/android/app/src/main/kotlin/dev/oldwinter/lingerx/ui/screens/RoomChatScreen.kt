@@ -87,6 +87,7 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.MailCanvasController
 import dev.oldwinter.lingerx.core.MailCanvasDetector
 import dev.oldwinter.lingerx.core.MessageAttachmentDto
+import dev.oldwinter.lingerx.core.ActionResponseDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
@@ -221,7 +222,7 @@ fun RoomChatScreen(
     parentRoomName: String? = null,
     onOpenThread: (threadRoomId: String) -> Unit = {},
     onOpenParentRoom: (parentRoomId: String) -> Unit = {},
-    onSendMessageWithUploads: ((text: String, uploadIds: List<String>) -> Unit)? = null,
+    onSendMessageWithUploads: ((text: String, uploadIds: List<String>, observe: ((ActionResponseDto) -> Unit)?) -> Unit)? = null,
     onSubmitDecision: ((decisionId: String, submission: DecisionSubmission, onDone: (Boolean, String?) -> Unit) -> Unit)? = null,
     nativeCoreActive: Boolean = false,
     skillManifests: List<SkillManifestDto> = emptyList(),
@@ -454,11 +455,11 @@ fun RoomChatScreen(
                 listState.animateScrollToItem(detail.messages.lastIndex)
             }
         }
-        if (replay?.active == true) {
-            replay.send(maxOf(room?.latestRoomSeq ?: 0L, detail.messages.maxOfOrNull { it.roomSeq ?: 0L } ?: 0L))
-        }
         if (onSendMessageWithUploads != null) {
-            onSendMessageWithUploads(toSend, uploadIds)
+            val observe = replay?.takeIf { it.active }?.send(
+                maxOf(room?.latestRoomSeq ?: 0L, detail.messages.maxOfOrNull { it.roomSeq ?: 0L } ?: 0L),
+            )
+            onSendMessageWithUploads(toSend, uploadIds, observe)
         } else {
             onSendMessage(toSend)
         }

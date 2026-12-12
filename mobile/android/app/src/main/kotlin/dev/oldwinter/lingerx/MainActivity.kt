@@ -1412,8 +1412,8 @@ private fun RenderRoomChatDestination(
             )
         },
         onOpenParentRoom = { parentId -> viewModel.openRoom(parentId) },
-        onSendMessageWithUploads = { text, uploadIds ->
-            viewModel.sendMessage(roomId, text, uploadIds)
+        onSendMessageWithUploads = { text, uploadIds, observe ->
+            viewModel.sendMessage(roomId, text, uploadIds, observe)
         },
         skillManifests = state.libraryScope.skillManifests,
         focusMessageId = focusMessageId,

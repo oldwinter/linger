@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,6 +27,31 @@ const (
 	maxAttachmentMimeBytes   = 255
 	maxReactionIDBytes       = 128
 )
+
+type roomSendPayload struct {
+	RoomID          string   `json:"room_id"`
+	Text            string   `json:"text"`
+	ReplyToID       *string  `json:"reply_to_id,omitempty"`
+	UploadIDs       []string `json:"upload_ids,omitempty"`
+	ObserveDelivery bool     `json:"observe_delivery,omitempty"`
+}
+
+// Only a failed connection attempt proves this request never reached the host.
+// A timeout while reading the reply can still follow a successful delivery.
+func observedSendCode(observe bool, err error) string {
+	if !observe {
+		return ""
+	}
+	var transport *net.OpError
+	if errors.As(err, &transport) && transport.Op == "dial" {
+		return "SEND_NOT_CONNECTED"
+	}
+	var response *api.APIError
+	if errors.As(err, &response) && response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != http.StatusRequestTimeout {
+		return "SEND_REJECTED"
+	}
+	return ""
+}
 
 func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, payload json.RawMessage) (any, string, bool, error) {
 	switch actionType {

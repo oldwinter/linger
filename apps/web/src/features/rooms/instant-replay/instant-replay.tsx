@@ -4,6 +4,7 @@ import { Button, buttonClassName } from "@/components/ui/button";
 import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import { LocalIntake } from "./local-intake";
 import { replayMessages as m } from "./instant-replay.messages";
 import {
   readCandidate,
@@ -112,6 +113,7 @@ function Player({
   const [playing, setPlaying] = useState(false);
   const { events, baseline } = observation;
   const frame = events[index]!;
+  const status = events[1]!.kind;
   const end = events.length - 1;
   function seek(to: number) {
     setPlaying(false);
@@ -134,6 +136,12 @@ function Player({
         <strong>{t(m.controlled)}</strong>
       ) : null}
       <span>{t(m.expect)}</span>
+      {events[0]?.kind === "accepted" ? (
+        <strong>{t(m.control)}</strong>
+      ) : status !== "send" && status !== "seen" ? (
+        <strong>{t(m[status])}</strong>
+      ) : null}
+      <p>{t(events.length === 3 ? m.noInput : m.projection)}</p>
       <div className="grid grid-cols-2 gap-2">
         <Lane run={baseline} index={index} />
         <Lane run={candidate} index={index} candidate />
@@ -198,6 +206,7 @@ export function ReplayPanel({
   const [candidate, setCandidate] = useState<Run>();
   const [error, setError] = useState<"invalidCase" | "invalidRun">();
   const revision = useRef(0);
+  const [manual, setManual] = useState(false);
   useEffect(() => {
     const timer = window.setTimeout(onClose, 300_000);
     return () => {
@@ -207,6 +216,7 @@ export function ReplayPanel({
   }, [onClose]);
   async function load(file: File) {
     const token = ++revision.current;
+    if (observation) setManual(true);
     setError(undefined);
     setCandidate(undefined);
     try {
@@ -220,8 +230,10 @@ export function ReplayPanel({
         if (revision.current === token) setObservation(result);
       }
     } catch {
-      if (revision.current === token)
+      if (revision.current === token) {
+        setManual(false);
         setError(observation ? "invalidRun" : "invalidCase");
+      }
     }
   }
   return (
@@ -245,6 +257,11 @@ export function ReplayPanel({
         <p>{t(m.hint)}</p>
       )}
       {error ? <p role="alert">{t(m[error])}</p> : null}
+      {observation &&
+      !manual &&
+      !observation.baseline.version.startsWith("fixture-") ? (
+        <LocalIntake observation={observation} onResult={setCandidate} />
+      ) : null}
       <LocalFile
         label={t(observation ? m.receiptFile : m.caseFile)}
         onFile={(file) => void load(file)}

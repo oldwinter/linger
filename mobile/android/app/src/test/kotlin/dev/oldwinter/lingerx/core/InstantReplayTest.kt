@@ -17,6 +17,88 @@ class InstantReplayTest {
         recorder.network(true)
     }
 
+    private fun reply(id: String) = ActionResponseDto(
+        ok = true, data = Json.parseToJsonElement("""{"message":{"id":"$id","raw_message":"private"}}"""),
+    )
+
+    @Test
+    fun onlineControlBindsConfirmedIdAfterReconnect() {
+        recorder.start()
+        recorder.network(true)
+        recorder.send(3)!!(reply("actual"))
+        recorder.visible(4, "actual")
+        assertTrue(recorder.clips().isEmpty())
+        time += 40
+        recorder.network(false)
+        time += 50
+        recorder.network(true)
+        recorder.visible(4, "other")
+        recorder.visible(4, "actual")
+        val clip = recorder.clips().single()
+        assertEquals(listOf("accepted", "offline", "online", "seen"), clip.input.events.map { it.kind })
+        assertEquals(listOf(0, 0, 0, 1), clip.input.events.map { it.ref })
+        assertEquals(listOf(0, 40, 90, 90), clip.input.events.map { it.ms })
+    }
+
+    @Test
+    fun distinguishesRefusalAmbiguityAndQueueRequest() {
+        for ((response, kind) in listOf(
+            ActionResponseDto(code = "SEND_NOT_CONNECTED") to "not_sent",
+            ActionResponseDto(code = "SEND_REJECTED") to "rejected",
+            ActionResponseDto(code = "TIMEOUT") to "unconfirmed",
+            reply("") to "queue_requested",
+            reply("real") to "accepted",
+        )) {
+            recorder.start()
+            recorder.network(false)
+            recorder.send(3)!!(response)
+            recorder.network(true)
+            assertEquals(kind, recorder.clips().single().input.events[1].kind)
+            if (kind == "not_sent" || kind == "rejected") {
+                recorder.visible(5, "other")
+                assertTrue(recorder.clips().single().aliases.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun lateResponseReconcilesEarlyVisibleRows() {
+        recorder.start()
+        recorder.network(false)
+        val rejected = recorder.send(3)!!
+        recorder.network(true)
+        recorder.visible(4, "other")
+        rejected(ActionResponseDto(code = "SEND_REJECTED"))
+        assertTrue(recorder.clips().single().aliases.isEmpty())
+
+        recorder.start()
+        recorder.network(false)
+        val accepted = recorder.send(3)!!
+        recorder.network(true)
+        recorder.visible(4, "other")
+        recorder.visible(5, "matching")
+        accepted(reply("matching"))
+        assertEquals(listOf(recorder.alias("matching")), recorder.clips().single().aliases)
+    }
+
+    @Test
+    fun staleCompletionCannotAlterNewAttemptOrFakePreDisconnectAcceptance() {
+        recorder.start()
+        recorder.network(false)
+        val done = recorder.send(2)!!
+        recorder.start()
+        attempt()
+        done(reply("old"))
+        assertEquals("send", recorder.clips().single().input.events[1].kind)
+        recorder.start()
+        recorder.network(true)
+        val later = recorder.send(2)!!
+        recorder.network(false)
+        later(reply("late"))
+        recorder.network(true)
+        assertTrue(recorder.clips().isEmpty())
+    }
+
     @Test
     fun offByDefaultAndRestartClears() {
         attempt()

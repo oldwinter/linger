@@ -33,6 +33,23 @@ func (c ReplayCase) Validate() error {
 	if c.Expected != 1 || len(c.Events) < 3 || len(c.Events) > 64 {
 		return invalid
 	}
+	a, b := c.Events[0].Kind, c.Events[1].Kind
+	if a == "offline" {
+		switch b {
+		case "not_sent", "rejected":
+			if len(c.Events) != 3 {
+				return invalid
+			}
+		case "send", "queue_requested", "unconfirmed", "accepted":
+		default:
+			return invalid
+		}
+	} else if a != "accepted" || b != "offline" {
+		return invalid
+	}
+	if c.Events[2].Kind != "online" {
+		return invalid
+	}
 	last, highest := 0, 0
 	for i, event := range c.Events {
 		if event.MS < last || event.MS > 300000 || (i == 0 && event.MS != 0) {
@@ -40,7 +57,7 @@ func (c ReplayCase) Validate() error {
 		}
 		last = event.MS
 		if i < 3 {
-			if event.Kind != [...]string{"offline", "send", "online"}[i] || event.Ref != 0 {
+			if event.Ref != 0 {
 				return invalid
 			}
 			continue

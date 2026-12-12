@@ -66,16 +66,26 @@ internal fun ReplayEntry(recorder: ReplayRecorder, detail: RoomDetailScopeDto, a
         DisposableEffect(recorder) {
             val manager = context.getSystemService(ConnectivityManager::class.java)
             var listening = true
+            // activeNetwork can still refer to the lost network during a callback.
+            // Track the default network identity so a late loss after handover
+            // cannot make a healthy connection look offline.
+            var currentNetwork: Network? = null
             val callback = object : ConnectivityManager.NetworkCallback() {
-                fun refresh() {
-                    if (listening) recorder.network(manager?.activeNetwork != null)
+                override fun onAvailable(network: Network) {
+                    if (!listening) return
+                    currentNetwork = network
+                    recorder.network(true)
                 }
-                override fun onAvailable(network: Network) = refresh()
-                override fun onLost(network: Network) = refresh()
+                override fun onLost(network: Network) {
+                    if (!listening || currentNetwork != network) return
+                    currentNetwork = null
+                    recorder.network(false)
+                }
             }
             runCatching {
                 requireNotNull(manager).registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
-                callback.refresh()
+                currentNetwork = manager.activeNetwork
+                recorder.network(currentNetwork != null)
             }.onFailure {
                 recorder.clear()
                 unavailable = true
@@ -145,8 +155,18 @@ private fun ReplayClips(recorder: ReplayRecorder, detail: RoomDetailScopeDto, ac
     for (clip in clips.asReversed()) {
         val anchor = if (clip.aliases.isEmpty()) own.lastOrNull() else own.firstOrNull { recorder.alias(it.id) in clip.aliases }
         val binding = anchor?.let { replayDigest(recorder.alias(it.id), it.tenantId, it.roomId, actor) }.orEmpty()
-        Text(stringResource(R.string.replay_window, clip.start, clip.input.events[1].ms,
-            clip.input.events[2].ms, clip.aliases.size), style = TownTheme.typography.meta)
+        val events = clip.input.events
+        val control = events.first().kind == "accepted"
+        val label = if (control) R.string.replay_control else R.string.replay_window
+        Text(stringResource(label, clip.start, events[1].ms, events[2].ms, clip.aliases.size),
+            style = TownTheme.typography.meta)
+        if (!control) Text(stringResource(when (events[1].kind) {
+            "not_sent" -> R.string.replay_not_sent
+            "rejected" -> R.string.replay_rejected
+            "queue_requested" -> R.string.replay_queued
+            "accepted" -> R.string.replay_accepted
+            else -> R.string.replay_unknown
+        }))
         TownCompactButton(stringResource(R.string.replay_expect), onClick = {
             failed = runCatching {
                 recorder.project(clip, binding) { input ->

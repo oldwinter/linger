@@ -185,3 +185,119 @@ describe("local Instant Replay", () => {
     );
   });
 });
+
+describe("local intake confirmation", () => {
+  const observed = {
+    ...replay,
+    baseline: {
+      ...baseline,
+      version: "0.1.0",
+      source,
+      counts: [0, 0, 0, 1, 1],
+    },
+  };
+  it("never forwards binding or prose, and reloads only a matching execution", async () => {
+    const write = vi.fn();
+    const close = vi.fn();
+    const folder = {
+      getFileHandle: vi.fn(async (name: string) =>
+        name.endsWith(".request.json")
+          ? { createWritable: async () => ({ write, close }) }
+          : {
+              getFile: async () => ({
+                size: 300,
+                text: async () => JSON.stringify(receipt),
+              }),
+            },
+      ),
+    };
+    const picker = vi.fn().mockResolvedValue(folder);
+    vi.stubGlobal("showDirectoryPicker", picker);
+    render(<ReplayPanel scope={scope} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Open Android case"), {
+      target: {
+        files: [
+          {
+            size: 300,
+            text: async () =>
+              JSON.stringify({
+                replay: observed,
+                repro_command: "private",
+                title: "private",
+              }),
+          },
+        ],
+      },
+    });
+    fireEvent.click(await screen.findByText("Prepare local repair request"));
+    expect(picker).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(write).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Prepare local repair request"));
+    fireEvent.click(screen.getByText("Confirm and choose local inbox"));
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(JSON.parse(write.mock.calls[0]![0])).toEqual({
+      replay: { id, input },
+    });
+    await screen.findByText(/Local intake validated/);
+    expect(screen.getByText(/Candidate meets/)).toBeTruthy();
+  });
+
+  it.each([
+    "not_sent",
+    "unconfirmed",
+    "queue_requested",
+    "rejected",
+    "accepted",
+  ])("keeps structured %s provenance", async (kind) => {
+    const attempt = {
+      ...input,
+      events: events.slice(0, 3).map((e, i) => (i === 1 ? { ...e, kind } : e)),
+    };
+    const record = await readObservation(
+      {
+        replay: {
+          ...observed,
+          input: attempt,
+          baseline: { ...observed.baseline, counts: [0, 0, 0] },
+        },
+      },
+      scope,
+    );
+    expect(record.events[1]?.kind).toBe(kind);
+    expect(() => readCandidate(receipt, record)).toThrow();
+  });
+
+  it.each(["not_sent", "rejected"])(
+    "rejects %s with conflicting receipts",
+    async (kind) => {
+      const attempt = {
+        ...input,
+        events: events.map((e, i) => (i === 1 ? { ...e, kind } : e)),
+      };
+      await expect(
+        readObservation({ replay: { ...observed, input: attempt } }, scope),
+      ).rejects.toThrow();
+    },
+  );
+
+  it("allows a confirmed control but rejects an unconfirmed send before disconnect", async () => {
+    const control = (kind: string) =>
+      readObservation(
+        {
+          replay: {
+            ...observed,
+            input: {
+              ...input,
+              events: events.map((e, i) =>
+                i < 2 ? { ...e, kind: i === 0 ? kind : "offline" } : e,
+              ),
+            },
+          },
+        },
+        scope,
+      );
+    await expect(control("accepted")).resolves.toMatchObject({ id });
+    await expect(control("send")).rejects.toThrow();
+  });
+});

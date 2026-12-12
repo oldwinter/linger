@@ -5,8 +5,17 @@ export interface ReplayAnchor {
   message: string;
 }
 
+const sendKinds = [
+  "send",
+  "accepted",
+  "not_sent",
+  "rejected",
+  "queue_requested",
+  "unconfirmed",
+] as const;
+
 interface Frame {
-  kind: "offline" | "send" | "online" | "seen";
+  kind: "offline" | (typeof sendKinds)[number] | "online" | "seen";
   ms: number;
   ref: number;
 }
@@ -51,11 +60,19 @@ function frames(value: unknown): Frame[] {
       events.length >= 3 &&
       events.length <= 64,
   );
+  const control = object(events[0]).kind === "accepted";
+  const second = object(events[1]).kind;
+  const send = sendKinds.find((kind) => kind === second);
+  check(control ? second === "offline" : Boolean(send));
+  if (send === "not_sent" || send === "rejected") check(events.length === 3);
+  const sequence: Frame["kind"][] = control
+    ? ["accepted", "offline", "online"]
+    : ["offline", send ?? "send", "online"];
   let last = 0;
   let highest = 0;
   return events.map((raw: unknown, i) => {
     const frame = object(raw);
-    const kind = (["offline", "send", "online"] as const)[i] ?? "seen";
+    const kind = sequence[i] ?? "seen";
     check(frame.kind === kind);
     const ms = integer(frame.ms, last, i === 0 ? 0 : 300_000);
     last = ms;

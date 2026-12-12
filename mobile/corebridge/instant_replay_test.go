@@ -2,7 +2,12 @@ package corebridge
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"net"
 	"testing"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
 )
 
 func TestInstantReplayUsesOnlySurrogatesAndDoesNotNotify(t *testing.T) {
@@ -37,5 +42,23 @@ func TestInstantReplayUsesOnlySurrogatesAndDoesNotNotify(t *testing.T) {
 	defer host.mu.Unlock()
 	if len(host.ops) != calls {
 		t.Fatal("replay called the host")
+	}
+}
+
+func TestObservedSendCodeRequiresStructuredEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("transport: %w", &net.OpError{Op: "dial", Err: context.DeadlineExceeded}), "SEND_NOT_CONNECTED"},
+		{&net.OpError{Op: "read", Err: context.DeadlineExceeded}, ""},
+		{&api.APIError{StatusCode: 403}, "SEND_REJECTED"},
+		{&api.APIError{StatusCode: 408}, ""},
+		{&api.APIError{StatusCode: 502}, ""},
+		{context.DeadlineExceeded, ""},
+	} {
+		if observedSendCode(false, tc.err) != "" || observedSendCode(true, tc.err) != tc.want {
+			t.Fatalf("incorrect send observation for %T", tc.err)
+		}
 	}
 }
