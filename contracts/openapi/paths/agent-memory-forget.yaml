@@ -1,0 +1,39 @@
+forget:
+  post:
+    tags: [Agent Business API]
+    operationId: forgetAgentMemory
+    summary: Atomically forget a fact across L1-L4 memory layers and record 14-day anti-resurrection guards.
+    description: >-
+      Removes matching entries across L1 User Memory (`user_memory_revisions`),
+      L2 Agent working memory (`agent_memories` with explicit forget revisions
+      and 14-day anti-resurrection fingerprints), and L3/L4 Personal Knowledge
+      (`memory_index.session_facts`, `memory_index.tracking_items`, and
+      `wiki_page_display_states` / `archive_exclude` curation annotations).
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/memory-forget.yaml#/components/schemas/ForgetMemoryRequest"
+    responses:
+      "200":
+        description: Structured summary of forgotten entries across memory layers.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/memory-forget.yaml#/components/schemas/ForgetMemoryResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

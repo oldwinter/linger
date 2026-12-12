@@ -144,10 +144,12 @@
     ],
     "\"/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss\",": [
       "apps/web/src/features/look-around/agent-look-around-section.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-up-next-section.tsx",
       "apps/web/src/test/teamhub-test-runtime.ts"
     ],
     "\"/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/promote\",": [
       "apps/web/src/features/look-around/agent-look-around-section.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-up-next-section.tsx",
       "apps/web/src/test/teamhub-test-runtime.ts"
     ],
     "\"/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze\",": [
@@ -351,6 +353,7 @@
       "apps/computer/local-daemon/internal/daemon/operation_start.go",
       "apps/computer/local-daemon/internal/daemon/operations.go",
       "apps/computer/local-daemon/internal/daemon/provider_prepare.go",
+      "apps/computer/local-daemon/internal/daemon/routine_precheck.go",
       "apps/computer/local-daemon/internal/daemon/runtime_scope.go",
       "apps/computer/local-daemon/internal/daemon/runtime_setup.go",
       "apps/computer/local-daemon/internal/daemon/session_compact.go",
@@ -409,6 +412,7 @@
       "apps/computer/local-daemon/internal/linger/localtools/ui_runtime.go",
       "apps/computer/local-daemon/internal/linger/mcpproxy/local.go",
       "apps/computer/local-daemon/internal/linger/mcpproxy/orchestrator.go",
+      "apps/computer/local-daemon/internal/precheck/validator.go",
       "apps/computer/local-daemon/internal/provider/executor.go",
       "apps/computer/local-daemon/internal/provider/native/antigravity_runtime.go",
       "apps/computer/local-daemon/internal/provider/native/byor_acp.go",
@@ -643,7 +647,6 @@
       "apps/computer/local-daemon/internal/computercli/service.go"
     ],
     "\"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry\"": [
-      "apps/computer/local-daemon/cmd/linger-computer-daemon/main.go",
       "apps/computer/local-daemon/internal/benchmark/recommender.go",
       "apps/computer/local-daemon/internal/benchmark/runner.go",
       "apps/computer/local-daemon/internal/benchmark/submission.go",
@@ -791,6 +794,10 @@
       "apps/computer/local-daemon/internal/provider/antigravity_model_invoke.go",
       "apps/computer/local-daemon/internal/provider/claude_model_session.go",
       "apps/computer/local-daemon/internal/provider/model_invoke.go"
+    ],
+    "(target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens))": [
+      "apps/computer/local-daemon/cmd/linger-computer-daemon/omlx_prefix_warmup.go",
+      "apps/computer/local-daemon/internal/daemon/prefix_warmup.go"
     ],
     "[...xml.matchAll(/Id=\"(rId\\d+)\"[^>]*Target=\"([^\"]+)\"/g)].map((m) => [m[1], m[2]]),": [
       "skills/builtin/pptx/1.0.6/scripts/check_deck.js",
@@ -1064,10 +1071,6 @@
       "apps/web/src/features/local-computer/computer-row.tsx",
       "apps/web/src/features/settings/settings-ui.tsx"
     ],
-    "<span className=\"grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted\">": [
-      "apps/web/src/features/rooms/chat/composer-slash-menu.tsx",
-      "apps/web/src/features/rooms/chat/message-composer.tsx"
-    ],
     "<span className=\"inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)\">": [
       "apps/web/src/features/local-jury/jury-verdict-card.tsx",
       "apps/web/src/features/rooms/collaboration/live-topology-view.tsx"
@@ -1083,6 +1086,10 @@
     "<span className=\"min-w-0 flex-1 text-sm font-semibold text-app-ink [overflow-wrap:anywhere]\">": [
       "apps/web/src/features/rooms/cards/decision-connector-write-view.tsx",
       "apps/web/src/features/rooms/chat/message-mail-canvas.tsx"
+    ],
+    "<span className=\"min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground\">": [
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-automations-section.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx"
     ],
     "<span className=\"mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground\">": [
       "apps/web/src/features/apps/connected-apps-page.tsx",
@@ -1701,6 +1708,7 @@
       "apps/computer/local-daemon/internal/daemon/local_speech.go",
       "apps/computer/local-daemon/internal/daemon/local_tts.go",
       "apps/computer/local-daemon/internal/daemon/model_source.go",
+      "apps/computer/local-daemon/internal/daemon/routine_precheck.go",
       "apps/computer/local-daemon/internal/daemon/runtime_setup.go",
       "apps/computer/local-daemon/internal/daemon/system_telemetry.go"
     ],
@@ -2034,6 +2042,10 @@
       "apps/teamhub/internal/app/handlers_local_speech.go",
       "apps/teamhub/internal/app/handlers_local_tts.go",
       "apps/teamhub/internal/app/handlers_model_source.go"
+    ],
+    "computer, err := queries.GetAgentRuntimeLocalComputer(ctx, placement.ComputerID)": [
+      "apps/teamhub/internal/lookaround/runner.go",
+      "apps/teamhub/internal/reminder/daemon_precheck.go"
     ],
     "Computer: api.LocalModelsComputer{ComputerID: \"comp_mac_1\", DisplayName: \"Studio Mac\", Status: \"online\"},": [
       "mobile/internal/testutil/fakeserver.go",
@@ -2807,6 +2819,10 @@
       "apps/teamhub/internal/app/handlers_pocket_handoff.go",
       "apps/teamhub/internal/app/handlers_voice_companion.go"
     ],
+    "if !ok || key == \"\" || strings.ContainsRune(key, '\\x00') || strings.ContainsRune(val, '\\x00') {": [
+      "apps/computer/local-daemon/internal/precheck/runner.go",
+      "apps/teamhub/internal/reminder/precheck_runner.go"
+    ],
     "if !opaqueIDPattern.MatchString(command.TenantID) || !opaqueIDPattern.MatchString(command.OwnerActorID) || !opaqueIDPattern.MatchString(command.ComputerID) {": [
       "apps/teamhub/internal/roomagent/browser_connection.go",
       "apps/teamhub/internal/roomagent/computer_permissions.go",
@@ -3270,6 +3286,10 @@
       "apps/teamhub/internal/voice/voice_live.go",
       "apps/teamhub/internal/voice/voice_live_tasks.go"
     ],
+    "if errors.Is(err, pgx.ErrNoRows) || strings.TrimSpace(placement.ComputerID) == \"\" {": [
+      "apps/teamhub/internal/lookaround/runner.go",
+      "apps/teamhub/internal/reminder/daemon_precheck.go"
+    ],
     "if errors.Is(err, roomagent.ErrModelCallComputerOffline) || errors.Is(err, roomagent.ErrModelCallPending) {": [
       "apps/teamhub/internal/personalprofile/activity_sync.go",
       "apps/teamhub/internal/personalprofile/timeline_backfill.go"
@@ -3447,6 +3467,10 @@
     "if registration.VisibilityScope != \"workspace\" && registration.CreatedByActorID != caller.ID {": [
       "apps/teamhub/internal/collaboration/membership.go",
       "apps/teamhub/internal/collaboration/mentions.go"
+    ],
+    "if rel == \"..\" || strings.HasPrefix(rel, \"..\"+string(filepath.Separator)) || filepath.IsAbs(rel) {": [
+      "apps/computer/local-daemon/internal/linger/localtools/cua_windows_policy.go",
+      "apps/computer/local-daemon/internal/precheck/validator.go"
     ],
     "if replay, found, err := idempotency.Replay(ctx, tx, idempotency.AccountKey(accountID, operation, key), requestHash); err != nil {": [
       "apps/teamhub/internal/agentregistry/agent_skill_upload.go",
@@ -3667,6 +3691,10 @@
       "apps/web/src/features/rooms/members/edit-agent-runtime-dialog.tsx",
       "apps/web/src/features/rooms/quick-create-local-agent-dialog.tsx"
     ],
+    "import { createRoomCardDecisionController } from \"../../cards/room-card-decision-controller\";": [
+      "apps/web/src/features/rooms/task-sidebar/adapters/task-conversation-dialog.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-decision-card.tsx"
+    ],
     "import { createRoomCardDecisionController } from \"../cards/room-card-decision-controller\";": [
       "apps/web/src/features/rooms/action-center/action-center-items.tsx",
       "apps/web/src/features/rooms/chat/thread-panel.tsx"
@@ -3694,6 +3722,8 @@
       "apps/web/src/features/rooms/hand-off-page.tsx",
       "apps/web/src/features/rooms/pocket-notes/tell-another-me-control.tsx",
       "apps/web/src/features/rooms/steer-run-page.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-item-detail.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx",
       "apps/web/src/features/voice-companion/voice-companion-page.tsx",
       "apps/web/src/features/work-items/work-item-assignee-picker.tsx",
       "apps/web/src/features/work-items/work-item-comment-composer.tsx",
@@ -3792,6 +3822,10 @@
       "apps/web/src/features/rooms/chat/message-body-blocks.ts",
       "apps/web/src/features/rooms/chat/message-row.tsx"
     ],
+    "import { isManagedTaskRunning } from \"@/features/work-items/work-item-transitions\";": [
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-item-detail.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx"
+    ],
     "import { LazyVoiceKeyDialog } from \"@/features/rooms/voice-control/lazy-voice-key-dialog\";": [
       "apps/web/src/features/rooms/chat/voice-mode/voice-live-draft.tsx",
       "apps/web/src/features/rooms/chat/voice-mode/voice-mode-controls.tsx",
@@ -3821,10 +3855,8 @@
       "apps/web/src/features/rooms/chat/direct-agent-model-switch.tsx",
       "apps/web/src/features/rooms/chat/room-chat-composer-section.tsx",
       "apps/web/src/features/rooms/chat/thread-panel.tsx",
-      "apps/web/src/features/rooms/members/room-members-section.tsx",
       "apps/web/src/features/rooms/members/use-agent-model-selection.ts",
       "apps/web/src/features/rooms/primary-navigation/ambient-status-bar.tsx",
-      "apps/web/src/features/rooms/room-secondary-navigation.tsx",
       "apps/web/src/features/rooms/voice-control/voice-key-dialog.tsx",
       "apps/web/src/features/settings/system-models-page.tsx",
       "apps/web/src/features/skills/local-skills-panel.tsx",
@@ -3861,6 +3893,10 @@
     "import { managedRuntimeEnvironment } from \"@linger/local-installation/managed-codex\";": [
       "apps/linger-installer/src/server/instance-runtime.ts",
       "apps/linger-installer/src/server/runtime-login.ts"
+    ],
+    "import { needsYouInboxQueryKey } from \"../../action-center/needs-you-query-key\";": [
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-decision-card.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-sidebar-panel.tsx"
     ],
     "import { normalizeNeedsYouInbox } from \"../action-center/normalize-needs-you-inbox\";": [
       "apps/web/src/features/rooms/collaboration/live-topology-model.ts",
@@ -4043,6 +4079,10 @@
       "apps/web/src/features/rooms/chat/agent-mention-style.ts",
       "apps/web/src/features/rooms/chat/bot-bubble-theme.ts"
     ],
+    "import { useCancelRoomBackgroundTask } from \"../../chat/use-room-background-tasks\";": [
+      "apps/web/src/features/rooms/task-sidebar/adapters/task-conversation-dialog.tsx",
+      "apps/web/src/features/rooms/task-sidebar/agent-task-sidebar/agent-task-item-detail.tsx"
+    ],
     "import { useCliInstallAvailable, useDesktopComputer } from \"./desktop-computer\";": [
       "apps/web/src/features/local-computer/computers-page.tsx",
       "apps/web/src/features/local-computer/local-computer-gate.tsx"
@@ -4051,7 +4091,6 @@
       "apps/web/src/features/herdr-core/herdr-core-room-panel.tsx",
       "apps/web/src/features/local-models/local-models-page.tsx",
       "apps/web/src/features/rooms/action-center/action-center-drawer.tsx",
-      "apps/web/src/features/rooms/room-secondary-navigation.tsx",
       "apps/web/src/features/rooms/voice-control/voice-key-dialog.tsx",
       "apps/web/src/features/settings/use-active-computer.ts",
       "apps/web/src/features/system-monitor/system-monitor-page.tsx",
@@ -4142,10 +4181,6 @@
     "import * as AgentManagementRoutes from \"@linger/wire-contracts/node-services-internal/server\";": [
       "apps/node-services/src/agent/executor/http/agent-manager-http-server.ts",
       "apps/node-services/src/agent/executor/http/local-computer-http.ts"
-    ],
-    "import geistWoff2 from \"@fontsource-variable/geist/files/geist-latin-wght-normal.woff2\";": [
-      "apps/desktop/src/main/setup-window.ts",
-      "apps/desktop/src/main/window-manager.ts"
     ],
     "import type { components } from \"@linger/wire-contracts/linger-installer/types\";": [
       "apps/linger-installer/src/server/core.ts",
@@ -4310,7 +4345,6 @@
       "apps/web/src/features/local-computer/local-runtime-message.ts",
       "apps/web/src/features/local-computer/local-runtime-update-guidance.tsx",
       "apps/web/src/features/local-computer/runtime-logo.tsx",
-      "apps/web/src/features/local-models/magpie-gateway-card.tsx",
       "apps/web/src/features/rooms/chat/another-me-background-failure-banner.tsx",
       "apps/web/src/features/skills/skill-frontmatter.ts"
     ],
@@ -4507,7 +4541,8 @@
       "apps/computer/local-daemon/internal/daemon/operation_input.go",
       "apps/computer/local-daemon/internal/daemon/operation_start.go",
       "apps/computer/local-daemon/internal/daemon/playground_tools.go",
-      "apps/computer/local-daemon/internal/daemon/prefix_warmup.go"
+      "apps/computer/local-daemon/internal/daemon/prefix_warmup.go",
+      "apps/computer/local-daemon/internal/daemon/routine_precheck.go"
     ],
     "lingercontrol \"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/control\"": [
       "apps/computer/local-daemon/cmd/linger-computer-daemon/localmodels_cli.go",
@@ -4689,6 +4724,10 @@
     "Payload: mustJSON(map[string]any{\"type\": \"status.changed\", \"status\": \"queued\", \"stage\": \"loading_local_model\"}),": [
       "apps/computer/local-daemon/internal/daemon/local_models.go",
       "apps/computer/local-daemon/internal/daemon/operation_start_prepare.go"
+    ],
+    "placement, err := queries.GetAgentLocalComputerPlacement(ctx, store.GetAgentLocalComputerPlacementParams{": [
+      "apps/teamhub/internal/lookaround/runner.go",
+      "apps/teamhub/internal/reminder/daemon_precheck.go"
     ],
     "popup.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - popup.offsetWidth - 8))}px`;": [
       "apps/web/src/features/rooms/members/room-create-members.tsx",
@@ -5632,7 +5671,7 @@
       "apps/teamhub/internal/document/agent_assets.go",
       "apps/teamhub/internal/document/native_import_assets.go"
     ],
-    "useCompact := target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens)": [
+    "useCompact := strings.EqualFold(strings.TrimSpace(bundle.DefaultTier), \"compact\") ||": [
       "apps/computer/local-daemon/cmd/linger-computer-daemon/omlx_prefix_warmup.go",
       "apps/computer/local-daemon/internal/daemon/prefix_warmup.go"
     ],

@@ -1,39 +1,15 @@
 import type { AgentLogger } from "../../observability/agent-log.js";
+import {
+  filterResurrectedMemoryLines,
+  nextFenceState,
+  normalizeMemoryLine,
+  type BlockedResurrection,
+  type RetiredMemoryEntry,
+} from "./anti-resurrection.js";
+
+export { nextFenceState, normalizeMemoryLine };
 
 const HEADING = /^## +(.*\S)\s*$/u;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
-
-/**
- * Tracks CommonMark fenced code block state across lines. Closing fences must
- * use the same fence character, be at least as long as the opening fence, and
- * carry no trailing info string; backtick opening fences forbid backticks in
- * their info string.
- */
-export function nextFenceState(
-  line: string,
-  currentFence: string | undefined,
-): { readonly fence: string | undefined; readonly isFenceLine: boolean } {
-  if (currentFence !== undefined) {
-    const closeMarker = FENCE_CLOSE.exec(line)?.[1];
-    if (
-      closeMarker &&
-      closeMarker[0] === currentFence[0] &&
-      closeMarker.length >= currentFence.length
-    ) {
-      return { fence: undefined, isFenceLine: true };
-    }
-    return { fence: currentFence, isFenceLine: false };
-  }
-  const openMatch = FENCE_OPEN.exec(line);
-  if (!openMatch) return { fence: undefined, isFenceLine: false };
-  const marker = openMatch[1]!;
-  const info = openMatch[2] ?? "";
-  if (marker[0] === "`" && info.includes("`")) {
-    return { fence: undefined, isFenceLine: false };
-  }
-  return { fence: marker, isFenceLine: true };
-}
 
 interface ParsedSection {
   readonly heading: string;
@@ -82,6 +58,7 @@ export interface SilentDeleteReconcileResult {
   readonly restored: boolean;
   readonly restoredEntries: readonly RestoredMemoryEntry[];
   readonly restoredHeadings: readonly string[];
+  readonly blockedResurrections?: readonly BlockedResurrection[];
 }
 
 /** Outcome of applying an explicit user or tool `forget` operation. */
@@ -107,11 +84,6 @@ function parseDocument(markdown: string): ParsedDocument {
     }
   }
   return { preamble, sections };
-}
-
-/** Normalizes a durable memory line for resilient identity comparison. */
-export function normalizeMemoryLine(line: string): string {
-  return line.trim().replace(/\s+/gu, " ");
 }
 
 function normalizeSectionHeading(raw: string): string {
@@ -442,6 +414,7 @@ const MAX_TRACKED_MEMORY_AGENTS = 1024;
 
 export class MemoryTurnGuard {
   readonly #baselines = new Map<string, string>();
+  readonly #retiredEntries = new Map<string, RetiredMemoryEntry[]>();
   readonly #explicitForgets = new Map<
     string,
     {
@@ -466,21 +439,48 @@ export class MemoryTurnGuard {
       if (oldest !== undefined) {
         this.#baselines.delete(oldest);
         this.#explicitForgets.delete(oldest);
+        this.#retiredEntries.delete(oldest);
       }
     }
     this.#baselines.set(agentId, markdown);
+  }
+
+  /** Stores active 14-day retired/forgotten entries for an Agent. */
+  captureRetiredEntries(
+    agentId: string,
+    entries: readonly RetiredMemoryEntry[],
+  ): void {
+    this.#retiredEntries.set(agentId, [...entries]);
+  }
+
+  /** Appends newly retired/forgotten entries for an Agent into the 14-day guard. */
+  recordRetiredEntries(
+    agentId: string,
+    entries: readonly RetiredMemoryEntry[],
+  ): void {
+    if (entries.length === 0) return;
+    const byFp = new Map<string, RetiredMemoryEntry>();
+    for (const existing of this.#retiredEntries.get(agentId) ?? []) {
+      byFp.set(existing.fingerprint, existing);
+    }
+    for (const entry of entries) {
+      byFp.set(entry.fingerprint, entry);
+    }
+    this.#retiredEntries.set(agentId, [...byFp.values()]);
   }
 
   /** Removes tracked baseline and explicit-forget state for an Agent. */
   forgetAgent(agentId: string): void {
     this.#baselines.delete(agentId);
     this.#explicitForgets.delete(agentId);
+    this.#retiredEntries.delete(agentId);
   }
 
   /** Clears all tracked baseline and explicit-forget state on service teardown. */
   clear(): void {
     this.#baselines.clear();
     this.#explicitForgets.clear();
+    this.#retiredEntries.clear();
   }
 
   /** Returns the current baseline tracked for an Agent, if captured. */
@@ -527,6 +527,10 @@ export class MemoryTurnGuard {
   reconcileTurn(
     agentId: string,
     currentMarkdown: string,
+    options: {
+      readonly freshEvidence?: readonly string[];
+      readonly nowMs?: number;
+    } = {},
   ): SilentDeleteReconcileResult {
     const baseline = this.#baselines.get(agentId) ?? "";
     const approved = this.#explicitForgets.get(agentId);
@@ -537,7 +541,16 @@ export class MemoryTurnGuard {
       forgottenSectionLines: approved?.sectionLines,
       forgottenHeadings: approved?.headings,
     });
-    this.#baselines.set(agentId, result.markdown);
+    const retired = this.#retiredEntries.get(agentId);
+    const antiRes = filterResurrectedMemoryLines(
+      baseline,
+      result.markdown,
+      retired,
+      options.freshEvidence ?? [],
+      options.nowMs !== undefined ? { nowMs: options.nowMs } : {},
+    );
+    const finalMarkdown = antiRes.markdown;
+    this.#baselines.set(agentId, finalMarkdown);
 
     if (result.restored) {
       const event: SilentDeleteEvent = {
@@ -553,6 +566,22 @@ export class MemoryTurnGuard {
       });
       this.options.onSilentDeleteRestored?.(event);
     }
-    return result;
+    if (antiRes.blocked.length > 0) {
+      this.options.logger?.log(
+        "info",
+        "agent_memory.anti_resurrection_blocked",
+        {
+          agentId,
+          blockedCount: antiRes.blocked.length,
+        },
+      );
+    }
+    return {
+      ...result,
+      markdown: finalMarkdown,
+      ...(antiRes.blocked.length > 0
+        ? { blockedResurrections: antiRes.blocked }
+        : {}),
+    };
   }
 }

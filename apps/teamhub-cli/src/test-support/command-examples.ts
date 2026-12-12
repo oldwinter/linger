@@ -502,6 +502,14 @@ export const commandExamples: Record<string, string[]> = {
     "--format",
     "html_card",
   ],
+  forget_memory: [
+    "--fact",
+    "old staging password policy",
+    "--scope",
+    "all",
+    "--reason",
+    "Superseded by SSO",
+  ],
 };
 
 export const fileExamples = [
@@ -515,3 +523,82 @@ export const fileExamples = [
     downloadFirst: true,
   },
 ];
+
+export const magiVerdictFixture = {
+  schema_version: 1,
+  debate_id: "debate_magi_1",
+  topic: "Adaptive KV Compression Paper",
+  jury_mode: "single_local_multi_persona",
+  summary: "2/3 Consensus · 1 Divergence on 32k context recall.",
+  verdict_label: "split",
+  tallies: { support: 2, caution: 0, oppose: 1, abstain: 0 },
+  jurors: [
+    {
+      persona_id: "magi_melchior",
+      name: "MELCHIOR",
+      role_label: "Empirical Verifier",
+      model_id: "qwen3.5-9b",
+      provider: "local",
+      stance: "support",
+      light: "green",
+      headline: "Verified throughput gain in section 4.2.",
+      latency_ms: 480,
+    },
+  ],
+  consensus: ["Keep read-only isolation with zero auto Wiki writes."],
+  divergences: [],
+  recommended_next_steps: [
+    "[Adopt into Wiki] Record section 4.2 throughput benchmarks.",
+  ],
+  rounds_completed: 1,
+  total_tokens: 610,
+  budget_exhausted: false,
+  parse_mode: "structured",
+  memory_guard: {
+    constrained_24gb: true,
+    max_active_debates: 1,
+    effective_concurrency: 2,
+    active_local_model_id: "qwen3.5-9b",
+    multi_local_blocked: true,
+    shared_prefix_cache_enabled: true,
+    estimated_kv_delta_mib: 148,
+  },
+  details_collapsed_by_default: true,
+  created_at: "2026-12-09T06:30:00Z",
+};
+
+export function memoryForgetMockPayload(body: {
+  fact: string;
+  scope?: "all" | "user" | "agent" | "knowledge";
+}) {
+  return {
+    fact: body.fact,
+    scope: body.scope ?? "all",
+    user_memory: {
+      updated: true,
+      version: 4,
+      removed_count: 1,
+      removed_entries: [
+        { section: "profile", text: "Uses old staging password policy" },
+      ],
+    },
+    agent_memory: {
+      agents_updated: 1,
+      removed_count: 1,
+      retired_recorded: 2,
+      agents: [
+        {
+          agent_actor_id: "actor_agent_1",
+          revision: 7,
+          removed_lines: ["- Old staging password policy"],
+        },
+      ],
+    },
+    knowledge: {
+      session_facts_removed: 1,
+      tracking_items_removed: 1,
+      wiki_pages_excluded: ["ops/staging.md"],
+    },
+    total_affected: 5,
+  };
+}

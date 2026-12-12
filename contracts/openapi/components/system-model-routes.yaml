@@ -9,9 +9,13 @@ components:
         - wiki
         - wiki_lint
         - memory
+        - agent_memory
         - profile_insight
         - voice
         - approval
+        - look_around
+        - triage
+        - routine_default
     SystemModelRouteMode:
       type: string
       enum:
@@ -151,3 +155,51 @@ components:
           maxLength: 160
         runtime_reasoning_effort:
           $ref: "#/components/schemas/SystemModelReasoningEffort"
+    SystemModelRoutePresetKind:
+      type: string
+      description: >-
+        Bulk preset applied across background system workloads. `token_saving`
+        routes background workloads onto one lower-cost or local Runtime target;
+        `follow_another_me` resets them to inherit Another Me.
+      enum:
+        - token_saving
+        - follow_another_me
+    ApplySystemModelRoutePresetRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - preset
+      properties:
+        preset:
+          $ref: "#/components/schemas/SystemModelRoutePresetKind"
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        local_runtime_type:
+          $ref: "./domain.yaml#/components/schemas/LocalRuntimeType"
+        runtime_model:
+          type: string
+          maxLength: 160
+        runtime_reasoning_effort:
+          $ref: "#/components/schemas/SystemModelReasoningEffort"
+        workloads:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items:
+            $ref: "#/components/schemas/SystemWorkloadKind"
+    ApplySystemModelRoutePresetResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - preset
+        - updated_workloads
+        - routes
+      properties:
+        preset:
+          $ref: "#/components/schemas/SystemModelRoutePresetKind"
+        updated_workloads:
+          type: array
+          items:
+            $ref: "#/components/schemas/SystemWorkloadKind"
+        routes:
+          $ref: "#/components/schemas/SystemModelRouteList"

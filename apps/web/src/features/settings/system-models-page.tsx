@@ -65,6 +65,10 @@ const WORKLOAD_COPY: Record<
     description: m.workloadMemoryDescription,
     title: m.workloadMemoryTitle,
   },
+  agent_memory: {
+    description: m.workloadAgentMemoryDescription,
+    title: m.workloadAgentMemoryTitle,
+  },
   profile_insight: {
     description: m.workloadProfileInsightDescription,
     title: m.workloadProfileInsightTitle,
@@ -76,6 +80,18 @@ const WORKLOAD_COPY: Record<
   approval: {
     description: m.workloadApprovalDescription,
     title: m.workloadApprovalTitle,
+  },
+  look_around: {
+    description: m.workloadLookAroundDescription,
+    title: m.workloadLookAroundTitle,
+  },
+  triage: {
+    description: m.workloadTriageDescription,
+    title: m.workloadTriageTitle,
+  },
+  routine_default: {
+    description: m.workloadRoutineDefaultDescription,
+    title: m.workloadRoutineDefaultTitle,
   },
 };
 

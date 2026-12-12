@@ -28,6 +28,8 @@ import {
   commandExamples,
   personalProfileDocument,
   fileExamples,
+  magiVerdictFixture,
+  memoryForgetMockPayload,
   skillMarkdown,
   rawEvidenceId,
   taskDetail,
@@ -1484,6 +1486,13 @@ async function respond(request: Request): Promise<Response> {
       active_models_count: 1,
     });
   }
+  if (endpoint === "/api/agent/v1/memory/forget") {
+    const body = (await request.json()) as {
+      fact: string;
+      scope?: "all" | "user" | "agent" | "knowledge";
+    };
+    return Response.json(memoryForgetMockPayload(body));
+  }
   if (endpoint === "/api/agent/v1/local-arena/guard") {
     return Response.json({
       host_total_memory_bytes: 25769803776,
@@ -1653,48 +1662,7 @@ async function fixture(
   );
   await writeFile(
     path.join(cwd, "playground/magi-verdict.json"),
-    JSON.stringify({
-      schema_version: 1,
-      debate_id: "debate_magi_1",
-      topic: "Adaptive KV Compression Paper",
-      jury_mode: "single_local_multi_persona",
-      summary: "2/3 Consensus · 1 Divergence on 32k context recall.",
-      verdict_label: "split",
-      tallies: { support: 2, caution: 0, oppose: 1, abstain: 0 },
-      jurors: [
-        {
-          persona_id: "magi_melchior",
-          name: "MELCHIOR",
-          role_label: "Empirical Verifier",
-          model_id: "qwen3.5-9b",
-          provider: "local",
-          stance: "support",
-          light: "green",
-          headline: "Verified throughput gain in section 4.2.",
-          latency_ms: 480,
-        },
-      ],
-      consensus: ["Keep read-only isolation with zero auto Wiki writes."],
-      divergences: [],
-      recommended_next_steps: [
-        "[Adopt into Wiki] Record section 4.2 throughput benchmarks.",
-      ],
-      rounds_completed: 1,
-      total_tokens: 610,
-      budget_exhausted: false,
-      parse_mode: "structured",
-      memory_guard: {
-        constrained_24gb: true,
-        max_active_debates: 1,
-        effective_concurrency: 2,
-        active_local_model_id: "qwen3.5-9b",
-        multi_local_blocked: true,
-        shared_prefix_cache_enabled: true,
-        estimated_kv_delta_mib: 148,
-      },
-      details_collapsed_by_default: true,
-      created_at: "2026-12-09T06:30:00Z",
-    }),
+    JSON.stringify(magiVerdictFixture),
     "utf8",
   );
   const operations: string[] = [];

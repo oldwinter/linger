@@ -2178,6 +2178,22 @@ export interface components {
       agent_id: string;
       tenant_id: string;
     };
+    AgentMemoryRetiredEntry: {
+      normalized_text: string;
+      fingerprint: string;
+      /** @enum {string} */
+      reason: "retired" | "forgotten" | "salvaged";
+      /** Format: date-time */
+      retired_at: string;
+      /** Format: date-time */
+      expires_at: string;
+    };
+    AgentMemorySalvageJournalEntry: {
+      month_key: string;
+      entry_line: string;
+      /** Format: date-time */
+      occurred_at?: string;
+    };
     AgentMemoryDocument: {
       revision: number;
       summary: string;
@@ -2186,6 +2202,15 @@ export interface components {
       journals?: {
         [key: string]: string;
       };
+      /** @description Active 14-day retired/forgotten/salvaged line fingerprints used by the anti-resurrection guard. */
+      retired_entries?: components["schemas"]["AgentMemoryRetiredEntry"][];
+      /** @description Optional write-only Stage-0 salvaged status lines appended atomically into agent_memory_journal_entries on commit. */
+      salvaged_journals?: components["schemas"]["AgentMemorySalvageJournalEntry"][];
+      /**
+       * @description Optional write-only revision source hint recorded in agent_memory_revisions when summary or memory changes.
+       * @enum {string}
+       */
+      revision_source?: "runtime_consolidation" | "salvage" | "forget";
       cursors: {
         [key: string]: {
           thread_id: string;

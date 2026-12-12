@@ -24,15 +24,35 @@ export function createMemoryClient(
     read: async (id, signal) => read(await client.getMemory(id, signal)),
     commit: async (id, document, signal) => {
       const response = await client.commitMemory(id, document, signal);
-      // An older TeamHub rejects the optional pending.target field with 400;
-      // drop it once so rolling upgrades keep committing memory checkpoints.
-      if (response.status === 400 && document.pending?.target !== undefined) {
+      // An older TeamHub rejects optional rolling-upgrade fields with 400;
+      // drop them once so rolling upgrades keep committing memory checkpoints.
+      const hasRollingFields =
+        document.pending?.target !== undefined ||
+        document.retired_entries !== undefined ||
+        document.salvaged_journals !== undefined ||
+        document.revision_source !== undefined;
+      if (response.status === 400 && hasRollingFields) {
         await response.body?.cancel();
-        const { target: _omitted, ...pendingWithoutTarget } = document.pending;
+        const {
+          retired_entries: _retired,
+          salvaged_journals: _salvaged,
+          revision_source: _source,
+          pending,
+          ...rest
+        } = document;
+        const compatPending = pending
+          ? (() => {
+              const { target: _omitted, ...pendingWithoutTarget } = pending;
+              return pendingWithoutTarget;
+            })()
+          : undefined;
         return read(
           await client.commitMemory(
             id,
-            { ...document, pending: pendingWithoutTarget },
+            {
+              ...rest,
+              ...(compatPending ? { pending: compatPending } : {}),
+            },
             signal,
           ),
         );

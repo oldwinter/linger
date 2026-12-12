@@ -277,13 +277,25 @@ type AgentMemory struct {
 }
 
 type AgentMemoryJournalEntry struct {
-	ID         string             `json:"id"`
-	AgentID    string             `json:"agent_id"`
-	WorkItemID string             `json:"work_item_id"`
-	MonthKey   string             `json:"month_key"`
-	EntryLine  string             `json:"entry_line"`
-	OccurredAt pgtype.Timestamptz `json:"occurred_at"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+	ID               string             `json:"id"`
+	AgentID          string             `json:"agent_id"`
+	WorkItemID       pgtype.Text        `json:"work_item_id"`
+	MonthKey         string             `json:"month_key"`
+	EntryLine        string             `json:"entry_line"`
+	OccurredAt       pgtype.Timestamptz `json:"occurred_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	EntrySource      string             `json:"entry_source"`
+	EntryFingerprint pgtype.Text        `json:"entry_fingerprint"`
+}
+
+type AgentMemoryRetiredEntry struct {
+	ID             string             `json:"id"`
+	AgentID        string             `json:"agent_id"`
+	NormalizedText string             `json:"normalized_text"`
+	Fingerprint    string             `json:"fingerprint"`
+	Reason         string             `json:"reason"`
+	RetiredAt      pgtype.Timestamptz `json:"retired_at"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
 }
 
 type AgentMemoryRevision struct {
