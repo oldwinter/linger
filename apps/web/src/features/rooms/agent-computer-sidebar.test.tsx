@@ -758,7 +758,9 @@ describe("Living UI in Room navigation", () => {
     expect(
       dialog.getByRole("button", { name: /A · Label/, pressed: true }),
     ).toBeVisible();
-    fireEvent.click(dialog.getByRole("button", { name: "Discard request" }));
+    const discard = dialog.getByRole("button", { name: "Discard request" });
+    expect(discard).toHaveAttribute("data-voice-risk", "never");
+    fireEvent.click(discard);
     fireEvent.click(dialog.getByRole("button", { name: "Undo" }));
     expect(dialog.getByText("Option / Alt off")).toBeVisible();
     submit("Undo");

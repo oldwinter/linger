@@ -49,6 +49,7 @@ export function Suggestion({
         <a
           className={buttonClassName({ tone: "primary" })}
           href={`https://github.com/oldwinter/linger/issues/new?${params}`}
+          data-voice-risk="confirm"
           target="_blank"
           rel="noreferrer"
         >

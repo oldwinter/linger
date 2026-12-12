@@ -116,6 +116,7 @@ export default function Compare({
             <Button
               className="mr-auto"
               tone="ghost"
+              data-voice-risk="confirm"
               onClick={() => apply(null)}
             >
               {t(m.restore)}
@@ -145,6 +146,7 @@ export default function Compare({
           ) : (
             <>
               <Button
+                data-voice-risk="confirm"
                 disabled={!canApply}
                 onClick={() =>
                   variant &&
@@ -159,6 +161,7 @@ export default function Compare({
               </Button>
               <Button
                 tone="primary"
+                data-voice-risk="confirm"
                 disabled={!canApply}
                 onClick={() =>
                   variant && apply({ variant, reveal, expiresAt: null })
@@ -273,6 +276,7 @@ export default function Compare({
                       <Button
                         size="compact"
                         tone="ghost"
+                        data-voice-risk="never"
                         onClick={() => edit("")}
                       >
                         {t(m.discard)}
