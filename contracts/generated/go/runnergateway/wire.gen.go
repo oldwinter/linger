@@ -1012,23 +1012,38 @@ func (ModelSourceStatus) RequiredFields() []string {
 	return []string{"mode", "runtime", "runtime_model", "byok"}
 }
 
-// ByokModelListModelsItem mirrors the ByokModelListModelsItem schema shape.
-type ByokModelListModelsItem struct {
-	ID            string  `json:"id"`
-	Name          string  `json:"name,omitempty"`
-	ContextWindow *uint64 `json:"context_window,omitempty"`
+// ByokModel mirrors the ByokModel schema shape.
+type ByokModel struct {
+	ID                  string   `json:"id"`
+	Name                string   `json:"name,omitempty"`
+	ContextWindow       *uint64  `json:"context_window,omitempty"`
+	DetectedBackend     string   `json:"detected_backend,omitempty"`
+	State               string   `json:"state,omitempty"`
+	LoadedContextWindow *uint64  `json:"loaded_context_window,omitempty"`
+	MaxContextWindow    *uint64  `json:"max_context_window,omitempty"`
+	SizeBytes           *uint64  `json:"size_bytes,omitempty"`
+	VramBytes           *uint64  `json:"vram_bytes,omitempty"`
+	Quantization        string   `json:"quantization,omitempty"`
+	Architecture        string   `json:"architecture,omitempty"`
+	ParameterSize       string   `json:"parameter_size,omitempty"`
+	Publisher           string   `json:"publisher,omitempty"`
+	ModelType           string   `json:"model_type,omitempty"`
+	Capabilities        []string `json:"capabilities,omitempty"`
+	ExpiresAt           string   `json:"expires_at,omitempty"`
+	BuildInfo           string   `json:"build_info,omitempty"`
 }
 
-// FixedFields lists the keys whose value the schema fixes for a ByokModelListModelsItem.
-func (ByokModelListModelsItem) FixedFields() map[string]string { return nil }
+// FixedFields lists the keys whose value the schema fixes for a ByokModel.
+func (ByokModel) FixedFields() map[string]string { return nil }
 
-// RequiredFields lists the keys a ByokModelListModelsItem must carry.
-func (ByokModelListModelsItem) RequiredFields() []string { return []string{"id"} }
+// RequiredFields lists the keys a ByokModel must carry.
+func (ByokModel) RequiredFields() []string { return []string{"id"} }
 
 // ByokModelList mirrors the ByokModelList schema shape.
 type ByokModelList struct {
-	URL    string                    `json:"url"`
-	Models []ByokModelListModelsItem `json:"models"`
+	URL             string      `json:"url"`
+	DetectedBackend string      `json:"detected_backend,omitempty"`
+	Models          []ByokModel `json:"models"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ByokModelList.
@@ -1039,11 +1054,13 @@ func (ByokModelList) RequiredFields() []string { return []string{"url", "models"
 
 // ByokTestResult mirrors the ByokTestResult schema shape.
 type ByokTestResult struct {
-	Ok            bool   `json:"ok"`
-	Protocol      string `json:"protocol"`
-	URL           string `json:"url"`
-	ModelID       string `json:"model_id"`
-	ContextWindow uint64 `json:"context_window"`
+	Ok              bool       `json:"ok"`
+	Protocol        string     `json:"protocol"`
+	URL             string     `json:"url"`
+	ModelID         string     `json:"model_id"`
+	ContextWindow   uint64     `json:"context_window"`
+	DetectedBackend string     `json:"detected_backend,omitempty"`
+	ModelInfo       *ByokModel `json:"model_info,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ByokTestResult.
@@ -1162,6 +1179,9 @@ type SystemTelemetryMemory struct {
 	ModelWeightsBytes          uint64   `json:"model_weights_bytes"`
 	KvCacheBytes               uint64   `json:"kv_cache_bytes"`
 	ComputeBufferBytes         uint64   `json:"compute_buffer_bytes"`
+	PinnedRetrievalBytes       *uint64  `json:"pinned_retrieval_bytes,omitempty"`
+	MultimodalBytes            *uint64  `json:"multimodal_bytes,omitempty"`
+	VoiceBytes                 *uint64  `json:"voice_bytes,omitempty"`
 	OsWiredBytes               *uint64  `json:"os_wired_bytes,omitempty"`
 	ActiveAppsBytes            uint64   `json:"active_apps_bytes"`
 	CompressedBytes            *uint64  `json:"compressed_bytes,omitempty"`
@@ -1313,20 +1333,43 @@ func (SystemTelemetryHardware) RequiredFields() []string {
 
 // SystemTelemetryLoadedModel mirrors the SystemTelemetryLoadedModel schema shape.
 type SystemTelemetryLoadedModel struct {
-	ID                    string   `json:"id"`
-	Name                  string   `json:"name"`
-	Engine                string   `json:"engine"`
-	Quant                 string   `json:"quant"`
-	VramBytes             uint64   `json:"vram_bytes"`
-	KvBytes               *uint64  `json:"kv_bytes,omitempty"`
-	RamBytes              *uint64  `json:"ram_bytes,omitempty"`
-	ContextWindow         uint64   `json:"context_window"`
-	Slots                 uint64   `json:"slots"`
-	ActiveSlots           uint64   `json:"active_slots"`
-	KeepAliveRemainingSec *uint64  `json:"keep_alive_remaining_sec,omitempty"`
-	Status                string   `json:"status"`
-	WarmDecodeTokS        *float64 `json:"warm_decode_tok_s,omitempty"`
-	WarmPrefillTokS       *float64 `json:"warm_prefill_tok_s,omitempty"`
+	ID                     string   `json:"id"`
+	Name                   string   `json:"name"`
+	Engine                 string   `json:"engine"`
+	Quant                  string   `json:"quant"`
+	VramBytes              uint64   `json:"vram_bytes"`
+	KvBytes                *uint64  `json:"kv_bytes,omitempty"`
+	RamBytes               *uint64  `json:"ram_bytes,omitempty"`
+	ContextWindow          uint64   `json:"context_window"`
+	Slots                  uint64   `json:"slots"`
+	ActiveSlots            uint64   `json:"active_slots"`
+	KeepAliveRemainingSec  *uint64  `json:"keep_alive_remaining_sec,omitempty"`
+	Status                 string   `json:"status"`
+	WarmDecodeTokS         *float64 `json:"warm_decode_tok_s,omitempty"`
+	WarmPrefillTokS        *float64 `json:"warm_prefill_tok_s,omitempty"`
+	TrainedContextTokens   *uint64  `json:"trained_context_tokens,omitempty"`
+	KvCacheUsageRatio      *float64 `json:"kv_cache_usage_ratio,omitempty"`
+	RequestsDeferred       *uint64  `json:"requests_deferred,omitempty"`
+	HotCacheUsedBytes      *uint64  `json:"hot_cache_used_bytes,omitempty"`
+	HotCacheMaxBytes       *uint64  `json:"hot_cache_max_bytes,omitempty"`
+	PagedSsdCacheUsedBytes *uint64  `json:"paged_ssd_cache_used_bytes,omitempty"`
+	PagedSsdCacheMaxBytes  *uint64  `json:"paged_ssd_cache_max_bytes,omitempty"`
+	CacheEfficiency        *float64 `json:"cache_efficiency,omitempty"`
+	AvgPrefillTps          *float64 `json:"avg_prefill_tps,omitempty"`
+	AvgGenerationTps       *float64 `json:"avg_generation_tps,omitempty"`
+	AnePrefillAvailable    *bool    `json:"ane_prefill_available,omitempty"`
+	NativeKernelActive     *bool    `json:"native_kernel_active,omitempty"`
+	CustomKernelsAvailable *uint64  `json:"custom_kernels_available,omitempty"`
+	CustomKernelsTotal     *uint64  `json:"custom_kernels_total,omitempty"`
+	WaitingRequests        *uint64  `json:"waiting_requests,omitempty"`
+	PrefillingRequests     *uint64  `json:"prefilling_requests,omitempty"`
+	GeneratingRequests     *uint64  `json:"generating_requests,omitempty"`
+	PreflightRejections    *uint64  `json:"preflight_rejections,omitempty"`
+	OldestActiveSeconds    *float64 `json:"oldest_active_seconds,omitempty"`
+	Stalled                *bool    `json:"stalled,omitempty"`
+	MemoryGuardMode        string   `json:"memory_guard_mode,omitempty"`
+	MemoryGuardGb          *uint64  `json:"memory_guard_gb,omitempty"`
+	MemoryPressureLevel    string   `json:"memory_pressure_level,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a SystemTelemetryLoadedModel.
@@ -1414,9 +1457,11 @@ type SystemTelemetryInference struct {
 	BandwidthEfficiencyPct       *float64                     `json:"bandwidth_efficiency_pct,omitempty"`
 	ActiveRequestsCount          uint64                       `json:"active_requests_count"`
 	QueuedRequestsCount          uint64                       `json:"queued_requests_count"`
+	RequestsDeferred             *uint64                      `json:"requests_deferred,omitempty"`
 	ActiveSlots                  uint64                       `json:"active_slots"`
 	TotalSlots                   uint64                       `json:"total_slots"`
 	KvCacheUsedPct               *float64                     `json:"kv_cache_used_pct,omitempty"`
+	KvCacheUsageRatio            *float64                     `json:"kv_cache_usage_ratio,omitempty"`
 	KvCacheTokensUsed            uint64                       `json:"kv_cache_tokens_used"`
 	KvCacheTokensCapacity        uint64                       `json:"kv_cache_tokens_capacity"`
 	PrefixCacheHitRatePct        *float64                     `json:"prefix_cache_hit_rate_pct,omitempty"`

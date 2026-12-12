@@ -2079,6 +2079,17 @@ operations:
     wave: wave-2
     tier: B
     planned_cli: alchemy undercurrents act
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-ai/companion-health
+    operation_id: getLocalAiCompanionHealth
+    domain: system
+    status: mapped
+    tier: A
+    mapped_cli:
+      - system
+      - status
+    server_action: system_status
+    notes: Read-only Node Services companion retrieval, decision engine, and ModelQueue lane health summary.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computer-enrollments
     operation_id: createLocalComputerEnrollment

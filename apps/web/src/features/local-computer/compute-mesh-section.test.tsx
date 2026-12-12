@@ -120,10 +120,21 @@ describe("ComputeMeshSection", () => {
     expect(
       screen.getByText("Detected foreground app: Cyberpunk2077"),
     ).toBeVisible();
+    expect(screen.getByText("Rerouted peer: Workstation RTX")).toBeVisible();
     expect(screen.getByText("Cooldown remaining: 45s")).toBeVisible();
     expect(screen.getByText("Failover target")).toBeVisible();
     expect(screen.getByText("Thermal throttled")).toBeVisible();
     expect(screen.getByText("qwen3-8b-q4")).toBeVisible();
+
+    // Aggregate Mesh VRAM stacked allocation bar across 2 online peers:
+    // total = 48 GB, free = 14.5 + 22 = 36.5 GB -> used = 11.5 GB.
+    expect(screen.getByText("Aggregate Mesh VRAM")).toBeVisible();
+    expect(
+      screen.getByText("37 GB free · 12 / 48 GB used (2 online)"),
+    ).toBeVisible();
+    expect(screen.getByText("Mac Studio (used)")).toBeVisible();
+    expect(screen.getByText("Workstation RTX (used)")).toBeVisible();
+    expect(screen.getByText("Free Mesh VRAM")).toBeVisible();
 
     const toggle = screen.getByRole("switch", {
       name: "Toggle Game Mode Auto-Yield",

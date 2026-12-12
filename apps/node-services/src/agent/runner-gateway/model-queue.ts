@@ -22,6 +22,13 @@ import {
   type ModelSignal,
 } from "./adaptive-limit.js";
 import type { LocalModelsSnapshot } from "@linger/wire-contracts/runner-gateway/types";
+import type { ModelQueueHealth } from "../../companion-health.js";
+import {
+  buildModelQueueHealthSummary,
+  endpointKey,
+  isByokModelId,
+} from "./model-queue-health.js";
+export { isByokModelId };
 import {
   findRuntimeModel,
   type LocalComputerModel,
@@ -29,11 +36,9 @@ import {
   type LocalRuntimeType,
 } from "./local-computer-management.js";
 
-/** One Runtime on one Computer, which model work queues for. */
 export interface ModelEndpoint {
   readonly computerId: string;
   readonly runtimeType: LocalRuntimeType;
-  /** Optional target model ID when a Runtime (e.g. Pi) serves both local and BYOK models. */
   readonly model?: string;
 }
 
@@ -114,16 +119,6 @@ const HALF_OPEN_SUCCESS_OUTCOMES: ReadonlySet<string> = new Set([
 /** Maximum age of already-active matching background leases that may join a
  * freshly formed comparable batch cohort (e.g., Promise.all fan-out). */
 const COHORT_JOIN_WINDOW_MS = 250;
-
-/** Whether a Pi Runtime model ID belongs to the BYOK model source. */
-export function isByokModelId(id: string | undefined): boolean {
-  if (!id) return false;
-  return (
-    id === "localmodels-byok" ||
-    id === "localmodels/localmodels-byok" ||
-    id.startsWith("localmodels-byok/")
-  );
-}
 
 function isValidConcurrency(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 1;
@@ -686,6 +681,18 @@ export class ModelQueue {
         this.#limit(key, target);
       }
     }
+  }
+
+  /** Pure read-only summary of all active/learned lanes, adaptive caps, overload cooldowns, and quiet windows. */
+  healthSummary(computerId?: string): ModelQueueHealth {
+    return buildModelQueueHealthSummary({
+      now: this.now(),
+      computerId,
+      endpoints: this.#endpoints,
+      limits: this.#limits,
+      limitEndpoints: this.#limitEndpoints,
+      gates: this.#gates,
+    });
   }
 
   /** The Computer is gone; work waiting for it fails with error. */
@@ -1552,20 +1559,4 @@ function priorityOf(work: ModelWork): number {
   return work.priority instanceof RunPriority
     ? work.priority.value
     : work.priority;
-}
-
-function endpointModelLane(endpoint: ModelEndpoint): string | undefined {
-  if (endpoint.runtimeType !== "pi" || !endpoint.model) return undefined;
-  if (isByokModelId(endpoint.model)) return "byok";
-  if (managedPiModelSource(endpoint.model) === "local") {
-    return `local:${normalizeLocalPiModel(endpoint.model)}`;
-  }
-  return undefined;
-}
-
-function endpointKey(endpoint: ModelEndpoint): string {
-  const lane = endpointModelLane(endpoint);
-  return lane
-    ? `${endpoint.computerId}\n${endpoint.runtimeType}\n${lane}`
-    : `${endpoint.computerId}\n${endpoint.runtimeType}`;
 }

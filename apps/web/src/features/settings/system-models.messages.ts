@@ -15,6 +15,11 @@ export const systemModelsMessages = defineMessages("systemModels", {
   noComputersHint:
     "No Local Computer is connected yet. Connect a Computer under Settings › Computers before assigning a custom route.",
   openComputers: "Open Settings › Computers",
+  topologySummaryHeading: "Local AI routing overview",
+  topologySummaryCounts: "{custom} custom · {following} following Another Me",
+  topologySummaryFallbacks: "{count} fallback",
+  openLocalModelsTopology: "View AI Routing Topology",
+  openSystemMonitor: "System Monitor",
 
   // Workload titles and descriptions.
   workloadWikiTitle: "Wiki compiler",

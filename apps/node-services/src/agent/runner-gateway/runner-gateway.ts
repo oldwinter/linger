@@ -3,6 +3,7 @@ import type {
   CompanionLocalTtsRequest,
   CompanionLocalTtsResult,
 } from "../../companion-local-tts.js";
+import type { ModelQueueHealth } from "../../companion-health.js";
 import {
   RunnerComputerTools,
   type ComputerToolRequest,
@@ -800,6 +801,11 @@ export class RunnerGateway
       this.#preparation.runtimeModelsForComputer(endpoint.computerId),
     );
     return this.#queue.acquire(resolved, work, signal);
+  }
+
+  /** Pure read-only ModelQueue & AdaptiveLimit lane health summary. */
+  queueHealthSummary(computerId?: string): ModelQueueHealth {
+    return this.#queue.healthSummary(computerId);
   }
 
   callComputerTool(request: ComputerToolRequest) {

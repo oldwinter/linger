@@ -18,12 +18,18 @@ import {
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
+import { StatusPill } from "@/components/ui/status-pill";
 import { settingsCardClassName } from "@/features/settings/settings-ui";
+import {
+  formatGiB,
+  formatTokenCapacity,
+} from "@/features/system-monitor/system-monitor-format";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import type { Translate } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import type { Language, Translate } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { ByokCombobox } from "./byok-combobox";
 import {
@@ -38,13 +44,65 @@ import { magpieGatewayMessages } from "./magpie-gateway.messages";
 import { invalidateOfflineComputer } from "./local-models-queries";
 import type { ModelSourceSwitcher } from "./model-source-panel";
 import {
+  type ByokDetectedBackend,
   type ByokEndpointInput,
   type ByokInput,
+  type ByokModel,
   type ByokTestRequest,
   listByokModels,
   type ModelSourceStatus,
   testByokEndpoint,
 } from "./model-source-queries";
+
+function backendDisplayLabel(
+  backend: ByokDetectedBackend | undefined,
+  t: Translate,
+): string | null {
+  switch (backend) {
+    case "ollama":
+      return t(m.byokBackendOllama);
+    case "lmstudio":
+      return t(m.byokBackendLmStudio);
+    case "llamacpp":
+      return t(m.byokBackendLlamaCpp);
+    default:
+      return null;
+  }
+}
+
+function hasNativeMetadata(model: ByokModel | undefined): model is ByokModel {
+  if (!model) return false;
+  return Boolean(
+    model.detected_backend ||
+    model.state ||
+    model.vram_bytes ||
+    model.size_bytes ||
+    model.quantization ||
+    model.architecture ||
+    model.parameter_size ||
+    model.publisher ||
+    model.loaded_context_window ||
+    model.max_context_window ||
+    (Array.isArray(model.capabilities) && model.capabilities.length > 0) ||
+    model.expires_at ||
+    model.build_info,
+  );
+}
+
+function formatExpiryCompact(raw: string, language: Language): string {
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  const diffSec = Math.round((date.getTime() - Date.now()) / 1000);
+  if (diffSec > 0 && diffSec < 3600) {
+    const mins = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+  }
+  return new Intl.DateTimeFormat(language === "zh-CN" ? "zh-CN" : "en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
 
 function sameEndpointOrigin(
   savedUrl: string | undefined,
@@ -157,7 +215,7 @@ export function ByokPanel({
   tenantId: string;
   visible?: boolean;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const saved = status.byok ?? { configured: false, key_saved: false };
@@ -289,18 +347,53 @@ export function ByokPanel({
     },
   });
   const listed = models.data?.models ?? [];
-  const modelOptions = listed.map((model) => ({
-    detail:
-      [
-        model.name,
-        model.context_window
+  const detectedBackend =
+    test.data?.detected_backend ?? models.data?.detected_backend;
+  const detectedBackendLabel = backendDisplayLabel(detectedBackend, t);
+  const loadedNativeModels = listed.filter((model) => model.state === "loaded");
+  const matchedListedModel = trimmedModelId
+    ? listed.find((model) => model.id === trimmedModelId)
+    : undefined;
+  const inspectedModel: ByokModel | undefined = hasNativeMetadata(
+    test.data?.model_info,
+  )
+    ? test.data?.model_info
+    : hasNativeMetadata(matchedListedModel)
+      ? matchedListedModel
+      : undefined;
+
+  const modelOptions = listed.map((model) => {
+    const ctxText =
+      model.loaded_context_window && model.max_context_window
+        ? `${formatTokenCapacity(model.loaded_context_window)}/${formatTokenCapacity(model.max_context_window)}`
+        : model.context_window
           ? byokContextLabel(model.context_window, t)
-          : undefined,
-      ]
-        .filter(Boolean)
-        .join(" · ") || undefined,
-    value: model.id,
-  }));
+          : model.max_context_window
+            ? byokContextLabel(model.max_context_window, t)
+            : undefined;
+    const memText =
+      model.vram_bytes && model.vram_bytes > 0
+        ? t(m.byokNativeVramValue, {
+            vram: formatGiB(model.vram_bytes, language),
+          })
+        : model.size_bytes && model.size_bytes > 0
+          ? formatGiB(model.size_bytes, language)
+          : undefined;
+    return {
+      detail:
+        [
+          model.state === "loaded" ? t(m.byokStateLoaded) : undefined,
+          model.name && model.name !== model.id ? model.name : undefined,
+          model.quantization,
+          model.parameter_size,
+          ctxText,
+          memText,
+        ]
+          .filter(Boolean)
+          .join(" · ") || undefined,
+      value: model.id,
+    };
+  });
 
   function resetTest() {
     abortController(testAbortRef);
@@ -365,8 +458,16 @@ export function ByokPanel({
 
   // The last test answers in place until the input it describes changes.
   const testResultNode = test.isSuccess ? (
-    <p className="truncate text-xs text-muted-foreground" role="status">
-      {t(m.byokConnected)}
+    <p
+      className="flex items-center gap-1.5 truncate text-xs text-muted-foreground"
+      role="status"
+    >
+      <span>{t(m.byokConnected)}</span>
+      {detectedBackendLabel ? (
+        <span className="town-badge town-badge-neutral">
+          {detectedBackendLabel}
+        </span>
+      ) : null}
     </p>
   ) : test.isError ? (
     <p
@@ -404,7 +505,12 @@ export function ByokPanel({
       <div className={settingsCardClassName}>
         <ByokRow
           description={
-            parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined
+            [
+              parsedUrl ? byokProtocolLabels[parsedUrl.protocol] : undefined,
+              detectedBackendLabel,
+            ]
+              .filter(Boolean)
+              .join(" · ") || undefined
           }
           htmlFor={`${ids}-url`}
           label={t(m.byokUrl)}
@@ -530,6 +636,75 @@ export function ByokPanel({
         </ByokRow>
       </div>
 
+      {inspectedModel || loadedNativeModels.length > 0 ? (
+        <div
+          className="mt-3 space-y-2.5 rounded-2xl border border-border/70 bg-card px-4 py-3 text-xs tabular-nums"
+          data-byok-native-spec=""
+        >
+          {loadedNativeModels.length > 0 && detectedBackendLabel ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t(m.byokNativeLoadedStrip, {
+                    backend: detectedBackendLabel,
+                  })}
+                </span>
+                <span className="town-badge town-badge-neutral">
+                  {detectedBackendLabel}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {loadedNativeModels.map((model) => {
+                  const selected = model.id === trimmedModelId;
+                  return (
+                    <button
+                      className={cn(
+                        "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        selected
+                          ? "border-foreground/35 bg-muted text-foreground"
+                          : "border-border/70 bg-background/70 text-muted-foreground hover:border-border-hover hover:text-foreground",
+                      )}
+                      disabled={disabled}
+                      key={model.id}
+                      onClick={() => {
+                        dispatchDraft({ type: "setModelId", value: model.id });
+                        resetTest();
+                      }}
+                      type="button"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 rounded-full bg-telemetry-ok"
+                      />
+                      <span>{model.id}</span>
+                      {model.vram_bytes && model.vram_bytes > 0 ? (
+                        <span className="text-muted-foreground">
+                          · {formatGiB(model.vram_bytes, language)}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          {inspectedModel ? (
+            <ByokNativeSpecDetail
+              backendLabel={
+                backendDisplayLabel(
+                  inspectedModel.detected_backend ?? detectedBackend,
+                  t,
+                ) ?? undefined
+              }
+              language={language}
+              model={inspectedModel}
+              t={t}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="mt-3 flex min-h-7 items-center gap-2 px-1">
         <div className="min-w-0 flex-1">{testResultNode}</div>
         <Button
@@ -605,6 +780,147 @@ function ByokRow({
         ) : null}
       </div>
       <div className="w-full shrink-0 sm:w-[26rem]">{children}</div>
+    </div>
+  );
+}
+
+function ByokNativeSpecDetail({
+  backendLabel,
+  language,
+  model,
+  t,
+}: {
+  readonly backendLabel?: string;
+  readonly language: Language;
+  readonly model: ByokModel;
+  readonly t: Translate;
+}) {
+  const memoryParts: string[] = [];
+  if (model.vram_bytes && model.vram_bytes > 0) {
+    memoryParts.push(
+      t(m.byokNativeVramValue, {
+        vram: formatGiB(model.vram_bytes, language),
+      }),
+    );
+  }
+  if (model.size_bytes && model.size_bytes > 0) {
+    memoryParts.push(
+      t(m.byokNativeSizeValue, {
+        size: formatGiB(model.size_bytes, language),
+      }),
+    );
+  }
+
+  const contextText =
+    model.loaded_context_window && model.max_context_window
+      ? t(m.byokNativeContextLoadedOfMax, {
+          loaded: formatTokenCapacity(model.loaded_context_window),
+          max: formatTokenCapacity(model.max_context_window),
+        })
+      : model.loaded_context_window
+        ? formatTokenCapacity(model.loaded_context_window)
+        : model.max_context_window
+          ? formatTokenCapacity(model.max_context_window)
+          : model.context_window
+            ? formatTokenCapacity(model.context_window)
+            : null;
+
+  const archParts = [
+    model.architecture,
+    model.parameter_size,
+    model.quantization,
+    model.publisher,
+  ].filter(Boolean);
+
+  const capabilities = Array.isArray(model.capabilities)
+    ? model.capabilities.filter(Boolean)
+    : [];
+
+  return (
+    <div
+      className="space-y-2 border-t border-border/60 pt-2.5 first:border-t-0 first:pt-0"
+      data-byok-model-detail={model.id}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className="truncate font-mono text-xs font-medium text-foreground">
+            {model.id}
+          </span>
+          {backendLabel ? (
+            <span className="town-badge town-badge-neutral">
+              {backendLabel}
+            </span>
+          ) : null}
+          {model.state === "loaded" ? (
+            <StatusPill tone="success">{t(m.byokStateLoaded)}</StatusPill>
+          ) : model.state === "not_loaded" ? (
+            <StatusPill tone="neutral">{t(m.byokStateNotLoaded)}</StatusPill>
+          ) : null}
+        </div>
+        <span className="text-[11px] text-muted-foreground">
+          {t(m.byokNativeSpecTitle)}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {memoryParts.length > 0 ? (
+          <div className="rounded-lg bg-muted/40 px-2.5 py-1.5">
+            <div className="text-[10.5px] text-muted-foreground">
+              {t(m.byokNativeMemoryLabel)}
+            </div>
+            <div className="mt-0.5 font-mono text-foreground">
+              {memoryParts.join(" · ")}
+            </div>
+          </div>
+        ) : null}
+        {contextText ? (
+          <div className="rounded-lg bg-muted/40 px-2.5 py-1.5">
+            <div className="text-[10.5px] text-muted-foreground">
+              {t(m.byokNativeContextLabel)}
+            </div>
+            <div className="mt-0.5 font-mono text-foreground">
+              {contextText}
+            </div>
+          </div>
+        ) : null}
+        {archParts.length > 0 ? (
+          <div className="rounded-lg bg-muted/40 px-2.5 py-1.5">
+            <div className="text-[10.5px] text-muted-foreground">
+              {t(m.byokNativeArchLabel)}
+            </div>
+            <div className="mt-0.5 truncate font-mono text-foreground">
+              {archParts.join(" · ")}
+            </div>
+          </div>
+        ) : null}
+      </div>
+
+      {capabilities.length > 0 || model.expires_at || model.build_info ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {capabilities.map((cap) => (
+              <span className="town-badge town-badge-neutral" key={cap}>
+                {cap}
+              </span>
+            ))}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 font-mono">
+            {model.expires_at ? (
+              <span>
+                {t(m.byokNativeExpiresLabel)}{" "}
+                <strong className="text-foreground">
+                  {formatExpiryCompact(model.expires_at, language)}
+                </strong>
+              </span>
+            ) : null}
+            {model.build_info ? (
+              <span className="truncate">
+                {t(m.byokNativeBuildLabel)}: {model.build_info}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

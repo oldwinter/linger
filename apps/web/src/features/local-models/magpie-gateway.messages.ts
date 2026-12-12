@@ -72,6 +72,9 @@ export const magpieGatewayMessages = defineMessages("magpieGateway", {
   takeoverAction: "Take over with Magpie",
 
   // S5: Taken over / Active overlay.
+  localBackendsHeading: "Detected local backends in Magpie",
+  localBackendModelContext: "{ctx} context",
+  localBackendReasoning: "reasoning",
   takenOverTitleModels: {
     one: "Magpie active · {count} chat model",
     other: "Magpie active · {count} chat models",

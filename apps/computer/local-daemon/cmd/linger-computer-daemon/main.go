@@ -45,7 +45,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/runtimesetup"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/selfupdate"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -858,11 +857,7 @@ func run(args []string) (resultErr error) {
 		herdrCoreClient.Environment = herdrCoreProcessEnv(terminalEnv)
 		herdrCore = herdrCoreClient
 	}
-	telemetryCollector := telemetry.NewCollector(telemetry.Options{
-		SnapshotLocalModels: localModels.Snapshot,
-		LocalModelsStateDir: localModelsStateDir,
-		LocalModelsBaseDir:  localModelsBaseDir,
-	})
+	telemetryCollector := newDaemonTelemetryCollector(localModels.Snapshot, localModels.ScrapeEngineTelemetry, localDaemon, localSpeech, localTts, localModelsStateDir, localModelsBaseDir)
 	claudeModelSessions := &provider.ClaudeSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "claude-sessions")}
 	antigravityModelSessions := &provider.AntigravitySessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "antigravity-sessions")}
 	piModelSessions := &provider.PiSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "pi-sessions")}

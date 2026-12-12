@@ -720,3 +720,34 @@ voiceCompanionCoachCardPin:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localAiCompanionHealth:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalAiCompanionHealth
+    summary: Read live Node Services companion retrieval, decision engine, and ModelQueue lane health summary.
+    parameters:
+      - name: computer_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Live read-only Node Services companion client and model queue health summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalAiCompanionHealthSummary"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

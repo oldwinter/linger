@@ -1972,6 +1972,8 @@ paths:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localAiControl"
   /internal/v1/hybrid-router/overview:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/hybridRouterOverview"
+  /internal/v1/hybrid-router/companion-health:
+    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localAiCompanionHealth"
   /internal/v1/hybrid-router/savings/reference-model:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/hybridRouterReferenceModel"
   /internal/v1/local-arena/debates:

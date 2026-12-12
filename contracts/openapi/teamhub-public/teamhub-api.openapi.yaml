@@ -7108,6 +7108,8 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/computeMesh'
   /v0/local-computers/{computerId}/compute-mesh/game-mode:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/computeMeshGameMode'
+  /v0/tenants/{tenantId}/local-ai/companion-health:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/localAiCompanionHealth'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterOverview'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/policy:

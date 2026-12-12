@@ -521,6 +521,7 @@ export class LocalDecisionClient {
   #decisionModel: string = DEFAULT_LOCAL_DECISION_MODEL;
   #consecutiveFailures = 0;
   #circuitOpenUntil = 0;
+  #inFlight = 0;
 
   constructor(config: LocalDecisionConfig) {
     this.#now = config.now ?? Date.now;
@@ -639,6 +640,23 @@ export class LocalDecisionClient {
     return this.#timeoutMs;
   }
 
+  getStats(): {
+    readonly enabled: boolean;
+    readonly model: string;
+    readonly circuitOpen: boolean;
+    readonly consecutiveFailures: number;
+    readonly inFlight: number;
+  } {
+    this.#maybeRefreshDescriptor();
+    return {
+      enabled: this.#enabled,
+      model: this.#decisionModel,
+      circuitOpen: this.isCircuitOpen(),
+      consecutiveFailures: this.#consecutiveFailures,
+      inFlight: this.#inFlight,
+    };
+  }
+
   isCircuitOpen(): boolean {
     if (this.#circuitOpenUntil === 0) return false;
     if (this.#now() < this.#circuitOpenUntil) return true;
@@ -681,6 +699,7 @@ export class LocalDecisionClient {
     }
 
     let rawPayload: RawSystemOnePayload;
+    this.#inFlight += 1;
     try {
       const response = await this.#fetch(`${baseUrl}/v1/systemone`, {
         method: "POST",
@@ -710,6 +729,8 @@ export class LocalDecisionClient {
             : "request_failed";
       this.#recordFailure(reason);
       return null;
+    } finally {
+      this.#inFlight = Math.max(0, this.#inFlight - 1);
     }
 
     const rawAnswers = isPlainRecord(rawPayload?.answers)

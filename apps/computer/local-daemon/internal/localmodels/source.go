@@ -1126,13 +1126,7 @@ func (m *ModelSource) TestByok(ctx context.Context, input wire.ByokConfigInput) 
 	if err != nil {
 		return wire.ByokTestResult{}, err
 	}
-	return wire.ByokTestResult{
-		Ok:            true,
-		Protocol:      creds.Protocol,
-		URL:           endpoint.RequestURL(),
-		ModelID:       creds.ModelID,
-		ContextWindow: creds.ContextWindow,
-	}, nil
+	return buildByokTestResult(runCtx, m.httpClient, endpoint, creds), nil
 }
 
 // ListByokModels lists the models a BYOK endpoint serves without persisting

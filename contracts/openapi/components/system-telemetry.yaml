@@ -82,12 +82,13 @@ components:
         ]
     SystemTelemetryModelEngine:
       type: string
-      enum: [llama.cpp, polystrata, strata, mlx, other]
+      enum: [llama.cpp, polystrata, strata, omlx, mlx, other]
       x-enum-varnames:
         [
           SystemTelemetryModelEngineLlamaCpp,
           SystemTelemetryModelEnginePolystrata,
           SystemTelemetryModelEngineStrata,
+          SystemTelemetryModelEngineOmlx,
           SystemTelemetryModelEngineMlx,
           SystemTelemetryModelEngineOther,
         ]
@@ -209,6 +210,24 @@ components:
           type: integer
           format: int64
           minimum: 0
+        pinned_retrieval_bytes:
+          description: Pinned local retrieval models (embedding and reranker) from the memory arbiter.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        multimodal_bytes:
+          description: Active on-demand multimodal leases (image and video engines) from the memory arbiter.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        voice_bytes:
+          description: Resident local speech-to-text and text-to-speech runtime memory footprint.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
         os_wired_bytes:
           type: integer
           format: int64
@@ -590,6 +609,126 @@ components:
           type: number
           minimum: 0
           nullable: true
+        trained_context_tokens:
+          description: Maximum trained context length inspected from the model's GGUF header or MLX config.json.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        kv_cache_usage_ratio:
+          description: Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics.
+          type: number
+          minimum: 0
+          maximum: 1
+          nullable: true
+        requests_deferred:
+          description: Deferred requests waiting for an available inference slot reported by llama.cpp /metrics.
+          type: integer
+          minimum: 0
+          nullable: true
+        hot_cache_used_bytes:
+          description: oMLX in-RAM hot KV prefix cache currently occupied.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        hot_cache_max_bytes:
+          description: oMLX in-RAM hot KV prefix cache capacity ceiling.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        paged_ssd_cache_used_bytes:
+          description: oMLX paged SSD prefix cache currently occupied.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        paged_ssd_cache_max_bytes:
+          description: oMLX paged SSD prefix cache capacity ceiling.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        cache_efficiency:
+          description: oMLX prefix cache efficiency ratio in [0, 1].
+          type: number
+          minimum: 0
+          maximum: 1
+          nullable: true
+        avg_prefill_tps:
+          description: oMLX average prompt prefill throughput in tokens/second.
+          type: number
+          minimum: 0
+          nullable: true
+        avg_generation_tps:
+          description: oMLX average generation throughput in tokens/second.
+          type: number
+          minimum: 0
+          nullable: true
+        ane_prefill_available:
+          description: Whether Apple Neural Engine prefill acceleration is active on oMLX.
+          type: boolean
+          nullable: true
+        native_kernel_active:
+          description: Whether native custom Metal kernels are active on oMLX.
+          type: boolean
+          nullable: true
+        custom_kernels_available:
+          description: Count of active custom Metal kernels reported by oMLX.
+          type: integer
+          minimum: 0
+          nullable: true
+        custom_kernels_total:
+          description: Total custom Metal kernels known to oMLX.
+          type: integer
+          minimum: 0
+          nullable: true
+        waiting_requests:
+          description: Requests waiting in the oMLX scheduler queue.
+          type: integer
+          minimum: 0
+          nullable: true
+        prefilling_requests:
+          description: Requests currently prefilling on oMLX.
+          type: integer
+          minimum: 0
+          nullable: true
+        generating_requests:
+          description: Requests currently generating tokens on oMLX.
+          type: integer
+          minimum: 0
+          nullable: true
+        preflight_rejections:
+          description: Cumulative oMLX preflight memory-guard rejections.
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        oldest_active_seconds:
+          description: Age in seconds of the oldest active request in oMLX.
+          type: number
+          minimum: 0
+          nullable: true
+        stalled:
+          description: Whether oMLX secondary activity monitoring detected a stalled inference loop.
+          type: boolean
+          nullable: true
+        memory_guard_mode:
+          description: Active oMLX unified memory guard mode (for example safe or balanced).
+          type: string
+          maxLength: 32
+          nullable: true
+        memory_guard_gb:
+          description: Active oMLX unified memory guard ceiling in gigabytes.
+          type: integer
+          minimum: 0
+          nullable: true
+        memory_pressure_level:
+          description: oMLX internal memory pressure level (for example normal, warning, critical).
+          type: string
+          maxLength: 32
+          nullable: true
     SystemTelemetrySlot:
       description: >-
         Numeric occupancy metadata for one inference server slot. Prompt and
@@ -804,6 +943,11 @@ components:
         queued_requests_count:
           type: integer
           minimum: 0
+        requests_deferred:
+          description: Aggregate deferred requests waiting for a slot across loaded inference servers.
+          type: integer
+          minimum: 0
+          nullable: true
         active_slots:
           type: integer
           minimum: 0
@@ -814,6 +958,12 @@ components:
           type: number
           minimum: 0
           maximum: 100
+          nullable: true
+        kv_cache_usage_ratio:
+          description: Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics.
+          type: number
+          minimum: 0
+          maximum: 1
           nullable: true
         kv_cache_tokens_used:
           type: integer

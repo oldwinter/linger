@@ -1151,7 +1151,7 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 		}
 		if listBudget > time.Second {
 			listCtx, cancel := context.WithTimeout(ctx, listBudget)
-			listed, listErr := ListByokModels(listCtx, client, endpoint)
+			listed, listErr := listByokModels(listCtx, client, endpoint, false)
 			cancel()
 			if listErr == nil {
 				if found := byokListedContextWindow(listed.Models, endpoint.ModelID); found > 0 {
@@ -1180,8 +1180,12 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 				doc, definitiveNonLlama := fetchLlamaPropsDoc(propsCtx, client, endpoint.BaseURL+endpoint.Path, endpoint.APIKey, endpoint.Private)
 				cancel()
 				if doc != nil {
+					meta := extractLlamaPropsMetadata(doc, maxByokConcurrency)
 					if wantSlots {
-						probedSlots = extractLlamaPropsSlots(doc, maxByokConcurrency)
+						probedSlots = meta.TotalSlots
+					}
+					if !endpoint.ExplicitContextWindow && meta.ContextWindow > 0 && window == defaultByokContextWindow {
+						window = meta.ContextWindow
 					}
 					if wantThinking {
 						if detected := classifyLlamaPropsThinkingControl(doc); detected != "" {
@@ -1237,8 +1241,13 @@ func probeByokUpstream(ctx context.Context, client *http.Client, endpoint ByokEn
 }
 
 // ListByokModels queries the endpoint's /models address and returns the sorted
-// model list.
+// model list, enriched with native Ollama, LM Studio, or llama.cpp metadata on
+// private network endpoints.
 func ListByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint) (wire.ByokModelList, error) {
+	return listByokModels(ctx, client, endpoint, true)
+}
+
+func listByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpoint, enrichNative bool) (wire.ByokModelList, error) {
 	targetURL := endpoint.ModelsURL()
 	doc, err := callByokJSON(ctx, client, http.MethodGet, targetURL, endpoint.Protocol, endpoint.APIKey, endpoint.Private, nil)
 	if err != nil {
@@ -1255,10 +1264,18 @@ func ListByokModels(ctx context.Context, client *http.Client, endpoint ByokEndpo
 	if len(rows) > maxByokListedModels {
 		rows = rows[:maxByokListedModels]
 	}
-	return wire.ByokModelList{URL: targetURL, Models: rows}, nil
+	var detectedBackend string
+	if enrichNative {
+		detectedBackend = enrichByokModelList(ctx, client, endpoint, rows)
+	}
+	return wire.ByokModelList{
+		URL:             targetURL,
+		DetectedBackend: detectedBackend,
+		Models:          rows,
+	}, nil
 }
 
-func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
+func extractByokModelRows(doc map[string]any) []wire.ByokModel {
 	if doc == nil {
 		return nil
 	}
@@ -1266,7 +1283,7 @@ func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
 	if !ok {
 		return nil
 	}
-	models := make([]wire.ByokModelListModelsItem, 0, len(rawRows))
+	models := make([]wire.ByokModel, 0, len(rawRows))
 	for _, entry := range rawRows {
 		row, ok := entry.(map[string]any)
 		if !ok {
@@ -1276,7 +1293,7 @@ func extractByokModelRows(doc map[string]any) []wire.ByokModelListModelsItem {
 		if id == "" {
 			continue
 		}
-		item := wire.ByokModelListModelsItem{ID: id}
+		item := wire.ByokModel{ID: id}
 		if name, ok := row["name"].(string); ok && name != "" && name != id {
 			item.Name = name
 		} else if displayName, ok := row["display_name"].(string); ok && displayName != "" && displayName != id {
@@ -1319,7 +1336,7 @@ func parsePositiveUint64(raw any, limit uint64) (uint64, bool) {
 	return 0, false
 }
 
-func byokListedContextWindow(rows []wire.ByokModelListModelsItem, target string) uint64 {
+func byokListedContextWindow(rows []wire.ByokModel, target string) uint64 {
 	_, targetSuffix, hasTargetSlash := strings.Cut(target, "/")
 	for _, row := range rows {
 		if row.ID == target && row.ContextWindow != nil && *row.ContextWindow > 0 {

@@ -188,7 +188,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   afterAgentSync?: (agentId: string) => Promise<unknown>;
   readonly #sql: postgres.Sql;
   readonly #localRetrieval?: LocalRetrievalClient;
-  readonly #localDecision?: LocalDecisionClient;
+  readonly localDecision?: LocalDecisionClient;
   readonly #coordinator: ChunkSyncCoordinator;
   readonly #pendingAfterSync = new Set<Promise<unknown>>();
   #backfillInFlight = false;
@@ -225,7 +225,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     );
     this.#sql = options.sql;
     this.#localRetrieval = options.localRetrieval;
-    this.#localDecision = options.localDecision;
+    this.localDecision = options.localDecision;
   }
 
   /**
@@ -453,8 +453,8 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   async decideMemoryStatus(
     input: MemoryDecisionInput,
   ): Promise<MemoryDecisionResult | null> {
-    if (!this.#localDecision) return null;
-    return this.#localDecision.decideMemoryStatus(input);
+    if (!this.localDecision) return null;
+    return this.localDecision.decideMemoryStatus(input);
   }
 
   /**
@@ -466,7 +466,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     entries: readonly MemoryDecisionEntry[],
     options?: { candidateDate?: string; minConfidence?: number },
   ): Promise<MemoryDecisionSummary> {
-    if (!this.#localDecision) {
+    if (!this.localDecision) {
       return {
         decisions: entries.map((entry) => ({ id: entry.id, decision: null })),
         current: [],
@@ -476,7 +476,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         degraded: entries.length > 0,
       };
     }
-    return this.#localDecision.classifyMemoryEntries(
+    return this.localDecision.classifyMemoryEntries(
       candidateEvidence,
       entries,
       options,

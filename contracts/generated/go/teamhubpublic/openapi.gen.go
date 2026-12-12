@@ -1115,6 +1115,45 @@ func (e BrowserPairingStateState) Valid() bool {
 	}
 }
 
+// Defines values for ByokDetectedBackend.
+const (
+	ByokDetectedBackendLlamacpp ByokDetectedBackend = "llamacpp"
+	ByokDetectedBackendLmstudio ByokDetectedBackend = "lmstudio"
+	ByokDetectedBackendOllama   ByokDetectedBackend = "ollama"
+)
+
+// Valid indicates whether the value is a known member of the ByokDetectedBackend enum.
+func (e ByokDetectedBackend) Valid() bool {
+	switch e {
+	case ByokDetectedBackendLlamacpp:
+		return true
+	case ByokDetectedBackendLmstudio:
+		return true
+	case ByokDetectedBackendOllama:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ByokModelState.
+const (
+	ByokModelStateLoaded    ByokModelState = "loaded"
+	ByokModelStateNotLoaded ByokModelState = "not_loaded"
+)
+
+// Valid indicates whether the value is a known member of the ByokModelState enum.
+func (e ByokModelState) Valid() bool {
+	switch e {
+	case ByokModelStateLoaded:
+		return true
+	case ByokModelStateNotLoaded:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ByokProtocol.
 const (
 	ByokProtocolAnthropic       ByokProtocol = "anthropic"
@@ -8574,6 +8613,7 @@ func (e SystemTelemetryMemoryPressure) Valid() bool {
 const (
 	SystemTelemetryModelEngineLlamaCpp   SystemTelemetryModelEngine = "llama.cpp"
 	SystemTelemetryModelEngineMlx        SystemTelemetryModelEngine = "mlx"
+	SystemTelemetryModelEngineOmlx       SystemTelemetryModelEngine = "omlx"
 	SystemTelemetryModelEngineOther      SystemTelemetryModelEngine = "other"
 	SystemTelemetryModelEnginePolystrata SystemTelemetryModelEngine = "polystrata"
 	SystemTelemetryModelEngineStrata     SystemTelemetryModelEngine = "strata"
@@ -8585,6 +8625,8 @@ func (e SystemTelemetryModelEngine) Valid() bool {
 	case SystemTelemetryModelEngineLlamaCpp:
 		return true
 	case SystemTelemetryModelEngineMlx:
+		return true
+	case SystemTelemetryModelEngineOmlx:
 		return true
 	case SystemTelemetryModelEngineOther:
 		return true
@@ -11766,6 +11808,9 @@ type BrowserPairingStateState string
 // BrowserProfile A Chrome profile directory name inside the user's Chrome data directory.
 type BrowserProfile = string
 
+// ByokDetectedBackend Local inference backend detected by best-effort private-network introspection.
+type ByokDetectedBackend string
+
 // ByokEndpointInput A BYOK endpoint address and key, enough to list its models at base_url + path + /models with protocol's key header. The API key is never persisted in TeamHub or Agent Service.
 type ByokEndpointInput struct {
 	ApiKey  *string `json:"api_key,omitempty"`
@@ -11800,22 +11845,45 @@ type ByokInput struct {
 	ReuseSavedKey *bool        `json:"reuse_saved_key,omitempty"`
 }
 
-// ByokModel A model a BYOK endpoint lists.
+// ByokModel A model a BYOK endpoint lists, enriched with native local backend metadata when available.
 type ByokModel struct {
-	ContextWindow *int   `json:"context_window,omitempty"`
-	Id            string `json:"id"`
+	Architecture  *string   `json:"architecture,omitempty"`
+	BuildInfo     *string   `json:"build_info,omitempty"`
+	Capabilities  *[]string `json:"capabilities,omitempty"`
+	ContextWindow *int      `json:"context_window,omitempty"`
+
+	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
+	DetectedBackend     *ByokDetectedBackend `json:"detected_backend,omitempty"`
+	ExpiresAt           *string              `json:"expires_at,omitempty"`
+	Id                  string               `json:"id"`
+	LoadedContextWindow *int                 `json:"loaded_context_window,omitempty"`
+	MaxContextWindow    *int                 `json:"max_context_window,omitempty"`
+	ModelType           *string              `json:"model_type,omitempty"`
 
 	// Name The endpoint's display name, when it differs from id.
-	Name *string `json:"name,omitempty"`
+	Name          *string `json:"name,omitempty"`
+	ParameterSize *string `json:"parameter_size,omitempty"`
+	Publisher     *string `json:"publisher,omitempty"`
+	Quantization  *string `json:"quantization,omitempty"`
+	SizeBytes     *int64  `json:"size_bytes,omitempty"`
+
+	// State Residency state reported by a local BYOK backend such as Ollama or LM Studio.
+	State     *ByokModelState `json:"state,omitempty"`
+	VramBytes *int64          `json:"vram_bytes,omitempty"`
 }
 
 // ByokModelList The models a BYOK endpoint lists, sorted by id.
 type ByokModelList struct {
-	Models []ByokModel `json:"models"`
+	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
+	DetectedBackend *ByokDetectedBackend `json:"detected_backend,omitempty"`
+	Models          []ByokModel          `json:"models"`
 
 	// Url The address that listed them.
 	Url string `json:"url"`
 }
+
+// ByokModelState Residency state reported by a local BYOK backend such as Ollama or LM Studio.
+type ByokModelState string
 
 // ByokProtocol Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
 type ByokProtocol string
@@ -11846,9 +11914,15 @@ type ByokTestRequest struct {
 
 // ByokTestResult Outcome of one request to an upstream BYOK endpoint from the Local Computer.
 type ByokTestResult struct {
-	ContextWindow int    `json:"context_window"`
-	ModelId       string `json:"model_id"`
-	Ok            bool   `json:"ok"`
+	ContextWindow int `json:"context_window"`
+
+	// DetectedBackend Local inference backend detected by best-effort private-network introspection.
+	DetectedBackend *ByokDetectedBackend `json:"detected_backend,omitempty"`
+	ModelId         string               `json:"model_id"`
+
+	// ModelInfo A model a BYOK endpoint lists, enriched with native local backend metadata when available.
+	ModelInfo *ByokModel `json:"model_info,omitempty"`
+	Ok        bool       `json:"ok"`
 
 	// Protocol Wire format of a BYOK upstream endpoint. The owner's client derives it from the end of the request address, else from the Runtime's own format; the Computer does not probe for it.
 	Protocol ByokProtocol `json:"protocol"`
@@ -14903,6 +14977,64 @@ type LocalAgentRuntimeStatusComputerStatus string
 
 // LocalAgentRuntimeStatusConnectionStatus Freshness of the persisted connection observation, independent of the last Runtime diagnostic.
 type LocalAgentRuntimeStatusConnectionStatus string
+
+// LocalAiCompanionDecisionHealth defines model for LocalAiCompanionDecisionHealth.
+type LocalAiCompanionDecisionHealth struct {
+	Available           bool    `json:"available"`
+	CircuitOpen         bool    `json:"circuit_open"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	Enabled             bool    `json:"enabled"`
+	InFlight            int     `json:"in_flight"`
+	Model               *string `json:"model,omitempty"`
+}
+
+// LocalAiCompanionHealthSummary defines model for LocalAiCompanionHealthSummary.
+type LocalAiCompanionHealthSummary struct {
+	Decision   LocalAiCompanionDecisionHealth `json:"decision"`
+	ModelQueue LocalAiModelQueueHealth        `json:"model_queue"`
+
+	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ObservedAt Timestamp                       `json:"observed_at"`
+	Retrieval  LocalAiCompanionRetrievalHealth `json:"retrieval"`
+}
+
+// LocalAiCompanionRetrievalHealth defines model for LocalAiCompanionRetrievalHealth.
+type LocalAiCompanionRetrievalHealth struct {
+	Available           bool    `json:"available"`
+	CircuitOpen         bool    `json:"circuit_open"`
+	ConsecutiveFailures int     `json:"consecutive_failures"`
+	EmbeddingEnabled    bool    `json:"embedding_enabled"`
+	EmbeddingModel      *string `json:"embedding_model,omitempty"`
+	Enabled             bool    `json:"enabled"`
+	InFlight            int     `json:"in_flight"`
+	RerankEnabled       bool    `json:"rerank_enabled"`
+	RerankModel         *string `json:"rerank_model,omitempty"`
+}
+
+// LocalAiModelQueueHealth defines model for LocalAiModelQueueHealth.
+type LocalAiModelQueueHealth struct {
+	Available         bool                          `json:"available"`
+	Lanes             []LocalAiModelQueueLaneHealth `json:"lanes"`
+	TotalActiveLeases int                           `json:"total_active_leases"`
+	TotalWaiting      int                           `json:"total_waiting"`
+}
+
+// LocalAiModelQueueLaneHealth defines model for LocalAiModelQueueLaneHealth.
+type LocalAiModelQueueLaneHealth struct {
+	ActiveLeases           int     `json:"active_leases"`
+	ComputerId             string  `json:"computer_id"`
+	ConcurrencyLimit       int     `json:"concurrency_limit"`
+	ConcurrencyMax         int     `json:"concurrency_max"`
+	CooldownRemainingMs    int     `json:"cooldown_remaining_ms"`
+	Model                  *string `json:"model,omitempty"`
+	OverloadCooldownActive bool    `json:"overload_cooldown_active"`
+	ProbingConcurrency     *int    `json:"probing_concurrency,omitempty"`
+	QueueDepth             int     `json:"queue_depth"`
+	QuietWindowActive      bool    `json:"quiet_window_active"`
+	QuietWindowRemainingMs int     `json:"quiet_window_remaining_ms"`
+	RuntimeType            string  `json:"runtime_type"`
+	SuspendedLeases        int     `json:"suspended_leases"`
+}
 
 // LocalComputer defines model for LocalComputer.
 type LocalComputer struct {
@@ -20449,68 +20581,152 @@ type SystemTelemetryHardware struct {
 
 // SystemTelemetryInference defines model for SystemTelemetryInference.
 type SystemTelemetryInference struct {
-	ActiveRequestsCount          int                          `json:"active_requests_count"`
-	ActiveSlots                  int                          `json:"active_slots"`
-	BandwidthEfficiencyPct       *float32                     `json:"bandwidth_efficiency_pct,omitempty"`
-	Bottleneck                   SystemTelemetryBottleneck    `json:"bottleneck"`
-	DecodeTokS                   float32                      `json:"decode_tok_s"`
-	KvCacheTokensCapacity        int64                        `json:"kv_cache_tokens_capacity"`
-	KvCacheTokensUsed            int64                        `json:"kv_cache_tokens_used"`
-	KvCacheUsedPct               *float32                     `json:"kv_cache_used_pct,omitempty"`
-	LoadedModels                 []SystemTelemetryLoadedModel `json:"loaded_models"`
-	PrefillTokS                  float32                      `json:"prefill_tok_s"`
-	PrefixCacheHitRatePct        *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
-	QueuedRequestsCount          int                          `json:"queued_requests_count"`
-	Requests                     []SystemTelemetryRequest     `json:"requests"`
-	Slots                        []SystemTelemetrySlot        `json:"slots"`
-	TheoreticalDecodeCeilingTokS *float32                     `json:"theoretical_decode_ceiling_tok_s,omitempty"`
-	TotalSlots                   int                          `json:"total_slots"`
-	TotalTokensSession           int64                        `json:"total_tokens_session"`
-	TtftLiveMs                   *float32                     `json:"ttft_live_ms,omitempty"`
-	TtftP50Ms                    *float32                     `json:"ttft_p50_ms,omitempty"`
-	TtftP95Ms                    *float32                     `json:"ttft_p95_ms,omitempty"`
+	ActiveRequestsCount    int                       `json:"active_requests_count"`
+	ActiveSlots            int                       `json:"active_slots"`
+	BandwidthEfficiencyPct *float32                  `json:"bandwidth_efficiency_pct,omitempty"`
+	Bottleneck             SystemTelemetryBottleneck `json:"bottleneck"`
+	DecodeTokS             float32                   `json:"decode_tok_s"`
+	KvCacheTokensCapacity  int64                     `json:"kv_cache_tokens_capacity"`
+	KvCacheTokensUsed      int64                     `json:"kv_cache_tokens_used"`
+
+	// KvCacheUsageRatio Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics.
+	KvCacheUsageRatio     *float32                     `json:"kv_cache_usage_ratio,omitempty"`
+	KvCacheUsedPct        *float32                     `json:"kv_cache_used_pct,omitempty"`
+	LoadedModels          []SystemTelemetryLoadedModel `json:"loaded_models"`
+	PrefillTokS           float32                      `json:"prefill_tok_s"`
+	PrefixCacheHitRatePct *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
+	QueuedRequestsCount   int                          `json:"queued_requests_count"`
+	Requests              []SystemTelemetryRequest     `json:"requests"`
+
+	// RequestsDeferred Aggregate deferred requests waiting for a slot across loaded inference servers.
+	RequestsDeferred             *int                  `json:"requests_deferred,omitempty"`
+	Slots                        []SystemTelemetrySlot `json:"slots"`
+	TheoreticalDecodeCeilingTokS *float32              `json:"theoretical_decode_ceiling_tok_s,omitempty"`
+	TotalSlots                   int                   `json:"total_slots"`
+	TotalTokensSession           int64                 `json:"total_tokens_session"`
+	TtftLiveMs                   *float32              `json:"ttft_live_ms,omitempty"`
+	TtftP50Ms                    *float32              `json:"ttft_p50_ms,omitempty"`
+	TtftP95Ms                    *float32              `json:"ttft_p95_ms,omitempty"`
 }
 
 // SystemTelemetryLoadedModel defines model for SystemTelemetryLoadedModel.
 type SystemTelemetryLoadedModel struct {
-	ActiveSlots           int                        `json:"active_slots"`
-	ContextWindow         int64                      `json:"context_window"`
-	Engine                SystemTelemetryModelEngine `json:"engine"`
-	Id                    string                     `json:"id"`
-	KeepAliveRemainingSec *int64                     `json:"keep_alive_remaining_sec,omitempty"`
-	KvBytes               *int64                     `json:"kv_bytes,omitempty"`
-	Name                  string                     `json:"name"`
-	Quant                 string                     `json:"quant"`
-	RamBytes              *int64                     `json:"ram_bytes,omitempty"`
-	Slots                 int                        `json:"slots"`
-	Status                SystemTelemetryModelStatus `json:"status"`
-	VramBytes             int64                      `json:"vram_bytes"`
-	WarmDecodeTokS        *float32                   `json:"warm_decode_tok_s,omitempty"`
-	WarmPrefillTokS       *float32                   `json:"warm_prefill_tok_s,omitempty"`
+	ActiveSlots int `json:"active_slots"`
+
+	// AnePrefillAvailable Whether Apple Neural Engine prefill acceleration is active on oMLX.
+	AnePrefillAvailable *bool `json:"ane_prefill_available,omitempty"`
+
+	// AvgGenerationTps oMLX average generation throughput in tokens/second.
+	AvgGenerationTps *float32 `json:"avg_generation_tps,omitempty"`
+
+	// AvgPrefillTps oMLX average prompt prefill throughput in tokens/second.
+	AvgPrefillTps *float32 `json:"avg_prefill_tps,omitempty"`
+
+	// CacheEfficiency oMLX prefix cache efficiency ratio in [0, 1].
+	CacheEfficiency *float32 `json:"cache_efficiency,omitempty"`
+	ContextWindow   int64    `json:"context_window"`
+
+	// CustomKernelsAvailable Count of active custom Metal kernels reported by oMLX.
+	CustomKernelsAvailable *int `json:"custom_kernels_available,omitempty"`
+
+	// CustomKernelsTotal Total custom Metal kernels known to oMLX.
+	CustomKernelsTotal *int                       `json:"custom_kernels_total,omitempty"`
+	Engine             SystemTelemetryModelEngine `json:"engine"`
+
+	// GeneratingRequests Requests currently generating tokens on oMLX.
+	GeneratingRequests *int `json:"generating_requests,omitempty"`
+
+	// HotCacheMaxBytes oMLX in-RAM hot KV prefix cache capacity ceiling.
+	HotCacheMaxBytes *int64 `json:"hot_cache_max_bytes,omitempty"`
+
+	// HotCacheUsedBytes oMLX in-RAM hot KV prefix cache currently occupied.
+	HotCacheUsedBytes     *int64 `json:"hot_cache_used_bytes,omitempty"`
+	Id                    string `json:"id"`
+	KeepAliveRemainingSec *int64 `json:"keep_alive_remaining_sec,omitempty"`
+	KvBytes               *int64 `json:"kv_bytes,omitempty"`
+
+	// KvCacheUsageRatio Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics.
+	KvCacheUsageRatio *float32 `json:"kv_cache_usage_ratio,omitempty"`
+
+	// MemoryGuardGb Active oMLX unified memory guard ceiling in gigabytes.
+	MemoryGuardGb *int `json:"memory_guard_gb,omitempty"`
+
+	// MemoryGuardMode Active oMLX unified memory guard mode (for example safe or balanced).
+	MemoryGuardMode *string `json:"memory_guard_mode,omitempty"`
+
+	// MemoryPressureLevel oMLX internal memory pressure level (for example normal, warning, critical).
+	MemoryPressureLevel *string `json:"memory_pressure_level,omitempty"`
+	Name                string  `json:"name"`
+
+	// NativeKernelActive Whether native custom Metal kernels are active on oMLX.
+	NativeKernelActive *bool `json:"native_kernel_active,omitempty"`
+
+	// OldestActiveSeconds Age in seconds of the oldest active request in oMLX.
+	OldestActiveSeconds *float32 `json:"oldest_active_seconds,omitempty"`
+
+	// PagedSsdCacheMaxBytes oMLX paged SSD prefix cache capacity ceiling.
+	PagedSsdCacheMaxBytes *int64 `json:"paged_ssd_cache_max_bytes,omitempty"`
+
+	// PagedSsdCacheUsedBytes oMLX paged SSD prefix cache currently occupied.
+	PagedSsdCacheUsedBytes *int64 `json:"paged_ssd_cache_used_bytes,omitempty"`
+
+	// PrefillingRequests Requests currently prefilling on oMLX.
+	PrefillingRequests *int `json:"prefilling_requests,omitempty"`
+
+	// PreflightRejections Cumulative oMLX preflight memory-guard rejections.
+	PreflightRejections *int64 `json:"preflight_rejections,omitempty"`
+	Quant               string `json:"quant"`
+	RamBytes            *int64 `json:"ram_bytes,omitempty"`
+
+	// RequestsDeferred Deferred requests waiting for an available inference slot reported by llama.cpp /metrics.
+	RequestsDeferred *int `json:"requests_deferred,omitempty"`
+	Slots            int  `json:"slots"`
+
+	// Stalled Whether oMLX secondary activity monitoring detected a stalled inference loop.
+	Stalled *bool                      `json:"stalled,omitempty"`
+	Status  SystemTelemetryModelStatus `json:"status"`
+
+	// TrainedContextTokens Maximum trained context length inspected from the model's GGUF header or MLX config.json.
+	TrainedContextTokens *int64 `json:"trained_context_tokens,omitempty"`
+	VramBytes            int64  `json:"vram_bytes"`
+
+	// WaitingRequests Requests waiting in the oMLX scheduler queue.
+	WaitingRequests *int     `json:"waiting_requests,omitempty"`
+	WarmDecodeTokS  *float32 `json:"warm_decode_tok_s,omitempty"`
+	WarmPrefillTokS *float32 `json:"warm_prefill_tok_s,omitempty"`
 }
 
 // SystemTelemetryMemory defines model for SystemTelemetryMemory.
 type SystemTelemetryMemory struct {
-	ActiveAppsBytes            int64                          `json:"active_apps_bytes"`
-	CompressedBytes            *int64                         `json:"compressed_bytes,omitempty"`
-	ComputeBufferBytes         int64                          `json:"compute_buffer_bytes"`
-	FreeHeadroomBytes          int64                          `json:"free_headroom_bytes"`
-	KvCacheBytes               int64                          `json:"kv_cache_bytes"`
-	MemoryPressure             *SystemTelemetryMemoryPressure `json:"memory_pressure,omitempty"`
-	ModelWeightsBytes          int64                          `json:"model_weights_bytes"`
-	OsWiredBytes               *int64                         `json:"os_wired_bytes,omitempty"`
-	RecommendedWorkingSetBytes *int64                         `json:"recommended_working_set_bytes,omitempty"`
-	SwapIoMbS                  *float32                       `json:"swap_io_mb_s,omitempty"`
-	SwapTotalBytes             *int64                         `json:"swap_total_bytes,omitempty"`
-	SwapUsedBytes              *int64                         `json:"swap_used_bytes,omitempty"`
-	SystemRamAvailableBytes    int64                          `json:"system_ram_available_bytes"`
-	SystemRamTotalBytes        int64                          `json:"system_ram_total_bytes"`
-	SystemRamUsedBytes         int64                          `json:"system_ram_used_bytes"`
-	TotalBytes                 int64                          `json:"total_bytes"`
-	UsedBytes                  int64                          `json:"used_bytes"`
-	VramFreeBytes              *int64                         `json:"vram_free_bytes,omitempty"`
-	VramTotalBytes             *int64                         `json:"vram_total_bytes,omitempty"`
-	VramUsedBytes              *int64                         `json:"vram_used_bytes,omitempty"`
+	ActiveAppsBytes    int64                          `json:"active_apps_bytes"`
+	CompressedBytes    *int64                         `json:"compressed_bytes,omitempty"`
+	ComputeBufferBytes int64                          `json:"compute_buffer_bytes"`
+	FreeHeadroomBytes  int64                          `json:"free_headroom_bytes"`
+	KvCacheBytes       int64                          `json:"kv_cache_bytes"`
+	MemoryPressure     *SystemTelemetryMemoryPressure `json:"memory_pressure,omitempty"`
+	ModelWeightsBytes  int64                          `json:"model_weights_bytes"`
+
+	// MultimodalBytes Active on-demand multimodal leases (image and video engines) from the memory arbiter.
+	MultimodalBytes *int64 `json:"multimodal_bytes,omitempty"`
+	OsWiredBytes    *int64 `json:"os_wired_bytes,omitempty"`
+
+	// PinnedRetrievalBytes Pinned local retrieval models (embedding and reranker) from the memory arbiter.
+	PinnedRetrievalBytes       *int64   `json:"pinned_retrieval_bytes,omitempty"`
+	RecommendedWorkingSetBytes *int64   `json:"recommended_working_set_bytes,omitempty"`
+	SwapIoMbS                  *float32 `json:"swap_io_mb_s,omitempty"`
+	SwapTotalBytes             *int64   `json:"swap_total_bytes,omitempty"`
+	SwapUsedBytes              *int64   `json:"swap_used_bytes,omitempty"`
+	SystemRamAvailableBytes    int64    `json:"system_ram_available_bytes"`
+	SystemRamTotalBytes        int64    `json:"system_ram_total_bytes"`
+	SystemRamUsedBytes         int64    `json:"system_ram_used_bytes"`
+	TotalBytes                 int64    `json:"total_bytes"`
+	UsedBytes                  int64    `json:"used_bytes"`
+
+	// VoiceBytes Resident local speech-to-text and text-to-speech runtime memory footprint.
+	VoiceBytes     *int64 `json:"voice_bytes,omitempty"`
+	VramFreeBytes  *int64 `json:"vram_free_bytes,omitempty"`
+	VramTotalBytes *int64 `json:"vram_total_bytes,omitempty"`
+	VramUsedBytes  *int64 `json:"vram_used_bytes,omitempty"`
 }
 
 // SystemTelemetryMemoryPressure defines model for SystemTelemetryMemoryPressure.
@@ -23283,6 +23499,11 @@ type GetLifeAlchemyOverviewParams struct {
 	Redact *bool   `form:"redact,omitempty" json:"redact,omitempty"`
 	Months *int    `form:"months,omitempty" json:"months,omitempty"`
 	Day    *string `form:"day,omitempty" json:"day,omitempty"`
+}
+
+// GetLocalAiCompanionHealthParams defines parameters for GetLocalAiCompanionHealth.
+type GetLocalAiCompanionHealthParams struct {
+	ComputerId *Id `form:"computer_id,omitempty" json:"computer_id,omitempty"`
 }
 
 // GetLocalComputerLocalGatewayParams defines parameters for GetLocalComputerLocalGateway.

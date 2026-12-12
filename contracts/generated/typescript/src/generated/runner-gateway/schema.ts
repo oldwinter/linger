@@ -2172,6 +2172,92 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    ByokDetectedBackend: {
+      enum: ["ollama", "lmstudio", "llamacpp"],
+    },
+    ByokModelState: {
+      enum: ["loaded", "not_loaded"],
+    },
+    ByokModel: {
+      type: "object",
+      additionalProperties: false,
+      required: ["id"],
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 256,
+        },
+        name: {
+          type: "string",
+          maxLength: 256,
+        },
+        context_window: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        detected_backend: {
+          $ref: "#/$defs/ByokDetectedBackend",
+        },
+        state: {
+          $ref: "#/$defs/ByokModelState",
+        },
+        loaded_context_window: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        max_context_window: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
+        size_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        vram_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        quantization: {
+          type: "string",
+          maxLength: 64,
+        },
+        architecture: {
+          type: "string",
+          maxLength: 64,
+        },
+        parameter_size: {
+          type: "string",
+          maxLength: 64,
+        },
+        publisher: {
+          type: "string",
+          maxLength: 128,
+        },
+        model_type: {
+          type: "string",
+          maxLength: 64,
+        },
+        capabilities: {
+          type: "array",
+          maxItems: 16,
+          items: {
+            type: "string",
+            minLength: 1,
+            maxLength: 64,
+          },
+        },
+        expires_at: {
+          type: "string",
+          maxLength: 64,
+        },
+        build_info: {
+          type: "string",
+          maxLength: 200,
+        },
+      },
+    },
     ByokModelList: {
       type: "object",
       additionalProperties: false,
@@ -2182,29 +2268,14 @@ export const runnerGatewayEnvelopeSchema = {
           minLength: 1,
           maxLength: 2048,
         },
+        detected_backend: {
+          $ref: "#/$defs/ByokDetectedBackend",
+        },
         models: {
           type: "array",
           maxItems: 1000,
           items: {
-            type: "object",
-            additionalProperties: false,
-            required: ["id"],
-            properties: {
-              id: {
-                type: "string",
-                minLength: 1,
-                maxLength: 256,
-              },
-              name: {
-                type: "string",
-                maxLength: 256,
-              },
-              context_window: {
-                type: "integer",
-                minimum: 1,
-                maximum: 2147483647,
-              },
-            },
+            $ref: "#/$defs/ByokModel",
           },
         },
       },
@@ -2234,6 +2305,12 @@ export const runnerGatewayEnvelopeSchema = {
           type: "integer",
           minimum: 1,
           maximum: 2147483647,
+        },
+        detected_backend: {
+          $ref: "#/$defs/ByokDetectedBackend",
+        },
+        model_info: {
+          $ref: "#/$defs/ByokModel",
         },
       },
     },
@@ -2414,6 +2491,15 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/NonNegativeInteger",
         },
         compute_buffer_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        pinned_retrieval_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        multimodal_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        voice_bytes: {
           $ref: "#/$defs/NonNegativeInteger",
         },
         os_wired_bytes: {
@@ -2757,7 +2843,7 @@ export const runnerGatewayEnvelopeSchema = {
           maxLength: 200,
         },
         engine: {
-          enum: ["llama.cpp", "polystrata", "strata", "mlx", "other"],
+          enum: ["llama.cpp", "polystrata", "strata", "omlx", "mlx", "other"],
         },
         quant: {
           type: "string",
@@ -2798,6 +2884,84 @@ export const runnerGatewayEnvelopeSchema = {
         warm_prefill_tok_s: {
           type: "number",
           minimum: 0,
+        },
+        trained_context_tokens: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        kv_cache_usage_ratio: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+        },
+        requests_deferred: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        hot_cache_used_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        hot_cache_max_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        paged_ssd_cache_used_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        paged_ssd_cache_max_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        cache_efficiency: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
+        },
+        avg_prefill_tps: {
+          type: "number",
+          minimum: 0,
+        },
+        avg_generation_tps: {
+          type: "number",
+          minimum: 0,
+        },
+        ane_prefill_available: {
+          type: "boolean",
+        },
+        native_kernel_active: {
+          type: "boolean",
+        },
+        custom_kernels_available: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        custom_kernels_total: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        waiting_requests: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        prefilling_requests: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        generating_requests: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        preflight_rejections: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        oldest_active_seconds: {
+          type: "number",
+          minimum: 0,
+        },
+        stalled: {
+          type: "boolean",
+        },
+        memory_guard_mode: {
+          type: "string",
+          maxLength: 32,
+        },
+        memory_guard_gb: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        memory_pressure_level: {
+          type: "string",
+          maxLength: 32,
         },
       },
     },
@@ -3020,6 +3184,9 @@ export const runnerGatewayEnvelopeSchema = {
         queued_requests_count: {
           $ref: "#/$defs/NonNegativeInteger",
         },
+        requests_deferred: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
         active_slots: {
           $ref: "#/$defs/NonNegativeInteger",
         },
@@ -3030,6 +3197,11 @@ export const runnerGatewayEnvelopeSchema = {
           type: "number",
           minimum: 0,
           maximum: 100,
+        },
+        kv_cache_usage_ratio: {
+          type: "number",
+          minimum: 0,
+          maximum: 1,
         },
         kv_cache_tokens_used: {
           $ref: "#/$defs/NonNegativeInteger",

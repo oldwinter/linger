@@ -145,79 +145,118 @@ function SlotStripGrid({
   readonly slots: readonly SystemTelemetrySlot[];
 }) {
   const { t } = useTranslation();
+  const deferredCount = inference.requests_deferred ?? 0;
 
   if (slots.length === 0) {
     return (
-      <div className="mt-3 rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
-        {t(m.noSlotsActive)}
+      <div className="mt-3 space-y-2">
+        <div className="rounded-lg bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground">
+          {t(m.noSlotsActive)}
+        </div>
+        {deferredCount > 0 ? (
+          <div
+            className="flex items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/50 px-3 py-1.5 text-xs text-[var(--app-status-warning-text)]"
+            data-requests-deferred=""
+          >
+            <span>
+              {t(m.slotDeferredNotice, {
+                count: formatInteger(deferredCount, language),
+              })}
+            </span>
+            <StatusPill tone="warning">
+              {t(m.deferredBadge, {
+                count: formatInteger(deferredCount, language),
+              })}
+            </StatusPill>
+          </div>
+        ) : null}
       </div>
     );
   }
 
   return (
-    <div className="mt-3 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-      {slots.map((slot) => {
-        const loadedModels = Array.isArray(inference.loaded_models)
-          ? inference.loaded_models
-          : [];
-        const cap =
-          slot.n_ctx && slot.n_ctx > 0
-            ? slot.n_ctx
-            : (loadedModels.find((model) => model.id === slot.model_id)
-                ?.context_window ?? 32_768);
-        const cached = slot.cached_prompt_tokens ?? 0;
-        const processed = slot.prompt_processed ?? 0;
-        const decoded = slot.decoded_tokens ?? 0;
-        const cachedPct = clampPct((cached / Math.max(1, cap)) * 100);
-        const prefillPct = clampPct(
-          (Math.max(0, processed - cached) / Math.max(1, cap)) * 100,
-        );
-        const decodePct = clampPct((decoded / Math.max(1, cap)) * 100);
+    <div className="mt-3 space-y-2">
+      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+        {slots.map((slot) => {
+          const loadedModels = Array.isArray(inference.loaded_models)
+            ? inference.loaded_models
+            : [];
+          const cap =
+            slot.n_ctx && slot.n_ctx > 0
+              ? slot.n_ctx
+              : (loadedModels.find((model) => model.id === slot.model_id)
+                  ?.context_window ?? 32_768);
+          const cached = slot.cached_prompt_tokens ?? 0;
+          const processed = slot.prompt_processed ?? 0;
+          const decoded = slot.decoded_tokens ?? 0;
+          const cachedPct = clampPct((cached / Math.max(1, cap)) * 100);
+          const prefillPct = clampPct(
+            (Math.max(0, processed - cached) / Math.max(1, cap)) * 100,
+          );
+          const decodePct = clampPct((decoded / Math.max(1, cap)) * 100);
 
-        const statusDetail = !slot.busy
-          ? t(m.slotIdle)
-          : slot.live_decode_tok_s != null && slot.live_decode_tok_s > 0
-            ? `${slot.client ? `${slot.client} · ` : ""}${formatRate(slot.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
-            : slot.client
-              ? `${slot.client} · ${t(m.slotPrefilling)}`
-              : t(m.slotBusy);
+          const statusDetail = !slot.busy
+            ? t(m.slotIdle)
+            : slot.live_decode_tok_s != null && slot.live_decode_tok_s > 0
+              ? `${slot.client ? `${slot.client} · ` : ""}${formatRate(slot.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
+              : slot.client
+                ? `${slot.client} · ${t(m.slotPrefilling)}`
+                : t(m.slotBusy);
 
-        return (
-          <div
-            className="rounded-lg border border-border/80 bg-background/60 px-2.5 py-2 text-[11px] tabular-nums"
-            key={`${slot.model_id}-${slot.id}`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="shrink-0 font-mono font-medium text-foreground">
-                {t(m.slotLabel, { id: slot.id })}
-              </span>
-              <span className="min-w-0 truncate text-muted-foreground">
-                {statusDetail}
-              </span>
+          return (
+            <div
+              className="rounded-lg border border-border/80 bg-background/60 px-2.5 py-2 text-[11px] tabular-nums"
+              key={`${slot.model_id}-${slot.id}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="shrink-0 font-mono font-medium text-foreground">
+                  {t(m.slotLabel, { id: slot.id })}
+                </span>
+                <span className="min-w-0 truncate text-muted-foreground">
+                  {statusDetail}
+                </span>
+              </div>
+              <div className="mt-1.5 flex h-1.5 overflow-hidden rounded-full bg-muted">
+                <span
+                  style={{
+                    width: `${cachedPct}%`,
+                    backgroundColor: "var(--telemetry-kv)",
+                  }}
+                />
+                <span
+                  style={{
+                    width: `${prefillPct}%`,
+                    backgroundColor: "var(--telemetry-compute)",
+                  }}
+                />
+                <span
+                  style={{
+                    width: `${decodePct}%`,
+                    backgroundColor: "var(--telemetry-weights)",
+                  }}
+                />
+              </div>
             </div>
-            <div className="mt-1.5 flex h-1.5 overflow-hidden rounded-full bg-muted">
-              <span
-                style={{
-                  width: `${cachedPct}%`,
-                  backgroundColor: "var(--telemetry-kv)",
-                }}
-              />
-              <span
-                style={{
-                  width: `${prefillPct}%`,
-                  backgroundColor: "var(--telemetry-compute)",
-                }}
-              />
-              <span
-                style={{
-                  width: `${decodePct}%`,
-                  backgroundColor: "var(--telemetry-weights)",
-                }}
-              />
-            </div>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
+      {deferredCount > 0 ? (
+        <div
+          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/50 px-3 py-1.5 text-xs text-[var(--app-status-warning-text)]"
+          data-requests-deferred=""
+        >
+          <span>
+            {t(m.slotDeferredNotice, {
+              count: formatInteger(deferredCount, language),
+            })}
+          </span>
+          <StatusPill tone="warning">
+            {t(m.deferredBadge, {
+              count: formatInteger(deferredCount, language),
+            })}
+          </StatusPill>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -251,6 +290,15 @@ function RequestLedgerRow({
   const pre = Math.max(0, request.prefill_ms);
   const dec = Math.max(0, request.decode_ms);
   const barTotal = Math.max(1, gw + pre + dec);
+  const cachedRatio =
+    request.prompt_tokens > 0 && request.cached_prompt_tokens > 0
+      ? Math.min(
+          1,
+          Math.max(0, request.cached_prompt_tokens / request.prompt_tokens),
+        )
+      : 0;
+  const cachedPre = pre * cachedRatio;
+  const freshPre = Math.max(0, pre - cachedPre);
   const prefixHitPct =
     request.prompt_tokens > 0
       ? Math.round((request.cached_prompt_tokens / request.prompt_tokens) * 100)
@@ -312,38 +360,64 @@ function RequestLedgerRow({
             <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
               {gw > 0 ? (
                 <span
+                  data-waterfall-segment="gateway"
                   style={{
                     width: `${(gw / barTotal) * 100}%`,
                     backgroundColor: "var(--telemetry-apps)",
                   }}
+                  title={`${t(m.waterfallGateway)}: ${formatMs(request.gateway_ms, language)}`}
                 />
               ) : null}
-              {pre > 0 ? (
+              {cachedPre > 0 ? (
                 <span
+                  data-waterfall-segment="cached-prefill"
                   style={{
-                    width: `${(pre / barTotal) * 100}%`,
+                    width: `${(cachedPre / barTotal) * 100}%`,
+                    backgroundColor: "var(--telemetry-kv)",
+                  }}
+                  title={`${t(m.waterfallPrefixHit)}: ${formatInteger(request.cached_prompt_tokens, language)}/${formatInteger(request.prompt_tokens, language)} ${t(m.tokensUnit)} (${prefixHitPct ?? 0}%)`}
+                />
+              ) : null}
+              {freshPre > 0 ? (
+                <span
+                  data-waterfall-segment="fresh-prefill"
+                  style={{
+                    width: `${(freshPre / barTotal) * 100}%`,
                     backgroundColor: "var(--telemetry-compute)",
                   }}
+                  title={`${t(m.waterfallFreshPrefill)}: ${formatMs(request.prefill_ms, language)}`}
                 />
               ) : null}
               {dec > 0 ? (
                 <span
+                  data-waterfall-segment="decode"
                   style={{
                     width: `${(dec / barTotal) * 100}%`,
                     backgroundColor: "var(--telemetry-weights)",
                   }}
+                  title={`${t(m.waterfallDecode)}: ${formatMs(request.decode_ms, language)}`}
                 />
               ) : null}
             </div>
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
               <div className="flex flex-wrap items-center gap-3">
-                <span>
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full"
+                    style={{ backgroundColor: "var(--telemetry-apps)" }}
+                  />
                   {t(m.waterfallGateway)}{" "}
                   <strong className="text-foreground">
                     {formatMs(request.gateway_ms, language)}
                   </strong>
                 </span>
-                <span>
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full"
+                    style={{ backgroundColor: "var(--telemetry-compute)" }}
+                  />
                   {t(m.waterfallPrefill)}{" "}
                   <strong className="text-foreground">
                     {formatMs(request.prefill_ms, language)}
@@ -353,13 +427,23 @@ function RequestLedgerRow({
                   {t(m.tokensUnit)})
                 </span>
                 {prefixHitPct != null ? (
-                  <span>
+                  <span className="inline-flex items-center gap-1">
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 rounded-full"
+                      style={{ backgroundColor: "var(--telemetry-kv)" }}
+                    />
                     {t(m.waterfallPrefixHit)}{" "}
                     <strong className="text-foreground">{prefixHitPct}%</strong>
                   </span>
                 ) : null}
               </div>
-              <span>
+              <span className="inline-flex items-center gap-1">
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 rounded-full"
+                  style={{ backgroundColor: "var(--telemetry-weights)" }}
+                />
                 {t(m.waterfallDecode)}{" "}
                 <strong className="text-foreground">
                   {formatMs(request.decode_ms, language)}

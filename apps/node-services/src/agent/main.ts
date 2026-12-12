@@ -1,6 +1,7 @@
 import { join } from "node:path";
 
 import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
+import type { ModelQueueHealth } from "../companion-health.js";
 import type { Flashback } from "../flashback.js";
 import type { HttpHost } from "../http-host.js";
 import {
@@ -65,6 +66,7 @@ export interface AgentRoleHost extends ProcessControl {
 export async function startAgentService(host: AgentRoleHost): Promise<{
   modelCall?: ModelCall;
   companionLocalTts?: CompanionLocalTtsSynthesizer;
+  modelQueueHealth?: (computerId?: string) => ModelQueueHealth;
   stop(): Promise<void>;
 }> {
   const { signal, progress: shutdownProgress } = host;
@@ -242,9 +244,14 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
         ? (request) => activeGateway.synthesizeCompanionLocalTts(request)
         : undefined;
 
+    const modelQueueHealth = activeGateway
+      ? (computerId?: string) => activeGateway.queueHealthSummary(computerId)
+      : undefined;
+
     return {
       ...(modelCall ? { modelCall } : {}),
       ...(companionLocalTts ? { companionLocalTts } : {}),
+      ...(modelQueueHealth ? { modelQueueHealth } : {}),
       stop: async () => {
         try {
           await application.close();

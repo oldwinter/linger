@@ -1076,6 +1076,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/hybrid-router/companion-health": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read Node Services companion retrieval, local decision, and ModelQueue lane health summary. */
+    get: operations["internalGetLocalAiCompanionHealth"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/hybrid-router/savings/reference-model": {
     parameters: {
       query?: never;
@@ -2588,17 +2605,44 @@ export interface components {
       api_key?: string;
       reuse_saved_key?: boolean;
     };
-    /** @description A model a BYOK endpoint lists. */
+    /**
+     * @description Local inference backend detected by best-effort private-network introspection.
+     * @enum {string}
+     */
+    ByokDetectedBackend: "ollama" | "lmstudio" | "llamacpp";
+    /**
+     * @description Residency state reported by a local BYOK backend such as Ollama or LM Studio.
+     * @enum {string}
+     */
+    ByokModelState: "loaded" | "not_loaded";
+    /** @description A model a BYOK endpoint lists, enriched with native local backend metadata when available. */
     ByokModel: {
       id: string;
       /** @description The endpoint's display name, when it differs from id. */
       name?: string;
       context_window?: number;
+      detected_backend?: components["schemas"]["ByokDetectedBackend"];
+      state?: components["schemas"]["ByokModelState"];
+      loaded_context_window?: number;
+      max_context_window?: number;
+      /** Format: int64 */
+      size_bytes?: number;
+      /** Format: int64 */
+      vram_bytes?: number;
+      quantization?: string;
+      architecture?: string;
+      parameter_size?: string;
+      publisher?: string;
+      model_type?: string;
+      capabilities?: string[];
+      expires_at?: string;
+      build_info?: string;
     };
     /** @description The models a BYOK endpoint lists, sorted by id. */
     ByokModelList: {
       /** @description The address that listed them. */
       url: string;
+      detected_backend?: components["schemas"]["ByokDetectedBackend"];
       models: components["schemas"]["ByokModel"][];
     };
     /** @description A BYOK endpoint to verify with one request from the Computer. */
@@ -2613,6 +2657,8 @@ export interface components {
       url: string;
       model_id: string;
       context_window: number;
+      detected_backend?: components["schemas"]["ByokDetectedBackend"];
+      model_info?: components["schemas"]["ByokModel"];
     };
     /**
      * @description Host memory architecture class. uma is verified unified memory (e.g. Apple Silicon); discrete has dedicated GPU VRAM separate from host RAM; host is standard system RAM without verified UMA or discrete VRAM telemetry.
@@ -2638,6 +2684,21 @@ export interface components {
       kv_cache_bytes: number;
       /** Format: int64 */
       compute_buffer_bytes: number;
+      /**
+       * Format: int64
+       * @description Pinned local retrieval models (embedding and reranker) from the memory arbiter.
+       */
+      pinned_retrieval_bytes?: number | null;
+      /**
+       * Format: int64
+       * @description Active on-demand multimodal leases (image and video engines) from the memory arbiter.
+       */
+      multimodal_bytes?: number | null;
+      /**
+       * Format: int64
+       * @description Resident local speech-to-text and text-to-speech runtime memory footprint.
+       */
+      voice_bytes?: number | null;
       /** Format: int64 */
       os_wired_bytes?: number | null;
       /** Format: int64 */
@@ -2765,6 +2826,7 @@ export interface components {
       | "llama.cpp"
       | "polystrata"
       | "strata"
+      | "omlx"
       | "mlx"
       | "other";
     /** @enum {string} */
@@ -2789,6 +2851,70 @@ export interface components {
       status: components["schemas"]["SystemTelemetryModelStatus"];
       warm_decode_tok_s?: number | null;
       warm_prefill_tok_s?: number | null;
+      /**
+       * Format: int64
+       * @description Maximum trained context length inspected from the model's GGUF header or MLX config.json.
+       */
+      trained_context_tokens?: number | null;
+      /** @description Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics. */
+      kv_cache_usage_ratio?: number | null;
+      /** @description Deferred requests waiting for an available inference slot reported by llama.cpp /metrics. */
+      requests_deferred?: number | null;
+      /**
+       * Format: int64
+       * @description oMLX in-RAM hot KV prefix cache currently occupied.
+       */
+      hot_cache_used_bytes?: number | null;
+      /**
+       * Format: int64
+       * @description oMLX in-RAM hot KV prefix cache capacity ceiling.
+       */
+      hot_cache_max_bytes?: number | null;
+      /**
+       * Format: int64
+       * @description oMLX paged SSD prefix cache currently occupied.
+       */
+      paged_ssd_cache_used_bytes?: number | null;
+      /**
+       * Format: int64
+       * @description oMLX paged SSD prefix cache capacity ceiling.
+       */
+      paged_ssd_cache_max_bytes?: number | null;
+      /** @description oMLX prefix cache efficiency ratio in [0, 1]. */
+      cache_efficiency?: number | null;
+      /** @description oMLX average prompt prefill throughput in tokens/second. */
+      avg_prefill_tps?: number | null;
+      /** @description oMLX average generation throughput in tokens/second. */
+      avg_generation_tps?: number | null;
+      /** @description Whether Apple Neural Engine prefill acceleration is active on oMLX. */
+      ane_prefill_available?: boolean | null;
+      /** @description Whether native custom Metal kernels are active on oMLX. */
+      native_kernel_active?: boolean | null;
+      /** @description Count of active custom Metal kernels reported by oMLX. */
+      custom_kernels_available?: number | null;
+      /** @description Total custom Metal kernels known to oMLX. */
+      custom_kernels_total?: number | null;
+      /** @description Requests waiting in the oMLX scheduler queue. */
+      waiting_requests?: number | null;
+      /** @description Requests currently prefilling on oMLX. */
+      prefilling_requests?: number | null;
+      /** @description Requests currently generating tokens on oMLX. */
+      generating_requests?: number | null;
+      /**
+       * Format: int64
+       * @description Cumulative oMLX preflight memory-guard rejections.
+       */
+      preflight_rejections?: number | null;
+      /** @description Age in seconds of the oldest active request in oMLX. */
+      oldest_active_seconds?: number | null;
+      /** @description Whether oMLX secondary activity monitoring detected a stalled inference loop. */
+      stalled?: boolean | null;
+      /** @description Active oMLX unified memory guard mode (for example safe or balanced). */
+      memory_guard_mode?: string | null;
+      /** @description Active oMLX unified memory guard ceiling in gigabytes. */
+      memory_guard_gb?: number | null;
+      /** @description oMLX internal memory pressure level (for example normal, warning, critical). */
+      memory_pressure_level?: string | null;
     };
     /** @description Numeric occupancy metadata for one inference server slot. Prompt and completion text are stripped at the collector boundary. */
     SystemTelemetrySlot: {
@@ -2872,9 +2998,13 @@ export interface components {
       bandwidth_efficiency_pct?: number | null;
       active_requests_count: number;
       queued_requests_count: number;
+      /** @description Aggregate deferred requests waiting for a slot across loaded inference servers. */
+      requests_deferred?: number | null;
       active_slots: number;
       total_slots: number;
       kv_cache_used_pct?: number | null;
+      /** @description Live KV cache occupancy ratio in [0, 1] reported by llama.cpp /metrics. */
+      kv_cache_usage_ratio?: number | null;
       /** Format: int64 */
       kv_cache_tokens_used: number;
       /** Format: int64 */
@@ -3561,6 +3691,52 @@ export interface components {
     };
     JsonObjectPayload: {
       [key: string]: unknown;
+    };
+    LocalAiCompanionRetrievalHealth: {
+      available: boolean;
+      enabled: boolean;
+      embedding_enabled: boolean;
+      rerank_enabled: boolean;
+      embedding_model?: string;
+      rerank_model?: string;
+      circuit_open: boolean;
+      consecutive_failures: number;
+      in_flight: number;
+    };
+    LocalAiCompanionDecisionHealth: {
+      available: boolean;
+      enabled: boolean;
+      model?: string;
+      circuit_open: boolean;
+      consecutive_failures: number;
+      in_flight: number;
+    };
+    LocalAiModelQueueLaneHealth: {
+      computer_id: string;
+      runtime_type: string;
+      model?: string;
+      active_leases: number;
+      suspended_leases: number;
+      queue_depth: number;
+      concurrency_limit: number;
+      concurrency_max: number;
+      probing_concurrency?: number | null;
+      overload_cooldown_active: boolean;
+      cooldown_remaining_ms: number;
+      quiet_window_active: boolean;
+      quiet_window_remaining_ms: number;
+    };
+    LocalAiModelQueueHealth: {
+      available: boolean;
+      total_active_leases: number;
+      total_waiting: number;
+      lanes: components["schemas"]["LocalAiModelQueueLaneHealth"][];
+    };
+    LocalAiCompanionHealthSummary: {
+      observed_at: components["schemas"]["Timestamp"];
+      retrieval: components["schemas"]["LocalAiCompanionRetrievalHealth"];
+      decision: components["schemas"]["LocalAiCompanionDecisionHealth"];
+      model_queue: components["schemas"]["LocalAiModelQueueHealth"];
     };
     SavingsReferenceModelRequest: {
       model_id: string;
@@ -5615,6 +5791,29 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["JsonObjectPayload"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+    };
+  };
+  internalGetLocalAiCompanionHealth: {
+    parameters: {
+      query?: {
+        computer_id?: components["schemas"]["Id"];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Read-only companion and queue health summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalAiCompanionHealthSummary"];
         };
       };
       401: components["responses"]["Unauthenticated"];

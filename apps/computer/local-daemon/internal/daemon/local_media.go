@@ -410,6 +410,15 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 	return s.StatusPayloadContext(context.Background())
 }
 
+// ArbiterStatus returns the current multimodal MemoryArbiter snapshot without
+// performing any subprocess or network I/O.
+func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
+	if s == nil || s.arbiter == nil {
+		return multimodal.ArbiterStatus{}, false
+	}
+	return s.arbiter.Status(), true
+}
+
 // StatusPayloadContext returns the live local multimodal status payload using ctx.
 func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string]any {
 	if s == nil {

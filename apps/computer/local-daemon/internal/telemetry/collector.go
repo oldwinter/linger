@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,6 +23,7 @@ const (
 	defaultSampleCacheTTL  = 400 * time.Millisecond
 	defaultCacheWalkTTL    = 30 * time.Second
 	loopbackHTTPTimeout    = 1500 * time.Millisecond
+	omlxScrapeTimeout      = 800 * time.Millisecond
 	maxMetricsResponseSize = 256 << 10
 	maxSlotsResponseSize   = 8 << 20
 	maxDeployFileSize      = 1 << 20
@@ -30,10 +32,25 @@ const (
 
 var sanitizeFilenameRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
+// CompanionMemorySample holds point-in-time non-LLM local AI memory footprints
+// reconciled into SystemTelemetryMemory without double-counting against OS/app pages.
+type CompanionMemorySample struct {
+	PinnedRetrievalBytes uint64
+	MultimodalBytes      uint64
+	VoiceVRAMBytes       uint64
+	VoiceRAMBytes        uint64
+}
+
 // Options configures a Collector.
 type Options struct {
 	// SnapshotLocalModels returns the latest local-models library snapshot when installed.
 	SnapshotLocalModels func() *wire.LocalModelsSnapshot
+	// ScrapeEngineTelemetry returns live loopback engine telemetry (including oMLX
+	// cache, kernel, and activity metrics) when available.
+	ScrapeEngineTelemetry EngineTelemetryScraper
+	// SnapshotCompanionMemory returns reconciled companion memory footprints
+	// (arbiter pinned retrieval, active multimodal leases, local STT/TTS).
+	SnapshotCompanionMemory func() CompanionMemorySample
 	// LocalModelsStateDir is the localmodels state directory holding library/models/*.json
 	// deploy records.
 	LocalModelsStateDir string
@@ -59,21 +76,24 @@ type metricsObservation struct {
 
 // Collector samples rootless host hardware and live local LLM inference metrics.
 type Collector struct {
-	snapshotLocalModels func() *wire.LocalModelsSnapshot
-	localModelsStateDir string
-	localModelsBaseDir  string
-	diskPath            string
-	tracker             *Tracker
-	now                 func() time.Time
-	httpClient          *http.Client
-	host                *hostSampler
-	sampleCacheTTL      time.Duration
+	snapshotLocalModels     func() *wire.LocalModelsSnapshot
+	scrapeEngineTelemetry   EngineTelemetryScraper
+	snapshotCompanionMemory func() CompanionMemorySample
+	localModelsStateDir     string
+	localModelsBaseDir      string
+	diskPath                string
+	tracker                 *Tracker
+	now                     func() time.Time
+	httpClient              *http.Client
+	host                    *hostSampler
+	sampleCacheTTL          time.Duration
 
 	mu               sync.Mutex
 	cachedSnapshot   *wire.SystemTelemetrySnapshot
 	cachedAt         time.Time
 	lastSampleAt     time.Time
 	prevMetrics      map[string]metricsObservation
+	omlxClients      map[string]*omlxClient
 	cachedModelBytes *uint64
 	cachedModelAt    time.Time
 }
@@ -106,16 +126,19 @@ func NewCollector(options Options) *Collector {
 		ttl = defaultSampleCacheTTL
 	}
 	return &Collector{
-		snapshotLocalModels: options.SnapshotLocalModels,
-		localModelsStateDir: strings.TrimSpace(options.LocalModelsStateDir),
-		localModelsBaseDir:  strings.TrimSpace(options.LocalModelsBaseDir),
-		diskPath:            strings.TrimSpace(options.DiskPath),
-		tracker:             tracker,
-		now:                 now,
-		httpClient:          client,
-		host:                newHostSampler(),
-		sampleCacheTTL:      ttl,
-		prevMetrics:         make(map[string]metricsObservation),
+		snapshotLocalModels:     options.SnapshotLocalModels,
+		scrapeEngineTelemetry:   options.ScrapeEngineTelemetry,
+		snapshotCompanionMemory: options.SnapshotCompanionMemory,
+		localModelsStateDir:     strings.TrimSpace(options.LocalModelsStateDir),
+		localModelsBaseDir:      strings.TrimSpace(options.LocalModelsBaseDir),
+		diskPath:                strings.TrimSpace(options.DiskPath),
+		tracker:                 tracker,
+		now:                     now,
+		httpClient:              client,
+		host:                    newHostSampler(),
+		sampleCacheTTL:          ttl,
+		prevMetrics:             make(map[string]metricsObservation),
+		omlxClients:             make(map[string]*omlxClient),
 	}
 }
 
@@ -153,8 +176,13 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	trackerSummary := c.tracker.Summary()
 	inf, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes := c.sampleInference(ctx, library, trackerSummary, now)
 
-	// Merge host & library facts cleanly.
-	hw := buildHardwareTelemetry(rawHost, library, modelCacheBytes, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, inf.DecodeTokS)
+	var companion CompanionMemorySample
+	if c.snapshotCompanionMemory != nil {
+		companion = c.snapshotCompanionMemory()
+	}
+
+	// Merge host, library, and reconciled companion memory facts cleanly.
+	hw := buildHardwareTelemetryWithCompanion(rawHost, library, modelCacheBytes, loadedWeightsBytes, loadedKVBytes, loadedComputeBytes, companion, inf.DecodeTokS)
 
 	// Fill theoretical decode ceiling and bandwidth efficiency when active weights + ceiling exist.
 	if hw.Bandwidth.TheoreticalGbS != nil && *hw.Bandwidth.TheoreticalGbS > 0 && loadedWeightsBytes > 0 {
@@ -192,6 +220,26 @@ func buildHardwareTelemetry(
 	library *wire.LocalModelsSnapshot,
 	modelCacheBytes *uint64,
 	loadedWeightsBytes, loadedKVBytes, loadedComputeBytes uint64,
+	liveDecodeTokS float64,
+) wire.SystemTelemetryHardware {
+	return buildHardwareTelemetryWithCompanion(
+		raw,
+		library,
+		modelCacheBytes,
+		loadedWeightsBytes,
+		loadedKVBytes,
+		loadedComputeBytes,
+		CompanionMemorySample{},
+		liveDecodeTokS,
+	)
+}
+
+func buildHardwareTelemetryWithCompanion(
+	raw rawHostSample,
+	library *wire.LocalModelsSnapshot,
+	modelCacheBytes *uint64,
+	loadedWeightsBytes, loadedKVBytes, loadedComputeBytes uint64,
+	companion CompanionMemorySample,
 	liveDecodeTokS float64,
 ) wire.SystemTelemetryHardware {
 	// Fall back to localmodels host facts when the platform probe omitted them.
@@ -252,15 +300,26 @@ func buildHardwareTelemetry(
 
 	if raw.Architecture == "discrete" && raw.VRAMTotalBytes != nil && *raw.VRAMTotalBytes > 0 {
 		mem.TotalBytes = *raw.VRAMTotalBytes
+		voiceVRAM := companion.VoiceVRAMBytes
 		// Guard against divergence when localmodels memory_bytes exceeds WDDM-reported VRAM.
-		if inferenceTotal > mem.TotalBytes {
-			overflow := inferenceTotal - mem.TotalBytes
-			if mem.ComputeBufferBytes >= overflow {
-				mem.ComputeBufferBytes -= overflow
+		totalAI := inferenceTotal + voiceVRAM
+		if totalAI > mem.TotalBytes {
+			overflow := totalAI - mem.TotalBytes
+			if voiceVRAM >= overflow {
+				voiceVRAM -= overflow
 				overflow = 0
 			} else {
-				overflow -= mem.ComputeBufferBytes
-				mem.ComputeBufferBytes = 0
+				overflow -= voiceVRAM
+				voiceVRAM = 0
+			}
+			if overflow > 0 {
+				if mem.ComputeBufferBytes >= overflow {
+					mem.ComputeBufferBytes -= overflow
+					overflow = 0
+				} else {
+					overflow -= mem.ComputeBufferBytes
+					mem.ComputeBufferBytes = 0
+				}
 			}
 			if overflow > 0 {
 				if mem.KvCacheBytes >= overflow {
@@ -279,19 +338,24 @@ func buildHardwareTelemetry(
 				}
 			}
 			inferenceTotal = mem.ModelWeightsBytes + mem.KvCacheBytes + mem.ComputeBufferBytes
+			totalAI = inferenceTotal + voiceVRAM
+		}
+		if voiceVRAM > 0 {
+			v := voiceVRAM
+			mem.VoiceBytes = &v
 		}
 		var vramUsed uint64
 		if raw.VRAMUsedBytes != nil {
 			vramUsed = min(*raw.VRAMUsedBytes, mem.TotalBytes)
 		} else {
-			vramUsed = min(inferenceTotal, mem.TotalBytes)
+			vramUsed = min(totalAI, mem.TotalBytes)
 		}
-		if inferenceTotal > vramUsed {
-			vramUsed = min(inferenceTotal, mem.TotalBytes)
+		if totalAI > vramUsed {
+			vramUsed = min(totalAI, mem.TotalBytes)
 		}
 		mem.UsedBytes = vramUsed
-		if vramUsed > inferenceTotal {
-			mem.ActiveAppsBytes = vramUsed - inferenceTotal
+		if vramUsed > totalAI {
+			mem.ActiveAppsBytes = vramUsed - totalAI
 		} else {
 			mem.ActiveAppsBytes = 0
 		}
@@ -301,24 +365,99 @@ func buildHardwareTelemetry(
 	} else {
 		mem.TotalBytes = systemTotal
 		compressed := min(raw.CompressedBytes, systemTotal)
-		// Subtract GPU-pinned inference memory from raw OS wired/active pages to prevent double counting.
-		remainingInference := inferenceTotal
+		pinned := companion.PinnedRetrievalBytes
+		multimodal := companion.MultimodalBytes
+		voice := companion.VoiceVRAMBytes + companion.VoiceRAMBytes
+
+		// Guard against companion + inference exceeding physical RAM.
+		aiTotal := inferenceTotal + pinned + multimodal + voice
+		if aiTotal > mem.TotalBytes {
+			overflow := aiTotal - mem.TotalBytes
+			if voice >= overflow {
+				voice -= overflow
+				overflow = 0
+			} else {
+				overflow -= voice
+				voice = 0
+			}
+			if overflow > 0 {
+				if multimodal >= overflow {
+					multimodal -= overflow
+					overflow = 0
+				} else {
+					overflow -= multimodal
+					multimodal = 0
+				}
+			}
+			if overflow > 0 {
+				if pinned >= overflow {
+					pinned -= overflow
+					overflow = 0
+				} else {
+					overflow -= pinned
+					pinned = 0
+				}
+			}
+			if overflow > 0 {
+				if mem.ComputeBufferBytes >= overflow {
+					mem.ComputeBufferBytes -= overflow
+					overflow = 0
+				} else {
+					overflow -= mem.ComputeBufferBytes
+					mem.ComputeBufferBytes = 0
+				}
+			}
+			if overflow > 0 {
+				if mem.KvCacheBytes >= overflow {
+					mem.KvCacheBytes -= overflow
+					overflow = 0
+				} else {
+					overflow -= mem.KvCacheBytes
+					mem.KvCacheBytes = 0
+				}
+			}
+			if overflow > 0 {
+				if mem.ModelWeightsBytes >= overflow {
+					mem.ModelWeightsBytes -= overflow
+				} else {
+					mem.ModelWeightsBytes = 0
+				}
+			}
+			inferenceTotal = mem.ModelWeightsBytes + mem.KvCacheBytes + mem.ComputeBufferBytes
+			aiTotal = inferenceTotal + pinned + multimodal + voice
+		}
+
+		if pinned > 0 {
+			v := pinned
+			mem.PinnedRetrievalBytes = &v
+		}
+		if multimodal > 0 {
+			v := multimodal
+			mem.MultimodalBytes = &v
+		}
+		if voice > 0 {
+			v := voice
+			mem.VoiceBytes = &v
+		}
+
+		// Subtract GPU-pinned LLM + companion AI memory from raw OS wired/active pages to prevent double counting.
+		remainingAI := aiTotal
 		wired := raw.OSWiredBytes
-		if wired >= remainingInference {
-			wired -= remainingInference
-			remainingInference = 0
+		if wired >= remainingAI {
+			wired -= remainingAI
+			remainingAI = 0
 		} else {
-			remainingInference -= wired
+			remainingAI -= wired
 			wired = 0
 		}
 		apps := raw.ActiveAppsBytes
-		if apps >= remainingInference {
-			apps -= remainingInference
+		if apps >= remainingAI {
+			apps -= remainingAI
 		} else {
 			apps = 0
 		}
 		mem.ActiveAppsBytes = apps
-		sumUsed := mem.ModelWeightsBytes + mem.KvCacheBytes + mem.ComputeBufferBytes + wired + mem.ActiveAppsBytes + compressed
+		sumUsed := aiTotal + wired + mem.ActiveAppsBytes + compressed
 		if sumUsed > mem.TotalBytes {
 			// Cap active apps first so bar segments never overflow total RAM.
 			overflow := sumUsed - mem.TotalBytes
@@ -330,10 +469,16 @@ func buildHardwareTelemetry(
 				if wired >= overflow {
 					wired -= overflow
 				} else {
+					overflow -= wired
 					wired = 0
+					if compressed >= overflow {
+						compressed -= overflow
+					} else {
+						compressed = 0
+					}
 				}
 			}
-			sumUsed = min(mem.ModelWeightsBytes+mem.KvCacheBytes+mem.ComputeBufferBytes+wired+mem.ActiveAppsBytes+compressed, mem.TotalBytes)
+			sumUsed = min(aiTotal+wired+mem.ActiveAppsBytes+compressed, mem.TotalBytes)
 		}
 		if raw.Architecture == "uma" || raw.Platform != "windows" {
 			mem.OsWiredBytes = &wired
@@ -425,6 +570,28 @@ func (c *Collector) sampleInference(
 	var totalPromptTokens, totalCachedTokens uint64
 	var kvUsedTokens, kvCapTokens uint64
 	var serverProcessing uint64
+	var totalRequestsDeferred uint64
+	var hasRequestsDeferred bool
+	var maxKVCacheRatio float64
+	var hasKVCacheRatio bool
+	var bestOMLXCacheEfficiency float64
+	var hasOMLXCacheEfficiency bool
+
+	var engineSnap *engineTelemetrySnapshot
+	hasLoadedOMLX := false
+	for _, model := range library.Models {
+		if model.State == "loaded" && normalizeModelEngine(model.Engine) == "omlx" {
+			hasLoadedOMLX = true
+			break
+		}
+	}
+	if hasLoadedOMLX && c.scrapeEngineTelemetry != nil {
+		scrapeCtx, cancel := context.WithTimeout(ctx, omlxScrapeTimeout)
+		if snap, err := c.scrapeEngineTelemetry(scrapeCtx); err == nil {
+			engineSnap = &snap
+		}
+		cancel()
+	}
 
 	for _, model := range library.Models {
 		if model.State != "loaded" {
@@ -439,16 +606,75 @@ func (c *Collector) sampleInference(
 		var modelActiveSlots uint64
 		var modelPrefill, modelDecode float64
 		var modelProcessing uint64
+		var llamaCounters LlamaCounters
+		var hasLlamaCounters bool
 
-		if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
+		// Inspect local GGUF header or MLX config.json in O(1) bounded memory.
+		var headerGeom modelHeaderGeometry
+		var hasHeaderGeom bool
+		if model.Storage != nil {
+			for _, candidate := range []string{model.Storage.PrimaryPath, model.Storage.Dir} {
+				if candidate != "" {
+					if g, ok := inspectModelHeader(candidate); ok {
+						headerGeom = g
+						hasHeaderGeom = true
+						break
+					}
+				}
+			}
+		}
+
+		// Track oMLX deep telemetry for this model when running on oMLX.
+		var omlxDeep *omlxModelSample
+
+		if engine == "omlx" {
+			omlxDeep = c.sampleOMLXModelTelemetry(ctx, model, engineSnap)
+			if omlxDeep != nil {
+				if omlxDeep.ActiveSlots > 0 {
+					modelActiveSlots = min(omlxDeep.ActiveSlots, configuredSlots)
+				}
+				if omlxDeep.ActiveRequests > 0 {
+					modelProcessing = omlxDeep.ActiveRequests
+				}
+				if omlxDeep.AvgPrefillTPS > 0 && (omlxDeep.PrefillingRequests > 0 || omlxDeep.ActiveRequests > 0) {
+					modelPrefill = omlxDeep.AvgPrefillTPS
+				}
+				if omlxDeep.AvgGenerationTPS > 0 && (omlxDeep.GeneratingRequests > 0 || omlxDeep.ActiveRequests > 0) {
+					modelDecode = omlxDeep.AvgGenerationTPS
+				}
+				if omlxDeep.WaitingRequests > 0 {
+					totalRequestsDeferred += omlxDeep.WaitingRequests
+					hasRequestsDeferred = true
+				}
+				if omlxDeep.HasCacheEfficiency {
+					if !hasOMLXCacheEfficiency || omlxDeep.CacheEfficiency > bestOMLXCacheEfficiency {
+						bestOMLXCacheEfficiency = omlxDeep.CacheEfficiency
+						hasOMLXCacheEfficiency = true
+					}
+				}
+			}
+		} else if model.Endpoint != nil && strings.TrimSpace(model.Endpoint.BaseURL) != "" {
 			if baseURL, ok := loopbackRootURL(model.Endpoint.BaseURL); ok {
-				apiKey := lookupLoopbackAPIKey(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
+				apiKey := c.loopbackAPIKey(model)
 				if counters, ok := c.fetchLlamaMetrics(ctx, baseURL, apiKey); ok {
+					llamaCounters = counters
+					hasLlamaCounters = true
 					preRate, decRate, deltaTokens := c.diffMetrics(model.ID, counters, now)
 					modelPrefill, modelDecode = preRate, decRate
 					externalTokensDelta += deltaTokens
 					if counters.Processing > 0 {
 						modelProcessing = uint64(counters.Processing)
+					}
+					if counters.HasRequestsDeferred {
+						deferred := uint64(math.Round(counters.RequestsDeferred))
+						totalRequestsDeferred += deferred
+						hasRequestsDeferred = true
+					}
+					if counters.HasKVCacheRatio {
+						if !hasKVCacheRatio || counters.KVCacheUsageRatio > maxKVCacheRatio {
+							maxKVCacheRatio = counters.KVCacheUsageRatio
+							hasKVCacheRatio = true
+						}
 					}
 				}
 				if polledSlots, ok := c.fetchLlamaSlots(ctx, baseURL, apiKey, model.ID); ok && len(polledSlots) > 0 {
@@ -497,20 +723,31 @@ func (c *Collector) sampleInference(
 			}
 		}
 
-		// Split loaded model footprint into weights, KV cache, and compute buffers.
-		totalMem := model.MemoryBytes
-		modelKV := uint64(float64(totalMem) * 0.12)
-		modelCompute := uint64(float64(totalMem) * 0.06)
-		modelWeights := totalMem - modelKV - modelCompute
+		// Compute model weights, KV cache, and compute buffers from live metrics & geometry.
+		kvQuant := ""
+		if model.EffectivePosture != nil && model.EffectivePosture.KvCacheQuant != "" {
+			kvQuant = model.EffectivePosture.KvCacheQuant
+		}
+		modelWeights, modelKV, modelCompute := estimateLoadedModelMemorySplit(
+			model.MemoryBytes,
+			model.ContextTokens,
+			configuredSlots,
+			kvQuant,
+			headerGeom,
+			hasHeaderGeom,
+			llamaCounters,
+			hasLlamaCounters,
+			omlxDeep,
+		)
 		weightsBytes += modelWeights
 		kvBytes += modelKV
 		computeBytes += modelCompute
 
 		status := "idle"
 		switch {
-		case modelDecode > 0.1:
+		case modelDecode > 0.1 || (omlxDeep != nil && omlxDeep.GeneratingRequests > 0):
 			status = "decoding"
-		case modelPrefill > 0.1:
+		case modelPrefill > 0.1 || (omlxDeep != nil && omlxDeep.PrefillingRequests > 0):
 			status = "prefilling"
 		case modelActiveSlots > 0 || modelProcessing > 0:
 			status = "serving"
@@ -527,7 +764,7 @@ func (c *Collector) sampleInference(
 		}
 
 		kvCopy := modelKV
-		inf.LoadedModels = append(inf.LoadedModels, wire.SystemTelemetryLoadedModel{
+		loadedModel := wire.SystemTelemetryLoadedModel{
 			ID:                    model.ID,
 			Name:                  model.Name,
 			Engine:                engine,
@@ -542,7 +779,25 @@ func (c *Collector) sampleInference(
 			Status:                status,
 			WarmDecodeTokS:        cloneFloatPtr(model.TokensPerSecond),
 			WarmPrefillTokS:       cloneFloatPtr(model.PromptTokensPerSecond),
-		})
+		}
+		if hasHeaderGeom && headerGeom.ContextLength > 0 {
+			trained := headerGeom.ContextLength
+			loadedModel.TrainedContextTokens = &trained
+		}
+		if hasLlamaCounters {
+			if llamaCounters.HasKVCacheRatio {
+				r := round3(llamaCounters.KVCacheUsageRatio)
+				loadedModel.KvCacheUsageRatio = &r
+			}
+			if llamaCounters.HasRequestsDeferred {
+				d := uint64(math.Round(llamaCounters.RequestsDeferred))
+				loadedModel.RequestsDeferred = &d
+			}
+		}
+		if omlxDeep != nil {
+			applyOMLXSampleToLoadedModel(&loadedModel, omlxDeep)
+		}
+		inf.LoadedModels = append(inf.LoadedModels, loadedModel)
 		if len(inf.LoadedModels) >= 32 {
 			break
 		}
@@ -562,14 +817,34 @@ func (c *Collector) sampleInference(
 	if inf.ActiveRequestsCount > inf.TotalSlots && inf.TotalSlots > 0 {
 		inf.QueuedRequestsCount = inf.ActiveRequestsCount - inf.TotalSlots
 	}
+	if hasRequestsDeferred {
+		d := totalRequestsDeferred
+		inf.RequestsDeferred = &d
+		if d > inf.QueuedRequestsCount {
+			inf.QueuedRequestsCount = d
+		}
+	}
+	if hasKVCacheRatio {
+		r := round3(maxKVCacheRatio)
+		inf.KvCacheUsageRatio = &r
+	}
 	inf.KvCacheTokensUsed = kvUsedTokens
 	inf.KvCacheTokensCapacity = kvCapTokens
-	if kvCapTokens > 0 {
+	if kvCapTokens > 0 && kvUsedTokens > 0 {
+		pct := round1(clampFloat((float64(kvUsedTokens)/float64(kvCapTokens))*100, 0, 100))
+		inf.KvCacheUsedPct = &pct
+	} else if hasKVCacheRatio {
+		pct := round1(clampFloat(maxKVCacheRatio*100, 0, 100))
+		inf.KvCacheUsedPct = &pct
+	} else if kvCapTokens > 0 {
 		pct := round1(clampFloat((float64(kvUsedTokens)/float64(kvCapTokens))*100, 0, 100))
 		inf.KvCacheUsedPct = &pct
 	}
 	if totalPromptTokens > 0 {
 		hit := round1(clampFloat((float64(totalCachedTokens)/float64(totalPromptTokens))*100, 0, 100))
+		inf.PrefixCacheHitRatePct = &hit
+	} else if hasOMLXCacheEfficiency {
+		hit := round1(clampFloat(bestOMLXCacheEfficiency*100, 0, 100))
 		inf.PrefixCacheHitRatePct = &hit
 	} else {
 		// Fall back to recent tracked requests if slots have no active prompt counters.
@@ -746,11 +1021,20 @@ func normalizeModelEngine(engine string) string {
 		return "polystrata"
 	case "strata":
 		return "strata"
+	case "omlx":
+		return "omlx"
 	case "mlx":
 		return "mlx"
 	default:
 		return "other"
 	}
+}
+
+func (c *Collector) loopbackAPIKey(model wire.LocalModel) string {
+	if model.Endpoint == nil {
+		return ""
+	}
+	return lookupLoopbackAPIKey(c.localModelsStateDir, model.ID, model.Endpoint.BaseURL)
 }
 
 func lookupLoopbackAPIKey(stateDir, modelID, baseURL string) string {

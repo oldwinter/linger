@@ -149,4 +149,103 @@ describe("createHybridRouterApp HTTP security and validation", () => {
     });
     expect(badId.status).toBe(400);
   });
+
+  it("serves GET /companion-health with wired seams, computer_id filter, and graceful unavailable fallback", async () => {
+    const ledger = createSavingsLedger({ logger: silentLogger() });
+    const runtimeBridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+    });
+
+    // 1. Without companion seams wired -> graceful available:false response.
+    const unconfiguredApp = createHybridRouterApp({ ledger, runtimeBridge });
+    const fallbackRes = await unconfiguredApp.request(
+      "/internal/v1/hybrid-router/companion-health",
+    );
+    expect(fallbackRes.status).toBe(200);
+    const fallbackBody = (await fallbackRes.json()) as {
+      retrieval: { available: boolean };
+      decision: { available: boolean };
+      model_queue: { available: boolean };
+    };
+    expect(fallbackBody.retrieval.available).toBe(false);
+    expect(fallbackBody.decision.available).toBe(false);
+    expect(fallbackBody.model_queue.available).toBe(false);
+
+    // 2. With companion seams wired -> forwards computer_id filter and returns live stats.
+    let seenComputerId: string | undefined;
+    const wiredApp = createHybridRouterApp({
+      ledger,
+      runtimeBridge,
+      getMemoryCompanionHealth: () => ({
+        retrieval: {
+          available: true,
+          enabled: true,
+          embedding_enabled: true,
+          rerank_enabled: true,
+          embedding_model: "qwen3-embedding",
+          rerank_model: "qwen3-reranker",
+          circuit_open: false,
+          consecutive_failures: 0,
+          in_flight: 1,
+        },
+        decision: {
+          available: true,
+          enabled: true,
+          model: "clef-flash-4bit",
+          circuit_open: true,
+          consecutive_failures: 3,
+          in_flight: 0,
+        },
+      }),
+      getModelQueueHealth: (computerId?: string) => {
+        seenComputerId = computerId;
+        return {
+          available: true,
+          total_active_leases: 2,
+          total_waiting: 1,
+          lanes: [
+            {
+              computer_id: computerId ?? "comp-1",
+              runtime_type: "pi",
+              model: "qwen3-14b",
+              active_leases: 2,
+              suspended_leases: 0,
+              queue_depth: 1,
+              concurrency_limit: 4,
+              concurrency_max: 6,
+              probing: false,
+              probing_concurrency: null,
+              overload_cooldown_active: true,
+              cooldown_remaining_ms: 12000,
+              quiet_window_active: false,
+              quiet_window_remaining_ms: 0,
+            },
+          ],
+        };
+      },
+    });
+
+    const liveRes = await wiredApp.request(
+      "/internal/v1/hybrid-router/companion-health?computer_id=comp-mac-1",
+    );
+    expect(liveRes.status).toBe(200);
+    expect(seenComputerId).toBe("comp-mac-1");
+    const liveBody = (await liveRes.json()) as {
+      retrieval: { available: boolean; in_flight: number };
+      decision: { circuit_open: boolean; consecutive_failures: number };
+      model_queue: {
+        total_active_leases: number;
+        total_waiting: number;
+        lanes: unknown[];
+      };
+    };
+    expect(liveBody.retrieval.available).toBe(true);
+    expect(liveBody.retrieval.in_flight).toBe(1);
+    expect(liveBody.decision.circuit_open).toBe(true);
+    expect(liveBody.decision.consecutive_failures).toBe(3);
+    expect(liveBody.model_queue.total_active_leases).toBe(2);
+    expect(liveBody.model_queue.total_waiting).toBe(1);
+    expect(liveBody.model_queue.lanes).toHaveLength(1);
+  });
 });

@@ -106,9 +106,12 @@
   --color-bluebell-700: var(--town-bluebell-700);
   --color-fawn-500: #b07f77;
   --color-fawn-700: var(--town-fawn-700);
+  --color-telemetry-pinned: var(--telemetry-pinned);
   --color-telemetry-weights: var(--telemetry-weights);
   --color-telemetry-kv: var(--telemetry-kv);
   --color-telemetry-compute: var(--telemetry-compute);
+  --color-telemetry-multimodal: var(--telemetry-multimodal);
+  --color-telemetry-voice: var(--telemetry-voice);
   --color-telemetry-wired: var(--telemetry-wired);
   --color-telemetry-apps: var(--telemetry-apps);
   --color-telemetry-compressed: var(--telemetry-compressed);

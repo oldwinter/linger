@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,12 @@ type OMLXStatsSnapshot struct {
 	CustomKernelsAvailable int       `json:"custom_kernels_available,omitempty"`
 	CustomKernelsTotal     int       `json:"custom_kernels_total,omitempty"`
 	ANEPrefillAvailable    *bool     `json:"ane_prefill_available,omitempty"`
+	HotCacheUsedBytes      uint64    `json:"hot_cache_used_bytes,omitempty"`
+	HotCacheMaxBytes       uint64    `json:"hot_cache_max_bytes,omitempty"`
+	PagedSSDCacheUsedBytes uint64    `json:"paged_ssd_cache_used_bytes,omitempty"`
+	PagedSSDCacheMaxBytes  uint64    `json:"paged_ssd_cache_max_bytes,omitempty"`
+	MemoryGuardMode        string    `json:"memory_guard_mode,omitempty"`
+	MemoryGuardGB          int       `json:"memory_guard_gb,omitempty"`
 	Version                string    `json:"version,omitempty"`
 	ObservedAt             time.Time `json:"observed_at"`
 }
@@ -316,6 +323,24 @@ func mergeOMLXStatusIntoStats(dst *OMLXStatsSnapshot, statusSnap OMLXStatsSnapsh
 	if dst.AvgGenerationTPS == 0 && statusSnap.AvgGenerationTPS > 0 {
 		dst.AvgGenerationTPS = statusSnap.AvgGenerationTPS
 	}
+	if dst.HotCacheUsedBytes == 0 && statusSnap.HotCacheUsedBytes > 0 {
+		dst.HotCacheUsedBytes = statusSnap.HotCacheUsedBytes
+	}
+	if dst.HotCacheMaxBytes == 0 && statusSnap.HotCacheMaxBytes > 0 {
+		dst.HotCacheMaxBytes = statusSnap.HotCacheMaxBytes
+	}
+	if dst.PagedSSDCacheUsedBytes == 0 && statusSnap.PagedSSDCacheUsedBytes > 0 {
+		dst.PagedSSDCacheUsedBytes = statusSnap.PagedSSDCacheUsedBytes
+	}
+	if dst.PagedSSDCacheMaxBytes == 0 && statusSnap.PagedSSDCacheMaxBytes > 0 {
+		dst.PagedSSDCacheMaxBytes = statusSnap.PagedSSDCacheMaxBytes
+	}
+	if dst.MemoryGuardMode == "" && statusSnap.MemoryGuardMode != "" {
+		dst.MemoryGuardMode = statusSnap.MemoryGuardMode
+	}
+	if dst.MemoryGuardGB == 0 && statusSnap.MemoryGuardGB > 0 {
+		dst.MemoryGuardGB = statusSnap.MemoryGuardGB
+	}
 }
 
 // FetchActivity retrieves and sanitizes GET /admin/api/activity from oMLX.
@@ -457,6 +482,29 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 		ANEPrefill *struct {
 			PatchAvailable *bool `json:"patch_available"`
 		} `json:"ane_prefill"`
+		HotCacheUsedBytes      json.RawMessage `json:"hot_cache_used_bytes"`
+		HotCacheUsed           json.RawMessage `json:"hot_cache_used"`
+		HotCacheSize           json.RawMessage `json:"hot_cache_size"`
+		HotCacheMaxBytes       json.RawMessage `json:"hot_cache_max_bytes"`
+		HotCacheMaxSize        json.RawMessage `json:"hot_cache_max_size"`
+		PagedSSDCacheUsedBytes json.RawMessage `json:"paged_ssd_cache_used_bytes"`
+		PagedSSDCacheUsed      json.RawMessage `json:"paged_ssd_cache_used"`
+		SSDCacheUsedBytes      json.RawMessage `json:"ssd_cache_used_bytes"`
+		PagedSSDCacheMaxBytes  json.RawMessage `json:"paged_ssd_cache_max_bytes"`
+		PagedSSDCacheMaxSize   json.RawMessage `json:"paged_ssd_cache_max_size"`
+		SSDCacheMaxBytes       json.RawMessage `json:"ssd_cache_max_bytes"`
+		MemoryGuardMode        string          `json:"memory_guard_mode"`
+		MemoryGuardGB          *int            `json:"memory_guard_gb"`
+		Cache                  *struct {
+			HotUsedBytes      json.RawMessage `json:"hot_used_bytes"`
+			HotMaxBytes       json.RawMessage `json:"hot_max_bytes"`
+			HotCacheUsedBytes json.RawMessage `json:"hot_cache_used_bytes"`
+			HotCacheMaxSize   json.RawMessage `json:"hot_cache_max_size"`
+			SSDUsedBytes      json.RawMessage `json:"ssd_used_bytes"`
+			SSDMaxBytes       json.RawMessage `json:"ssd_max_bytes"`
+			PagedSSDUsedBytes json.RawMessage `json:"paged_ssd_cache_used_bytes"`
+			PagedSSDMaxSize   json.RawMessage `json:"paged_ssd_cache_max_size"`
+		} `json:"cache"`
 	}
 	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
@@ -525,7 +573,99 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 		v := *raw.ANEPrefill.PatchAvailable
 		snap.ANEPrefillAvailable = &v
 	}
+	snap.HotCacheUsedBytes = firstOMLXByteSize(raw.HotCacheUsedBytes, raw.HotCacheUsed, raw.HotCacheSize)
+	snap.HotCacheMaxBytes = firstOMLXByteSize(raw.HotCacheMaxBytes, raw.HotCacheMaxSize)
+	snap.PagedSSDCacheUsedBytes = firstOMLXByteSize(raw.PagedSSDCacheUsedBytes, raw.PagedSSDCacheUsed, raw.SSDCacheUsedBytes)
+	snap.PagedSSDCacheMaxBytes = firstOMLXByteSize(raw.PagedSSDCacheMaxBytes, raw.PagedSSDCacheMaxSize, raw.SSDCacheMaxBytes)
+	if raw.Cache != nil {
+		if snap.HotCacheUsedBytes == 0 {
+			snap.HotCacheUsedBytes = firstOMLXByteSize(raw.Cache.HotCacheUsedBytes, raw.Cache.HotUsedBytes)
+		}
+		if snap.HotCacheMaxBytes == 0 {
+			snap.HotCacheMaxBytes = firstOMLXByteSize(raw.Cache.HotMaxBytes, raw.Cache.HotCacheMaxSize)
+		}
+		if snap.PagedSSDCacheUsedBytes == 0 {
+			snap.PagedSSDCacheUsedBytes = firstOMLXByteSize(raw.Cache.PagedSSDUsedBytes, raw.Cache.SSDUsedBytes)
+		}
+		if snap.PagedSSDCacheMaxBytes == 0 {
+			snap.PagedSSDCacheMaxBytes = firstOMLXByteSize(raw.Cache.SSDMaxBytes, raw.Cache.PagedSSDMaxSize)
+		}
+	}
+	if mode := strings.ToLower(strings.TrimSpace(raw.MemoryGuardMode)); mode != "" {
+		snap.MemoryGuardMode = clip(mode, 32)
+	}
+	if raw.MemoryGuardGB != nil && *raw.MemoryGuardGB > 0 {
+		snap.MemoryGuardGB = *raw.MemoryGuardGB
+	}
 	return snap, nil
+}
+
+// ParseByteSizeString parses compact human byte strings such as "1GB", "512MB",
+// "32GiB", or raw decimal byte strings into unsigned byte counts.
+func ParseByteSizeString(raw string) uint64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return n
+	}
+	upper := strings.ToUpper(s)
+	suffixes := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"TIB", float64(uint64(1) << 40)},
+		{"TB", float64(uint64(1) << 40)},
+		{"GIB", float64(uint64(1) << 30)},
+		{"GB", float64(uint64(1) << 30)},
+		{"MIB", float64(uint64(1) << 20)},
+		{"MB", float64(uint64(1) << 20)},
+		{"KIB", float64(uint64(1) << 10)},
+		{"KB", float64(uint64(1) << 10)},
+		{"B", 1},
+	}
+	for _, item := range suffixes {
+		if strings.HasSuffix(upper, item.suffix) {
+			numPart := strings.TrimSpace(upper[:len(upper)-len(item.suffix)])
+			v, err := strconv.ParseFloat(numPart, 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return 0
+			}
+			scaled := v * item.mult
+			if scaled >= float64(math.MaxUint64) {
+				return math.MaxUint64
+			}
+			return uint64(math.Round(scaled))
+		}
+	}
+	return 0
+}
+
+func firstOMLXByteSize(candidates ...json.RawMessage) uint64 {
+	for _, raw := range candidates {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || string(trimmed) == "null" {
+			continue
+		}
+		var num float64
+		if err := json.Unmarshal(trimmed, &num); err == nil {
+			if !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 {
+				if num >= float64(math.MaxUint64) {
+					return math.MaxUint64
+				}
+				return uint64(num)
+			}
+			continue
+		}
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err == nil {
+			if parsed := ParseByteSizeString(str); parsed > 0 {
+				return parsed
+			}
+		}
+	}
+	return 0
 }
 
 type omlxActivityInFlightItem struct {

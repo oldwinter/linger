@@ -50,16 +50,24 @@ function buildMemorySegments(
   kvNote: string,
   t: Translate,
 ): MemorySegment[] {
+  const pinnedBytes = memory.pinned_retrieval_bytes ?? 0;
+  const multimodalBytes = memory.multimodal_bytes ?? 0;
+  const voiceBytes = memory.voice_bytes ?? 0;
+
   if (mode === "discrete") {
     const modelTotal =
       memory.model_weights_bytes +
       memory.kv_cache_bytes +
       memory.compute_buffer_bytes;
-    const otherGpu = Math.max(0, primaryUsed - modelTotal);
-    const allocated = Math.min(primaryTotal, modelTotal + otherGpu);
+    const companionVram = multimodalBytes + voiceBytes;
+    const otherGpu = Math.max(0, primaryUsed - modelTotal - companionVram);
+    const allocated = Math.min(
+      primaryTotal,
+      modelTotal + companionVram + otherGpu,
+    );
     const freeVram = Math.max(0, primaryTotal - allocated);
 
-    return [
+    const segments: MemorySegment[] = [
       {
         id: "weights",
         label: t(m.segmentWeights),
@@ -81,6 +89,26 @@ function buildMemorySegments(
         colorVar: "var(--telemetry-compute)",
         note: t(m.segmentComputeNote),
       },
+    ];
+    if (multimodalBytes > 0) {
+      segments.push({
+        id: "multimodal",
+        label: t(m.segmentMultimodal),
+        bytes: multimodalBytes,
+        colorVar: "var(--telemetry-multimodal)",
+        note: t(m.segmentMultimodalNote),
+      });
+    }
+    if (voiceBytes > 0) {
+      segments.push({
+        id: "voice",
+        label: t(m.segmentVoice),
+        bytes: voiceBytes,
+        colorVar: "var(--telemetry-voice)",
+        note: t(m.segmentVoiceNote),
+      });
+    }
+    segments.push(
       {
         id: "other-gpu",
         label: t(m.segmentOtherGpu),
@@ -96,10 +124,21 @@ function buildMemorySegments(
         note: t(m.segmentFreeVramNote),
         hatch: "free",
       },
-    ];
+    );
+    return segments;
   }
 
-  const segments: MemorySegment[] = [
+  const segments: MemorySegment[] = [];
+  if (pinnedBytes > 0) {
+    segments.push({
+      id: "pinned",
+      label: t(m.segmentPinned),
+      bytes: pinnedBytes,
+      colorVar: "var(--telemetry-pinned)",
+      note: t(m.segmentPinnedNote),
+    });
+  }
+  segments.push(
     {
       id: "weights",
       label: t(m.segmentWeights),
@@ -121,7 +160,25 @@ function buildMemorySegments(
       colorVar: "var(--telemetry-compute)",
       note: t(m.segmentComputeNote),
     },
-  ];
+  );
+  if (multimodalBytes > 0) {
+    segments.push({
+      id: "multimodal",
+      label: t(m.segmentMultimodal),
+      bytes: multimodalBytes,
+      colorVar: "var(--telemetry-multimodal)",
+      note: t(m.segmentMultimodalNote),
+    });
+  }
+  if (voiceBytes > 0) {
+    segments.push({
+      id: "voice",
+      label: t(m.segmentVoice),
+      bytes: voiceBytes,
+      colorVar: "var(--telemetry-voice)",
+      note: t(m.segmentVoiceNote),
+    });
+  }
   if (mode === "uma" || (memory.os_wired_bytes ?? 0) > 0) {
     segments.push({
       id: "wired",
@@ -190,14 +247,25 @@ export function MemoryPoolPanel({
       )
     : memory.used_bytes;
 
+  const liveKvRatioPct =
+    inference.kv_cache_usage_ratio != null &&
+    Number.isFinite(inference.kv_cache_usage_ratio)
+      ? Math.round(clampPct(inference.kv_cache_usage_ratio * 100))
+      : null;
+
+  const kvPctForNote = inference.kv_cache_used_pct ?? liveKvRatioPct;
+
   const kvNote =
-    inference.kv_cache_tokens_capacity > 0 &&
-    inference.kv_cache_used_pct != null
+    inference.kv_cache_tokens_capacity > 0 && kvPctForNote != null
       ? t(m.segmentKvNote, {
           capacity: formatTokenCapacity(inference.kv_cache_tokens_capacity),
-          pct: formatInteger(inference.kv_cache_used_pct, language),
+          pct: formatInteger(kvPctForNote, language),
         })
-      : t(m.segmentKvNoteSimple);
+      : liveKvRatioPct != null
+        ? t(m.segmentKvRatioOnlyNote, {
+            pct: formatInteger(liveKvRatioPct, language),
+          })
+        : t(m.segmentKvNoteSimple);
 
   const segments = buildMemorySegments(
     memory,
@@ -277,6 +345,16 @@ export function MemoryPoolPanel({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {liveKvRatioPct != null ? (
+            <span
+              className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-foreground"
+              data-kv-usage-ratio=""
+            >
+              {t(m.kvLiveRatioBadge, {
+                pct: formatInteger(liveKvRatioPct, language),
+              })}
+            </span>
+          ) : null}
           {pressureLabel ? (
             <StatusPill tone={pressureTone(memory.memory_pressure)}>
               {t(m.pressureLabel, { level: pressureLabel })}

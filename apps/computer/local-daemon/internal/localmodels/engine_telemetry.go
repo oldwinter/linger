@@ -98,15 +98,18 @@ type EngineOMLXRuntimeStatus struct {
 // EngineOMLXModelTelemetry holds sanitized oMLX runtime counters for one
 // loaded model scraped over loopback without spawning Python.
 type EngineOMLXModelTelemetry struct {
-	ServedModel      string                `json:"served_model,omitempty"`
-	MemoryBytes      uint64                `json:"memory_bytes,omitempty"`
-	ContextTokens    uint64                `json:"context_tokens,omitempty"`
-	Quantization     string                `json:"quantization,omitempty"`
-	CacheEfficiency  *float64              `json:"cache_efficiency,omitempty"`
-	AvgPrefillTPS    *float64              `json:"avg_prefill_tps,omitempty"`
-	AvgGenerationTPS *float64              `json:"avg_generation_tps,omitempty"`
-	Stats            *OMLXStatsSnapshot    `json:"stats,omitempty"`
-	Activity         *OMLXActivitySnapshot `json:"activity,omitempty"`
+	ServedModel            string                `json:"served_model,omitempty"`
+	MemoryBytes            uint64                `json:"memory_bytes,omitempty"`
+	ActualSizeBytes        uint64                `json:"actual_size_bytes,omitempty"`
+	ResidentEstimatedBytes uint64                `json:"resident_estimated_bytes,omitempty"`
+	DiskSizeBytes          uint64                `json:"disk_size_bytes,omitempty"`
+	ContextTokens          uint64                `json:"context_tokens,omitempty"`
+	Quantization           string                `json:"quantization,omitempty"`
+	CacheEfficiency        *float64              `json:"cache_efficiency,omitempty"`
+	AvgPrefillTPS          *float64              `json:"avg_prefill_tps,omitempty"`
+	AvgGenerationTPS       *float64              `json:"avg_generation_tps,omitempty"`
+	Stats                  *OMLXStatsSnapshot    `json:"stats,omitempty"`
+	Activity               *OMLXActivitySnapshot `json:"activity,omitempty"`
 }
 
 // EngineModelTelemetry is one loaded model's loopback scrape.
@@ -501,6 +504,9 @@ func probeOMLXEndpointTelemetry(
 		ctxTokens := entry.effectiveContextTokens()
 		metricsSnap := combineOMLXMetricsSnapshot(metricsPiece.metrics, slotsPiece.omlxActivity)
 		omlxMeta := buildOMLXModelTelemetry(served, memBytes, ctxTokens, entry.Quantization, metricsPiece.omlxStats, slotsPiece.omlxActivity)
+		omlxMeta.ActualSizeBytes = entry.ActualSize
+		omlxMeta.ResidentEstimatedBytes = entry.ResidentEstimatedSize
+		omlxMeta.DiskSizeBytes = entry.DiskSize
 
 		models = append(models, EngineModelTelemetry{
 			ID:               wireID,

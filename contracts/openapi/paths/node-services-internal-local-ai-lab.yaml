@@ -154,3 +154,25 @@ voiceCompanionHealth:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
     security:
       - agentManagementBearer: []
+
+localAiCompanionHealth:
+  get:
+    operationId: internalGetLocalAiCompanionHealth
+    summary: Read Node Services companion retrieval, local decision, and ModelQueue lane health summary.
+    parameters:
+      - name: computer_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Read-only companion and queue health summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalAiCompanionHealthSummary"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+    security:
+      - agentManagementBearer: []
