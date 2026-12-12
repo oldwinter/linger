@@ -56,7 +56,7 @@ export class RoomDocumentSaveTracker {
     status: "Connecting",
   };
   #unacknowledgedLocalChanges = false;
-  #unsyncedChanges = 0;
+  #initialSync: "idle" | "pending" | "confirmed" = "idle";
 
   constructor(input: {
     document: Y.Doc;
@@ -150,7 +150,7 @@ export class RoomDocumentSaveTracker {
     return (
       !this.#readOnly &&
       !this.#saved() &&
-      (this.#unacknowledgedLocalChanges || this.#unsyncedChanges > 0)
+      (this.#unacknowledgedLocalChanges || this.#initialSync === "pending")
     );
   }
 
@@ -180,7 +180,11 @@ export class RoomDocumentSaveTracker {
   }
 
   setUnsyncedChanges(count: number): void {
-    this.#unsyncedChanges = Math.max(0, count);
+    // Hocuspocus counts SyncStep1 as a change on every connection. Before
+    // the first durable match, this may also cover restored IndexedDB edits.
+    // After that match, local Yjs transactions identify actual writes.
+    if (this.#initialSync === "confirmed") return;
+    this.#initialSync = count > 0 ? "pending" : "idle";
     this.#refresh();
   }
 
@@ -195,7 +199,6 @@ export class RoomDocumentSaveTracker {
     }
     if (transaction.local) {
       this.#unacknowledgedLocalChanges = true;
-      this.#unsyncedChanges = Math.max(1, this.#unsyncedChanges);
     }
     if (this.#localHydrated && this.#remoteHydrated) {
       this.#minimumDurableSequence = Math.max(
@@ -207,7 +210,14 @@ export class RoomDocumentSaveTracker {
   };
 
   #refresh(): void {
-    const next = this.#deriveSnapshot();
+    const saved = !this.#readOnly && this.#saved();
+    if (saved) {
+      // The durable head covers this replica even if the provider's pending
+      // count has not caught up yet. Losing sync cannot undo that ACK.
+      this.#unacknowledgedLocalChanges = false;
+      this.#initialSync = "confirmed";
+    }
+    const next = this.#deriveSnapshot(saved);
     if (sameSnapshot(this.#snapshot, next)) {
       return;
     }
@@ -225,7 +235,7 @@ export class RoomDocumentSaveTracker {
     }
   };
 
-  #deriveSnapshot(): RoomDocumentSaveSnapshot {
+  #deriveSnapshot(saved: boolean): RoomDocumentSaveSnapshot {
     const durableSequence = this.#durableHead?.persisted_seq;
     const canEdit =
       !this.#authenticationFailed &&
@@ -267,9 +277,9 @@ export class RoomDocumentSaveTracker {
       }
       return { ...shared, status: "Connecting" };
     }
-    const saved = this.#saved();
     const hasPendingLocalChanges =
-      !saved && (this.#unacknowledgedLocalChanges || this.#unsyncedChanges > 0);
+      !saved &&
+      (this.#unacknowledgedLocalChanges || this.#initialSync === "pending");
     if (!this.#connectionObserved) {
       return { ...shared, status: "Connecting" };
     }

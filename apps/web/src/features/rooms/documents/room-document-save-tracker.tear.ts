@@ -205,6 +205,8 @@ export default test<
       choice({ op: "remoteEdit", text: "r" }, 2),
       choice({ op: "ackCurrentDoc" }, 3),
       choice({ op: "ackStaleSeq" }),
+      choice({ op: "setUnsynced", count: 1 }),
+      choice({ op: "setUnsynced", count: 0 }),
     ];
   },
   act(w, a) {

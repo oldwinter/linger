@@ -61,6 +61,73 @@ describe("Room Document save tracker", () => {
     });
   });
 
+  it("does not resurrect acknowledged edits on disconnect or a remote update", () => {
+    const document = new Y.Doc();
+    const tracker = createTracker(document);
+    tracker.markLocalHydrated();
+    tracker.markRemoteHydrated();
+    tracker.setConnected(true);
+    tracker.acceptDurableAck(envelope(document, 1));
+    document.getText("content").insert(0, "typed");
+    tracker.acceptDurableAck(envelope(document, 2));
+    expect(tracker.getSnapshot().status).toBe("Saved");
+
+    tracker.setConnected(false);
+    expect(tracker.getSnapshot().status).toBe("Offline");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+    tracker.setConnected(true);
+    tracker.markRemoteHydrated();
+    const remote = new Y.Doc();
+    remote.getText("content").insert(0, "remote");
+    Y.applyUpdate(document, Y.encodeStateAsUpdate(remote));
+    expect(tracker.getSnapshot().status).toBe("Synced");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+
+    const beforeDelete = envelope(document, 3);
+    document.getText("content").delete(0, 1);
+    tracker.setUnsyncedChanges(0);
+    tracker.acceptDurableAck(beforeDelete);
+    tracker.setConnected(false);
+    expect(tracker.getSnapshot().status).toBe("Offline pending");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(true);
+    tracker.destroy();
+  });
+
+  it.each(["insert", "delete"])(
+    "protects a local %s through a reconnect and a late ACK",
+    (operation) => {
+      const document = new Y.Doc();
+      const text = document.getText("content");
+      text.insert(0, "original");
+      const tracker = createTracker(document);
+      tracker.markLocalHydrated();
+      tracker.markRemoteHydrated();
+      tracker.setConnected(true);
+      tracker.acceptDurableAck(envelope(document, 1));
+      const late = envelope(document, 2);
+      tracker.setConnected(false);
+      tracker.setConnected(true);
+      tracker.setUnsyncedChanges(1);
+      expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+      if (operation === "insert") text.insert(0, "new ");
+      else text.delete(0, 1);
+      tracker.setUnsyncedChanges(2);
+      tracker.setConnected(false);
+      tracker.setUnsyncedChanges(0);
+      tracker.acceptDurableAck(late);
+      expect(tracker.getSnapshot().status).toBe("Offline pending");
+      expect(tracker.hasUnsavedLocalChanges()).toBe(true);
+      tracker.setConnected(true);
+      tracker.markRemoteHydrated();
+      expect(tracker.getSnapshot().status).toBe("Local pending");
+      tracker.acceptDurableAck(envelope(document, 3));
+      expect(tracker.getSnapshot().status).toBe("Saved");
+      expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+      tracker.destroy();
+      document.destroy();
+    },
+  );
+
   it("uses an authenticated durable ACK instead of comparing replica encodings", () => {
     const document = new Y.Doc({ gc: true });
     document.getText("content").insert(0, "durable");
@@ -254,6 +321,7 @@ describe("Room Document offline save recovery", () => {
     tracker.acceptDurableAck(oldAck);
     tracker.markRemoteHydrated();
     tracker.setUnsyncedChanges(1);
+    expect(tracker.hasUnsavedLocalChanges()).toBe(true);
     expect(reopened.getText("content").toJSON()).toBe("keep ");
     expect(server.getText("content").toJSON()).toBe("keep delete");
     expect(tracker.getSnapshot().status).not.toBe("Saved");

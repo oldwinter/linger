@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 
 import { openRoomDocumentSession } from "./room-document-collaboration";
+import { hasUnsavedRoomDocumentChanges } from "./room-document-local-copies";
 
 const fakes = vi.hoisted(() => ({
   persistenceDestroy: vi.fn(async () => undefined),
@@ -481,6 +482,24 @@ describe("Room Document collaboration", () => {
         BlackHoleWebSocket.instances.at(-1)!.open();
         expect(session.getSaveSnapshot().status).toBe("Connecting");
 
+        // Let the real provider send SyncStep1, but disconnect before SyncStep2.
+        await vi.waitFor(() => expect(provider.hasUnsyncedChanges).toBe(true));
+        const handshaking = [
+          session.getSaveSnapshot().status,
+          hasUnsavedRoomDocumentChanges(),
+        ];
+        const attempts = BlackHoleWebSocket.instances.length;
+        websocket.onClose({ event: { code: 4408, reason: "forced" } });
+        expect([
+          session.getSaveSnapshot().status,
+          hasUnsavedRoomDocumentChanges(),
+        ]).toEqual(["Offline", false]);
+        expect(handshaking).toEqual(["Connecting", false]);
+
+        await vi.waitFor(() =>
+          expect(BlackHoleWebSocket.instances.length).toBeGreaterThan(attempts),
+        );
+        BlackHoleWebSocket.instances.at(-1)!.open();
         await answerSyncStepOne(provider);
         expect(session.getSaveSnapshot()).toMatchObject({
           canEdit: !readOnly,
