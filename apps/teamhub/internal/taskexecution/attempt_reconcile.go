@@ -612,6 +612,11 @@ func settleTaskStatusWithWaiting(
 			return err
 		}
 	}
+	if status == "waiting_for_approval" && strings.TrimSpace(snapshot.CoordinatorContextKey) != "" {
+		if err := queries.NotifyAgentTaskProgress(ctx, strings.TrimSpace(snapshot.CoordinatorContextKey)); err != nil {
+			return err
+		}
+	}
 	return appendExecutionEventsForRooms(ctx, queries, lease.TenantID, []string{snapshot.EventRoomID}, input.TaskID,
 		snapshot.ResultAgentActorID, snapshot.Version, nextRevision, status, true)
 }

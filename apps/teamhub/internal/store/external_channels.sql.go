@@ -723,6 +723,37 @@ func (q *Queries) InsertExternalConversationContext(ctx context.Context, arg Ins
 	return i, err
 }
 
+const isExternalThreadMutedForTenant = `-- name: IsExternalThreadMutedForTenant :one
+SELECT EXISTS (
+  SELECT 1
+  FROM external_conversation_links
+  WHERE tenant_id = $1::text
+    AND provider = $2::text
+    AND channel_id = $3::text
+    AND thread_id = $4::text
+    AND muted_at IS NOT NULL
+)::boolean
+`
+
+type IsExternalThreadMutedForTenantParams struct {
+	TenantID  string `json:"tenant_id"`
+	Provider  string `json:"provider"`
+	ChannelID string `json:"channel_id"`
+	ThreadID  string `json:"thread_id"`
+}
+
+func (q *Queries) IsExternalThreadMutedForTenant(ctx context.Context, arg IsExternalThreadMutedForTenantParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isExternalThreadMutedForTenant,
+		arg.TenantID,
+		arg.Provider,
+		arg.ChannelID,
+		arg.ThreadID,
+	)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const listExternalAskersForAgent = `-- name: ListExternalAskersForAgent :many
 SELECT id, tenant_id, agent_actor_id, provider, workspace_id, external_user_id,
        display_name, granted_by_actor_id, status, created_at, updated_at, revoked_at
@@ -1129,6 +1160,56 @@ type TouchExternalConversationLinkOutboundParams struct {
 func (q *Queries) TouchExternalConversationLinkOutbound(ctx context.Context, arg TouchExternalConversationLinkOutboundParams) error {
 	_, err := q.db.Exec(ctx, touchExternalConversationLinkOutbound, arg.ID, arg.TenantID)
 	return err
+}
+
+const unmuteExternalConversationLink = `-- name: UnmuteExternalConversationLink :one
+UPDATE external_conversation_links
+SET muted_at = NULL,
+    muted_by_actor_id = NULL,
+    updated_at = now()
+WHERE id = $1::text
+  AND tenant_id = $2::text
+  AND agent_actor_id = $3::text
+RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
+          channel_id, thread_id, room_id, thread_root_message_id, task_id,
+          trigger_external_user_id, trigger_display_name, triggered_by_owner,
+          external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
+          created_at, updated_at
+`
+
+type UnmuteExternalConversationLinkParams struct {
+	ID           string `json:"id"`
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+}
+
+func (q *Queries) UnmuteExternalConversationLink(ctx context.Context, arg UnmuteExternalConversationLinkParams) (ExternalConversationLink, error) {
+	row := q.db.QueryRow(ctx, unmuteExternalConversationLink, arg.ID, arg.TenantID, arg.AgentActorID)
+	var i ExternalConversationLink
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.BindingID,
+		&i.AgentActorID,
+		&i.Provider,
+		&i.WorkspaceID,
+		&i.ChannelID,
+		&i.ThreadID,
+		&i.RoomID,
+		&i.ThreadRootMessageID,
+		&i.TaskID,
+		&i.TriggerExternalUserID,
+		&i.TriggerDisplayName,
+		&i.TriggeredByOwner,
+		&i.ExternalUrl,
+		&i.MutedAt,
+		&i.MutedByActorID,
+		&i.LastInboundAt,
+		&i.LastOutboundAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const updateExternalChannelBinding = `-- name: UpdateExternalChannelBinding :one

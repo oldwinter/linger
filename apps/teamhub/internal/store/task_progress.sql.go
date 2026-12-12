@@ -141,3 +141,22 @@ func (q *Queries) ListRunProgressEvents(ctx context.Context, runIds []string) ([
 	}
 	return items, nil
 }
+
+const notifyAgentTaskProgress = `-- name: NotifyAgentTaskProgress :exec
+SELECT pg_notify('teamhub_realtime', json_build_object(
+  'topic','agent-inbox:all',
+  'kind','task.progress',
+  'resource_id',$1::text,
+  'sequence',0,
+  'revision',0
+)::text)
+WHERE $1::text <> ''
+`
+
+// Tells the coordinating Meta Context via the Agent wake stream that one of
+// its delegated Tasks entered an actionable state (such as waiting_for_approval).
+// Delivered on commit to every TeamHub process.
+func (q *Queries) NotifyAgentTaskProgress(ctx context.Context, coordinatorContextKey string) error {
+	_, err := q.db.Exec(ctx, notifyAgentTaskProgress, coordinatorContextKey)
+	return err
+}

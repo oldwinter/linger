@@ -28,6 +28,15 @@ import { renderTaskSkillReminder } from "../prompt/environment-knowledge.js";
 import type { RunStopHookEvaluation } from "../agent-features/compose.js";
 import type { RunStopHookInput } from "../agent-features/contracts.js";
 import { awaitsReply, ReplyDelivery } from "./reply-delivery.js";
+import {
+  attemptEmptyTurnRecovery,
+  createEmptyTurnState,
+  emptyTurnStartSpec,
+  observeToolActivity,
+  requiresMetaReplyDeliveryCheck,
+  selectStopHook,
+  type EmptyTurnState,
+} from "./empty-turn-recovery.js";
 import type {
   ProfileUpdate,
   ContextRuntimeStatePort,
@@ -240,6 +249,7 @@ interface LocalRunExecution {
   hasYielded: boolean;
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
+  readonly emptyTurn: EmptyTurnState;
 }
 
 export class RunLoop {
@@ -1174,6 +1184,7 @@ export class RunLoop {
         hasYielded: false,
         observedMessages: [...messages],
         stopHook: { replyConfirmed: false, blocked: false },
+        emptyTurn: createEmptyTurnState(),
       };
       try {
         await this.#runExecution(execution);
@@ -1369,6 +1380,7 @@ export class RunLoop {
       () => {
         execution.hadPriorProgress = true;
       },
+      execution.emptyTurn,
     );
     // Settled after run.wait(); suppress premature unhandled rejection if it fails first.
     void execution.runtimeStatusEvents.catch(() => undefined);
@@ -1383,12 +1395,51 @@ export class RunLoop {
     active.acceptingSteers = false;
     await this.#settleProviderSteers(active);
     controller.signal.throwIfAborted();
+    const finalTurn = await attemptEmptyTurnRecovery({
+      runId,
+      contextRef: this.#executionContextRef,
+      runKind: execution.kind,
+      finalResponse: result.finalResponse,
+      completedAt: providerCompletedAt,
+      state: execution.emptyTurn,
+      signal: controller.signal,
+      replyDelivery,
+      observedMessages: execution.observedMessages,
+      stopHook: execution.stopHook,
+      settleStatusEvents: () => this.#settleRuntimeStatusEvents(execution),
+      hasRepliedInTeamHub: () =>
+        this.#state.hasLocalRunReplied(
+          runId,
+          this.#terminalRecoveryStop.signal,
+        ),
+      runRecoveryTurn: async (recoveryInput) => {
+        const recoveryRun = await this.#startProviderRun(
+          execution,
+          recoveryInput,
+          undefined,
+          true,
+        );
+        execution.run = recoveryRun;
+        execution.runtimeStatusEvents = this.#consumeRuntimeStatusEvents(
+          runId,
+          recoveryRun.events,
+          this.#readyRuntimeStatus(execution, openStatusPromise),
+          (error) => this.#reconcileRevocation(execution, error),
+          new RunTimeline(this.#logger, runId, attemptCount),
+          replyDelivery,
+          undefined,
+        );
+        void execution.runtimeStatusEvents.catch(() => undefined);
+        return (await recoveryRun.wait()).finalResponse;
+      },
+      logger: this.#logger,
+    });
     execution.providerSucceeded = true;
     await this.#finishSucceededExecution(
       execution,
-      result.finalResponse,
+      finalTurn.finalResponse,
       replyDelivery,
-      providerCompletedAt,
+      finalTurn.completedAt,
     );
   }
 
@@ -1518,8 +1569,13 @@ export class RunLoop {
     execution: LocalRunExecution,
     input: AgentInput,
     onQueueWait?: (queueAhead: number) => void,
+    toolFreeContinuation = false,
   ): Promise<AgentRun> {
     const { controller } = execution;
+    const stopHookCallback = selectStopHook(
+      toolFreeContinuation,
+      this.#onRunBeforeStop,
+    );
     const admissionWaitStartedAt = Date.now();
     for (;;) {
       execution.intent.preemption.signal.throwIfAborted();
@@ -1543,10 +1599,11 @@ export class RunLoop {
           ...(execution.modelOverride
             ? { modelOverride: execution.modelOverride }
             : {}),
-          ...(this.#onRunBeforeStop
+          ...emptyTurnStartSpec(toolFreeContinuation),
+          ...(stopHookCallback
             ? {
                 onStopHook: async (event, signal) => {
-                  const evaluation = await this.#onRunBeforeStop!(
+                  const evaluation = await stopHookCallback(
                     {
                       runId: execution.runId,
                       attempt: event.attempt,
@@ -1781,6 +1838,7 @@ export class RunLoop {
       finalResponse,
       replyDelivery,
       execution.stopHook,
+      execution.emptyTurn.intentionalSilence,
     );
     this.#logger.log("info", "local_run.finish_started", {
       runId,
@@ -2190,6 +2248,7 @@ export class RunLoop {
     replyDelivery: ReplyDelivery,
     startupCompactionId: string | undefined,
     onFirstOutput?: () => void,
+    emptyTurnState?: EmptyTurnState,
   ): Promise<void> {
     let canPublish = !!this.#runtimeStatusPublisher;
     let pending: RuntimeStatusUpdate[] = [];
@@ -2325,6 +2384,7 @@ export class RunLoop {
           if (midTurnUsage) enqueue(midTurnUsage);
         }
         replyDelivery.observe(event);
+        observeToolActivity(event, emptyTurnState);
         // The first native compaction continues the recovery already visible during startup.
         if (
           startupCompactionId &&
@@ -2415,8 +2475,12 @@ export class RunLoop {
     finalResponse: string,
     replyDelivery: ReplyDelivery,
     stopHook: { readonly replyConfirmed: boolean; readonly blocked: boolean },
+    intentionalSilence = false,
   ): Promise<LocalRunTerminal> {
-    const roomRun = this.#executionContextRef?.kind === "meta";
+    const roomRun = requiresMetaReplyDeliveryCheck(
+      this.#executionContextRef,
+      intentionalSilence,
+    );
     const suspectedUndelivered =
       roomRun && !stopHook.replyConfirmed && replyDelivery.replyUndelivered;
     const suspectedNotSent =

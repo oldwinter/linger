@@ -273,6 +273,10 @@ func withProactiveEventJudge(judge proactive.EventJudge) appOption {
 	return withDeps(func(deps *app.Deps) { deps.ProactiveEventJudge = judge })
 }
 
+func withProactiveEventTriage(triage proactive.EventTriage) appOption {
+	return withDeps(func(deps *app.Deps) { deps.ProactiveEventTriage = triage })
+}
+
 func withPermissionJudge(judge permissionreview.Judge) appOption {
 	return withDeps(func(deps *app.Deps) { deps.PermissionJudge = judge })
 }

@@ -13770,6 +13770,7 @@ type ExternalChannelInboundResponse struct {
 	RoomId           *Id    `json:"room_id,omitempty"`
 	Status           string `json:"status"`
 	TriggeredByOwner bool   `json:"triggered_by_owner"`
+	Unmuted          *bool  `json:"unmuted,omitempty"`
 }
 
 // ExternalChannelProvider Supported bidirectional external channel integration provider.

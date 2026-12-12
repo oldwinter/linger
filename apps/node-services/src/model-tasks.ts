@@ -11,6 +11,7 @@ const modelCallKinds = [
   "meeting_notes",
   "memory",
   "agent_memory",
+  "triage",
   "wiki",
   "profile",
   "insight",
@@ -163,6 +164,12 @@ export const modelCallPolicies: Readonly<
     interactive: false,
     attempts: 2,
     timeoutMs: 10 * 60_000,
+  },
+  triage: {
+    priority: 35,
+    interactive: false,
+    attempts: 2,
+    timeoutMs: 30_000,
   },
   memory: {
     priority: 40,

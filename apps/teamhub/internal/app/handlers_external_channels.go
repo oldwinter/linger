@@ -682,6 +682,10 @@ func publicExternalInboundModel(item externalchannel.InboundOutcome) httpapi.Ext
 	if item.ContextEntryID != "" {
 		out.ContextEntryId = &item.ContextEntryID
 	}
+	if item.Unmuted {
+		unmuted := true
+		out.Unmuted = &unmuted
+	}
 	return out
 }
 

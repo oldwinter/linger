@@ -11,6 +11,34 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireProactiveEventCoalesceLock = `-- name: AcquireProactiveEventCoalesceLock :exec
+SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))
+`
+
+// Serializes enqueue-time burst coalescing per external thread key inside the
+// caller's transaction so rapid concurrent webhooks collapse into one River job.
+func (q *Queries) AcquireProactiveEventCoalesceLock(ctx context.Context, lockKey string) error {
+	_, err := q.db.Exec(ctx, acquireProactiveEventCoalesceLock, lockKey)
+	return err
+}
+
+const completeCoalescedProactiveEventJobs = `-- name: CompleteCoalescedProactiveEventJobs :execrows
+UPDATE river_job
+SET state = 'completed',
+    finalized_at = now()
+WHERE id = ANY($1::bigint[])
+  AND kind = 'proactive.event'
+  AND state IN ('available', 'scheduled')
+`
+
+func (q *Queries) CompleteCoalescedProactiveEventJobs(ctx context.Context, ids []int64) (int64, error) {
+	result, err := q.db.Exec(ctx, completeCoalescedProactiveEventJobs, ids)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const createProactiveOutput = `-- name: CreateProactiveOutput :exec
 INSERT INTO proactive_outputs(message_id,tenant_id,owner_actor_id,room_id,source,local_run_id)
 VALUES ($1::text,$2::text,$3::text,
@@ -1157,6 +1185,62 @@ func (q *Queries) ListProactiveTrackingItems(ctx context.Context, arg ListProact
 	return items, nil
 }
 
+const listSiblingProactiveEventJobsForUpdate = `-- name: ListSiblingProactiveEventJobsForUpdate :many
+SELECT id, args
+FROM river_job
+WHERE kind = 'proactive.event'
+  AND id <> $1::bigint
+  AND state IN ('available', 'scheduled')
+  AND args->'event'->>'tenant_id' = $2::text
+  AND args->'event'->>'owner_actor_id' = $3::text
+  AND args->'event'->>'source' = $4::text
+  AND args->'event'->>'external_id' = $5::text
+ORDER BY created_at ASC, id ASC
+LIMIT 20
+FOR UPDATE SKIP LOCKED
+`
+
+type ListSiblingProactiveEventJobsForUpdateParams struct {
+	ExcludeJobID int64  `json:"exclude_job_id"`
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	Source       string `json:"source"`
+	ExternalID   string `json:"external_id"`
+}
+
+type ListSiblingProactiveEventJobsForUpdateRow struct {
+	ID   int64  `json:"id"`
+	Args []byte `json:"args"`
+}
+
+// Locks pending proactive.event River jobs sharing the same owner, source, and
+// external thread/conversation ID so a burst collapses into one triage/wake.
+func (q *Queries) ListSiblingProactiveEventJobsForUpdate(ctx context.Context, arg ListSiblingProactiveEventJobsForUpdateParams) ([]ListSiblingProactiveEventJobsForUpdateRow, error) {
+	rows, err := q.db.Query(ctx, listSiblingProactiveEventJobsForUpdate,
+		arg.ExcludeJobID,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.Source,
+		arg.ExternalID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSiblingProactiveEventJobsForUpdateRow{}
+	for rows.Next() {
+		var i ListSiblingProactiveEventJobsForUpdateRow
+		if err := rows.Scan(&i.ID, &i.Args); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTaskSubscriptionsForOwnerTask = `-- name: ListTaskSubscriptionsForOwnerTask :many
 SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
        display_label, rule_id, status, created_by_actor_id, created_at,
@@ -1276,6 +1360,26 @@ type PruneProactiveShadowDivergencesParams struct {
 // ones arrive.
 func (q *Queries) PruneProactiveShadowDivergences(ctx context.Context, arg PruneProactiveShadowDivergencesParams) error {
 	_, err := q.db.Exec(ctx, pruneProactiveShadowDivergences, arg.TenantID, arg.OwnerActorID, arg.Keep)
+	return err
+}
+
+const updateProactiveEventJobArgs = `-- name: UpdateProactiveEventJobArgs :exec
+UPDATE river_job
+SET args = $1::jsonb,
+    state = CASE WHEN $2::boolean AND state = 'scheduled' THEN 'available' ELSE state END,
+    scheduled_at = CASE WHEN $2::boolean AND scheduled_at > now() THEN now() ELSE scheduled_at END
+WHERE id = $3::bigint
+  AND kind = 'proactive.event'
+`
+
+type UpdateProactiveEventJobArgsParams struct {
+	Args          []byte `json:"args"`
+	PromoteUrgent bool   `json:"promote_urgent"`
+	ID            int64  `json:"id"`
+}
+
+func (q *Queries) UpdateProactiveEventJobArgs(ctx context.Context, arg UpdateProactiveEventJobArgsParams) error {
+	_, err := q.db.Exec(ctx, updateProactiveEventJobArgs, arg.Args, arg.PromoteUrgent, arg.ID)
 	return err
 }
 

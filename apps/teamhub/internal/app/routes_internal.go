@@ -84,6 +84,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/personal-wikis/:actorId/document-revision", teamhubinternal.GetPersonalWikiDocumentRevisionParams{}, memoryService, a.getPersonalWikiDocumentRevision),
 		route(http.MethodGet, "/v0/personal-wikis/:actorId/document-revisions/:wikiRevisionId/documents/:documentId/versions/:documentVersionId/content", nil, memoryService, a.downloadPersonalWikiDocumentVersion),
 		route(http.MethodPost, "/v0/personal-wikis/:actorId/memory-refresh", nil, memoryService, a.requestMemoryWikiRefresh),
+		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/track", nil, agentService, a.recordProactiveTrack),
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/wakes", nil, agentService, a.queueProactiveWake),
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/window", nil, agentService, a.getProactiveWindow),
 		route(http.MethodPost, "/v0/rooms/:roomId/agents/:agentId/proactive/window/finish", nil, agentService, a.finishProactiveWindow),

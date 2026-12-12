@@ -865,39 +865,6 @@ func (s *Service) LeaveThread(
 	return s.linkFromRow(row), nil
 }
 
-// LeaveThreadForAgent mutes a linked external thread via Agent CLI, refusing
-// calls from an external non-Owner context so an untrusted prompt cannot mute
-// its own thread to clear attribution checks.
-func (s *Service) LeaveThreadForAgent(
-	ctx context.Context,
-	authz agentauth.Authorizer,
-	token, linkID string,
-) (ConversationLink, error) {
-	auth, err := authz.Authorize(ctx, token, ActionLeaveExternalThread)
-	if err != nil {
-		return ConversationLink{}, err
-	}
-	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
-		return ConversationLink{}, err
-	}
-	if !s.hasDB() {
-		return ConversationLink{}, ErrNotFound
-	}
-	row, err := s.queries().MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
-		ID:             strings.TrimSpace(linkID),
-		TenantID:       auth.TenantID,
-		AgentActorID:   auth.AgentActorID,
-		MutedByActorID: auth.AgentActorID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ConversationLink{}, ErrNotFound
-	}
-	if err != nil {
-		return ConversationLink{}, err
-	}
-	return s.linkFromRow(row), nil
-}
-
 // ListConversationContext returns untrusted read-only context entries recorded
 // from non-allowlisted comments inside a linked external thread.
 func (s *Service) ListConversationContext(
@@ -1163,7 +1130,8 @@ func (s *Service) routeVerifiedPayload(
 	if linkErr != nil && !errors.Is(linkErr, pgx.ErrNoRows) {
 		return InboundOutcome{}, linkErr
 	}
-	if hasExistingLink && existingLink.MutedAt.Valid {
+	wasMuted := hasExistingLink && existingLink.MutedAt.Valid
+	if wasMuted && !parsed.ExplicitMention {
 		return InboundOutcome{Status: "muted", LinkID: existingLink.ID}, nil
 	}
 	if !hasExistingLink && !parsed.DirectTrigger {
@@ -1196,6 +1164,9 @@ func (s *Service) routeVerifiedPayload(
 	}
 
 	if !isOwner && !isAllowlisted {
+		if mutedOut, swallowed := mutedThreadSwallow(wasMuted, existingLink.ID, false); swallowed {
+			return mutedOut, nil
+		}
 		// Rule: Non-allowlisted comments inside an already-linked external
 		// thread are stored strictly as untrusted read-only context
 		// (CanAuthorize=false), NEVER triggering execution or approvals.
@@ -1317,6 +1288,9 @@ func (s *Service) routeVerifiedPayload(
 	// Upsert the external conversation link BEFORE creating and publishing the
 	// Message so room_events -> place_agent_inbox_input observes the updated
 	// triggered_by_owner flag in the same transaction without any race window.
+	if err := unmuteExternalThreadInTx(ctx, txQueries, wasMuted, existingLink.ID, binding.TenantID, binding.AgentActorID); err != nil {
+		return InboundOutcome{}, err
+	}
 	linkRow, err := txQueries.UpsertExternalConversationLink(ctx, store.UpsertExternalConversationLinkParams{
 		ID:                    idgen.New("ecl"),
 		TenantID:              binding.TenantID,
@@ -1362,6 +1336,7 @@ func (s *Service) routeVerifiedPayload(
 		CanAuthorize:     isOwner,
 		Executed:         true,
 		TriggeredByOwner: isOwner,
+		Unmuted:          wasMuted,
 	}, nil
 }
 

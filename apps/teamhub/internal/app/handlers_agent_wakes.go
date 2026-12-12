@@ -74,7 +74,7 @@ func writeAgentWake(writer *sseWriter, wake realtime.Event) bool {
 			ContextKey    string `json:"context_key"`
 			StateRevision string `json:"state_revision"`
 		}{wake.ContextKey, strconv.FormatInt(wake.Revision, 10)})
-	case wake.Kind == realtime.ContextPrepareKind, wake.Kind == realtime.RunQueuedKind, wake.Kind == realtime.RunSteeredKind:
+	case wake.Kind == realtime.ContextPrepareKind, wake.Kind == realtime.RunQueuedKind, wake.Kind == realtime.RunSteeredKind, wake.Kind == realtime.TaskProgressKind:
 		return writeServiceWakeEvent(writer, wake.Kind, struct {
 			ContextKey string `json:"context_key"`
 		}{wake.ContextKey})

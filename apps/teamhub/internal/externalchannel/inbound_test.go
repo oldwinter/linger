@@ -211,3 +211,58 @@ func TestVerifyInboundSignatureAndParsingWave15BHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestParseInboundEventExplicitMention(t *testing.T) {
+	t.Parallel()
+
+	// Slack app_mention is an explicit mention.
+	appMention := []byte(`{"type":"event_callback","team_id":"T01","event":{"type":"app_mention","user":"U02","channel":"C03","thread_ts":"1750000000.000100","ts":"1750000005.000100","text":"<@UBOT> wake back up"}}`)
+	parsed, err := ParseInboundEvent(ProviderSlack, "T01", "UBOT", "releasebot", nil, appMention)
+	if err != nil || !parsed.ExplicitMention || !parsed.DirectTrigger {
+		t.Fatalf("Slack app_mention = %+v err=%v, want ExplicitMention=true", parsed, err)
+	}
+
+	// Slack thread reply without @mention is NOT an explicit mention.
+	plainReply := []byte(`{"type":"event_callback","team_id":"T01","event":{"type":"message","user":"U02","channel":"C03","thread_ts":"1750000000.000100","ts":"1750000006.000100","text":"still chatting here"}}`)
+	parsed, err = ParseInboundEvent(ProviderSlack, "T01", "UBOT", "releasebot", nil, plainReply)
+	if err != nil || parsed.ExplicitMention || parsed.DirectTrigger {
+		t.Fatalf("Slack plain reply = %+v err=%v, want ExplicitMention=false", parsed, err)
+	}
+
+	// Slack DM without @mention has DirectTrigger=true, ExplicitMention=false; with <@UBOT> has ExplicitMention=true.
+	dmPlain := []byte(`{"type":"event_callback","team_id":"T01","event":{"type":"message","channel_type":"im","user":"U02","channel":"D03","ts":"1750000007.000100","text":"hi"}}`)
+	parsed, err = ParseInboundEvent(ProviderSlack, "T01", "UBOT", "releasebot", nil, dmPlain)
+	if err != nil || !parsed.DirectTrigger || parsed.ExplicitMention {
+		t.Fatalf("Slack plain DM = %+v err=%v, want DirectTrigger=true ExplicitMention=false", parsed, err)
+	}
+	dmMention := []byte(`{"type":"event_callback","team_id":"T01","event":{"type":"message","channel_type":"im","user":"U02","channel":"D03","ts":"1750000008.000100","text":"<@UBOT> rejoin"}}`)
+	parsed, err = ParseInboundEvent(ProviderSlack, "T01", "UBOT", "releasebot", nil, dmMention)
+	if err != nil || !parsed.DirectTrigger || !parsed.ExplicitMention {
+		t.Fatalf("Slack mention DM = %+v err=%v, want ExplicitMention=true", parsed, err)
+	}
+
+	// GitHub @handle comment sets ExplicitMention=true; plain comment sets ExplicitMention=false.
+	ghHdr := http.Header{"X-GitHub-Event": []string{"issue_comment"}, "X-GitHub-Delivery": []string{"del-1"}}
+	ghMention := []byte(`{"action":"created","repository":{"full_name":"acme/core"},"sender":{"login":"alice","name":"Alice","type":"User"},"issue":{"number":77},"comment":{"id":9001,"body":"@codebot check again"}}`)
+	parsed, err = ParseInboundEvent(ProviderGitHub, "acme/core", "", "codebot", ghHdr, ghMention)
+	if err != nil || !parsed.ExplicitMention {
+		t.Fatalf("GitHub mention = %+v err=%v, want ExplicitMention=true", parsed, err)
+	}
+	ghPlain := []byte(`{"action":"created","repository":{"full_name":"acme/core"},"sender":{"login":"alice","name":"Alice","type":"User"},"issue":{"number":77},"comment":{"id":9002,"body":"looks good to me"}}`)
+	parsed, err = ParseInboundEvent(ProviderGitHub, "acme/core", "", "codebot", ghHdr, ghPlain)
+	if err != nil || parsed.ExplicitMention {
+		t.Fatalf("GitHub plain comment = %+v err=%v, want ExplicitMention=false", parsed, err)
+	}
+
+	// Linear @handle comment sets ExplicitMention=true; label-only update sets DirectTrigger=true, ExplicitMention=false.
+	linMention := []byte(`{"type":"Comment","action":"create","organizationId":"org_1","actor":{"id":"u1","name":"Carol","type":"user"},"data":{"id":"c1","body":"@triage come back","issue":{"identifier":"ENG-101"}}}`)
+	parsed, err = ParseInboundEvent(ProviderLinear, "org_1", "", "triage", nil, linMention)
+	if err != nil || !parsed.ExplicitMention {
+		t.Fatalf("Linear mention comment = %+v err=%v, want ExplicitMention=true", parsed, err)
+	}
+	linLabelOnly := []byte(`{"type":"Issue","action":"update","organizationId":"org_1","actor":{"id":"u1","name":"Carol","type":"user"},"data":{"id":"iss_1","identifier":"ENG-101","title":"Fix timeout","team":{"id":"t1","key":"ENG"},"labels":[{"name":"bot:triage"}]}}`)
+	parsed, err = ParseInboundEvent(ProviderLinear, "org_1", "", "triage", nil, linLabelOnly)
+	if err != nil || !parsed.DirectTrigger || parsed.ExplicitMention {
+		t.Fatalf("Linear label-only = %+v err=%v, want DirectTrigger=true ExplicitMention=false", parsed, err)
+	}
+}

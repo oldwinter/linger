@@ -49,6 +49,29 @@ func (a *App) queueProactiveWake(c *gin.Context) {
 	}
 }
 
+func (a *App) recordProactiveTrack(c *gin.Context) {
+	var request teamhubinternal.ProactiveTrackRequest
+	if err := decodeJSON(c, &request); err != nil || request.Title == "" || request.SourceKey == "" {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "title and source_key are required")
+		return
+	}
+	input := proactive.WindowTrackInput{
+		Title:     request.Title,
+		SourceKey: request.SourceKey,
+		DueAt:     request.DueAt,
+	}
+	if request.Kind != nil {
+		input.Kind = string(*request.Kind)
+	}
+	if request.SourceRef != nil {
+		input.SourceRef = *request.SourceRef
+	}
+	trackingItemID, err := a.proactive.RecordWindowTrack(c.Request.Context(), c.Param("agentId"), c.Param("roomId"), input)
+	if !a.writeProactiveWindowError(c, "record proactive track", err) {
+		c.JSON(http.StatusOK, teamhubinternal.ProactiveTrackResponse{TrackingItemId: trackingItemID})
+	}
+}
+
 func (a *App) writeProactiveWindowError(c *gin.Context, operation string, err error) bool {
 	switch {
 	case err == nil:

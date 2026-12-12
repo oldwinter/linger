@@ -160,7 +160,9 @@ func InstallListenerTx(ctx context.Context, tx pgx.Tx, queries *store.Queries, t
 }
 
 // RouteListenerEvents turns an app listener's new events into proactive events
-// for the AnotherMe's own Human, in the poll transaction.
+// for the AnotherMe's own Human, in the poll transaction. Multiple events in
+// the same poll batch sharing one external thread key are coalesced into one
+// combined proactive event before enqueueing.
 func RouteListenerEvents(ctx context.Context, tx pgx.Tx, record store.RoomReminder, events []reminder.ListenerEvent) error {
 	if !record.MentionActorID.Valid || strings.TrimSpace(record.MentionActorID.String) == "" {
 		return errors.New("listener routine missing mention actor")
@@ -171,6 +173,7 @@ func RouteListenerEvents(ctx context.Context, tx pgx.Tx, record store.RoomRemind
 	if err != nil {
 		return err
 	}
+	converted := make([]Event, 0, len(events))
 	for _, listened := range events {
 		if listened.Grant == nil {
 			return errors.New("listener event missing grant")
@@ -180,6 +183,9 @@ func RouteListenerEvents(ctx context.Context, tx pgx.Tx, record store.RoomRemind
 			continue
 		}
 		event.TenantID, event.OwnerActorID = record.TenantID, humanID
+		converted = append(converted, event)
+	}
+	for _, event := range CoalesceEvents(converted) {
 		if err := EnqueueEventTx(ctx, tx, event); err != nil {
 			return err
 		}

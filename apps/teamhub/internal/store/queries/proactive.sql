@@ -353,3 +353,40 @@ WHERE d.tenant_id = sqlc.arg(tenant_id)::text
   AND d.status = 'active'
 ORDER BY c.created_at ASC, c.id ASC
 LIMIT 2;
+
+-- name: AcquireProactiveEventCoalesceLock :exec
+-- Serializes enqueue-time burst coalescing per external thread key inside the
+-- caller's transaction so rapid concurrent webhooks collapse into one River job.
+SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg(lock_key)::text, 0));
+
+-- name: ListSiblingProactiveEventJobsForUpdate :many
+-- Locks pending proactive.event River jobs sharing the same owner, source, and
+-- external thread/conversation ID so a burst collapses into one triage/wake.
+SELECT id, args
+FROM river_job
+WHERE kind = 'proactive.event'
+  AND id <> sqlc.arg(exclude_job_id)::bigint
+  AND state IN ('available', 'scheduled')
+  AND args->'event'->>'tenant_id' = sqlc.arg(tenant_id)::text
+  AND args->'event'->>'owner_actor_id' = sqlc.arg(owner_actor_id)::text
+  AND args->'event'->>'source' = sqlc.arg(source)::text
+  AND args->'event'->>'external_id' = sqlc.arg(external_id)::text
+ORDER BY created_at ASC, id ASC
+LIMIT 20
+FOR UPDATE SKIP LOCKED;
+
+-- name: UpdateProactiveEventJobArgs :exec
+UPDATE river_job
+SET args = sqlc.arg(args)::jsonb,
+    state = CASE WHEN sqlc.arg(promote_urgent)::boolean AND state = 'scheduled' THEN 'available' ELSE state END,
+    scheduled_at = CASE WHEN sqlc.arg(promote_urgent)::boolean AND scheduled_at > now() THEN now() ELSE scheduled_at END
+WHERE id = sqlc.arg(id)::bigint
+  AND kind = 'proactive.event';
+
+-- name: CompleteCoalescedProactiveEventJobs :execrows
+UPDATE river_job
+SET state = 'completed',
+    finalized_at = now()
+WHERE id = ANY(sqlc.arg(ids)::bigint[])
+  AND kind = 'proactive.event'
+  AND state IN ('available', 'scheduled');

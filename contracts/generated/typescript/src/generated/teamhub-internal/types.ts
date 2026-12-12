@@ -1019,6 +1019,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/agents/{agentId}/proactive/track": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Record a lightweight tracking item from Stage-1 proactive triage without waking AnotherMe */
+    post: operations["recordProactiveTrack"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/agents/{agentId}/task-progress": {
     parameters: {
       query?: never;
@@ -4192,6 +4212,27 @@ export interface components {
       /** @description Hidden wake text after the @AnotherMe reference. It goes out once the Room is quiet for three minutes. */
       body: string;
     };
+    ProactiveTrackRequest: {
+      /** @description Short tracking item content recorded directly without waking AnotherMe's Direct Room session. */
+      title: string;
+      /**
+       * @description Tracking item kind; defaults to todo when omitted.
+       * @enum {string}
+       */
+      kind?: "todo" | "question" | "meeting";
+      /** @description Deterministic idempotency key scoping the tracked item to one proactive source window or event. */
+      source_key: string;
+      /** @description Source reference (e.g. room window or external event coordinate). */
+      source_ref?: string;
+      /**
+       * Format: date-time
+       * @description Optional RFC3339 due time for the tracked item.
+       */
+      due_at?: string;
+    };
+    ProactiveTrackResponse: {
+      tracking_item_id: string;
+    };
     TaskProgressStep: {
       title: string;
       /**
@@ -6635,6 +6676,36 @@ export interface operations {
           [name: string]: unknown;
         };
         content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  recordProactiveTrack: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+        agentId: components["parameters"]["AgentId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProactiveTrackRequest"];
+      };
+    };
+    responses: {
+      /** @description The tracking item was recorded or already existed idempotently. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProactiveTrackResponse"];
+        };
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];

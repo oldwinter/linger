@@ -1,5 +1,7 @@
 import type { TaskProgressSnapshot, TaskProgressTask } from "./client.js";
 
+export type TaskProgressWakeReason = "approval_needed" | "stalled";
+
 /** A short duration such as 45s, 12m or 2h5m. */
 export function formatDuration(ms: number): string {
   const seconds = Math.max(0, Math.round(ms / 1_000));
@@ -31,19 +33,24 @@ function taskLine(task: TaskProgressTask, now: number): string {
 }
 
 /**
- * The trusted follow-up that asks a Meta to consider telling the user how
- * its Tasks go. It carries just enough for the Meta to judge; the Meta reads
- * details with task check before it says anything.
+ * The trusted follow-up that wakes a Meta on an actionable Task transition
+ * (approval/decision needed, or long-stall safety watchdog after >= 60m with
+ * zero progress). Routine running tasks never trigger this reminder.
  */
 export function renderTaskProgressReminder(
   snapshot: TaskProgressSnapshot,
   now: number,
+  reason: TaskProgressWakeReason = "stalled",
 ): string {
   const silence = snapshot.agent_last_spoke_at
     ? `nobody in this Room has heard from you for ${formatDuration(now - Date.parse(snapshot.agent_last_spoke_at))}`
     : "you have not said anything in this Room yet";
+  const header =
+    reason === "approval_needed"
+      ? `[Task approval needed] One or more delegated Tasks you coordinate need human approval, and ${silence}. As of now:`
+      : `[Task stall watchdog] One or more delegated Tasks you coordinate have shown no progress for at least 60m, and ${silence}. As of now:`;
   return [
-    `[Task progress check] Tasks you coordinate are still at work, and ${silence}. As of now:`,
+    header,
     ...snapshot.tasks.map((task) => taskLine(task, now)),
     "If something here is worth telling the user, run teamhub task check --task-id <id> first, then tell them in one short message with teamhub message send, as your own update; do not mention this check. If nothing that matters changed, do nothing.",
   ].join("\n");

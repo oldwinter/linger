@@ -6,11 +6,15 @@ import {
 } from "../executor/teamhub-context-resolvers.js";
 import { performance } from "node:perf_hooks";
 import {
+  createModelWindowTriage,
   createTeamHubProactiveClient,
   eventDecideInstructions,
 } from "../agent-features/proactive/index.js";
 import { createTeamHubAgentWakeStream } from "../agent-features/inbox-source/teamhub-agent-wake-stream.js";
-import { createTeamHubTaskProgressClient } from "../agent-features/task-progress/index.js";
+import {
+  createTaskProgressWakeHub,
+  createTeamHubTaskProgressClient,
+} from "../agent-features/task-progress/index.js";
 import {
   closeAgentManagerResources,
   type ShutdownProgress,
@@ -140,6 +144,7 @@ export const bootstrapAgentManager = async (
           authorizer: options.runnerGateway,
         })
       : undefined;
+  const taskProgressWakes = createTaskProgressWakeHub();
   const application = createAgentManagerApplication({
     // Reply rhythm sends through TeamHub's message sequences.
     replyRhythm: {},
@@ -148,12 +153,16 @@ export const bootstrapAgentManager = async (
         baseUrl: options.roomBaseUrl,
         serviceToken: options.serviceToken,
       }),
+      ...(options.modelCall
+        ? { triage: createModelWindowTriage(options.modelCall) }
+        : {}),
     },
     taskProgress: {
       client: createTeamHubTaskProgressClient({
         baseUrl: options.roomBaseUrl,
         serviceToken: options.serviceToken,
       }),
+      wakes: taskProgressWakes,
     },
     // Per-Context recall state lives inside the feature session.
     ...(options.flashback ? { flashback: { client: options.flashback } } : {}),
@@ -209,10 +218,12 @@ export const bootstrapAgentManager = async (
         },
         onContextPrepare: (contextKey) =>
           application.prepareRuntimeContextForPresence(contextKey),
+        onTaskProgress: (contextKey) => taskProgressWakes.notify(contextKey),
         onTaskClaimable: () => taskWorker.wake(),
         onReconcile: async () => {
           // Hints may have been lost while the stream was away.
           taskWorker.wake();
+          taskProgressWakes.notifyAll();
           runtimeContextRefresh.request();
           await runWakes.scanNow();
         },

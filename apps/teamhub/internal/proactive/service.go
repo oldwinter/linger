@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -27,8 +28,11 @@ type Service struct {
 	mu                          sync.RWMutex
 	pool                        *pgxpool.Pool
 	judge                       EventJudge
+	triage                      EventTriage
 	guideline                   GuidelineSource
 	reminders                   *reminder.Service
+	tracking                    *reminder.TrackingService
+	logger                      *slog.Logger
 	blockedTerminalPushEnqueuer BlockedTerminalPushEnqueuer
 	now                         func() time.Time
 }
@@ -40,6 +44,78 @@ func New(pool *pgxpool.Pool, judge EventJudge, guideline GuidelineSource) *Servi
 		guideline = StoredGuideline(pool)
 	}
 	return &Service{pool: pool, judge: judge, guideline: guideline, now: time.Now}
+}
+
+// SetEventTriage connects the cheap Stage-1 structured JSON triage gate
+// executed ahead of waking AnotherMe's Direct Room session.
+func (s *Service) SetEventTriage(triage EventTriage) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.triage = triage
+	s.mu.Unlock()
+}
+
+func (s *Service) eventTriage() EventTriage {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	triage := s.triage
+	s.mu.RUnlock()
+	return triage
+}
+
+// SetTrackingService connects TrackingService so Stage-1 triage "track"
+// decisions record lightweight tracking items directly without waking AnotherMe.
+func (s *Service) SetTrackingService(tracking *reminder.TrackingService) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.tracking = tracking
+	s.mu.Unlock()
+}
+
+func (s *Service) trackingService() *reminder.TrackingService {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	tracking := s.tracking
+	pool := s.pool
+	s.mu.RUnlock()
+	if tracking != nil {
+		return tracking
+	}
+	if pool != nil {
+		return reminder.NewTrackingService(pool)
+	}
+	return nil
+}
+
+// SetLogger attaches a structured logger for Stage-1 triage and coalescing telemetry.
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.logger = logger
+	s.mu.Unlock()
+}
+
+func (s *Service) log() *slog.Logger {
+	if s == nil {
+		return slog.Default()
+	}
+	s.mu.RLock()
+	logger := s.logger
+	s.mu.RUnlock()
+	if logger == nil {
+		return slog.Default()
+	}
+	return logger
 }
 
 // SetReminderService connects the Routine service so matching once_wait
@@ -100,8 +176,11 @@ func (s *Service) WithClock(now func() time.Time) *Service {
 	clocked := &Service{
 		pool:                        s.pool,
 		judge:                       s.judge,
+		triage:                      s.triage,
 		guideline:                   s.guideline,
 		reminders:                   s.reminders,
+		tracking:                    s.tracking,
+		logger:                      s.logger,
 		blockedTerminalPushEnqueuer: s.blockedTerminalPushEnqueuer,
 		now:                         s.now,
 	}
@@ -115,6 +194,11 @@ type Outcome struct {
 	Candidate          Candidate                        `json:"candidate"`
 	MessageID          string                           `json:"message_id,omitempty"`
 	Skipped            string                           `json:"skipped,omitempty"`
+	TriageAction       TriageAction                     `json:"triage_action,omitempty"`
+	TriageReason       string                           `json:"triage_reason,omitempty"`
+	TriageFallback     bool                             `json:"triage_fallback,omitempty"`
+	TrackedItemID      string                           `json:"tracked_item_id,omitempty"`
+	CoalescedCount     int                              `json:"coalesced_count,omitempty"`
 	RoutedTasks        []SubscriptionDeliveryOutcome    `json:"routed_tasks,omitempty"`
 	TriggeredOnceWaits []reminder.OnceWaitTriggerResult `json:"triggered_once_waits,omitempty"`
 }

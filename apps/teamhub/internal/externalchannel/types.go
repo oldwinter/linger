@@ -245,6 +245,7 @@ type InboundOutcome struct {
 	CanAuthorize     bool   `json:"can_authorize"`
 	Executed         bool   `json:"executed"`
 	TriggeredByOwner bool   `json:"triggered_by_owner"`
+	Unmuted          bool   `json:"unmuted,omitempty"`
 }
 
 // OutboundReplyInput builds a mirrored outbound reply for a linked external

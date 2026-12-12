@@ -417,11 +417,12 @@ func TestProactiveRoutinesEventsAndListeners(t *testing.T) {
 	}
 
 	// A provider outage must not prevent draining events already saved with the
-	// cursor. Verify the 25-event batch and its continuation on real transactions.
+	// cursor. Verify the 25-event batch and its continuation on real transactions
+	// across distinct threads (same-thread bursts coalesce into one batch).
 	mailbox.failing.Store(true)
 	pending := make([]reminder.ListenerEvent, 26)
 	for i := range pending {
-		pending[i] = reminder.ListenerEvent{Source: "gmail", EventID: fmt.Sprintf("pending_%d", i), MessageID: fmt.Sprintf("pending_%d", i), ThreadID: "pending_thread", Subject: "Quote confirmation", Snippet: "Please reply today.", LabelIDs: []string{"INBOX"}}
+		pending[i] = reminder.ListenerEvent{Source: "gmail", EventID: fmt.Sprintf("pending_%d", i), MessageID: fmt.Sprintf("pending_%d", i), ThreadID: fmt.Sprintf("pending_thread_%d", i), Subject: "Quote confirmation", Snippet: "Please reply today.", LabelIDs: []string{"INBOX"}}
 	}
 	saved, _ := json.Marshal(map[string]any{"v": "102", "pending": pending})
 	if _, err := pool.Exec(t.Context(), `UPDATE room_routine_listeners SET poll_cursor=(poll_cursor::jsonb || $2::jsonb)::text WHERE id=$1`, bindingID, string(saved)); err != nil {

@@ -30,6 +30,8 @@ export function workloadKindForModelCall(
       return "approval";
     case "agent_memory":
       return "agent_memory";
+    case "triage":
+      return "triage";
   }
 }
 

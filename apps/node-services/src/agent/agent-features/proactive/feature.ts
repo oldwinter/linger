@@ -60,14 +60,15 @@ export const createProactiveFeature = (
             roomId,
             context.ref.agentId,
             bound.signal,
+            { tenantId: context.tenantId, ownerActorId: owner },
           )
             .then((outcomes) => {
-              for (const { judgedCount } of outcomes)
+              for (const { judgedCount, action } of outcomes)
                 deps.logger.log("info", "proactive.window_judged", {
                   roomId,
                   agentId: context.ref.agentId,
                   judgedCount,
-                  action: "decide",
+                  action: action ?? "decide",
                 });
             })
             .catch((error: unknown) => {

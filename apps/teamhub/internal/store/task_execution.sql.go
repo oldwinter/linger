@@ -1189,6 +1189,7 @@ SELECT item.id AS task_id,item.tenant_id,item.title,item.state AS work_item_stat
        item.task_desired_control,item.task_control_revision,item.task_control_settled_revision,
        item.task_control_outcome,item.task_control_payload,item.task_execution_updated_at,
        generation.result_agent_actor_id,generation.coordinator_actor_id,generation.spec,generation.spec_hash,
+       COALESCE(generation.coordinator_context_key,'')::text AS coordinator_context_key,
        COALESCE(work_room.room_id,origin.room_id)::text AS event_room_id,
        COALESCE(origin.room_id,live.home_room_id,'')::text AS origin_room_id
 FROM work_items item
@@ -1230,6 +1231,7 @@ type LockTaskExecutionSnapshotRow struct {
 	CoordinatorActorID         pgtype.Text        `json:"coordinator_actor_id"`
 	Spec                       []byte             `json:"spec"`
 	SpecHash                   []byte             `json:"spec_hash"`
+	CoordinatorContextKey      string             `json:"coordinator_context_key"`
 	EventRoomID                string             `json:"event_room_id"`
 	OriginRoomID               string             `json:"origin_room_id"`
 }
@@ -1265,6 +1267,7 @@ func (q *Queries) LockTaskExecutionSnapshot(ctx context.Context, taskID string) 
 		&i.CoordinatorActorID,
 		&i.Spec,
 		&i.SpecHash,
+		&i.CoordinatorContextKey,
 		&i.EventRoomID,
 		&i.OriginRoomID,
 	)

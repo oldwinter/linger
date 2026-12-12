@@ -492,6 +492,34 @@ paths:
           $ref: ../components/common.yaml#/components/responses/Unauthenticated
         "404":
           $ref: ../components/common.yaml#/components/responses/NotFound
+  /v0/rooms/{roomId}/agents/{agentId}/proactive/track:
+    parameters:
+      - $ref: "#/components/parameters/RoomId"
+      - $ref: "#/components/parameters/AgentId"
+    post:
+      tags:
+        - Agent Messages
+      operationId: recordProactiveTrack
+      summary: Record a lightweight tracking item from Stage-1 proactive triage without waking AnotherMe
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: ../components/proactive.yaml#/components/schemas/ProactiveTrackRequest
+      responses:
+        "200":
+          description: The tracking item was recorded or already existed idempotently.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/proactive.yaml#/components/schemas/ProactiveTrackResponse
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
   /v0/rooms/{roomId}/agents/{agentId}/task-progress:
     parameters:
       - $ref: "#/components/parameters/RoomId"

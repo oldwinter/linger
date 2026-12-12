@@ -73,6 +73,12 @@ func TestStreamAgentWakes(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Context refresh event was not flushed")
 	}
+	broker.Publish(realtime.Event{Topic: realtime.AgentInboxWakeTopic, Kind: realtime.TaskProgressKind, ContextKey: "context-3"})
+	select {
+	case <-recorder.flushed:
+	case <-time.After(time.Second):
+		t.Fatal("task progress event was not flushed")
+	}
 	cancel()
 	select {
 	case <-done:
@@ -88,7 +94,8 @@ func TestStreamAgentWakes(t *testing.T) {
 		t.Fatalf("missing reconcile event: %q", body)
 	}
 	if !strings.Contains(body, "event: run.queued\ndata: {\"context_key\":\"context-1\"}") ||
-		!strings.Contains(body, "event: run.steered\ndata: {\"context_key\":\"context-2\"}") {
-		t.Fatalf("missing run hints: %q", body)
+		!strings.Contains(body, "event: run.steered\ndata: {\"context_key\":\"context-2\"}") ||
+		!strings.Contains(body, "event: task.progress\ndata: {\"context_key\":\"context-3\"}") {
+		t.Fatalf("missing run/task hints: %q", body)
 	}
 }

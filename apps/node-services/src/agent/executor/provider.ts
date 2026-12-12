@@ -196,6 +196,8 @@ export interface ExecutionSpec {
   reasoningEffortOverride?: string;
   /** Optional per-Run model override (same harness, e.g. Routine model_override). */
   modelOverride?: string;
+  /** Marks a bounded zero-tool continuation turn after an empty assistant turn. */
+  toolFreeContinuation?: boolean;
   signal?: AbortSignal;
   resources?: ProviderResourceBundle;
   runContext?: ProviderRunContext;
