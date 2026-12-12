@@ -989,21 +989,8 @@ func (s *AppStore) ToggleRoutineEnabled(ctx context.Context, routineID string, e
 		s.SetTransientError(api.PresentError(err))
 		return api.Routine{}, err
 	}
-	s.mu.Lock()
-	replaced := false
-	for i := range s.routines {
-		if s.routines[i].ID == updated.ID {
-			s.routines[i] = updated
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		s.routines = append([]api.Routine{updated}, s.routines...)
-	}
-	s.transientError = ""
-	s.mu.Unlock()
-	s.notify()
+	s.ApplyRoutineChange(ctx, client, targetID, &updated)
+	s.ClearTransientError()
 	return updated, nil
 }
 

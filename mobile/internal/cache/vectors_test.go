@@ -44,10 +44,11 @@ func TestHybridSearchFTS5AndQuantizedVectorsRRF(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertWikiNodes: %v", err)
 	}
-	if err := store.UpsertRoutines(ctx, []api.Routine{
+	pages := cache.RoutinePages{"room_1": {
 		{ID: "rt_1", RoomID: "room_1", Name: "Monday Security Audit", Instruction: "Check expiring API keys and tokens every Monday", Enabled: true, UpdatedAt: now},
-	}); err != nil {
-		t.Fatalf("UpsertRoutines: %v", err)
+	}}
+	if err := store.SyncRoutines(ctx, "ten_1", pages, pages.Visible()); err != nil {
+		t.Fatalf("SyncRoutines: %v", err)
 	}
 
 	st, err := store.Stats(ctx)

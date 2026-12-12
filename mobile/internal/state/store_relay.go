@@ -83,6 +83,14 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.client = nil
 	prevCache := s.cacheStore
 	s.cacheStore = nil
+	s.routineSession = &routineSession{}
+	s.routines = nil
+	s.rooms = nil
+	s.tenantID = ""
+	s.pendingRoutines = nil
+	s.streamSeen = false
+	s.refreshRunning = false
+	s.refreshPending = false
 	s.phase = PhaseConnecting
 	s.sseState = realtime.StateDisconnected
 	s.transientError = ""

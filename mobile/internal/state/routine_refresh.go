@@ -4,16 +4,18 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/http"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 )
 
-// nil refreshes every room. An empty set leaves the routine snapshot untouched.
+// nil refreshes all Rooms. An empty set reconciles only membership changes.
 type routineRooms map[string]bool
 
 func (s *AppStore) scheduleCoalescedRefresh(ctx context.Context, gen uint64) {
@@ -61,6 +63,24 @@ func (s *AppStore) scheduleRefresh(ctx context.Context, gen uint64, targets rout
 	}()
 }
 
+// Each connection owns a separate lock. A slow request on a previous host
+// cannot block the next host or publish into its cache.
+type routineSession struct {
+	mu     sync.Mutex
+	tenant string
+	pages  cache.RoutinePages
+	retry  map[string]*api.APIError
+}
+
+func (s *AppStore) routineSessionFor(client *api.Client) (*routineSession, *cache.Store) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if client == nil || client != s.client {
+		return nil, nil
+	}
+	return s.routineSession, s.cacheStore
+}
+
 // RefreshRoutines is used for an explicit pull-to-refresh in Work.
 func (s *AppStore) RefreshRoutines(ctx context.Context) error {
 	s.mu.RLock()
@@ -71,138 +91,234 @@ func (s *AppStore) RefreshRoutines(ctx context.Context) error {
 	}
 	if len(rooms) == 0 && tenant != "" {
 		page, err := client.ListRooms(ctx, tenant, 50, "")
-		if err != nil {
+		if err != nil && !routineAccessLost(err) {
 			return err
 		}
-		rooms = page.Items
+		complete := !page.Page.HasMore && (page.Page.NextCursor == nil || *page.Page.NextCursor == "")
+		return s.refreshRoutines(ctx, client, tenant, page.Items, nil, complete)
 	}
-	s.refreshRoutines(ctx, client, rooms, nil)
-	return ctx.Err()
+	return s.refreshRoutines(ctx, client, tenant, rooms, nil, false)
 }
 
-func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, rooms []api.RoomListItem, targets routineRooms) {
-	s.routineMu.Lock()
-	defer s.routineMu.Unlock()
-	s.mu.RLock()
-	prev := slices.Clone(s.routines)
-	current := s.client == client
-	s.mu.RUnlock()
-	if !current || ctx.Err() != nil {
+// RoomRoutines uses the source Room, which can differ from a shared routine's
+// canonical RoomID. A filtered read must obey the same revocations as a full one.
+func (s *AppStore) RoomRoutines(ctx context.Context, client *api.Client, room string, online bool) ([]api.Routine, bool, error) {
+	session, cs := s.routineSessionFor(client)
+	if session == nil {
+		return nil, false, context.Canceled
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if !online {
+		return slices.Clone(session.pages[room]), true, nil
+	}
+	result := session.fetch(ctx, client, room)
+	session.apply(result)
+	if err := s.publishRoutines(ctx, client, session, cs); err != nil {
+		return nil, false, err
+	}
+	items := slices.Clone(session.pages[room])
+	if result.err != nil && len(items) == 0 {
+		return nil, false, result.err
+	}
+	return items, result.err != nil, nil
+}
+
+func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, tenant string, rooms []api.RoomListItem, targets routineRooms, complete bool) error {
+	session, cs := s.routineSessionFor(client)
+	if session == nil {
+		return context.Canceled
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	switched := session.tenant != tenant
+	if switched || session.pages == nil {
+		pages := cache.RoutinePages{}
+		if cs != nil {
+			var err error
+			pages, err = cs.RoutinePages(ctx, tenant)
+			if err != nil {
+				return err
+			}
+		}
+		session.tenant, session.pages, session.retry = tenant, pages, nil
+		targets = nil
+	}
+	seen := routineRooms{}
+	var selected []string
+	for _, rm := range rooms {
+		if strings.TrimSpace(rm.ID) == "" || rm.Kind == "thread" || seen[rm.ID] || (rm.TenantID != "" && rm.TenantID != tenant) {
+			continue
+		}
+		seen[rm.ID] = true
+		if _, known := session.pages[rm.ID]; !known || targets == nil || targets[rm.ID] {
+			selected = append(selected, rm.ID)
+		}
+	}
+	// An absent room on a partial page may simply have moved down the
+	// list. Verify an explicit hint for it instead of assuming revocation.
+	var removed []string
+	for room := range session.pages {
+		if seen[room] {
+			continue
+		}
+		if complete {
+			removed = append(removed, room)
+		} else if targets[room] {
+			selected = append(selected, room)
+		}
+	}
+	if !switched && len(removed) == 0 && len(selected) == 0 {
+		return nil
+	}
+	results := fetchAllRoomRoutines(ctx, selected, func(room string) routineResult {
+		// A replayed hint that arrived before this GET is covered by it.
+		// Hints arriving after the GET starts remain queued for a second read.
+		s.mu.Lock()
+		if s.client == client {
+			delete(s.pendingRoutines, room)
+		}
+		s.mu.Unlock()
+		return session.fetch(ctx, client, room)
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	for _, room := range removed {
+		delete(session.pages, room)
+		delete(session.retry, room)
+	}
+	for _, result := range results {
+		session.apply(result)
+	}
+	return s.publishRoutines(ctx, client, session, cs)
+}
+
+func (s *AppStore) publishRoutines(ctx context.Context, client *api.Client, session *routineSession, cs *cache.Store) error {
+	visible := session.pages.Visible()
+	s.mu.Lock()
+	if s.client != client || s.routineSession != session || s.cacheStore != cs {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.routines = visible
+	s.mu.Unlock()
+	if cs != nil {
+		// Don't lose a committed deletion if its caller leaves the screen.
+		return cs.SyncRoutines(context.WithoutCancel(ctx), session.tenant, session.pages, visible)
+	}
+	return nil
+}
+
+// ApplyRoutineChange reconciles a successful write even on legacy hosts
+// without invalidation events. Delete every alias of a locally deleted ID.
+func (s *AppStore) ApplyRoutineChange(ctx context.Context, client *api.Client, id string, updated *api.Routine) {
+	session, cs := s.routineSessionFor(client)
+	if session == nil {
 		return
 	}
-	var retained []api.Routine
-	if targets != nil {
-		rooms = slices.DeleteFunc(slices.Clone(rooms), func(r api.RoomListItem) bool { return !targets[r.ID] })
-		for _, rt := range prev {
-			if !targets[rt.RoomID] {
-				retained = append(retained, rt)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	found := false
+	for room, rows := range session.pages {
+		if updated == nil {
+			session.pages[room] = slices.DeleteFunc(rows, func(rt api.Routine) bool { return rt.ID == id })
+			continue
+		}
+		for i := range rows {
+			if rows[i].ID == id {
+				rows[i] = *updated
+				found = true
 			}
 		}
 	}
-	loaded := fetchAllRoomRoutines(ctx, client, rooms, prev)
-	s.mu.Lock()
-	if s.client != client || ctx.Err() != nil {
-		s.mu.Unlock()
-		return
-	}
-	s.routines = mergeRoutines(loaded, retained)
-	cs := s.cacheStore
-	s.mu.Unlock()
-	if cs != nil {
-		_ = cs.UpsertRoutines(ctx, loaded)
-	}
-}
-
-// ApplyRoutineChange keeps subsequent passive Work reads consistent with a
-// successful local mutation, even on hosts that don't publish routine events.
-func (s *AppStore) ApplyRoutineChange(ctx context.Context, client *api.Client, id string, updated *api.Routine) {
-	s.routineMu.Lock()
-	defer s.routineMu.Unlock()
-	s.mu.Lock()
-	if s.client != client {
-		s.mu.Unlock()
-		return
-	}
-	s.routines = slices.DeleteFunc(s.routines, func(r api.Routine) bool { return r.ID == id })
-	if updated != nil {
-		s.routines = mergeRoutines([]api.Routine{*updated}, s.routines)
-	}
-	cs := s.cacheStore
-	s.mu.Unlock()
-	if cs != nil {
-		if updated != nil {
-			_ = cs.UpsertRoutines(ctx, []api.Routine{*updated})
-		} else {
-			_ = cs.DeleteRoutine(ctx, id)
+	if updated != nil && !found {
+		if session.pages == nil {
+			session.pages = cache.RoutinePages{}
 		}
+		session.pages[updated.RoomID] = append(session.pages[updated.RoomID], *updated)
+	}
+	if err := s.publishRoutines(ctx, client, session, cs); err != nil && !errors.Is(err, context.Canceled) {
+		s.SetTransientError(api.PresentError(err))
 	}
 }
 
-func fetchAllRoomRoutines(ctx context.Context, client *api.Client, rooms []api.RoomListItem, previous []api.Routine) []api.Routine {
-	if client == nil || len(rooms) == 0 {
-		return nil
+type routineResult struct {
+	room  string
+	items []api.Routine
+	err   error
+}
+
+func (session *routineSession) fetch(ctx context.Context, client *api.Client, room string) routineResult {
+	if retry := session.retry[room]; retry != nil && time.Now().Before(retry.RetryAfter) {
+		return routineResult{room: room, err: retry}
 	}
+	items, err := client.ListRoomRoutines(ctx, room)
+	return routineResult{room: room, items: items, err: err}
+}
+
+func (session *routineSession) apply(r routineResult) {
+	delete(session.retry, r.room)
+	if session.pages == nil {
+		session.pages = cache.RoutinePages{}
+	}
+	if r.err == nil {
+		session.pages[r.room] = r.items
+		return
+	}
+	if routineAccessLost(r.err) {
+		session.pages[r.room] = nil
+		return
+	}
+	var e *api.APIError
+	if errors.As(r.err, &e) && (e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable) && !e.RetryAfter.IsZero() {
+		if session.retry == nil {
+			session.retry = make(map[string]*api.APIError)
+		}
+		session.retry[r.room] = e
+	}
+	// Transient failures leave the last successful list intact. An unseen room
+	// is retried on the next targeted or full refresh, not every unrelated event.
+	if _, known := session.pages[r.room]; !known {
+		session.pages[r.room] = nil
+	}
+}
+
+func routineAccessLost(err error) bool {
+	var e *api.APIError
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	}
+	return false
+}
+
+func fetchAllRoomRoutines(ctx context.Context, rooms []string, fetch func(string) routineResult) []routineResult {
 	const maxConcurrent = 4
+	results := make([]routineResult, len(rooms))
 	sem := make(chan struct{}, maxConcurrent)
-	results := make([][]api.Routine, len(rooms))
-	requested := map[string]bool{}
 	var wg sync.WaitGroup
-	for i, rm := range rooms {
-		if strings.TrimSpace(rm.ID) == "" || rm.Kind == "thread" || requested[rm.ID] {
-			continue
-		}
-		requested[rm.ID] = true
+	for i, room := range rooms {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
 			return nil
 		}
-		wg.Add(1)
-		go func(idx int, roomID string) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
-			rts, err := client.ListRoomRoutines(ctx, roomID)
-			if err != nil {
-				var apiErr *api.APIError
-				if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
-					return
-				}
-				// A transient room failure should not erase the last successful snapshot.
-				for _, rt := range previous {
-					if rt.RoomID == roomID {
-						results[idx] = append(results[idx], rt)
-					}
-				}
-				return
-			}
-			results[idx] = rts
-		}(i, rm.ID)
+			results[i] = fetch(room)
+		})
 	}
 	wg.Wait()
-
-	return mergeRoutines(results...)
+	return results
 }
 
-func mergeRoutines(groups ...[]api.Routine) []api.Routine {
-	seen := make(map[string]struct{})
-	var all []api.Routine
-	for _, res := range groups {
-		for _, rt := range res {
-			if rt.ID != "" {
-				if _, ok := seen[rt.ID]; ok {
-					continue
-				}
-				seen[rt.ID] = struct{}{}
-			}
-			all = append(all, rt)
-		}
-	}
-	sort.SliceStable(all, func(i, j int) bool {
-		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
-			return all[i].UpdatedAt.After(all[j].UpdatedAt)
-		}
-		return all[i].ID < all[j].ID
-	})
-	return all
+func (s *AppStore) matchesRoutineTenant(tenant string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return tenant == "" || tenant == s.tenantID
 }

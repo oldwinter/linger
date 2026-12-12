@@ -611,7 +611,17 @@ func TestProperty_NeedsYouInboxPartitionAndRoutineDedup_1676f4588(t *testing.T) 
 		}
 		defer func() { _ = cl.Close() }()
 
-		gotRoutines := fetchAllRoomRoutines(context.Background(), cl, rooms, nil)
+		session := &routineSession{}
+		ids := make([]string, len(rooms))
+		for i, room := range rooms {
+			ids[i] = room.ID
+		}
+		for _, result := range fetchAllRoomRoutines(context.Background(), ids, func(room string) routineResult {
+			return session.fetch(context.Background(), cl, room)
+		}) {
+			session.apply(result)
+		}
+		gotRoutines := session.pages.Visible()
 		seenRT := map[string]bool{}
 		for i, rt := range gotRoutines {
 			if seenRT[rt.ID] {

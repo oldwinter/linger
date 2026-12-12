@@ -1185,27 +1185,15 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 
 	snap := r.store.Snapshot()
 	client := r.store.Client()
-	if client == nil || !snap.Online {
-		cached := r.loadCachedRoutines(ctx, snap)
-		return WorkRoutineListResultDTO{
-			Items:   nonNilSlice(filterRoutinesByRoom(cached, roomFilter)),
-			Offline: true,
-		}, "", nil
-	}
-
-	if roomFilter != "" {
-		items, err := client.ListRoomRoutines(ctx, roomFilter)
+	if roomFilter != "" && client != nil {
+		items, offline, err := r.store.RoomRoutines(ctx, client, roomFilter, snap.Online)
 		if err != nil {
-			cached := filterRoutinesByRoom(r.loadCachedRoutines(ctx, snap), roomFilter)
-			if len(cached) > 0 {
-				return WorkRoutineListResultDTO{Items: cached, Offline: true}, "", nil
-			}
 			return nil, "", err
 		}
-		if cs := r.store.Cache(); cs != nil && len(items) > 0 {
-			_ = cs.UpsertRoutines(ctx, items)
-		}
-		return WorkRoutineListResultDTO{Items: nonNilSlice(items)}, "", nil
+		return WorkRoutineListResultDTO{Items: nonNilSlice(items), Offline: offline}, "", nil
+	}
+	if client == nil || !snap.Online {
+		return WorkRoutineListResultDTO{Items: nonNilSlice(filterRoutinesByRoom(snap.Routines, roomFilter)), Offline: true}, "", nil
 	}
 
 	if p.Refresh {
@@ -2002,15 +1990,6 @@ func (r *Runtime) loadCachedWorkItems(ctx context.Context, snap state.Snapshot) 
 		}
 	}
 	return snap.WorkItems
-}
-
-func (r *Runtime) loadCachedRoutines(ctx context.Context, snap state.Snapshot) []api.Routine {
-	if cs := r.store.Cache(); cs != nil {
-		if cached, err := cs.ListRoutines(ctx); err == nil && len(cached) > 0 {
-			return cached
-		}
-	}
-	return snap.Routines
 }
 
 func (r *Runtime) resolveWorkItemVersion(workItemID string, provided int64) int64 {

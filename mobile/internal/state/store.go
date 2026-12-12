@@ -175,7 +175,7 @@ type AppStore struct {
 	refreshRunning     bool
 	refreshPending     bool
 	pendingRoutines    routineRooms
-	routineMu          sync.Mutex
+	routineSession     *routineSession
 	streamSeen         bool
 	uiPending          []func()
 	activeTab          int
@@ -687,16 +687,29 @@ func (s *AppStore) Cache() *cache.Store {
 
 // ClearCache wipes cached tables in the active host's SQLite store and refreshes CacheStats.
 func (s *AppStore) ClearCache(ctx context.Context) error {
-	cs := s.Cache()
+	s.mu.RLock()
+	cs, session := s.cacheStore, s.routineSession
+	s.mu.RUnlock()
 	if cs == nil {
 		return nil
+	}
+	if session != nil {
+		session.mu.Lock()
+		defer session.mu.Unlock()
 	}
 	if err := cs.Clear(ctx); err != nil {
 		return err
 	}
 	st, _ := cs.Stats(ctx)
 	s.mu.Lock()
-	s.cacheStats = st
+	if s.cacheStore == cs && s.routineSession == session {
+		if session != nil {
+			session.pages = nil
+			session.retry = nil
+		}
+		s.routines = nil
+		s.cacheStats = st
+	}
 	s.mu.Unlock()
 	s.notify()
 	return nil
@@ -1046,6 +1059,9 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.cacheStore = nil
 	s.tenantID = profile.TenantID
 	s.routines = nil
+	s.rooms = nil
+	s.routineSession = &routineSession{tenant: profile.TenantID}
+	s.pendingRoutines = nil
 	s.streamSeen = false
 	s.refreshRunning = false
 	s.refreshPending = false
@@ -1382,6 +1398,7 @@ func (s *AppStore) Disconnect() {
 	s.activeRuns = nil
 	s.workItems = nil
 	s.routines = nil
+	s.routineSession = nil
 	s.pocketNotes = nil
 	s.documents = nil
 	s.computers = nil
@@ -1473,7 +1490,7 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	var runningTasks []api.TenantRunningTask
 	runningRoomSet := map[string]bool{}
 	var workItems []api.WorkItem
-	var roomsLoaded bool
+	var roomsLoaded, directoryComplete bool
 	var notes []api.PocketNote
 	var docs []api.Document
 	var computers []api.LocalComputer
@@ -1530,6 +1547,9 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 			if rp, rErr := client.ListRooms(ctx, tenantID, 50, ""); rErr == nil {
 				rooms = rp.Items
 				roomsLoaded = true
+				directoryComplete = !rp.Page.HasMore && (rp.Page.NextCursor == nil || *rp.Page.NextCursor == "")
+			} else if routineAccessLost(rErr) {
+				roomsLoaded, directoryComplete = true, true
 			}
 		})
 		runBounded(func() {
@@ -1608,14 +1628,15 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 			}
 		})
 		wg.Wait()
-
-		if roomsLoaded && (targets == nil || len(targets) > 0) {
-			s.refreshRoutines(ctx, client, rooms, targets)
-		}
 	} else {
 		if dp, dErr := client.ListLibraryDocuments(ctx, 50, ""); dErr == nil {
 			docs = dp.Items
 		}
+	}
+
+	// Reconcile membership even on directory or unrelated invalidations.
+	if err := s.refreshRoutines(ctx, client, tenantID, rooms, targets, directoryComplete); err != nil {
+		return err
 	}
 
 	// Legacy fallback: only scan the first 12 rooms when connected to an older host
@@ -1644,6 +1665,9 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.identityHostID = ""
 	}
 	s.tenants = tenants
+	if !roomsLoaded && tenantID == s.tenantID {
+		rooms = append([]api.RoomListItem(nil), s.rooms...)
+	}
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
 	// Clone slices so post-unlock cache upserts cannot race with store mutations.
@@ -1890,7 +1914,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 		},
 		OnRoomEvent: func(ev api.RoomEventEnvelope) {
 			s.handleLiveRoomEvent(ctx, gen, ev)
-			if ev.EventType == "routine.changed" {
+			if ev.EventType == "routine.changed" && s.matchesRoutineTenant(ev.TenantID) {
 				s.scheduleRefresh(ctx, gen, routineRooms{ev.RoomID: true})
 			}
 			_ = tracker.HandleRoomEvent(ctx, ev)
@@ -1900,7 +1924,9 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 			targets := routineRooms{}
 			if inv.Resource == "room" && inv.ID != "" {
 				s.catchUpCurrentRoom(ctx, gen, inv)
-				targets[inv.ID] = true
+				if s.matchesRoutineTenant(inv.TenantID) {
+					targets[inv.ID] = true
+				}
 			}
 			s.scheduleRefresh(ctx, gen, targets)
 		},
@@ -2063,7 +2089,14 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	rooms, _ := cs.ListRooms(ctx, tenantID)
 	wis, _ := cs.ListWorkItems(ctx, tenantID)
 	docs, _ := cs.ListDocuments(ctx, tenantID)
-	rts, _ := cs.ListRoutines(ctx)
+	pages, err := cs.RoutinePages(ctx, tenantID)
+	if err != nil {
+		pages = cache.RoutinePages{}
+	}
+	rts := pages.Visible()
+	if err == nil {
+		_ = cs.SyncRoutines(ctx, tenantID, pages, rts)
+	}
 	var notes []api.PocketNote
 	if tenantID != "" {
 		notes, _ = cs.ListPocketNotes(ctx, tenantID)
@@ -2083,9 +2116,8 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	if len(wis) > 0 && len(s.workItems) == 0 {
 		s.workItems = wis
 	}
-	if len(rts) > 0 && len(s.routines) == 0 {
-		s.routines = rts
-	}
+	s.routineSession = &routineSession{tenant: tenantID, pages: pages}
+	s.routines = rts
 	if len(docs) > 0 && len(s.documents) == 0 {
 		s.documents = docs
 	}
