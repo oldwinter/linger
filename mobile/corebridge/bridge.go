@@ -1,7 +1,6 @@
 package corebridge
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -831,19 +830,6 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		}
 		r.coalescer.MarkDirty("room:" + p.RoomID)
 		return map[string]any{"loaded": true, "room_id": p.RoomID}, "", nil
-
-	case "replay.project":
-		var input state.ReplayCase
-		decoder := json.NewDecoder(bytes.NewReader(payload))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&input); err != nil {
-			return nil, "INVALID_PAYLOAD", err
-		}
-		run, err := state.ReplayRoomMessages(input, r.cfg.AppVersion)
-		if err != nil {
-			return nil, "INVALID_PAYLOAD", err
-		}
-		return run, "", nil
 
 	case "rooms.sendMessage":
 		var p struct {

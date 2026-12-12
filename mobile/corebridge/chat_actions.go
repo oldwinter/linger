@@ -1,6 +1,7 @@
 package corebridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/state"
 )
 
 const (
@@ -27,6 +29,18 @@ const (
 
 func (r *Runtime) dispatchChatAction(ctx context.Context, actionType string, payload json.RawMessage) (any, string, bool, error) {
 	switch actionType {
+	case "replay.project":
+		var input state.ReplayCase
+		decoder := json.NewDecoder(bytes.NewReader(payload))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&input); err != nil {
+			return nil, "INVALID_PAYLOAD", true, err
+		}
+		run, err := state.ReplayRoomMessages(input, r.cfg.AppVersion)
+		if err != nil {
+			return nil, "INVALID_PAYLOAD", true, err
+		}
+		return run, "", true, nil
 	case "rooms.uploadAttachment":
 		data, code, err := r.handleUploadAttachment(ctx, payload)
 		return data, code, true, err
