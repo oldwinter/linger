@@ -14,6 +14,8 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
+const historyPageSize = 200
+
 // ErrHistoryTooLarge reports a conversation over the sharing limit of 10,000 messages or 100 MB.
 var ErrHistoryTooLarge = errors.New("this conversation is too large to share")
 
@@ -99,7 +101,7 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 	var sourceBytes int64
 	cursor := ""
 	for {
-		rows, err := q.ListMessagesForRoomAccount(ctx, store.ListMessagesForRoomAccountParams{RoomID: roomID, AccountID: accountID, Cursor: cursor, PageLimit: 200})
+		rows, err := q.ListMessagesForRoomAccount(ctx, store.ListMessagesForRoomAccountParams{RoomID: roomID, AccountID: accountID, Cursor: cursor, PageLimit: historyPageSize})
 		if err != nil {
 			return 0, err
 		}
@@ -119,7 +121,7 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 		}
 		pages = append(pages, rows)
 		nextCursor := rows[0].ID
-		if nextCursor == "" || nextCursor == cursor || len(rows) < 200 {
+		if nextCursor == "" || nextCursor == cursor || len(rows) < historyPageSize {
 			break
 		}
 		cursor = nextCursor
@@ -134,7 +136,25 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 		}
 	}
 	var totalBytes int64
+	avatars := make(map[store.GetHumanActorAvatarImageParams]string)
+	var files map[string][]store.ListMessageAttachmentsRow
 	for index, row := range all {
+		if index%historyPageSize == 0 {
+			batch := all[index:min(index+historyPageSize, len(all))]
+			ids := make([]string, len(batch))
+			for i, message := range batch {
+				ids[i] = message.ID
+			}
+			attachments, err := q.ListMessageAttachments(ctx, ids)
+			if err != nil {
+				return 0, err
+			}
+			// Preserve the query's per-message segment visibility and attachment order.
+			files = make(map[string][]store.ListMessageAttachmentsRow)
+			for _, file := range attachments {
+				files[file.MessageID] = append(files[file.MessageID], file)
+			}
+		}
 		content, err := storedMessageContent(row.Body, row.Segments)
 		if err != nil {
 			return 0, err
@@ -148,11 +168,7 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 			}
 			model.Card = historyCardPresentation(raw)
 		}
-		attachments, err := q.ListMessageAttachments(ctx, []string{row.ID})
-		if err != nil {
-			return 0, err
-		}
-		for _, file := range attachments {
+		for _, file := range files[row.ID] {
 			item := historyAttachment{ID: file.ID, Filename: file.Filename, MediaType: file.MediaType, SizeBytes: file.SizeBytes}
 			if file.Available && safeHistoryImage(file.MediaType) {
 				if file.SizeBytes < 0 {
@@ -191,11 +207,15 @@ func (s *Service) copyRoomHistory(ctx context.Context, q *store.Queries, account
 			model.Attachments = append(model.Attachments, item)
 		}
 		if row.AuthorKind == "human" {
-			avatar, err := q.GetHumanActorAvatarImage(ctx, store.GetHumanActorAvatarImageParams{
-				TenantID: row.TenantID, ActorID: row.AuthorActorID,
-			})
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return 0, err
+			key := store.GetHumanActorAvatarImageParams{TenantID: row.TenantID, ActorID: row.AuthorActorID}
+			avatar, ok := avatars[key]
+			if !ok {
+				avatar, err = q.GetHumanActorAvatarImage(ctx, key)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return 0, err
+				}
+				// Empty results are stable for the lifetime of this snapshot too.
+				avatars[key] = avatar
 			}
 			if strings.HasPrefix(avatar, "data:image/png;base64,") || strings.HasPrefix(avatar, "data:image/jpeg;base64,") {
 				model.AvatarImage = avatar
