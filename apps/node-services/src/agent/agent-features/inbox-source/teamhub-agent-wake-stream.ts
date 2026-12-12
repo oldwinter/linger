@@ -12,6 +12,7 @@ export type AgentWakeStreamHandle = TeamHubWakeStreamHandle;
 
 const CONTEXT_DISPATCH_CONCURRENCY = 4;
 const PENDING_HINT_CAPACITY = 256;
+const OVERFLOW_RECONCILE_INTERVAL_MS = 1_000;
 // Reconcile wakes the Task Worker, so a persistently failing reconcile must
 // back off instead of turning into a steady claim loop against TeamHub.
 const RECONCILE_RETRY_BASE_MS = 1_000;
@@ -67,17 +68,31 @@ export function createTeamHubAgentWakeStream(options: {
     const busy = new Set<string>();
     const running = new Set<Promise<void>>();
     let pendingCount = 0;
-    let overflowed = false;
+    let overflowPending = false;
+    let overflowTimer: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
     let reconcilePending = false;
     let reconcileTask: Promise<void> | undefined;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let retryDelayMs = RECONCILE_RETRY_BASE_MS;
     const reconcile = () => {
-      if (closed || reconcileTask || retryTimer || !reconcilePending) return;
+      if (closed || reconcileTask || retryTimer) return;
+      if (!reconcilePending && (!overflowPending || overflowTimer)) return;
+      // Consume only losses known at the start of this scan. Later drops
+      // need another pass even if the queue drains before the timer fires.
+      if (overflowPending && !overflowTimer) {
+        overflowTimer = setTimeout(() => {
+          overflowTimer = undefined;
+          reconcile();
+        }, OVERFLOW_RECONCILE_INTERVAL_MS);
+        overflowTimer.unref();
+      }
+      overflowPending = false;
       reconcilePending = false;
       reconcileTask = Promise.resolve()
-        .then(options.onReconcile)
+        .then(() => {
+          if (!closed) return options.onReconcile();
+        })
         .then(() => {
           retryDelayMs = RECONCILE_RETRY_BASE_MS;
         })
@@ -116,7 +131,6 @@ export function createTeamHubAgentWakeStream(options: {
         ).finally(() => {
           busy.delete(key);
           running.delete(task);
-          if (pendingCount === 0 && busy.size === 0) overflowed = false;
           pump();
         });
         running.add(task);
@@ -138,10 +152,8 @@ export function createTeamHubAgentWakeStream(options: {
           return;
         }
         if (pendingCount >= PENDING_HINT_CAPACITY) {
-          if (!overflowed) {
-            overflowed = true;
-            requestReconcile();
-          }
+          overflowPending = true;
+          reconcile();
           return;
         }
         hints.push(hint);
@@ -155,6 +167,8 @@ export function createTeamHubAgentWakeStream(options: {
         pending.clear();
         pendingCount = 0;
         reconcilePending = false;
+        overflowPending = false;
+        clearTimeout(overflowTimer);
         clearTimeout(retryTimer);
       },
       async close() {

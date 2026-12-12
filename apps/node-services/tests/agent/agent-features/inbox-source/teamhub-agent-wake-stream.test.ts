@@ -403,6 +403,96 @@ describe("TeamHub Agent wake stream", () => {
     }
   });
 
+  it.each(["during", "after"])(
+    "observes a final drop %s the first overflow reconcile, even after drain",
+    async (when) => {
+      let finish!: () => void;
+      const first = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let visible = 0;
+      let revision = 1;
+      const reconcile = vi.fn(async () => {
+        const snapshot = revision;
+        if (snapshot === 1) await first;
+        visible = snapshot;
+      });
+      const stream = saturatedStream(reconcile);
+      try {
+        await stream.send(261);
+        expect(stream.changed).toHaveBeenCalledTimes(4);
+        expect(reconcile).toHaveBeenCalledOnce();
+        if (when === "after") {
+          finish();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(visible).toBe(1);
+        }
+        revision = 2;
+        await stream.send(1);
+        if (when === "during") await vi.advanceTimersByTimeAsync(1_500);
+        expect(reconcile).toHaveBeenCalledOnce();
+        finish();
+        stream.release();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stream.changed).toHaveBeenCalledTimes(260);
+        expect(stream.peak()).toBe(4);
+        expect(visible).toBe(2);
+        expect(reconcile).toHaveBeenCalledTimes(2);
+      } finally {
+        finish();
+        await stream.close();
+      }
+    },
+  );
+
+  it("limits sustained overflow to one scan per second and catches up without draining", async () => {
+    let revision = 0;
+    let visible = -1;
+    const reconcile = vi.fn(async () => {
+      visible = revision;
+    });
+    const stream = saturatedStream(reconcile);
+    try {
+      await stream.send(261);
+      for (let burst = 1; burst <= 35; burst++) {
+        await vi.advanceTimersByTimeAsync(100);
+        revision = burst;
+        await stream.send(10);
+        expect(reconcile).toHaveBeenCalledTimes(1 + Math.floor(burst / 10));
+      }
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(reconcile).toHaveBeenCalledTimes(5);
+      expect(visible).toBe(35);
+      expect(stream.changed).toHaveBeenCalledTimes(4);
+    } finally {
+      await stream.close();
+    }
+  });
+
+  it("retains overflow across disconnect and respects failed scan backoff and shutdown", async () => {
+    const reconcile = vi.fn().mockRejectedValue(new Error("unavailable"));
+    const stream = saturatedStream(reconcile);
+    try {
+      await stream.send(262);
+      stream.disconnect();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reconcile).toHaveBeenCalledTimes(2);
+      await stream.send(10);
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(reconcile).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reconcile).toHaveBeenCalledTimes(3);
+      await stream.send(1);
+      await stream.stop();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reconcile).toHaveBeenCalledTimes(3);
+      expect(stream.changed).toHaveBeenCalledTimes(4);
+    } finally {
+      await stream.close();
+    }
+  });
+
   it("backs off a failing reconcile and resets after a success", async () => {
     vi.useFakeTimers();
     const encoder = new TextEncoder();
@@ -459,3 +549,62 @@ describe("TeamHub Agent wake stream", () => {
     }
   });
 });
+
+function saturatedStream(onReconcile: () => Promise<void>) {
+  vi.useFakeTimers();
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let active = 0;
+  let peak = 0;
+  const changed = vi.fn(async () => {
+    peak = Math.max(peak, ++active);
+    await blocked;
+    active--;
+  });
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const handle = createTeamHubAgentWakeStream({
+    baseUrl: "http://teamhub.test",
+    serviceToken: "service-token",
+    fetch: async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(source) {
+            controller = source;
+          },
+        }),
+      ),
+    logger: { log: vi.fn(), child: vi.fn() },
+    onRunWake() {},
+    onContextChanged: changed,
+    onReconcile,
+  });
+  handle.start();
+  let id = 0;
+  const stop = () => {
+    const closing = handle.close();
+    release();
+    return closing;
+  };
+  return {
+    changed,
+    release,
+    peak: () => peak,
+    stop,
+    disconnect: () => controller.close(),
+    async send(count: number) {
+      const events = Array.from(
+        { length: count },
+        () =>
+          `event: context.changed\ndata: {"context_key":"context-${++id}","state_revision":"1"}\n\n`,
+      );
+      controller.enqueue(new TextEncoder().encode(events.join("")));
+      await vi.advanceTimersByTimeAsync(0);
+    },
+    async close() {
+      await stop();
+      vi.useRealTimers();
+    },
+  };
+}

@@ -192,9 +192,8 @@ export const bootstrapAgentManager = async (
     runtimeStatusPublisher,
   });
   const { agentManager } = application;
-  const refreshRuntimeContexts = () => application.refreshRuntimeState();
   const runtimeContextRefresh = createRuntimeContextRefresh(
-    refreshRuntimeContexts,
+    application.refreshRuntimeState,
   );
   const taskWorker = createTaskWorker({
     agentManager,

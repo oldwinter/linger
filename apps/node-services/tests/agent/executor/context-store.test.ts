@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createRuntimeContextRefresh } from "../../../src/agent/bootstrap/runtime-context-refresh.js";
 import type { ExecutionContextRecord } from "../../../src/agent/executor/context-ref.js";
 import { TeamHubExecutionContextStore } from "../../../src/agent/executor/context-store.js";
 import {
@@ -260,6 +261,81 @@ describe("TeamHub Execution Context store", () => {
       await store.refreshAvailableContexts();
       expect(getContext).toHaveBeenCalledTimes(2);
     } finally {
+      await store.close();
+    }
+  });
+
+  it("finishes every batch of eight and retries only the failing held Context", async () => {
+    vi.useFakeTimers();
+    const contexts = Array.from({ length: 24 }, (_, index) =>
+      runtimeContext("suspended", `room-${index + 1}`),
+    );
+    const keys = contexts.map((context) => context.context_key);
+    const reads = Array<number>(keys.length).fill(0);
+    let refreshing = false;
+    let active = 0;
+    let peak = 0;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const store = await startedStore({
+      getContext: async (key) => {
+        const index = keys.indexOf(key);
+        const context = contexts[index]!;
+        if (!refreshing) return context;
+        reads[index]!++;
+        peak = Math.max(peak, ++active);
+        try {
+          if (index === 1) throw new Error("Context unavailable");
+          await blocked;
+          return {
+            ...context,
+            target_residency: "active",
+            state_revision: "2",
+          };
+        } finally {
+          active--;
+        }
+      },
+    });
+    const prepared: number[] = [];
+    const scheduler = createRuntimeContextRefresh(async (retryKeys) => {
+      const { refreshed, failedKeys } =
+        await store.refreshAvailableContexts(retryKeys);
+      prepared.push(refreshed.length);
+      return failedKeys;
+    });
+    try {
+      for (const key of keys) await store.claimByKey(key);
+      refreshing = true;
+      scheduler.request();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads.slice(0, 8)).toEqual(Array(8).fill(1));
+      expect(reads.slice(8)).toEqual(Array(16).fill(0));
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect
+        .soft(
+          (await store.list()).filter(
+            (record) => record.targetResidency === "active",
+          ),
+        )
+        .toHaveLength(23);
+      expect.soft(reads).toEqual(Array(24).fill(1));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(reads).toEqual([1, 3, ...Array(22).fill(1)]);
+      expect(prepared).toEqual([23, 0, 0]);
+      expect(peak).toBe(8);
+      expect(await store.releaseIfIdle({ ...roomRef, roomId: "room-2" })).toBe(
+        true,
+      );
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(reads[1]).toBe(3);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      release();
+      await scheduler.close();
       await store.close();
     }
   });
