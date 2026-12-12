@@ -96,6 +96,7 @@
     <string name="ops_compute_host_telemetry">%1$d 核 CPU · 负载 %2$s · 内存 %3$s / %4$s</string>
 
     <!-- Compute: Local Computers -->
+    <string name="ops_compute_target_error">%1$s 的模型暂不可用，请重试。</string>
     <string name="ops_compute_computers_title">本地电脑（%1$d）</string>
     <string name="ops_compute_computers_subtitle">本地运行时、主机权限、Chrome 连接与技能扫描</string>
     <string name="ops_compute_computers_empty">当前工作区尚未接入本地电脑。</string>

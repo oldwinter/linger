@@ -84,6 +84,7 @@ fun LiveComputeSection(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
 
+    val modelTargetId = ui.modelTargetId
     val scanDonePattern = stringResource(R.string.ops_compute_scan_done)
     val removedComputerPattern = stringResource(R.string.ops_compute_toast_computer_removed)
     val sourceUpdatedPattern = stringResource(R.string.ops_compute_toast_source_updated)
@@ -107,7 +108,10 @@ fun LiveComputeSection(
         if (!ui.computeError.isNullOrBlank()) {
             item(key = "compute_error") {
                 TownNoticeBanner(
-                    message = ui.computeError,
+                    message = if (ui.selectedComputerId.isBlank()) ui.computeError else stringResource(
+                        R.string.ops_compute_target_error,
+                        ui.activeComputer?.displayName?.ifBlank { null } ?: ui.selectedComputerId,
+                    ),
                     isError = true,
                     actionLabel = stringResource(R.string.ops_agents_retry),
                     onAction = { controller.refreshCompute() },
@@ -173,38 +177,40 @@ fun LiveComputeSection(
             }
 
             // 3. Model Source & BYOK Switcher
-            item(key = "model_source") {
-                ModelSourceCard(
-                    ui = ui,
-                    onSwitchLocal = {
-                        val cid = ui.activeComputerId
-                        if (cid.isNotBlank()) {
+            if (ui.computeLoading) {
+                item(key = "models_loading") {
+                    Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp, color = colors.ink)
+                    }
+                }
+            } else if (modelTargetId != null && ui.modelSource != null) {
+                item(key = "model_source") {
+                    ModelSourceCard(
+                        ui = ui,
+                        onSwitchLocal = {
                             controller.switchModelSource(
-                                computerId = cid,
+                                computerId = modelTargetId,
                                 mode = "local",
                                 runtime = "pi",
                                 successToast = String.format(sourceUpdatedPattern, sourceLocalLabel),
                             )
-                        }
-                    },
-                    onSwitchSubscription = { rt ->
-                        val cid = ui.activeComputerId
-                        if (cid.isNotBlank()) {
+                        },
+                        onSwitchSubscription = { rt ->
                             controller.switchModelSource(
-                                computerId = cid,
+                                computerId = modelTargetId,
                                 mode = "subscription",
                                 runtime = rt,
                                 successToast = String.format(sourceUpdatedPattern, sourceSubLabel),
                             )
-                        }
-                    },
-                    onOpenByok = { controller.openByokSheet() },
-                )
+                        },
+                        onOpenByok = { controller.openByokSheet(modelTargetId) },
+                    )
+                }
             }
 
             // 4. Local Models Manager
             val localModels = ui.localModels
-            if (localModels != null) {
+            if (modelTargetId != null && localModels != null) {
                 item(key = "local_models") {
                     LocalModelsCard(
                         view = localModels,
@@ -213,13 +219,13 @@ fun LiveComputeSection(
                         modelBusyActions = ui.modelBusyActions,
                         onRecheck = {
                             controller.recheckLocalModels(
-                                computerId = localModels.computer.computerId,
+                                computerId = modelTargetId,
                                 doneToast = recheckDoneToast,
                             )
                         },
                         onModelAction = { mod, action ->
                             controller.actOnLocalModel(
-                                computerId = localModels.computer.computerId,
+                                computerId = modelTargetId,
                                 modelId = mod.id,
                                 modelName = mod.displayName,
                                 action = action,
@@ -229,7 +235,7 @@ fun LiveComputeSection(
                         onRequestMakeRoom = { mod, unloadIds, unloadNames, shortfall ->
                             controller.openMakeRoomDialog(
                                 MakeRoomDialogState(
-                                    computerId = localModels.computer.computerId,
+                                    computerId = modelTargetId,
                                     modelId = mod.id,
                                     modelName = mod.displayName,
                                     unloadIds = unloadIds,
@@ -241,7 +247,7 @@ fun LiveComputeSection(
                         onRequestForceLoad = { mod ->
                             controller.openForceLoadDialog(
                                 ForceLoadDialogState(
-                                    computerId = localModels.computer.computerId,
+                                    computerId = modelTargetId,
                                     modelId = mod.id,
                                     modelName = mod.displayName,
                                     shortfallBytes = mod.errorShortfallBytes,
@@ -252,7 +258,7 @@ fun LiveComputeSection(
                         onRequestRemove = { mod ->
                             controller.openRemoveModelDialog(
                                 RemoveModelDialogState(
-                                    computerId = localModels.computer.computerId,
+                                    computerId = modelTargetId,
                                     modelId = mod.id,
                                     modelName = mod.displayName,
                                 ),
@@ -309,7 +315,7 @@ fun LiveComputeSection(
         )
     }
 
-    if (ui.byokSheetOpen) {
+    if (ui.byokSheetOpen && modelTargetId != null) {
         ByokConfigSheet(
             status = ui.modelSource?.status,
             busy = ui.byokBusy,
@@ -321,14 +327,14 @@ fun LiveComputeSection(
             onDismiss = { controller.dismissByokSheet() },
             onDismissBrowser = { controller.dismissByokBrowserSheet() },
             onTestConnection = { draft ->
-                controller.testByokConnection(ui.activeComputerId, draft)
+                controller.testByokConnection(modelTargetId, draft)
             },
             onBrowseModels = { draft ->
-                controller.fetchByokProviderModels(ui.activeComputerId, draft)
+                controller.fetchByokProviderModels(modelTargetId, draft)
             },
             onApplyByok = { draft ->
                 controller.switchModelSource(
-                    computerId = ui.activeComputerId,
+                    computerId = modelTargetId,
                     mode = "byok",
                     runtime = draft.runtime,
                     byok = draft.toByokInput(),
@@ -339,7 +345,7 @@ fun LiveComputeSection(
         )
     }
 
-    ui.makeRoomDialog?.let { dlg ->
+    ui.makeRoomDialog?.takeIf { it.computerId == modelTargetId }?.let { dlg ->
         MakeRoomLoadSheet(
             dialog = dlg,
             busy = ui.modelBusyActions.containsKey(dlg.modelId),
@@ -358,7 +364,7 @@ fun LiveComputeSection(
         )
     }
 
-    ui.forceLoadDialog?.let { dlg ->
+    ui.forceLoadDialog?.takeIf { it.computerId == modelTargetId }?.let { dlg ->
         ForceLoadConfirmSheet(
             dialog = dlg,
             busy = ui.modelBusyActions.containsKey(dlg.modelId),
@@ -377,7 +383,7 @@ fun LiveComputeSection(
         )
     }
 
-    ui.removeModelDialog?.let { dlg ->
+    ui.removeModelDialog?.takeIf { it.computerId == modelTargetId }?.let { dlg ->
         RemoveModelConfirmSheet(
             dialog = dlg,
             busy = ui.modelBusyActions.containsKey(dlg.modelId),

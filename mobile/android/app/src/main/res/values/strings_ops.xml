@@ -96,6 +96,7 @@
     <string name="ops_compute_host_telemetry">%1$d CPUs &#183; Load %2$s &#183; RAM %3$s / %4$s</string>
 
     <!-- Compute: Local Computers -->
+    <string name="ops_compute_target_error">Models unavailable on %1$s. Try refreshing this computer.</string>
     <string name="ops_compute_computers_title">Local Computers (%1$d)</string>
     <string name="ops_compute_computers_subtitle">Runtimes, host permissions, Chrome link, and local skills</string>
     <string name="ops_compute_computers_empty">No Local Computers enrolled in this workspace.</string>

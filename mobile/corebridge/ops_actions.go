@@ -752,8 +752,8 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 			return OpsComputeSnapshotDTO{
 				Computers:          nonNilSlice(snap.Computers),
 				SelectedComputerID: selected,
-				LocalModels:        snap.LocalModels,
-				ModelSource:        snap.ModelSource,
+				LocalModels:        modelsForComputer(snap.LocalModels, selected),
+				ModelSource:        sourceForComputer(snap.ModelSource, selected),
 				CompanionStatus:    snap.CompanionStatus,
 				CompanionHealth:    snap.CompanionHealth,
 				RTTMs:              snap.RTTMs,
@@ -840,37 +840,36 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 			lm, err := client.GetLocalComputerModels(ctx, tenantID, selectedID)
 			mu.Lock()
 			defer mu.Unlock()
+			if err == nil && lm.Computer.ComputerID != selectedID {
+				err = errors.New("local models returned for a different computer")
+			}
 			if err != nil {
 				errs.LocalModels = api.PresentError(err)
-				if snap.LocalModels != nil && snap.LocalModels.Computer.ComputerID == selectedID {
-					localModels = snap.LocalModels
-				}
+				localModels = modelsForComputer(snap.LocalModels, selectedID)
 				return
 			}
-			cp := lm
-			localModels = &cp
+			localModels = &lm
 		}()
 		go func() {
 			defer wg.Done()
 			ms, err := client.GetLocalComputerModelSource(ctx, tenantID, selectedID)
 			mu.Lock()
 			defer mu.Unlock()
+			if err == nil && ms.ComputerID != selectedID {
+				err = errors.New("model source returned for a different computer")
+			}
 			if err != nil {
 				errs.ModelSource = api.PresentError(err)
-				if snap.ModelSource != nil && snap.ModelSource.ComputerID == selectedID {
-					modelSource = snap.ModelSource
-				}
+				modelSource = sourceForComputer(snap.ModelSource, selectedID)
 				return
 			}
-			cp := ms
-			modelSource = &cp
+			modelSource = &ms
 		}()
 		go func() {
 			defer wg.Done()
-			st := fetchOptionalSystemTelemetry(ctx, client, tenantID, selectedID)
-			mu.Lock()
-			systemTelemetry = st
-			mu.Unlock()
+			if st := fetchOptionalSystemTelemetry(ctx, client, tenantID, selectedID); st != nil && st.ComputerID == selectedID {
+				systemTelemetry = st
+			}
 		}()
 		wg.Wait()
 	}
@@ -1375,6 +1374,9 @@ func (r *Runtime) handleOpsModelSourceSwitch(ctx context.Context, payload json.R
 		return nil, "", err
 	}
 	r.coalescer.MarkDirty("live")
+	if view.ComputerID != computerID {
+		return nil, "", errors.New("model source returned for a different computer")
+	}
 	return OpsModelSourceDTO{
 		ComputerID:  computerID,
 		ModelSource: view,
@@ -1474,18 +1476,30 @@ func (r *Runtime) requireOpsClient() (*api.Client, string, error) {
 	return client, tenantID, nil
 }
 
+func modelsForComputer(view *api.LocalModelsView, id string) *api.LocalModelsView {
+	if view == nil || id == "" || view.Computer.ComputerID != id {
+		return nil
+	}
+	return view
+}
+
+func sourceForComputer(view *api.ModelSourceView, id string) *api.ModelSourceView {
+	if view == nil || id == "" || view.ComputerID != id {
+		return nil
+	}
+	return view
+}
+
 func (r *Runtime) latestLocalModelsView(ctx context.Context, client *api.Client, tenantID, computerID string) *api.LocalModelsView {
-	snap := r.store.Snapshot()
-	if snap.LocalModels != nil && snap.LocalModels.Computer.ComputerID == computerID {
-		return snap.LocalModels
+	if cached := modelsForComputer(r.store.Snapshot().LocalModels, computerID); cached != nil {
+		return cached
 	}
 	if client != nil && tenantID != "" && computerID != "" {
 		if lm, err := client.GetLocalComputerModels(ctx, tenantID, computerID); err == nil {
-			cp := lm
-			return &cp
+			return modelsForComputer(&lm, computerID)
 		}
 	}
-	return snap.LocalModels
+	return nil
 }
 
 func decodeComputerID(payload json.RawMessage) (string, string, error) {
@@ -1503,23 +1517,17 @@ func decodeComputerID(payload json.RawMessage) (string, string, error) {
 }
 
 func resolveSelectedComputerID(requested string, computers []api.LocalComputer, lm *api.LocalModelsView) string {
+	// Only an untargeted initial load may choose a default from the list.
 	if requested != "" {
-		if len(computers) == 0 {
-			return requested
-		}
-		for _, c := range computers {
-			if c.ComputerID == requested {
-				return requested
-			}
-		}
+		return requested
 	}
 	if len(computers) > 0 {
 		return computers[0].ComputerID
 	}
-	if lm != nil && lm.Computer.ComputerID != "" {
+	if lm != nil {
 		return lm.Computer.ComputerID
 	}
-	return requested
+	return ""
 }
 
 func isIgnorableCompanionError(err error) bool {

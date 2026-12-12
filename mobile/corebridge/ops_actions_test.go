@@ -633,3 +633,95 @@ func TestOpsDemoModeInteractiveAndRaceSafe(t *testing.T) {
 		t.Fatalf("expected INVALID_PAYLOAD for unsupported BYOK protocol, got err=%v resp=%+v", err, resp)
 	}
 }
+
+func TestOpsComputeTargetIsolation(t *testing.T) {
+	rt, srv := startConnectedOpsRuntime(t)
+	a := srv.Computers[0].ComputerID
+	const b = "comp_b"
+	if err := rt.store.RecheckLocalModels(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	if lm := rt.store.Snapshot().LocalModels; lm == nil || lm.Computer.ComputerID != a {
+		t.Fatal("expected a cached model snapshot for A")
+	}
+
+	prefix := "/v0/tenants/" + srv.TenantID + "/local-computers/"
+	var mu sync.Mutex
+	var posts []string
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		path, ok := strings.CutPrefix(r.URL.Path, prefix)
+		if !ok {
+			return false
+		}
+		if r.Method == http.MethodPost {
+			mu.Lock()
+			posts = append(posts, path)
+			mu.Unlock()
+			if path == b+"/model-source" {
+				_ = json.NewEncoder(w).Encode(api.ModelSourceView{ComputerID: a})
+				return true
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+		if path == b+"/local-models" {
+			http.Error(w, "timeout", http.StatusGatewayTimeout)
+			return true
+		}
+		if path == b+"/system-telemetry" {
+			_ = json.NewEncoder(w).Encode(api.SystemTelemetryView{ComputerID: a})
+			return true
+		}
+		return false
+	})
+
+	t.Run("explicit target survives a stale computer list", func(t *testing.T) {
+		// The list and model source still refer to A. B's model query fails.
+		resp, data, err := dispatchOpsJSON(t, rt, "ops.compute.refresh", map[string]string{"computer_id": b})
+		var snap OpsComputeSnapshotDTO
+		if err != nil || !resp.OK || json.Unmarshal(data, &snap) != nil {
+			t.Fatalf("refresh failed: %v %+v", err, resp)
+		}
+		if snap.SelectedComputerID != b || snap.LocalModels != nil || snap.ModelSource != nil || snap.SystemTelemetry != nil ||
+			snap.Errors.LocalModels == "" || snap.Errors.ModelSource == "" {
+			t.Fatalf("selected=%q models=%t source=%t telemetry=%t errors=%+v", snap.SelectedComputerID,
+				snap.LocalModels != nil, snap.ModelSource != nil, snap.SystemTelemetry != nil, snap.Errors)
+		}
+	})
+	t.Run("only a matching cache or response is usable", func(t *testing.T) {
+		client := rt.store.Client()
+		if lm := rt.latestLocalModelsView(t.Context(), client, srv.TenantID, a); lm == nil || lm.Computer.ComputerID != a {
+			t.Fatal("lost same-computer cache")
+		}
+		for _, target := range []string{b, "comp_wrong_response"} {
+			if lm := rt.latestLocalModelsView(t.Context(), client, srv.TenantID, target); lm != nil {
+				t.Errorf("target %q received models from %q", target, lm.Computer.ComputerID)
+			}
+		}
+	})
+	t.Run("model operations never attach A after B times out", func(t *testing.T) {
+		for _, op := range []string{"ops.models.act", "ops.models.recheck"} {
+			payload := map[string]string{"computer_id": b}
+			if op == "ops.models.act" {
+				payload["model_id"], payload["action"] = "shared", "load"
+			}
+			resp, data, err := dispatchOpsJSON(t, rt, op, payload)
+			var result OpsLocalModelsRecheckDTO
+			if err != nil || !resp.OK || json.Unmarshal(data, &result) != nil || result.ComputerID != b {
+				t.Fatalf("%s failed: %v %+v", op, err, resp)
+			}
+			if result.LocalModels != nil {
+				t.Errorf("%s on B returned models from %q", op, result.LocalModels.Computer.ComputerID)
+			}
+		}
+		resp, data, err := dispatchOpsJSON(t, rt, "ops.modelSource.switch", map[string]string{"computer_id": b, "mode": "local"})
+		if err == nil || resp.OK || resp.Code != "ACTION_FAILED" || len(data) != 0 {
+			t.Fatalf("expected a mismatched model source to be rejected: %v %+v", err, resp)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(posts) != 3 || posts[0] != b+"/local-models/shared/actions" || posts[1] != b+"/local-models" || posts[2] != b+"/model-source" {
+			t.Fatalf("unexpected command targets: %v", posts)
+		}
+	})
+}
