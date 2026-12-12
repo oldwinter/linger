@@ -487,6 +487,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/look-around:probe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Compute a deterministic Stage-0 Look Around workspace fingerprint and host wake status on an owned Local Computer */
+    post: operations["probeLocalComputerLookAround"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/runtime-setup": {
     parameters: {
       query?: never;
@@ -2023,6 +2044,24 @@ export interface components {
       detail?: string;
       rejected_by_policy?: boolean;
       timed_out?: boolean;
+      duration_ms: number;
+    };
+    LocalComputerLookAroundProbeRequest: {
+      workspace_grant_id: string;
+      scope_repos?: string[];
+      check_wake?: boolean;
+      include_gh?: boolean;
+      timeout_ms?: number;
+      /** Format: date-time */
+      expires_at?: string;
+    };
+    LocalComputerLookAroundProbeResult: {
+      awake: boolean;
+      wake_reason?: string;
+      workspace_fingerprint: string;
+      repo_count: number;
+      gh_digest_included?: boolean;
+      detail?: string;
       duration_ms: number;
     };
     /**
@@ -4903,6 +4942,50 @@ export interface operations {
       502: components["responses"]["BadGateway"];
       503: components["responses"]["ServiceUnavailable"];
       /** @description Routine precheck timed out on the Local Computer. */
+      504: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  probeLocalComputerLookAround: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        ownerActorId: components["parameters"]["OwnerActorId"];
+        computerId: components["parameters"]["ComputerId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalComputerLookAroundProbeRequest"];
+      };
+    };
+    responses: {
+      /** @description Deterministic Stage-0 Look Around probe result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalComputerLookAroundProbeResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+      /** @description Look Around probe timed out on the Local Computer. */
       504: {
         headers: {
           [name: string]: unknown;

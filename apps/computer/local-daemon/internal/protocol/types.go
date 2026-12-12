@@ -140,6 +140,7 @@ const (
 	CommandCapabilityGoogleDirect       = wire.TypeExecute + ":" + wire.KindGoogleDirect
 	CommandCapabilityRuntimeSetup       = wire.TypeExecute + ":" + wire.KindRuntimeSetup
 	CommandCapabilityRoutinePrecheck    = wire.TypeExecute + ":" + wire.KindRoutinePrecheck
+	CommandCapabilityLookAroundProbe    = wire.TypeExecute + ":" + wire.KindLookAroundProbe
 	CommandSessionCompact               = wire.TypeExecute + ":" + wire.KindSessionCompact
 	CommandModelInvoke                  = wire.TypeExecute + ":" + wire.KindModelInvoke
 	CommandComputerToolCall             = wire.TypeExecute + ":" + wire.KindComputerTool
@@ -208,6 +209,8 @@ const (
 	EventCapabilityRuntimeSetupFailed          = wire.TypeExecuted + ":" + wire.KindRuntimeSetup + ":" + wire.OutcomeFailed
 	EventCapabilityRoutinePrecheckSucceeded    = wire.TypeExecuted + ":" + wire.KindRoutinePrecheck + ":" + wire.OutcomeSucceeded
 	EventCapabilityRoutinePrecheckFailed       = wire.TypeExecuted + ":" + wire.KindRoutinePrecheck + ":" + wire.OutcomeFailed
+	EventCapabilityLookAroundProbeSucceeded    = wire.TypeExecuted + ":" + wire.KindLookAroundProbe + ":" + wire.OutcomeSucceeded
+	EventCapabilityLookAroundProbeFailed       = wire.TypeExecuted + ":" + wire.KindLookAroundProbe + ":" + wire.OutcomeFailed
 	EventSessionCompacted                      = wire.TypeExecuted + ":" + wire.KindSessionCompact
 	EventModelInvokeDelta                      = wire.TypeModelInvokeDelta
 	EventModelInvoked                          = wire.TypeExecuted + ":" + wire.KindModelInvoke

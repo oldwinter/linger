@@ -70,6 +70,8 @@ const LAST_STATUS_LABELS: Record<LookAroundLastStatus, Message<string>> = {
   queued: m.statusQueued,
   running: m.statusRunning,
   succeeded: m.statusSucceeded,
+  skipped_unchanged: m.statusSkippedUnchanged,
+  skipped_asleep: m.statusSkippedAsleep,
   failed: m.statusFailed,
   auto_disabled: m.statusAutoDisabled,
 };

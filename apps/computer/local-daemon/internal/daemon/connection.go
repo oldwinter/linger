@@ -476,6 +476,16 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("routine_precheck.outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityLookAroundProbe:
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
+			return errors.New("Look Around probe command uses a stale connection epoch")
+		}
+		// Stage-0 Look Around fingerprint and wake probes run off the receive loop.
+		go func() {
+			if err := d.handleLookAroundProbeCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("look_around_probe.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {
@@ -536,6 +546,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.antigravityVault.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityVault))
 	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
 	d.routinePrecheck.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRoutinePrecheck))
+	d.lookAroundProbe.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLookAroundProbe))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
 	d.dynamicReasoningEfforts.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDynamicReasoningEfforts))
 	d.herdrCoreV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreV1))

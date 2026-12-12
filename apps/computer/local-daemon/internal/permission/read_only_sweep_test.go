@@ -251,6 +251,23 @@ func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.
 		{"herdr delegation", Request{Action: Action{Tool: "Bash", Command: "herdr send pane_1 'rm -rf /'"}}},
 		{"powershell write", Request{Action: Action{Tool: "PowerShell", Command: "Set-Content a.txt hi"}}},
 		{"empty bash command", Request{Action: Action{Tool: "Bash", Command: "   "}}},
+		// Hardened strict lexical checks: smart quotes, control chars, unsafe double quotes,
+		// cmd/PowerShell expansions, attached git output/file-read flags, protected git paths, teamhub file flags.
+		{"smart quotes rejected", Request{Action: Action{Tool: "Bash", Command: "git log \u201cHEAD\u201d"}}},
+		{"control char bell inside single quotes", Request{Action: Action{Tool: "Bash", Command: "git log 'ok\x07bad'"}}},
+		{"unicode line separator", Request{Action: Action{Tool: "Bash", Command: "git status\u2028rm -rf /"}}},
+		{"cmd percent expansion in double quotes", Request{Action: Action{Tool: "Bash", Command: `git log "%APPDATA%"`}}},
+		{"cmd percent expansion unquoted", Request{Action: Action{Tool: "Bash", Command: "git log %PATH%"}}},
+		{"powershell splatting leading at", Request{Action: Action{Tool: "Bash", Command: "git status @splat"}}},
+		{"command substitution inside single quotes", Request{Action: Action{Tool: "Bash", Command: "git log '$(whoami)'"}}},
+		{"backtick inside single quotes", Request{Action: Action{Tool: "Bash", Command: "git log '`whoami`'"}}},
+		{"git attached -o output file", Request{Action: Action{Tool: "Bash", Command: "git diff -o/tmp/pwn.patch"}}},
+		{"git orderfile arbitrary read", Request{Action: Action{Tool: "Bash", Command: "git diff -O /etc/passwd"}}},
+		{"git show protected .env object", Request{Action: Action{Tool: "Bash", Command: "git show HEAD:.env"}}},
+		{"git diff protected .env.local", Request{Action: Action{Tool: "Bash", Command: "git diff -- .env.local"}}},
+		{"git -C protected .ssh dir", Request{Action: Action{Tool: "Bash", Command: "git -C /Users/alice/.ssh status"}}},
+		{"gh download flag", Request{Action: Action{Tool: "Bash", Command: "gh run view 1 --dir /tmp/out"}}},
+		{"teamhub suggest file flag", Request{Action: Action{Tool: "Bash", Command: "teamhub agent suggest --title ok --file .env"}}},
 	}
 
 	for _, tc := range deniedRequests {

@@ -29,6 +29,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityGoogleDirect
   | CapabilityRuntimeSetup
   | CapabilityRoutinePrecheck
+  | CapabilityLookAroundProbe
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -95,7 +96,8 @@ export type ServiceFeature =
   | "model_invoke_delta"
   | "antigravity_model_source"
   | "runner_draining"
-  | "routine_precheck";
+  | "routine_precheck"
+  | "look_around_probe";
 export type JsonValue =
   | null
   | boolean
@@ -441,6 +443,218 @@ export type CapabilityRoutinePrecheck = LocalSkillCommandIdentity & {
   command: string;
   timeout_ms?: number;
 };
+/**
+ * Runs one strictly read-only, shell-free Stage-0 Look Around workspace fingerprint and wake-state probe inside the specified authorized WorkspaceGrant on the Local Computer Daemon.
+ */
+export type CapabilityLookAroundProbe = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "look_around_probe";
+  workspace_grant_id: string;
+  /**
+   * @maxItems 20
+   */
+  scope_repos?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+      ];
+  check_wake?: boolean;
+  include_gh?: boolean;
+  timeout_ms?: number;
+};
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -585,6 +799,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityRuntimeSetupFailed
   | CapabilityRoutinePrecheckSucceeded
   | CapabilityRoutinePrecheckFailed
+  | CapabilityLookAroundProbeSucceeded
+  | CapabilityLookAroundProbeFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -1424,6 +1640,24 @@ export type CapabilityRoutinePrecheckSucceeded = LocalSkillCommandIdentity & {
 export type CapabilityRoutinePrecheckFailed = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "routine_precheck";
+  outcome: "failed";
+  error: AgentRunnerError;
+};
+/**
+ * Returns the deterministic Stage-0 Look Around workspace fingerprint and wake status.
+ */
+export type CapabilityLookAroundProbeSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "look_around_probe";
+  outcome: "succeeded";
+  result: LookAroundProbeResult;
+};
+/**
+ * Reports why the Daemon could not compute the Stage-0 Look Around fingerprint probe.
+ */
+export type CapabilityLookAroundProbeFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "look_around_probe";
   outcome: "failed";
   error: AgentRunnerError;
 };
@@ -4488,6 +4722,18 @@ export interface RoutinePrecheckResult {
   detail?: string;
   rejected_by_policy?: boolean;
   timed_out?: boolean;
+  duration_ms: NonNegativeInteger;
+}
+/**
+ * Deterministic Stage-0 Look Around workspace fingerprint and host wake status computed without invoking any LLM.
+ */
+export interface LookAroundProbeResult {
+  awake: boolean;
+  wake_reason?: string;
+  workspace_fingerprint: string;
+  repo_count: NonNegativeInteger;
+  gh_digest_included?: boolean;
+  detail?: string;
   duration_ms: NonNegativeInteger;
 }
 export interface NativeResumeMeasurement {

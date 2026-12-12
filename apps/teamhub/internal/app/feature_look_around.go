@@ -22,6 +22,7 @@ const (
 
 func (a *App) registerLookAround(cfg config.Config, deps Deps) {
 	runner := deps.LookAroundRunner
+	var prober lookaround.SweepProber
 	if runner == nil && cfg.NodeServicesURL != "" && cfg.NodeServicesInternalToken != "" {
 		liveRunner := lookaround.NewLiveRunner(
 			a.pool,
@@ -31,8 +32,12 @@ func (a *App) registerLookAround(cfg config.Config, deps Deps) {
 			a.logger,
 		)
 		runner = liveRunner.Run
+		prober = liveRunner.Probe
 	}
 	a.lookAround = lookaround.New(a.pool, a.workItems, runner, a.logger)
+	if prober != nil {
+		a.lookAround.SetProber(prober)
+	}
 }
 
 func (a *App) addLookAroundJobs(features *featureSet) {

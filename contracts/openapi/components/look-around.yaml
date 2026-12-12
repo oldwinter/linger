@@ -11,7 +11,17 @@ components:
     LookAroundLastStatus:
       description: Outcome state of the latest Look Around sweep execution.
       type: string
-      enum: [idle, queued, running, succeeded, failed, auto_disabled]
+      enum:
+        [
+          idle,
+          queued,
+          running,
+          succeeded,
+          failed,
+          auto_disabled,
+          skipped_unchanged,
+          skipped_asleep,
+        ]
       x-enum-varnames:
         - LookAroundLastStatusIdle
         - LookAroundLastStatusQueued
@@ -19,6 +29,8 @@ components:
         - LookAroundLastStatusSucceeded
         - LookAroundLastStatusFailed
         - LookAroundLastStatusAutoDisabled
+        - LookAroundLastStatusSkippedUnchanged
+        - LookAroundLastStatusSkippedAsleep
     LookAroundSuggestionCategory:
       description: Domain category of a proactive Look Around suggestion.
       type: string

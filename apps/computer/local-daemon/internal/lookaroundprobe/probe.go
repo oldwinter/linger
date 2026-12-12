@@ -1,0 +1,488 @@
+package lookaroundprobe
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	perm "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/precheck"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+)
+
+const (
+	// MinTimeout is the lowest allowed Stage-0 probe timeout.
+	MinTimeout = 500 * time.Millisecond
+	// DefaultTimeout bounds one Stage-0 workspace fingerprint probe.
+	DefaultTimeout = 10 * time.Second
+	// MaxTimeout is the hard upper bound for a Stage-0 probe.
+	MaxTimeout = 15 * time.Second
+
+	maxDiscoveredRepos  = 16
+	maxGHRepos          = 5
+	maxDirDigestEntries = 256
+	perGitCmdTimeout    = 2500 * time.Millisecond
+	perGHCmdTimeout     = 3 * time.Second
+	minRemainingForGH   = 1500 * time.Millisecond
+	maxCmdOutputBytes   = 256 * 1024
+)
+
+var ghSlugPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+
+// Request configures one read-only Stage-0 Look Around fingerprint probe.
+type Request struct {
+	GrantRoot  string
+	ScopeRepos []string
+	CheckWake  bool
+	IncludeGH  bool
+	Timeout    time.Duration
+	// CheckWakeFn optionally overrides host wake detection in unit tests.
+	CheckWakeFn func(ctx context.Context) WakeStatus
+}
+
+// Result reports the deterministic Stage-0 probe outcome.
+type Result struct {
+	Awake                bool
+	WakeReason           string
+	WorkspaceFingerprint string
+	RepoCount            int
+	GHDigestIncluded     bool
+	Detail               string
+	DurationMs           int64
+}
+
+type repoFingerprintEntry struct {
+	RelPath      string `json:"rel_path"`
+	Head         string `json:"head"`
+	StatusSHA256 string `json:"status_sha256"`
+	RefsSHA256   string `json:"refs_sha256"`
+}
+
+type ghRepoDigest struct {
+	Repo         string `json:"repo"`
+	PRsSHA256    string `json:"prs_sha256"`
+	IssuesSHA256 string `json:"issues_sha256"`
+}
+
+type probeDigestPayload struct {
+	Version   int                    `json:"v"`
+	Repos     []repoFingerprintEntry `json:"repos"`
+	DirDigest string                 `json:"dir_digest,omitempty"`
+	GH        []ghRepoDigest         `json:"gh,omitempty"`
+}
+
+// Run executes a strictly read-only, shell-free Stage-0 fingerprint and
+// wake-state probe inside req.GrantRoot.
+func Run(ctx context.Context, req Request) (Result, error) {
+	started := time.Now()
+	timeout := clampTimeout(req.Timeout)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if req.CheckWake {
+		wakeFn := req.CheckWakeFn
+		if wakeFn == nil {
+			wakeFn = CheckWakeState
+		}
+		wake := wakeFn(probeCtx)
+		if !wake.Awake {
+			reason := strings.TrimSpace(wake.Reason)
+			if reason == "" {
+				reason = "host_asleep"
+			}
+			return Result{
+				Awake:      false,
+				WakeReason: reason,
+				Detail:     "host is asleep or in dark wake; skipped Stage-0 probe",
+				DurationMs: time.Since(started).Milliseconds(),
+			}, nil
+		}
+	}
+
+	resolvedRoot, err := resolveAuthorizedRoot(req.GrantRoot)
+	if err != nil {
+		return Result{}, err
+	}
+
+	scopeSlugs := extractGitHubSlugs(req.ScopeRepos)
+	scopeNames := extractScopeRepoNames(req.ScopeRepos)
+	repoDirs := discoverGitRepos(resolvedRoot, scopeNames)
+
+	repoEntries := make([]repoFingerprintEntry, 0, len(repoDirs))
+	for _, repoDir := range repoDirs {
+		if probeCtx.Err() != nil {
+			break
+		}
+		rel, relErr := filepath.Rel(resolvedRoot, repoDir)
+		if relErr != nil {
+			rel = "."
+		}
+		entry := probeGitRepo(probeCtx, repoDir, filepath.ToSlash(rel))
+		repoEntries = append(repoEntries, entry)
+	}
+
+	payload := probeDigestPayload{
+		Version: 1,
+		Repos:   repoEntries,
+	}
+	if len(repoEntries) == 0 {
+		payload.DirDigest = hashWorkspaceDirEntries(resolvedRoot)
+	}
+
+	ghIncluded := false
+	if req.IncludeGH && len(scopeSlugs) > 0 && hasRemainingBudget(probeCtx, minRemainingForGH) {
+		if _, lookErr := exec.LookPath("gh"); lookErr == nil {
+			ghDigests := probeGitHubDigests(probeCtx, scopeSlugs)
+			if len(ghDigests) > 0 {
+				payload.GH = ghDigests
+				ghIncluded = true
+			}
+		}
+	}
+
+	canonical, err := json.Marshal(payload)
+	if err != nil {
+		return Result{}, fmt.Errorf("marshal look around probe digest: %w", err)
+	}
+	sum := sha256.Sum256(canonical)
+	return Result{
+		Awake:                true,
+		WorkspaceFingerprint: hex.EncodeToString(sum[:]),
+		RepoCount:            len(repoEntries),
+		GHDigestIncluded:     ghIncluded,
+		DurationMs:           time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func clampTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return DefaultTimeout
+	}
+	if d < MinTimeout {
+		return MinTimeout
+	}
+	if d > MaxTimeout {
+		return MaxTimeout
+	}
+	return d
+}
+
+func hasRemainingBudget(ctx context.Context, minBudget time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) >= minBudget
+}
+
+func resolveAuthorizedRoot(grantRoot string) (string, error) {
+	trimmed := strings.TrimSpace(grantRoot)
+	if trimmed == "" {
+		return "", errors.New("workspace grant root path is required")
+	}
+	confined, err := precheck.ConfinePath(trimmed, ".")
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace grant root: %w", err)
+	}
+	return confined, nil
+}
+
+func discoverGitRepos(resolvedRoot string, scopeNames map[string]bool) []string {
+	var allRepos []string
+	if hasGitDir(resolvedRoot) {
+		allRepos = append(allRepos, resolvedRoot)
+	}
+	entries, err := os.ReadDir(resolvedRoot)
+	if err == nil {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == "" || strings.HasPrefix(name, ".") || name == "node_modules" {
+				continue
+			}
+			if perm.IsProtectedWorkspacePath(name) {
+				continue
+			}
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if len(allRepos) >= maxDiscoveredRepos {
+				break
+			}
+			candidate, confineErr := precheck.ConfinePath(resolvedRoot, name)
+			if confineErr != nil {
+				continue
+			}
+			info, statErr := os.Stat(candidate)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			if hasGitDir(candidate) {
+				allRepos = append(allRepos, candidate)
+			}
+		}
+	}
+	if len(scopeNames) == 0 || len(allRepos) <= 1 {
+		return allRepos
+	}
+	var matched []string
+	for _, repoDir := range allRepos {
+		base := strings.ToLower(filepath.Base(repoDir))
+		if scopeNames[base] {
+			matched = append(matched, repoDir)
+		}
+	}
+	if len(matched) > 0 {
+		return matched
+	}
+	return allRepos
+}
+
+func hasGitDir(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+func probeGitRepo(ctx context.Context, repoDir, relPath string) repoFingerprintEntry {
+	headOut, headErr := runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "rev-parse", "HEAD")
+	head := strings.TrimSpace(string(headOut))
+	if headErr != nil || head == "" {
+		head = "unborn"
+	}
+
+	statusOut, statusErr := runReadOnlyCommand(ctx, perGitCmdTimeout, repoDir, "git", "status", "--porcelain")
+	statusHash := sha256HexBytes(statusOut)
+	if statusErr != nil {
+		statusHash = "err"
+	}
+
+	refsOut, refsErr := runReadOnlyCommand(
+		ctx,
+		perGitCmdTimeout,
+		repoDir,
+		"git",
+		"for-each-ref",
+		"--sort=refname",
+		"--format=%(refname) %(objectname)",
+		"refs/heads",
+		"refs/stash",
+	)
+	refsHash := sha256HexBytes(refsOut)
+	if refsErr != nil {
+		refsHash = "err"
+	}
+
+	return repoFingerprintEntry{
+		RelPath:      relPath,
+		Head:         head,
+		StatusSHA256: statusHash,
+		RefsSHA256:   refsHash,
+	}
+}
+
+func hashWorkspaceDirEntries(resolvedRoot string) string {
+	entries, err := os.ReadDir(resolvedRoot)
+	if err != nil {
+		return "unreadable"
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "" || strings.HasPrefix(name, ".") || name == "node_modules" {
+			continue
+		}
+		if perm.IsProtectedWorkspacePath(name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	if len(names) > maxDirDigestEntries {
+		names = names[:maxDirDigestEntries]
+	}
+	var b strings.Builder
+	for _, name := range names {
+		info, statErr := os.Lstat(filepath.Join(resolvedRoot, name))
+		if statErr != nil {
+			continue
+		}
+		fmt.Fprintf(&b, "%s|%t|%d|%d\n", name, info.IsDir(), info.Size(), info.ModTime().UTC().Unix())
+	}
+	return sha256HexBytes([]byte(b.String()))
+}
+
+func probeGitHubDigests(ctx context.Context, slugs []string) []ghRepoDigest {
+	limit := min(len(slugs), maxGHRepos)
+	digests := make([]ghRepoDigest, 0, limit)
+	for _, slug := range slugs[:limit] {
+		if !hasRemainingBudget(ctx, minRemainingForGH) {
+			break
+		}
+		prsOut, prsErr := runReadOnlyCommand(
+			ctx,
+			perGHCmdTimeout,
+			"",
+			"gh",
+			"pr",
+			"list",
+			"--repo",
+			slug,
+			"--state",
+			"open",
+			"--limit",
+			"20",
+			"--json",
+			"number,updatedAt,headRefOid,isDraft,reviewDecision",
+		)
+		issuesOut, issuesErr := runReadOnlyCommand(
+			ctx,
+			perGHCmdTimeout,
+			"",
+			"gh",
+			"issue",
+			"list",
+			"--repo",
+			slug,
+			"--state",
+			"open",
+			"--limit",
+			"20",
+			"--json",
+			"number,updatedAt,state",
+		)
+		if prsErr != nil && issuesErr != nil {
+			// Skip unauthenticated or unreachable repos without failing the probe.
+			continue
+		}
+		entry := ghRepoDigest{Repo: slug}
+		if prsErr == nil {
+			entry.PRsSHA256 = sha256HexBytes(prsOut)
+		}
+		if issuesErr == nil {
+			entry.IssuesSHA256 = sha256HexBytes(issuesOut)
+		}
+		digests = append(digests, entry)
+	}
+	return digests
+}
+
+func runReadOnlyCommand(ctx context.Context, timeout time.Duration, dir, bin string, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// #nosec G204 -- Fixed allowlisted binaries ("git", "gh") with validated arguments, no shell.
+	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_OPTIONAL_LOCKS=0",
+		"GH_PROMPT_DISABLED=1",
+		"LC_ALL=C",
+	)
+	var stdout limitedBuffer
+	stdout.max = maxCmdOutputBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = nil
+	if err := process.Run(cmdCtx, cmd, 500*time.Millisecond); err != nil {
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
+}
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.max <= 0 {
+		return len(p), nil
+	}
+	remaining := l.max - l.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			_, _ = l.buf.Write(p[:remaining])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func extractGitHubSlugs(scopeRepos []string) []string {
+	seen := make(map[string]bool, len(scopeRepos))
+	out := make([]string, 0, len(scopeRepos))
+	for _, raw := range scopeRepos {
+		slug := normalizeGitHubSlug(raw)
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		out = append(out, slug)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func normalizeGitHubSlug(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.User != nil || !strings.EqualFold(parsed.Hostname(), "github.com") {
+			return ""
+		}
+		trimmed = strings.Trim(parsed.Path, "/")
+	}
+	trimmed = strings.TrimSuffix(trimmed, ".git")
+	if !ghSlugPattern.MatchString(trimmed) {
+		return ""
+	}
+	return strings.ToLower(trimmed)
+}
+
+func extractScopeRepoNames(scopeRepos []string) map[string]bool {
+	out := make(map[string]bool, len(scopeRepos))
+	for _, raw := range scopeRepos {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "://") {
+			if parsed, err := url.Parse(trimmed); err == nil {
+				trimmed = strings.Trim(parsed.Path, "/")
+			}
+		}
+		trimmed = strings.TrimSuffix(trimmed, ".git")
+		parts := strings.Split(trimmed, "/")
+		if last := strings.ToLower(strings.TrimSpace(parts[len(parts)-1])); last != "" {
+			out[last] = true
+		}
+	}
+	return out
+}
+
+func sha256HexBytes(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}

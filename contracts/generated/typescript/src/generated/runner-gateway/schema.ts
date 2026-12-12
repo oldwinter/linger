@@ -91,6 +91,9 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilityRoutinePrecheck",
         },
         {
+          $ref: "#/$defs/CapabilityLookAroundProbe",
+        },
+        {
           $ref: "#/$defs/OperationPrepare",
         },
         {
@@ -287,6 +290,12 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/CapabilityRoutinePrecheckFailed",
         },
         {
+          $ref: "#/$defs/CapabilityLookAroundProbeSucceeded",
+        },
+        {
+          $ref: "#/$defs/CapabilityLookAroundProbeFailed",
+        },
+        {
           $ref: "#/$defs/OperationPrepared",
         },
         {
@@ -395,6 +404,7 @@ export const runnerGatewayEnvelopeSchema = {
         "antigravity_model_source",
         "runner_draining",
         "routine_precheck",
+        "look_around_probe",
       ],
     },
     ReasoningEffort: {
@@ -4329,6 +4339,145 @@ export const runnerGatewayEnvelopeSchema = {
             },
             kind: {
               const: "routine_precheck",
+            },
+            outcome: {
+              const: "failed",
+            },
+            error: {
+              $ref: "#/$defs/AgentRunnerError",
+            },
+          },
+        },
+      ],
+    },
+    LookAroundProbeResult: {
+      description:
+        "Deterministic Stage-0 Look Around workspace fingerprint and host wake status computed without invoking any LLM.",
+      type: "object",
+      additionalProperties: false,
+      required: ["awake", "workspace_fingerprint", "repo_count", "duration_ms"],
+      properties: {
+        awake: {
+          type: "boolean",
+        },
+        wake_reason: {
+          type: "string",
+          maxLength: 128,
+        },
+        workspace_fingerprint: {
+          type: "string",
+          maxLength: 128,
+        },
+        repo_count: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        gh_digest_included: {
+          type: "boolean",
+        },
+        detail: {
+          type: "string",
+          maxLength: 512,
+        },
+        duration_ms: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+      },
+    },
+    CapabilityLookAroundProbe: {
+      description:
+        "Runs one strictly read-only, shell-free Stage-0 Look Around workspace fingerprint and wake-state probe inside the specified authorized WorkspaceGrant on the Local Computer Daemon.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "workspace_grant_id"],
+          properties: {
+            type: {
+              const: "execute",
+            },
+            kind: {
+              const: "look_around_probe",
+            },
+            workspace_grant_id: {
+              type: "string",
+              minLength: 1,
+              maxLength: 128,
+            },
+            scope_repos: {
+              type: "array",
+              maxItems: 20,
+              items: {
+                type: "string",
+                minLength: 1,
+                maxLength: 200,
+              },
+            },
+            check_wake: {
+              type: "boolean",
+            },
+            include_gh: {
+              type: "boolean",
+            },
+            timeout_ms: {
+              type: "integer",
+              minimum: 500,
+              maximum: 15000,
+            },
+          },
+        },
+      ],
+    },
+    CapabilityLookAroundProbeSucceeded: {
+      description:
+        "Returns the deterministic Stage-0 Look Around workspace fingerprint and wake status.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "outcome", "result"],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "look_around_probe",
+            },
+            outcome: {
+              const: "succeeded",
+            },
+            result: {
+              $ref: "#/$defs/LookAroundProbeResult",
+            },
+          },
+        },
+      ],
+    },
+    CapabilityLookAroundProbeFailed: {
+      description:
+        "Reports why the Daemon could not compute the Stage-0 Look Around fingerprint probe.",
+      type: "object",
+      unevaluatedProperties: false,
+      allOf: [
+        {
+          $ref: "#/$defs/LocalSkillCommandIdentity",
+        },
+        {
+          type: "object",
+          required: ["type", "kind", "outcome", "error"],
+          properties: {
+            type: {
+              const: "executed",
+            },
+            kind: {
+              const: "look_around_probe",
             },
             outcome: {
               const: "failed",

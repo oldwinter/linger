@@ -374,8 +374,8 @@ func ComputeNextRunAt(spec ScheduleSpec, from time.Time) time.Time {
 	return from.UTC().Add(time.Duration(interval) * time.Hour)
 }
 
-// DeriveDedupeKey normalizes an explicit dedupe key or computes a deterministic
-// fallback key from the suggestion title and source URL.
+// DeriveDedupeKey normalizes an explicit dedupe key or computes a canonical
+// URL/title dedupe key (`link:<host>/<canonical-path>` or `title:<normalized>`).
 func DeriveDedupeKey(rawKey, title, sourceURL string) string {
 	trimmed := strings.TrimSpace(rawKey)
 	if trimmed != "" {
@@ -383,6 +383,9 @@ func DeriveDedupeKey(rawKey, title, sourceURL string) string {
 			return string([]rune(trimmed)[:200])
 		}
 		return trimmed
+	}
+	if canonical := CanonicalDedupeKey(title, sourceURL); canonical != "" {
+		return canonical
 	}
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(title)) + "\n" + strings.ToLower(strings.TrimSpace(sourceURL))))
 	return "auto:" + hex.EncodeToString(sum[:16])
@@ -401,4 +404,74 @@ func hasControlChar(value string, allowNewline bool) bool {
 		}
 	}
 	return false
+}
+
+type normalizedSuggestion struct {
+	Title     string
+	Summary   string
+	Rationale string
+	Category  string
+	Priority  string
+	DedupeKey string
+	SourceURL string
+}
+
+func normalizeSuggestionCreate(req api.AgentLookAroundSuggestionCreateRequest) (normalizedSuggestion, error) {
+	title := strings.TrimSpace(req.Title)
+	summary := strings.TrimSpace(req.Summary)
+	if title == "" || utf8.RuneCountInString(title) > MaxSuggestionTitleRunes || hasControlChar(title, false) {
+		return normalizedSuggestion{}, fmt.Errorf("%w: title must be 1-%d characters without control characters", ErrInvalid, MaxSuggestionTitleRunes)
+	}
+	if summary == "" || utf8.RuneCountInString(summary) > 2000 || hasControlChar(summary, true) {
+		return normalizedSuggestion{}, fmt.Errorf("%w: summary must be 1-2000 characters", ErrInvalid)
+	}
+	rationale := ""
+	if req.Rationale != nil {
+		rationale = strings.TrimSpace(*req.Rationale)
+		if utf8.RuneCountInString(rationale) > MaxSuggestionWhyRunes || hasControlChar(rationale, true) {
+			return normalizedSuggestion{}, fmt.Errorf("%w: rationale must be at most %d characters", ErrInvalid, MaxSuggestionWhyRunes)
+		}
+	}
+	category := string(api.LookAroundSuggestionCategoryGeneral)
+	if req.Category != nil && strings.TrimSpace(string(*req.Category)) != "" {
+		category = strings.TrimSpace(string(*req.Category))
+		if !IsValidSuggestionCategory(category) {
+			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported category %q", ErrInvalid, category)
+		}
+	}
+	priority := string(api.LookAroundSuggestionPriorityMedium)
+	if req.Priority != nil && strings.TrimSpace(string(*req.Priority)) != "" {
+		priority = strings.TrimSpace(string(*req.Priority))
+		if !IsValidSuggestionPriority(priority) {
+			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported priority %q", ErrInvalid, priority)
+		}
+	}
+	sourceURL := ""
+	if req.SourceUrl != nil {
+		validatedURL, err := ValidateSourceURL(*req.SourceUrl)
+		if err != nil {
+			return normalizedSuggestion{}, err
+		}
+		sourceURL = validatedURL
+	}
+	rawDedupe := ""
+	if req.DedupeKey != nil {
+		validatedDedupe, dedupeErr := ValidateDedupeKey(*req.DedupeKey)
+		if dedupeErr != nil {
+			return normalizedSuggestion{}, dedupeErr
+		}
+		rawDedupe = validatedDedupe
+	}
+	if err := ScanSuggestionForSecrets(title, summary, rationale, rawDedupe, sourceURL); err != nil {
+		return normalizedSuggestion{}, err
+	}
+	return normalizedSuggestion{
+		Title:     title,
+		Summary:   summary,
+		Rationale: rationale,
+		Category:  category,
+		Priority:  priority,
+		DedupeKey: DeriveDedupeKey(rawDedupe, title, sourceURL),
+		SourceURL: sourceURL,
+	}, nil
 }

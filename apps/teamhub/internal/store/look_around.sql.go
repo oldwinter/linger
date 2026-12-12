@@ -118,6 +118,27 @@ func (q *Queries) CountActiveAgentSuggestions(ctx context.Context, arg CountActi
 	return column_1, err
 }
 
+const countAgentSuggestionsCreatedSince = `-- name: CountAgentSuggestionsCreatedSince :one
+SELECT count(*)::integer
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND created_at >= $3::timestamptz
+`
+
+type CountAgentSuggestionsCreatedSinceParams struct {
+	TenantID     string             `json:"tenant_id"`
+	AgentActorID string             `json:"agent_actor_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+}
+
+func (q *Queries) CountAgentSuggestionsCreatedSince(ctx context.Context, arg CountAgentSuggestionsCreatedSinceParams) (int32, error) {
+	row := q.db.QueryRow(ctx, countAgentSuggestionsCreatedSince, arg.TenantID, arg.AgentActorID, arg.Since)
+	var column_1 int32
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const findActiveAgentSuggestionByDedupeKey = `-- name: FindActiveAgentSuggestionByDedupeKey :one
 SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
        dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
@@ -166,7 +187,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at
+       created_at, updated_at, last_fingerprint
 FROM agent_look_around_configs
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -205,6 +226,7 @@ func (q *Queries) GetAgentLookAroundConfig(ctx context.Context, arg GetAgentLook
 		&i.UpdatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LastFingerprint,
 	)
 	return i, err
 }
@@ -215,7 +237,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at
+       created_at, updated_at, last_fingerprint
 FROM agent_look_around_configs
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
@@ -255,6 +277,103 @@ func (q *Queries) GetAgentLookAroundConfigForUpdate(ctx context.Context, arg Get
 		&i.UpdatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LastFingerprint,
+	)
+	return i, err
+}
+
+const getAgentLookAroundTeamHubWatermark = `-- name: GetAgentLookAroundTeamHubWatermark :one
+SELECT
+    coalesce((
+        SELECT max(m.created_at)
+        FROM messages m
+        JOIN room_members rm
+          ON rm.room_id = m.room_id
+         AND rm.tenant_id = m.tenant_id
+        WHERE rm.tenant_id = $1::text
+          AND rm.actor_id = $2::text
+          AND m.tenant_id = $1::text
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_message_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM messages m
+        JOIN room_members rm
+          ON rm.room_id = m.room_id
+         AND rm.tenant_id = m.tenant_id
+        WHERE rm.tenant_id = $1::text
+          AND rm.actor_id = $2::text
+          AND m.tenant_id = $1::text
+    ), 0)::bigint AS room_message_count,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM work_items wi
+        WHERE wi.tenant_id = $1::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+    ), 0)::bigint AS open_work_items_count,
+    coalesce((
+        SELECT max(wi.updated_at)
+        FROM work_items wi
+        WHERE wi.tenant_id = $1::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_work_item_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM decisions d
+        WHERE d.tenant_id = $1::text
+          AND d.status = 'pending'
+    ), 0)::bigint AS pending_decisions_count,
+    coalesce((
+        SELECT max(d.created_at)
+        FROM decisions d
+        WHERE d.tenant_id = $1::text
+          AND d.status = 'pending'
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_decision_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM agent_suggestions s
+        WHERE s.tenant_id = $1::text
+          AND s.agent_actor_id = $2::text
+          AND s.status = 'open'
+    ), 0)::bigint AS open_suggestions_count,
+    coalesce((
+        SELECT max(s.updated_at)
+        FROM agent_suggestions s
+        WHERE s.tenant_id = $1::text
+          AND s.agent_actor_id = $2::text
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_suggestion_at
+`
+
+type GetAgentLookAroundTeamHubWatermarkParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+}
+
+type GetAgentLookAroundTeamHubWatermarkRow struct {
+	LatestMessageAt       pgtype.Timestamptz `json:"latest_message_at"`
+	RoomMessageCount      int64              `json:"room_message_count"`
+	OpenWorkItemsCount    int64              `json:"open_work_items_count"`
+	LatestWorkItemAt      pgtype.Timestamptz `json:"latest_work_item_at"`
+	PendingDecisionsCount int64              `json:"pending_decisions_count"`
+	LatestDecisionAt      pgtype.Timestamptz `json:"latest_decision_at"`
+	OpenSuggestionsCount  int64              `json:"open_suggestions_count"`
+	LatestSuggestionAt    pgtype.Timestamptz `json:"latest_suggestion_at"`
+}
+
+// Lightweight zero-LLM TeamHub watermark for Stage-0 sweep fingerprint comparison.
+func (q *Queries) GetAgentLookAroundTeamHubWatermark(ctx context.Context, arg GetAgentLookAroundTeamHubWatermarkParams) (GetAgentLookAroundTeamHubWatermarkRow, error) {
+	row := q.db.QueryRow(ctx, getAgentLookAroundTeamHubWatermark, arg.TenantID, arg.AgentActorID)
+	var i GetAgentLookAroundTeamHubWatermarkRow
+	err := row.Scan(
+		&i.LatestMessageAt,
+		&i.RoomMessageCount,
+		&i.OpenWorkItemsCount,
+		&i.LatestWorkItemAt,
+		&i.PendingDecisionsCount,
+		&i.LatestDecisionAt,
+		&i.OpenSuggestionsCount,
+		&i.LatestSuggestionAt,
 	)
 	return i, err
 }
@@ -393,6 +512,95 @@ func (q *Queries) InsertAgentSuggestion(ctx context.Context, arg InsertAgentSugg
 	return i, err
 }
 
+const listAgentSuggestionFeedbackWindow = `-- name: ListAgentSuggestionFeedbackWindow :many
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = $1::text
+      AND agent_actor_id = $2::text
+      AND status = 'open'
+      AND updated_at >= $3::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 20
+)
+UNION ALL
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = $1::text
+      AND agent_actor_id = $2::text
+      AND status = 'promoted'
+      AND updated_at >= $4::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 15
+)
+UNION ALL
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = $1::text
+      AND agent_actor_id = $2::text
+      AND status = 'dismissed'
+      AND updated_at >= $5::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 50
+)
+`
+
+type ListAgentSuggestionFeedbackWindowParams struct {
+	TenantID       string             `json:"tenant_id"`
+	AgentActorID   string             `json:"agent_actor_id"`
+	OpenSince      pgtype.Timestamptz `json:"open_since"`
+	PromotedSince  pgtype.Timestamptz `json:"promoted_since"`
+	DismissedSince pgtype.Timestamptz `json:"dismissed_since"`
+}
+
+type ListAgentSuggestionFeedbackWindowRow struct {
+	Status    string             `json:"status"`
+	Title     string             `json:"title"`
+	Category  string             `json:"category"`
+	Priority  string             `json:"priority"`
+	DedupeKey string             `json:"dedupe_key"`
+	SourceUrl pgtype.Text        `json:"source_url"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Returns bounded 3-window Look Around feedback (3d open, 14d promoted, 30d dismissed)
+// for Stage-1 sweep prompt conditioning.
+func (q *Queries) ListAgentSuggestionFeedbackWindow(ctx context.Context, arg ListAgentSuggestionFeedbackWindowParams) ([]ListAgentSuggestionFeedbackWindowRow, error) {
+	rows, err := q.db.Query(ctx, listAgentSuggestionFeedbackWindow,
+		arg.TenantID,
+		arg.AgentActorID,
+		arg.OpenSince,
+		arg.PromotedSince,
+		arg.DismissedSince,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentSuggestionFeedbackWindowRow{}
+	for rows.Next() {
+		var i ListAgentSuggestionFeedbackWindowRow
+		if err := rows.Scan(
+			&i.Status,
+			&i.Title,
+			&i.Category,
+			&i.Priority,
+			&i.DedupeKey,
+			&i.SourceUrl,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentSuggestions = `-- name: ListAgentSuggestions :many
 SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
        dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
@@ -529,6 +737,63 @@ func (q *Queries) ListAgentSuggestionsByStatus(ctx context.Context, arg ListAgen
 	return items, nil
 }
 
+const listAgentSuggestionsForCanonicalDedupe = `-- name: ListAgentSuggestionsForCanonicalDedupe :many
+SELECT id, status, title, dedupe_key, source_url, updated_at
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND (
+      status IN ('open', 'snoozed')
+      OR (status = 'dismissed' AND updated_at >= $3::timestamptz)
+  )
+ORDER BY updated_at DESC, id DESC
+LIMIT 200
+`
+
+type ListAgentSuggestionsForCanonicalDedupeParams struct {
+	TenantID       string             `json:"tenant_id"`
+	AgentActorID   string             `json:"agent_actor_id"`
+	DismissedSince pgtype.Timestamptz `json:"dismissed_since"`
+}
+
+type ListAgentSuggestionsForCanonicalDedupeRow struct {
+	ID        string             `json:"id"`
+	Status    string             `json:"status"`
+	Title     string             `json:"title"`
+	DedupeKey string             `json:"dedupe_key"`
+	SourceUrl pgtype.Text        `json:"source_url"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Bounded scan of open, snoozed, and recently dismissed suggestions so canonical
+// URL/title deduplication catches duplicates even across differing explicit keys.
+func (q *Queries) ListAgentSuggestionsForCanonicalDedupe(ctx context.Context, arg ListAgentSuggestionsForCanonicalDedupeParams) ([]ListAgentSuggestionsForCanonicalDedupeRow, error) {
+	rows, err := q.db.Query(ctx, listAgentSuggestionsForCanonicalDedupe, arg.TenantID, arg.AgentActorID, arg.DismissedSince)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentSuggestionsForCanonicalDedupeRow{}
+	for rows.Next() {
+		var i ListAgentSuggestionsForCanonicalDedupeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.Title,
+			&i.DedupeKey,
+			&i.SourceUrl,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDismissedAgentSuggestionDedupeKeys = `-- name: ListDismissedAgentSuggestionDedupeKeys :many
 SELECT dedupe_key
 FROM agent_suggestions
@@ -572,7 +837,7 @@ SELECT c.agent_actor_id, c.tenant_id, c.enabled, c.cadence_preset, c.interval_ho
        c.max_active_suggestions, c.featured_suggestions_limit, c.consecutive_failures,
        c.auto_disabled_at, c.auto_disabled_reason, c.scope_repos_json, c.scope_channels_json,
        c.next_run_at, c.last_run_at, c.last_status, c.last_error, c.updated_by_actor_id,
-       c.created_at, c.updated_at
+       c.created_at, c.updated_at, c.last_fingerprint
 FROM agent_look_around_configs c
 JOIN agent_registrations r
   ON r.actor_id = c.agent_actor_id
@@ -626,6 +891,7 @@ func (q *Queries) ListDueAgentLookAroundConfigs(ctx context.Context, arg ListDue
 			&i.UpdatedByActorID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.LastFingerprint,
 		); err != nil {
 			return nil, err
 		}
@@ -1023,7 +1289,7 @@ INSERT INTO agent_look_around_configs (
     active_hours_start, active_hours_end, timezone, max_duration_sec,
     max_active_suggestions, featured_suggestions_limit, consecutive_failures,
     auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
-    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id
+    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id, last_fingerprint
 )
 VALUES (
     $1::text,
@@ -1047,7 +1313,8 @@ VALUES (
     $19::timestamptz,
     $20::text,
     $21::text,
-    $22::text
+    $22::text,
+    $23::text
 )
 ON CONFLICT (agent_actor_id) DO UPDATE SET
     enabled = EXCLUDED.enabled,
@@ -1070,13 +1337,14 @@ ON CONFLICT (agent_actor_id) DO UPDATE SET
     last_status = EXCLUDED.last_status,
     last_error = EXCLUDED.last_error,
     updated_by_actor_id = EXCLUDED.updated_by_actor_id,
+    last_fingerprint = EXCLUDED.last_fingerprint,
     updated_at = clock_timestamp()
 RETURNING agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
           active_hours_start, active_hours_end, timezone, max_duration_sec,
           max_active_suggestions, featured_suggestions_limit, consecutive_failures,
           auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
           next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-          created_at, updated_at
+          created_at, updated_at, last_fingerprint
 `
 
 type UpsertAgentLookAroundConfigParams struct {
@@ -1102,6 +1370,7 @@ type UpsertAgentLookAroundConfigParams struct {
 	LastStatus               string             `json:"last_status"`
 	LastError                string             `json:"last_error"`
 	UpdatedByActorID         pgtype.Text        `json:"updated_by_actor_id"`
+	LastFingerprint          string             `json:"last_fingerprint"`
 }
 
 func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAgentLookAroundConfigParams) (AgentLookAroundConfig, error) {
@@ -1128,6 +1397,7 @@ func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAge
 		arg.LastStatus,
 		arg.LastError,
 		arg.UpdatedByActorID,
+		arg.LastFingerprint,
 	)
 	var i AgentLookAroundConfig
 	err := row.Scan(
@@ -1155,6 +1425,7 @@ func (q *Queries) UpsertAgentLookAroundConfig(ctx context.Context, arg UpsertAge
 		&i.UpdatedByActorID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.LastFingerprint,
 	)
 	return i, err
 }

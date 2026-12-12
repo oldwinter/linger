@@ -24,6 +24,8 @@ const KNOWN_STATUS_LABELS: Record<string, string> = {
   idle: translate(m.statusIdle),
   queued: translate(m.statusQueued),
   running: translate(m.statusRunning),
+  skipped_asleep: translate(m.statusSkippedAsleep),
+  skipped_unchanged: translate(m.statusSkippedUnchanged),
   succeeded: translate(m.statusSucceeded),
 };
 
@@ -80,6 +82,8 @@ describe("AgentLookAroundSection strict range validation and prototype-safe enum
         "queued",
         "running",
         "succeeded",
+        "skipped_unchanged",
+        "skipped_asleep",
         "failed",
         "auto_disabled",
         "low",

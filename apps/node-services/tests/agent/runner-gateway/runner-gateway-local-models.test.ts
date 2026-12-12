@@ -197,10 +197,9 @@ const versions = (registry: TestLocalComputerRegistry) =>
     .map((recorded) => recorded.tool_version);
 
 describe("Runner Gateway local models", () => {
-  // A Computer sends runner.local_models only when the welcome names the
-  // family; a release before 0.52.0 rejects the unknown welcome key, so it
-  // is welcomed without it and keeps receiving its target_release. BYOK
-  // paths are named only to a release that decodes them.
+  // A Computer sends runner.local_models only when welcome names the family;
+  // pre-0.52.0 releases reject unknown keys and keep receiving target_release.
+  // BYOK paths are named only to a release that decodes them.
   it.each([
     [
       "dev",
@@ -217,6 +216,7 @@ describe("Runner Gateway local models", () => {
         "antigravity_vault",
         "google_direct",
         "routine_precheck",
+        "look_around_probe",
         "local_model_unavailable",
         "model_gateway_unavailable",
         "byok_authentication_failed",

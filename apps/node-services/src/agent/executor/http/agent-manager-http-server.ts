@@ -50,6 +50,7 @@ import {
   registerLocalComputerAiControlRoutes,
   registerLocalComputerAntigravityVaultRoutes,
   registerLocalComputerGoogleDirectRoutes,
+  registerLocalComputerLookAroundProbeRoutes,
   registerLocalComputerLookAroundRoutes,
   registerLocalComputerRoutinePrecheckRoutes,
   registerLocalComputerSystemTelemetryRoutes,
@@ -156,6 +157,7 @@ type JsonStatus =
   | 409
   | 410
   | 413
+  | 429
   | 501
   | 502
   | 500
@@ -870,6 +872,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerAntigravityVaultRoutes(app, handlers);
   registerLocalComputerGoogleDirectRoutes(app, handlers);
   registerLocalComputerRoutinePrecheckRoutes(app, handlers);
+  registerLocalComputerLookAroundProbeRoutes(app, handlers);
   registerLocalComputerLookAroundRoutes(app, handlers);
 
   app.notFound((context) =>

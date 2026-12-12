@@ -3663,6 +3663,27 @@ type LocalComputerHerdrCoreCallResponse struct {
 	Result map[string]interface{} `json:"result"`
 }
 
+// LocalComputerLookAroundProbeRequest defines model for LocalComputerLookAroundProbeRequest.
+type LocalComputerLookAroundProbeRequest struct {
+	CheckWake        *bool      `json:"check_wake,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	IncludeGh        *bool      `json:"include_gh,omitempty"`
+	ScopeRepos       *[]string  `json:"scope_repos,omitempty"`
+	TimeoutMs        *int       `json:"timeout_ms,omitempty"`
+	WorkspaceGrantId string     `json:"workspace_grant_id"`
+}
+
+// LocalComputerLookAroundProbeResult defines model for LocalComputerLookAroundProbeResult.
+type LocalComputerLookAroundProbeResult struct {
+	Awake                bool    `json:"awake"`
+	Detail               *string `json:"detail,omitempty"`
+	DurationMs           int     `json:"duration_ms"`
+	GhDigestIncluded     *bool   `json:"gh_digest_included,omitempty"`
+	RepoCount            int     `json:"repo_count"`
+	WakeReason           *string `json:"wake_reason,omitempty"`
+	WorkspaceFingerprint string  `json:"workspace_fingerprint"`
+}
+
 // LocalComputerRoutinePrecheckRequest defines model for LocalComputerRoutinePrecheckRequest.
 type LocalComputerRoutinePrecheckRequest struct {
 	Command          string     `json:"command"`
@@ -5664,6 +5685,9 @@ type ActOnLocalComputerTtsJSONRequestBody = LocalTtsActionCommand
 // SynthesizeLocalComputerTtsJSONRequestBody defines body for SynthesizeLocalComputerTts for application/json ContentType.
 type SynthesizeLocalComputerTtsJSONRequestBody = LocalTtsSynthesizeCommand
 
+// ProbeLocalComputerLookAroundJSONRequestBody defines body for ProbeLocalComputerLookAround for application/json ContentType.
+type ProbeLocalComputerLookAroundJSONRequestBody = LocalComputerLookAroundProbeRequest
+
 // ApplyLocalComputerModelSourceJSONRequestBody defines body for ApplyLocalComputerModelSource for application/json ContentType.
 type ApplyLocalComputerModelSourceJSONRequestBody = ModelSourceApplyCommand
 
@@ -7009,6 +7033,11 @@ type ClientInterface interface {
 
 	SynthesizeLocalComputerTts(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body SynthesizeLocalComputerTtsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// ProbeLocalComputerLookAroundWithBody request with any body
+	ProbeLocalComputerLookAroundWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	ProbeLocalComputerLookAround(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ProbeLocalComputerLookAroundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetLocalComputerModelSource request
 	GetLocalComputerModelSource(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -8217,6 +8246,30 @@ func (c *Client) SynthesizeLocalComputerTtsWithBody(ctx context.Context, tenantI
 
 func (c *Client) SynthesizeLocalComputerTts(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body SynthesizeLocalComputerTtsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSynthesizeLocalComputerTtsRequest(c.Server, tenantId, ownerActorId, computerId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ProbeLocalComputerLookAroundWithBody(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewProbeLocalComputerLookAroundRequestWithBody(c.Server, tenantId, ownerActorId, computerId, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) ProbeLocalComputerLookAround(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ProbeLocalComputerLookAroundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewProbeLocalComputerLookAroundRequest(c.Server, tenantId, ownerActorId, computerId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -11179,6 +11232,67 @@ func NewSynthesizeLocalComputerTtsRequestWithBody(server string, tenantId Tenant
 	return req, nil
 }
 
+// NewProbeLocalComputerLookAroundRequest calls the generic ProbeLocalComputerLookAround builder with application/json body
+func NewProbeLocalComputerLookAroundRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ProbeLocalComputerLookAroundJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewProbeLocalComputerLookAroundRequestWithBody(server, tenantId, ownerActorId, computerId, "application/json", bodyReader)
+}
+
+// NewProbeLocalComputerLookAroundRequestWithBody generates requests for ProbeLocalComputerLookAround with any type of body
+func NewProbeLocalComputerLookAroundRequestWithBody(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "tenantId", tenantId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "ownerActorId", ownerActorId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "computerId", computerId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/tenants/%s/owners/%s/local-computers/%s/look-around:probe", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewGetLocalComputerModelSourceRequest generates requests for GetLocalComputerModelSource
 func NewGetLocalComputerModelSourceRequest(server string, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId) (*http.Request, error) {
 	var err error
@@ -12153,6 +12267,11 @@ type ClientWithResponsesInterface interface {
 	SynthesizeLocalComputerTtsWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SynthesizeLocalComputerTtsResponse, error)
 
 	SynthesizeLocalComputerTtsWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body SynthesizeLocalComputerTtsJSONRequestBody, reqEditors ...RequestEditorFn) (*SynthesizeLocalComputerTtsResponse, error)
+
+	// ProbeLocalComputerLookAroundWithBodyWithResponse request with any body
+	ProbeLocalComputerLookAroundWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ProbeLocalComputerLookAroundResponse, error)
+
+	ProbeLocalComputerLookAroundWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ProbeLocalComputerLookAroundJSONRequestBody, reqEditors ...RequestEditorFn) (*ProbeLocalComputerLookAroundResponse, error)
 
 	// GetLocalComputerModelSourceWithResponse request
 	GetLocalComputerModelSourceWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, reqEditors ...RequestEditorFn) (*GetLocalComputerModelSourceResponse, error)
@@ -14160,6 +14279,44 @@ func (r SynthesizeLocalComputerTtsResponse) ContentType() string {
 	return ""
 }
 
+type ProbeLocalComputerLookAroundResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *LocalComputerLookAroundProbeResult
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *Forbidden
+	JSON404      *NotFound
+	JSON409      *Conflict
+	JSON502      *BadGateway
+	JSON503      *ServiceUnavailable
+	JSON504      *ErrorResponse
+}
+
+// Status returns HTTPResponse.Status
+func (r ProbeLocalComputerLookAroundResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ProbeLocalComputerLookAroundResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ProbeLocalComputerLookAroundResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetLocalComputerModelSourceResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -15449,6 +15606,23 @@ func (c *ClientWithResponses) SynthesizeLocalComputerTtsWithResponse(ctx context
 		return nil, err
 	}
 	return ParseSynthesizeLocalComputerTtsResponse(rsp)
+}
+
+// ProbeLocalComputerLookAroundWithBodyWithResponse request with arbitrary body returning *ProbeLocalComputerLookAroundResponse
+func (c *ClientWithResponses) ProbeLocalComputerLookAroundWithBodyWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ProbeLocalComputerLookAroundResponse, error) {
+	rsp, err := c.ProbeLocalComputerLookAroundWithBody(ctx, tenantId, ownerActorId, computerId, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseProbeLocalComputerLookAroundResponse(rsp)
+}
+
+func (c *ClientWithResponses) ProbeLocalComputerLookAroundWithResponse(ctx context.Context, tenantId TenantId, ownerActorId OwnerActorId, computerId ComputerId, body ProbeLocalComputerLookAroundJSONRequestBody, reqEditors ...RequestEditorFn) (*ProbeLocalComputerLookAroundResponse, error) {
+	rsp, err := c.ProbeLocalComputerLookAround(ctx, tenantId, ownerActorId, computerId, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseProbeLocalComputerLookAroundResponse(rsp)
 }
 
 // GetLocalComputerModelSourceWithResponse request returning *GetLocalComputerModelSourceResponse
@@ -18536,6 +18710,88 @@ func ParseSynthesizeLocalComputerTtsResponse(rsp *http.Response) (*SynthesizeLoc
 			return nil, err
 		}
 		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 502:
+		var dest BadGateway
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON502 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 504:
+		var dest ErrorResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON504 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseProbeLocalComputerLookAroundResponse parses an HTTP response from a ProbeLocalComputerLookAroundWithResponse call
+func ParseProbeLocalComputerLookAroundResponse(rsp *http.Response) (*ProbeLocalComputerLookAroundResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ProbeLocalComputerLookAroundResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LocalComputerLookAroundProbeResult
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest NotFound

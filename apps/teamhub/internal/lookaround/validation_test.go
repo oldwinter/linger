@@ -3,7 +3,6 @@ package lookaround
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -126,8 +125,8 @@ func TestNormalizeSuggestionCreateAndDedupe(t *testing.T) {
 	if got.Title != "CI failed on main" || got.Category != "ci_failure" || got.Priority != "high" {
 		t.Fatalf("unexpected normalized suggestion: %+v", got)
 	}
-	if !strings.HasPrefix(got.DedupeKey, "auto:") {
-		t.Fatalf("expected deterministic auto dedupe key, got %q", got.DedupeKey)
+	if got.DedupeKey != "link:github.com/oldwinter/linger/actions/runs/42" {
+		t.Fatalf("expected canonical link dedupe key, got %q", got.DedupeKey)
 	}
 
 	badURL := "https://user:pass@github.com/org/repo"

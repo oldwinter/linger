@@ -41,6 +41,8 @@ export const agentLookAroundMessages = defineMessages("agentLookAround", {
   statusQueued: "Queued",
   statusRunning: "Running",
   statusSucceeded: "Succeeded",
+  statusSkippedUnchanged: "Unchanged (skipped)",
+  statusSkippedAsleep: "Asleep (skipped)",
   statusFailed: "Failed",
   statusAutoDisabled: "Auto-disabled",
   lastRunAt: "Last run: {time}",

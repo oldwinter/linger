@@ -92,6 +92,7 @@ export interface LocalLookAroundSweepCommand {
   readonly runId: string;
   readonly runtimeType: LocalRuntimeType;
   readonly modelId: string;
+  readonly modelOverride?: string;
   readonly reasoningEffort?: string;
   readonly workspaceGrantId: string;
   readonly assignmentRevision: number;
@@ -314,6 +315,9 @@ export class RunnerLookAround {
         executionContextKey,
         runtimeInstanceId,
         contextViewRef,
+        ...(command.modelOverride
+          ? { modelOverride: command.modelOverride }
+          : {}),
         signal: combinedSignal,
         request: {
           kind: "run.start",

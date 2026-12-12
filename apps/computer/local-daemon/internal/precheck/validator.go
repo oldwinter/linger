@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
@@ -64,25 +63,12 @@ type Clause struct {
 // allowlist, and verifies that every file or directory operand stays strictly
 // inside grantRoot without touching protected workspace paths.
 func ParseAndValidate(raw, grantRoot string) ([]Clause, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("precheck command is empty")
-	}
-	if len(raw) > MaxCommandBytes {
-		return nil, fmt.Errorf("precheck command exceeds %d bytes", MaxCommandBytes)
+	if err := permission.ValidateStrictLexicalText(raw, MaxCommandBytes); err != nil {
+		return nil, err
 	}
 	resolvedRoot, err := resolveGrantRoot(grantRoot)
 	if err != nil {
 		return nil, err
-	}
-	for _, r := range raw {
-		switch {
-		case r == '\n' || r == '\r' || r == '\x00':
-			return nil, errors.New("newlines and null bytes are forbidden")
-		case r == '\u2018' || r == '\u2019' || r == '\u201c' || r == '\u201d':
-			return nil, errors.New("smart quotes are forbidden")
-		case r != ' ' && r != '\t' && (r < 0x20 || r == 0x7f || unicode.IsControl(r)):
-			return nil, errors.New("control characters are forbidden")
-		}
 	}
 
 	clauses, err := tokenizeClauses(raw)

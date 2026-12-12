@@ -25,7 +25,7 @@ info:
     local_asr_transcribe, local_tts_action, local_tts_synthesize,
     local_tts_stream, model_source, download_source, runtime_setup,
     system_telemetry, local_ai_control, antigravity_vault, google_direct,
-    routine_precheck, debug_history or cli_credential), local_tts.stream_chunk, agent_runner.state
+    routine_precheck, look_around_probe, debug_history or cli_credential), local_tts.stream_chunk, agent_runner.state
     (state ready, removed or failed) and
     operation.input_result (outcome accepted, rejected or closed); the
     Operation family carries operation.start, operation.input, operation.ack,
@@ -240,6 +240,12 @@ info:
     Computer Daemon without starting a Runtime Operation or consuming LLM
     tokens. The service sends it only to Computer 0.80.0 and later after
     advertising routine_precheck in runner.welcome's service_features.
+    execute with kind look_around_probe runs one strictly read-only, shell-free
+    Stage-0 Look Around workspace fingerprint and host wake-state probe inside
+    an authorized WorkspaceGrant on the Local Computer Daemon without starting
+    a Runtime Operation or consuming LLM tokens. The service sends it only to
+    Computer 0.81.0 and later after advertising look_around_probe in
+    runner.welcome's service_features.
 x-frame-limits:
   maxBytes: 4194304
   maxDepth: 32

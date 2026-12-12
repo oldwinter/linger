@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -44,6 +44,7 @@ type SweepDispatchRequest struct {
 	ScopeRepos           []string
 	ScopeChannels        []string
 	DismissedDedupeKeys  []string
+	Feedback             SweepFeedbackContext
 	TriggeredByActorID   string
 	Manual               bool
 }
@@ -73,6 +74,8 @@ type Service struct {
 	workItems              WorkItemTxCreator
 	mu                     sync.RWMutex
 	runner                 SweepRunner
+	prober                 SweepProber
+	autoDisableNotifier    AutoDisableNotifier
 	logger                 *slog.Logger
 	now                    func() time.Time
 	beginTx                func(ctx context.Context) (pgx.Tx, error)
@@ -116,6 +119,37 @@ func (s *Service) getRunner() SweepRunner {
 	runner := s.runner
 	s.mu.RUnlock()
 	return runner
+}
+
+// SetProber attaches or replaces the Stage-0 zero-token fingerprint/wake probe hook.
+func (s *Service) SetProber(prober SweepProber) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.prober = prober
+	s.mu.Unlock()
+}
+
+func (s *Service) getProber() SweepProber {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	prober := s.prober
+	s.mu.RUnlock()
+	return prober
+}
+
+// SetAutoDisableNotifier attaches or replaces the owner notification hook used
+// when Look Around auto-disables after MaxConsecutiveFailures real failures.
+func (s *Service) SetAutoDisableNotifier(notifier AutoDisableNotifier) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.autoDisableNotifier = notifier
+	s.mu.Unlock()
 }
 
 // SetClock overrides the service clock for deterministic testing.
@@ -210,14 +244,16 @@ func isStaleSettlement(current store.AgentLookAroundConfig, claimedAt pgtype.Tim
 }
 
 type runSettlementInput struct {
-	tenantID       string
-	agentActorID   string
-	runID          string
-	claimedAt      pgtype.Timestamptz
-	restoreNextRun pgtype.Timestamptz
-	restoreStatus  string
-	restoreError   string
-	runErr         error
+	tenantID        string
+	agentActorID    string
+	runID           string
+	claimedAt       pgtype.Timestamptz
+	restoreNextRun  pgtype.Timestamptz
+	restoreStatus   string
+	restoreError    string
+	skipStatus      string
+	nextFingerprint string
+	runErr          error
 }
 
 func (s *Service) recordRunStatusWithRetry(
@@ -271,15 +307,25 @@ func (s *Service) recordRunStatusWithRetry(
 }
 
 func (s *Service) settleDispatchedRun(ctx context.Context, in runSettlementInput) (store.AgentLookAroundConfig, error) {
+	if in.skipStatus != "" {
+		return s.recordRunStatusWithRetry(ctx, "record_skipped", in.tenantID, in.agentActorID, in.runID, func(recCtx context.Context) (store.AgentLookAroundConfig, error) {
+			return s.recordRunSkippedIfOwned(recCtx, in.tenantID, in.agentActorID, in.skipStatus, in.claimedAt)
+		})
+	}
 	if in.runErr == nil {
 		return s.recordRunStatusWithRetry(ctx, "record_success", in.tenantID, in.agentActorID, in.runID, func(recCtx context.Context) (store.AgentLookAroundConfig, error) {
-			return s.recordRunSuccessIfOwned(recCtx, in.tenantID, in.agentActorID, in.claimedAt)
+			return s.recordRunSuccessIfOwned(recCtx, in.tenantID, in.agentActorID, in.claimedAt, in.nextFingerprint)
 		})
 	}
 	switch {
 	case errors.Is(in.runErr, ErrComputerOffline):
 		s.logger.Info("look_around.computer_offline", "tenant_id", in.tenantID, "agent_actor_id", in.agentActorID, "run_id", in.runID, "error", in.runErr)
 		return s.recordRunStatusWithRetry(ctx, "record_offline", in.tenantID, in.agentActorID, in.runID, func(recCtx context.Context) (store.AgentLookAroundConfig, error) {
+			return s.recordRunOfflineIfOwned(recCtx, in.tenantID, in.agentActorID, in.runErr.Error(), in.claimedAt)
+		})
+	case errors.Is(in.runErr, ErrQuotaLimited):
+		s.logger.Info("look_around.quota_limited", "tenant_id", in.tenantID, "agent_actor_id", in.agentActorID, "run_id", in.runID, "error", in.runErr)
+		return s.recordRunStatusWithRetry(ctx, "record_quota_cooldown", in.tenantID, in.agentActorID, in.runID, func(recCtx context.Context) (store.AgentLookAroundConfig, error) {
 			return s.recordRunOfflineIfOwned(recCtx, in.tenantID, in.agentActorID, in.runErr.Error(), in.claimedAt)
 		})
 	case isCallerInterrupted(ctx):
@@ -412,12 +458,13 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               initialStatus,
 		LastError:                "",
+		LastFingerprint:          current.LastFingerprint,
 		UpdatedByActorID:         pgtype.Text{String: auth.CallerActorID, Valid: true},
 	})
 	if err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
-	dismissedKeys, activeCount, err := loadSweepPromptContext(ctx, queries, tenantID, auth.ActorID)
+	feedback, dismissedKeys, activeCount, err := loadSweepPromptContext(ctx, queries, tenantID, auth.ActorID, now)
 	if err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
@@ -437,22 +484,25 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
 		DismissedDedupeKeys:  dismissedKeys,
+		Feedback:             feedback,
 		TriggeredByActorID:   auth.CallerActorID,
 		Manual:               true,
 	}
 
 	finalRow := saved
 	if runner != nil {
-		runErr := runner(ctx, dispatchReq)
+		skipStatus, nextFingerprint, runErr := s.executeTwoStageSweep(ctx, runner, dispatchReq, current.LastFingerprint)
 		rec, settleErr := s.settleDispatchedRun(ctx, runSettlementInput{
-			tenantID:       tenantID,
-			agentActorID:   auth.ActorID,
-			runID:          runID,
-			claimedAt:      saved.LastRunAt,
-			restoreNextRun: prevNextRun,
-			restoreStatus:  prevStatus,
-			restoreError:   prevError,
-			runErr:         runErr,
+			tenantID:        tenantID,
+			agentActorID:    auth.ActorID,
+			runID:           runID,
+			claimedAt:       saved.LastRunAt,
+			restoreNextRun:  prevNextRun,
+			restoreStatus:   prevStatus,
+			restoreError:    prevError,
+			skipStatus:      skipStatus,
+			nextFingerprint: nextFingerprint,
+			runErr:          runErr,
 		})
 		if settleErr != nil {
 			return httpapi.AgentLookAroundRunResponse{}, fmt.Errorf("persist look around run status: %w", settleErr)
@@ -859,8 +909,13 @@ func (s *Service) TriggerRunForAgent(
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               initialStatus,
 		LastError:                "",
+		LastFingerprint:          current.LastFingerprint,
 		UpdatedByActorID:         pgtype.Text{String: auth.AgentActorID, Valid: true},
 	})
+	if err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
+	feedback, dismissedKeys, activeCount, err := loadSweepPromptContext(ctx, queries, auth.TenantID, agentActorID, now)
 	if err != nil {
 		return api.AgentLookAroundRunResponse{}, err
 	}
@@ -876,24 +931,29 @@ func (s *Service) TriggerRunForAgent(
 		PolicyMode:           PolicyModeReadOnlySweep,
 		MaxDurationSec:       int(saved.MaxDurationSec),
 		MaxActiveSuggestions: int(saved.MaxActiveSuggestions),
+		ActiveSuggestions:    activeCount,
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		DismissedDedupeKeys:  dismissedKeys,
+		Feedback:             feedback,
 		TriggeredByActorID:   auth.AgentActorID,
 		Manual:               true,
 	}
 
 	finalRow := saved
 	if runner != nil {
-		runErr := runner(ctx, dispatchReq)
+		skipStatus, nextFingerprint, runErr := s.executeTwoStageSweep(ctx, runner, dispatchReq, current.LastFingerprint)
 		rec, settleErr := s.settleDispatchedRun(ctx, runSettlementInput{
-			tenantID:       auth.TenantID,
-			agentActorID:   agentActorID,
-			runID:          runID,
-			claimedAt:      saved.LastRunAt,
-			restoreNextRun: prevNextRun,
-			restoreStatus:  prevStatus,
-			restoreError:   prevError,
-			runErr:         runErr,
+			tenantID:        auth.TenantID,
+			agentActorID:    agentActorID,
+			runID:           runID,
+			claimedAt:       saved.LastRunAt,
+			restoreNextRun:  prevNextRun,
+			restoreStatus:   prevStatus,
+			restoreError:    prevError,
+			skipStatus:      skipStatus,
+			nextFingerprint: nextFingerprint,
+			runErr:          runErr,
 		})
 		if settleErr != nil {
 			return api.AgentLookAroundRunResponse{}, fmt.Errorf("persist look around run status: %w", settleErr)
@@ -1009,7 +1069,7 @@ func (s *Service) CreateSuggestionForAgent(
 		return api.AgentLookAroundSuggestionCreateResponse{}, err
 	}
 
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.begin(ctx)
 	if err != nil {
 		return api.AgentLookAroundSuggestionCreateResponse{}, err
 	}
@@ -1099,6 +1159,65 @@ func (s *Service) CreateSuggestionForAgent(
 		return api.AgentLookAroundSuggestionCreateResponse{}, err
 	}
 
+	canonicalMatch, err := findCanonicalSuggestionMatch(ctx, queries, auth.TenantID, auth.AgentActorID, normalized, s.currentTime())
+	if err != nil {
+		return api.AgentLookAroundSuggestionCreateResponse{}, err
+	}
+	if canonicalMatch.matchedDismissed {
+		if err := tx.Commit(ctx); err != nil {
+			return api.AgentLookAroundSuggestionCreateResponse{}, err
+		}
+		reason := "a canonically equivalent suggestion was recently dismissed"
+		return api.AgentLookAroundSuggestionCreateResponse{
+			Outcome:              api.LookAroundSuggestionCreateOutcomeSkippedDismissed,
+			Reason:               &reason,
+			ActiveCount:          int(activeCount),
+			MaxActiveSuggestions: maxActive,
+		}, nil
+	}
+	if canonicalMatch.matchedActiveID != "" {
+		refreshed, err := queries.RefreshAgentSuggestion(ctx, store.RefreshAgentSuggestionParams{
+			ID:        canonicalMatch.matchedActiveID,
+			TenantID:  auth.TenantID,
+			Title:     normalized.Title,
+			Summary:   normalized.Summary,
+			Rationale: normalized.Rationale,
+			Category:  normalized.Category,
+			Priority:  normalized.Priority,
+			SourceUrl: optionalText(normalized.SourceURL),
+		})
+		if err != nil {
+			return api.AgentLookAroundSuggestionCreateResponse{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return api.AgentLookAroundSuggestionCreateResponse{}, err
+		}
+		projected := projectAgentSuggestionFromPublic(projectPublicSuggestion(refreshed))
+		return api.AgentLookAroundSuggestionCreateResponse{
+			Outcome:              api.LookAroundSuggestionCreateOutcomeUpdated,
+			Suggestion:           &projected,
+			ActiveCount:          int(activeCount),
+			MaxActiveSuggestions: maxActive,
+		}, nil
+	}
+
+	perRunCapped, runCreated, err := isPerRunSuggestionCapReached(ctx, queries, cfgRow, auth.TenantID, auth.AgentActorID)
+	if err != nil {
+		return api.AgentLookAroundSuggestionCreateResponse{}, err
+	}
+	if perRunCapped {
+		if err := tx.Commit(ctx); err != nil {
+			return api.AgentLookAroundSuggestionCreateResponse{}, err
+		}
+		reason := fmt.Sprintf("sweep run reached per-run suggestion limit (%d/%d)", runCreated, MaxSuggestionsPerRun)
+		return api.AgentLookAroundSuggestionCreateResponse{
+			Outcome:              api.LookAroundSuggestionCreateOutcomeCapped,
+			Reason:               &reason,
+			ActiveCount:          int(activeCount),
+			MaxActiveSuggestions: maxActive,
+		}, nil
+	}
+
 	if int(activeCount) >= maxActive {
 		if err := tx.Commit(ctx); err != nil {
 			return api.AgentLookAroundSuggestionCreateResponse{}, err
@@ -1177,6 +1296,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 
 	runnerConfigured := s.getRunner() != nil
 	enqueued := 0
+	var autoDisabledNotices []AutoDisableNotice
 	for _, row := range dueRows {
 		if int(row.ConsecutiveFailures) >= MaxConsecutiveFailures {
 			reason := fmt.Sprintf("auto-disabled after %d consecutive sweep failures", row.ConsecutiveFailures)
@@ -1202,10 +1322,18 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 				LastRunAt:                row.LastRunAt,
 				LastStatus:               "auto_disabled",
 				LastError:                row.LastError,
+				LastFingerprint:          row.LastFingerprint,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
 			}
+			autoDisabledNotices = append(autoDisabledNotices, AutoDisableNotice{
+				TenantID:            row.TenantID,
+				AgentActorID:        row.AgentActorID,
+				ConsecutiveFailures: row.ConsecutiveFailures,
+				Reason:              reason,
+				LastError:           row.LastError,
+			})
 			continue
 		}
 
@@ -1241,6 +1369,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 				LastRunAt:                row.LastRunAt,
 				LastStatus:               row.LastStatus,
 				LastError:                row.LastError,
+				LastFingerprint:          row.LastFingerprint,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1274,6 +1403,7 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 			LastRunAt:                lastRunAt,
 			LastStatus:               "queued",
 			LastError:                "",
+			LastFingerprint:          row.LastFingerprint,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return 0, err
@@ -1287,6 +1417,9 @@ func (s *Service) EnqueueDueSweeps(ctx context.Context) (int, error) {
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
+	}
+	for _, notice := range autoDisabledNotices {
+		s.notifyOwnerAutoDisabled(ctx, notice)
 	}
 	return enqueued, nil
 }
@@ -1366,6 +1499,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 				LastRunAt:                row.LastRunAt,
 				LastStatus:               "idle",
 				LastError:                row.LastError,
+				LastFingerprint:          row.LastFingerprint,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return err
@@ -1404,11 +1538,22 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 			LastRunAt:                row.LastRunAt,
 			LastStatus:               "auto_disabled",
 			LastError:                row.LastError,
+			LastFingerprint:          row.LastFingerprint,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		s.notifyOwnerAutoDisabled(ctx, AutoDisableNotice{
+			TenantID:            row.TenantID,
+			AgentActorID:        row.AgentActorID,
+			ConsecutiveFailures: row.ConsecutiveFailures,
+			Reason:              reason,
+			LastError:           row.LastError,
+		})
+		return nil
 	}
 
 	activeCount, err := queries.CountActiveAgentSuggestions(ctx, store.CountActiveAgentSuggestionsParams{
@@ -1445,6 +1590,7 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 			LastRunAt:                row.LastRunAt,
 			LastStatus:               "idle",
 			LastError:                row.LastError,
+			LastFingerprint:          row.LastFingerprint,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		}); err != nil {
 			return err
@@ -1474,12 +1620,13 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               "running",
 		LastError:                "",
+		LastFingerprint:          row.LastFingerprint,
 		UpdatedByActorID:         row.UpdatedByActorID,
 	})
 	if err != nil {
 		return err
 	}
-	dismissedKeys, err := loadDismissedDedupeKeys(ctx, queries, row.TenantID, row.AgentActorID)
+	feedback, dismissedKeys, err := loadSweepFeedbackAndDismissedKeys(ctx, queries, row.TenantID, row.AgentActorID, now)
 	if err != nil {
 		return err
 	}
@@ -1499,23 +1646,26 @@ func (s *Service) RunScheduledSweep(ctx context.Context, tenantID, agentActorID 
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
 		DismissedDedupeKeys:  dismissedKeys,
+		Feedback:             feedback,
 	}
 
-	runErr := runner(ctx, dispatchReq)
+	skipStatus, nextFingerprint, runErr := s.executeTwoStageSweep(ctx, runner, dispatchReq, row.LastFingerprint)
 	restoreNextRun := saved.NextRunAt
 	if errors.Is(ctx.Err(), context.Canceled) {
 		// Restore due timestamp so the next sweep catches up after shutdown/restart.
 		restoreNextRun = pgtype.Timestamptz{Time: now, Valid: true}
 	}
 	if _, settleErr := s.settleDispatchedRun(ctx, runSettlementInput{
-		tenantID:       row.TenantID,
-		agentActorID:   row.AgentActorID,
-		runID:          runID,
-		claimedAt:      saved.LastRunAt,
-		restoreNextRun: restoreNextRun,
-		restoreStatus:  "idle",
-		restoreError:   row.LastError,
-		runErr:         runErr,
+		tenantID:        row.TenantID,
+		agentActorID:    row.AgentActorID,
+		runID:           runID,
+		claimedAt:       saved.LastRunAt,
+		restoreNextRun:  restoreNextRun,
+		restoreStatus:   "idle",
+		restoreError:    row.LastError,
+		skipStatus:      skipStatus,
+		nextFingerprint: nextFingerprint,
+		runErr:          runErr,
 	}); settleErr != nil {
 		return fmt.Errorf("persist look around run status: %w", settleErr)
 	}
@@ -1602,14 +1752,16 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 	}
 
 	type claimedSweep struct {
-		req         SweepDispatchRequest
-		claimedAt   pgtype.Timestamptz
-		prevNextRun pgtype.Timestamptz
-		prevStatus  string
-		prevError   string
+		req                 SweepDispatchRequest
+		claimedAt           pgtype.Timestamptz
+		prevNextRun         pgtype.Timestamptz
+		prevStatus          string
+		prevError           string
+		previousFingerprint string
 	}
 	runner := s.getRunner()
 	var claimed []claimedSweep
+	var autoDisabledNotices []AutoDisableNotice
 	for _, row := range dueRows {
 		if int(row.ConsecutiveFailures) >= MaxConsecutiveFailures {
 			reason := fmt.Sprintf("auto-disabled after %d consecutive sweep failures", row.ConsecutiveFailures)
@@ -1635,10 +1787,18 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				LastRunAt:                row.LastRunAt,
 				LastStatus:               "auto_disabled",
 				LastError:                row.LastError,
+				LastFingerprint:          row.LastFingerprint,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
 			}
+			autoDisabledNotices = append(autoDisabledNotices, AutoDisableNotice{
+				TenantID:            row.TenantID,
+				AgentActorID:        row.AgentActorID,
+				ConsecutiveFailures: row.ConsecutiveFailures,
+				Reason:              reason,
+				LastError:           row.LastError,
+			})
 			continue
 		}
 
@@ -1674,6 +1834,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				LastRunAt:                row.LastRunAt,
 				LastStatus:               row.LastStatus,
 				LastError:                row.LastError,
+				LastFingerprint:          row.LastFingerprint,
 				UpdatedByActorID:         row.UpdatedByActorID,
 			}); err != nil {
 				return 0, err
@@ -1707,12 +1868,13 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 			LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 			LastStatus:               status,
 			LastError:                "",
+			LastFingerprint:          row.LastFingerprint,
 			UpdatedByActorID:         row.UpdatedByActorID,
 		})
 		if err != nil {
 			return 0, err
 		}
-		dismissedKeys, err := loadDismissedDedupeKeys(ctx, queries, row.TenantID, row.AgentActorID)
+		feedback, dismissedKeys, err := loadSweepFeedbackAndDismissedKeys(ctx, queries, row.TenantID, row.AgentActorID, now)
 		if err != nil {
 			return 0, err
 		}
@@ -1728,15 +1890,20 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				ScopeRepos:           decodeStringSlice(row.ScopeReposJson),
 				ScopeChannels:        decodeStringSlice(row.ScopeChannelsJson),
 				DismissedDedupeKeys:  dismissedKeys,
+				Feedback:             feedback,
 			},
-			claimedAt:   saved.LastRunAt,
-			prevNextRun: row.NextRunAt,
-			prevStatus:  row.LastStatus,
-			prevError:   row.LastError,
+			claimedAt:           saved.LastRunAt,
+			prevNextRun:         row.NextRunAt,
+			prevStatus:          row.LastStatus,
+			prevError:           row.LastError,
+			previousFingerprint: row.LastFingerprint,
 		})
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
+	}
+	for _, notice := range autoDisabledNotices {
+		s.notifyOwnerAutoDisabled(ctx, notice)
 	}
 
 	releaseRemaining := func(items []claimedSweep) {
@@ -1762,17 +1929,19 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 				return dispatched, err
 			}
 			req := item.req
-			runErr := runner(ctx, req)
+			skipStatus, nextFingerprint, runErr := s.executeTwoStageSweep(ctx, runner, req, item.previousFingerprint)
 			dispatched++
 			_, _ = s.settleDispatchedRun(ctx, runSettlementInput{
-				tenantID:       req.TenantID,
-				agentActorID:   req.AgentActorID,
-				runID:          req.RunID,
-				claimedAt:      item.claimedAt,
-				restoreNextRun: item.prevNextRun,
-				restoreStatus:  item.prevStatus,
-				restoreError:   item.prevError,
-				runErr:         runErr,
+				tenantID:        req.TenantID,
+				agentActorID:    req.AgentActorID,
+				runID:           req.RunID,
+				claimedAt:       item.claimedAt,
+				restoreNextRun:  item.prevNextRun,
+				restoreStatus:   item.prevStatus,
+				restoreError:    item.prevError,
+				skipStatus:      skipStatus,
+				nextFingerprint: nextFingerprint,
+				runErr:          runErr,
 			})
 			if err := ctx.Err(); err != nil {
 				releaseRemaining(claimed[i+1:])
@@ -1786,10 +1955,10 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 
 // RecordRunSuccess resets consecutive failures and marks the latest sweep succeeded.
 func (s *Service) RecordRunSuccess(ctx context.Context, tenantID, agentActorID string) (store.AgentLookAroundConfig, error) {
-	return s.recordRunSuccessIfOwned(ctx, tenantID, agentActorID, pgtype.Timestamptz{})
+	return s.recordRunSuccessIfOwned(ctx, tenantID, agentActorID, pgtype.Timestamptz{}, "")
 }
 
-func (s *Service) recordRunSuccessIfOwned(ctx context.Context, tenantID, agentActorID string, claimedAt pgtype.Timestamptz) (store.AgentLookAroundConfig, error) {
+func (s *Service) recordRunSuccessIfOwned(ctx context.Context, tenantID, agentActorID string, claimedAt pgtype.Timestamptz, nextFingerprint string) (store.AgentLookAroundConfig, error) {
 	tx, err := s.begin(ctx)
 	if err != nil {
 		return store.AgentLookAroundConfig{}, err
@@ -1813,6 +1982,10 @@ func (s *Service) recordRunSuccessIfOwned(ctx context.Context, tenantID, agentAc
 	if current.Enabled {
 		nextRun = pgtype.Timestamptz{Time: ComputeNextRunAt(scheduleSpecFromRow(current), now), Valid: true}
 	}
+	fingerprint := current.LastFingerprint
+	if trimmed := strings.TrimSpace(nextFingerprint); trimmed != "" {
+		fingerprint = truncateRunes(trimmed, 128)
+	}
 	updated, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
 		AgentActorID:             agentActorID,
 		TenantID:                 tenantID,
@@ -1835,6 +2008,7 @@ func (s *Service) recordRunSuccessIfOwned(ctx context.Context, tenantID, agentAc
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               "succeeded",
 		LastError:                "",
+		LastFingerprint:          fingerprint,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -1911,6 +2085,7 @@ func (s *Service) recordRunFailureIfOwned(ctx context.Context, tenantID, agentAc
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               status,
 		LastError:                trimmedErr,
+		LastFingerprint:          current.LastFingerprint,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -1918,6 +2093,15 @@ func (s *Service) recordRunFailureIfOwned(ctx context.Context, tenantID, agentAc
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return store.AgentLookAroundConfig{}, err
+	}
+	if current.Enabled && !enabled && status == "auto_disabled" {
+		s.notifyOwnerAutoDisabled(ctx, AutoDisableNotice{
+			TenantID:            tenantID,
+			AgentActorID:        agentActorID,
+			ConsecutiveFailures: failures,
+			Reason:              autoDisabledReason,
+			LastError:           trimmedErr,
+		})
 	}
 	return updated, nil
 }
@@ -1981,6 +2165,69 @@ func (s *Service) recordRunOfflineIfOwned(ctx context.Context, tenantID, agentAc
 		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		LastStatus:               "failed",
 		LastError:                trimmedErr,
+		LastFingerprint:          current.LastFingerprint,
+		UpdatedByActorID:         current.UpdatedByActorID,
+	})
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	return updated, nil
+}
+
+func (s *Service) recordRunSkippedIfOwned(
+	ctx context.Context,
+	tenantID, agentActorID, status string,
+	claimedAt pgtype.Timestamptz,
+) (store.AgentLookAroundConfig, error) {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	now := s.currentTime()
+
+	current, err := loadOrDefaultConfigRowForUpdate(ctx, queries, tenantID, agentActorID)
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	if isStaleSettlement(current, claimedAt) {
+		s.logger.Warn("look_around.stale_run_settlement_skipped", "operation", "record_skipped", "status", status, "tenant_id", tenantID, "agent_actor_id", agentActorID, "claimed_at", claimedAt.Time, "current_last_run_at", current.LastRunAt.Time)
+		if err := tx.Commit(ctx); err != nil {
+			return store.AgentLookAroundConfig{}, err
+		}
+		return current, nil
+	}
+	nextRun := current.NextRunAt
+	if current.Enabled {
+		nextRun = pgtype.Timestamptz{Time: ComputeNextRunAt(scheduleSpecFromRow(current), now), Valid: true}
+	}
+	updated, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
+		AgentActorID:             agentActorID,
+		TenantID:                 tenantID,
+		Enabled:                  current.Enabled,
+		CadencePreset:            current.CadencePreset,
+		IntervalHours:            current.IntervalHours,
+		WeekdaysOnly:             current.WeekdaysOnly,
+		ActiveHoursStart:         current.ActiveHoursStart,
+		ActiveHoursEnd:           current.ActiveHoursEnd,
+		Timezone:                 current.Timezone,
+		MaxDurationSec:           current.MaxDurationSec,
+		MaxActiveSuggestions:     current.MaxActiveSuggestions,
+		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
+		ConsecutiveFailures:      current.ConsecutiveFailures,
+		AutoDisabledAt:           current.AutoDisabledAt,
+		AutoDisabledReason:       current.AutoDisabledReason,
+		ScopeReposJson:           current.ScopeReposJson,
+		ScopeChannelsJson:        current.ScopeChannelsJson,
+		NextRunAt:                nextRun,
+		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
+		LastStatus:               status,
+		LastError:                "",
+		LastFingerprint:          current.LastFingerprint,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2056,6 +2303,7 @@ func (s *Service) releaseInterruptedRunIfOwned(
 		LastRunAt:                current.LastRunAt,
 		LastStatus:               status,
 		LastError:                restoreError,
+		LastFingerprint:          current.LastFingerprint,
 		UpdatedByActorID:         current.UpdatedByActorID,
 	})
 	if err != nil {
@@ -2071,19 +2319,20 @@ func loadSweepPromptContext(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID, agentActorID string,
-) ([]string, int, error) {
+	now time.Time,
+) (SweepFeedbackContext, []string, int, error) {
 	activeCount, err := queries.CountActiveAgentSuggestions(ctx, store.CountActiveAgentSuggestionsParams{
 		TenantID:     tenantID,
 		AgentActorID: agentActorID,
 	})
 	if err != nil {
-		return nil, 0, err
+		return SweepFeedbackContext{}, nil, 0, err
 	}
-	keys, err := loadDismissedDedupeKeys(ctx, queries, tenantID, agentActorID)
+	feedback, keys, err := loadSweepFeedbackAndDismissedKeys(ctx, queries, tenantID, agentActorID, now)
 	if err != nil {
-		return nil, 0, err
+		return SweepFeedbackContext{}, nil, 0, err
 	}
-	return keys, int(activeCount), nil
+	return feedback, keys, int(activeCount), nil
 }
 
 func loadDismissedDedupeKeys(
@@ -2162,8 +2411,11 @@ func (s *Service) applyConfigUpdateTx(
 	autoDisabledAt := current.AutoDisabledAt
 	autoDisabledReason := current.AutoDisabledReason
 	lastStatus := current.LastStatus
-	repos := decodeStringSlice(current.ScopeReposJson)
-	channels := decodeStringSlice(current.ScopeChannelsJson)
+	lastFingerprint := current.LastFingerprint
+	prevRepos := decodeStringSlice(current.ScopeReposJson)
+	prevChannels := decodeStringSlice(current.ScopeChannelsJson)
+	repos := prevRepos
+	channels := prevChannels
 
 	if req.CadencePreset != nil {
 		preset := string(*req.CadencePreset)
@@ -2246,6 +2498,9 @@ func (s *Service) applyConfigUpdateTx(
 		}
 		channels = validatedChannels
 	}
+	if !slices.Equal(prevRepos, repos) || !slices.Equal(prevChannels, channels) {
+		lastFingerprint = ""
+	}
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 		if enabled {
@@ -2254,6 +2509,7 @@ func (s *Service) applyConfigUpdateTx(
 			autoDisabledReason = ""
 			if lastStatus == "auto_disabled" {
 				lastStatus = "idle"
+				lastFingerprint = ""
 			}
 		}
 	}
@@ -2302,6 +2558,7 @@ func (s *Service) applyConfigUpdateTx(
 		LastRunAt:                current.LastRunAt,
 		LastStatus:               lastStatus,
 		LastError:                current.LastError,
+		LastFingerprint:          lastFingerprint,
 		UpdatedByActorID:         pgtype.Text{String: updatedByActorID, Valid: updatedByActorID != ""},
 	})
 }
@@ -2367,73 +2624,6 @@ func (s *Service) listSuggestionsForAgentID(
 		ActiveCount:              int(activeCount),
 		MaxActiveSuggestions:     maxActive,
 		FeaturedSuggestionsLimit: featuredLimit,
-	}, nil
-}
-
-type normalizedSuggestion struct {
-	Title     string
-	Summary   string
-	Rationale string
-	Category  string
-	Priority  string
-	DedupeKey string
-	SourceURL string
-}
-
-func normalizeSuggestionCreate(req api.AgentLookAroundSuggestionCreateRequest) (normalizedSuggestion, error) {
-	title := strings.TrimSpace(req.Title)
-	summary := strings.TrimSpace(req.Summary)
-	if title == "" || utf8.RuneCountInString(title) > 200 || hasControlChar(title, false) {
-		return normalizedSuggestion{}, fmt.Errorf("%w: title must be 1-200 characters without control characters", ErrInvalid)
-	}
-	if summary == "" || utf8.RuneCountInString(summary) > 2000 || hasControlChar(summary, true) {
-		return normalizedSuggestion{}, fmt.Errorf("%w: summary must be 1-2000 characters", ErrInvalid)
-	}
-	rationale := ""
-	if req.Rationale != nil {
-		rationale = strings.TrimSpace(*req.Rationale)
-		if utf8.RuneCountInString(rationale) > 4000 || hasControlChar(rationale, true) {
-			return normalizedSuggestion{}, fmt.Errorf("%w: rationale must be at most 4000 characters", ErrInvalid)
-		}
-	}
-	category := string(api.LookAroundSuggestionCategoryGeneral)
-	if req.Category != nil && strings.TrimSpace(string(*req.Category)) != "" {
-		category = strings.TrimSpace(string(*req.Category))
-		if !IsValidSuggestionCategory(category) {
-			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported category %q", ErrInvalid, category)
-		}
-	}
-	priority := string(api.LookAroundSuggestionPriorityMedium)
-	if req.Priority != nil && strings.TrimSpace(string(*req.Priority)) != "" {
-		priority = strings.TrimSpace(string(*req.Priority))
-		if !IsValidSuggestionPriority(priority) {
-			return normalizedSuggestion{}, fmt.Errorf("%w: unsupported priority %q", ErrInvalid, priority)
-		}
-	}
-	sourceURL := ""
-	if req.SourceUrl != nil {
-		validatedURL, err := ValidateSourceURL(*req.SourceUrl)
-		if err != nil {
-			return normalizedSuggestion{}, err
-		}
-		sourceURL = validatedURL
-	}
-	rawDedupe := ""
-	if req.DedupeKey != nil {
-		validatedDedupe, dedupeErr := ValidateDedupeKey(*req.DedupeKey)
-		if dedupeErr != nil {
-			return normalizedSuggestion{}, dedupeErr
-		}
-		rawDedupe = validatedDedupe
-	}
-	return normalizedSuggestion{
-		Title:     title,
-		Summary:   summary,
-		Rationale: rationale,
-		Category:  category,
-		Priority:  priority,
-		DedupeKey: DeriveDedupeKey(rawDedupe, title, sourceURL),
-		SourceURL: sourceURL,
 	}, nil
 }
 
@@ -2531,17 +2721,6 @@ func loadOrDefaultConfigRowForUpdate(
 	}, nil
 }
 
-func scheduleSpecFromRow(row store.AgentLookAroundConfig) ScheduleSpec {
-	return ScheduleSpec{
-		CadencePreset:    row.CadencePreset,
-		IntervalHours:    int(row.IntervalHours),
-		WeekdaysOnly:     row.WeekdaysOnly,
-		ActiveHoursStart: int(row.ActiveHoursStart),
-		ActiveHoursEnd:   int(row.ActiveHoursEnd),
-		Timezone:         row.Timezone,
-	}
-}
-
 func buildPromotedWorkItemDescription(suggestion store.AgentSuggestion) string {
 	var parts []string
 	parts = append(parts, strings.TrimSpace(suggestion.Summary))
@@ -2552,222 +2731,4 @@ func buildPromotedWorkItemDescription(suggestion store.AgentSuggestion) string {
 		parts = append(parts, "Source: "+strings.TrimSpace(suggestion.SourceUrl.String))
 	}
 	return strings.Join(parts, "\n\n")
-}
-
-func externalLinkKindForCategory(category string) string {
-	switch category {
-	case "pr_review":
-		return "pr"
-	case "issue_triage":
-		return "issue"
-	default:
-		return "url"
-	}
-}
-
-func defaultPublicConfig(agentActorID string) httpapi.AgentLookAroundConfig {
-	return httpapi.AgentLookAroundConfig{
-		AgentActorId:             agentActorID,
-		Enabled:                  false,
-		CadencePreset:            httpapi.LookAroundCadencePreset(DefaultCadencePreset),
-		IntervalHours:            DefaultIntervalHours,
-		WeekdaysOnly:             true,
-		ActiveHoursStart:         DefaultActiveHoursStart,
-		ActiveHoursEnd:           DefaultActiveHoursEnd,
-		Timezone:                 DefaultTimezone,
-		MaxDurationSec:           DefaultMaxDurationSec,
-		MaxActiveSuggestions:     DefaultMaxActiveSuggestions,
-		FeaturedSuggestionsLimit: DefaultFeaturedSuggestionsLimit,
-		ConsecutiveFailures:      0,
-		ScopeRepos:               []string{},
-		ScopeChannels:            []string{},
-		PolicyMode:               httpapi.AgentLookAroundConfigPolicyMode(PolicyModeReadOnlySweep),
-		LastStatus:               httpapi.LookAroundLastStatusIdle,
-	}
-}
-
-func projectPublicConfig(row store.AgentLookAroundConfig) httpapi.AgentLookAroundConfig {
-	out := httpapi.AgentLookAroundConfig{
-		AgentActorId:             row.AgentActorID,
-		Enabled:                  row.Enabled,
-		CadencePreset:            httpapi.LookAroundCadencePreset(row.CadencePreset),
-		IntervalHours:            int(row.IntervalHours),
-		WeekdaysOnly:             row.WeekdaysOnly,
-		ActiveHoursStart:         int(row.ActiveHoursStart),
-		ActiveHoursEnd:           int(row.ActiveHoursEnd),
-		Timezone:                 row.Timezone,
-		MaxDurationSec:           int(row.MaxDurationSec),
-		MaxActiveSuggestions:     int(row.MaxActiveSuggestions),
-		FeaturedSuggestionsLimit: int(row.FeaturedSuggestionsLimit),
-		ConsecutiveFailures:      int(row.ConsecutiveFailures),
-		ScopeRepos:               decodeStringSlice(row.ScopeReposJson),
-		ScopeChannels:            decodeStringSlice(row.ScopeChannelsJson),
-		PolicyMode:               httpapi.AgentLookAroundConfigPolicyMode(PolicyModeReadOnlySweep),
-		LastStatus:               httpapi.LookAroundLastStatus(row.LastStatus),
-	}
-	if row.AutoDisabledAt.Valid {
-		ts := row.AutoDisabledAt.Time.UTC()
-		out.AutoDisabledAt = &ts
-	}
-	if row.AutoDisabledReason != "" {
-		reason := row.AutoDisabledReason
-		out.AutoDisabledReason = &reason
-	}
-	if row.NextRunAt.Valid {
-		ts := row.NextRunAt.Time.UTC()
-		out.NextRunAt = &ts
-	}
-	if row.LastRunAt.Valid {
-		ts := row.LastRunAt.Time.UTC()
-		out.LastRunAt = &ts
-	}
-	if row.LastError != "" {
-		errText := row.LastError
-		out.LastError = &errText
-	}
-	if row.CreatedAt.Valid {
-		ts := row.CreatedAt.Time.UTC()
-		out.CreatedAt = &ts
-	}
-	if row.UpdatedAt.Valid {
-		ts := row.UpdatedAt.Time.UTC()
-		out.UpdatedAt = &ts
-	}
-	return out
-}
-
-func projectPublicSuggestion(row store.AgentSuggestion) httpapi.AgentLookAroundSuggestion {
-	out := httpapi.AgentLookAroundSuggestion{
-		Id:           row.ID,
-		AgentActorId: row.AgentActorID,
-		Title:        row.Title,
-		Summary:      row.Summary,
-		Rationale:    row.Rationale,
-		Category:     httpapi.LookAroundSuggestionCategory(row.Category),
-		Priority:     httpapi.LookAroundSuggestionPriority(row.Priority),
-		DedupeKey:    row.DedupeKey,
-		Status:       httpapi.LookAroundSuggestionStatus(row.Status),
-		CreatedAt:    row.CreatedAt.Time.UTC(),
-		UpdatedAt:    row.UpdatedAt.Time.UTC(),
-	}
-	if row.SourceUrl.Valid && row.SourceUrl.String != "" {
-		u := row.SourceUrl.String
-		out.SourceUrl = &u
-	}
-	if row.SnoozedUntil.Valid {
-		ts := row.SnoozedUntil.Time.UTC()
-		out.SnoozedUntil = &ts
-	}
-	if row.PromotedWorkItemID.Valid && row.PromotedWorkItemID.String != "" {
-		id := row.PromotedWorkItemID.String
-		out.PromotedWorkItemId = &id
-	}
-	return out
-}
-
-func projectAgentConfigFromPublic(cfg httpapi.AgentLookAroundConfig) api.AgentLookAroundConfig {
-	return api.AgentLookAroundConfig{
-		AgentActorId:             cfg.AgentActorId,
-		Enabled:                  cfg.Enabled,
-		CadencePreset:            api.LookAroundCadencePreset(cfg.CadencePreset),
-		IntervalHours:            cfg.IntervalHours,
-		WeekdaysOnly:             cfg.WeekdaysOnly,
-		ActiveHoursStart:         cfg.ActiveHoursStart,
-		ActiveHoursEnd:           cfg.ActiveHoursEnd,
-		Timezone:                 cfg.Timezone,
-		MaxDurationSec:           cfg.MaxDurationSec,
-		MaxActiveSuggestions:     cfg.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: cfg.FeaturedSuggestionsLimit,
-		ConsecutiveFailures:      cfg.ConsecutiveFailures,
-		AutoDisabledAt:           cfg.AutoDisabledAt,
-		AutoDisabledReason:       cfg.AutoDisabledReason,
-		ScopeRepos:               cfg.ScopeRepos,
-		ScopeChannels:            cfg.ScopeChannels,
-		PolicyMode:               api.AgentLookAroundConfigPolicyMode(cfg.PolicyMode),
-		NextRunAt:                cfg.NextRunAt,
-		LastRunAt:                cfg.LastRunAt,
-		LastStatus:               api.LookAroundLastStatus(cfg.LastStatus),
-		LastError:                cfg.LastError,
-		CreatedAt:                cfg.CreatedAt,
-		UpdatedAt:                cfg.UpdatedAt,
-	}
-}
-
-func projectAgentSuggestionFromPublic(s httpapi.AgentLookAroundSuggestion) api.AgentLookAroundSuggestion {
-	return api.AgentLookAroundSuggestion{
-		Id:                 s.Id,
-		AgentActorId:       s.AgentActorId,
-		Title:              s.Title,
-		Summary:            s.Summary,
-		Rationale:          s.Rationale,
-		Category:           api.LookAroundSuggestionCategory(s.Category),
-		Priority:           api.LookAroundSuggestionPriority(s.Priority),
-		DedupeKey:          s.DedupeKey,
-		SourceUrl:          s.SourceUrl,
-		Status:             api.LookAroundSuggestionStatus(s.Status),
-		SnoozedUntil:       s.SnoozedUntil,
-		PromotedWorkItemId: s.PromotedWorkItemId,
-		CreatedAt:          s.CreatedAt,
-		UpdatedAt:          s.UpdatedAt,
-	}
-}
-
-func projectAgentSuggestionListFromPublic(list httpapi.AgentLookAroundSuggestionListResponse) api.AgentLookAroundSuggestionListResponse {
-	items := make([]api.AgentLookAroundSuggestion, 0, len(list.Items))
-	for _, item := range list.Items {
-		items = append(items, projectAgentSuggestionFromPublic(item))
-	}
-	return api.AgentLookAroundSuggestionListResponse{
-		Items:                    items,
-		ActiveCount:              list.ActiveCount,
-		MaxActiveSuggestions:     list.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: list.FeaturedSuggestionsLimit,
-	}
-}
-
-func convertAgentConfigUpdateRequest(req api.AgentLookAroundConfigUpdateRequest) httpapi.AgentLookAroundConfigUpdateRequest {
-	var preset *httpapi.LookAroundCadencePreset
-	if req.CadencePreset != nil {
-		value := httpapi.LookAroundCadencePreset(*req.CadencePreset)
-		preset = &value
-	}
-	return httpapi.AgentLookAroundConfigUpdateRequest{
-		Enabled:                  req.Enabled,
-		CadencePreset:            preset,
-		IntervalHours:            req.IntervalHours,
-		WeekdaysOnly:             req.WeekdaysOnly,
-		ActiveHoursStart:         req.ActiveHoursStart,
-		ActiveHoursEnd:           req.ActiveHoursEnd,
-		Timezone:                 req.Timezone,
-		MaxDurationSec:           req.MaxDurationSec,
-		MaxActiveSuggestions:     req.MaxActiveSuggestions,
-		FeaturedSuggestionsLimit: req.FeaturedSuggestionsLimit,
-		ScopeRepos:               req.ScopeRepos,
-		ScopeChannels:            req.ScopeChannels,
-	}
-}
-
-func decodeStringSlice(raw []byte) []string {
-	if len(raw) == 0 {
-		return []string{}
-	}
-	var out []string
-	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
-		return []string{}
-	}
-	return out
-}
-
-func optionalText(value string) pgtype.Text {
-	if strings.TrimSpace(value) == "" {
-		return pgtype.Text{}
-	}
-	return pgtype.Text{String: value, Valid: true}
-}
-
-func truncateRunes(value string, maxRunes int) string {
-	if utf8.RuneCountInString(value) <= maxRunes {
-		return value
-	}
-	return string([]rune(value)[:maxRunes])
 }
