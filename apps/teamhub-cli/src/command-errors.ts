@@ -71,6 +71,8 @@ const templates: Record<RemoteCode, string> = {
     "The request is larger than TeamHub accepts; send less content or split it.",
   task_finish_conflict:
     "The Task is no longer in a state that can finish this way; check it with teamhub task check.",
+  work_item_has_open_work:
+    'Work Item still has open decisions, unresolved child items, or an active Task execution. Resolve them first or pass --force --reason "<why>".',
   task_limit_reached:
     "This Agent already has 10 running Tasks. Check them with teamhub task check, send to an idle one, or stop one before creating another.",
   herdr_ask_gated:
@@ -173,6 +175,7 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   profile_module_empty: 2,
   payload_too_large: 2,
   task_finish_conflict: 3,
+  work_item_has_open_work: 3,
   task_limit_reached: 3,
   herdr_ask_gated: 3,
   connection_not_found: 5,

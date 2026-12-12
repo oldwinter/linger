@@ -1014,6 +1014,46 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     false,
 		Stage1SensitiveWrite:    true,
 	},
+
+	// Phase 3A: Agent Work Item hierarchy, deliverables, and Close Guard CLI.
+	"work_item_list": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"work_item_get": {
+		Tier:                    ActionTierA,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+	},
+	"work_item_create": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
+	"work_item_update": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
+	"work_item_transition": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+	},
 }
 
 // LookupActionPolicy returns the declared ActionPolicy for action. Any action

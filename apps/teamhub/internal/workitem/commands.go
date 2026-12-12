@@ -61,57 +61,6 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	title, description, priority := command.item.Title, command.item.Description, command.item.Priority
-	if normalized.Title != nil {
-		title = *normalized.Title
-	}
-	if normalized.Description != nil {
-		description = *normalized.Description
-	}
-	if normalized.Priority != nil {
-		priority = *normalized.Priority
-	}
-	waitReason := command.item.WaitReason
-	wakeSource := command.item.WakeSource
-	if normalized.WaitReason != nil {
-		if *normalized.WaitReason != "" && command.item.State != "waiting" {
-			return Result[Item]{}, ErrConflict
-		}
-		waitReason = optionalText(*normalized.WaitReason)
-	}
-	if normalized.WakeSource != nil {
-		if *normalized.WakeSource != "" && command.item.State != "waiting" {
-			return Result[Item]{}, ErrConflict
-		}
-		wakeSource = optionalText(*normalized.WakeSource)
-	}
-	snoozedUntil := command.item.SnoozedUntil
-	if normalized.ClearSnooze {
-		snoozedUntil = pgtype.Timestamptz{}
-	} else if normalized.SnoozedUntil != nil {
-		snoozedUntil = pgtype.Timestamptz{Time: normalized.SnoozedUntil.UTC(), Valid: true}
-	}
-	externalLinksJSON := command.item.ExternalLinks
-	if len(externalLinksJSON) == 0 {
-		externalLinksJSON = []byte("[]")
-	}
-	if normalized.ExternalLinks != nil {
-		encodedLinks, encodeErr := EncodeExternalLinks(*normalized.ExternalLinks)
-		if encodeErr != nil {
-			return Result[Item]{}, encodeErr
-		}
-		externalLinksJSON = encodedLinks
-	}
-	goalID := command.item.GoalID
-	if normalized.ClearGoal {
-		goalID = pgtype.Text{}
-	} else if normalized.GoalID != nil {
-		if err := validateGoalForOwner(ctx, command.queries, command.item.TenantID, command.actor.ID, *normalized.GoalID); err != nil {
-			return Result[Item]{}, err
-		}
-		goalID = optionalText(*normalized.GoalID)
-	}
-	var referenceActors map[string]store.Actor
 	var affectedReferenceAgentIDs []string
 	if normalized.ReferencedActorIDs != nil {
 		previous, listErr := command.queries.ListWorkItemDescriptionReferencesByItems(ctx, []string{workItemID})
@@ -136,23 +85,13 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 		if resolveErr != nil {
 			return Result[Item]{}, resolveErr
 		}
-		referenceActors = make(map[string]store.Actor, len(*normalized.ReferencedActorIDs))
-		for _, actorID := range *normalized.ReferencedActorIDs {
-			referenceActors[actorID] = affectedActors[actorID]
-		}
 		for _, actorID := range orderedAffectedIDs {
 			if affectedActors[actorID].Kind == "agent" {
 				affectedReferenceAgentIDs = append(affectedReferenceAgentIDs, actorID)
 			}
 		}
 	}
-	record, err := command.queries.UpdateWorkItemMetadata(ctx, store.UpdateWorkItemMetadataParams{
-		Title: title, Description: description, Priority: priority,
-		WaitReason: waitReason, WakeSource: wakeSource, SnoozedUntil: snoozedUntil,
-		ExternalLinks:    externalLinksJSON,
-		GoalID:           goalID,
-		UpdatedByActorID: command.actor.ID, ID: workItemID, TenantID: command.item.TenantID,
-	})
+	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor.ID, normalized, true)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -211,57 +150,13 @@ func (s *Service) TransitionForHuman(ctx context.Context, accountID, workItemID,
 	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
-		if !managedTaskHumanTransitionAllowed(command.item, normalized.State) {
-			return Result[Item]{}, ErrConflict
-		}
-	} else if !transitionAllowed(command.item.State, normalized.State) {
-		return Result[Item]{}, ErrConflict
-	}
-	resolution := pgtype.Text{}
-	if normalized.State == "resolved" && normalized.Resolution != nil {
-		resolution = optionalText(*normalized.Resolution)
-	}
-	waitReason := pgtype.Text{}
-	wakeSource := pgtype.Text{}
-	if normalized.State == "waiting" {
-		if normalized.WaitReason != nil {
-			waitReason = optionalText(*normalized.WaitReason)
-		}
-		if normalized.WakeSource != nil {
-			wakeSource = optionalText(*normalized.WakeSource)
-		}
-	}
-	record, err := command.queries.TransitionWorkItem(ctx, store.TransitionWorkItemParams{
-		State: normalized.State, Resolution: resolution,
-		WaitReason: waitReason, WakeSource: wakeSource,
-		UpdatedByActorID: command.actor.ID,
-		ID:               workItemID, TenantID: command.item.TenantID,
-	})
+	closeBlockers, err := enforceTransitionCloseGuardInTx(ctx, command.queries, command.item, command.actor.ID, normalized, true)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	if command.item.State == "waiting" && normalized.State != "waiting" {
-		if _, err := command.queries.FinishActiveQuotaResetRemindersForTask(ctx, store.FinishActiveQuotaResetRemindersForTaskParams{
-			Detail:   "task transitioned out of waiting state",
-			TenantID: command.item.TenantID,
-			TaskID:   workItemID,
-		}); err != nil {
-			return Result[Item]{}, err
-		}
-	}
-	if err := document.RecomputeTaskAllActorAccess(
-		ctx, command.tx, command.item.TenantID, workItemID, command.actor.ID,
-	); err != nil {
+	record, err := applyWorkItemTransitionInTx(ctx, command.tx, command.queries, command.item, command.actor, normalized, closeBlockers, true)
+	if err != nil {
 		return Result[Item]{}, err
-	}
-	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, normalized.State, ""); err != nil {
-		return Result[Item]{}, err
-	}
-	if normalized.State == "resolved" && command.item.State != "resolved" {
-		if err := appendCompletionJournalInTx(ctx, command.queries, record, command.actor); err != nil {
-			return Result[Item]{}, err
-		}
 	}
 	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
 	if err != nil {
@@ -386,11 +281,29 @@ func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
 	if input.GoalID != nil && input.ClearGoal {
 		return UpdateInput{}, ErrInvalid
 	}
+	if input.ParentWorkItemID != nil && input.ClearParent {
+		return UpdateInput{}, ErrInvalid
+	}
 	if input.Title == nil && input.Description == nil && input.ReferencedActorIDs == nil &&
 		input.Priority == nil && input.WaitReason == nil && input.WakeSource == nil &&
 		input.SnoozedUntil == nil && !input.ClearSnooze && input.ExternalLinks == nil &&
-		input.GoalID == nil && !input.ClearGoal {
+		input.GoalID == nil && !input.ClearGoal &&
+		input.ParentWorkItemID == nil && !input.ClearParent && input.Deliverables == nil {
 		return UpdateInput{}, ErrInvalid
+	}
+	if input.ParentWorkItemID != nil {
+		trimmed := strings.TrimSpace(*input.ParentWorkItemID)
+		if trimmed == "" {
+			return UpdateInput{}, ErrInvalid
+		}
+		input.ParentWorkItemID = &trimmed
+	}
+	if input.Deliverables != nil {
+		normalized, err := NormalizeDeliverables(*input.Deliverables)
+		if err != nil {
+			return UpdateInput{}, err
+		}
+		input.Deliverables = &normalized
 	}
 	if input.GoalID != nil {
 		trimmed := strings.TrimSpace(*input.GoalID)
@@ -467,7 +380,150 @@ func normalizeTransition(input TransitionInput) (TransitionInput, error) {
 		}
 		input.WakeSource = &normalized
 	}
+	input.ForceReason = strings.TrimSpace(input.ForceReason)
+	if input.Force {
+		if input.State != "resolved" || input.ForceReason == "" || utf8.RuneCountInString(input.ForceReason) > maxForceCloseReasonRunes {
+			return TransitionInput{}, ErrInvalid
+		}
+	} else if input.ForceReason != "" {
+		return TransitionInput{}, ErrInvalid
+	}
 	return input, nil
+}
+
+func applyWorkItemMetadataUpdateInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	item store.WorkItem,
+	actorID string,
+	normalized UpdateInput,
+	allowGoalAndSnooze bool,
+) (store.WorkItem, error) {
+	title, description, priority := item.Title, item.Description, item.Priority
+	if normalized.Title != nil {
+		title = *normalized.Title
+	}
+	if normalized.Description != nil {
+		description = *normalized.Description
+	}
+	if normalized.Priority != nil {
+		priority = *normalized.Priority
+	}
+	waitReason, wakeSource := item.WaitReason, item.WakeSource
+	if normalized.WaitReason != nil {
+		if *normalized.WaitReason != "" && item.State != "waiting" {
+			return store.WorkItem{}, ErrConflict
+		}
+		waitReason = optionalText(*normalized.WaitReason)
+	}
+	if normalized.WakeSource != nil {
+		if *normalized.WakeSource != "" && item.State != "waiting" {
+			return store.WorkItem{}, ErrConflict
+		}
+		wakeSource = optionalText(*normalized.WakeSource)
+	}
+	snoozedUntil := item.SnoozedUntil
+	goalID := item.GoalID
+	if allowGoalAndSnooze {
+		if normalized.ClearSnooze {
+			snoozedUntil = pgtype.Timestamptz{}
+		} else if normalized.SnoozedUntil != nil {
+			snoozedUntil = pgtype.Timestamptz{Time: normalized.SnoozedUntil.UTC(), Valid: true}
+		}
+		if normalized.ClearGoal {
+			goalID = pgtype.Text{}
+		} else if normalized.GoalID != nil {
+			if err := validateGoalForOwner(ctx, queries, item.TenantID, actorID, *normalized.GoalID); err != nil {
+				return store.WorkItem{}, err
+			}
+			goalID = optionalText(*normalized.GoalID)
+		}
+	}
+	externalLinksJSON := item.ExternalLinks
+	if len(externalLinksJSON) == 0 {
+		externalLinksJSON = []byte("[]")
+	}
+	if normalized.ExternalLinks != nil {
+		encodedLinks, encodeErr := EncodeExternalLinks(*normalized.ExternalLinks)
+		if encodeErr != nil {
+			return store.WorkItem{}, encodeErr
+		}
+		externalLinksJSON = encodedLinks
+	}
+	parentWorkItemID, err := resolveUpdatedParentID(ctx, queries, item, normalized.ParentWorkItemID, normalized.ClearParent)
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	deliverablesJSON, err := resolveUpdatedDeliverablesJSON(item.DeliverablesJson, normalized.Deliverables)
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	return queries.UpdateWorkItemMetadata(ctx, store.UpdateWorkItemMetadataParams{
+		Title: title, Description: description, Priority: priority,
+		WaitReason: waitReason, WakeSource: wakeSource, SnoozedUntil: snoozedUntil,
+		ExternalLinks:    externalLinksJSON,
+		GoalID:           goalID,
+		ParentWorkItemID: parentWorkItemID,
+		DeliverablesJson: deliverablesJSON,
+		UpdatedByActorID: actorID, ID: item.ID, TenantID: item.TenantID,
+	})
+}
+
+func applyWorkItemTransitionInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	queries *store.Queries,
+	item store.WorkItem,
+	actor store.Actor,
+	input TransitionInput,
+	closeBlockers *OpenWorkError,
+	finishQuotaReminders bool,
+) (store.WorkItem, error) {
+	resolution := pgtype.Text{}
+	if input.State == "resolved" && input.Resolution != nil {
+		resolution = optionalText(*input.Resolution)
+	}
+	waitReason := pgtype.Text{}
+	wakeSource := pgtype.Text{}
+	if input.State == "waiting" {
+		if input.WaitReason != nil {
+			waitReason = optionalText(*input.WaitReason)
+		}
+		if input.WakeSource != nil {
+			wakeSource = optionalText(*input.WakeSource)
+		}
+	}
+	record, err := queries.TransitionWorkItem(ctx, store.TransitionWorkItemParams{
+		State: input.State, Resolution: resolution,
+		WaitReason: waitReason, WakeSource: wakeSource,
+		UpdatedByActorID: actor.ID,
+		ID:               item.ID, TenantID: item.TenantID,
+	})
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	if finishQuotaReminders && item.State == "waiting" && input.State != "waiting" {
+		quotaParams := store.FinishActiveQuotaResetRemindersForTaskParams{
+			Detail:   "task transitioned out of waiting state",
+			TenantID: item.TenantID,
+			TaskID:   item.ID,
+		}
+		if _, err := queries.FinishActiveQuotaResetRemindersForTask(ctx, quotaParams); err != nil {
+			return store.WorkItem{}, err
+		}
+	}
+	if err := document.RecomputeTaskAllActorAccess(ctx, tx, item.TenantID, item.ID, actor.ID); err != nil {
+		return store.WorkItem{}, err
+	}
+	if err := recordTransitionActivityInTx(ctx, queries, record, actor, item.State, input, closeBlockers); err != nil {
+		return store.WorkItem{}, err
+	}
+	if input.State == "resolved" && item.State != "resolved" {
+		if err := appendCompletionJournalInTx(ctx, queries, record, actor); err != nil {
+			return store.WorkItem{}, err
+		}
+	}
+	return record, nil
 }
 
 func transitionAllowed(from, to string) bool {

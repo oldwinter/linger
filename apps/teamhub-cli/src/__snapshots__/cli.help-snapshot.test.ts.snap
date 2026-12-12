@@ -3180,7 +3180,7 @@ teamhub message ask-user --title "Friday team outing" --questions '[{"question":
 teamhub message ask-user --title "Friday team outing" --questions-file ./questions.json
 ",
     "schema": "exit 0
-{"command":["message","ask-user"],"description":"Ask your Sponsor in this Room, or in one of its Threads, with a question card; returns at once without waiting for the answer.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["title","questions"],"properties":{"thread_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"},"title":{"type":"string","minLength":1,"maxLength":120,"pattern":"\\\\S"},"questions":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["question","options"],"properties":{"question":{"type":"string","minLength":1,"maxLength":2000,"pattern":"\\\\S"},"options":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":"\\\\S"}},"multiple":{"type":"boolean"}}}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["interaction_id","message_id","status"],"properties":{"interaction_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"const":"pending"}}},"cli":{"usage":["[--thread <id>] --title <text> (--questions <JSON> | --questions-file <path|->)"],"arguments":[],"options":{"--thread":{"description":"Bare Thread ID inside the configured Room."},"--title":{"description":"The card's title: one line, at most 120 characters."},"--questions":{"description":"JSON array of 1-20 questions, each {\\"question\\": \\"...\\", \\"options\\": [\\"...\\", \\"...\\"], \\"multiple\\": true}. Your Sponsor picks one option, or several when \\"multiple\\" is true, and can also write an answer of their own; every question needs 1-20 options."},"--questions-file":{"description":"Read the questions JSON array from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A card only offers choices. For an open question or a missing fact, ask in an ordinary message; your Sponsor replies in the chat.","Only your Sponsor can answer the card; a Sponsor outside this Room cannot be asked.","Every question must be answered and each multiple-choice question needs at least one pick, so don't add optional questions.","The answer arrives later as a new message where the card was posted, \\"Human interaction <id> answered:\\" followed by one \\"- <question> → <answer>\\" line per question; several picks are joined with \\", \\".","Meanwhile keep doing work that doesn't depend on the answer; if everything depends on it, end your turn. Never invent the answer, and never post the same question twice.","Use --questions-file <path|-> when passing JSON through shells that strip or rewrite quotes (such as Windows PowerShell 5.1)."]}}
+{"command":["message","ask-user"],"description":"Ask your Sponsor in this Room, or in one of its Threads, with a question card; returns at once without waiting for the answer.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["title","questions"],"properties":{"thread_id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[A-Za-z0-9][A-Za-z0-9._:-]*$"},"title":{"type":"string","minLength":1,"maxLength":120,"pattern":"\\\\S"},"questions":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["question","options"],"properties":{"question":{"type":"string","minLength":1,"maxLength":2000,"pattern":"\\\\S"},"options":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":"\\\\S"}},"multiple":{"type":"boolean"}}}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["interaction_id","message_id","status"],"properties":{"interaction_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"message_id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9][A-Za-z0-9_-]*$"},"status":{"const":"pending"},"advice_tips":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["rule","message"],"properties":{"rule":{"enum":["prose_choices","no_question","long_question","long_context","jargon"]},"message":{"type":"string","minLength":1,"maxLength":300}}}}}},"cli":{"usage":["[--thread <id>] --title <text> (--questions <JSON> | --questions-file <path|->)"],"arguments":[],"options":{"--thread":{"description":"Bare Thread ID inside the configured Room."},"--title":{"description":"The card's title: one line, at most 120 characters."},"--questions":{"description":"JSON array of 1-20 questions, each {\\"question\\": \\"...\\", \\"options\\": [\\"...\\", \\"...\\"], \\"multiple\\": true}. Your Sponsor picks one option, or several when \\"multiple\\" is true, and can also write an answer of their own; every question needs 1-20 options."},"--questions-file":{"description":"Read the questions JSON array from a file or - for stdin."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["A card only offers choices. For an open question or a missing fact, ask in an ordinary message; your Sponsor replies in the chat.","Only your Sponsor can answer the card; a Sponsor outside this Room cannot be asked.","Every question must be answered and each multiple-choice question needs at least one pick, so don't add optional questions.","The answer arrives later as a new message where the card was posted, \\"Human interaction <id> answered:\\" followed by one \\"- <question> → <answer>\\" line per question; several picks are joined with \\", \\".","Meanwhile keep doing work that doesn't depend on the answer; if everything depends on it, end your turn. Never invent the answer, and never post the same question twice.","Use --questions-file <path|-> when passing JSON through shells that strip or rewrite quotes (such as Windows PowerShell 5.1)."]}}
 ",
   },
   "message card": {
@@ -6019,6 +6019,137 @@ Options:
 {"command":["wiki","sync"],"description":"Synchronize your bound Sponsor's Personal Wiki with a local Git or Obsidian Markdown vault using YAML frontmatter and 3-way conflict protection.","read_only":false,"input_schema":{"type":"object","required":["dir"],"properties":{"dir":{"type":"string","minLength":1},"mode":{"type":"string","enum":["export","pull","bidirectional"]},"obsidian":{"type":"boolean"},"collection":{"type":"string","minLength":1,"maxLength":64},"summary":{"type":"string","minLength":1,"maxLength":500},"dry_run":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dir","mode","link_format","dry_run","wiki_revision_id","exported","pulled","conflicts","unchanged_count"],"properties":{"dir":{"type":"string"},"mode":{"type":"string","enum":["export","pull","bidirectional"]},"link_format":{"type":"string","enum":["markdown","obsidian"]},"dry_run":{"type":"boolean"},"wiki_revision_id":{"type":"string"},"exported":{"type":"array","items":{"type":"string"}},"pulled":{"type":"array"},"conflicts":{"type":"array"},"unchanged_count":{"type":"integer","minimum":0}}},"cli":{"usage":["teamhub wiki sync --dir <vault-path> [--mode export|pull|bidirectional] [--obsidian] [--collection <name>] [--dry-run] [--force]"],"arguments":[],"options":{"--dir":{"description":"Target local Git or Obsidian vault directory path."},"-d":{"description":"Alias for --dir."},"--mode":{"description":"Sync direction: export, pull, or bidirectional (default: bidirectional)."},"--obsidian":{"description":"Emit and reconcile Obsidian [[WikiLink]] syntax instead of relative Markdown links.","boolean":true},"--collection":{"description":"Optional Wiki collection folder filter (for example topics or projects)."},"--summary":{"description":"Optional note recorded with pulled human vault corrections."},"--dry-run":{"description":"Preview export, pull, and conflict counts without writing local files or server corrections.","boolean":true},"--force":{"description":"Overwrite locally modified files when running --mode export.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "work-item close": {
+    "help": "exit 0
+teamhub work-item close <work-item-id> --version <n> [--state resolved|open|in_progress|waiting] [--resolution completed|failed|not_planned|duplicate] [--wait-reason <text>] [--wake-source <text>] [--force --reason <text>]
+Close or transition an assigned Work Item with transactional Close Guard protection; pass --force and --reason to override open blockers.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --version <value>  Expected current Work Item version.
+  --state <value>  Target state (defaults to resolved): open, in_progress, waiting, or resolved.
+  --resolution <value>  Resolution when state is resolved: completed, failed, not_planned, or duplicate.
+  --wait-reason <value>  Waiting reason when state is waiting.
+  --wake-source <value>  Wake source when state is waiting.
+  --force  Override the transactional Close Guard when open decisions or unresolved child items exist (requires --reason).
+  --reason <value>  Audit reason recorded in timeline and comment history when --force is set (1-500 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Close Guard rejects closing while pending decisions, unresolved child work items, or active task execution remain unless --force and --reason are both provided.
+Examples:
+teamhub work-item close wi_example_1 --version 2 --resolution completed
+teamhub work-item close wi_example_1 --version 2 --force --reason "Superseded by PR #850"
+",
+    "schema": "exit 0
+{"command":["work-item","close"],"description":"Close or transition an assigned Work Item with transactional Close Guard protection; pass --force and --reason to override open blockers.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["work_item_id","expected_version","state"],"properties":{"work_item_id":{"type":"string","minLength":1,"maxLength":64},"expected_version":{"type":"integer","minimum":1},"state":{"enum":["open","in_progress","waiting","resolved"]},"resolution":{"enum":["completed","failed","not_planned","duplicate"]},"wait_reason":{"type":"string","minLength":1,"maxLength":500},"wake_source":{"type":"string","minLength":1,"maxLength":200},"force":{"type":"boolean"},"force_reason":{"type":"string","minLength":1,"maxLength":500}}},"output_schema":{"type":"object","additionalProperties":false,"required":["work_item","replayed"],"properties":{"work_item":{"type":"object"},"replayed":{"type":"boolean"}}},"cli":{"usage":["<work-item-id> --version <n> [--state resolved|open|in_progress|waiting] [--resolution completed|failed|not_planned|duplicate] [--wait-reason <text>] [--wake-source <text>] [--force --reason <text>]"],"arguments":["<work-item-id>  Target Work Item ID."],"options":{"--version":{"description":"Expected current Work Item version."},"--state":{"description":"Target state (defaults to resolved): open, in_progress, waiting, or resolved."},"--resolution":{"description":"Resolution when state is resolved: completed, failed, not_planned, or duplicate."},"--wait-reason":{"description":"Waiting reason when state is waiting."},"--wake-source":{"description":"Wake source when state is waiting."},"--force":{"description":"Override the transactional Close Guard when open decisions or unresolved child items exist (requires --reason).","boolean":true},"--reason":{"description":"Audit reason recorded in timeline and comment history when --force is set (1-500 chars)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Close Guard rejects closing while pending decisions, unresolved child work items, or active task execution remain unless --force and --reason are both provided."]}}
+",
+  },
+  "work-item create": {
+    "help": "exit 0
+teamhub work-item create --title <text> [--description <text>] [--priority low|medium|high|urgent] [--parent <id>] [--deliverables <JSON> | --deliverables-file <path|->] [--assignee <actor-id>...]
+Create an issue Work Item in this Room with optional parent hierarchy and structured deliverables.
+
+Options:
+  --title <value>  Work Item title (1-240 chars).
+  --description <value>  Optional markdown description.
+  --priority <value>  Priority: low, medium, high, or urgent.
+  --parent <value>  Optional same-Tenant parent Work Item ID.
+  --deliverables <value>  JSON array of deliverables: [{"kind":"pr","label":"PR #42","ref":"https://...","summary":"..."}].
+  --deliverables-file <value>  Read deliverables JSON array from a file or - for stdin.
+  --assignee <value>  Optional Room member actor ID to assign (repeatable).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Defaults to assigning the calling Agent in the current Room when --assignee is omitted.
+Examples:
+teamhub work-item create --title "Verify migration rollback" --parent wi_parent_1 --deliverables '[{"kind":"pr","label":"PR #848","ref":"https://github.com/oldwinter/linger/pull/848"}]'
+",
+    "schema": "exit 0
+{"command":["work-item","create"],"description":"Create an issue Work Item in this Room with optional parent hierarchy and structured deliverables.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["title"],"properties":{"title":{"type":"string","minLength":1,"maxLength":240},"description":{"type":"string","maxLength":50000},"priority":{"enum":["low","medium","high","urgent"]},"parent_work_item_id":{"type":"string","minLength":1,"maxLength":64},"deliverables":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["kind","label"],"properties":{"kind":{"enum":["pr","commit","document","report","url","artifact","file","other"]},"label":{"type":"string","minLength":1,"maxLength":200},"ref":{"type":"string","minLength":1,"maxLength":2048},"summary":{"type":"string","minLength":1,"maxLength":500}}}},"assignee_actor_ids":{"type":"array","maxItems":100,"items":{"type":"string","minLength":1,"maxLength":64}}}},"output_schema":{"type":"object","additionalProperties":false,"required":["work_item","replayed"],"properties":{"work_item":{"type":"object"},"replayed":{"type":"boolean"}}},"cli":{"usage":["--title <text> [--description <text>] [--priority low|medium|high|urgent] [--parent <id>] [--deliverables <JSON> | --deliverables-file <path|->] [--assignee <actor-id>...]"],"arguments":[],"options":{"--title":{"description":"Work Item title (1-240 chars)."},"--description":{"description":"Optional markdown description."},"--priority":{"description":"Priority: low, medium, high, or urgent."},"--parent":{"description":"Optional same-Tenant parent Work Item ID."},"--deliverables":{"description":"JSON array of deliverables: [{\\"kind\\":\\"pr\\",\\"label\\":\\"PR #42\\",\\"ref\\":\\"https://...\\",\\"summary\\":\\"...\\"}]."},"--deliverables-file":{"description":"Read deliverables JSON array from a file or - for stdin."},"--assignee":{"description":"Optional Room member actor ID to assign (repeatable).","repeatable":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Defaults to assigning the calling Agent in the current Room when --assignee is omitted."]}}
+",
+  },
+  "work-item get": {
+    "help": "exit 0
+teamhub work-item get <work-item-id>
+Read a Work Item including its parent reference, child sub-items, and deliverables.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub work-item get wi_example_1
+",
+    "schema": "exit 0
+{"command":["work-item","get"],"description":"Read a Work Item including its parent reference, child sub-items, and deliverables.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"required":["work_item_id"],"properties":{"work_item_id":{"type":"string","minLength":1,"maxLength":64}}},"output_schema":{"type":"object","additionalProperties":false,"required":["work_item","replayed"],"properties":{"work_item":{"type":"object"},"replayed":{"type":"boolean"}}},"cli":{"usage":["<work-item-id>"],"arguments":["<work-item-id>  Target Work Item ID."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "work-item list": {
+    "help": "exit 0
+teamhub work-item list [--state open|in_progress|waiting|resolved] [--kind issue|task] [--parent <id>] [--archived] [--limit <n>] [--cursor <token>]
+List Work Items visible to this Agent, optionally filtered by state, kind, or parent item.
+
+Options:
+  --state <value>  Filter by state: open, in_progress, waiting, or resolved.
+  --kind <value>  Filter by kind: issue or task.
+  --parent <value>  Filter to child Work Items under this parent Work Item ID.
+  --archived  Include archived Work Items.
+  --limit <value>  Page size (1-200, default 50).
+  --cursor <value>  Opaque pagination cursor from a prior list.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub work-item list --state open
+teamhub work-item list --parent wi_parent_1 --json
+",
+    "schema": "exit 0
+{"command":["work-item","list"],"description":"List Work Items visible to this Agent, optionally filtered by state, kind, or parent item.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{"state":{"enum":["open","in_progress","waiting","resolved"]},"kind":{"enum":["issue","task"]},"parent_work_item_id":{"type":"string","minLength":1,"maxLength":64},"include_archived":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},"cursor":{"type":"string","maxLength":512}}},"output_schema":{"type":"object","additionalProperties":false,"required":["items","page"],"properties":{"items":{"type":"array","items":{"type":"object"}},"page":{"type":"object","additionalProperties":false,"required":["has_more"],"properties":{"has_more":{"type":"boolean"},"next_cursor":{"type":"string"}}}}},"cli":{"usage":["[--state open|in_progress|waiting|resolved] [--kind issue|task] [--parent <id>] [--archived] [--limit <n>] [--cursor <token>]"],"arguments":[],"options":{"--state":{"description":"Filter by state: open, in_progress, waiting, or resolved."},"--kind":{"description":"Filter by kind: issue or task."},"--parent":{"description":"Filter to child Work Items under this parent Work Item ID."},"--archived":{"description":"Include archived Work Items.","boolean":true},"--limit":{"description":"Page size (1-200, default 50)."},"--cursor":{"description":"Opaque pagination cursor from a prior list."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "work-item update": {
+    "help": "exit 0
+teamhub work-item update <work-item-id> --version <n> [--title <text>] [--description <text>] [--priority low|medium|high|urgent] [--parent <id> | --clear-parent] [--deliverables <JSON> | --deliverables-file <path|->] [--wait-reason <text>] [--wake-source <text>]
+Update metadata, parent link, or structured deliverables on a Work Item.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --version <value>  Expected current Work Item version.
+  --title <value>  Updated Work Item title.
+  --description <value>  Updated markdown description.
+  --priority <value>  Priority: low, medium, high, or urgent.
+  --parent <value>  Attach under a same-Tenant parent Work Item ID.
+  --clear-parent  Detach this Work Item from its parent.
+  --deliverables <value>  Replace structured deliverables with this JSON array.
+  --deliverables-file <value>  Read deliverables JSON array from a file or - for stdin.
+  --wait-reason <value>  Update wait reason while waiting.
+  --wake-source <value>  Update wake source while waiting.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub work-item update wi_child_1 --version 1 --parent wi_parent_1 --deliverables '[{"kind":"report","label":"Audit","ref":"docs/audit.md"}]'
+",
+    "schema": "exit 0
+{"command":["work-item","update"],"description":"Update metadata, parent link, or structured deliverables on a Work Item.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["work_item_id","expected_version"],"properties":{"work_item_id":{"type":"string","minLength":1,"maxLength":64},"expected_version":{"type":"integer","minimum":1},"title":{"type":"string","minLength":1,"maxLength":240},"description":{"type":"string","maxLength":50000},"priority":{"enum":["low","medium","high","urgent"]},"parent_work_item_id":{"type":"string","minLength":1,"maxLength":64},"clear_parent":{"type":"boolean"},"deliverables":{"type":"array","maxItems":30,"items":{"type":"object","additionalProperties":false,"required":["kind","label"],"properties":{"kind":{"enum":["pr","commit","document","report","url","artifact","file","other"]},"label":{"type":"string","minLength":1,"maxLength":200},"ref":{"type":"string","minLength":1,"maxLength":2048},"summary":{"type":"string","minLength":1,"maxLength":500}}}},"wait_reason":{"type":"string","maxLength":500},"wake_source":{"type":"string","maxLength":200}}},"output_schema":{"type":"object","additionalProperties":false,"required":["work_item","replayed"],"properties":{"work_item":{"type":"object"},"replayed":{"type":"boolean"}}},"cli":{"usage":["<work-item-id> --version <n> [--title <text>] [--description <text>] [--priority low|medium|high|urgent] [--parent <id> | --clear-parent] [--deliverables <JSON> | --deliverables-file <path|->] [--wait-reason <text>] [--wake-source <text>]"],"arguments":["<work-item-id>  Target Work Item ID."],"options":{"--version":{"description":"Expected current Work Item version."},"--title":{"description":"Updated Work Item title."},"--description":{"description":"Updated markdown description."},"--priority":{"description":"Priority: low, medium, high, or urgent."},"--parent":{"description":"Attach under a same-Tenant parent Work Item ID."},"--clear-parent":{"description":"Detach this Work Item from its parent.","boolean":true},"--deliverables":{"description":"Replace structured deliverables with this JSON array."},"--deliverables-file":{"description":"Read deliverables JSON array from a file or - for stdin."},"--wait-reason":{"description":"Update wait reason while waiting."},"--wake-source":{"description":"Update wake source while waiting."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":[]}}
+",
+  },
 }
 `;
 
@@ -6066,6 +6197,7 @@ Commands:
   web
   webhook
   wiki
+  work-item
   help
 
 Run teamhub <command> --help for command options. Help and schema are offline; TeamHub checks current resource access.
@@ -8553,6 +8685,108 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+",
+  "work-item": "exit 0
+teamhub work-item list [--state open|in_progress|waiting|resolved] [--kind issue|task] [--parent <id>] [--archived] [--limit <n>] [--cursor <token>]
+List Work Items visible to this Agent, optionally filtered by state, kind, or parent item.
+
+Options:
+  --state <value>  Filter by state: open, in_progress, waiting, or resolved.
+  --kind <value>  Filter by kind: issue or task.
+  --parent <value>  Filter to child Work Items under this parent Work Item ID.
+  --archived  Include archived Work Items.
+  --limit <value>  Page size (1-200, default 50).
+  --cursor <value>  Opaque pagination cursor from a prior list.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub work-item list --state open
+teamhub work-item list --parent wi_parent_1 --json
+
+teamhub work-item get <work-item-id>
+Read a Work Item including its parent reference, child sub-items, and deliverables.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub work-item get wi_example_1
+
+teamhub work-item create --title <text> [--description <text>] [--priority low|medium|high|urgent] [--parent <id>] [--deliverables <JSON> | --deliverables-file <path|->] [--assignee <actor-id>...]
+Create an issue Work Item in this Room with optional parent hierarchy and structured deliverables.
+
+Options:
+  --title <value>  Work Item title (1-240 chars).
+  --description <value>  Optional markdown description.
+  --priority <value>  Priority: low, medium, high, or urgent.
+  --parent <value>  Optional same-Tenant parent Work Item ID.
+  --deliverables <value>  JSON array of deliverables: [{"kind":"pr","label":"PR #42","ref":"https://...","summary":"..."}].
+  --deliverables-file <value>  Read deliverables JSON array from a file or - for stdin.
+  --assignee <value>  Optional Room member actor ID to assign (repeatable).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Defaults to assigning the calling Agent in the current Room when --assignee is omitted.
+Examples:
+teamhub work-item create --title "Verify migration rollback" --parent wi_parent_1 --deliverables '[{"kind":"pr","label":"PR #848","ref":"https://github.com/oldwinter/linger/pull/848"}]'
+
+teamhub work-item update <work-item-id> --version <n> [--title <text>] [--description <text>] [--priority low|medium|high|urgent] [--parent <id> | --clear-parent] [--deliverables <JSON> | --deliverables-file <path|->] [--wait-reason <text>] [--wake-source <text>]
+Update metadata, parent link, or structured deliverables on a Work Item.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --version <value>  Expected current Work Item version.
+  --title <value>  Updated Work Item title.
+  --description <value>  Updated markdown description.
+  --priority <value>  Priority: low, medium, high, or urgent.
+  --parent <value>  Attach under a same-Tenant parent Work Item ID.
+  --clear-parent  Detach this Work Item from its parent.
+  --deliverables <value>  Replace structured deliverables with this JSON array.
+  --deliverables-file <value>  Read deliverables JSON array from a file or - for stdin.
+  --wait-reason <value>  Update wait reason while waiting.
+  --wake-source <value>  Update wake source while waiting.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Examples:
+teamhub work-item update wi_child_1 --version 1 --parent wi_parent_1 --deliverables '[{"kind":"report","label":"Audit","ref":"docs/audit.md"}]'
+
+teamhub work-item close <work-item-id> --version <n> [--state resolved|open|in_progress|waiting] [--resolution completed|failed|not_planned|duplicate] [--wait-reason <text>] [--wake-source <text>] [--force --reason <text>]
+Close or transition an assigned Work Item with transactional Close Guard protection; pass --force and --reason to override open blockers.
+
+Arguments:
+  <work-item-id>  Target Work Item ID.
+
+Options:
+  --version <value>  Expected current Work Item version.
+  --state <value>  Target state (defaults to resolved): open, in_progress, waiting, or resolved.
+  --resolution <value>  Resolution when state is resolved: completed, failed, not_planned, or duplicate.
+  --wait-reason <value>  Waiting reason when state is waiting.
+  --wake-source <value>  Wake source when state is waiting.
+  --force  Override the transactional Close Guard when open decisions or unresolved child items exist (requires --reason).
+  --reason <value>  Audit reason recorded in timeline and comment history when --force is set (1-500 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+  --operation-id <value>  Stable operation identity for recovery.
+Close Guard rejects closing while pending decisions, unresolved child work items, or active task execution remain unless --force and --reason are both provided.
+Examples:
+teamhub work-item close wi_example_1 --version 2 --resolution completed
+teamhub work-item close wi_example_1 --version 2 --force --reason "Superseded by PR #850"
 ",
 }
 `;

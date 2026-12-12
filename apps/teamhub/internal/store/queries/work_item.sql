@@ -15,9 +15,10 @@ RETURNING work_item_last_number;
 -- name: CreateWorkItem :one
 INSERT INTO work_items(
     id, tenant_id, number, kind, title, description, priority, state,
-    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id
+    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id,
+    parent_work_item_id, deliverables_json
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, sqlc.arg(external_links)::jsonb, sqlc.narg(goal_id)::text)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, sqlc.arg(external_links)::jsonb, sqlc.narg(goal_id)::text, sqlc.narg(parent_work_item_id)::text, sqlc.arg(deliverables_json)::jsonb)
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -27,7 +28,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at;
 
 -- name: GetWorkItemForHuman :one
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
@@ -40,7 +42,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=sqlc.arg(id)::text
   AND EXISTS (
@@ -61,7 +64,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=sqlc.arg(id)::text
   AND EXISTS (
@@ -83,7 +87,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.tenant_id=sqlc.arg(tenant_id)::text
   AND EXISTS (
@@ -165,6 +170,8 @@ SET title=sqlc.arg(title),
     snoozed_until=sqlc.narg(snoozed_until),
     external_links=sqlc.arg(external_links)::jsonb,
     goal_id=sqlc.narg(goal_id)::text,
+    parent_work_item_id=sqlc.narg(parent_work_item_id)::text,
+    deliverables_json=sqlc.arg(deliverables_json)::jsonb,
     updated_by_actor_id=sqlc.arg(updated_by_actor_id),
     version=version+1,
     updated_at=now()
@@ -178,7 +185,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at;
 
 -- name: TransitionWorkItem :one
 UPDATE work_items
@@ -187,6 +195,7 @@ SET state=sqlc.arg(state),
     wait_reason=sqlc.narg(wait_reason),
     wake_source=sqlc.narg(wake_source),
     snoozed_until=NULL,
+    waiting_watchdog_notified_at=NULL,
     updated_by_actor_id=sqlc.arg(updated_by_actor_id),
     version=version+1,
     updated_at=now()
@@ -200,7 +209,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at;
 
 -- name: SetWorkItemArchived :one
 UPDATE work_items
@@ -218,7 +228,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at;
 
 -- name: UpdateDelegatedTaskStateAndLinks :one
 UPDATE work_items
@@ -227,6 +238,7 @@ SET state=sqlc.arg(state)::text,
     wait_reason=sqlc.narg(wait_reason)::text,
     wake_source=sqlc.narg(wake_source)::text,
     snoozed_until=CASE WHEN state<>sqlc.arg(state)::text THEN NULL ELSE snoozed_until END,
+    waiting_watchdog_notified_at=CASE WHEN state<>sqlc.arg(state)::text THEN NULL ELSE waiting_watchdog_notified_at END,
     external_links=sqlc.arg(external_links)::jsonb,
     updated_by_actor_id=sqlc.arg(updated_by_actor_id)::text,
     version=version+1,
@@ -340,7 +352,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
   AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
@@ -505,3 +518,216 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text AND (
   )
 )
 ORDER BY id FOR NO KEY UPDATE;
+
+-- name: GetWorkItemParentRow :one
+SELECT id, tenant_id, number, title, state, parent_work_item_id, archived_at
+FROM work_items
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ListWorkItemAncestorIDs :many
+WITH RECURSIVE ancestors(id, parent_work_item_id, depth, visited) AS (
+    SELECT wi.id, wi.parent_work_item_id, 1, ARRAY[wi.id]
+    FROM work_items wi
+    WHERE wi.id = sqlc.arg(start_id)::text
+      AND wi.tenant_id = sqlc.arg(tenant_id)::text
+    UNION ALL
+    SELECT parent.id, parent.parent_work_item_id, a.depth + 1, array_append(a.visited, parent.id)
+    FROM work_items parent
+    JOIN ancestors a ON a.parent_work_item_id = parent.id
+    WHERE parent.tenant_id = sqlc.arg(tenant_id)::text
+      AND a.depth < 32
+      AND NOT (parent.id = ANY(a.visited))
+)
+SELECT id::text AS id FROM ancestors ORDER BY depth ASC;
+
+-- name: ListWorkItemSummariesByIDs :many
+SELECT id, number, title, state, resolution
+FROM work_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND id = ANY(sqlc.arg(work_item_ids)::text[])
+ORDER BY number ASC, id ASC;
+
+-- name: ListChildWorkItemSummariesByParents :many
+SELECT parent_work_item_id::text AS parent_work_item_id, id, number, title, state, resolution
+FROM work_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND parent_work_item_id = ANY(sqlc.arg(parent_ids)::text[])
+  AND archived_at IS NULL
+ORDER BY number ASC, id ASC;
+
+-- name: ListOpenBlockingDecisionsForWorkItem :many
+SELECT DISTINCT d.id, d.kind, d.status, d.room_id
+FROM decisions d
+LEFT JOIN message_cards mc
+  ON mc.message_id = d.message_id
+ AND mc.tenant_id = d.tenant_id
+WHERE d.tenant_id = sqlc.arg(tenant_id)::text
+  AND d.status IN ('pending', 'authorizing')
+  AND (d.expires_at IS NULL OR d.expires_at > now())
+  AND (
+      d.alter_ego_task_id = sqlc.arg(work_item_id)::text
+      OR mc.work_item_id = sqlc.arg(work_item_id)::text
+  )
+ORDER BY d.id ASC;
+
+-- name: ListUnresolvedChildWorkItems :many
+SELECT id, number, title, state
+FROM work_items
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND parent_work_item_id = sqlc.arg(parent_work_item_id)::text
+  AND archived_at IS NULL
+  AND state <> 'resolved'
+ORDER BY number ASC, id ASC;
+
+-- name: CreateWorkItemActivityWithDetails :one
+INSERT INTO work_item_activities(
+    id, work_item_id, tenant_id, kind, actor_id, from_state, to_state, target_actor_id, details
+)
+VALUES (
+    sqlc.arg(id)::text,
+    sqlc.arg(work_item_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(kind)::text,
+    sqlc.arg(actor_id)::text,
+    sqlc.narg(from_state)::text,
+    sqlc.narg(to_state)::text,
+    sqlc.narg(target_actor_id)::text,
+    sqlc.arg(details)::jsonb
+)
+RETURNING id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
+          target_actor_id, comment_id, room_id, details, occurred_at;
+
+-- name: WorkItemDatabaseNow :one
+SELECT now()::timestamptz;
+
+-- name: ListStrandedWaitingWorkItemsForWatchdog :many
+SELECT wi.id, wi.tenant_id, wi.number, wi.title, wi.wait_reason, wi.wake_source,
+       wi.created_by_actor_id, wi.updated_at
+FROM work_items wi
+WHERE wi.archived_at IS NULL
+  AND wi.state = 'waiting'
+  AND wi.waiting_watchdog_notified_at IS NULL
+  AND wi.updated_at <= sqlc.arg(cutoff)::timestamptz
+  AND (wi.snoozed_until IS NULL OR wi.snoozed_until <= sqlc.arg(now)::timestamptz)
+  AND COALESCE(wi.wake_source, '') <> 'quota_reset'
+  AND NOT EXISTS (
+      SELECT 1 FROM needs_you_inbox_snoozes s
+      WHERE s.tenant_id = wi.tenant_id
+        AND s.item_kind = 'work_item'
+        AND s.item_id = wi.id
+        AND s.snoozed_until > sqlc.arg(now)::timestamptz
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM room_reminders rr
+      WHERE rr.tenant_id = wi.tenant_id
+        AND rr.enabled
+        AND rr.cadence_kind = 'once_wait'
+        AND (rr.next_run_at IS NULL OR rr.next_run_at > sqlc.arg(now)::timestamptz)
+        AND (
+            rr.wait_event_key = wi.id
+            OR (
+                wi.wake_source IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM work_item_room_links link
+                    WHERE link.work_item_id = wi.id
+                      AND link.tenant_id = wi.tenant_id
+                      AND link.room_id = rr.room_id
+                )
+                AND (
+                    rr.wait_event_source = wi.wake_source
+                    OR rr.wait_event_key = wi.wake_source
+                    OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
+                )
+            )
+        )
+  )
+ORDER BY wi.updated_at ASC, wi.id ASC
+LIMIT sqlc.arg(batch_limit)::int;
+
+-- name: LockWorkItemForWaitingWatchdog :one
+SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
+       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
+       wi.archived_at, wi.created_at, wi.updated_at,
+       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
+       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
+       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
+       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
+       wi.task_control_requested_at, wi.task_control_payload,
+       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
+FROM work_items wi
+WHERE wi.id = sqlc.arg(id)::text
+FOR UPDATE OF wi;
+
+-- name: MarkWorkItemWaitingWatchdogNotified :one
+UPDATE work_items
+SET waiting_watchdog_notified_at = sqlc.arg(notified_at)::timestamptz,
+    updated_at = sqlc.arg(notified_at)::timestamptz,
+    version = version + 1
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND state = 'waiting'
+  AND archived_at IS NULL
+  AND waiting_watchdog_notified_at IS NULL
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
+          created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
+          task_source_key, task_execution_generation, task_execution_status,
+          task_execution_revision, task_execution_reason_code, task_desired_control,
+          task_control_revision, task_control_settled_revision, task_control_outcome,
+          task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
+          task_control_requested_at, task_control_payload,
+          task_execution_updated_at, task_next_reconcile_at, task_worker_id,
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at;
+
+-- name: GetWorkItemWatchdogAgentTarget :one
+-- Finds an active owning Agent (preferring an assigned active Agent, then the
+-- creator if active Agent) along with its sponsor Human actor and direct Room.
+SELECT agent.id AS agent_actor_id,
+       agent.display_name AS agent_display_name,
+       sponsor.id AS sponsor_actor_id,
+       sponsor.display_name AS sponsor_display_name,
+       COALESCE(direct.id, '')::text AS direct_room_id
+FROM work_items wi
+JOIN agent_registrations reg
+  ON reg.tenant_id = wi.tenant_id
+ AND reg.status = 'active'
+ AND (
+     reg.actor_id = wi.created_by_actor_id
+     OR EXISTS (
+         SELECT 1 FROM work_item_assignments a
+         WHERE a.work_item_id = wi.id
+           AND a.tenant_id = wi.tenant_id
+           AND a.actor_id = reg.actor_id
+     )
+ )
+JOIN actors agent
+  ON agent.id = reg.actor_id
+ AND agent.tenant_id = reg.tenant_id
+ AND agent.kind = 'agent'
+JOIN actors sponsor
+  ON sponsor.id = reg.created_by_actor_id
+ AND sponsor.tenant_id = reg.tenant_id
+ AND sponsor.kind = 'human'
+LEFT JOIN rooms direct
+  ON direct.tenant_id = reg.tenant_id
+ AND direct.direct_agent_actor_id = reg.actor_id
+ AND direct.direct_human_actor_id = reg.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+ AND direct.archived_at IS NULL
+WHERE wi.id = sqlc.arg(work_item_id)::text
+  AND wi.tenant_id = sqlc.arg(tenant_id)::text
+ORDER BY
+    EXISTS (
+        SELECT 1 FROM work_item_assignments a
+        WHERE a.work_item_id = wi.id
+          AND a.tenant_id = wi.tenant_id
+          AND a.actor_id = reg.actor_id
+    ) DESC,
+    agent.id ASC
+LIMIT 1;

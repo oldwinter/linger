@@ -226,11 +226,30 @@ export const messageAskUserInputSchema = object(
   },
   ["title", "questions"],
 );
-export const messageAskUserOutputSchema = object({
-  interaction_id: teamhubID,
-  message_id: teamhubID,
-  status: { const: "pending" },
-});
+export const messageAskUserOutputSchema = object(
+  {
+    interaction_id: teamhubID,
+    message_id: teamhubID,
+    status: { const: "pending" },
+    advice_tips: {
+      type: "array",
+      maxItems: 20,
+      items: object({
+        rule: {
+          enum: [
+            "prose_choices",
+            "no_question",
+            "long_question",
+            "long_context",
+            "jargon",
+          ],
+        },
+        message: { type: "string", minLength: 1, maxLength: 300 },
+      }),
+    },
+  },
+  ["interaction_id", "message_id", "status"],
+);
 export const historyInboxSchema = object(
   {
     inbox_id: { type: "string" },

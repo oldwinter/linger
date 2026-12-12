@@ -88,6 +88,22 @@ func (a *App) getNeedsYouInbox(c *gin.Context) {
 			Snoozed:        entry.Snoozed,
 		})
 	}
+	trackingItems := make([]httpapi.NeedsYouInboxTrackingItem, 0, len(inbox.DueTrackingItems))
+	for _, entry := range inbox.DueTrackingItems {
+		trackingItems = append(trackingItems, httpapi.NeedsYouInboxTrackingItem{
+			Id:           entry.ID,
+			Kind:         httpapi.NeedsYouInboxTrackingItemKind(entry.Kind),
+			Content:      entry.Content,
+			DueAt:        entry.DueAt,
+			DueText:      entry.DueText,
+			SourceRef:    entry.SourceRef,
+			Overdue:      entry.Overdue,
+			CreatedAt:    entry.CreatedAt,
+			UpdatedAt:    entry.UpdatedAt,
+			SnoozedUntil: entry.SnoozedUntil,
+			Snoozed:      entry.Snoozed,
+		})
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, httpapi.NeedsYouInboxResponse{
 		GeneratedAt: inbox.GeneratedAt,
@@ -99,6 +115,7 @@ func (a *App) getNeedsYouInbox(c *gin.Context) {
 		Decisions:        decisions,
 		WaitingWorkItems: waitingItems,
 		HerdrTerminals:   terminals,
+		DueTrackingItems: &trackingItems,
 	})
 }
 

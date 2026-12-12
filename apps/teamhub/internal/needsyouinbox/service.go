@@ -109,6 +109,7 @@ type Inbox struct {
 	Decisions        []DecisionItem
 	WaitingWorkItems []WorkItemEntry
 	HerdrTerminals   []HerdrTerminalItem
+	DueTrackingItems []TrackingItemEntry
 }
 
 // SnoozeResult reports the persisted snooze deadline (or cleared state) of one inbox item.
@@ -165,10 +166,12 @@ func (s *Service) GetInbox(
 	}
 
 	nowTS := pgtype.Timestamptz{Time: now, Valid: true}
+	dueBeforeTS := pgtype.Timestamptz{Time: now.Add(dueTrackingItemHorizon), Valid: true}
 	countsRow, err := queries.CountNeedsYouInboxForHuman(ctx, store.CountNeedsYouInboxForHumanParams{
 		CallerActorID: actor.ID,
 		TenantID:      tenantID,
 		Now:           nowTS,
+		DueBefore:     dueBeforeTS,
 	})
 	if err != nil {
 		return Inbox{}, err
@@ -196,6 +199,17 @@ func (s *Service) GetInbox(
 	terminalRows, err := queries.ListHerdrCoreTerminalAlertsForHuman(ctx, store.ListHerdrCoreTerminalAlertsForHumanParams{
 		CallerActorID:  actor.ID,
 		TenantID:       tenantID,
+		IncludeSnoozed: includeSnoozed,
+		Now:            nowTS,
+		PageLimit:      limit,
+	})
+	if err != nil {
+		return Inbox{}, err
+	}
+	trackingRows, err := queries.ListDueTrackingItemsForHuman(ctx, store.ListDueTrackingItemsForHumanParams{
+		CallerActorID:  actor.ID,
+		TenantID:       tenantID,
+		DueBefore:      dueBeforeTS,
 		IncludeSnoozed: includeSnoozed,
 		Now:            nowTS,
 		PageLimit:      limit,
@@ -290,9 +304,9 @@ func (s *Service) GetInbox(
 	}
 
 	counts := Counts{
-		NeedsYou: int(countsRow.ActiveDecisions + countsRow.ActiveTerminals),
+		NeedsYou: int(countsRow.ActiveDecisions + countsRow.ActiveTerminals + countsRow.ActiveTrackingItems),
 		Waiting:  int(countsRow.ActiveWorkItems),
-		Snoozed:  int(countsRow.SnoozedDecisions + countsRow.SnoozedWorkItems + countsRow.SnoozedTerminals),
+		Snoozed:  int(countsRow.SnoozedDecisions + countsRow.SnoozedWorkItems + countsRow.SnoozedTerminals + countsRow.SnoozedTrackingItems),
 	}
 	decisions := make([]DecisionItem, 0, len(decisionRows))
 	for _, row := range decisionRows {
@@ -403,12 +417,15 @@ func (s *Service) GetInbox(
 		})
 	}
 
+	dueTrackingItems := buildTrackingItemEntries(trackingRows, now, includeSnoozed)
+
 	return Inbox{
 		GeneratedAt:      now,
 		Counts:           counts,
 		Decisions:        decisions,
 		WaitingWorkItems: waitingItems,
 		HerdrTerminals:   terminals,
+		DueTrackingItems: dueTrackingItems,
 	}, nil
 }
 
@@ -612,13 +629,23 @@ func authorizeInboxItem(
 			return ErrNotFound
 		}
 		return err
+	case ItemKindTrackingItem:
+		_, err := queries.CheckInboxTrackingItemAccess(ctx, store.CheckInboxTrackingItemAccessParams{
+			TenantID:       tenantID,
+			CallerActorID:  actorID,
+			TrackingItemID: itemID,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
 	default:
 		return ErrInvalid
 	}
 }
 
 func validItemKind(kind string) bool {
-	return kind == ItemKindDecision || kind == ItemKindWorkItem || kind == ItemKindHerdrTerminal
+	return kind == ItemKindDecision || kind == ItemKindWorkItem || kind == ItemKindHerdrTerminal || kind == ItemKindTrackingItem
 }
 
 func parseHerdrTerminalItemID(itemID string) (computerID, address string, ok bool) {

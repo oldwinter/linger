@@ -27,6 +27,7 @@ components:
         - profile_module_empty
         - payload_too_large
         - task_finish_conflict
+        - work_item_has_open_work
         - task_limit_reached
         - connection_not_found
         - connection_not_active
@@ -167,6 +168,24 @@ components:
         retry_after_seconds:
           type: integer
           minimum: 0
+        blocking_decision_ids:
+          type: array
+          description: Pending or authorizing decision IDs blocking a Work Item close.
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 128
+        blocking_child_work_item_ids:
+          type: array
+          description: Unresolved child Work Item IDs blocking a Work Item close.
+          maxItems: 50
+          items:
+            type: string
+            maxLength: 128
+        active_task_status:
+          type: string
+          description: Active delegated Task execution status blocking a Work Item close.
+          maxLength: 64
     AgentApiErrorEnvelope:
       type: object
       description: Standard failure envelope for every TeamHub Agent API operation.

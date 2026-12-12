@@ -17,6 +17,24 @@ const (
 	AgentBearerScopes agentBearerContextKey = "agentBearer.Scopes"
 )
 
+// Defines values for ActorKind.
+const (
+	ActorKindAgent ActorKind = "agent"
+	ActorKindHuman ActorKind = "human"
+)
+
+// Valid indicates whether the value is a known member of the ActorKind enum.
+func (e ActorKind) Valid() bool {
+	switch e {
+	case ActorKindAgent:
+		return true
+	case ActorKindHuman:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentAgentChangeResponseStatus.
 const (
 	AgentChangeApplied             AgentAgentChangeResponseStatus = "applied"
@@ -79,6 +97,7 @@ const (
 	AgentApiErrorCodeToolNotFound               AgentApiErrorCode = "tool_not_found"
 	AgentApiErrorCodeUnauthenticated            AgentApiErrorCode = "unauthenticated"
 	AgentApiErrorCodeVersionConflict            AgentApiErrorCode = "version_conflict"
+	AgentApiErrorCodeWorkItemHasOpenWork        AgentApiErrorCode = "work_item_has_open_work"
 )
 
 // Valid indicates whether the value is a known member of the AgentApiErrorCode enum.
@@ -168,6 +187,8 @@ func (e AgentApiErrorCode) Valid() bool {
 		return true
 	case AgentApiErrorCodeVersionConflict:
 		return true
+	case AgentApiErrorCodeWorkItemHasOpenWork:
+		return true
 	default:
 		return false
 	}
@@ -221,6 +242,33 @@ const (
 func (e AgentAppToolConfirmationPendingStatus) Valid() bool {
 	switch e {
 	case ConfirmationPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentAskUserLintTipRule.
+const (
+	AgentAskUserLintTipRuleJargon       AgentAskUserLintTipRule = "jargon"
+	AgentAskUserLintTipRuleLongContext  AgentAskUserLintTipRule = "long_context"
+	AgentAskUserLintTipRuleLongQuestion AgentAskUserLintTipRule = "long_question"
+	AgentAskUserLintTipRuleNoQuestion   AgentAskUserLintTipRule = "no_question"
+	AgentAskUserLintTipRuleProseChoices AgentAskUserLintTipRule = "prose_choices"
+)
+
+// Valid indicates whether the value is a known member of the AgentAskUserLintTipRule enum.
+func (e AgentAskUserLintTipRule) Valid() bool {
+	switch e {
+	case AgentAskUserLintTipRuleJargon:
+		return true
+	case AgentAskUserLintTipRuleLongContext:
+		return true
+	case AgentAskUserLintTipRuleLongQuestion:
+		return true
+	case AgentAskUserLintTipRuleNoQuestion:
+		return true
+	case AgentAskUserLintTipRuleProseChoices:
 		return true
 	default:
 		return false
@@ -1084,16 +1132,16 @@ func (e AgentPackagePlanItemKind) Valid() bool {
 
 // Defines values for AgentPackageSecretFindingSeverity.
 const (
-	Critical AgentPackageSecretFindingSeverity = "critical"
-	High     AgentPackageSecretFindingSeverity = "high"
+	AgentPackageSecretFindingSeverityCritical AgentPackageSecretFindingSeverity = "critical"
+	AgentPackageSecretFindingSeverityHigh     AgentPackageSecretFindingSeverity = "high"
 )
 
 // Valid indicates whether the value is a known member of the AgentPackageSecretFindingSeverity enum.
 func (e AgentPackageSecretFindingSeverity) Valid() bool {
 	switch e {
-	case Critical:
+	case AgentPackageSecretFindingSeverityCritical:
 		return true
-	case High:
+	case AgentPackageSecretFindingSeverityHigh:
 		return true
 	default:
 		return false
@@ -2329,16 +2377,16 @@ func (e ProactiveMandateStrength) Valid() bool {
 
 // Defines values for ReferenceSegmentTargetType.
 const (
-	Agent ReferenceSegmentTargetType = "agent"
-	User  ReferenceSegmentTargetType = "user"
+	ReferenceSegmentTargetTypeAgent ReferenceSegmentTargetType = "agent"
+	ReferenceSegmentTargetTypeUser  ReferenceSegmentTargetType = "user"
 )
 
 // Valid indicates whether the value is a known member of the ReferenceSegmentTargetType enum.
 func (e ReferenceSegmentTargetType) Valid() bool {
 	switch e {
-	case Agent:
+	case ReferenceSegmentTargetTypeAgent:
 		return true
-	case User:
+	case ReferenceSegmentTargetTypeUser:
 		return true
 	default:
 		return false
@@ -3023,27 +3071,129 @@ func (e WikiSyncPullOutcomeStatus) Valid() bool {
 	}
 }
 
+// Defines values for WorkItemDeliverableKind.
+const (
+	WorkItemDeliverableKindArtifact WorkItemDeliverableKind = "artifact"
+	WorkItemDeliverableKindCommit   WorkItemDeliverableKind = "commit"
+	WorkItemDeliverableKindDocument WorkItemDeliverableKind = "document"
+	WorkItemDeliverableKindFile     WorkItemDeliverableKind = "file"
+	WorkItemDeliverableKindOther    WorkItemDeliverableKind = "other"
+	WorkItemDeliverableKindPr       WorkItemDeliverableKind = "pr"
+	WorkItemDeliverableKindReport   WorkItemDeliverableKind = "report"
+	WorkItemDeliverableKindUrl      WorkItemDeliverableKind = "url"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemDeliverableKind enum.
+func (e WorkItemDeliverableKind) Valid() bool {
+	switch e {
+	case WorkItemDeliverableKindArtifact:
+		return true
+	case WorkItemDeliverableKindCommit:
+		return true
+	case WorkItemDeliverableKindDocument:
+		return true
+	case WorkItemDeliverableKindFile:
+		return true
+	case WorkItemDeliverableKindOther:
+		return true
+	case WorkItemDeliverableKindPr:
+		return true
+	case WorkItemDeliverableKindReport:
+		return true
+	case WorkItemDeliverableKindUrl:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemExternalLinkKind.
 const (
-	HerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
-	Issue         WorkItemExternalLinkKind = "issue"
-	Pr            WorkItemExternalLinkKind = "pr"
-	Url           WorkItemExternalLinkKind = "url"
-	Worktree      WorkItemExternalLinkKind = "worktree"
+	WorkItemExternalLinkKindHerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
+	WorkItemExternalLinkKindIssue         WorkItemExternalLinkKind = "issue"
+	WorkItemExternalLinkKindPr            WorkItemExternalLinkKind = "pr"
+	WorkItemExternalLinkKindUrl           WorkItemExternalLinkKind = "url"
+	WorkItemExternalLinkKindWorktree      WorkItemExternalLinkKind = "worktree"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemExternalLinkKind enum.
 func (e WorkItemExternalLinkKind) Valid() bool {
 	switch e {
-	case HerdrTerminal:
+	case WorkItemExternalLinkKindHerdrTerminal:
 		return true
-	case Issue:
+	case WorkItemExternalLinkKindIssue:
 		return true
-	case Pr:
+	case WorkItemExternalLinkKindPr:
 		return true
-	case Url:
+	case WorkItemExternalLinkKindUrl:
 		return true
-	case Worktree:
+	case WorkItemExternalLinkKindWorktree:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemKind.
+const (
+	WorkItemKindIssue WorkItemKind = "issue"
+	WorkItemKindTask  WorkItemKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemKind enum.
+func (e WorkItemKind) Valid() bool {
+	switch e {
+	case WorkItemKindIssue:
+		return true
+	case WorkItemKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemPriority.
+const (
+	WorkItemPriorityHigh   WorkItemPriority = "high"
+	WorkItemPriorityLow    WorkItemPriority = "low"
+	WorkItemPriorityMedium WorkItemPriority = "medium"
+	WorkItemPriorityUrgent WorkItemPriority = "urgent"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemPriority enum.
+func (e WorkItemPriority) Valid() bool {
+	switch e {
+	case WorkItemPriorityHigh:
+		return true
+	case WorkItemPriorityLow:
+		return true
+	case WorkItemPriorityMedium:
+		return true
+	case WorkItemPriorityUrgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemResolution.
+const (
+	Completed  WorkItemResolution = "completed"
+	Duplicate  WorkItemResolution = "duplicate"
+	Failed     WorkItemResolution = "failed"
+	NotPlanned WorkItemResolution = "not_planned"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemResolution enum.
+func (e WorkItemResolution) Valid() bool {
+	switch e {
+	case Completed:
+		return true
+	case Duplicate:
+		return true
+	case Failed:
+		return true
+	case NotPlanned:
 		return true
 	default:
 		return false
@@ -3212,6 +3362,9 @@ func (e ListAgentCliLookAroundSuggestionsParamsStatus) Valid() bool {
 	}
 }
 
+// ActorKind defines model for ActorKind.
+type ActorKind string
+
 // AgentAccountProfileQueryRequest Reads the Account fields of the Human who owns this Agent.
 type AgentAccountProfileQueryRequest = map[string]interface{}
 
@@ -3230,6 +3383,15 @@ type AgentAccountProfileUpdateRequest struct {
 	InvocationId AgentInvocationId `json:"invocation_id"`
 	Name         *string           `json:"name,omitempty"`
 	Organization *string           `json:"organization,omitempty"`
+}
+
+// AgentActorRef Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+type AgentActorRef struct {
+	DisplayName string `json:"display_name"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id   Id        `json:"id"`
+	Kind ActorKind `json:"kind"`
 }
 
 // AgentAddRoomMemberRequest One existing Agent to add to the calling Agent's Context Room. The Room and the Sponsor who admits the Agent are derived by TeamHub, never accepted from the caller. Adding a member is idempotent by itself, so TeamHub keeps no receipt for invocation_id.
@@ -3305,9 +3467,18 @@ type AgentApiErrorCode string
 
 // AgentApiErrorDetails Machine-readable facts a failure carries for the CLI to act on. A search_key_requested failure names the card it posted and the backend it shows; a quota or rate limit names the backend and the other backends ready now.
 type AgentApiErrorDetails struct {
+	// ActiveTaskStatus Active delegated Task execution status blocking a Work Item close.
+	ActiveTaskStatus *string `json:"active_task_status,omitempty"`
+
 	// AvailableSkills Effective Skill names the calling Agent can delegate.
 	AvailableSkills *[]string `json:"available_skills,omitempty"`
 	Backend         *string   `json:"backend,omitempty"`
+
+	// BlockingChildWorkItemIds Unresolved child Work Item IDs blocking a Work Item close.
+	BlockingChildWorkItemIds *[]string `json:"blocking_child_work_item_ids,omitempty"`
+
+	// BlockingDecisionIds Pending or authorizing decision IDs blocking a Work Item close.
+	BlockingDecisionIds *[]string `json:"blocking_decision_ids,omitempty"`
 
 	// ExistingMessageId Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send.
 	ExistingMessageId *string `json:"existing_message_id,omitempty"`
@@ -3369,6 +3540,15 @@ type AgentAppendDocumentBlocksSemanticOperation struct {
 	Kind   string                      `json:"kind"`
 }
 
+// AgentAskUserLintTip defines model for AgentAskUserLintTip.
+type AgentAskUserLintTip struct {
+	Message string                  `json:"message"`
+	Rule    AgentAskUserLintTipRule `json:"rule"`
+}
+
+// AgentAskUserLintTipRule defines model for AgentAskUserLintTipRule.
+type AgentAskUserLintTipRule string
+
 // AgentAskUserQuestion One question on the card. The sponsor picks one option, or several when multiple is true; an open question is asked in an ordinary message instead. TeamHub names the question and its options itself and reports the answer by their text.
 type AgentAskUserQuestion struct {
 	Multiple *bool    `json:"multiple,omitempty"`
@@ -3389,6 +3569,9 @@ type AgentAskUserRequest struct {
 
 // AgentAskUserResponse defines model for AgentAskUserResponse.
 type AgentAskUserResponse struct {
+	// AdviceTips Non-blocking phrasing tips from the 5-rule Ask Linter for future question cards.
+	AdviceTips *[]AgentAskUserLintTip `json:"advice_tips,omitempty"`
+
 	// InteractionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	InteractionId Id `json:"interaction_id"`
 
@@ -3496,6 +3679,91 @@ type AgentCliPendingConfirmationResponse struct {
 
 // AgentCliPendingConfirmationResponseStatus defines model for AgentCliPendingConfirmationResponse.Status.
 type AgentCliPendingConfirmationResponseStatus string
+
+// AgentCliWorkItemCreateRequest defines model for AgentCliWorkItemCreateRequest.
+type AgentCliWorkItemCreateRequest struct {
+	AssigneeActorIds *[]Id                   `json:"assignee_actor_ids,omitempty"`
+	Deliverables     *[]WorkItemDeliverable  `json:"deliverables,omitempty"`
+	Description      *string                 `json:"description,omitempty"`
+	ExternalLinks    *[]WorkItemExternalLink `json:"external_links,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id               `json:"parent_work_item_id,omitempty"`
+	Priority         *WorkItemPriority `json:"priority,omitempty"`
+	Title            string            `json:"title"`
+}
+
+// AgentCliWorkItemGetRequest defines model for AgentCliWorkItemGetRequest.
+type AgentCliWorkItemGetRequest struct {
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
+
+// AgentCliWorkItemListRequest defines model for AgentCliWorkItemListRequest.
+type AgentCliWorkItemListRequest struct {
+	Cursor          *string       `json:"cursor,omitempty"`
+	IncludeArchived *bool         `json:"include_archived,omitempty"`
+	Kind            *WorkItemKind `json:"kind,omitempty"`
+	Limit           *int          `json:"limit,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id            `json:"parent_work_item_id,omitempty"`
+	State            *WorkItemState `json:"state,omitempty"`
+}
+
+// AgentCliWorkItemListResponse defines model for AgentCliWorkItemListResponse.
+type AgentCliWorkItemListResponse struct {
+	Items []AgentWorkItem `json:"items"`
+	Page  PageMeta        `json:"page"`
+}
+
+// AgentCliWorkItemResponse defines model for AgentCliWorkItemResponse.
+type AgentCliWorkItemResponse struct {
+	Replayed bool          `json:"replayed"`
+	WorkItem AgentWorkItem `json:"work_item"`
+}
+
+// AgentCliWorkItemTransitionRequest defines model for AgentCliWorkItemTransitionRequest.
+type AgentCliWorkItemTransitionRequest struct {
+	ExpectedVersion int64   `json:"expected_version"`
+	Force           *bool   `json:"force,omitempty"`
+	ForceReason     *string `json:"force_reason,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId   `json:"invocation_id"`
+	Resolution   *WorkItemResolution `json:"resolution,omitempty"`
+	State        WorkItemState       `json:"state"`
+	WaitReason   *string             `json:"wait_reason,omitempty"`
+	WakeSource   *string             `json:"wake_source,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
+
+// AgentCliWorkItemUpdateRequest defines model for AgentCliWorkItemUpdateRequest.
+type AgentCliWorkItemUpdateRequest struct {
+	ClearParent     *bool                   `json:"clear_parent,omitempty"`
+	Deliverables    *[]WorkItemDeliverable  `json:"deliverables,omitempty"`
+	Description     *string                 `json:"description,omitempty"`
+	ExpectedVersion int64                   `json:"expected_version"`
+	ExternalLinks   *[]WorkItemExternalLink `json:"external_links,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id               `json:"parent_work_item_id,omitempty"`
+	Priority         *WorkItemPriority `json:"priority,omitempty"`
+	Title            *string           `json:"title,omitempty"`
+	WaitReason       *string           `json:"wait_reason,omitempty"`
+	WakeSource       *string           `json:"wake_source,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
 
 // AgentConnectedApp defines model for AgentConnectedApp.
 type AgentConnectedApp struct {
@@ -6051,6 +6319,86 @@ type AgentWebhookUpdateRequest struct {
 	WebhookId WebhookId `json:"webhook_id"`
 }
 
+// AgentWorkItem defines model for AgentWorkItem.
+type AgentWorkItem struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt     *Timestamp                `json:"archived_at,omitempty"`
+	Assignees      []AgentWorkItemAssignment `json:"assignees"`
+	ChildWorkItems *[]WorkItemHierarchyRef   `json:"child_work_items,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// CreatedBy Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	CreatedBy            AgentActorRef              `json:"created_by"`
+	Deliverables         *[]WorkItemDeliverable     `json:"deliverables,omitempty"`
+	Description          string                     `json:"description"`
+	ExplicitAccessGrants []AgentWorkItemAccessGrant `json:"explicit_access_grants"`
+	ExternalLinks        *[]WorkItemExternalLink    `json:"external_links,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id     Id           `json:"id"`
+	Kind   WorkItemKind `json:"kind"`
+	Number int64        `json:"number"`
+
+	// OriginMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginMessageId *Id `json:"origin_message_id,omitempty"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId   *Id                   `json:"origin_room_id,omitempty"`
+	ParentWorkItem *WorkItemHierarchyRef `json:"parent_work_item,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id                 `json:"parent_work_item_id,omitempty"`
+	Priority         WorkItemPriority    `json:"priority"`
+	ReferencedActors []AgentActorRef     `json:"referenced_actors"`
+	Resolution       *WorkItemResolution `json:"resolution,omitempty"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp    `json:"snoozed_until,omitempty"`
+	State        WorkItemState `json:"state"`
+	Title        string        `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+
+	// UpdatedBy Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	UpdatedBy  AgentActorRef `json:"updated_by"`
+	Version    int64         `json:"version"`
+	WaitReason *string       `json:"wait_reason,omitempty"`
+
+	// WaitingWatchdogNotifiedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	WaitingWatchdogNotifiedAt *Timestamp `json:"waiting_watchdog_notified_at,omitempty"`
+	WakeSource                *string    `json:"wake_source,omitempty"`
+
+	// WorkRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkRoomId *Id `json:"work_room_id,omitempty"`
+}
+
+// AgentWorkItemAccessGrant defines model for AgentWorkItemAccessGrant.
+type AgentWorkItemAccessGrant struct {
+	// Actor Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	Actor AgentActorRef `json:"actor"`
+
+	// GrantedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GrantedAt Timestamp `json:"granted_at"`
+
+	// GrantedBy Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	GrantedBy AgentActorRef `json:"granted_by"`
+}
+
+// AgentWorkItemAssignment defines model for AgentWorkItemAssignment.
+type AgentWorkItemAssignment struct {
+	// Actor Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	Actor AgentActorRef `json:"actor"`
+
+	// AssignedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	AssignedAt Timestamp `json:"assigned_at"`
+
+	// AssignedBy Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
+	AssignedBy AgentActorRef `json:"assigned_by"`
+}
+
 // ArtifactTreePreviewItem defines model for ArtifactTreePreviewItem.
 type ArtifactTreePreviewItem struct {
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -6147,6 +6495,9 @@ type ConnectorAutoReminders struct {
 	IdentityLabel string `json:"identity_label"`
 	Status        string `json:"status"`
 }
+
+// Cursor Opaque pagination cursor. Clients must not parse or modify it.
+type Cursor = string
 
 // DocumentCommentReferenceSegment defines model for DocumentCommentReferenceSegment.
 type DocumentCommentReferenceSegment struct {
@@ -6686,6 +7037,14 @@ type MessageReactionId = string
 // MessageSegment defines model for MessageSegment.
 type MessageSegment struct {
 	union json.RawMessage
+}
+
+// PageMeta defines model for PageMeta.
+type PageMeta struct {
+	HasMore bool `json:"has_more"`
+
+	// NextCursor Opaque pagination cursor. Clients must not parse or modify it.
+	NextCursor *Cursor `json:"next_cursor,omitempty"`
 }
 
 // PersonalProfileBackground The Background module; may be empty on partial profiles when another module carries content.
@@ -7494,6 +7853,21 @@ type WikiSyncPullResultItem struct {
 	Status               WikiSyncPullOutcomeStatus `json:"status"`
 }
 
+// WorkItemDeliverable defines model for WorkItemDeliverable.
+type WorkItemDeliverable struct {
+	Kind  WorkItemDeliverableKind `json:"kind"`
+	Label string                  `json:"label"`
+
+	// Ref Optional URL, file path, commit SHA, or structured reference for the deliverable.
+	Ref *string `json:"ref,omitempty"`
+
+	// Summary Optional concise summary of what this deliverable provides.
+	Summary *string `json:"summary,omitempty"`
+}
+
+// WorkItemDeliverableKind defines model for WorkItemDeliverableKind.
+type WorkItemDeliverableKind string
+
 // WorkItemExternalLink defines model for WorkItemExternalLink.
 type WorkItemExternalLink struct {
 	Kind  WorkItemExternalLinkKind `json:"kind"`
@@ -7514,6 +7888,25 @@ type WorkItemExternalLink struct {
 
 // WorkItemExternalLinkKind defines model for WorkItemExternalLinkKind.
 type WorkItemExternalLinkKind string
+
+// WorkItemHierarchyRef defines model for WorkItemHierarchyRef.
+type WorkItemHierarchyRef struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id                  `json:"id"`
+	Number     int64               `json:"number"`
+	Resolution *WorkItemResolution `json:"resolution,omitempty"`
+	State      WorkItemState       `json:"state"`
+	Title      string              `json:"title"`
+}
+
+// WorkItemKind defines model for WorkItemKind.
+type WorkItemKind string
+
+// WorkItemPriority defines model for WorkItemPriority.
+type WorkItemPriority string
+
+// WorkItemResolution defines model for WorkItemResolution.
+type WorkItemResolution string
 
 // WorkItemState defines model for WorkItemState.
 type WorkItemState string
@@ -8111,6 +8504,21 @@ type ExportAgentWikiPagesJSONRequestBody = WikiSyncExportRequest
 
 // PullAgentWikiCorrectionsJSONRequestBody defines body for PullAgentWikiCorrections for application/json ContentType.
 type PullAgentWikiCorrectionsJSONRequestBody = WikiSyncPullRequest
+
+// CreateAgentCliWorkItemJSONRequestBody defines body for CreateAgentCliWorkItem for application/json ContentType.
+type CreateAgentCliWorkItemJSONRequestBody = AgentCliWorkItemCreateRequest
+
+// GetAgentCliWorkItemJSONRequestBody defines body for GetAgentCliWorkItem for application/json ContentType.
+type GetAgentCliWorkItemJSONRequestBody = AgentCliWorkItemGetRequest
+
+// ListAgentCliWorkItemsJSONRequestBody defines body for ListAgentCliWorkItems for application/json ContentType.
+type ListAgentCliWorkItemsJSONRequestBody = AgentCliWorkItemListRequest
+
+// TransitionAgentCliWorkItemJSONRequestBody defines body for TransitionAgentCliWorkItem for application/json ContentType.
+type TransitionAgentCliWorkItemJSONRequestBody = AgentCliWorkItemTransitionRequest
+
+// UpdateAgentCliWorkItemJSONRequestBody defines body for UpdateAgentCliWorkItem for application/json ContentType.
+type UpdateAgentCliWorkItemJSONRequestBody = AgentCliWorkItemUpdateRequest
 
 // AsAgentTextMessageSegment returns the union data inside the AgentCreationMessageSegment as a AgentTextMessageSegment
 func (t AgentCreationMessageSegment) AsAgentTextMessageSegment() (AgentTextMessageSegment, error) {

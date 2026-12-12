@@ -7,9 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
-	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -32,7 +30,8 @@ func (s *Service) ListForAgent(ctx context.Context, agentManagementID string, fi
 	}
 	records, err := queries.ListWorkItemsForAgent(ctx, store.ListWorkItemsForAgentParams{
 		TenantID: actor.TenantID, AgentActorID: actor.ID, StateFilter: filter.State, KindFilter: filter.Kind,
-		WorkRoomID: filter.WorkRoomID, IncludeArchived: filter.IncludeArchived, HasCursor: filter.Cursor != "",
+		ParentWorkItemIDFilter: filter.ParentWorkItemID,
+		WorkRoomID:             filter.WorkRoomID, IncludeArchived: filter.IncludeArchived, HasCursor: filter.Cursor != "",
 		CursorUpdatedAt: pgtype.Timestamptz{Time: cursorTime, Valid: filter.Cursor != ""},
 		CursorID:        cursorID, PageLimit: filter.Limit + 1,
 	})
@@ -154,19 +153,7 @@ func createAgentItem(ctx context.Context, queries *store.Queries, actor store.Ac
 	if _, err := resolveAgentCreateAssignees(ctx, queries, tenantID, normalized); err != nil {
 		return Result[Item]{}, err
 	}
-	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
-	if err != nil {
-		return Result[Item]{}, err
-	}
-	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
-	if err != nil {
-		return Result[Item]{}, err
-	}
-	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
-		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
-		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
-	})
+	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -230,6 +217,64 @@ func resolveAgentCreateAssignees(
 	return actors, nil
 }
 
+// UpdateForAgent updates mutable metadata, parent linkage, external links, and
+// deliverables on an assigned Work Item on behalf of an Agent.
+func (s *Service) UpdateForAgent(
+	ctx context.Context,
+	agentManagementID, workItemID, key string,
+	input UpdateInput,
+) (Result[Item], error) {
+	normalized, err := normalizeUpdate(input)
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	command, err := s.beginAgentCommentCommand(ctx, agentManagementID, workItemID)
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	defer command.tx.Rollback(ctx)
+	operation := "update:" + workItemID
+	hash := requestHash(normalized)
+	if err := idempotency.Lock(ctx, command.tx, idempotency.ActorKey(command.actor.ID, operation, key)); err != nil {
+		return Result[Item]{}, err
+	}
+	if replay, found, err := lookupReplay[Item](ctx, command.tx, command.actor.ID, operation, key, hash); err != nil {
+		return Result[Item]{}, err
+	} else if found {
+		return replay, commitResult(ctx, command.tx, replay)
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+		return Result[Item]{}, err
+	}
+	assigned, err := command.queries.IsWorkItemAssignedToActor(ctx, store.IsWorkItemAssignedToActorParams{
+		WorkItemID: workItemID, ActorID: command.actor.ID,
+	})
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	if !assigned && command.item.CreatedByActorID != command.actor.ID {
+		return Result[Item]{}, ErrForbidden
+	}
+	if command.item.Version != normalized.ExpectedVersion {
+		return Result[Item]{}, ErrConflict
+	}
+	record, err := applyWorkItemMetadataUpdateInTx(ctx, command.queries, command.item, command.actor.ID, normalized, false)
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	if err := createActivity(ctx, command.queries, record.ID, record.TenantID, "metadata_updated", command.actor.ID, "", "", ""); err != nil {
+		return Result[Item]{}, err
+	}
+	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
+	if err != nil {
+		return Result[Item]{}, err
+	}
+	if err := createReplay(ctx, command.tx, command.actor.ID, operation, key, hash, workItemID, http.StatusOK, result.Value); err != nil {
+		return Result[Item]{}, err
+	}
+	return result, commitResult(ctx, command.tx, result)
+}
+
 // TransitionForAgent transitions an assigned Work Item's lifecycle state on behalf of an Agent.
 func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, workItemID, key string, input TransitionInput) (Result[Item], error) {
 	normalized, err := normalizeTransition(input)
@@ -263,47 +308,16 @@ func (s *Service) TransitionForAgent(ctx context.Context, agentManagementID, wor
 	if !assigned {
 		return Result[Item]{}, ErrForbidden
 	}
-	if command.item.Kind == "task" && command.item.TaskExecutionGeneration.Valid {
+	if command.item.Version != normalized.ExpectedVersion {
 		return Result[Item]{}, ErrConflict
 	}
-	if command.item.Version != normalized.ExpectedVersion || !transitionAllowed(command.item.State, normalized.State) {
-		return Result[Item]{}, ErrConflict
-	}
-	resolution := pgtype.Text{}
-	if normalized.State == "resolved" && normalized.Resolution != nil {
-		resolution = optionalText(*normalized.Resolution)
-	}
-	waitReason := pgtype.Text{}
-	wakeSource := pgtype.Text{}
-	if normalized.State == "waiting" {
-		if normalized.WaitReason != nil {
-			waitReason = optionalText(*normalized.WaitReason)
-		}
-		if normalized.WakeSource != nil {
-			wakeSource = optionalText(*normalized.WakeSource)
-		}
-	}
-	record, err := command.queries.TransitionWorkItem(ctx, store.TransitionWorkItemParams{
-		State: normalized.State, Resolution: resolution,
-		WaitReason: waitReason, WakeSource: wakeSource,
-		UpdatedByActorID: command.actor.ID,
-		ID:               workItemID, TenantID: command.item.TenantID,
-	})
+	closeBlockers, err := enforceTransitionCloseGuardInTx(ctx, command.queries, command.item, command.actor.ID, normalized, false)
 	if err != nil {
 		return Result[Item]{}, err
 	}
-	if err := document.RecomputeTaskAllActorAccess(
-		ctx, command.tx, command.item.TenantID, workItemID, command.actor.ID,
-	); err != nil {
+	record, err := applyWorkItemTransitionInTx(ctx, command.tx, command.queries, command.item, command.actor, normalized, closeBlockers, false)
+	if err != nil {
 		return Result[Item]{}, err
-	}
-	if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "state_transitioned", command.actor.ID, command.item.State, normalized.State, ""); err != nil {
-		return Result[Item]{}, err
-	}
-	if normalized.State == "resolved" && command.item.State != "resolved" {
-		if err := appendCompletionJournalInTx(ctx, command.queries, record, command.actor); err != nil {
-			return Result[Item]{}, err
-		}
 	}
 	result, err := itemCommandResult(ctx, command.queries, record, command.actor.ID)
 	if err != nil {

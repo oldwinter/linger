@@ -1713,6 +1713,33 @@ components:
             maxLength: 200
         multiple:
           type: boolean
+    AgentAskUserLintTipRule:
+      type: string
+      enum:
+        - prose_choices
+        - no_question
+        - long_question
+        - long_context
+        - jargon
+      x-enum-varnames:
+        [
+          AgentAskUserLintTipRuleProseChoices,
+          AgentAskUserLintTipRuleNoQuestion,
+          AgentAskUserLintTipRuleLongQuestion,
+          AgentAskUserLintTipRuleLongContext,
+          AgentAskUserLintTipRuleJargon,
+        ]
+    AgentAskUserLintTip:
+      type: object
+      additionalProperties: false
+      required: [rule, message]
+      properties:
+        rule:
+          $ref: "#/components/schemas/AgentAskUserLintTipRule"
+        message:
+          type: string
+          minLength: 1
+          maxLength: 300
     AgentAskUserResponse:
       type: object
       additionalProperties: false
@@ -1726,6 +1753,12 @@ components:
           type: string
           enum: [pending]
           x-enum-varnames: [AgentAskUserResponseStatusPending]
+        advice_tips:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/AgentAskUserLintTip"
+          description: Non-blocking phrasing tips from the 5-rule Ask Linter for future question cards.
     AgentCreateTeamMdRequest:
       type: object
       description: >-

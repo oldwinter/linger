@@ -291,7 +291,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=$1::text
   AND wi.tenant_id=$2::text
@@ -372,6 +373,9 @@ func (q *Queries) GetWorkItemForAgent(ctx context.Context, arg GetWorkItemForAge
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -387,7 +391,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=$1::text
   AND wi.tenant_id=$2::text
@@ -453,6 +458,9 @@ func (q *Queries) GetWorkItemForAgentForUpdate(ctx context.Context, arg GetWorkI
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -721,47 +729,50 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND ($2::text = '' OR wi.kind=$2::text)
   AND ($3::text = '' OR wi.state=$3::text)
-  AND ($4::boolean OR wi.archived_at IS NULL)
+  AND ($4::text = '' OR wi.parent_work_item_id=$4::text)
+  AND ($5::boolean OR wi.archived_at IS NULL)
   AND (
-      $5::text = '' OR EXISTS (
+      $6::text = '' OR EXISTS (
           SELECT 1 FROM work_item_room_links link
           WHERE link.work_item_id=wi.id
             AND link.tenant_id=wi.tenant_id
             AND link.link_type='work'
-            AND link.room_id=$5::text
+            AND link.room_id=$6::text
       )
   )
   AND (
-      wi.created_by_actor_id=$6::text OR
-      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id=wi.id AND a.actor_id=$6::text) OR
-      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id=wi.id AND r.actor_id=$6::text) OR
-      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=$6::text) OR
-      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=$6::text)
+      wi.created_by_actor_id=$7::text OR
+      EXISTS (SELECT 1 FROM work_item_assignments a WHERE a.work_item_id=wi.id AND a.actor_id=$7::text) OR
+      EXISTS (SELECT 1 FROM work_item_description_references r WHERE r.work_item_id=wi.id AND r.actor_id=$7::text) OR
+      EXISTS (SELECT 1 FROM work_item_comment_references r WHERE r.work_item_id=wi.id AND r.actor_id=$7::text) OR
+      EXISTS (SELECT 1 FROM work_item_access_grants g WHERE g.work_item_id=wi.id AND g.actor_id=$7::text)
   )
   AND (
-      NOT $7::boolean OR
-      (wi.updated_at, wi.id) < ($8::timestamptz, $9::text)
+      NOT $8::boolean OR
+      (wi.updated_at, wi.id) < ($9::timestamptz, $10::text)
   )
 ORDER BY wi.updated_at DESC, wi.id DESC
-LIMIT $10::int
+LIMIT $11::int
 `
 
 type ListWorkItemsForAgentParams struct {
-	TenantID        string             `json:"tenant_id"`
-	KindFilter      string             `json:"kind_filter"`
-	StateFilter     string             `json:"state_filter"`
-	IncludeArchived bool               `json:"include_archived"`
-	WorkRoomID      string             `json:"work_room_id"`
-	AgentActorID    string             `json:"agent_actor_id"`
-	HasCursor       bool               `json:"has_cursor"`
-	CursorUpdatedAt pgtype.Timestamptz `json:"cursor_updated_at"`
-	CursorID        string             `json:"cursor_id"`
-	PageLimit       int32              `json:"page_limit"`
+	TenantID               string             `json:"tenant_id"`
+	KindFilter             string             `json:"kind_filter"`
+	StateFilter            string             `json:"state_filter"`
+	ParentWorkItemIDFilter string             `json:"parent_work_item_id_filter"`
+	IncludeArchived        bool               `json:"include_archived"`
+	WorkRoomID             string             `json:"work_room_id"`
+	AgentActorID           string             `json:"agent_actor_id"`
+	HasCursor              bool               `json:"has_cursor"`
+	CursorUpdatedAt        pgtype.Timestamptz `json:"cursor_updated_at"`
+	CursorID               string             `json:"cursor_id"`
+	PageLimit              int32              `json:"page_limit"`
 }
 
 func (q *Queries) ListWorkItemsForAgent(ctx context.Context, arg ListWorkItemsForAgentParams) ([]WorkItem, error) {
@@ -769,6 +780,7 @@ func (q *Queries) ListWorkItemsForAgent(ctx context.Context, arg ListWorkItemsFo
 		arg.TenantID,
 		arg.KindFilter,
 		arg.StateFilter,
+		arg.ParentWorkItemIDFilter,
 		arg.IncludeArchived,
 		arg.WorkRoomID,
 		arg.AgentActorID,
@@ -827,6 +839,9 @@ func (q *Queries) ListWorkItemsForAgent(ctx context.Context, arg ListWorkItemsFo
 			&i.ExternalLinks,
 			&i.ExternalTaint,
 			&i.GoalID,
+			&i.ParentWorkItemID,
+			&i.DeliverablesJson,
+			&i.WaitingWatchdogNotifiedAt,
 		); err != nil {
 			return nil, err
 		}

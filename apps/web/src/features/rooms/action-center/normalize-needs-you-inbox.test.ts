@@ -44,6 +44,21 @@ describe("normalizeNeedsYouInbox", () => {
     const normalized = normalizeNeedsYouInbox({
       counts: { needs_you: 2, snoozed: 1, waiting: 1 },
       decisions: [null, { decision_id: "dec-1", snoozed: false }],
+      due_tracking_items: [
+        null,
+        { content: "Missing id" },
+        {
+          content: "Sign vendor agreement",
+          created_at: "2026-12-06T09:00:00Z",
+          due_at: "2026-12-06T11:00:00Z",
+          id: "ti_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          kind: "todo",
+          overdue: true,
+          snoozed: false,
+          source_ref: "room:1",
+          updated_at: "2026-12-06T09:00:00Z",
+        },
+      ],
       generated_at: "2026-12-06T12:00:00Z",
       herdr_terminals: [undefined, { id: "term-1", snoozed: false }],
       waiting_work_items: [
@@ -54,6 +69,7 @@ describe("normalizeNeedsYouInbox", () => {
     });
     expect(normalized.counts).toEqual({ needs_you: 2, snoozed: 1, waiting: 1 });
     expect(normalized.decisions).toHaveLength(1);
+    expect(normalized.due_tracking_items).toHaveLength(1);
     expect(normalized.herdr_terminals).toHaveLength(1);
     expect(normalized.waiting_work_items).toHaveLength(1);
     expect(normalized.generated_at).toBe("2026-12-06T12:00:00Z");

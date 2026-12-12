@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -117,8 +118,14 @@ func (a *App) createWorkItem(c *gin.Context) {
 	if request.GoalId != nil {
 		input.GoalID = *request.GoalId
 	}
+	if request.ParentWorkItemId != nil {
+		input.ParentWorkItemID = *request.ParentWorkItemId
+	}
 	if request.ExternalLinks != nil {
 		input.ExternalLinks = publicExternalLinksToDomain(*request.ExternalLinks)
+	}
+	if request.Deliverables != nil {
+		input.Deliverables = publicDeliverablesToDomain(*request.Deliverables)
 	}
 	result, err := a.workItems.CreateForHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), key, input)
 	if a.writeWorkItemError(c, "create Work Item", err) {
@@ -146,15 +153,17 @@ func (a *App) updateWorkItem(c *gin.Context) {
 		return
 	}
 	input := workitem.UpdateInput{
-		ExpectedVersion: request.ExpectedVersion,
-		Title:           request.Title,
-		Description:     request.Description,
-		WaitReason:      request.WaitReason,
-		WakeSource:      request.WakeSource,
-		SnoozedUntil:    request.SnoozedUntil,
-		ClearSnooze:     request.ClearSnooze != nil && *request.ClearSnooze,
-		GoalID:          request.GoalId,
-		ClearGoal:       request.ClearGoal != nil && *request.ClearGoal,
+		ExpectedVersion:  request.ExpectedVersion,
+		Title:            request.Title,
+		Description:      request.Description,
+		WaitReason:       request.WaitReason,
+		WakeSource:       request.WakeSource,
+		SnoozedUntil:     request.SnoozedUntil,
+		ClearSnooze:      request.ClearSnooze != nil && *request.ClearSnooze,
+		GoalID:           request.GoalId,
+		ClearGoal:        request.ClearGoal != nil && *request.ClearGoal,
+		ParentWorkItemID: request.ParentWorkItemId,
+		ClearParent:      request.ClearParent != nil && *request.ClearParent,
 	}
 	if request.Priority != nil {
 		value := string(*request.Priority)
@@ -167,6 +176,10 @@ func (a *App) updateWorkItem(c *gin.Context) {
 	if request.ExternalLinks != nil {
 		values := publicExternalLinksToDomain(*request.ExternalLinks)
 		input.ExternalLinks = &values
+	}
+	if request.Deliverables != nil {
+		values := publicDeliverablesToDomain(*request.Deliverables)
+		input.Deliverables = &values
 	}
 	result, err := a.workItems.UpdateForHuman(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("workItemId"), key, input)
 	if a.writeWorkItemError(c, "update Work Item", err) {
@@ -190,6 +203,10 @@ func (a *App) transitionWorkItem(c *gin.Context) {
 		State:           string(request.State),
 		WaitReason:      request.WaitReason,
 		WakeSource:      request.WakeSource,
+		Force:           request.Force != nil && *request.Force,
+	}
+	if request.ForceReason != nil {
+		input.ForceReason = *request.ForceReason
 	}
 	if request.Resolution != nil {
 		value := string(*request.Resolution)
@@ -279,7 +296,10 @@ func (a *App) writeWorkItemError(c *gin.Context, action string, err error) bool 
 	if err == nil {
 		return false
 	}
+	var openWorkErr *workitem.OpenWorkError
 	switch {
+	case errors.As(err, &openWorkErr):
+		a.writeErrorWithDetails(c, http.StatusConflict, "WORK_ITEM_HAS_OPEN_WORK", openWorkErr.Error(), publicOpenWorkErrorDetails(openWorkErr))
 	case errors.Is(err, workitem.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "resource was not found")
 	case errors.Is(err, workitem.ErrInvalid):
@@ -337,6 +357,27 @@ func workItemModel(item workitem.Item) httpapi.WorkItem {
 		})
 	}
 	model.ExternalLinks = &externalLinks
+	model.ParentWorkItemId = item.ParentWorkItemID
+	if item.ParentWorkItem != nil {
+		ref := publicHierarchyRefModel(*item.ParentWorkItem)
+		model.ParentWorkItem = &ref
+	}
+	childItems := make([]httpapi.WorkItemHierarchyRef, 0, len(item.ChildWorkItems))
+	for _, child := range item.ChildWorkItems {
+		childItems = append(childItems, publicHierarchyRefModel(child))
+	}
+	model.ChildWorkItems = &childItems
+	deliverables := make([]httpapi.WorkItemDeliverable, 0, len(item.Deliverables))
+	for _, d := range item.Deliverables {
+		deliverables = append(deliverables, httpapi.WorkItemDeliverable{
+			Kind:    httpapi.WorkItemDeliverableKind(d.Kind),
+			Label:   d.Label,
+			Ref:     optionalNonEmptyString(d.Ref),
+			Summary: optionalNonEmptyString(d.Summary),
+		})
+	}
+	model.Deliverables = &deliverables
+	model.WaitingWatchdogNotifiedAt = item.WaitingWatchdogNotifiedAt
 	model.OriginRoomId = item.OriginRoomID
 	model.OriginRoomName = item.OriginRoomName
 	model.OriginMessageId = item.OriginMessageID
@@ -421,6 +462,67 @@ func publicExternalLinksToDomain(links []httpapi.WorkItemExternalLink) []workite
 		values = append(values, item)
 	}
 	return values
+}
+
+func publicDeliverablesToDomain(items []httpapi.WorkItemDeliverable) []workitem.Deliverable {
+	values := make([]workitem.Deliverable, 0, len(items))
+	for _, d := range items {
+		entry := workitem.Deliverable{
+			Kind:  string(d.Kind),
+			Label: d.Label,
+		}
+		if d.Ref != nil {
+			entry.Ref = *d.Ref
+		}
+		if d.Summary != nil {
+			entry.Summary = *d.Summary
+		}
+		values = append(values, entry)
+	}
+	return values
+}
+
+func publicHierarchyRefModel(ref workitem.HierarchyRef) httpapi.WorkItemHierarchyRef {
+	model := httpapi.WorkItemHierarchyRef{
+		Id:     ref.ID,
+		Number: ref.Number,
+		Title:  ref.Title,
+		State:  httpapi.WorkItemState(ref.State),
+	}
+	if ref.Resolution != nil {
+		res := httpapi.WorkItemResolution(*ref.Resolution)
+		model.Resolution = &res
+	}
+	return model
+}
+
+func publicOpenWorkErrorDetails(err *workitem.OpenWorkError) []httpapi.ErrorDetail {
+	details := make([]httpapi.ErrorDetail, 0, len(err.BlockingDecisionIDs)+len(err.BlockingChildren)+1)
+	for _, decisionID := range err.BlockingDecisionIDs {
+		code := "pending_decision"
+		details = append(details, httpapi.ErrorDetail{
+			Field:  "decisions",
+			Code:   &code,
+			Reason: decisionID,
+		})
+	}
+	for _, child := range err.BlockingChildren {
+		code := "open_child_work_item"
+		details = append(details, httpapi.ErrorDetail{
+			Field:  "children",
+			Code:   &code,
+			Reason: fmt.Sprintf("#%d %s [%s] (%s)", child.Number, child.Title, child.State, child.ID),
+		})
+	}
+	if err.ActiveTaskStatus != "" {
+		code := "active_task_execution"
+		details = append(details, httpapi.ErrorDetail{
+			Field:  "task_execution",
+			Code:   &code,
+			Reason: err.ActiveTaskStatus,
+		})
+	}
+	return details
 }
 
 func writeWorkItemResult(c *gin.Context, status int, replay bool, value any) {

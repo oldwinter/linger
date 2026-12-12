@@ -26,6 +26,7 @@ import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubWorkItem,
@@ -48,7 +49,10 @@ import { useTranslation } from "@/i18n/use-translation";
 import { isImeComposition } from "@/lib/ime";
 
 import { useCancelRoomBackgroundTask } from "../../chat/use-room-background-tasks";
+import { AgentTaskCloseGuardBanner } from "./agent-task-close-guard-banner";
 import { AgentTaskDecisionCard } from "./agent-task-decision-card";
+import { AgentTaskDeliverablesSection } from "./agent-task-deliverables-section";
+import { AgentTaskHierarchySection } from "./agent-task-hierarchy-section";
 import {
   type AgentSidebarEntry,
   type AgentSidebarSnoozePreset,
@@ -72,6 +76,7 @@ interface AgentTaskItemDetailProps {
   index: number;
   nowMs: number;
   onBack: () => void;
+  onOpenItem?: (workItemId: string) => void;
   onStep?: (delta: -1 | 1) => void;
   roomId: string;
   tenantId: string;
@@ -86,6 +91,7 @@ export function AgentTaskItemDetail({
   index,
   nowMs,
   onBack,
+  onOpenItem,
   onStep,
   roomId,
   tenantId,
@@ -100,8 +106,17 @@ export function AgentTaskItemDetail({
   const [descriptionExpanded, setDescriptionExpanded] = useState(false);
   const [commentBody, setCommentBody] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
+  const [closeGuardBlock, setCloseGuardBlock] = useState<{
+    error: TeamHubError;
+    resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
+  } | null>(null);
   const [inspectTaskOpen, setInspectTaskOpen] = useState(false);
   const [stoppingTask, setStoppingTask] = useState(false);
+
+  useEffect(() => {
+    setCloseGuardBlock(null);
+    setActionError(null);
+  }, [entry.item.id]);
 
   const detailQuery = useQuery({
     ...tenantWorkItemTargetQueryOptions(client, tenantId, entry.item.id),
@@ -165,15 +180,27 @@ export function AgentTaskItemDetail({
   async function runTransition(
     nextState: TeamHubWorkItem["state"],
     resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
+    forceOpts?: { force: true; forceReason: string },
   ) {
     setActionError(null);
     try {
       await transition.mutateAsync({
         expectedVersion: item.version,
+        force: forceOpts?.force,
+        forceReason: forceOpts?.forceReason,
         resolution,
         state: nextState,
       });
+      setCloseGuardBlock(null);
     } catch (err) {
+      if (
+        nextState === "resolved" &&
+        err instanceof TeamHubError &&
+        err.code === "WORK_ITEM_HAS_OPEN_WORK"
+      ) {
+        setCloseGuardBlock({ error: err, resolution });
+        return;
+      }
       setActionError(
         err instanceof Error && err.message ? err.message : t(m.mutationFailed),
       );
@@ -435,7 +462,7 @@ export function AgentTaskItemDetail({
               />
             ) : null}
 
-            {!taskRunning ? (
+            {!isClosed || !taskRunning ? (
               <button
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                 data-voice-close="true"
@@ -476,12 +503,33 @@ export function AgentTaskItemDetail({
             ) : null}
           </div>
 
+          {closeGuardBlock ? (
+            <AgentTaskCloseGuardBanner
+              error={closeGuardBlock.error}
+              isSubmitting={transition.isPending}
+              onDismiss={() => setCloseGuardBlock(null)}
+              onForceClose={(reason) =>
+                void runTransition("resolved", closeGuardBlock.resolution, {
+                  force: true,
+                  forceReason: reason,
+                })
+              }
+              onOpenItem={onOpenItem}
+            />
+          ) : null}
+
           {actionError ? (
             <p className="text-xs text-[var(--app-danger)]" role="alert">
               {actionError}
             </p>
           ) : null}
         </div>
+
+        {/* Parent link & Child sub-items hierarchy */}
+        <AgentTaskHierarchySection item={item} onOpenItem={onOpenItem} />
+
+        {/* Structured deliverables */}
+        <AgentTaskDeliverablesSection deliverables={item.deliverables} />
 
         {/* Linked Personal Goal badge */}
         {item.goal_id && item.goal_title ? (
@@ -723,6 +771,13 @@ export function AgentTaskItemDetail({
                       return t(m.activityArchived);
                     case "unarchived":
                       return t(m.activityUnarchived);
+                    case "waiting_watchdog_notified": {
+                      const note =
+                        typeof activity.details?.note === "string"
+                          ? activity.details.note
+                          : "";
+                      return note || t(m.activityWaitingWatchdog);
+                    }
                     default:
                       return t(m.activityUpdated);
                   }

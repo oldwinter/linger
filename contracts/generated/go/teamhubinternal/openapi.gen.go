@@ -3356,6 +3356,42 @@ func (e VoiceRecordingReportState) Valid() bool {
 	}
 }
 
+// Defines values for WorkItemDeliverableKind.
+const (
+	WorkItemDeliverableKindArtifact WorkItemDeliverableKind = "artifact"
+	WorkItemDeliverableKindCommit   WorkItemDeliverableKind = "commit"
+	WorkItemDeliverableKindDocument WorkItemDeliverableKind = "document"
+	WorkItemDeliverableKindFile     WorkItemDeliverableKind = "file"
+	WorkItemDeliverableKindOther    WorkItemDeliverableKind = "other"
+	WorkItemDeliverableKindPr       WorkItemDeliverableKind = "pr"
+	WorkItemDeliverableKindReport   WorkItemDeliverableKind = "report"
+	WorkItemDeliverableKindUrl      WorkItemDeliverableKind = "url"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemDeliverableKind enum.
+func (e WorkItemDeliverableKind) Valid() bool {
+	switch e {
+	case WorkItemDeliverableKindArtifact:
+		return true
+	case WorkItemDeliverableKindCommit:
+		return true
+	case WorkItemDeliverableKindDocument:
+		return true
+	case WorkItemDeliverableKindFile:
+		return true
+	case WorkItemDeliverableKindOther:
+		return true
+	case WorkItemDeliverableKindPr:
+		return true
+	case WorkItemDeliverableKindReport:
+		return true
+	case WorkItemDeliverableKindUrl:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemExternalLinkKind.
 const (
 	HerdrTerminal WorkItemExternalLinkKind = "herdr_terminal"
@@ -4322,14 +4358,16 @@ type AgentType string
 // AgentWorkItem defines model for AgentWorkItem.
 type AgentWorkItem struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ArchivedAt *Timestamp                `json:"archived_at,omitempty"`
-	Assignees  []AgentWorkItemAssignment `json:"assignees"`
+	ArchivedAt     *Timestamp                `json:"archived_at,omitempty"`
+	Assignees      []AgentWorkItemAssignment `json:"assignees"`
+	ChildWorkItems *[]WorkItemHierarchyRef   `json:"child_work_items,omitempty"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
 
 	// CreatedBy Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally.
 	CreatedBy            AgentActorRef              `json:"created_by"`
+	Deliverables         *[]WorkItemDeliverable     `json:"deliverables,omitempty"`
 	Description          string                     `json:"description"`
 	ExplicitAccessGrants []AgentWorkItemAccessGrant `json:"explicit_access_grants"`
 	ExternalLinks        *[]WorkItemExternalLink    `json:"external_links,omitempty"`
@@ -4343,7 +4381,11 @@ type AgentWorkItem struct {
 	OriginMessageId *Id `json:"origin_message_id,omitempty"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OriginRoomId     *Id                 `json:"origin_room_id,omitempty"`
+	OriginRoomId   *Id                   `json:"origin_room_id,omitempty"`
+	ParentWorkItem *WorkItemHierarchyRef `json:"parent_work_item,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id                 `json:"parent_work_item_id,omitempty"`
 	Priority         WorkItemPriority    `json:"priority"`
 	ReferencedActors []AgentActorRef     `json:"referenced_actors"`
 	Resolution       *WorkItemResolution `json:"resolution,omitempty"`
@@ -4360,7 +4402,10 @@ type AgentWorkItem struct {
 	UpdatedBy  AgentActorRef `json:"updated_by"`
 	Version    int64         `json:"version"`
 	WaitReason *string       `json:"wait_reason,omitempty"`
-	WakeSource *string       `json:"wake_source,omitempty"`
+
+	// WaitingWatchdogNotifiedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	WaitingWatchdogNotifiedAt *Timestamp `json:"waiting_watchdog_notified_at,omitempty"`
+	WakeSource                *string    `json:"wake_source,omitempty"`
 
 	// WorkRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	WorkRoomId *Id `json:"work_room_id,omitempty"`
@@ -4424,12 +4469,16 @@ type AgentWorkItemCommentPage struct {
 type AgentWorkItemCreateRequest struct {
 	// AssigneeActorIds Initial assignees. When present, origin_room_id is required and every assignee must be a current member of that Origin Room in the rebound Agent's Tenant.
 	AssigneeActorIds *[]Id                   `json:"assignee_actor_ids,omitempty"`
+	Deliverables     *[]WorkItemDeliverable  `json:"deliverables,omitempty"`
 	Description      *string                 `json:"description,omitempty"`
 	ExternalLinks    *[]WorkItemExternalLink `json:"external_links,omitempty"`
 	Kind             WorkItemKind            `json:"kind"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OriginRoomId       *Id               `json:"origin_room_id,omitempty"`
+	OriginRoomId *Id `json:"origin_room_id,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId   *Id               `json:"parent_work_item_id,omitempty"`
 	Priority           *WorkItemPriority `json:"priority,omitempty"`
 	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
 	Title              string            `json:"title"`
@@ -7100,6 +7149,21 @@ type WorkItemCommentUpdateRequest struct {
 	Segments        []WorkItemCommentSegment `json:"segments"`
 }
 
+// WorkItemDeliverable defines model for WorkItemDeliverable.
+type WorkItemDeliverable struct {
+	Kind  WorkItemDeliverableKind `json:"kind"`
+	Label string                  `json:"label"`
+
+	// Ref Optional URL, file path, commit SHA, or structured reference for the deliverable.
+	Ref *string `json:"ref,omitempty"`
+
+	// Summary Optional concise summary of what this deliverable provides.
+	Summary *string `json:"summary,omitempty"`
+}
+
+// WorkItemDeliverableKind defines model for WorkItemDeliverableKind.
+type WorkItemDeliverableKind string
+
 // WorkItemExternalLink defines model for WorkItemExternalLink.
 type WorkItemExternalLink struct {
 	Kind  WorkItemExternalLinkKind `json:"kind"`
@@ -7121,6 +7185,16 @@ type WorkItemExternalLink struct {
 // WorkItemExternalLinkKind defines model for WorkItemExternalLinkKind.
 type WorkItemExternalLinkKind string
 
+// WorkItemHierarchyRef defines model for WorkItemHierarchyRef.
+type WorkItemHierarchyRef struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id                  `json:"id"`
+	Number     int64               `json:"number"`
+	Resolution *WorkItemResolution `json:"resolution,omitempty"`
+	State      WorkItemState       `json:"state"`
+	Title      string              `json:"title"`
+}
+
 // WorkItemKind defines model for WorkItemKind.
 type WorkItemKind string
 
@@ -7135,9 +7209,15 @@ type WorkItemState string
 
 // WorkItemTransitionRequest defines model for WorkItemTransitionRequest.
 type WorkItemTransitionRequest struct {
-	ExpectedVersion int64               `json:"expected_version"`
-	Resolution      *WorkItemResolution `json:"resolution,omitempty"`
-	State           WorkItemState       `json:"state"`
+	ExpectedVersion int64 `json:"expected_version"`
+
+	// Force When true while transitioning to resolved, overrides the Close Guard blocking on open decisions, unresolved children, or active task execution. Requires non-empty force_reason.
+	Force *bool `json:"force,omitempty"`
+
+	// ForceReason Required audit reason when force is true; recorded on the Work Item transition activity and comment history.
+	ForceReason *string             `json:"force_reason,omitempty"`
+	Resolution  *WorkItemResolution `json:"resolution,omitempty"`
+	State       WorkItemState       `json:"state"`
 
 	// WaitReason Accepted only when entering waiting; leaving waiting clears it.
 	WaitReason *string `json:"wait_reason,omitempty"`

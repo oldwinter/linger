@@ -40,6 +40,60 @@ components:
           minLength: 1
           maxLength: 300
           description: Optional single-line status summary.
+    WorkItemDeliverableKind:
+      type: string
+      enum: [pr, commit, document, report, url, artifact, file, other]
+      x-enum-varnames:
+        [
+          WorkItemDeliverableKindPr,
+          WorkItemDeliverableKindCommit,
+          WorkItemDeliverableKindDocument,
+          WorkItemDeliverableKindReport,
+          WorkItemDeliverableKindUrl,
+          WorkItemDeliverableKindArtifact,
+          WorkItemDeliverableKindFile,
+          WorkItemDeliverableKindOther,
+        ]
+    WorkItemDeliverable:
+      type: object
+      additionalProperties: false
+      required: [kind, label]
+      properties:
+        kind:
+          $ref: "#/components/schemas/WorkItemDeliverableKind"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 200
+        ref:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Optional URL, file path, commit SHA, or structured reference for the deliverable.
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Optional concise summary of what this deliverable provides.
+    WorkItemHierarchyRef:
+      type: object
+      additionalProperties: false
+      required: [id, number, title, state]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        number:
+          type: integer
+          format: int64
+          minimum: 1
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        state:
+          $ref: "#/components/schemas/WorkItemState"
+        resolution:
+          $ref: "#/components/schemas/WorkItemResolution"
     WorkItemResolution:
       type: string
       enum: [completed, failed, not_planned, duplicate]
@@ -180,6 +234,27 @@ components:
           items:
             $ref: "#/components/schemas/WorkItemExternalLink"
           description: Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item.
+        parent_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant parent Work Item ID when this Work Item is a sub-item.
+        parent_work_item:
+          $ref: "#/components/schemas/WorkItemHierarchyRef"
+          description: Summary of the parent Work Item when parent_work_item_id is set.
+        child_work_items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/WorkItemHierarchyRef"
+          description: Active non-archived child Work Items parented to this Work Item.
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/WorkItemDeliverable"
+          description: Structured deliverables produced by or attached to this Work Item.
+        waiting_watchdog_notified_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item.
         resolution:
           $ref: "#/components/schemas/WorkItemResolution"
           description: Present only while state is resolved.
@@ -284,11 +359,19 @@ components:
         goal_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Optional Personal Goal ID owned by the creator to link this Work Item to.
+        parent_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant parent Work Item ID to nest this Work Item under.
         external_links:
           type: array
           maxItems: 20
           items:
             $ref: "#/components/schemas/WorkItemExternalLink"
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/WorkItemDeliverable"
     AgentWorkItemCreateRequest:
       type: object
       additionalProperties: false
@@ -326,11 +409,19 @@ components:
             $ref: "./common.yaml#/components/schemas/Id"
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        parent_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional same-Tenant parent Work Item ID to nest this Work Item under.
         external_links:
           type: array
           maxItems: 20
           items:
             $ref: "#/components/schemas/WorkItemExternalLink"
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/WorkItemDeliverable"
     WorkItemUpdateRequest:
       type: object
       additionalProperties: false
@@ -382,6 +473,18 @@ components:
         clear_goal:
           type: boolean
           description: When true, removes any linked Personal Goal from this Work Item.
+        parent_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Links this Work Item under a same-Tenant parent Work Item (cycles are rejected).
+        clear_parent:
+          type: boolean
+          description: When true, detaches this Work Item from its parent Work Item.
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "#/components/schemas/WorkItemDeliverable"
+          description: Replaces the Work Item's structured deliverables list.
     WorkItemTransitionRequest:
       type: object
       additionalProperties: false
@@ -406,6 +509,19 @@ components:
         resolution:
           $ref: "#/components/schemas/WorkItemResolution"
           description: Accepted only when entering resolved; reopening clears it.
+        force:
+          type: boolean
+          description: >-
+            When true while transitioning to resolved, overrides the Close Guard
+            blocking on open decisions, unresolved children, or active task
+            execution. Requires non-empty force_reason.
+        force_reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: >-
+            Required audit reason when force is true; recorded on the Work Item
+            transition activity and comment history.
     WorkItemVersionRequest:
       type: object
       additionalProperties: false
@@ -560,6 +676,7 @@ components:
         - execution_control_requested
         - task_recovery_decision
         - mandate_recorded
+        - waiting_watchdog_notified
     WorkItemActivity:
       type: object
       additionalProperties: false
