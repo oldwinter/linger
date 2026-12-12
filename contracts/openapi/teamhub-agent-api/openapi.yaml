@@ -61,6 +61,8 @@ paths:
     $ref: "../paths/agent-personal-profile.yaml#/accountProfileQuery"
   /api/agent/v1/account-profile/updates:
     $ref: "../paths/agent-personal-profile.yaml#/accountProfileUpdates"
+  /api/agent/v1/personal-pulse/goals/query:
+    $ref: "../paths/agent-personal-pulse.yaml#/personalGoalsQuery"
   /api/agent/v1/tracking-items/list:
     $ref: "../paths/tracking-items.yaml#/list"
   /api/agent/v1/tracking-items/add:

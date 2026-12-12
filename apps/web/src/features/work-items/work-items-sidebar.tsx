@@ -4,6 +4,7 @@ import {
   CheckListIcon,
   Clock01Icon,
   FilterHorizontalIcon,
+  Flag01Icon,
   Message01Icon,
   SidebarLeft01Icon,
   Tick02Icon,
@@ -45,6 +46,11 @@ import type { WorkItemDashboardScope } from "./work-item-view-mode";
 import { workItemsViewMessages as vm } from "./work-items-view.messages";
 import { workItemsMessages as m } from "./work-items.messages";
 
+export interface WorkItemGoalOption {
+  id: string;
+  label: string;
+}
+
 export interface WorkItemsSidebarProps {
   activeCount: number;
   allCount: number;
@@ -52,6 +58,7 @@ export interface WorkItemsSidebarProps {
   currentActorId?: string;
   effectiveScope: WorkItemDashboardScope;
   filters: WorkItemDashboardFilters;
+  goalOptions?: readonly WorkItemGoalOption[];
   items: readonly TeamHubWorkItem[];
   mobileOpen?: boolean;
   onCollapse: () => void;
@@ -98,6 +105,7 @@ export function WorkItemsSidebar({
   currentActorId,
   effectiveScope,
   filters,
+  goalOptions = [],
   items,
   mobileOpen = false,
   onCollapse,
@@ -120,6 +128,7 @@ export function WorkItemsSidebar({
       resolved: 0,
     };
     const byRoom = new Map<string, number>();
+    const byGoal = new Map<string, number>();
     let mine = 0;
     let unassigned = 0;
     let waitingApproval = 0;
@@ -131,6 +140,9 @@ export function WorkItemsSidebar({
       byState[item.state] = (byState[item.state] ?? 0) + 1;
       const roomKey = item.origin_room_id || NO_SOURCE_ROOM_FILTER;
       byRoom.set(roomKey, (byRoom.get(roomKey) ?? 0) + 1);
+      if (item.goal_id) {
+        byGoal.set(item.goal_id, (byGoal.get(item.goal_id) ?? 0) + 1);
+      }
       const assignees = Array.isArray(item.assignees) ? item.assignees : [];
       if (assignees.length === 0) {
         unassigned += 1;
@@ -148,6 +160,7 @@ export function WorkItemsSidebar({
     }
 
     return {
+      byGoal,
       byRoom,
       byState,
       failed,
@@ -429,6 +442,70 @@ export function WorkItemsSidebar({
               );
             })}
           </section>
+
+          {goalOptions.length > 0 ? (
+            <section
+              aria-label={t(vm.sidebarGoalsSection)}
+              className="space-y-0.5"
+            >
+              <h2 className="px-2 pb-1.5 text-xs font-medium text-app-muted">
+                {t(vm.sidebarGoalsHeading)}
+              </h2>
+              <button
+                aria-pressed={!filters.goal}
+                className={rowButtonClass(!filters.goal)}
+                onClick={() => {
+                  onUpdateFilters({ ...filters, goal: "" });
+                  onMobileClose?.();
+                }}
+                type="button"
+              >
+                <Icon
+                  className={
+                    !filters.goal ? "shrink-0" : "shrink-0 text-app-muted"
+                  }
+                  icon={Flag01Icon}
+                  size={WORKSPACE_HEADING_ICON_SIZE}
+                />
+                <span className="min-w-0 flex-1 truncate">{t(m.allGoals)}</span>
+              </button>
+              {goalOptions.map((option) => {
+                const selected = filters.goal === option.id;
+                const count = counts.byGoal.get(option.id) ?? 0;
+                return (
+                  <button
+                    aria-pressed={selected}
+                    className={rowButtonClass(selected)}
+                    key={option.id}
+                    onClick={() => {
+                      onUpdateFilters({
+                        ...filters,
+                        goal: selected ? "" : option.id,
+                      });
+                      onMobileClose?.();
+                    }}
+                    type="button"
+                  >
+                    <Icon
+                      className={
+                        selected ? "shrink-0" : "shrink-0 text-app-muted"
+                      }
+                      icon={Flag01Icon}
+                      size={WORKSPACE_HEADING_ICON_SIZE}
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      {option.label}
+                    </span>
+                    {count > 0 ? (
+                      <span className="shrink-0 text-xs tabular-nums text-app-muted">
+                        {count}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </section>
+          ) : null}
 
           {roomOptions.length > 0 ? (
             <section

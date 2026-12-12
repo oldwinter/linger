@@ -55,6 +55,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/personal-profile/query", nil, a.getAgentPersonalProfile),
 		route(http.MethodPost, "/api/agent/v1/personal-profile/builds", nil, a.startAgentPersonalProfileBuild),
 		route(http.MethodPost, "/api/agent/v1/personal-profile/revisions", nil, a.writeAgentPersonalProfile),
+		route(http.MethodPost, "/api/agent/v1/personal-pulse/goals/query", nil, a.queryAgentPersonalGoals),
 		route(http.MethodPost, "/api/agent/v1/presentation-sequences", nil, a.sendAgentPresentationSequence),
 		route(http.MethodPost, "/api/agent/v1/room-handoffs", nil, a.handOffAgentRoomWork),
 		route(http.MethodPost, "/api/agent/v1/room-members/add", nil, a.addAgentRoomMember),

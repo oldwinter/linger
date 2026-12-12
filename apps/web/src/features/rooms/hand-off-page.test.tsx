@@ -47,11 +47,12 @@ it("hands a named job to someone else in the room", async () => {
   fireEvent.click(agent);
 
   expect(
-    await screen.findByText("Lev8 GTM has it. It waits on the dashboard."),
+    await screen.findByText("Lev8 GTM has it. It waits in Tasks."),
   ).toBeVisible();
-  expect(
-    screen.getByRole("link", { name: "See it on the dashboard" }),
-  ).toHaveAttribute("href", "/t/tenant-northstar/dashboard/work-item-handed");
+  expect(screen.getByRole("link", { name: "See it in Tasks" })).toHaveAttribute(
+    "href",
+    "/t/tenant-northstar/dashboard/work-item-handed",
+  );
   expect(posts).toEqual([
     {
       body: {

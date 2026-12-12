@@ -6,7 +6,7 @@ import { defineMessages } from "@/i18n/messages";
  * as TeamHub wrote it.
  */
 export const workItemsMessages = defineMessages("workItems", {
-  dashboard: "Dashboard",
+  dashboard: "Tasks",
   itemCount: { one: "{count} item", other: "{count} items" },
   // {shown} of {count} Work Items match the Room filter.
   filteredCount: "{shown} of {count} items",
@@ -28,21 +28,24 @@ export const workItemsMessages = defineMessages("workItems", {
   // The kind and number of a Work Item, such as "Task #17".
   issueNumber: "Issue #{number}",
   taskNumber: "Task #{number}",
-  // The Room filter.
+  // The Room & Goal filters.
   room: "Room",
   allRooms: "All rooms",
   noSourceRoom: "No source room",
   // {id} is the id of a Room the Human cannot see.
   unknownRoom: "Unknown room ({id})",
+  goal: "Goal",
+  allGoals: "All goals",
+  openGoal: "Open Goal",
+  clearGoalFilter: "Clear goal filter",
   // The page when the Work Items cannot be loaded.
-  dashboardError: "Dashboard error",
+  dashboardError: "Tasks error",
   accessDenied: "Access denied",
-  dashboardUnavailable: "Dashboard unavailable",
+  dashboardUnavailable: "Tasks unavailable",
   loadFailed: "TeamHub could not load Work Items.",
   tryingAgain: "Trying again…",
   workItemUnavailable: "Work Item is unavailable in this Tenant.",
-  dashboardTenantMismatch:
-    "Work Item Dashboard does not match the active Tenant.",
+  dashboardTenantMismatch: "Tasks view does not match the active Tenant.",
   agentListTenantMismatch:
     "Agent Work Item list does not match the active Tenant.",
   // The detail drawer and comments.
@@ -84,6 +87,7 @@ export const workItemsMessages = defineMessages("workItems", {
   filterByTitle: "Filter by title",
   clearTitleFilter: "Clear title filter",
   filterRoomSummary: "Room {name}",
+  filterGoalSummary: "Goal {name}",
   filterStateSummary: "Status {label}",
   filterPrioritySummary: "Priority {label}",
   filterAssignmentSummary: "Assignment {label}",
@@ -167,10 +171,10 @@ export const workItemsMessages = defineMessages("workItems", {
     "Two Work Items from the board, read together. Nothing here changes them.",
   chooseTwoItems: "Choose two different Work Items on the board.",
   backToBoard: "Back to the board",
-  backToDashboard: "Back to the Dashboard",
+  backToDashboard: "Back to Tasks",
   loadingWorkItem: "Loading this Work Item.",
   workItemLoadFailed: "This Work Item could not be loaded.",
-  workItemNotOnDashboard: "This Work Item is not on the Dashboard.",
+  workItemNotOnDashboard: "This Work Item is not in Tasks.",
   noDescriptionYet: "No description yet.",
   retrying: "Retrying…",
   whatHappened: "What happened",

@@ -126,22 +126,22 @@ describe("Shell navigation enhancements (P0, P1, P2)", () => {
     expect(router.state.location.search).toBe("?view=board");
     expect(within(topbar).getByTestId("nav-history-back")).toBeEnabled();
     const dashboardSidebar = await screen.findByRole("complementary", {
-      name: "Dashboard sidebar",
+      name: "Tasks sidebar",
     });
     expect(
       within(dashboardSidebar).queryByRole("button", {
-        name: "Hide Dashboard sidebar",
+        name: "Hide Tasks sidebar",
       }),
     ).toBeNull();
     const unifiedToggle = within(topbar).getByTestId(
       "secondary-sidebar-toggle",
     );
-    expect(unifiedToggle).toHaveAccessibleName("Hide Dashboard sidebar");
+    expect(unifiedToggle).toHaveAccessibleName("Hide Tasks sidebar");
     fireEvent.click(unifiedToggle);
     expect(
-      screen.queryByRole("complementary", { name: "Dashboard sidebar" }),
+      screen.queryByRole("complementary", { name: "Tasks sidebar" }),
     ).toBeNull();
-    expect(unifiedToggle).toHaveAccessibleName("Show Dashboard sidebar");
+    expect(unifiedToggle).toHaveAccessibleName("Show Tasks sidebar");
 
     // Navigate to Library and confirm unified toggle owns Library sidebar.
     await act(async () => {

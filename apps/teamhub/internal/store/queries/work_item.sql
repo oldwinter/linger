@@ -15,9 +15,9 @@ RETURNING work_item_last_number;
 -- name: CreateWorkItem :one
 INSERT INTO work_items(
     id, tenant_id, number, kind, title, description, priority, state,
-    resolution, version, created_by_actor_id, updated_by_actor_id, external_links
+    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, sqlc.arg(external_links)::jsonb)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, sqlc.arg(external_links)::jsonb, sqlc.narg(goal_id)::text)
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -27,7 +27,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
 
 -- name: GetWorkItemForHuman :one
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
@@ -40,7 +40,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.id=sqlc.arg(id)::text
   AND EXISTS (
@@ -61,7 +61,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.id=sqlc.arg(id)::text
   AND EXISTS (
@@ -83,7 +83,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.tenant_id=sqlc.arg(tenant_id)::text
   AND EXISTS (
@@ -146,6 +146,7 @@ WHERE wi.tenant_id=sqlc.arg(tenant_id)::text
             AND link.room_id=sqlc.arg(work_room_id)::text
       )
   )
+  AND (sqlc.arg(goal_id_filter)::text = '' OR wi.goal_id=sqlc.arg(goal_id_filter)::text)
   AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
   AND (
       NOT sqlc.arg(has_cursor)::boolean OR
@@ -163,6 +164,7 @@ SET title=sqlc.arg(title),
     wake_source=sqlc.narg(wake_source),
     snoozed_until=sqlc.narg(snoozed_until),
     external_links=sqlc.arg(external_links)::jsonb,
+    goal_id=sqlc.narg(goal_id)::text,
     updated_by_actor_id=sqlc.arg(updated_by_actor_id),
     version=version+1,
     updated_at=now()
@@ -176,7 +178,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
 
 -- name: TransitionWorkItem :one
 UPDATE work_items
@@ -198,7 +200,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
 
 -- name: SetWorkItemArchived :one
 UPDATE work_items
@@ -216,7 +218,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint;
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id;
 
 -- name: UpdateDelegatedTaskStateAndLinks :one
 UPDATE work_items
@@ -338,7 +340,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
   AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)

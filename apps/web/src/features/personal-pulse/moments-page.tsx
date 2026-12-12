@@ -2,6 +2,7 @@ import {
   AiBrain01Icon,
   AlertCircleIcon,
   ArrowDown01Icon,
+  ArrowLeft01Icon,
   ArrowRight01Icon,
   ArrowUp01Icon,
   BellIcon,
@@ -15,6 +16,7 @@ import {
   RefreshIcon,
   ShieldCheckIcon,
   Sun03Icon,
+  Tick02Icon,
   Ticket02Icon,
 } from "@hugeicons/core-free-icons";
 import { useMemo, useState } from "react";
@@ -37,6 +39,7 @@ import {
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import { dayKey } from "@/lib/date-format";
 
 import { EditionAudioStrip } from "./edition-audio-strip";
 import {
@@ -48,6 +51,7 @@ import {
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
+  useMarkMomentsSeen,
   useMomentsEdition,
   useRecordMomentFeedback,
   type MomentsCategoryFilter,
@@ -55,6 +59,15 @@ import {
   type PersonalMomentItem,
   type PersonalMomentsEditionSlot,
 } from "./queries";
+
+function shiftDayKey(rawDay: string, deltaDays: number): string {
+  const parts = rawDay.split("-").map(Number);
+  const year = parts[0] ?? new Date().getFullYear();
+  const month = (parts[1] ?? 1) - 1;
+  const day = parts[2] ?? 1;
+  const d = new Date(year, month, day + deltaDays);
+  return dayKey(d);
+}
 
 const FOCUS_ACCENT_BARS = [
   "bg-lake-500",
@@ -78,7 +91,10 @@ function editionLabel(slot: PersonalMomentsEditionSlot | undefined) {
 }
 
 interface MomentFeedbackNotice {
+  readonly action?: PersonalMomentFeedbackAction;
+  readonly canPromoteRule?: boolean;
   readonly isError: boolean;
+  readonly subjectTitle?: string;
   readonly text: string;
 }
 
@@ -90,9 +106,12 @@ function proofBadgeTone(status: string): PillTone {
     case "active":
     case "on_track":
       return "success";
+    case "failed":
+      return "danger";
     case "drifting":
     case "waiting":
     case "waiting_on_you":
+    case "waiting_for_approval":
     case "shadow":
       return "warning";
     case "in_progress":
@@ -142,6 +161,10 @@ function localizeFocusStatus(
       return t(m.focusStatusOpen);
     case "in_progress":
       return t(m.focusStatusInProgress);
+    case "failed":
+      return t(m.focusStatusFailed);
+    case "waiting_for_approval":
+      return t(m.focusStatusWaitingApproval);
     case "fresh_spark":
       return t(m.focusStatusFreshSpark);
     default:
@@ -181,25 +204,39 @@ function localizeEditionHeadline(
 function localizeEditionNarration(
   edition: NonNullable<ReturnType<typeof useMomentsEdition>["data"]>,
   localSlot: PersonalMomentsEditionSlot,
+  pendingNeedsYouCount: number,
   t: ReturnType<typeof useTranslation>["t"],
 ): string {
-  const base = t(m.narrationSummary, {
-    contracts: edition.metrics.locked_contracts,
-    edition: t(editionLabel(localSlot)),
-    goals: edition.metrics.active_goals,
-    rules: edition.metrics.active_proactive_rules,
-    sparks: edition.metrics.fresh_ideas,
-  });
+  const parts = [
+    t(m.narrationSummary, {
+      contracts: edition.metrics.locked_contracts,
+      edition: t(editionLabel(localSlot)),
+      goals: edition.metrics.active_goals,
+      rules: edition.metrics.active_proactive_rules,
+      sparks: edition.metrics.fresh_ideas,
+    }),
+  ];
+  if (pendingNeedsYouCount > 0) {
+    parts.push(t(m.narrationNeedsYou, { count: pendingNeedsYouCount }));
+  }
   const top = edition.focus_priorities[0];
-  return top
-    ? `${base} ${t(m.narrationFocusLead, { title: top.title })}`
-    : base;
+  if (top) {
+    parts.push(t(m.narrationFocusLead, { title: top.title }));
+  }
+  const latest = edition.moments[0];
+  if (latest) {
+    parts.push(t(m.narrationLatestMoment, { title: latest.title }));
+  }
+  return parts.join(" ");
 }
 
 export function MomentsPage() {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
+  const todayStr = dayKey(new Date());
+  const [selectedDay, setSelectedDay] = useState<string>(todayStr);
+  const [includeHidden, setIncludeHidden] = useState(false);
   const [category, setCategory] = useState<MomentsCategoryFilter>("all");
   const [expandedProofKeys, setExpandedProofKeys] = useState<
     ReadonlySet<string>
@@ -207,11 +244,20 @@ export function MomentsPage() {
   const [feedbackNotices, setFeedbackNotices] = useState<
     Readonly<Record<string, MomentFeedbackNotice>>
   >({});
+  const [promotingRuleKey, setPromotingRuleKey] = useState<string | null>(null);
+  const [promoteRuleDraft, setPromoteRuleDraft] = useState("");
   const [pendingFeedbackKeys, setPendingFeedbackKeys] = useState<
     ReadonlySet<string>
   >(() => new Set());
 
-  const editionQuery = useMomentsEdition(tenantId, category);
+  const isViewingToday = selectedDay >= todayStr;
+  const editionQuery = useMomentsEdition(
+    tenantId,
+    category,
+    selectedDay,
+    includeHidden,
+  );
+  const markMomentsSeen = useMarkMomentsSeen(tenantId);
   const recordFeedback = useRecordMomentFeedback(tenantId);
   const needsYou = useNeedsYouInbox(tenantId, Boolean(tenantId));
   const pendingNeedsYouCount = useMemo(
@@ -242,6 +288,7 @@ export function MomentsPage() {
   async function handleFeedback(
     item: PersonalMomentItem,
     action: PersonalMomentFeedbackAction,
+    options?: { promoteToRule?: boolean; ruleText?: string },
   ) {
     setPendingFeedbackKeys((current) => {
       const next = new Set(current);
@@ -252,18 +299,41 @@ export function MomentsPage() {
       const res = await recordFeedback.mutateAsync({
         action,
         momentKey: item.key,
+        momentKind: item.kind,
+        promoteToRule: options?.promoteToRule,
+        ruleText: options?.ruleText,
         subjectTitle: item.title,
       });
       let confirmation = t(m.feedbackSavedAck);
+      let canPromoteRule = false;
       if (res.applied_rule_text) {
         confirmation = t(m.feedbackSavedRule, { rule: res.applied_rule_text });
       } else if (res.saved_to_pocket_note) {
         confirmation = t(m.feedbackSavedNote);
+      } else if (action === "follow_up_later") {
+        confirmation = t(m.feedbackSnoozed, { hours: 8 });
+        canPromoteRule = true;
+      } else if (action === "stay_silent") {
+        confirmation = t(m.feedbackMuted);
+        canPromoteRule = true;
+      } else if (action === "tell_sooner" && res.recorded_clue) {
+        confirmation = t(m.feedbackClueLogged);
+        canPromoteRule = true;
       }
       setFeedbackNotices((current) => ({
         ...current,
-        [item.key]: { isError: false, text: confirmation },
+        [item.key]: {
+          action,
+          canPromoteRule,
+          isError: false,
+          subjectTitle: item.title,
+          text: confirmation,
+        },
       }));
+      if (options?.promoteToRule) {
+        setPromotingRuleKey(null);
+        setPromoteRuleDraft("");
+      }
     } catch {
       setFeedbackNotices((current) => ({
         ...current,
@@ -307,28 +377,87 @@ export function MomentsPage() {
                   </span>
                   <span>
                     {formatEditorialDate(
-                      edition.generated_at,
+                      isViewingToday ? edition.generated_at : undefined,
                       edition.reference_day,
                       locale,
                     )}
                   </span>
                 </>
               ) : null}
+              {edition && (edition.new_count ?? 0) > 0 ? (
+                <StatusPill tone="info">
+                  {t(m.editionNewCount, { count: edition.new_count ?? 0 })}
+                </StatusPill>
+              ) : null}
             </div>
 
-            <Button
-              className="rounded-lg"
-              loading={editionQuery.isFetching}
-              onClick={() => void editionQuery.refetch()}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {editionQuery.isFetching ? null : (
-                <Icon icon={RefreshIcon} size={13} />
-              )}
-              {t(m.refresh)}
-            </Button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-lg border border-border bg-card p-0.5">
+                <button
+                  aria-label={t(m.editionPreviousDay)}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() =>
+                    setSelectedDay((current) => shiftDayKey(current, -1))
+                  }
+                  type="button"
+                >
+                  <Icon icon={ArrowLeft01Icon} size={13} />
+                </button>
+                {!isViewingToday ? (
+                  <button
+                    className="rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => setSelectedDay(todayStr)}
+                    type="button"
+                  >
+                    {t(m.editionToday)}
+                  </button>
+                ) : null}
+                <button
+                  aria-label={t(m.editionNextDay)}
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                  disabled={isViewingToday}
+                  onClick={() =>
+                    setSelectedDay((current) => {
+                      const next = shiftDayKey(current, 1);
+                      return next > todayStr ? todayStr : next;
+                    })
+                  }
+                  type="button"
+                >
+                  <Icon icon={ArrowRight01Icon} size={13} />
+                </button>
+              </div>
+
+              {edition && (edition.new_count ?? 0) > 0 && isViewingToday ? (
+                <Button
+                  className="rounded-lg"
+                  loading={markMomentsSeen.isPending}
+                  onClick={() => void markMomentsSeen.mutateAsync()}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  {markMomentsSeen.isPending ? null : (
+                    <Icon icon={Tick02Icon} size={13} />
+                  )}
+                  {t(m.markEditionRead)}
+                </Button>
+              ) : null}
+
+              <Button
+                className="rounded-lg"
+                loading={editionQuery.isFetching}
+                onClick={() => void editionQuery.refetch()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {editionQuery.isFetching ? null : (
+                  <Icon icon={RefreshIcon} size={13} />
+                )}
+                {t(m.refresh)}
+              </Button>
+            </div>
           </div>
 
           <div className="flex flex-col gap-5">
@@ -355,6 +484,7 @@ export function MomentsPage() {
                 narration={localizeEditionNarration(
                   edition,
                   localEditionSlot,
+                  pendingNeedsYouCount,
                   t,
                 )}
                 tenantId={tenantId}
@@ -514,9 +644,24 @@ export function MomentsPage() {
         <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_310px]">
           <section className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-sm font-medium text-foreground">
-                {t(m.streamTitle)}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-sm font-medium text-foreground">
+                  {t(m.streamTitle)}
+                </h2>
+                {edition && (edition.hidden_count ?? 0) > 0 ? (
+                  <button
+                    className="rounded-md border border-border bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-border-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    data-voice-close={includeHidden || undefined}
+                    onClick={() => setIncludeHidden((v) => !v)}
+                    type="button"
+                  >
+                    {t(
+                      includeHidden ? m.hideHiddenMoments : m.showHiddenMoments,
+                      { count: edition.hidden_count ?? 0 },
+                    )}
+                  </button>
+                ) : null}
+              </div>
               <SegmentedTabs
                 className="flex-wrap"
                 items={filterTabs}
@@ -567,19 +712,57 @@ export function MomentsPage() {
                           >
                             {localizeSourceLabel(item.source_label, t)}
                           </StatusPill>
+                          {item.is_new ? (
+                            <span className="rounded bg-lake-500/12 px-1.5 py-0.5 text-[10px] font-medium text-foreground">
+                              {t(m.editionNewBadge)}
+                            </span>
+                          ) : null}
+                          {item.kind === "checkpoint_ready" ? (
+                            <StatusPill tone="warning">
+                              {t(m.momentReadyToVerifyBadge)}
+                            </StatusPill>
+                          ) : null}
+                          {item.kind === "work_failed" ? (
+                            <StatusPill tone="danger">
+                              {t(m.momentFailedBadge)}
+                            </StatusPill>
+                          ) : null}
+                          {item.muted ? (
+                            <StatusPill tone="neutral">
+                              {t(m.momentMutedBadge)}
+                            </StatusPill>
+                          ) : item.snoozed_until ? (
+                            <StatusPill tone="neutral">
+                              {t(m.momentSnoozedBadge)}
+                            </StatusPill>
+                          ) : null}
                           <span className="text-xs text-muted-foreground">
                             {formatMomentTime(item.timestamp, locale)}
                           </span>
                         </div>
-                        {item.route_path ? (
-                          <Link
-                            className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                            to={item.route_path}
-                          >
-                            {t(m.open)}
-                            <Icon icon={ArrowRight01Icon} size={12} />
-                          </Link>
-                        ) : null}
+                        <div className="flex items-center gap-2">
+                          {item.goal_id &&
+                          item.kind !== "goal_checkpoint" &&
+                          item.kind !== "goal_drift" &&
+                          item.kind !== "checkpoint_ready" ? (
+                            <Link
+                              className="inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted/80"
+                              to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
+                            >
+                              <Icon icon={Flag01Icon} size={11} />
+                              {t(m.navGoals)}
+                            </Link>
+                          ) : null}
+                          {item.route_path ? (
+                            <Link
+                              className="inline-flex items-center gap-1 rounded text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              to={item.route_path}
+                            >
+                              {t(m.open)}
+                              <Icon icon={ArrowRight01Icon} size={12} />
+                            </Link>
+                          ) : null}
+                        </div>
                       </div>
 
                       <h3 className="mt-2.5 text-[15px] font-medium leading-snug text-foreground">
@@ -633,65 +816,146 @@ export function MomentsPage() {
                         </div>
                       ) : null}
 
-                      {/* Inline Preference Tuning Bar (Writes to Real Proactive Rules / Pocket Notes) */}
-                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <FeedbackPill
-                            active={item.feedback_action === "tell_sooner"}
-                            disabled={isFeedbackPending}
-                            icon={BellIcon}
-                            label={t(m.feedbackTellSooner)}
-                            onClick={() =>
-                              void handleFeedback(item, "tell_sooner")
-                            }
-                          />
-                          <FeedbackPill
-                            active={item.feedback_action === "follow_up_later"}
-                            disabled={isFeedbackPending}
-                            icon={Clock01Icon}
-                            label={t(m.feedbackLater)}
-                            onClick={() =>
-                              void handleFeedback(item, "follow_up_later")
-                            }
-                          />
-                          <FeedbackPill
-                            active={item.feedback_action === "stay_silent"}
-                            disabled={isFeedbackPending}
-                            icon={BellOffIcon}
-                            label={t(m.feedbackSilent)}
-                            onClick={() =>
-                              void handleFeedback(item, "stay_silent")
-                            }
-                          />
-                          <FeedbackPill
-                            active={item.feedback_action === "keep_note"}
-                            disabled={isFeedbackPending}
-                            icon={Note01Icon}
-                            label={t(m.feedbackKeepNote)}
-                            onClick={() =>
-                              void handleFeedback(item, "keep_note")
-                            }
-                          />
-                        </div>
-                        {notice ? (
-                          <span
-                            className={`inline-flex items-center gap-1 text-xs ${
-                              notice.isError
-                                ? "text-app-danger"
-                                : "text-muted-foreground"
-                            }`}
-                            role={notice.isError ? "alert" : "status"}
-                          >
-                            <Icon
-                              icon={
-                                notice.isError
-                                  ? AlertCircleIcon
-                                  : CheckmarkCircle02Icon
+                      {/* Inline Preference Tuning Bar (Logs quiet Dreaming Clues + Snooze/Mute; Permanent Rule only on explicit promotion) */}
+                      <div className="mt-3.5 flex flex-col gap-2 border-t border-border/70 pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <FeedbackPill
+                              active={item.feedback_action === "tell_sooner"}
+                              disabled={isFeedbackPending}
+                              icon={BellIcon}
+                              label={t(m.feedbackTellSooner)}
+                              onClick={() =>
+                                void handleFeedback(item, "tell_sooner")
                               }
-                              size={13}
                             />
-                            {notice.text}
-                          </span>
+                            <FeedbackPill
+                              active={
+                                item.feedback_action === "follow_up_later"
+                              }
+                              disabled={isFeedbackPending}
+                              icon={Clock01Icon}
+                              label={t(m.feedbackLater)}
+                              onClick={() =>
+                                void handleFeedback(item, "follow_up_later")
+                              }
+                            />
+                            <FeedbackPill
+                              active={item.feedback_action === "stay_silent"}
+                              disabled={isFeedbackPending}
+                              icon={BellOffIcon}
+                              label={t(m.feedbackSilent)}
+                              onClick={() =>
+                                void handleFeedback(item, "stay_silent")
+                              }
+                            />
+                            <FeedbackPill
+                              active={item.feedback_action === "keep_note"}
+                              disabled={isFeedbackPending}
+                              icon={Note01Icon}
+                              label={t(m.feedbackKeepNote)}
+                              onClick={() =>
+                                void handleFeedback(item, "keep_note")
+                              }
+                            />
+                            <FeedbackPill
+                              active={item.feedback_action === "acknowledge"}
+                              disabled={isFeedbackPending}
+                              icon={Tick02Icon}
+                              label={
+                                item.muted || item.snoozed_until
+                                  ? t(m.momentRestoreButton)
+                                  : t(m.feedbackAcknowledge)
+                              }
+                              onClick={() =>
+                                void handleFeedback(item, "acknowledge")
+                              }
+                            />
+                          </div>
+                          {notice ? (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`inline-flex items-center gap-1 text-xs ${
+                                  notice.isError
+                                    ? "text-app-danger"
+                                    : "text-muted-foreground"
+                                }`}
+                                role={notice.isError ? "alert" : "status"}
+                              >
+                                <Icon
+                                  icon={
+                                    notice.isError
+                                      ? AlertCircleIcon
+                                      : CheckmarkCircle02Icon
+                                  }
+                                  size={13}
+                                />
+                                {notice.text}
+                              </span>
+                              {notice.canPromoteRule &&
+                              promotingRuleKey !== item.key ? (
+                                <button
+                                  className="rounded px-1.5 py-0.5 text-[11px] font-medium text-foreground underline underline-offset-2 hover:bg-muted"
+                                  onClick={() => {
+                                    setPromotingRuleKey(item.key);
+                                    const suffix =
+                                      notice.action === "tell_sooner"
+                                        ? "Tell now"
+                                        : notice.action === "stay_silent"
+                                          ? "Stay silent"
+                                          : "Follow up later";
+                                    setPromoteRuleDraft(
+                                      `${item.source_label}: ${suffix}`,
+                                    );
+                                  }}
+                                  type="button"
+                                >
+                                  {t(m.feedbackPromoteRule)}
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        {promotingRuleKey === item.key && notice?.action ? (
+                          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 p-2">
+                            <input
+                              className="min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-app-placeholder focus:outline-none"
+                              maxLength={190}
+                              onChange={(e) =>
+                                setPromoteRuleDraft(e.target.value)
+                              }
+                              placeholder={t(m.feedbackPromoteRulePlaceholder)}
+                              type="text"
+                              value={promoteRuleDraft}
+                            />
+                            <Button
+                              className="rounded-lg"
+                              disabled={isFeedbackPending}
+                              onClick={() => setPromotingRuleKey(null)}
+                              size="compact"
+                              tone="secondary"
+                              type="button"
+                            >
+                              {t(m.cancel)}
+                            </Button>
+                            <Button
+                              className="rounded-lg"
+                              disabled={!promoteRuleDraft.trim()}
+                              loading={isFeedbackPending}
+                              onClick={() =>
+                                void handleFeedback(item, notice.action!, {
+                                  promoteToRule: true,
+                                  ruleText: promoteRuleDraft.trim(),
+                                })
+                              }
+                              size="compact"
+                              tone="primary"
+                              type="button"
+                            >
+                              {t(m.feedbackPromoteRuleConfirm)}
+                            </Button>
+                          </div>
                         ) : null}
                       </div>
                     </li>
@@ -788,10 +1052,18 @@ export function MomentsPage() {
                 </p>
               )}
 
+              {edition && (edition.clues_count ?? 0) > 0 ? (
+                <p className="mt-3 rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] text-muted-foreground">
+                  {t(m.dreamingCluesQueued, {
+                    count: edition.clues_count ?? 0,
+                  })}
+                </p>
+              ) : null}
+
               <div className="mt-3 border-t border-border/70 pt-3">
                 <Link
                   className="inline-flex items-center gap-1 rounded text-xs font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  to={`/t/${encodeURIComponent(tenantId)}/settings/general`}
+                  to={`/t/${encodeURIComponent(tenantId)}/settings/my-rules`}
                 >
                   {t(m.manageRulesLink)}
                   <Icon icon={ArrowRight01Icon} size={12} />

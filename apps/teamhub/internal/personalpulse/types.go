@@ -8,13 +8,16 @@ import (
 	"errors"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
 // Bounded retention and per-edition limits for Personal Pulse records.
 const (
 	MaxIdeasPerOwner       = 80
+	MaxIdeasQueryLimit     = 240
 	MaxGoalsPerOwner       = 40
 	MaxCheckpointsPerGoal  = 24
 	MaxLinkedWorkItems     = 32
@@ -22,6 +25,7 @@ const (
 	MaxEvidencePerIdea     = 12
 	MaxMomentsPerEdition   = 40
 	MaxDreamingRulesInFeed = 6
+	DefaultSnoozeHours     = 8
 )
 
 // Domain sentinel errors mapped cleanly to HTTP envelopes in internal/app.
@@ -32,13 +36,24 @@ var (
 	ErrContractRevisionConflict = errors.New("goal contract revision is stale; reload and retry")
 	ErrIdeaAlreadyPromoted      = errors.New("idea was already promoted to a goal")
 	ErrLimitReached             = errors.New("personal pulse item limit reached")
+	ErrWorkItemUnavailable      = errors.New("work item service is unavailable")
 )
 
-// ProactiveBridge reads and writes the owner's real Proactive Rules book so
-// Moments feedback closes the loop with Another Me's Dreaming rules.
+// ProactiveBridge reads and writes the owner's real Proactive Rules book and
+// quiet Dreaming clues so Moments feedback closes the loop without polluting
+// permanent human-authored rule slots.
 type ProactiveBridge interface {
 	Rules(ctx context.Context, owner proactive.Owner) (proactive.RuleBook, error)
 	AddHumanRule(ctx context.Context, owner proactive.Owner, text string, changeNote string) (proactive.Rule, error)
+	UpsertHumanRuleReplacing(ctx context.Context, owner proactive.Owner, replaceRuleID, text, changeNote string) (proactive.Rule, error)
+	DeleteRuleIfExists(ctx context.Context, owner proactive.Owner, ruleID string) error
+	RecordMomentClue(ctx context.Context, owner proactive.Owner, clue proactive.Clue, changeNote string) (proactive.Clue, error)
+}
+
+// WorkItemCreator creates human-authored Work Items inside an existing
+// transaction so Goal task spawning stays atomic.
+type WorkItemCreator interface {
+	CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, tenantID string, input workitem.CreateInput) (workitem.Item, error)
 }
 
 // MemoryReader optionally supplies personal Memory / Wiki summaries for idea
@@ -51,6 +66,21 @@ type MemoryReader interface {
 		kind, cursor *string,
 		limit *int,
 	) (memoryclient.MemoryEntryPage, error)
+}
+
+// WikiRelatedReader is an optional capability on MemoryReader that surfaces
+// semantically or lexically related published Wiki pages for true cross-page
+// Wiki collisions during Idea distillation.
+type WikiRelatedReader interface {
+	GetRelatedPersonalWikiPages(
+		ctx context.Context,
+		tenantID string,
+		ownerActorID string,
+		documentID *string,
+		pageKey *string,
+		excludePageKeys []string,
+		limit *int,
+	) (memoryclient.PersonalWikiRelatedResponse, error)
 }
 
 // EvidenceItem records one scrubbed local source citation backing an Idea.
@@ -128,16 +158,32 @@ type UpdateIdeaInput struct {
 	LastRunRoomID      *string
 }
 
+// LinkedWorkItemSummary carries live execution status for a Work Item linked
+// to a Goal or one of its checkpoints.
+type LinkedWorkItemSummary struct {
+	ID              string    `json:"id"`
+	Number          int64     `json:"number"`
+	Kind            string    `json:"kind"`
+	Title           string    `json:"title"`
+	State           string    `json:"state"`
+	Resolution      string    `json:"resolution,omitempty"`
+	Priority        string    `json:"priority"`
+	ExecutionStatus string    `json:"execution_status,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
 // GoalCheckpoint is one verifiable acceptance milestone inside a Goal contract.
 type GoalCheckpoint struct {
-	ID             string     `json:"id"`
-	Title          string     `json:"title"`
-	Kind           string     `json:"kind"`
-	Verified       bool       `json:"verified"`
-	VerifiedAt     *time.Time `json:"verified_at,omitempty"`
-	EvidenceNote   string     `json:"evidence_note,omitempty"`
-	EvidenceDigest string     `json:"evidence_digest,omitempty"`
-	WorkItemID     string     `json:"work_item_id,omitempty"`
+	ID             string                 `json:"id"`
+	Title          string                 `json:"title"`
+	Kind           string                 `json:"kind"`
+	Verified       bool                   `json:"verified"`
+	VerifiedAt     *time.Time             `json:"verified_at,omitempty"`
+	EvidenceNote   string                 `json:"evidence_note,omitempty"`
+	EvidenceDigest string                 `json:"evidence_digest,omitempty"`
+	WorkItemID     string                 `json:"work_item_id,omitempty"`
+	ReadyToVerify  bool                   `json:"-"`
+	LinkedWorkItem *LinkedWorkItemSummary `json:"-"`
 }
 
 // GoalCheckpointInput defines a checkpoint when creating or editing an unlocked Goal.
@@ -176,6 +222,7 @@ type Goal struct {
 	Outcome           string
 	Status            string
 	Health            string
+	HealthReason      string
 	Cadence           string
 	TargetDate        string
 	ContractLocked    bool
@@ -184,6 +231,7 @@ type Goal struct {
 	Checkpoints       []GoalCheckpoint
 	Boundaries        GoalBoundaries
 	LinkedWorkItemIDs []string
+	LinkedWorkItems   []LinkedWorkItemSummary
 	ProgressPercent   int
 	LastCheckinAt     *time.Time
 	CreatedAt         time.Time
@@ -251,6 +299,23 @@ type PromoteIdeaResult struct {
 	Goal Goal
 }
 
+// SpawnGoalWorkItemInput defines parameters for atomically spawning and linking
+// a Work Item under a Goal (and optional checkpoint).
+type SpawnGoalWorkItemInput struct {
+	Title           string
+	Description     string
+	Priority        string
+	CheckpointID    string
+	AssignAnotherMe bool
+	OriginRoomID    string
+}
+
+// SpawnGoalWorkItemResult bundles the refreshed Goal and newly created Work Item.
+type SpawnGoalWorkItemResult struct {
+	Goal     Goal
+	WorkItem workitem.Item
+}
+
 // MomentProof attaches auditable status and digest evidence to a Moment card.
 type MomentProof struct {
 	Label  string
@@ -273,6 +338,11 @@ type MomentItem struct {
 	Proof          *MomentProof
 	FeedbackAction string
 	FeedbackRuleID string
+	IsNew          bool
+	SnoozedUntil   *time.Time
+	Muted          bool
+	PriorityScore  int
+	GoalID         string
 }
 
 // FocusPriority is one of the top three daily anchors shown on the Moments masthead.
@@ -304,10 +374,11 @@ type MomentsMetrics struct {
 	ActiveProactiveRule int
 }
 
-// MomentsEditionInput filters a Moments edition request by category and day.
+// MomentsEditionInput filters a Moments edition request by category, day, and hidden visibility.
 type MomentsEditionInput struct {
-	Category string
-	Day      string
+	Category      string
+	Day           string
+	IncludeHidden bool
 }
 
 // MomentsEditionResult is the assembled private editorial edition for one Human.
@@ -321,22 +392,33 @@ type MomentsEditionResult struct {
 	FocusPriorities  []FocusPriority
 	Moments          []MomentItem
 	DreamingRules    []DreamingRuleView
+	LastSeenAt       *time.Time
+	HiddenCount      int
+	NewCount         int
+	CluesCount       int
 }
 
 // RecordMomentFeedbackInput carries one preference action taken on a Moment card.
 type RecordMomentFeedbackInput struct {
-	MomentKey    string
-	Action       string
-	SubjectTitle string
-	Note         string
+	MomentKey     string
+	Action        string
+	SubjectTitle  string
+	MomentKind    string
+	Note          string
+	PromoteToRule bool
+	RuleText      string
+	SnoozeHours   int
 }
 
-// RecordMomentFeedbackResult reports persisted feedback and any rule or Pocket Note write.
+// RecordMomentFeedbackResult reports persisted feedback and any clue, snooze, mute, rule, or Pocket Note write.
 type RecordMomentFeedbackResult struct {
 	MomentKey         string
 	Action            string
 	AppliedRuleID     string
 	AppliedRuleText   string
+	RecordedClue      bool
+	SnoozedUntil      *time.Time
+	Muted             bool
 	SavedToPocketNote bool
 	UpdatedAt         time.Time
 }

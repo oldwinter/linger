@@ -1,4 +1,4 @@
-import { Copy01Icon } from "@hugeicons/core-free-icons";
+import { Copy01Icon, Flag01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   useEffect,
@@ -11,6 +11,7 @@ import {
 import { Link, useNavigate } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
@@ -82,6 +83,7 @@ interface PeekTransition {
 type PeekDismissal =
   | "close"
   | "full-page"
+  | "goal"
   | "origin-room"
   | "work-room"
   | "cancel-edit";
@@ -156,6 +158,10 @@ export function WorkItemPeek({
         pathname: workItemStoryPath(tenantId, item.id),
         search,
       });
+    } else if (action === "goal" && item.goal_id) {
+      void navigate(
+        `/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`,
+      );
     } else if (action === "origin-room" && originRoom) {
       void navigate(
         `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(originRoom.id)}/chat`,
@@ -338,6 +344,29 @@ export function WorkItemPeek({
             {workItemPriorityLabel(item.priority, t)}
           </span>
           <WorkItemSpecialistBadge item={item} />
+          {item.goal_id ? (
+            <Link
+              className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onClick={(event) => {
+                if (
+                  event.button === 0 &&
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.shiftKey &&
+                  !event.altKey
+                ) {
+                  event.preventDefault();
+                  requestDismissal("goal");
+                }
+              }}
+              to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
+            >
+              <Icon className="shrink-0" icon={Flag01Icon} size={11} />
+              <span className="truncate">
+                {item.goal_title || t(m.openGoal)}
+              </span>
+            </Link>
+          ) : null}
           <span className="text-app-muted">
             {t(m.updatedAt, {
               date: formatWorkItemDate(item.updated_at, locale),
@@ -530,7 +559,7 @@ export function WorkItemPeek({
               >
                 {dismissal === "cancel-edit"
                   ? t(m.discardEdits)
-                  : dismissal === "full-page"
+                  : dismissal === "full-page" || dismissal === "goal"
                     ? t(m.discardAndOpenPage)
                     : dismissal === "work-room" || dismissal === "origin-room"
                       ? t(m.discardAndOpenRoom)

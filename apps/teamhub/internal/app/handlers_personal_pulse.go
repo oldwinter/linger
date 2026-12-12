@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/personalpulse"
+	teamhubagentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -26,15 +27,32 @@ func (a *App) getPersonalMomentsEdition(c *gin.Context) {
 	if params.Day != nil {
 		day = *params.Day
 	}
+	includeHidden := params.IncludeHidden != nil && *params.IncludeHidden
 	res, err := a.personalPulse.GetMomentsEdition(c.Request.Context(), tenantID, ownerID, personalpulse.MomentsEditionInput{
-		Category: category,
-		Day:      day,
+		Category:      category,
+		Day:           day,
+		IncludeHidden: includeHidden,
 	})
 	if a.writePersonalPulseError(c, "get personal moments edition", err) {
 		return
 	}
 	setPersonalPulseSecurityHeaders(c)
 	c.JSON(http.StatusOK, toPublicMomentsEdition(res))
+}
+
+func (a *App) markPersonalMomentsSeen(c *gin.Context) {
+	tenantID, ownerID, ok := a.personalPulseOwner(c)
+	if !ok {
+		return
+	}
+	seenAt, err := a.personalPulse.MarkMomentsSeen(c.Request.Context(), tenantID, ownerID)
+	if a.writePersonalPulseError(c, "mark personal moments seen", err) {
+		return
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusOK, httpapi.MarkPersonalMomentsSeenResponse{
+		LastSeenAt: seenAt,
+	})
 }
 
 func (a *App) recordPersonalMomentFeedback(c *gin.Context) {
@@ -50,22 +68,43 @@ func (a *App) recordPersonalMomentFeedback(c *gin.Context) {
 	if req.SubjectTitle != nil {
 		subject = *req.SubjectTitle
 	}
+	momentKind := ""
+	if req.MomentKind != nil {
+		momentKind = *req.MomentKind
+	}
 	note := ""
 	if req.Note != nil {
 		note = *req.Note
 	}
+	ruleText := ""
+	if req.RuleText != nil {
+		ruleText = *req.RuleText
+	}
+	snoozeHours := 0
+	if req.SnoozeHours != nil {
+		snoozeHours = *req.SnoozeHours
+	}
 	res, err := a.personalPulse.RecordMomentFeedback(c.Request.Context(), tenantID, ownerID, personalpulse.RecordMomentFeedbackInput{
-		MomentKey:    req.MomentKey,
-		Action:       string(req.Action),
-		SubjectTitle: subject,
-		Note:         note,
+		MomentKey:     req.MomentKey,
+		Action:        string(req.Action),
+		SubjectTitle:  subject,
+		MomentKind:    momentKind,
+		Note:          note,
+		PromoteToRule: req.PromoteToRule != nil && *req.PromoteToRule,
+		RuleText:      ruleText,
+		SnoozeHours:   snoozeHours,
 	})
 	if a.writePersonalPulseError(c, "record personal moment feedback", err) {
 		return
 	}
+	recordedClue := res.RecordedClue
+	muted := res.Muted
 	out := httpapi.PersonalMomentFeedbackResponse{
 		MomentKey:         res.MomentKey,
 		Action:            httpapi.PersonalMomentFeedbackAction(res.Action),
+		RecordedClue:      &recordedClue,
+		SnoozedUntil:      res.SnoozedUntil,
+		Muted:             &muted,
 		SavedToPocketNote: res.SavedToPocketNote,
 		UpdatedAt:         res.UpdatedAt,
 	}
@@ -375,6 +414,142 @@ func (a *App) deletePersonalGoal(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (a *App) spawnPersonalGoalWorkItem(c *gin.Context) {
+	tenantID, ownerID, ok := a.personalPulseOwner(c)
+	if !ok {
+		return
+	}
+	var req httpapi.SpawnPersonalGoalWorkItemRequest
+	if !a.decodePersonalPulseJSON(c, &req, false) {
+		return
+	}
+	assignAnotherMe := true
+	if req.AssignAnotherMe != nil {
+		assignAnotherMe = *req.AssignAnotherMe
+	}
+	input := personalpulse.SpawnGoalWorkItemInput{
+		Title:           req.Title,
+		AssignAnotherMe: assignAnotherMe,
+	}
+	if req.Description != nil {
+		input.Description = *req.Description
+	}
+	if req.Priority != nil {
+		input.Priority = string(*req.Priority)
+	}
+	if req.CheckpointId != nil {
+		input.CheckpointID = *req.CheckpointId
+	}
+	if req.OriginRoomId != nil {
+		input.OriginRoomID = *req.OriginRoomId
+	}
+	accountID := currentPrincipal(c).Session.AccountID
+	res, err := a.personalPulse.SpawnGoalWorkItem(c.Request.Context(), accountID, tenantID, ownerID, c.Param("goalId"), input)
+	if a.writePersonalPulseError(c, "spawn personal goal work item", err) {
+		return
+	}
+	setPersonalPulseSecurityHeaders(c)
+	c.JSON(http.StatusCreated, httpapi.SpawnPersonalGoalWorkItemResponse{
+		Goal:     toPublicPersonalGoal(res.Goal),
+		WorkItem: workItemModel(res.WorkItem),
+	})
+}
+
+func (a *App) queryAgentPersonalGoals(c *gin.Context) {
+	var request teamhubagentapi.AgentPersonalGoalsQueryRequest
+	tenantID, ownerActorID, ok := a.profileOwner(c, "get_personal_goals", &request)
+	if !ok {
+		return
+	}
+	if a.personalPulse == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeInternalError, "Personal pulse service is unavailable")
+		return
+	}
+	status := "active"
+	if request.Status != nil {
+		status = string(*request.Status)
+	}
+	res, err := a.personalPulse.ListGoals(c.Request.Context(), tenantID, ownerActorID, status)
+	if err != nil {
+		if errors.Is(err, personalpulse.ErrInvalidInput) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidInput, err.Error())
+			return
+		}
+		a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Could not query Personal Goals")
+		return
+	}
+	outGoals := make([]teamhubagentapi.AgentPersonalGoal, 0, len(res.Items))
+	for _, g := range res.Items {
+		cps := make([]teamhubagentapi.AgentPersonalGoalCheckpoint, 0, len(g.Checkpoints))
+		for _, cp := range g.Checkpoints {
+			item := teamhubagentapi.AgentPersonalGoalCheckpoint{
+				Id:       cp.ID,
+				Title:    cp.Title,
+				Kind:     cp.Kind,
+				Verified: cp.Verified,
+			}
+			if cp.ReadyToVerify {
+				ready := true
+				item.ReadyToVerify = &ready
+			}
+			if cp.WorkItemID != "" {
+				wi := cp.WorkItemID
+				item.WorkItemId = &wi
+			}
+			if cp.EvidenceNote != "" {
+				note := cp.EvidenceNote
+				item.EvidenceNote = &note
+			}
+			cps = append(cps, item)
+		}
+		bounds := teamhubagentapi.AgentPersonalGoalBoundaries{}
+		if g.Boundaries.WritePolicy != "" {
+			v := g.Boundaries.WritePolicy
+			bounds.WritePolicy = &v
+		}
+		if g.Boundaries.BudgetCap != "" {
+			v := g.Boundaries.BudgetCap
+			bounds.BudgetCap = &v
+		}
+		if g.Boundaries.QuietHours != "" {
+			v := g.Boundaries.QuietHours
+			bounds.QuietHours = &v
+		}
+		if g.Boundaries.Notes != "" {
+			v := g.Boundaries.Notes
+			bounds.Notes = &v
+		}
+		linked := g.LinkedWorkItemIDs
+		if linked == nil {
+			linked = []string{}
+		}
+		ag := teamhubagentapi.AgentPersonalGoal{
+			Id:                g.ID,
+			Title:             g.Title,
+			Outcome:           g.Outcome,
+			Status:            g.Status,
+			Health:            g.Health,
+			Cadence:           g.Cadence,
+			ContractLocked:    g.ContractLocked,
+			ContractRevision:  g.ContractRevision,
+			ProgressPercent:   g.ProgressPercent,
+			Checkpoints:       cps,
+			Boundaries:        bounds,
+			LinkedWorkItemIds: linked,
+		}
+		if g.HealthReason != "" {
+			hr := g.HealthReason
+			ag.HealthReason = &hr
+		}
+		if g.TargetDate != "" {
+			td := g.TargetDate
+			ag.TargetDate = &td
+		}
+		outGoals = append(outGoals, ag)
+	}
+	c.JSON(http.StatusOK, teamhubagentapi.AgentPersonalGoalsQueryResponse{Goals: outGoals})
+}
+
 func (a *App) personalPulseOwner(c *gin.Context) (string, string, bool) {
 	principal := currentPrincipal(c)
 	if !principal.inSpace(c.Param("tenantId")) {
@@ -422,6 +597,8 @@ func (a *App) writePersonalPulseError(c *gin.Context, action string, err error) 
 		a.writeError(c, http.StatusConflict, "IDEA_ALREADY_PROMOTED", "This Idea has already been promoted to a Goal")
 	case errors.Is(err, personalpulse.ErrLimitReached):
 		a.writeError(c, http.StatusConflict, "PERSONAL_PULSE_LIMIT_REACHED", err.Error())
+	case errors.Is(err, personalpulse.ErrWorkItemUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE", "Work Item service is unavailable")
 	default:
 		a.internalError(c, action, err)
 	}
@@ -563,6 +740,27 @@ func toPublicPersonalGoals(items []personalpulse.Goal) []httpapi.PersonalGoal {
 	return out
 }
 
+func toPublicLinkedWorkItem(wi personalpulse.LinkedWorkItemSummary) httpapi.PersonalGoalLinkedWorkItem {
+	out := httpapi.PersonalGoalLinkedWorkItem{
+		Id:        wi.ID,
+		Number:    wi.Number,
+		Kind:      httpapi.WorkItemKind(wi.Kind),
+		Title:     wi.Title,
+		State:     httpapi.WorkItemState(wi.State),
+		Priority:  httpapi.WorkItemPriority(wi.Priority),
+		UpdatedAt: wi.UpdatedAt,
+	}
+	if wi.Resolution != "" {
+		res := httpapi.WorkItemResolution(wi.Resolution)
+		out.Resolution = &res
+	}
+	if wi.ExecutionStatus != "" {
+		es := httpapi.TaskExecutionStatus(wi.ExecutionStatus)
+		out.ExecutionStatus = &es
+	}
+	return out
+}
+
 func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 	cps := make([]httpapi.PersonalGoalCheckpoint, 0, len(item.Checkpoints))
 	for _, cp := range item.Checkpoints {
@@ -584,6 +782,14 @@ func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 		if cp.WorkItemID != "" {
 			w := cp.WorkItemID
 			pubCP.WorkItemId = &w
+		}
+		if cp.ReadyToVerify {
+			ready := true
+			pubCP.ReadyToVerify = &ready
+		}
+		if cp.LinkedWorkItem != nil {
+			lwi := toPublicLinkedWorkItem(*cp.LinkedWorkItem)
+			pubCP.LinkedWorkItem = &lwi
 		}
 		cps = append(cps, pubCP)
 	}
@@ -608,6 +814,10 @@ func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 	if linked == nil {
 		linked = []string{}
 	}
+	linkedItems := make([]httpapi.PersonalGoalLinkedWorkItem, 0, len(item.LinkedWorkItems))
+	for _, wi := range item.LinkedWorkItems {
+		linkedItems = append(linkedItems, toPublicLinkedWorkItem(wi))
+	}
 	out := httpapi.PersonalGoal{
 		Id:                item.ID,
 		TenantId:          item.TenantID,
@@ -623,10 +833,15 @@ func toPublicPersonalGoal(item personalpulse.Goal) httpapi.PersonalGoal {
 		Checkpoints:       cps,
 		Boundaries:        bounds,
 		LinkedWorkItemIds: linked,
+		LinkedWorkItems:   &linkedItems,
 		ProgressPercent:   item.ProgressPercent,
 		LastCheckinAt:     item.LastCheckinAt,
 		CreatedAt:         item.CreatedAt,
 		UpdatedAt:         item.UpdatedAt,
+	}
+	if item.HealthReason != "" {
+		hr := item.HealthReason
+		out.HealthReason = &hr
 	}
 	if item.SourceIdeaID != "" {
 		sid := item.SourceIdeaID
@@ -697,6 +912,23 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 			rid := m.FeedbackRuleID
 			item.FeedbackRuleId = &rid
 		}
+		if m.IsNew {
+			isNew := true
+			item.IsNew = &isNew
+		}
+		item.SnoozedUntil = m.SnoozedUntil
+		if m.Muted {
+			muted := true
+			item.Muted = &muted
+		}
+		if m.PriorityScore != 0 {
+			ps := m.PriorityScore
+			item.PriorityScore = &ps
+		}
+		if m.GoalID != "" {
+			gid := m.GoalID
+			item.GoalId = &gid
+		}
 		moments = append(moments, item)
 	}
 	rules := make([]httpapi.PersonalMomentsDreamingRule, 0, len(res.DreamingRules))
@@ -709,6 +941,9 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 			CreatedAt: r.CreatedAt,
 		})
 	}
+	hiddenCount := res.HiddenCount
+	newCount := res.NewCount
+	cluesCount := res.CluesCount
 	return httpapi.PersonalMomentsEditionResponse{
 		EditionSlot:      httpapi.PersonalMomentsEditionSlot(res.EditionSlot),
 		ReferenceDay:     res.ReferenceDay,
@@ -726,5 +961,9 @@ func toPublicMomentsEdition(res personalpulse.MomentsEditionResult) httpapi.Pers
 		FocusPriorities: focus,
 		Moments:         moments,
 		DreamingRules:   rules,
+		LastSeenAt:      res.LastSeenAt,
+		HiddenCount:     &hiddenCount,
+		NewCount:        &newCount,
+		CluesCount:      &cluesCount,
 	}
 }

@@ -45,6 +45,9 @@ func (a *App) listWorkItems(c *gin.Context) {
 	if params.WorkRoomId != nil {
 		filter.WorkRoomID = *params.WorkRoomId
 	}
+	if params.GoalId != nil {
+		filter.GoalID = *params.GoalId
+	}
 	if params.Archived != nil {
 		filter.IncludeArchived = *params.Archived
 	}
@@ -111,6 +114,9 @@ func (a *App) createWorkItem(c *gin.Context) {
 	if request.OriginRoomId != nil {
 		input.OriginRoomID = *request.OriginRoomId
 	}
+	if request.GoalId != nil {
+		input.GoalID = *request.GoalId
+	}
 	if request.ExternalLinks != nil {
 		input.ExternalLinks = publicExternalLinksToDomain(*request.ExternalLinks)
 	}
@@ -147,6 +153,8 @@ func (a *App) updateWorkItem(c *gin.Context) {
 		WakeSource:      request.WakeSource,
 		SnoozedUntil:    request.SnoozedUntil,
 		ClearSnooze:     request.ClearSnooze != nil && *request.ClearSnooze,
+		GoalID:          request.GoalId,
+		ClearGoal:       request.ClearGoal != nil && *request.ClearGoal,
 	}
 	if request.Priority != nil {
 		value := string(*request.Priority)
@@ -341,6 +349,8 @@ func workItemModel(item workitem.Item) httpapi.WorkItem {
 			Strength: httpapi.ProactiveMandateStrength(mandate.Strength), Revoked: mandate.Revoked, RecordedAt: mandate.RecordedAt,
 		}
 	}
+	model.GoalId = item.GoalID
+	model.GoalTitle = item.GoalTitle
 	if item.TaskExecution != nil {
 		summary := httpapi.WorkItemTaskExecutionSummary{
 			Generation:             item.TaskExecution.Generation,

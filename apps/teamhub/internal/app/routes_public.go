@@ -466,6 +466,7 @@ func (a *App) publicRoutes() []contractRoute {
 		// Personal Pulse: Moments editorial edition, Ideas desk, and Host-Verified Goals.
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/moments", httpapi.GetPersonalMomentsEditionParams{}, session, a.getPersonalMomentsEdition),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/feedback", nil, session, a.recordPersonalMomentFeedback),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/moments/seen", nil, session, a.markPersonalMomentsSeen),
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-pulse/ideas", httpapi.ListPersonalIdeasParams{}, session, a.listPersonalIdeas),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas", nil, session, a.createPersonalIdea),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/ideas/distill", nil, session, a.distillPersonalIdeas),
@@ -476,5 +477,6 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals", nil, session, a.createPersonalGoal),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.updatePersonalGoal),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId", nil, session, a.deletePersonalGoal),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-pulse/goals/:goalId/spawn-work-item", nil, session, a.spawnPersonalGoalWorkItem),
 	}
 }

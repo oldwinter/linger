@@ -2,6 +2,7 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   CheckmarkCircle02Icon,
+  Flag01Icon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -510,6 +511,21 @@ export function WorkItemListView({
                                 className="mt-1 max-w-[10.5rem] sm:max-w-full"
                                 item={item}
                               />
+                              {item.goal_id ? (
+                                <Link
+                                  className="mt-1 inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                  to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
+                                >
+                                  <Icon
+                                    className="shrink-0"
+                                    icon={Flag01Icon}
+                                    size={11}
+                                  />
+                                  <span className="truncate">
+                                    {item.goal_title || t(m.openGoal)}
+                                  </span>
+                                </Link>
+                              ) : null}
                               {item.wait_reason ? (
                                 <span className="mt-0.5 line-clamp-1 text-xs text-app-muted [overflow-wrap:anywhere]">
                                   {item.wait_reason}

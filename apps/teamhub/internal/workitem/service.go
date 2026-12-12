@@ -44,7 +44,8 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 		return Page{}, ErrInvalid
 	}
 	queries := store.New(s.pool)
-	if _, err := humanActor(ctx, queries, accountID, tenantID); err != nil {
+	actor, err := humanActor(ctx, queries, accountID, tenantID)
+	if err != nil {
 		return Page{}, err
 	}
 	records, err := queries.ListWorkItemsForHuman(ctx, store.ListWorkItemsForHumanParams{
@@ -54,7 +55,7 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 		HasPendingControlFilter: filter.PendingControl != nil,
 		PendingControlFilter:    filter.PendingControl != nil && *filter.PendingControl,
 		AssigneeActorID:         filter.AssigneeActorID, OriginRoomID: filter.OriginRoomID,
-		WorkRoomID: filter.WorkRoomID, IncludeArchived: filter.IncludeArchived,
+		WorkRoomID: filter.WorkRoomID, GoalIDFilter: filter.GoalID, IncludeArchived: filter.IncludeArchived,
 		HasCursor: filter.Cursor != "", CursorUpdatedAt: pgtype.Timestamptz{Time: cursorTime, Valid: filter.Cursor != ""},
 		CursorID: cursorID, PageLimit: filter.Limit + 1,
 	})
@@ -65,7 +66,7 @@ func (s *Service) ListForHuman(ctx context.Context, accountID, tenantID string, 
 	if hasMore {
 		records = records[:filter.Limit]
 	}
-	items, err := loadItems(ctx, queries, records)
+	items, err := loadItemsForViewer(ctx, queries, records, actor.ID)
 	if err != nil {
 		return Page{}, err
 	}
@@ -85,11 +86,34 @@ func (s *Service) GetForHuman(ctx context.Context, accountID, workItemID string)
 	if err != nil {
 		return Item{}, err
 	}
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, viewerIDForHuman(ctx, queries, accountID, record.TenantID))
 	if err != nil {
 		return Item{}, err
 	}
 	return items[0], nil
+}
+
+func viewerIDForHuman(ctx context.Context, queries *store.Queries, accountID, tenantID string) string {
+	actor, err := humanActor(ctx, queries, accountID, tenantID)
+	if err != nil {
+		return ""
+	}
+	return actor.ID
+}
+
+func validateGoalForOwner(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, goalID string) error {
+	if goalID == "" {
+		return nil
+	}
+	_, err := queries.GetPersonalGoalForTenantOwner(ctx, store.GetPersonalGoalForTenantOwnerParams{
+		GoalID:       goalID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
 }
 
 // CreateForHuman creates an Issue Work Item on behalf of a signed-in Human.
@@ -133,6 +157,9 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err := validateOriginLink(ctx, queries, tenantID, actor.ID, normalized); err != nil {
 		return Result[Item]{}, err
 	}
+	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
+		return Result[Item]{}, err
+	}
 	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
 	if err != nil {
 		return Result[Item]{}, err
@@ -144,7 +171,7 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
 		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
 		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
+		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON, GoalID: optionalText(normalized.GoalID),
 	})
 	if err != nil {
 		return Result[Item]{}, err
@@ -165,7 +192,7 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err := createActivity(ctx, queries, record.ID, tenantID, "created", actor.ID, "", "", ""); err != nil {
 		return Result[Item]{}, err
 	}
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -207,6 +234,9 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if err := validateOriginLink(ctx, queries, tenantID, actor.ID, normalized); err != nil {
 		return Item{}, err
 	}
+	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
+		return Item{}, err
+	}
 	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
 	if err != nil {
 		return Item{}, err
@@ -218,7 +248,7 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
 		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
 		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON,
+		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON, GoalID: optionalText(normalized.GoalID),
 	})
 	if err != nil {
 		return Item{}, err
@@ -239,7 +269,7 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if err := createActivity(ctx, queries, record.ID, tenantID, "created", actor.ID, "", "", ""); err != nil {
 		return Item{}, err
 	}
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actor.ID)
 	if err != nil {
 		return Item{}, err
 	}
@@ -302,6 +332,7 @@ func resolveAssignableActors(ctx context.Context, queries *store.Queries, tenant
 
 func normalizeCreate(input CreateInput) (CreateInput, error) {
 	input.Title = strings.TrimSpace(input.Title)
+	input.GoalID = strings.TrimSpace(input.GoalID)
 	if input.Priority == "" {
 		input.Priority = "medium"
 	}

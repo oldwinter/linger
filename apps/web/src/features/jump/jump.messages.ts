@@ -15,7 +15,7 @@ export const jumpMessages = defineMessages("jump", {
   loading: "Loading places.",
   noMatch: "Nothing matches that.",
   placesLabel: "Places",
-  placeDashboardTitle: "Dashboard",
+  placeDashboardTitle: "Tasks",
   placeDashboardDetail: "Tasks & work items",
   placeLibraryTitle: "Library",
   placeLibraryDetail: "Files & documents",

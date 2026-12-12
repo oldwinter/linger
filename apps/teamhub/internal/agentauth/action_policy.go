@@ -369,6 +369,13 @@ var actionPolicyTable = map[string]ActionPolicy{
 		ExternalNonOwnerAllowed: true,
 		GeneralAgentAllowed:     false,
 	},
+	"get_personal_goals": {
+		Tier:                    ActionTierLegacy,
+		ReadOnlySweepAllowed:    true,
+		TaskContextAllowed:      true,
+		ExternalNonOwnerAllowed: true,
+		GeneralAgentAllowed:     false,
+	},
 	"write_personal_profile": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      true,

@@ -214,6 +214,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/personal-pulse/goals/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Read the owner Human's Personal Goals, locked acceptance checkpoints, and execution boundaries (read-only) */
+    post: operations["queryAgentPersonalGoals"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/tracking-items/list": {
     parameters: {
       query?: never;
@@ -3130,6 +3147,47 @@ export interface components {
       name?: string;
       bio?: string;
       organization?: string;
+    };
+    AgentPersonalGoalsQueryRequest: {
+      /**
+       * @default active
+       * @enum {string}
+       */
+      status: "all" | "active" | "paused" | "achieved" | "archived";
+    };
+    AgentPersonalGoalCheckpoint: {
+      id: string;
+      title: string;
+      kind: string;
+      verified: boolean;
+      ready_to_verify?: boolean;
+      work_item_id?: string;
+      evidence_note?: string;
+    };
+    AgentPersonalGoalBoundaries: {
+      write_policy?: string;
+      budget_cap?: string;
+      quiet_hours?: string;
+      notes?: string;
+    };
+    AgentPersonalGoal: {
+      id: string;
+      title: string;
+      outcome: string;
+      status: string;
+      health: string;
+      health_reason?: string;
+      cadence: string;
+      target_date?: string;
+      contract_locked: boolean;
+      contract_revision: number;
+      progress_percent: number;
+      checkpoints: components["schemas"]["AgentPersonalGoalCheckpoint"][];
+      boundaries: components["schemas"]["AgentPersonalGoalBoundaries"];
+      linked_work_item_ids: string[];
+    };
+    AgentPersonalGoalsQueryResponse: {
+      goals: components["schemas"]["AgentPersonalGoal"][];
     };
     TrackingItemList: {
       cursor?: string;
@@ -6534,6 +6592,35 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  queryAgentPersonalGoals: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentPersonalGoalsQueryRequest"];
+      };
+    };
+    responses: {
+      /** @description Read-only snapshot of the owner Human's Personal Goals and host-locked acceptance contracts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPersonalGoalsQueryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
       default: components["responses"]["InternalError"];
     };
   };

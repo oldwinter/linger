@@ -347,6 +347,8 @@ SELECT
     action,
     note,
     applied_rule_id,
+    snoozed_until,
+    muted,
     created_at,
     updated_at
 FROM public.personal_moment_feedback
@@ -354,6 +356,21 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 ORDER BY updated_at DESC
 LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: GetPersonalMomentFeedbackByKey :one
+SELECT
+    moment_key,
+    action,
+    note,
+    applied_rule_id,
+    snoozed_until,
+    muted,
+    created_at,
+    updated_at
+FROM public.personal_moment_feedback
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND moment_key = sqlc.arg(moment_key)::text;
 
 -- name: UpsertPersonalMomentFeedback :one
 INSERT INTO public.personal_moment_feedback (
@@ -363,6 +380,8 @@ INSERT INTO public.personal_moment_feedback (
     action,
     note,
     applied_rule_id,
+    snoozed_until,
+    muted,
     updated_at
 )
 VALUES (
@@ -372,37 +391,236 @@ VALUES (
     sqlc.arg(action)::text,
     sqlc.arg(note)::text,
     sqlc.arg(applied_rule_id)::text,
+    sqlc.narg(snoozed_until)::timestamptz,
+    sqlc.arg(muted)::boolean,
     sqlc.arg(now_at)::timestamptz
 )
 ON CONFLICT (tenant_id, owner_actor_id, moment_key) DO UPDATE
 SET action = excluded.action,
     note = excluded.note,
     applied_rule_id = CASE
+        WHEN sqlc.arg(clear_applied_rule)::boolean THEN ''
         WHEN excluded.applied_rule_id <> '' THEN excluded.applied_rule_id
         ELSE personal_moment_feedback.applied_rule_id
     END,
+    snoozed_until = excluded.snoozed_until,
+    muted = excluded.muted,
     updated_at = excluded.updated_at
 RETURNING
     moment_key,
     action,
     note,
     applied_rule_id,
+    snoozed_until,
+    muted,
     created_at,
     updated_at;
 
+-- name: GetPersonalPulseState :one
+SELECT
+    tenant_id,
+    owner_actor_id,
+    last_moments_seen_at,
+    last_distilled_at,
+    updated_at
+FROM public.personal_pulse_state
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: UpsertPersonalPulseMomentsSeen :one
+INSERT INTO public.personal_pulse_state (
+    tenant_id,
+    owner_actor_id,
+    last_moments_seen_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(seen_at)::timestamptz,
+    sqlc.arg(seen_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
+SET last_moments_seen_at = excluded.last_moments_seen_at,
+    updated_at = excluded.updated_at
+RETURNING
+    tenant_id,
+    owner_actor_id,
+    last_moments_seen_at,
+    last_distilled_at,
+    updated_at;
+
+-- name: UpsertPersonalPulseLastDistilled :exec
+INSERT INTO public.personal_pulse_state (
+    tenant_id,
+    owner_actor_id,
+    last_distilled_at,
+    updated_at
+)
+VALUES (
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(owner_actor_id)::text,
+    sqlc.arg(distilled_at)::timestamptz,
+    sqlc.arg(distilled_at)::timestamptz
+)
+ON CONFLICT (tenant_id, owner_actor_id) DO UPDATE
+SET last_distilled_at = excluded.last_distilled_at,
+    updated_at = excluded.updated_at;
+
 -- name: ListRecentOwnerWorkItemsForPulse :many
 SELECT
+    wi.id,
+    wi.number,
+    wi.kind,
+    wi.title,
+    wi.description,
+    wi.state,
+    wi.resolution,
+    wi.priority,
+    wi.task_execution_status,
+    wi.wait_reason,
+    wi.wake_source,
+    wi.goal_id,
+    wi.created_at,
+    wi.updated_at
+FROM public.work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND wi.archived_at IS NULL
+  AND (
+      wi.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      OR EXISTS (
+          SELECT 1 FROM public.work_item_assignments direct_assignment
+          WHERE direct_assignment.work_item_id = wi.id
+            AND direct_assignment.actor_id = sqlc.arg(owner_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1 FROM public.message_cards card
+          WHERE card.work_item_id = wi.id
+            AND card.decision_owner_actor_id = sqlc.arg(owner_actor_id)::text
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM public.work_item_assignments sponsored_assignment
+          JOIN public.agent_registrations registration
+            ON registration.actor_id = sponsored_assignment.actor_id
+           AND registration.tenant_id = wi.tenant_id
+          WHERE sponsored_assignment.work_item_id = wi.id
+            AND registration.created_by_actor_id = sqlc.arg(owner_actor_id)::text
+      )
+  )
+ORDER BY wi.updated_at DESC, wi.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListPulseWorkItemsByGoalOrIDs :many
+SELECT
+    wi.id,
+    wi.number,
+    wi.kind,
+    wi.title,
+    wi.state,
+    wi.resolution,
+    wi.priority,
+    wi.task_execution_status,
+    wi.goal_id,
+    wi.archived_at,
+    wi.updated_at
+FROM public.work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND (
+      wi.goal_id = ANY(sqlc.arg(goal_ids)::text[])
+      OR wi.id = ANY(sqlc.arg(work_item_ids)::text[])
+  )
+ORDER BY wi.updated_at DESC, wi.id DESC;
+
+-- name: SetWorkItemGoalIDForTenant :execrows
+UPDATE public.work_items
+SET goal_id = sqlc.narg(goal_id)::text,
+    updated_at = now()
+WHERE id = sqlc.arg(work_item_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ClearWorkItemGoalIDForGoal :exec
+UPDATE public.work_items
+SET goal_id = NULL,
+    updated_at = now()
+WHERE id = sqlc.arg(work_item_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND goal_id = sqlc.arg(goal_id)::text;
+
+-- name: ListPersonalGoalTitlesByIDs :many
+SELECT id, owner_actor_id, title
+FROM public.personal_goals
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND id = ANY(sqlc.arg(goal_ids)::text[]);
+
+-- name: GetPersonalGoalForTenantOwner :one
+SELECT id, title
+FROM public.personal_goals
+WHERE id = sqlc.arg(goal_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text;
+
+-- name: ListPulseFinalizedMeetingsWithNotesInRange :many
+SELECT
+    capture.id,
+    capture.room_id,
+    capture.created_at,
+    coalesce(
+        CASE
+            WHEN capture.quick_notes_state = 'ready' THEN NULLIF(btrim(capture.quick_notes ->> 'title'), '')
+            ELSE NULL
+        END,
+        ''
+    )::text AS title,
+    coalesce(capture.quick_notes_state, '')::text AS quick_notes_state,
+    capture.quick_notes
+FROM public.capture_sessions capture
+JOIN public.rooms room
+  ON room.id = capture.room_id
+ AND room.tenant_id = capture.tenant_id
+ AND room.deleted_at IS NULL
+JOIN public.room_members membership
+  ON membership.tenant_id = capture.tenant_id
+ AND membership.room_id = public.collaboration_membership_room_id(capture.room_id)
+ AND membership.actor_id = sqlc.arg(owner_actor_id)::text
+WHERE capture.tenant_id = sqlc.arg(tenant_id)::text
+  AND capture.status = 'finalized'
+  AND capture.hidden_at IS NULL
+  AND capture.created_at >= sqlc.arg(start_at)::timestamptz
+  AND capture.created_at < sqlc.arg(end_at)::timestamptz
+ORDER BY capture.created_at DESC, capture.id DESC
+LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: ListActivePersonalGoalsForHealthSweep :many
+SELECT
     id,
+    tenant_id,
+    owner_actor_id,
+    source_idea_id,
     title,
-    description,
-    state,
-    resolution,
-    priority,
+    outcome,
+    status,
+    health,
+    cadence,
+    target_date,
+    contract_locked,
+    contract_revision,
+    contract_locked_at,
+    checkpoints_json,
+    boundaries_json,
+    linked_work_item_ids_json,
+    last_checkin_at,
     created_at,
     updated_at
-FROM public.work_items
-WHERE tenant_id = sqlc.arg(tenant_id)::text
-  AND created_by_actor_id = sqlc.arg(owner_actor_id)::text
-  AND archived_at IS NULL
-ORDER BY updated_at DESC, id DESC
+FROM public.personal_goals
+WHERE status = 'active'
+ORDER BY updated_at ASC
 LIMIT sqlc.arg(limit_rows)::integer;
+
+-- name: UpdatePersonalGoalHealthOnly :exec
+UPDATE public.personal_goals
+SET health = sqlc.arg(health)::text
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status = 'active'
+  AND health <> sqlc.arg(health)::text;

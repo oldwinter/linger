@@ -36,9 +36,9 @@ func (q *Queries) AllocateTenantWorkItemNumber(ctx context.Context, tenantID str
 const createWorkItem = `-- name: CreateWorkItem :one
 INSERT INTO work_items(
     id, tenant_id, number, kind, title, description, priority, state,
-    resolution, version, created_by_actor_id, updated_by_actor_id, external_links
+    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, $9::jsonb)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, $9::jsonb, $10::text)
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -48,19 +48,20 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
 `
 
 type CreateWorkItemParams struct {
-	ID               string `json:"id"`
-	TenantID         string `json:"tenant_id"`
-	Number           int64  `json:"number"`
-	Kind             string `json:"kind"`
-	Title            string `json:"title"`
-	Description      string `json:"description"`
-	Priority         string `json:"priority"`
-	CreatedByActorID string `json:"created_by_actor_id"`
-	ExternalLinks    []byte `json:"external_links"`
+	ID               string      `json:"id"`
+	TenantID         string      `json:"tenant_id"`
+	Number           int64       `json:"number"`
+	Kind             string      `json:"kind"`
+	Title            string      `json:"title"`
+	Description      string      `json:"description"`
+	Priority         string      `json:"priority"`
+	CreatedByActorID string      `json:"created_by_actor_id"`
+	ExternalLinks    []byte      `json:"external_links"`
+	GoalID           pgtype.Text `json:"goal_id"`
 }
 
 func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) (WorkItem, error) {
@@ -74,6 +75,7 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		arg.Priority,
 		arg.CreatedByActorID,
 		arg.ExternalLinks,
+		arg.GoalID,
 	)
 	var i WorkItem
 	err := row.Scan(
@@ -118,6 +120,7 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -453,7 +456,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -514,6 +517,7 @@ func (q *Queries) GetWorkItemForHuman(ctx context.Context, arg GetWorkItemForHum
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -529,7 +533,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -591,6 +595,7 @@ func (q *Queries) GetWorkItemForHumanForUpdate(ctx context.Context, arg GetWorkI
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -889,7 +894,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND EXISTS (
@@ -952,13 +957,14 @@ WHERE wi.tenant_id=$1::text
             AND link.room_id=$12::text
       )
   )
-  AND ($13::boolean OR wi.archived_at IS NULL)
+  AND ($13::text = '' OR wi.goal_id=$13::text)
+  AND ($14::boolean OR wi.archived_at IS NULL)
   AND (
-      NOT $14::boolean OR
-      (wi.updated_at, wi.id) < ($15::timestamptz, $16::text)
+      NOT $15::boolean OR
+      (wi.updated_at, wi.id) < ($16::timestamptz, $17::text)
   )
 ORDER BY wi.updated_at DESC, wi.id DESC
-LIMIT $17::int
+LIMIT $18::int
 `
 
 type ListWorkItemsForHumanParams struct {
@@ -974,6 +980,7 @@ type ListWorkItemsForHumanParams struct {
 	AssigneeActorID         string             `json:"assignee_actor_id"`
 	OriginRoomID            string             `json:"origin_room_id"`
 	WorkRoomID              string             `json:"work_room_id"`
+	GoalIDFilter            string             `json:"goal_id_filter"`
 	IncludeArchived         bool               `json:"include_archived"`
 	HasCursor               bool               `json:"has_cursor"`
 	CursorUpdatedAt         pgtype.Timestamptz `json:"cursor_updated_at"`
@@ -995,6 +1002,7 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 		arg.AssigneeActorID,
 		arg.OriginRoomID,
 		arg.WorkRoomID,
+		arg.GoalIDFilter,
 		arg.IncludeArchived,
 		arg.HasCursor,
 		arg.CursorUpdatedAt,
@@ -1050,6 +1058,7 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 			&i.SnoozedUntil,
 			&i.ExternalLinks,
 			&i.ExternalTaint,
+			&i.GoalID,
 		); err != nil {
 			return nil, err
 		}
@@ -1072,7 +1081,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
 FROM work_items wi
 WHERE wi.tenant_id = $1::text
   AND ($2::boolean OR wi.archived_at IS NULL)
@@ -1216,6 +1225,7 @@ func (q *Queries) ListWorkItemsForRoom(ctx context.Context, arg ListWorkItemsFor
 			&i.SnoozedUntil,
 			&i.ExternalLinks,
 			&i.ExternalTaint,
+			&i.GoalID,
 		); err != nil {
 			return nil, err
 		}
@@ -1297,7 +1307,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
 `
 
 type SetWorkItemArchivedParams struct {
@@ -1357,6 +1367,7 @@ func (q *Queries) SetWorkItemArchived(ctx context.Context, arg SetWorkItemArchiv
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -1398,7 +1409,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
 `
 
 type TransitionWorkItemParams struct {
@@ -1464,6 +1475,7 @@ func (q *Queries) TransitionWorkItem(ctx context.Context, arg TransitionWorkItem
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -1531,10 +1543,11 @@ SET title=$1,
     wake_source=$5,
     snoozed_until=$6,
     external_links=$7::jsonb,
-    updated_by_actor_id=$8,
+    goal_id=$8::text,
+    updated_by_actor_id=$9,
     version=version+1,
     updated_at=now()
-WHERE id=$9::text AND tenant_id=$10::text
+WHERE id=$10::text AND tenant_id=$11::text
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -1544,7 +1557,7 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
 `
 
 type UpdateWorkItemMetadataParams struct {
@@ -1555,6 +1568,7 @@ type UpdateWorkItemMetadataParams struct {
 	WakeSource       pgtype.Text        `json:"wake_source"`
 	SnoozedUntil     pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks    []byte             `json:"external_links"`
+	GoalID           pgtype.Text        `json:"goal_id"`
 	UpdatedByActorID string             `json:"updated_by_actor_id"`
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`
@@ -1569,6 +1583,7 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		arg.WakeSource,
 		arg.SnoozedUntil,
 		arg.ExternalLinks,
+		arg.GoalID,
 		arg.UpdatedByActorID,
 		arg.ID,
 		arg.TenantID,
@@ -1616,6 +1631,7 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }

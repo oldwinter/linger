@@ -175,7 +175,7 @@ describe("WorkItemPairPage", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Service unavailable.");
     expect(
-      await screen.findByText("This Work Item is not on the Dashboard."),
+      await screen.findByText("This Work Item is not in Tasks."),
     ).toBeVisible();
 
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));

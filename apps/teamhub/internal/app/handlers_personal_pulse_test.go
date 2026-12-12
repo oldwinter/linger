@@ -16,22 +16,31 @@ import (
 )
 
 type stubPersonalPulseService struct {
-	getMomentsFn     func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error)
-	recordFeedbackFn func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error)
-	listIdeasFn      func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.IdeaListResult, error)
-	createIdeaFn     func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error)
-	distillIdeasFn   func(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DistillIdeasResult, error)
-	updateIdeaFn     func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error)
-	deleteIdeaFn     func(ctx context.Context, tenantID, ownerActorID, ideaID string) error
-	promoteIdeaFn    func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error)
-	listGoalsFn      func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.GoalListResult, error)
-	createGoalFn     func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error)
-	updateGoalFn     func(ctx context.Context, tenantID, ownerActorID, goalID string, input personalpulse.UpdateGoalInput) (personalpulse.Goal, error)
-	deleteGoalFn     func(ctx context.Context, tenantID, ownerActorID, goalID string) error
+	getMomentsFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error)
+	markMomentsSeenFn   func(ctx context.Context, tenantID, ownerActorID string) (time.Time, error)
+	recordFeedbackFn    func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error)
+	listIdeasFn         func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.IdeaListResult, error)
+	createIdeaFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateIdeaInput) (personalpulse.Idea, error)
+	distillIdeasFn      func(ctx context.Context, tenantID, ownerActorID string) (personalpulse.DistillIdeasResult, error)
+	updateIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.UpdateIdeaInput) (personalpulse.Idea, error)
+	deleteIdeaFn        func(ctx context.Context, tenantID, ownerActorID, ideaID string) error
+	promoteIdeaFn       func(ctx context.Context, tenantID, ownerActorID, ideaID string, input personalpulse.PromoteIdeaInput) (personalpulse.PromoteIdeaResult, error)
+	listGoalsFn         func(ctx context.Context, tenantID, ownerActorID, statusFilter string) (personalpulse.GoalListResult, error)
+	createGoalFn        func(ctx context.Context, tenantID, ownerActorID string, input personalpulse.CreateGoalInput) (personalpulse.Goal, error)
+	updateGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string, input personalpulse.UpdateGoalInput) (personalpulse.Goal, error)
+	deleteGoalFn        func(ctx context.Context, tenantID, ownerActorID, goalID string) error
+	spawnGoalWorkItemFn func(ctx context.Context, accountID, tenantID, ownerActorID, goalID string, input personalpulse.SpawnGoalWorkItemInput) (personalpulse.SpawnGoalWorkItemResult, error)
+	reconcileHealthsFn  func(ctx context.Context) (int, error)
 }
 
 func (s *stubPersonalPulseService) GetMomentsEdition(ctx context.Context, tenantID, ownerActorID string, input personalpulse.MomentsEditionInput) (personalpulse.MomentsEditionResult, error) {
 	return s.getMomentsFn(ctx, tenantID, ownerActorID, input)
+}
+func (s *stubPersonalPulseService) MarkMomentsSeen(ctx context.Context, tenantID, ownerActorID string) (time.Time, error) {
+	if s.markMomentsSeenFn != nil {
+		return s.markMomentsSeenFn(ctx, tenantID, ownerActorID)
+	}
+	return time.Now().UTC(), nil
 }
 func (s *stubPersonalPulseService) RecordMomentFeedback(ctx context.Context, tenantID, ownerActorID string, input personalpulse.RecordMomentFeedbackInput) (personalpulse.RecordMomentFeedbackResult, error) {
 	return s.recordFeedbackFn(ctx, tenantID, ownerActorID, input)
@@ -65,6 +74,18 @@ func (s *stubPersonalPulseService) UpdateGoal(ctx context.Context, tenantID, own
 }
 func (s *stubPersonalPulseService) DeleteGoal(ctx context.Context, tenantID, ownerActorID, goalID string) error {
 	return s.deleteGoalFn(ctx, tenantID, ownerActorID, goalID)
+}
+func (s *stubPersonalPulseService) SpawnGoalWorkItem(ctx context.Context, accountID, tenantID, ownerActorID, goalID string, input personalpulse.SpawnGoalWorkItemInput) (personalpulse.SpawnGoalWorkItemResult, error) {
+	if s.spawnGoalWorkItemFn != nil {
+		return s.spawnGoalWorkItemFn(ctx, accountID, tenantID, ownerActorID, goalID, input)
+	}
+	return personalpulse.SpawnGoalWorkItemResult{}, nil
+}
+func (s *stubPersonalPulseService) ReconcileActiveGoalHealths(ctx context.Context) (int, error) {
+	if s.reconcileHealthsFn != nil {
+		return s.reconcileHealthsFn(ctx)
+	}
+	return 0, nil
 }
 
 func newPersonalPulseTestContext(method, path, body, tenantParam, idKey, idVal, sessionTenant, sessionActor string) (*gin.Context, *httptest.ResponseRecorder) {

@@ -18,13 +18,14 @@ describe("Work Item Dashboard filter model", () => {
     expect(
       createWorkItemDashboardFilters(
         new URLSearchParams(
-          "room=room-launch&state=waiting&priority=urgent&assignment=mine&execution=running&archived=true",
+          "room=room-launch&goal=goal_launch&state=waiting&priority=urgent&assignment=mine&execution=running&archived=true",
         ),
       ),
     ).toEqual({
       archived: true,
       assignment: "mine",
       execution: "running",
+      goal: "goal_launch",
       priority: "urgent",
       room: "room-launch",
       state: "waiting",
@@ -46,13 +47,14 @@ describe("Work Item Dashboard filter model", () => {
         archived: true,
         assignment: "unassigned",
         execution: "failed",
+        goal: "goal_launch",
         priority: "low",
         room: "room-launch",
         state: "waiting",
         text: "",
       }),
     ).toBe(
-      "room=room-launch&state=waiting&priority=low&assignment=unassigned&execution=failed&archived=true",
+      "room=room-launch&goal=goal_launch&state=waiting&priority=low&assignment=unassigned&execution=failed&archived=true",
     );
     expect(
       workItemDashboardFiltersSearch(EMPTY_WORK_ITEM_DASHBOARD_FILTERS),
@@ -73,6 +75,7 @@ describe("Work Item Dashboard filter model", () => {
       archived: true,
       assignment: "mine" as const,
       execution: "running" as const,
+      goal: "goal_launch",
       priority: "high" as const,
       room: "room-launch",
       state: "waiting" as const,
@@ -105,6 +108,7 @@ describe("Work Item Dashboard filter model", () => {
       archived: true,
       assignment: "mine" as const,
       execution: "waiting_for_approval" as const,
+      goal: "goal_launch",
       priority: "high" as const,
       room: "room-launch",
       state: "waiting" as const,
@@ -118,9 +122,10 @@ describe("Work Item Dashboard filter model", () => {
     ).toEqual(filters);
   });
 
-  it("keeps Room and the title query out of the list request and its cache key", () => {
+  it("keeps Room, Goal, and the title query out of the list request and its cache key", () => {
     const filters = {
       ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS,
+      goal: "goal_launch",
       room: "room-launch",
       text: "plan release",
     };
@@ -136,6 +141,7 @@ describe("Work Item Dashboard filter model", () => {
           archived: true,
           assignment: "mine",
           execution: "running",
+          goal: "",
           priority: "high",
           room: "",
           state: "waiting",

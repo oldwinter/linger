@@ -43,12 +43,20 @@ export type PersonalGoalCheckpoint =
   components["schemas"]["PersonalGoalCheckpoint"];
 export type PersonalGoalCheckpointInput =
   components["schemas"]["PersonalGoalCheckpointInput"];
+export type PersonalGoalLinkedWorkItem =
+  components["schemas"]["PersonalGoalLinkedWorkItem"];
 export type PersonalGoalBoundaries =
   components["schemas"]["PersonalGoalBoundaries"];
 export type PersonalGoalListResponse =
   components["schemas"]["PersonalGoalListResponse"];
 export type PromotePersonalIdeaResponse =
   components["schemas"]["PromotePersonalIdeaResponse"];
+export type SpawnPersonalGoalWorkItemRequest =
+  components["schemas"]["SpawnPersonalGoalWorkItemRequest"];
+export type SpawnPersonalGoalWorkItemResponse =
+  components["schemas"]["SpawnPersonalGoalWorkItemResponse"];
+export type MarkPersonalMomentsSeenResponse =
+  components["schemas"]["MarkPersonalMomentsSeenResponse"];
 
 export type MomentsCategoryFilter = "all" | PersonalMomentCategory;
 export type IdeaStatusFilter = "all" | PersonalIdeaStatus;
@@ -57,8 +65,15 @@ export type GoalStatusFilter = "all" | PersonalGoalStatus;
 export function momentsEditionQueryKey(
   tenantId: string,
   category: MomentsCategoryFilter = "all",
+  day?: string,
+  includeHidden = false,
 ) {
-  return ["personal-pulse", "moments", tenantId, { category }] as const;
+  return [
+    "personal-pulse",
+    "moments",
+    tenantId,
+    { category, day: day ?? "today", includeHidden },
+  ] as const;
 }
 
 export function personalIdeasQueryKey(
@@ -78,8 +93,11 @@ export function personalGoalsQueryKey(
 export function useMomentsEdition(
   tenantId: string,
   category: MomentsCategoryFilter = "all",
+  day?: string,
+  includeHidden = false,
 ) {
   const runtime = useOptionalTeamHubRuntime();
+  const effectiveDay = day ?? dayKey(new Date());
   return useQuery({
     enabled: Boolean(runtime && tenantId),
     placeholderData: keepPreviousData,
@@ -93,14 +111,43 @@ export function useMomentsEdition(
           {
             params: {
               path: { tenantId },
-              query: { category, day: dayKey(new Date()) },
+              query: {
+                category,
+                day: effectiveDay,
+                include_hidden: includeHidden || undefined,
+              },
             },
           },
         ),
       );
     },
-    queryKey: momentsEditionQueryKey(tenantId, category),
+    queryKey: momentsEditionQueryKey(tenantId, category, day, includeHidden),
     staleTime: 20_000,
+  });
+}
+
+export function useMarkMomentsSeen(tenantId: string) {
+  const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (): Promise<MarkPersonalMomentsSeenResponse> => {
+      if (!runtime) {
+        throw new Error("TeamHub runtime unavailable");
+      }
+      return await teamHubData(
+        runtime.client.api.POST(
+          "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
+          {
+            params: { path: { tenantId } },
+          },
+        ),
+      );
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "moments", tenantId],
+      });
+    },
   });
 }
 
@@ -112,7 +159,11 @@ export function useRecordMomentFeedback(tenantId: string) {
       momentKey: string;
       action: PersonalMomentFeedbackAction;
       subjectTitle?: string;
+      momentKind?: string;
       note?: string;
+      promoteToRule?: boolean;
+      ruleText?: string;
+      snoozeHours?: number;
     }): Promise<PersonalMomentFeedbackResponse> => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
@@ -124,7 +175,11 @@ export function useRecordMomentFeedback(tenantId: string) {
             body: {
               action: input.action,
               moment_key: input.momentKey,
+              moment_kind: input.momentKind,
               note: input.note,
+              promote_to_rule: Boolean(input.promoteToRule),
+              rule_text: input.ruleText,
+              snooze_hours: input.snoozeHours,
               subject_title: input.subjectTitle,
             },
             params: { path: { tenantId } },
@@ -476,8 +531,9 @@ export function useSendToAnotherMe(tenantId: string) {
 }
 
 /**
- * Creates a real TeamHub Work Item and binds it to a Goal (and optionally to a
- * specific checkpoint) so Goals drive real local execution instead of static checklists.
+ * Atomically creates a TeamHub Work Item bound to a Goal (and optionally a
+ * checkpoint) via work_items.goal_id, assigns Another Me when available, and
+ * embeds active Goal guardrails in one server transaction.
  */
 export function useSpawnGoalWorkItem(tenantId: string) {
   const runtime = useOptionalTeamHubRuntime();
@@ -485,56 +541,32 @@ export function useSpawnGoalWorkItem(tenantId: string) {
   return useMutation({
     mutationFn: async (input: {
       goalId: string;
-      goalTitle: string;
+      goalTitle?: string;
       title: string;
-      description: string;
+      description?: string;
       checkpointId?: string;
+      priority?: SpawnPersonalGoalWorkItemRequest["priority"];
+      assignAnotherMe?: boolean;
     }) => {
       if (!runtime) {
         throw new Error("TeamHub runtime unavailable");
       }
-      const anotherMe = await teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
-          params: { path: { tenantId } },
-        }),
-      ).catch(() => null);
-
-      const created = await teamHubData(
-        runtime.client.api.POST("/v0/tenants/{tenantId}/work-items", {
-          body: {
-            description: `${input.description}\n\nGoal: ${input.goalTitle} (${input.goalId})`,
-            kind: "issue",
-            origin_room_id: anotherMe?.room_id || undefined,
-            priority: "medium",
-            title: input.title,
-          },
-          params: {
-            header: idempotencyHeader(createTeamHubIdempotencyKey()),
-            path: { tenantId },
-          },
-        }),
-      );
-
-      const updatedGoal = await teamHubData(
-        runtime.client.api.PATCH(
-          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      const response = await teamHubData(
+        runtime.client.api.POST(
+          "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
           {
             body: {
-              checkpoint_verification: input.checkpointId
-                ? {
-                    checkpoint_id: input.checkpointId,
-                    verified: false,
-                    work_item_id: created.id,
-                  }
-                : undefined,
-              link_work_item_id: created.id,
+              assign_another_me: input.assignAnotherMe ?? true,
+              checkpoint_id: input.checkpointId,
+              description: input.description,
+              priority: input.priority ?? "medium",
+              title: input.title,
             },
             params: { path: { goalId: input.goalId, tenantId } },
           },
         ),
       );
-
-      return { goal: updatedGoal, workItem: created };
+      return { goal: response.goal, workItem: response.work_item };
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({

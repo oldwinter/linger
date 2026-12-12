@@ -35,6 +35,12 @@ const (
 const (
 	// maxRuleRunes matches the length Memory's dreaming may write.
 	maxRuleRunes = 200
+	// maxSpecificRules matches the DB CHECK constraint on proactive_guidelines.rules.
+	maxSpecificRules = 20
+	// maxClues matches the DB CHECK constraint on proactive_guidelines.clues.
+	maxClues = 20
+	// clueRetentionDays matches Memory dreaming's 14-day clue retention window.
+	clueRetentionDays = 14
 	// maxDeletedRules bounds what deleted rules are remembered against
 	// relearning; the oldest go first.
 	maxDeletedRules = 20
@@ -200,6 +206,9 @@ var ErrRuleNotFound = errors.New("proactive rule not found")
 
 // ErrInvalidRule means a rule command or a divergence is malformed.
 var ErrInvalidRule = errors.New("proactive rule command is invalid")
+
+// ErrRuleLimitReached means the Human's proactive rule book already holds the maximum allowed rules.
+var ErrRuleLimitReached = errors.New("proactive rule limit reached")
 
 // ShadowDivergence is one matter a Run judged differently from a shadow rule.
 type ShadowDivergence struct {
@@ -430,71 +439,234 @@ func (s *Service) appendGuideline(ctx context.Context, owner Owner, ruleID, note
 // guideline book. If an active rule with the same text already exists, it is
 // returned unchanged so repeated clicks from Moments feedback stay idempotent.
 func (s *Service) AddHumanRule(ctx context.Context, owner Owner, text string, changeNote string) (Rule, error) {
+	return s.UpsertHumanRuleReplacing(ctx, owner, "", text, changeNote)
+}
+
+// UpsertHumanRuleReplacing writes one active Human-authored rule, replacing
+// replaceRuleID in place when provided so changing feedback on the same item
+// never leaves conflicting permanent rules behind.
+func (s *Service) UpsertHumanRuleReplacing(ctx context.Context, owner Owner, replaceRuleID, text, changeNote string) (Rule, error) {
 	cleaned := strings.TrimSpace(text)
-	if cleaned == "" || utf8.RuneCountInString(cleaned) > maxRuleRunes {
+	if cleaned == "" || !utf8.ValidString(cleaned) || strings.ContainsRune(cleaned, 0) || utf8.RuneCountInString(cleaned) > maxRuleRunes {
 		return Rule{}, ErrInvalidRule
 	}
 	note := strings.TrimSpace(changeNote)
 	if note == "" {
 		note = "human added rule"
 	}
+	replaceRuleID = strings.TrimSpace(replaceRuleID)
 	for attempt := 0; ; attempt++ {
 		queries := store.New(s.pool)
 		guideline, err := latestGuideline(ctx, queries, owner)
 		if err != nil {
 			return Rule{}, err
 		}
-		for _, existing := range guideline.Rules {
+		now := s.clockNow().UTC()
+		nextVersion := guideline.Version + 1
+
+		replaceIdx := -1
+		if replaceRuleID != "" {
+			replaceIdx = guideline.rule(replaceRuleID)
+		}
+		for i, existing := range guideline.Rules {
 			if existing.Status == RuleActive && strings.EqualFold(strings.TrimSpace(existing.Text), cleaned) {
+				if replaceIdx >= 0 && replaceIdx != i {
+					guideline.Rules = slices.Delete(guideline.Rules, replaceIdx, replaceIdx+1)
+					if err := s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note); err != nil {
+						if attempt < 2 && isGuidelineVersionTaken(err) {
+							continue
+						}
+						return Rule{}, err
+					}
+				}
 				return existing, nil
 			}
 		}
-		now := s.clockNow().UTC()
-		nextVersion := guideline.Version + 1
-		created := Rule{
-			ID:               ids.New("rule"),
-			Text:             cleaned,
-			Status:           RuleActive,
-			Pinned:           false,
-			Source:           RuleByHuman,
-			CreatedAt:        now,
-			PromotedAt:       &now,
-			GuidelineVersion: nextVersion,
-			Mandate:          MandateNone,
+
+		var resultRule Rule
+		if replaceIdx >= 0 {
+			guideline.Rules[replaceIdx].Text = cleaned
+			guideline.Rules[replaceIdx].Status = RuleActive
+			guideline.Rules[replaceIdx].Source = RuleByHuman
+			guideline.Rules[replaceIdx].GuidelineVersion = nextVersion
+			if guideline.Rules[replaceIdx].PromotedAt == nil {
+				guideline.Rules[replaceIdx].PromotedAt = &now
+			}
+			resultRule = guideline.Rules[replaceIdx]
+		} else {
+			if len(guideline.Rules) >= maxSpecificRules {
+				return Rule{}, ErrRuleLimitReached
+			}
+			resultRule = Rule{
+				ID:               ids.New("pr"),
+				Text:             cleaned,
+				Status:           RuleActive,
+				Pinned:           false,
+				Source:           RuleByHuman,
+				CreatedAt:        now,
+				PromotedAt:       &now,
+				GuidelineVersion: nextVersion,
+				Mandate:          MandateNone,
+			}
+			guideline.Rules = append(guideline.Rules, resultRule)
 		}
-		guideline.Rules = append(guideline.Rules, created)
-		rulesJSON, err := json.Marshal(guideline.Rules)
-		if err != nil {
-			return Rule{}, err
-		}
-		if guideline.DeletedRules == nil {
-			guideline.DeletedRules = []DeletedRule{}
-		}
-		deletedJSON, err := json.Marshal(guideline.DeletedRules)
-		if err != nil {
-			return Rule{}, err
-		}
-		cluesJSON := guideline.Clues
-		if len(cluesJSON) == 0 {
-			cluesJSON = json.RawMessage("[]")
-		}
-		err = queries.InsertProactiveGuideline(ctx, store.InsertProactiveGuidelineParams{
-			TenantID:     owner.TenantID,
-			OwnerActorID: owner.ActorID,
-			Version:      int32(nextVersion),
-			Rules:        rulesJSON,
-			DeletedRules: deletedJSON,
-			Clues:        cluesJSON,
-			ChangeNote:   note,
-		})
+
+		err = s.insertGuidelineVersion(ctx, queries, owner, nextVersion, guideline, note)
 		if attempt < 2 && isGuidelineVersionTaken(err) {
 			continue
 		}
 		if err != nil {
 			return Rule{}, err
 		}
-		return created, nil
+		return resultRule, nil
 	}
+}
+
+// DeleteRuleIfExists removes ruleID from the Human's proactive guideline book
+// when present and succeeds silently if the rule was already removed.
+func (s *Service) DeleteRuleIfExists(ctx context.Context, owner Owner, ruleID string) error {
+	ruleID = strings.TrimSpace(ruleID)
+	if ruleID == "" {
+		return nil
+	}
+	_, err := s.DeleteRule(ctx, owner, ruleID)
+	if errors.Is(err, ErrRuleNotFound) {
+		return nil
+	}
+	return err
+}
+
+// RecordMomentClue records or increments a quiet learning clue in the owner's
+// proactive guideline book so nightly Dreaming can generalize patterns into
+// shadow rules without polluting permanent Human-authored rule slots.
+func (s *Service) RecordMomentClue(ctx context.Context, owner Owner, clue Clue, changeNote string) (Clue, error) {
+	matter := strings.TrimSpace(clue.Matter)
+	if matter == "" || !utf8.ValidString(matter) || strings.ContainsRune(matter, 0) {
+		return Clue{}, ErrInvalidRule
+	}
+	if utf8.RuneCountInString(matter) > 120 {
+		matter = string([]rune(matter)[:120])
+	}
+	kind := strings.TrimSpace(clue.Kind)
+	if kind == "" {
+		kind = "moments"
+	}
+	if utf8.RuneCountInString(kind) > 60 {
+		kind = string([]rune(kind)[:60])
+	}
+	switch clue.Leaning {
+	case "remind_directly", "track_for_follow_up", "stay_silent":
+	default:
+		return Clue{}, ErrInvalidRule
+	}
+	note := strings.TrimSpace(changeNote)
+	if note == "" {
+		note = "recorded clue from Moments feedback"
+	}
+	for attempt := 0; ; attempt++ {
+		queries := store.New(s.pool)
+		guideline, err := latestGuideline(ctx, queries, owner)
+		if err != nil {
+			return Clue{}, err
+		}
+		now := s.clockNow().UTC()
+		today := now.Format("2006-01-02")
+		cutoff := now.AddDate(0, 0, -clueRetentionDays).Format("2006-01-02")
+
+		var existingClues []Clue
+		if len(guideline.Clues) > 0 {
+			_ = json.Unmarshal(guideline.Clues, &existingClues)
+		}
+		kept := make([]Clue, 0, len(existingClues)+1)
+		matchedIdx := -1
+		for _, item := range existingClues {
+			if item.LastSeen != "" && item.LastSeen < cutoff {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(item.Kind), kind) &&
+				strings.EqualFold(strings.TrimSpace(item.Matter), matter) {
+				matchedIdx = len(kept)
+			}
+			kept = append(kept, item)
+		}
+
+		var saved Clue
+		if matchedIdx >= 0 {
+			kept[matchedIdx].Leaning = clue.Leaning
+			kept[matchedIdx].Seen++
+			kept[matchedIdx].LastSeen = today
+			if clue.Time != nil {
+				kept[matchedIdx].Time = clue.Time
+			}
+			saved = kept[matchedIdx]
+		} else {
+			saved = Clue{
+				Matter:   matter,
+				Kind:     kind,
+				Time:     clue.Time,
+				Leaning:  clue.Leaning,
+				Seen:     1,
+				LastSeen: today,
+			}
+			kept = append(kept, saved)
+		}
+
+		if len(kept) > maxClues {
+			slices.SortStableFunc(kept, func(a, b Clue) int {
+				if a.LastSeen != b.LastSeen {
+					return strings.Compare(b.LastSeen, a.LastSeen)
+				}
+				return b.Seen - a.Seen
+			})
+			kept = kept[:maxClues]
+		}
+
+		cluesJSON, err := json.Marshal(kept)
+		if err != nil {
+			return Clue{}, err
+		}
+		guideline.Clues = cluesJSON
+		err = s.insertGuidelineVersion(ctx, queries, owner, guideline.Version+1, guideline, note)
+		if attempt < 2 && isGuidelineVersionTaken(err) {
+			continue
+		}
+		if err != nil {
+			return Clue{}, err
+		}
+		return saved, nil
+	}
+}
+
+func (s *Service) insertGuidelineVersion(ctx context.Context, queries *store.Queries, owner Owner, nextVersion int, guideline Guideline, note string) error {
+	rules := guideline.Rules
+	if rules == nil {
+		rules = []Rule{}
+	}
+	rulesJSON, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	deleted := guideline.DeletedRules
+	if deleted == nil {
+		deleted = []DeletedRule{}
+	}
+	deletedJSON, err := json.Marshal(deleted)
+	if err != nil {
+		return err
+	}
+	cluesJSON := guideline.Clues
+	if len(cluesJSON) == 0 {
+		cluesJSON = json.RawMessage("[]")
+	}
+	return queries.InsertProactiveGuideline(ctx, store.InsertProactiveGuidelineParams{
+		TenantID:     owner.TenantID,
+		OwnerActorID: owner.ActorID,
+		Version:      int32(nextVersion),
+		Rules:        rulesJSON,
+		DeletedRules: deletedJSON,
+		Clues:        cluesJSON,
+		ChangeNote:   note,
+	})
 }
 
 func isGuidelineVersionTaken(err error) bool {

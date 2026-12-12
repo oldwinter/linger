@@ -4305,6 +4305,11 @@ paths:
           in: query
           schema:
             $ref: '../components/common.yaml#/components/schemas/Id'
+        - name: goal_id
+          in: query
+          description: Filter Work Items linked to a specific Personal Goal.
+          schema:
+            $ref: '../components/common.yaml#/components/schemas/Id'
         - name: archived
           in: query
           schema:
@@ -7191,6 +7196,8 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsEdition'
   /v0/tenants/{tenantId}/personal-pulse/moments/feedback:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentFeedback'
+  /v0/tenants/{tenantId}/personal-pulse/moments/seen:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalMomentsSeen'
   /v0/tenants/{tenantId}/personal-pulse/ideas:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalIdeas'
   /v0/tenants/{tenantId}/personal-pulse/ideas/distill:
@@ -7203,6 +7210,8 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoals'
   /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
+  /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item:
+    $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoalSpawnWorkItem'
   /v0/channels:
     get:
       tags: [Channels]

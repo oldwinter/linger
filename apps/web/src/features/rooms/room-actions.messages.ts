@@ -82,10 +82,10 @@ export const roomActionsMessages = defineMessages("roomActions", {
   handOffThreadNotice:
     "A thread stays with its room. Hand work off from the room itself.",
   handOffDescription:
-    "Name the job. The person you choose keeps it, and it shows up on the dashboard.",
+    "Name the job. The person you choose keeps it, and it shows up in Tasks.",
   handOffFallbackAssignee: "They",
-  handOffDone: "{name} has it. It waits on the dashboard.",
-  handOffSeeDashboard: "See it on the dashboard",
+  handOffDone: "{name} has it. It waits in Tasks.",
+  handOffSeeDashboard: "See it in Tasks",
   handOffJobLabel: "What needs doing",
   handOffJobPlaceholder: "e.g., Draft the release notes",
   handOffNoCandidates: "There is no one else here to hand work to.",

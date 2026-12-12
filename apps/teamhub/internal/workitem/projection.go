@@ -9,15 +9,23 @@ import (
 )
 
 func loadItems(ctx context.Context, queries *store.Queries, records []store.WorkItem) ([]Item, error) {
+	return loadItemsForViewer(ctx, queries, records, "")
+}
+
+func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []store.WorkItem, viewerActorID string) ([]Item, error) {
 	if len(records) == 0 {
 		return []Item{}, nil
 	}
 	workItemIDs := make([]string, 0, len(records))
 	actorIDs := map[string]struct{}{}
+	goalIDSet := map[string]struct{}{}
 	for _, record := range records {
 		workItemIDs = append(workItemIDs, record.ID)
 		actorIDs[record.CreatedByActorID] = struct{}{}
 		actorIDs[record.UpdatedByActorID] = struct{}{}
+		if record.GoalID.Valid && record.GoalID.String != "" {
+			goalIDSet[record.GoalID.String] = struct{}{}
+		}
 	}
 	references, err := queries.ListWorkItemDescriptionReferencesByItems(ctx, workItemIDs)
 	if err != nil {
@@ -38,6 +46,25 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 	mandates, err := loadMandates(ctx, queries, workItemIDs)
 	if err != nil {
 		return nil, err
+	}
+	goalTitles := map[string]string{}
+	if len(goalIDSet) > 0 {
+		goalIDs := make([]string, 0, len(goalIDSet))
+		for gid := range goalIDSet {
+			goalIDs = append(goalIDs, gid)
+		}
+		goalRows, goalErr := queries.ListPersonalGoalTitlesByIDs(ctx, store.ListPersonalGoalTitlesByIDsParams{
+			TenantID: records[0].TenantID,
+			GoalIds:  goalIDs,
+		})
+		if goalErr != nil {
+			return nil, goalErr
+		}
+		for _, g := range goalRows {
+			if viewerActorID == "" || g.OwnerActorID == viewerActorID {
+				goalTitles[g.ID] = g.Title
+			}
+		}
 	}
 	for _, reference := range references {
 		actorIDs[reference.ActorID] = struct{}{}
@@ -116,6 +143,19 @@ func loadItems(ctx context.Context, queries *store.Queries, records []store.Work
 		}
 		if record.ArchivedAt.Valid {
 			item.ArchivedAt = &record.ArchivedAt.Time
+		}
+		if record.GoalID.Valid && record.GoalID.String != "" {
+			if title, ok := goalTitles[record.GoalID.String]; ok {
+				gid := record.GoalID.String
+				item.GoalID = &gid
+				if title != "" {
+					t := title
+					item.GoalTitle = &t
+				}
+			} else if viewerActorID == "" {
+				gid := record.GoalID.String
+				item.GoalID = &gid
+			}
 		}
 		if record.TaskExecutionGeneration.Valid {
 			item.TaskExecution = &TaskExecutionSummary{

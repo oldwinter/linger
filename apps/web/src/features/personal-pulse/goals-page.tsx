@@ -9,6 +9,7 @@ import {
   Flag01Icon,
   Idea01Icon,
   LockIcon,
+  PencilEdit01Icon,
   PlusSignIcon,
   SentIcon,
   Shield01Icon,
@@ -16,7 +17,7 @@ import {
   TaskAdd01Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
@@ -46,6 +47,7 @@ import {
   type PersonalGoalCadence,
   type PersonalGoalCheckpoint,
   type PersonalGoalHealth,
+  type PersonalGoalLinkedWorkItem,
 } from "./queries";
 
 type PillTone = "danger" | "info" | "neutral" | "success" | "warning";
@@ -57,6 +59,66 @@ function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
     value === "on_change" ||
     value === "manual"
   );
+}
+
+function isPersonalGoalCheckpointKind(
+  value: string,
+): value is PersonalGoalCheckpoint["kind"] {
+  return (
+    value === "manual" || value === "work_item" || value === "local_evidence"
+  );
+}
+
+function healthReasonMessage(reason: string | undefined) {
+  switch (reason) {
+    case "approval_needed":
+      return m.goalHealthReasonApproval;
+    case "work_item_failed":
+      return m.goalHealthReasonFailed;
+    case "work_item_waiting":
+      return m.goalHealthReasonWaiting;
+    case "checkpoint_ready_to_verify":
+      return m.goalHealthReasonReadyToVerify;
+    case "past_target_date":
+      return m.goalHealthReasonPastTarget;
+    case "cadence_overdue":
+      return m.goalHealthReasonCadenceOverdue;
+    case "behind_schedule":
+      return m.goalHealthReasonBehindSchedule;
+    default:
+      return null;
+  }
+}
+
+function linkedWorkItemStatusBadge(wi: PersonalGoalLinkedWorkItem) {
+  if (wi.execution_status === "waiting_for_approval") {
+    return {
+      label: m.goalLinkedStatusWaitingApproval,
+      tone: "warning" as PillTone,
+    };
+  }
+  if (
+    (wi.state === "resolved" && wi.resolution === "failed") ||
+    wi.execution_status === "failed"
+  ) {
+    return { label: m.goalLinkedStatusFailed, tone: "danger" as PillTone };
+  }
+  if (wi.state === "resolved" && wi.resolution === "completed") {
+    return { label: m.goalLinkedStatusCompleted, tone: "success" as PillTone };
+  }
+  if (wi.state === "resolved") {
+    return { label: m.goalLinkedStatusClosed, tone: "neutral" as PillTone };
+  }
+  if (wi.execution_status === "running") {
+    return { label: m.goalLinkedStatusRunning, tone: "info" as PillTone };
+  }
+  if (wi.state === "waiting") {
+    return { label: m.goalLinkedStatusWaiting, tone: "warning" as PillTone };
+  }
+  if (wi.state === "in_progress") {
+    return { label: m.goalLinkedStatusInProgress, tone: "info" as PillTone };
+  }
+  return { label: m.goalLinkedStatusOpen, tone: "neutral" as PillTone };
 }
 
 function healthBadgeTone(health: PersonalGoalHealth): PillTone {
@@ -158,6 +220,23 @@ export function GoalsPage() {
   };
 
   const requestedGoalId = searchParams.get("goal");
+  const autoExpandedForGoalRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!requestedGoalId) {
+      autoExpandedForGoalRef.current = null;
+      return;
+    }
+    if (
+      statusFilter !== "all" &&
+      goalsQuery.isSuccess &&
+      !goals.some((g) => g.id === requestedGoalId) &&
+      autoExpandedForGoalRef.current !== requestedGoalId
+    ) {
+      autoExpandedForGoalRef.current = requestedGoalId;
+      setStatusFilter("all");
+    }
+  }, [goals, goalsQuery.isSuccess, requestedGoalId, statusFilter]);
+
   const selectedGoal = useMemo(() => {
     if (requestedGoalId) {
       const match = goals.find((g) => g.id === requestedGoalId);
@@ -439,7 +518,7 @@ export function GoalsPage() {
                   });
                   setBanner({
                     linkLabel: t(m.checkpointOpenWorkItem),
-                    linkTo: `/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(res.workItem.id)}`,
+                    linkTo: `/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(res.workItem.id)}`,
                     text: t(m.goalSpawnSuccess),
                   });
                 } catch (err) {
@@ -461,6 +540,21 @@ export function GoalsPage() {
                   selectedGoal.boundaries.write_policy
                     ? t(m.goalSteerPromptWritePolicy, {
                         policy: selectedGoal.boundaries.write_policy,
+                      })
+                    : "",
+                  selectedGoal.boundaries.budget_cap
+                    ? t(m.goalSteerPromptBudgetCap, {
+                        cap: selectedGoal.boundaries.budget_cap,
+                      })
+                    : "",
+                  selectedGoal.boundaries.quiet_hours
+                    ? t(m.goalSteerPromptQuietHours, {
+                        hours: selectedGoal.boundaries.quiet_hours,
+                      })
+                    : "",
+                  selectedGoal.boundaries.notes
+                    ? t(m.goalSteerPromptNotes, {
+                        notes: selectedGoal.boundaries.notes,
                       })
                     : "",
                   t(m.goalSteerPromptDirective, { directive }),
@@ -661,8 +755,96 @@ function GoalInspectorPanel({
   const [verifyingCpId, setVerifyingCpId] = useState<string | null>(null);
   const [evidenceInput, setEvidenceInput] = useState("");
   const [newCheckpointTitle, setNewCheckpointTitle] = useState("");
+  const [newCheckpointKind, setNewCheckpointKind] =
+    useState<PersonalGoalCheckpoint["kind"]>("local_evidence");
   const [steerInput, setSteerInput] = useState("");
+  const [editingBrief, setEditingBrief] = useState(false);
+  const [editTitle, setEditTitle] = useState(goal.title);
+  const [editOutcome, setEditOutcome] = useState(goal.outcome);
+  const [editCadence, setEditCadence] = useState<PersonalGoalCadence>(
+    goal.cadence,
+  );
+  const [editTargetDate, setEditTargetDate] = useState(goal.target_date ?? "");
+  const [editWritePolicy, setEditWritePolicy] = useState(
+    goal.boundaries.write_policy ?? "",
+  );
+  const [editBudgetCap, setEditBudgetCap] = useState(
+    goal.boundaries.budget_cap ?? "",
+  );
+  const [editQuietHours, setEditQuietHours] = useState(
+    goal.boundaries.quiet_hours ?? "",
+  );
+  const [editNotes, setEditNotes] = useState(goal.boundaries.notes ?? "");
   const isMutating = isSaving || isDeleting;
+  const reasonMsg = healthReasonMessage(goal.health_reason);
+
+  const linkedSummaries = useMemo(
+    () => goal.linked_work_items ?? [],
+    [goal.linked_work_items],
+  );
+  const linkedById = useMemo(
+    () => new Map(linkedSummaries.map((wi) => [wi.id, wi])),
+    [linkedSummaries],
+  );
+  const fallbackLinkedIds = useMemo(
+    () => goal.linked_work_item_ids.filter((id) => !linkedById.has(id)),
+    [goal.linked_work_item_ids, linkedById],
+  );
+
+  function openBriefEditor() {
+    setEditTitle(goal.title);
+    setEditOutcome(goal.outcome);
+    setEditCadence(goal.cadence);
+    setEditTargetDate(goal.target_date ?? "");
+    setEditWritePolicy(goal.boundaries.write_policy ?? "");
+    setEditBudgetCap(goal.boundaries.budget_cap ?? "");
+    setEditQuietHours(goal.boundaries.quiet_hours ?? "");
+    setEditNotes(goal.boundaries.notes ?? "");
+    setEditingBrief(true);
+  }
+
+  async function handleSaveBrief(event: FormEvent) {
+    event.preventDefault();
+    const cleanedTitle = editTitle.trim();
+    if (!cleanedTitle || goal.contract_locked || isMutating) return;
+    const saved = await onUpdate({
+      boundaries: {
+        budget_cap: editBudgetCap.trim() || undefined,
+        notes: editNotes.trim() || undefined,
+        quiet_hours: editQuietHours.trim() || undefined,
+        write_policy: editWritePolicy.trim() || undefined,
+      },
+      cadence: editCadence,
+      expected_contract_revision: goal.contract_revision,
+      outcome: editOutcome.trim(),
+      target_date: editTargetDate.trim(),
+      title: cleanedTitle,
+    });
+    if (saved) {
+      setEditingBrief(false);
+    }
+  }
+
+  function startVerifyCheckpoint(cp: PersonalGoalCheckpoint) {
+    setVerifyingCpId(cp.id);
+    if (cp.evidence_note) {
+      setEvidenceInput(cp.evidence_note);
+      return;
+    }
+    const linked =
+      cp.linked_work_item ??
+      (cp.work_item_id ? linkedById.get(cp.work_item_id) : undefined);
+    if (cp.ready_to_verify && linked) {
+      setEvidenceInput(
+        t(m.goalCheckpointDefaultEvidence, {
+          number: linked.number,
+          title: linked.title,
+        }),
+      );
+      return;
+    }
+    setEvidenceInput("");
+  }
 
   async function handleAddCheckpoint(event: FormEvent) {
     event.preventDefault();
@@ -678,13 +860,30 @@ function GoalInspectorPanel({
           verified: cp.verified,
           work_item_id: cp.work_item_id,
         })),
-        { kind: "local_evidence", title: cleaned },
+        { kind: newCheckpointKind, title: cleaned },
       ],
       expected_contract_revision: goal.contract_revision,
     });
     if (saved) {
       setNewCheckpointTitle("");
     }
+  }
+
+  async function handleRemoveCheckpoint(checkpointId: string) {
+    if (goal.contract_locked || isMutating) return;
+    await onUpdate({
+      checkpoints: goal.checkpoints
+        .filter((cp) => cp.id !== checkpointId)
+        .map((cp) => ({
+          evidence_note: cp.evidence_note,
+          id: cp.id,
+          kind: cp.kind,
+          title: cp.title,
+          verified: cp.verified,
+          work_item_id: cp.work_item_id,
+        })),
+      expected_contract_revision: goal.contract_revision,
+    });
   }
 
   async function handleConfirmVerify(checkpointId: string) {
@@ -743,9 +942,35 @@ function GoalInspectorPanel({
           <h2 className="mt-2 text-xl font-medium tracking-tight text-foreground">
             {goal.title}
           </h2>
+          {reasonMsg &&
+          (goal.health === "waiting_on_you" || goal.health === "drifting") ? (
+            <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-medium text-foreground/85">
+              <Icon icon={AlertCircleIcon} size={13} />
+              {t(reasonMsg)}
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {!goal.contract_locked ? (
+            <Button
+              className="rounded-lg"
+              disabled={isMutating}
+              onClick={() => {
+                if (editingBrief) {
+                  setEditingBrief(false);
+                } else {
+                  openBriefEditor();
+                }
+              }}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              <Icon icon={PencilEdit01Icon} size={13} />
+              {t(m.goalEditBriefButton)}
+            </Button>
+          ) : null}
           {goal.status === "active" ? (
             <>
               <Button
@@ -809,15 +1034,138 @@ function GoalInspectorPanel({
         </div>
       </div>
 
-      {/* Outcome Brief */}
-      <div className="rounded-xl bg-muted/55 p-4">
-        <p className="text-[11px] font-medium tracking-wide text-muted-foreground">
-          {t(m.goalOutcomeLabel)}
-        </p>
-        <p className="mt-1.5 text-sm leading-relaxed text-foreground">
-          {goal.outcome || t(m.goalOutcomeEmpty)}
-        </p>
-      </div>
+      {/* Outcome Brief / Unlocked Brief Editor */}
+      {editingBrief && !goal.contract_locked ? (
+        <form
+          className="flex flex-col gap-3 rounded-xl border border-border bg-muted/35 p-4"
+          onSubmit={(event) => void handleSaveBrief(event)}
+        >
+          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+            {t(m.fieldTitleLabel)}
+            <input
+              className="ui-field-control w-full text-sm text-foreground"
+              maxLength={140}
+              onChange={(e) => setEditTitle(e.target.value)}
+              required
+              type="text"
+              value={editTitle}
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+            {t(m.fieldOutcomeLabel)}
+            <textarea
+              className="ui-field-control min-h-20 w-full text-sm text-foreground"
+              maxLength={800}
+              onChange={(e) => setEditOutcome(e.target.value)}
+              value={editOutcome}
+            />
+          </label>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              {t(m.fieldCadenceLabel)}
+              <Select
+                aria-label={t(m.fieldCadenceLabel)}
+                className="w-full !border-border bg-card text-xs"
+                disabled={isMutating}
+                onValueChange={(value) => {
+                  if (isPersonalGoalCadence(value)) setEditCadence(value);
+                }}
+                value={editCadence}
+              >
+                <SelectItem value="daily">{t(m.goalCadenceDaily)}</SelectItem>
+                <SelectItem value="weekly">{t(m.goalCadenceWeekly)}</SelectItem>
+                <SelectItem value="on_change">
+                  {t(m.goalCadenceOnChange)}
+                </SelectItem>
+                <SelectItem value="manual">{t(m.goalCadenceManual)}</SelectItem>
+              </Select>
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              {t(m.fieldTargetDateLabel)}
+              <input
+                className="ui-field-control w-full text-xs text-foreground"
+                onChange={(e) => setEditTargetDate(e.target.value)}
+                type="date"
+                value={editTargetDate}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              {t(m.fieldQuietHoursLabel)}
+              <input
+                className="ui-field-control w-full text-xs text-foreground"
+                maxLength={80}
+                onChange={(e) => setEditQuietHours(e.target.value)}
+                type="text"
+                value={editQuietHours}
+              />
+            </label>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              {t(m.fieldWritePolicyLabel)}
+              <input
+                className="ui-field-control w-full text-xs text-foreground"
+                maxLength={120}
+                onChange={(e) => setEditWritePolicy(e.target.value)}
+                type="text"
+                value={editWritePolicy}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+              {t(m.fieldBudgetCapLabel)}
+              <input
+                className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
+                maxLength={120}
+                onChange={(e) => setEditBudgetCap(e.target.value)}
+                placeholder={t(m.fieldBudgetCapPlaceholder)}
+                type="text"
+                value={editBudgetCap}
+              />
+            </label>
+          </div>
+          <label className="flex flex-col gap-1 text-xs font-medium text-foreground">
+            {t(m.fieldNotesLabel)}
+            <textarea
+              className="ui-field-control min-h-16 w-full text-xs text-foreground placeholder:text-app-placeholder"
+              maxLength={400}
+              onChange={(e) => setEditNotes(e.target.value)}
+              placeholder={t(m.fieldNotesPlaceholder)}
+              value={editNotes}
+            />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button
+              className="rounded-lg"
+              disabled={isSaving}
+              onClick={() => setEditingBrief(false)}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.cancel)}
+            </Button>
+            <Button
+              className="rounded-lg"
+              disabled={!editTitle.trim() || isDeleting}
+              loading={isSaving}
+              size="compact"
+              tone="primary"
+              type="submit"
+            >
+              {t(m.save)}
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <div className="rounded-xl bg-muted/55 p-4">
+          <p className="text-[11px] font-medium tracking-wide text-muted-foreground">
+            {t(m.goalOutcomeLabel)}
+          </p>
+          <p className="mt-1.5 text-sm leading-relaxed text-foreground">
+            {goal.outcome || t(m.goalOutcomeEmpty)}
+          </p>
+        </div>
+      )}
 
       {/* Acceptance Criteria Panel */}
       <div className="flex flex-col gap-3 rounded-xl border border-border p-4">
@@ -898,8 +1246,19 @@ function GoalInspectorPanel({
           <ul className="flex flex-col divide-y divide-border/70 rounded-xl border border-border/80 bg-app-surface">
             {goal.checkpoints.map((cp) => {
               const isVerifying = verifyingCpId === cp.id;
+              const linkedWi =
+                cp.linked_work_item ??
+                (cp.work_item_id ? linkedById.get(cp.work_item_id) : undefined);
+              const linkedStatus = linkedWi
+                ? linkedWorkItemStatusBadge(linkedWi)
+                : null;
               return (
-                <li className="flex flex-col gap-2 p-3" key={cp.id}>
+                <li
+                  className={`flex flex-col gap-2 p-3 ${
+                    cp.ready_to_verify && !cp.verified ? "bg-muted/35" : ""
+                  }`}
+                  key={cp.id}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex min-w-0 flex-1 items-start gap-2.5">
                       <button
@@ -923,8 +1282,7 @@ function GoalInspectorPanel({
                               },
                             });
                           } else {
-                            setVerifyingCpId(cp.id);
-                            setEvidenceInput(cp.evidence_note ?? "");
+                            startVerifyCheckpoint(cp);
                           }
                         }}
                         type="button"
@@ -942,6 +1300,14 @@ function GoalInspectorPanel({
                         >
                           {cp.title}
                         </p>
+                        {cp.ready_to_verify && !cp.verified && linkedWi ? (
+                          <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-foreground">
+                            <Icon icon={CheckmarkCircle02Icon} size={12} />
+                            {t(m.goalCheckpointReadyBanner, {
+                              number: linkedWi.number,
+                            })}
+                          </p>
+                        ) : null}
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">
                           <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
                             {t(checkpointKindMessage(cp.kind))}
@@ -953,12 +1319,25 @@ function GoalInspectorPanel({
                           ) : null}
                           {cp.work_item_id ? (
                             <Link
-                              className="inline-flex items-center gap-1 rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground underline-offset-2 hover:underline"
-                              to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(cp.work_item_id)}`}
+                              className="inline-flex max-w-full items-center gap-1 rounded bg-card px-1.5 py-0.5 text-[10px] font-medium text-foreground underline-offset-2 hover:underline"
+                              to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(cp.work_item_id)}`}
                             >
-                              {t(m.checkpointOpenWorkItem)}
-                              <Icon icon={ArrowRight01Icon} size={10} />
+                              <span className="truncate">
+                                {linkedWi
+                                  ? `#${linkedWi.number} · ${linkedWi.title}`
+                                  : t(m.checkpointOpenWorkItem)}
+                              </span>
+                              <Icon
+                                className="shrink-0"
+                                icon={ArrowRight01Icon}
+                                size={10}
+                              />
                             </Link>
+                          ) : null}
+                          {linkedStatus ? (
+                            <StatusPill tone={linkedStatus.tone}>
+                              {t(linkedStatus.label)}
+                            </StatusPill>
                           ) : null}
                         </div>
                         {cp.evidence_note ? (
@@ -989,15 +1368,29 @@ function GoalInspectorPanel({
                       ) : null}
                       {!cp.verified && !isVerifying ? (
                         <button
-                          className="rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                          className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${
+                            cp.ready_to_verify
+                              ? "border-foreground bg-foreground text-background hover:opacity-90"
+                              : "border-border bg-card text-foreground hover:border-foreground"
+                          }`}
                           disabled={isMutating}
-                          onClick={() => {
-                            setVerifyingCpId(cp.id);
-                            setEvidenceInput(cp.evidence_note ?? "");
-                          }}
+                          onClick={() => startVerifyCheckpoint(cp)}
                           type="button"
                         >
                           {t(m.checkpointVerify)}
+                        </button>
+                      ) : null}
+                      {!goal.contract_locked ? (
+                        <button
+                          aria-label={t(m.goalCheckpointRemove)}
+                          className="inline-flex size-6 items-center justify-center rounded-md border border-border bg-card text-muted-foreground transition-colors hover:border-destructive/40 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                          data-voice-risk="never"
+                          disabled={isMutating}
+                          onClick={() => void handleRemoveCheckpoint(cp.id)}
+                          title={t(m.goalCheckpointRemove)}
+                          type="button"
+                        >
+                          <Icon icon={Cancel01Icon} size={11} />
                         </button>
                       ) : null}
                     </div>
@@ -1048,9 +1441,30 @@ function GoalInspectorPanel({
 
           {!goal.contract_locked ? (
             <form
-              className="mt-1 flex items-center gap-2"
+              className="mt-1 flex flex-wrap items-center gap-2"
               onSubmit={(event) => void handleAddCheckpoint(event)}
             >
+              <Select
+                aria-label={t(m.goalCheckpointsTitle)}
+                className="w-32 shrink-0 !border-border bg-card text-xs"
+                disabled={isMutating}
+                onValueChange={(value) => {
+                  if (isPersonalGoalCheckpointKind(value)) {
+                    setNewCheckpointKind(value);
+                  }
+                }}
+                value={newCheckpointKind}
+              >
+                <SelectItem value="local_evidence">
+                  {t(m.checkpointKindEvidence)}
+                </SelectItem>
+                <SelectItem value="work_item">
+                  {t(m.checkpointKindWorkItem)}
+                </SelectItem>
+                <SelectItem value="manual">
+                  {t(m.checkpointKindManual)}
+                </SelectItem>
+              </Select>
               <input
                 className="min-w-0 flex-1 rounded-lg border border-border bg-app-surface px-3 py-1.5 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
                 maxLength={180}
@@ -1110,16 +1524,64 @@ function GoalInspectorPanel({
 
         <div className="flex flex-col justify-between gap-3 rounded-xl border border-border p-4">
           <div>
-            <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
-              {t(m.goalLinkedWorkTitle)}
-            </h3>
-            {goal.linked_work_item_ids.length > 0 ? (
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-medium tracking-wide text-muted-foreground">
+                {t(m.goalLinkedWorkTitle)}
+              </h3>
+              <Link
+                className="inline-flex items-center gap-1 rounded text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                to={`/t/${encodeURIComponent(tenantId)}/dashboard?goal=${encodeURIComponent(goal.id)}`}
+              >
+                {t(m.goalViewInTasks)}
+                <Icon icon={ArrowRight01Icon} size={11} />
+              </Link>
+            </div>
+            {linkedSummaries.length > 0 || fallbackLinkedIds.length > 0 ? (
               <ul className="mt-2.5 flex flex-col gap-1.5">
-                {goal.linked_work_item_ids.map((wiId) => (
-                  <li key={wiId}>
+                {linkedSummaries.map((wi) => {
+                  const status = linkedWorkItemStatusBadge(wi);
+                  return (
+                    <li
+                      className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
+                      key={wi.id}
+                    >
+                      <Link
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
+                        to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wi.id)}`}
+                      >
+                        <span className="min-w-0 flex-1 truncate">
+                          <span className="mr-1.5 font-mono text-[11px] text-muted-foreground">
+                            #{wi.number}
+                          </span>
+                          {wi.title}
+                        </span>
+                        <StatusPill tone={status.tone}>
+                          {t(status.label)}
+                        </StatusPill>
+                      </Link>
+                      <button
+                        aria-label={t(m.goalUnlinkWorkItem)}
+                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                        disabled={isMutating}
+                        onClick={() =>
+                          void onUpdate({ unlink_work_item_id: wi.id })
+                        }
+                        title={t(m.goalUnlinkWorkItem)}
+                        type="button"
+                      >
+                        <Icon icon={Cancel01Icon} size={11} />
+                      </button>
+                    </li>
+                  );
+                })}
+                {fallbackLinkedIds.map((wiId) => (
+                  <li
+                    className="flex items-center gap-1.5 rounded-lg border border-border bg-app-surface px-2.5 py-2"
+                    key={wiId}
+                  >
                     <Link
-                      className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-app-surface px-3 py-2 text-xs font-medium text-foreground transition-colors hover:border-border-hover"
-                      to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(wiId)}`}
+                      className="flex min-w-0 flex-1 items-center justify-between gap-2 text-xs font-medium text-foreground transition-colors hover:underline"
+                      to={`/t/${encodeURIComponent(tenantId)}/dashboard/${encodeURIComponent(wiId)}`}
                     >
                       <span className="min-w-0 flex-1 truncate font-mono">
                         {wiId}
@@ -1130,6 +1592,18 @@ function GoalInspectorPanel({
                         size={12}
                       />
                     </Link>
+                    <button
+                      aria-label={t(m.goalUnlinkWorkItem)}
+                      className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      disabled={isMutating}
+                      onClick={() =>
+                        void onUpdate({ unlink_work_item_id: wiId })
+                      }
+                      title={t(m.goalUnlinkWorkItem)}
+                      type="button"
+                    >
+                      <Icon icon={Cancel01Icon} size={11} />
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -1239,6 +1713,7 @@ function CreateGoalModal({
   );
   const [budgetCap, setBudgetCap] = useState("");
   const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
+  const [notes, setNotes] = useState("");
   const [lockContract, setLockContract] = useState(true);
 
   async function handleFormSubmit(event: FormEvent) {
@@ -1258,6 +1733,7 @@ function CreateGoalModal({
     await onSubmit({
       boundaries: {
         budget_cap: budgetCap.trim() || undefined,
+        notes: notes.trim() || undefined,
         quiet_hours: quietHours.trim() || undefined,
         write_policy: writePolicy.trim() || undefined,
       },
@@ -1436,6 +1912,17 @@ function CreateGoalModal({
             />
           </label>
         </div>
+
+        <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+          {t(m.fieldNotesLabel)}
+          <textarea
+            className="ui-field-control min-h-16 w-full text-xs text-foreground placeholder:text-app-placeholder"
+            maxLength={400}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder={t(m.fieldNotesPlaceholder)}
+            value={notes}
+          />
+        </label>
 
         <label className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/50 px-3 py-2.5 text-xs font-medium text-foreground">
           <input

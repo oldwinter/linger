@@ -16,8 +16,11 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 124 {
-		t.Fatalf("expected 124 actions (90 legacy + 31 Wave 1A+ + 3 Wave 1B jury) in policy table, got %d", len(all))
+	if len(all) != 125 {
+		t.Fatalf("expected 125 actions (91 legacy + 31 Wave 1A+ + 3 Wave 1B jury) in policy table, got %d", len(all))
+	}
+	if policy, ok := LookupActionPolicy("get_personal_goals"); !ok || policy.Tier != ActionTierLegacy || policy.GeneralAgentAllowed || !policy.ReadOnlySweepAllowed || !policy.TaskContextAllowed || policy.Stage1SensitiveWrite {
+		t.Fatalf("unexpected get_personal_goals policy: ok=%v policy=%+v", ok, policy)
 	}
 	if policy, ok := LookupActionPolicy("list_agent_avatars"); !ok || policy.Tier != ActionTierA || !policy.GeneralAgentAllowed || !policy.ReadOnlySweepAllowed || policy.TaskContextAllowed {
 		t.Fatalf("unexpected list_agent_avatars policy: ok=%v policy=%+v", ok, policy)
