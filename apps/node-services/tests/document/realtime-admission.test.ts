@@ -70,6 +70,34 @@ describe("RealtimeAdmissionController", () => {
     ).not.toThrow();
   });
 
+  it.each([0, 1])(
+    "keeps one resident slot until the last lease releases (first: %i)",
+    (index) => {
+      const admission = new RealtimeAdmissionController({
+        maxResidentDocuments: 2,
+      });
+      const leases = [
+        admission.reserveResidentDocument("one"),
+        admission.reserveResidentDocument("one"),
+      ];
+      const other = admission.reserveResidentDocument("two");
+      leases[index]!.release();
+      leases[index]!.release();
+      expect(() => admission.reserveResidentDocument("three")).toThrow(
+        RealtimeAdmissionError,
+      );
+      leases[1 - index]!.release();
+      const replacement = admission.reserveResidentDocument("one");
+      leases[1 - index]!.release();
+      expect(() => admission.reserveResidentDocument("three")).toThrow(
+        RealtimeAdmissionError,
+      );
+      replacement.release();
+      admission.reserveResidentDocument("three").release();
+      other.release();
+    },
+  );
+
   it("serializes recoveries behind the configured concurrency budget", async () => {
     const admission = new RealtimeAdmissionController({
       maxConcurrentRecoveries: 1,

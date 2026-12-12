@@ -46,7 +46,7 @@ interface RecoveryWaiter {
 export class RealtimeAdmissionController {
   readonly limits: RealtimeAdmissionLimits;
   readonly #connections = new Map<number, ConnectionState>();
-  readonly #residentDocuments = new Set<string>();
+  readonly #residentDocuments = new Map<string, number>();
   readonly #sessionConnections = new Map<string, number>();
   readonly #recoveryWaiters: RecoveryWaiter[] = [];
   #activeRecoveries = 0;
@@ -96,22 +96,24 @@ export class RealtimeAdmissionController {
   }
 
   reserveResidentDocument(documentId: string): { release(): void } {
-    if (this.#residentDocuments.has(documentId)) {
-      return { release: () => undefined };
-    }
-    if (this.#residentDocuments.size >= this.limits.maxResidentDocuments) {
+    const count = this.#residentDocuments.get(documentId) ?? 0;
+    if (
+      count === 0 &&
+      this.#residentDocuments.size >= this.limits.maxResidentDocuments
+    ) {
       throw new RealtimeAdmissionError(
         "Document Runtime resident Document capacity is exhausted",
       );
     }
-    this.#residentDocuments.add(documentId);
+    this.#residentDocuments.set(documentId, count + 1);
     let released = false;
     return {
       release: () => {
-        if (!released) {
-          released = true;
-          this.#residentDocuments.delete(documentId);
-        }
+        if (released) return;
+        released = true;
+        const remaining = this.#residentDocuments.get(documentId)! - 1;
+        if (remaining === 0) this.#residentDocuments.delete(documentId);
+        else this.#residentDocuments.set(documentId, remaining);
       },
     };
   }
