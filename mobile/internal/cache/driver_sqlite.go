@@ -35,6 +35,15 @@ func builtinDefaultOpener(ctx context.Context, path string, busyTimeout time.Dur
 	return sqliteDB{db}, nil
 }
 
+func (db sqliteDB) Close() error {
+	// Closing a pool alone leaves checked-out connections running. Acquire
+	// the single slot first so no writer can outlive a host switch or Stop.
+	if conn, err := db.Conn(context.Background()); err == nil {
+		defer conn.Close()
+	}
+	return db.DB.Close()
+}
+
 func (db sqliteDB) Execute(ctx context.Context, query string, args ...any) error {
 	_, err := db.ExecContext(ctx, query, args...)
 	return err
