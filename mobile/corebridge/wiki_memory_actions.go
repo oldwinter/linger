@@ -584,7 +584,7 @@ func (r *Runtime) handleVoiceCaptureGet(ctx context.Context, payload json.RawMes
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if page, tErr := client.ListVoiceTranscriptEvents(ctx, sessionID); tErr == nil {
+			if page, tErr := client.ListVoiceTranscriptEvents(ctx, sessionID, "", ""); tErr == nil {
 				transcripts = page.Items
 				eventCursor = page.EventCursor
 				if page.PartialTranscript != nil {
@@ -609,6 +609,8 @@ func (r *Runtime) handleVoiceCaptureTranscript(ctx context.Context, payload json
 		VoiceSessionID string `json:"voice_session_id,omitempty"`
 		CaptureID      string `json:"capture_id,omitempty"`
 		AfterEventID   string `json:"after_event_id,omitempty"`
+		AfterUpdatedAt string `json:"after_updated_at,omitempty"`
+		AfterID        string `json:"after_id,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -616,12 +618,17 @@ func (r *Runtime) handleVoiceCaptureTranscript(ctx context.Context, payload json
 	sessionID := strings.TrimSpace(p.VoiceSessionID)
 	captureID := strings.TrimSpace(p.CaptureID)
 	afterEventID := strings.TrimSpace(p.AfterEventID)
+	afterUpdatedAt := strings.TrimSpace(p.AfterUpdatedAt)
+	afterID := strings.TrimSpace(p.AfterID)
+	if (afterUpdatedAt == "") != (afterID == "") {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: transcript cursor requires both after_updated_at and after_id")
+	}
 	if sessionID == "" && captureID == "" {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: memory.capture.transcript requires voice_session_id or capture_id")
 	}
 
 	if d := r.demoRef(); d != nil {
-		return wikiMemoryDemoFor(d).pollTranscript(sessionID, captureID, afterEventID), "", nil
+		return wikiMemoryDemoFor(d).pollTranscript(sessionID, captureID, firstNonEmpty(afterID, afterEventID)), "", nil
 	}
 
 	client := r.store.Client()
@@ -642,36 +649,26 @@ func (r *Runtime) handleVoiceCaptureTranscript(ctx context.Context, payload json
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: voice capture has no voice_session_id")
 	}
 
-	var (
-		wg     sync.WaitGroup
-		page   api.VoiceTranscriptEventPage
-		trErr  error
-		capRes *api.VoiceCapture
-	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		page, trErr = client.ListVoiceTranscriptEvents(ctx, sessionID)
-	}()
+	var wg sync.WaitGroup
 	if captureID != "" && capturePtr == nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if vc, err := client.GetVoiceCapture(ctx, captureID); err == nil {
-				capRes = &vc
+				capturePtr = &vc
 			}
-		}()
+		})
 	}
+	page, trErr := client.ListVoiceTranscriptEvents(ctx, sessionID, afterUpdatedAt, afterID)
 	wg.Wait()
 
 	if trErr != nil {
 		return nil, "", trErr
 	}
-	if capturePtr == nil {
-		capturePtr = capRes
-	}
 
-	items, incremental, reset := sliceTranscriptAfter(page.Items, afterEventID)
+	// TeamHub already filtered the page. Only older clients need local event-ID slicing.
+	items, incremental, reset := page.Items, true, false
+	if afterID == "" {
+		items, incremental, reset = sliceTranscriptAfter(items, afterEventID)
+	}
 	partial := ""
 	if page.PartialTranscript != nil {
 		partial = *page.PartialTranscript

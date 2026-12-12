@@ -69,6 +69,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.MemoryFilterKind
 import dev.oldwinter.lingerx.core.MemoryHelpers
@@ -117,6 +118,10 @@ fun LibraryMemoryTab(
 
     LaunchedEffect(Unit) {
         controller.loadMemory()
+    }
+    LifecycleStartEffect(controller) {
+        controller.setTranscriptPollingPaused(false)
+        onStopOrDispose { controller.setTranscriptPollingPaused(true) }
     }
 
     val filtered = remember(state.items, state.filter) {

@@ -2,6 +2,8 @@ package corebridge
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -159,6 +161,66 @@ func TestWikiLoadRefreshAndPage(t *testing.T) {
 		if !slices.Contains(endpoints, want) {
 			t.Fatalf("expected endpoint %q in %v", want, endpoints)
 		}
+	}
+}
+
+func TestVoiceTranscriptPagination(t *testing.T) {
+	rt, srv := startConnectedWikiMemoryRuntime(t)
+	stamp := time.Date(2026, 12, 1, 10, 0, 0, 123456000, time.UTC)
+	events := make([]api.VoiceTranscriptEvent, 201)
+	for i := range events {
+		events[i] = api.VoiceTranscriptEvent{
+			ID: fmt.Sprintf("segment+%03d", i+1), EventID: fmt.Sprintf("event_%d", i+1),
+			VoiceSessionID: "vs_1", UpdatedAt: stamp, AcceptedAt: stamp,
+		}
+	}
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v0/voice-sessions/vs_1/transcript-events" {
+			return false
+		}
+		q := r.URL.Query()
+		start := 0
+		if len(q) > 0 {
+			if len(q) != 2 || q.Get("after_updated_at") != stamp.Format(time.RFC3339Nano) || q.Get("after_id") == "" {
+				t.Errorf("unexpected transcript query: %v", q)
+			}
+			for start < len(events) && events[start].ID <= q.Get("after_id") {
+				start++
+			}
+		}
+		page := api.VoiceTranscriptEventPage{Items: events[start:min(start+100, len(events))]}
+		if err := json.NewEncoder(w).Encode(page); err != nil {
+			t.Error(err)
+		}
+		return true
+	})
+
+	detail, _, err := rt.handleVoiceCaptureGet(t.Context(), json.RawMessage(`{"capture_id":"vc_1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := detail.(VoiceCaptureDetailDTO).Transcripts
+	if len(got) != 100 {
+		t.Fatalf("first page has %d events", len(got))
+	}
+	for _, want := range []int{100, 1, 0} {
+		last := got[len(got)-1]
+		payload, _ := json.Marshal(map[string]any{
+			"voice_session_id": "vs_1", "after_event_id": last.EventID,
+			"after_updated_at": last.UpdatedAt, "after_id": last.ID,
+		})
+		data, _, err := rt.handleVoiceCaptureTranscript(t.Context(), payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page := data.(VoiceCaptureTranscriptPollDTO)
+		if !page.Incremental || page.Reset || len(page.Items) != want {
+			t.Fatalf("after %s: got %d events (incremental=%t reset=%t), want %d", last.ID, len(page.Items), page.Incremental, page.Reset, want)
+		}
+		got = append(got, page.Items...)
+	}
+	if !slices.Equal(got, events) {
+		t.Fatal("transcript order or content changed across page boundaries")
 	}
 }
 
@@ -583,6 +645,8 @@ func TestWikiMemoryValidationAndDisconnectedErrors(t *testing.T) {
 		{"memory.entry", `{}`},
 		{"memory.capture.get", `{}`},
 		{"memory.capture.transcript", `{}`},
+		{"memory.capture.transcript", `{"voice_session_id":"vs_1","after_id":"segment_1"}`},
+		{"memory.capture.transcript", `{"voice_session_id":"vs_1","after_updated_at":"2026-12-01T10:00:00Z"}`},
 		{"memory.capture.stop", `{}`},
 		{"memory.capture.retry", `{}`},
 		{"memory.capture.ask", `{"capture_id":"vc_1","question":"  "}`},

@@ -3,6 +3,7 @@ package dev.oldwinter.lingerx.core
 import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -16,6 +17,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
+import java.time.Instant
+
+private const val TRANSCRIPT_PAGE_SIZE = 100
 
 data class WikiUiState(
     val loaded: Boolean = false,
@@ -47,6 +51,8 @@ data class VoiceCaptureSheetState(
     val error: String? = null,
     val capture: VoiceCaptureDto? = null,
     val transcripts: List<VoiceTranscriptEventDto> = emptyList(),
+    val transcriptTail: VoiceTranscriptEventDto? = null,
+    val hasMoreTranscripts: Boolean = false,
     val partialTranscript: String = "",
     val questions: List<VoiceCaptureQuestionDto> = emptyList(),
     val sendingQuestionIds: Set<String> = emptySet(),
@@ -95,9 +101,10 @@ class WikiMemoryController(
     val memory: StateFlow<MemoryUiState> = _memory.asStateFlow()
 
     private var transcriptPollJob: Job? = null
+    private var transcriptPollingPaused = false
     private var wikiPageRequestSeq: Long = 0L
     private var memoryDetailRequestSeq: Long = 0L
-    private var voiceCaptureRequestSeq: Long = 0L
+    @Volatile private var voiceCaptureRequestSeq: Long = 0L
 
     /** Resets per-host Wiki & Memory state and stops any background transcript polling. */
     fun reset() {
@@ -503,21 +510,21 @@ class WikiMemoryController(
                 }.getOrNull()
                 if (decoded != null) {
                     _memory.update { prev ->
-                        if (!prev.voiceCapture.open || prev.voiceCapture.captureId != cleanId) prev
+                        if (reqSeq != voiceCaptureRequestSeq || !prev.voiceCapture.open || prev.voiceCapture.captureId != cleanId) prev
                         else prev.copy(
                             voiceCapture = prev.voiceCapture.copy(
                                 loading = false,
                                 error = null,
                                 capture = decoded.capture,
-                                transcripts = decoded.transcripts,
+                                transcripts = MemoryHelpers.mergeTranscriptEvents(emptyList(), decoded.transcripts, reset = true),
+                                transcriptTail = decoded.transcripts.lastOrNull(),
+                                hasMoreTranscripts = decoded.transcripts.size == TRANSCRIPT_PAGE_SIZE,
                                 partialTranscript = decoded.partialTranscript,
                                 questions = decoded.questions,
                             ),
                         )
                     }
-                    if (decoded.capture.isActive && decoded.capture.voiceSessionId.isNotBlank()) {
-                        startTranscriptPolling(cleanId, decoded.capture.voiceSessionId, reqSeq)
-                    }
+                    startTranscriptPolling(reqSeq)
                     return@launch
                 }
             }
@@ -546,84 +553,122 @@ class WikiMemoryController(
         }
     }
 
-    private fun startTranscriptPolling(captureId: String, sessionId: String, reqSeq: Long) {
-        stopTranscriptPolling()
-        _memory.update { prev ->
-            prev.copy(voiceCapture = prev.voiceCapture.copy(polling = true))
+    @Synchronized
+    fun setTranscriptPollingPaused(paused: Boolean) {
+        if (transcriptPollingPaused == paused) return
+        transcriptPollingPaused = paused
+        if (paused) {
+            stopTranscriptPolling()
+        } else {
+            startTranscriptPolling(voiceCaptureRequestSeq, immediate = true)
         }
-        transcriptPollJob = scope.launch(ioDispatcher) {
+    }
+
+    @Synchronized
+    private fun startTranscriptPolling(reqSeq: Long, immediate: Boolean = false) {
+        val sheet = _memory.value.voiceCapture
+        val capture = sheet.capture ?: return
+        val sessionId = capture.voiceSessionId
+        if (reqSeq != voiceCaptureRequestSeq || transcriptPollingPaused || !sheet.open || sheet.loading ||
+            sessionId.isBlank() || !isNativeCoreActive() || (!capture.isActive && !sheet.hasMoreTranscripts)
+        ) return
+
+        transcriptPollJob?.cancel()
+        _memory.update { it.copy(voiceCapture = it.voiceCapture.copy(polling = true)) }
+        transcriptPollJob = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+            var readNow = immediate || sheet.hasMoreTranscripts
             while (isActive && reqSeq == voiceCaptureRequestSeq) {
-                delay(pollIntervalMs)
-                val sheet = _memory.value.voiceCapture
-                if (!sheet.open || sheet.captureId != captureId) break
-                if (sheet.capture?.isActive != true) break
-                pollTranscriptOnceInternal(captureId, sessionId, reqSeq)
+                if (!readNow) delay(pollIntervalMs)
+                val current = _memory.value.voiceCapture
+                if (!current.open || current.capture?.voiceSessionId != sessionId ||
+                    (!current.capture.isActive && !current.hasMoreTranscripts)
+                ) break
+                readNow = pollTranscriptPage(current, sessionId, reqSeq)
+                if (!readNow && !_memory.value.voiceCapture.polling) break
             }
             _memory.update { prev ->
-                if (prev.voiceCapture.captureId != captureId) prev
+                if (!isActive || reqSeq != voiceCaptureRequestSeq) prev
                 else prev.copy(voiceCapture = prev.voiceCapture.copy(polling = false))
             }
         }
+        transcriptPollJob?.start()
     }
 
+    @Synchronized
     private fun stopTranscriptPolling() {
         transcriptPollJob?.cancel()
         transcriptPollJob = null
+        _memory.update { it.copy(voiceCapture = it.voiceCapture.copy(polling = false)) }
     }
 
-    /** Runs one incremental transcript poll (exposed for unit tests and manual refresh). */
+    /** Refresh immediately, using the same reader as periodic polls. */
     fun pollTranscriptOnce() {
-        val sheet = _memory.value.voiceCapture
-        val captureId = sheet.captureId
-        val sessionId = sheet.capture?.voiceSessionId.orEmpty()
-        if (!sheet.open || (captureId.isBlank() && sessionId.isBlank()) || !isNativeCoreActive()) return
-        val reqSeq = voiceCaptureRequestSeq
-        scope.launch(ioDispatcher) {
-            pollTranscriptOnceInternal(captureId, sessionId, reqSeq)
-        }
+        startTranscriptPolling(voiceCaptureRequestSeq, immediate = true)
     }
 
-    private fun pollTranscriptOnceInternal(captureId: String, sessionId: String, reqSeq: Long) {
-        val currentSheet = _memory.value.voiceCapture
-        if (!currentSheet.open || reqSeq != voiceCaptureRequestSeq) return
-        val lastEventId = currentSheet.transcripts.lastOrNull()?.let { it.eventId.ifBlank { it.id } }.orEmpty()
-
+    private fun CoroutineScope.pollTranscriptPage(
+        sheet: VoiceCaptureSheetState,
+        sessionId: String,
+        reqSeq: Long,
+    ): Boolean {
+        val tail = sheet.transcriptTail
         val payload = buildJsonObject {
-            if (sessionId.isNotBlank()) put("voice_session_id", sessionId)
-            if (captureId.isNotBlank()) put("capture_id", captureId)
-            if (lastEventId.isNotBlank()) put("after_event_id", lastEventId)
+            put("voice_session_id", sessionId)
+            put("capture_id", sheet.captureId)
+            if (tail != null && tail.id.isNotBlank() && tail.updatedAt.isNotBlank()) {
+                put("after_updated_at", tail.updatedAt)
+                put("after_id", tail.id)
+            }
+            // Keep older bridges and captures without timestamps incremental.
+            tail?.let { put("after_event_id", it.eventId.ifBlank { it.id }) }
         }
         val resp = dispatch("memory.capture.transcript", payload)
-        if (reqSeq != voiceCaptureRequestSeq) return
-        if (!resp.ok || resp.data == null) return
+        if (!isActive || reqSeq != voiceCaptureRequestSeq || !resp.ok || resp.data == null) return false
 
         val decoded = runCatching {
             CoreBridgeJson.decodeFromJsonElement<VoiceCaptureTranscriptPollDto>(resp.data)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
+        if (decoded.voiceSessionId.isNotBlank() && decoded.voiceSessionId != sessionId) return false
+        if (decoded.capture != null && decoded.capture.voiceSessionId != sessionId) return false
 
+        // An edit may replace an earlier row in place. Advance from the raw page, not the rendered list.
+        val last = decoded.items.lastOrNull()
+        val advanced = last != null && last.advances(tail)
+        val more = decoded.items.size == TRANSCRIPT_PAGE_SIZE && advanced
+        val nextTail = when {
+            decoded.reset -> last
+            advanced || tail?.updatedAt.isNullOrBlank() -> last ?: tail
+            else -> tail
+        }
         _memory.update { prev ->
-            if (!prev.voiceCapture.open || prev.voiceCapture.captureId != captureId) return@update prev
-            val updatedCapture = decoded.capture ?: prev.voiceCapture.capture
+            if (!isActive || reqSeq != voiceCaptureRequestSeq || prev.voiceCapture.captureId != sheet.captureId) return@update prev
+            val updatedCapture = decoded.capture ?: prev.voiceCapture.capture ?: return@update prev
             val merged = MemoryHelpers.mergeTranscriptEvents(
                 existing = prev.voiceCapture.transcripts,
                 incoming = decoded.items,
                 reset = decoded.reset,
             )
-            val updatedActive = if (prev.activeCapture?.id == updatedCapture?.id && updatedCapture != null) {
-                updatedCapture
-            } else {
-                prev.activeCapture
-            }
             prev.copy(
-                activeCapture = updatedActive,
+                activeCapture = if (prev.activeCapture?.id == updatedCapture.id) updatedCapture else prev.activeCapture,
                 voiceCapture = prev.voiceCapture.copy(
                     capture = updatedCapture,
                     transcripts = merged,
+                    transcriptTail = nextTail,
+                    hasMoreTranscripts = more,
                     partialTranscript = decoded.partialTranscript,
-                    polling = updatedCapture?.isActive == true && prev.voiceCapture.polling,
+                    polling = updatedCapture.isActive || more,
                 ),
             )
         }
+        return more
+    }
+
+    private fun VoiceTranscriptEventDto.advances(previous: VoiceTranscriptEventDto?): Boolean {
+        if (id.isBlank() || updatedAt.isBlank()) return false
+        if (previous == null || previous.updatedAt.isBlank()) return true
+        val order = runCatching { Instant.parse(updatedAt).compareTo(Instant.parse(previous.updatedAt)) }
+            .getOrNull() ?: return false
+        return order > 0 || (order == 0 && id > previous.id)
     }
 
     fun stopVoiceCapture(captureId: String) {
