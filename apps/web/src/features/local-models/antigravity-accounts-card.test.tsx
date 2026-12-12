@@ -131,6 +131,13 @@ describe("AntigravityAccountsCard", () => {
     ).toBeVisible();
     expect(screen.getByText("Gemini · 7d · 85% used")).toBeVisible();
 
+    // Linear horizontal quota gauge bars render with semantic progressbar values.
+    const quotaBars = screen.getAllByRole("progressbar");
+    expect(quotaBars).toHaveLength(3);
+    expect(quotaBars[0]).toHaveAttribute("aria-valuenow", "25");
+    expect(quotaBars[1]).toHaveAttribute("aria-valuenow", "100");
+    expect(quotaBars[2]).toHaveAttribute("aria-valuenow", "85");
+
     // Only a read-only Refresh button exists; zero mutation controls.
     const buttons = screen.getAllByRole("button");
     expect(buttons).toHaveLength(1);

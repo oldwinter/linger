@@ -202,6 +202,7 @@ export function ModelChoiceRow({
   onSelect,
   progress,
   selectable,
+  specs,
 }: {
   readonly action?: ReactNode;
   readonly alert?: string;
@@ -215,6 +216,7 @@ export function ModelChoiceRow({
   readonly onSelect: () => void;
   readonly progress?: ReactNode;
   readonly selectable: boolean;
+  readonly specs?: ReactNode;
 }) {
   const t = useT();
   const detailId = useId();
@@ -297,6 +299,8 @@ export function ModelChoiceRow({
           {action}
         </div>
       </div>
+
+      {specs ? <div className="px-4 pb-2.5 pl-11 -mt-1.5">{specs}</div> : null}
 
       {progress ? <div className="px-4 pb-3 pl-11">{progress}</div> : null}
 

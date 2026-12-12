@@ -55,14 +55,30 @@ function formatBucketLabel(
   return family;
 }
 
-function bucketToneClass(usedPercent: number): string {
-  if (usedPercent >= 100) {
-    return "bg-[var(--app-status-danger-surface)] text-app-danger";
-  }
-  if (usedPercent >= 80) {
-    return "bg-[var(--app-status-warning-surface)] text-app-warning";
-  }
-  return "bg-[var(--app-status-success-surface)] text-app-success";
+function bucketBarColorVar(usedPercent: number): string {
+  if (usedPercent >= 100) return "var(--telemetry-bad)";
+  if (usedPercent >= 80) return "var(--telemetry-warn)";
+  return "var(--telemetry-ok)";
+}
+
+function bucketTextToneClass(usedPercent: number): string {
+  if (usedPercent >= 100) return "text-[var(--app-status-danger-text)]";
+  if (usedPercent >= 80) return "text-[var(--app-status-warning-text)]";
+  return "text-foreground";
+}
+
+function orderQuotaBuckets(
+  buckets: readonly AntigravityQuotaBucket[],
+): readonly AntigravityQuotaBucket[] {
+  const familyOrder = (bucket: AntigravityQuotaBucket["bucket"]) =>
+    bucket === "gemini" ? 0 : bucket === "3p" ? 1 : 2;
+  const windowOrder = (window: AntigravityQuotaBucket["window"]) =>
+    window === "5h" ? 0 : window === "weekly" ? 1 : 2;
+  return [...buckets].sort(
+    (left, right) =>
+      familyOrder(left.bucket) - familyOrder(right.bucket) ||
+      windowOrder(left.window) - windowOrder(right.window),
+  );
 }
 
 function inspectErrorMessage(error: unknown, fallback: string): string {
@@ -94,10 +110,7 @@ export function AntigravityAccountsCard({
   const accounts = data?.accounts ?? [];
   const hasActiveResetCountdown = accounts.some((acct) =>
     (acct.quota_buckets ?? []).some(
-      (b) =>
-        b.used_percent >= 100 &&
-        Boolean(b.resets_at) &&
-        Date.parse(b.resets_at ?? "") > nowMs,
+      (b) => Boolean(b.resets_at) && Date.parse(b.resets_at ?? "") > nowMs,
     ),
   );
 
@@ -239,31 +252,70 @@ export function AntigravityAccountsCard({
                 </div>
 
                 {buckets.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {buckets.map((bucket) => {
+                  <div
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                    data-antigravity-quota-grid=""
+                  >
+                    {orderQuotaBuckets(buckets).map((bucket) => {
                       const bucketName = formatBucketLabel(bucket, t);
-                      const countdown =
-                        bucket.used_percent >= 100 && bucket.resets_at
-                          ? formatResetCountdown(bucket.resets_at, nowMs, t)
-                          : null;
+                      const clampedPct = Math.min(
+                        100,
+                        Math.max(0, Math.round(bucket.used_percent)),
+                      );
+                      const countdown = bucket.resets_at
+                        ? formatResetCountdown(bucket.resets_at, nowMs, t)
+                        : null;
+                      const isExhausted = bucket.used_percent >= 100;
+                      const summaryText =
+                        isExhausted && countdown
+                          ? t(m.antigravityQuotaExhausted, {
+                              bucket: bucketName,
+                              countdown,
+                            })
+                          : t(m.antigravityQuotaUsed, {
+                              bucket: bucketName,
+                              percent: bucket.used_percent,
+                            });
                       return (
-                        <span
+                        <div
+                          className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2"
+                          data-antigravity-quota-bar={bucket.id}
                           key={bucket.id}
-                          className={cn(
-                            "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums",
-                            bucketToneClass(bucket.used_percent),
-                          )}
                         >
-                          {countdown
-                            ? t(m.antigravityQuotaExhausted, {
-                                bucket: bucketName,
-                                countdown,
-                              })
-                            : t(m.antigravityQuotaUsed, {
-                                bucket: bucketName,
-                                percent: bucket.used_percent,
-                              })}
-                        </span>
+                          <div className="flex flex-wrap items-baseline justify-between gap-1.5 text-[11px] tabular-nums">
+                            <span
+                              className={cn(
+                                "font-medium",
+                                bucketTextToneClass(bucket.used_percent),
+                              )}
+                            >
+                              {summaryText}
+                            </span>
+                            {!isExhausted && countdown ? (
+                              <span className="font-mono text-[10px] text-muted-foreground">
+                                {t(m.antigravityQuotaResetsIn, { countdown })}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div
+                            aria-label={summaryText}
+                            aria-valuemax={100}
+                            aria-valuemin={0}
+                            aria-valuenow={clampedPct}
+                            className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted"
+                            role="progressbar"
+                          >
+                            <div
+                              className="h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none"
+                              style={{
+                                backgroundColor: bucketBarColorVar(
+                                  bucket.used_percent,
+                                ),
+                                width: `${clampedPct}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

@@ -226,4 +226,34 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
     "This TTS model is not supported on this Computer's platform.",
   ttsErrorForbidden:
     "Only this Computer's owner can change its local TTS models.",
+
+  // Live voice runtime telemetry & model audio specs.
+  runtimeBarLabel: "Local voice runtime telemetry",
+  runtimeDeviceMetal: "Metal",
+  runtimeDeviceCuda: "CUDA",
+  runtimeDeviceVulkan: "Vulkan",
+  runtimeDeviceDirectml: "DirectML",
+  runtimeDeviceCpu: "CPU",
+  runtimeVramUsed: "{size} VRAM",
+  runtimeRamUsed: "{size} RAM",
+  runtimeActiveSessions: {
+    one: "{count} active session",
+    other: "{count} active sessions",
+  },
+  runtimeIdleStatus: "Idle",
+  runtimeKeepLoadedPinned: "Pinned",
+  runtimeKeepLoadedImmediate: "Auto-unload",
+  runtimeIdleUnloadIn: "Idle unload {time}",
+  runtimeFallbackBadge: "{from} → {to}",
+  specEstVram: "~{size} VRAM",
+  specEstRam: "~{size} RAM",
+  specGpuSupported: "GPU accelerated",
+  specCpuOnly: "CPU",
+  specStreaming: "Streaming",
+  specSampleRateKhz: "{khz} kHz",
+  specVoiceClone: "Voice clone",
+  specVoiceCount: {
+    one: "{count} voice",
+    other: "{count} voices",
+  },
 });

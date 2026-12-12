@@ -81,9 +81,14 @@ import {
   FeaturedModelSpotlight,
   isFeaturedSpotlightDismissed,
 } from "./featured-model-spotlight";
-import { AdvancedDialog } from "./local-model-details";
+import { AdvancedDialog, type VariantRowControls } from "./local-model-details";
+import {
+  buildPageStorageSegments,
+  HardwareBudgetBar,
+} from "./hardware-budget-bar";
 import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { ModelRow } from "./local-model-row";
+import { StorageFootprintBar } from "./viz";
 import { hasUnifiedMultimodalHost } from "./multimodal-budget";
 import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import { useAutoDownloadSource } from "./use-auto-download-source";
@@ -1989,6 +1994,25 @@ function Library({
       (entry.status === "idle" && entry.model.fit !== "none")) &&
     !isModelSelected(entry);
 
+  const variantControls: VariantRowControls = {
+    canUseForAgents: (entry) => canUseModelForAgents(entry),
+    isBusy: (id) => offline || readOnly || switching || busy(id),
+    isSelectedForAgents: (entry) => isModelSelected(entry),
+    onCancel: (id) => act({ action: "cancel", modelId: id }),
+    onDownload: (id) => act({ action: "download", modelId: id }),
+    onLoad: (entry) => load(entry),
+    onUnload: (entry) => unload(entry),
+    onUseForAgents: (entry) => switchForAgents(entry),
+    requestedOf: (id) => requests.get(id),
+    switchingModelId,
+  };
+
+  const pageStorageFootprint = buildPageStorageSegments(
+    view,
+    multimodalStatusQuery.data,
+    t,
+  );
+
   const renderModelGroup = (group: ModelCardGroup, inSpotlight = false) => {
     const entry = group.defaultEntry;
     const modelId = entry.model.id;
@@ -2040,6 +2064,8 @@ function Library({
         requested={requests.get(modelId)}
         selectedForAgents={selectedForAgents}
         switchingForAgents={switchingModelId === modelId}
+        variantControls={variantControls}
+        variants={group.variants}
         view={view}
       />
     );
@@ -2131,6 +2157,12 @@ function Library({
         </EmptyState>
       ) : (
         <>
+          <HardwareBudgetBar
+            computerId={computerId}
+            liveMultimodalStatus={multimodalStatusQuery.data}
+            tenantId={tenantId}
+            view={view}
+          />
           {storage.diskFreeBytes !== undefined ||
           storage.downloadedCount > 0 ? (
             <section
@@ -2194,6 +2226,17 @@ function Library({
                   </button>
                 ) : null}
               </div>
+              {pageStorageFootprint.segments.length > 1 ||
+              (pageStorageFootprint.segments.length === 1 &&
+                pageStorageFootprint.segments[0]?.id !== "free") ? (
+                <StorageFootprintBar
+                  ariaLabel={t(m.storageBreakdownAria)}
+                  className="mt-2.5"
+                  formatBytes={(bytes) => formatGigabytes(bytes, t)}
+                  segments={pageStorageFootprint.segments}
+                  totalBytes={pageStorageFootprint.totalBytes}
+                />
+              ) : null}
               {!readOnly && cleanupOpen && storage.reclaimable.length > 0 ? (
                 <AutoHeight>
                   <div
@@ -2262,6 +2305,7 @@ function Library({
           ) : null}
           <MultimodalBudgetSection
             actionError={multimodalError}
+            hideSummaryBar
             liveStatus={multimodalStatusQuery.data}
             offline={offline}
             onManageAction={(request) => multimodalAction.mutate(request)}

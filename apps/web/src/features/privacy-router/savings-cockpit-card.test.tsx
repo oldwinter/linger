@@ -99,12 +99,24 @@ describe("SavingsCockpitCard", () => {
 
     const bar = document.querySelector<HTMLElement>("[data-savings-local-bar]");
     expect(bar?.style.width).toBe("82.5%");
+    const cloudBar = document.querySelector<HTMLElement>(
+      "[data-savings-cloud-bar]",
+    );
+    expect(cloudBar?.style.width).toBe("17.5%");
 
     const table = document.querySelector("[data-savings-breakdown-table]");
     expect(table).toHaveTextContent("Background memory");
+    expect(table).toHaveTextContent("100% local");
     expect(table).toHaveTextContent("$26.25");
     expect(table).toHaveTextContent("Interactive chat");
+    expect(table).toHaveTextContent("74% local");
     expect(table).toHaveTextContent("$16.50");
+    expect(
+      document.querySelector('[data-savings-workload-bar="background_memory"]'),
+    ).toHaveAttribute("aria-valuenow", "100");
+    expect(
+      document.querySelector('[data-savings-workload-bar="interactive_chat"]'),
+    ).toHaveAttribute("aria-valuenow", "74");
 
     const selector = screen.getByRole("combobox", {
       name: "Select reference cloud pricing model",
