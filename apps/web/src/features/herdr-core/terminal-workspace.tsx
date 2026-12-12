@@ -188,14 +188,15 @@ export function TerminalWorkspace({
       editTab(prev, (item) => ({ ...item, zoom: !item.zoom })),
     );
   }
-  async function run(operation: () => Promise<void>) {
+  async function run<T>(operation: () => Promise<T>) {
     if (action.current) return;
     action.current = true;
     setBusy(true);
     setFailure(null);
     try {
-      await operation();
+      const result = await operation();
       refresh();
+      return result;
     } catch (e) {
       setFailure(e instanceof Error ? e.message : String(e));
     } finally {
@@ -203,22 +204,23 @@ export function TerminalWorkspace({
       setBusy(false);
     }
   }
-  function newShell(axis?: Axis) {
+  async function newShell(axis?: Axis) {
     if (!project?.cwd || error || list || busy || launchOpen) return;
     const cwd = project.cwd;
-    void run(async () => {
-      const { terminal } = await client.launchTerminal({
+    const created = await run(() =>
+      client.launchTerminal({
         cwd,
         labels: roomId ? { "linger.room": roomId } : {},
-      });
-      const pane = paneFor(coreId, terminal, true);
-      setLayout((prev) => {
-        const target = prev.projects[prev.index];
-        const sameTarget =
-          target?.cwd === cwd &&
-          target?.tabs[target.index]?.active === tab?.active;
-        return addPane(prev, pane, sameTarget ? axis : undefined);
-      });
+      }),
+    );
+    if (!created) return;
+    const pane = paneFor(coreId, created.terminal, true);
+    setLayout((prev) => {
+      const target = prev.projects[prev.index];
+      const sameTarget =
+        target?.cwd === cwd &&
+        target?.tabs[target.index]?.active === tab?.active;
+      return addPane(prev, pane, sameTarget ? axis : undefined);
     });
   }
   function terminate(pane: Pane) {
@@ -294,13 +296,13 @@ export function TerminalWorkspace({
         event.stopPropagation();
         switch (event.key) {
           case "%":
-            newShell("horizontal");
+            void newShell("horizontal");
             break;
           case '"':
-            newShell("vertical");
+            void newShell("vertical");
             break;
           case "c":
-            newShell();
+            void newShell();
             break;
           case "o":
           case "ArrowRight":
@@ -376,17 +378,17 @@ export function TerminalWorkspace({
             );
           })}
         </div>
-        {tool(Add01Icon, t(m.newShell), () => newShell(), disabled)}
+        {tool(Add01Icon, t(m.newShell), () => void newShell(), disabled)}
         {tool(
           Layout2ColumnIcon,
           t(m.sideBySide),
-          () => newShell("horizontal"),
+          () => void newShell("horizontal"),
           disabled || !current,
         )}
         {tool(
           Layout2RowIcon,
           t(m.stacked),
-          () => newShell("vertical"),
+          () => void newShell("vertical"),
           disabled || !current,
         )}
         {tool(
