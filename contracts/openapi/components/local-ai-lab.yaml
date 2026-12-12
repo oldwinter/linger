@@ -773,6 +773,11 @@ components:
             - local_media_status
             - local_media_models
             - local_media_manage
+            - local_benchmark_start
+            - local_benchmark_status
+            - local_benchmark_cancel
+            - local_models_hub_search
+            - local_perf_rollup
         payload:
           type: object
           additionalProperties: true
@@ -950,3 +955,399 @@ components:
           $ref: "#/components/schemas/LocalAiCompanionDecisionHealth"
         model_queue:
           $ref: "#/components/schemas/LocalAiModelQueueHealth"
+
+    LocalBenchmarkRunState:
+      type: string
+      enum: [idle, running, completed, cancelled, failed]
+      x-enum-varnames:
+        - LocalBenchmarkRunStateIdle
+        - LocalBenchmarkRunStateRunning
+        - LocalBenchmarkRunStateCompleted
+        - LocalBenchmarkRunStateCancelled
+        - LocalBenchmarkRunStateFailed
+
+    LocalBenchmarkRunPhase:
+      type: string
+      enum:
+        - idle
+        - starting
+        - speed
+        - endurance
+        - efficiency
+        - agent_probe
+        - completed
+        - cancelled
+        - failed
+      x-enum-varnames:
+        - LocalBenchmarkRunPhaseIdle
+        - LocalBenchmarkRunPhaseStarting
+        - LocalBenchmarkRunPhaseSpeed
+        - LocalBenchmarkRunPhaseEndurance
+        - LocalBenchmarkRunPhaseEfficiency
+        - LocalBenchmarkRunPhaseAgentProbe
+        - LocalBenchmarkRunPhaseCompleted
+        - LocalBenchmarkRunPhaseCancelled
+        - LocalBenchmarkRunPhaseFailed
+
+    LocalBenchmarkStartRequest:
+      description: Request to launch a single-flight 4-axis local model benchmark run against an already-loaded model.
+      type: object
+      additionalProperties: false
+      required: [model_id]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        endurance_windows:
+          type: integer
+          minimum: 1
+          maximum: 5
+        opt_in_submission:
+          description: When true, pre-build a PII-stripped anonymized submission payload ready for leaderboard opt-in submission.
+          type: boolean
+
+    LocalBenchmarkCancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        run_id:
+          type: string
+          maxLength: 128
+
+    LocalBenchmarkHardwareProfile:
+      type: object
+      additionalProperties: false
+      required:
+        - hardware_class
+        - architecture
+        - platform
+        - arch
+        - chip_name
+        - gpu_model
+        - memory_total_gb
+        - hardware_fingerprint
+      properties:
+        hardware_class:
+          $ref: "#/components/schemas/BenchmarkHardwareClass"
+        architecture:
+          type: string
+        platform:
+          type: string
+        arch:
+          type: string
+        chip_name:
+          type: string
+        gpu_model:
+          type: string
+        memory_total_gb:
+          type: integer
+          minimum: 0
+        vram_total_gb:
+          type: integer
+          minimum: 0
+        theoretical_bw_gb_s:
+          type: number
+          nullable: true
+        hardware_fingerprint:
+          type: string
+
+    LocalBenchmarkSpeedResult:
+      type: object
+      additionalProperties: false
+      required:
+        - prefill_tok_s
+        - decode_tok_s
+        - ttft_ms
+        - prompt_tokens
+        - completion_tokens
+      properties:
+        prefill_tok_s:
+          type: number
+          minimum: 0
+        decode_tok_s:
+          type: number
+          minimum: 0
+        ttft_ms:
+          type: number
+          minimum: 0
+        prompt_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        completion_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        active_weights_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        theoretical_bandwidth_gb_s:
+          type: number
+          nullable: true
+        effective_decode_bandwidth_gb_s:
+          type: number
+          nullable: true
+        theoretical_decode_ceiling_tok_s:
+          type: number
+          nullable: true
+        bandwidth_efficiency_pct:
+          type: number
+          nullable: true
+
+    LocalBenchmarkEfficiencyResult:
+      type: object
+      additionalProperties: false
+      required: [power_source, power_sample_count]
+      properties:
+        tok_s_per_watt:
+          type: number
+          nullable: true
+        average_power_w:
+          type: number
+          nullable: true
+        peak_power_w:
+          type: number
+          nullable: true
+        power_source:
+          type: string
+        power_sample_count:
+          type: integer
+          minimum: 0
+
+    LocalBenchmarkEnduranceWindow:
+      type: object
+      additionalProperties: false
+      required: [window_index, decode_tok_s, prefill_tok_s, thermal_throttled]
+      properties:
+        window_index:
+          type: integer
+          minimum: 1
+        decode_tok_s:
+          type: number
+          minimum: 0
+        prefill_tok_s:
+          type: number
+          minimum: 0
+        temp_c:
+          type: number
+          nullable: true
+        power_w:
+          type: number
+          nullable: true
+        thermal_throttled:
+          type: boolean
+
+    LocalBenchmarkEnduranceResult:
+      type: object
+      additionalProperties: false
+      required:
+        - windows
+        - stability_score
+        - throughput_retention_pct
+        - thermal_throttled
+      properties:
+        windows:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalBenchmarkEnduranceWindow"
+        stability_score:
+          type: number
+          minimum: 0
+          maximum: 100
+        throughput_retention_pct:
+          type: number
+          minimum: 0
+        peak_temp_c:
+          type: number
+          nullable: true
+        thermal_throttled:
+          type: boolean
+        throttle_reason:
+          type: string
+          nullable: true
+
+    LocalBenchmarkAgentProbeCaseResult:
+      type: object
+      additionalProperties: false
+      required: [case_id, category, passed, score, latency_ms]
+      properties:
+        case_id:
+          type: string
+        category:
+          type: string
+        passed:
+          type: boolean
+        score:
+          type: number
+          minimum: 0
+          maximum: 100
+        latency_ms:
+          type: number
+          minimum: 0
+        error_code:
+          type: string
+          nullable: true
+
+    LocalBenchmarkAgentProbeResult:
+      type: object
+      additionalProperties: false
+      required:
+        - json_schema_compliance_pct
+        - tool_call_fidelity_pct
+        - long_context_accuracy_pct
+        - long_context_degradation_ratio
+        - short_context_decode_tok_s
+        - long_context_decode_tok_s
+        - composite_score
+        - cases
+      properties:
+        json_schema_compliance_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        tool_call_fidelity_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        long_context_accuracy_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        long_context_degradation_ratio:
+          type: number
+          minimum: 0
+        short_context_decode_tok_s:
+          type: number
+          minimum: 0
+        long_context_decode_tok_s:
+          type: number
+          minimum: 0
+        composite_score:
+          type: number
+          minimum: 0
+          maximum: 100
+        cases:
+          type: array
+          items:
+            $ref: "#/components/schemas/LocalBenchmarkAgentProbeCaseResult"
+
+    LocalBenchmarkReport:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - measured_at
+        - model_id
+        - quant
+        - engine
+        - context_window
+        - slots
+        - hardware
+        - speed
+        - efficiency
+        - endurance
+        - agent_probe
+        - bottleneck
+        - badges
+      properties:
+        schema_version:
+          type: string
+        measured_at:
+          type: string
+        model_id:
+          type: string
+        quant:
+          type: string
+        engine:
+          type: string
+        context_window:
+          type: integer
+          format: int64
+          minimum: 0
+        slots:
+          type: integer
+          minimum: 0
+        kv_quant:
+          type: string
+          nullable: true
+        hardware:
+          $ref: "#/components/schemas/LocalBenchmarkHardwareProfile"
+        speed:
+          $ref: "#/components/schemas/LocalBenchmarkSpeedResult"
+        efficiency:
+          $ref: "#/components/schemas/LocalBenchmarkEfficiencyResult"
+        endurance:
+          $ref: "#/components/schemas/LocalBenchmarkEnduranceResult"
+        agent_probe:
+          $ref: "#/components/schemas/LocalBenchmarkAgentProbeResult"
+        bottleneck:
+          $ref: "./system-telemetry.yaml#/components/schemas/SystemTelemetryBottleneck"
+        badges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BenchmarkBadge"
+
+    LocalBenchmarkRunStatus:
+      description: Current or latest single-flight 4-axis local benchmark status on an owned Local Computer.
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, supported, state, phase, progress_pct]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        run_id:
+          type: string
+          maxLength: 128
+          nullable: true
+        state:
+          $ref: "#/components/schemas/LocalBenchmarkRunState"
+        phase:
+          $ref: "#/components/schemas/LocalBenchmarkRunPhase"
+        progress_pct:
+          type: integer
+          minimum: 0
+          maximum: 100
+        model_id:
+          type: string
+          maxLength: 160
+          nullable: true
+        model_name:
+          type: string
+          maxLength: 200
+          nullable: true
+        engine:
+          type: string
+          maxLength: 64
+          nullable: true
+        quant:
+          type: string
+          maxLength: 64
+          nullable: true
+        started_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          nullable: true
+        finished_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          nullable: true
+        error_code:
+          type: string
+          maxLength: 64
+          nullable: true
+        error_message:
+          type: string
+          maxLength: 512
+          nullable: true
+        report:
+          allOf:
+            - $ref: "#/components/schemas/LocalBenchmarkReport"
+          nullable: true
+        submission_payload:
+          allOf:
+            - $ref: "#/components/schemas/BenchmarkSubmissionInput"
+          nullable: true

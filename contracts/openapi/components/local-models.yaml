@@ -1939,3 +1939,228 @@ components:
           maxItems: 32
           items:
             $ref: "#/components/schemas/LocalMultimodalModelView"
+    HubSearchFitGrade:
+      description: 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
+      type: string
+      enum: [fits_comfortably, tight_fit, exceeds_budget, unknown]
+      x-enum-varnames:
+        - HubSearchFitGradeFitsComfortably
+        - HubSearchFitGradeTightFit
+        - HubSearchFitGradeExceedsBudget
+        - HubSearchFitGradeUnknown
+    HubSearchMemoryBudget:
+      description: Host unified/system memory ceiling used to grade community hub model candidates.
+      type: object
+      additionalProperties: false
+      required:
+        [
+          total_bytes,
+          system_reserve_bytes,
+          safe_budget_bytes,
+          comfortable_bytes,
+          constrained_24gb,
+        ]
+      properties:
+        total_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        metal_working_set_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        system_reserve_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        safe_budget_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        comfortable_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        constrained_24gb:
+          type: boolean
+    HubSearchResult:
+      description: One normalized HuggingFace or ModelScope repository candidate graded for this Computer.
+      type: object
+      additionalProperties: false
+      required:
+        [
+          hub,
+          repo_id,
+          url,
+          title,
+          owner,
+          format,
+          compatible,
+          gated,
+          downloads,
+          likes,
+        ]
+      properties:
+        hub:
+          type: string
+          enum: [huggingface, modelscope]
+          x-enum-varnames:
+            - HubSearchResultHubHuggingface
+            - HubSearchResultHubModelscope
+        repo_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+        url:
+          type: string
+          minLength: 1
+          maxLength: 512
+        title:
+          type: string
+          maxLength: 256
+        owner:
+          type: string
+          maxLength: 128
+        format:
+          type: string
+          maxLength: 32
+        family:
+          type: string
+          maxLength: 64
+          nullable: true
+        compatible:
+          type: boolean
+        compatible_engines:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+        preferred_engine:
+          type: string
+          maxLength: 32
+          nullable: true
+        quantization:
+          type: string
+          maxLength: 64
+          nullable: true
+        estimated_memory_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        fit:
+          allOf:
+            - $ref: "#/components/schemas/HubSearchFitGrade"
+          nullable: true
+        gated:
+          type: boolean
+        downloads:
+          type: integer
+          format: int64
+          minimum: 0
+        likes:
+          type: integer
+          format: int64
+          minimum: 0
+        updated_at:
+          type: string
+          maxLength: 64
+          nullable: true
+        tags:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+        license:
+          type: string
+          maxLength: 64
+          nullable: true
+        incompatibility_code:
+          type: string
+          maxLength: 64
+          nullable: true
+    HubSearchWarning:
+      type: object
+      additionalProperties: false
+      required: [hub, code, detail]
+      properties:
+        hub:
+          type: string
+          maxLength: 32
+        code:
+          type: string
+          maxLength: 64
+        detail:
+          type: string
+          maxLength: 320
+    LocalModelsHubSearchResponse:
+      description: Normalized HuggingFace and ModelScope search results with host memory-fit grading.
+      type: object
+      additionalProperties: false
+      required:
+        [
+          computer_id,
+          online,
+          supported,
+          query,
+          hub,
+          format,
+          platform,
+          arch,
+          supported_formats,
+          results,
+          warnings,
+        ]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        query:
+          type: string
+          maxLength: 200
+        hub:
+          type: string
+          enum: [all, huggingface, modelscope]
+          x-enum-varnames:
+            - LocalModelsHubSearchHubAll
+            - LocalModelsHubSearchHubHuggingface
+            - LocalModelsHubSearchHubModelscope
+        format:
+          type: string
+          enum: [auto, compatible, gguf, mlx, omlx, all]
+          x-enum-varnames:
+            - LocalModelsHubSearchFormatAuto
+            - LocalModelsHubSearchFormatCompatible
+            - LocalModelsHubSearchFormatGguf
+            - LocalModelsHubSearchFormatMlx
+            - LocalModelsHubSearchFormatOmlx
+            - LocalModelsHubSearchFormatAll
+        platform:
+          type: string
+          maxLength: 32
+        arch:
+          type: string
+          maxLength: 32
+        supported_formats:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+        memory_budget:
+          allOf:
+            - $ref: "#/components/schemas/HubSearchMemoryBudget"
+          nullable: true
+        results:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/HubSearchResult"
+        warnings:
+          type: array
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/HubSearchWarning"

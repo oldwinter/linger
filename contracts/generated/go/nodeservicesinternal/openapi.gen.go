@@ -1040,6 +1040,9 @@ func (e InternalErrorCode) Valid() bool {
 // Defines values for LocalAiControlRequestAction.
 const (
 	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
+	LocalBenchmarkCancel LocalAiControlRequestAction = "local_benchmark_cancel"
+	LocalBenchmarkStart  LocalAiControlRequestAction = "local_benchmark_start"
+	LocalBenchmarkStatus LocalAiControlRequestAction = "local_benchmark_status"
 	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
 	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
@@ -1047,6 +1050,8 @@ const (
 	LocalMediaManage     LocalAiControlRequestAction = "local_media_manage"
 	LocalMediaModels     LocalAiControlRequestAction = "local_media_models"
 	LocalMediaStatus     LocalAiControlRequestAction = "local_media_status"
+	LocalModelsHubSearch LocalAiControlRequestAction = "local_models_hub_search"
+	LocalPerfRollup      LocalAiControlRequestAction = "local_perf_rollup"
 	MeshStatus           LocalAiControlRequestAction = "mesh_status"
 	PrivacyCompare       LocalAiControlRequestAction = "privacy_compare"
 	PurgeVault           LocalAiControlRequestAction = "purge_vault"
@@ -1061,6 +1066,12 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	switch e {
 	case AirlockStatus:
 		return true
+	case LocalBenchmarkCancel:
+		return true
+	case LocalBenchmarkStart:
+		return true
+	case LocalBenchmarkStatus:
+		return true
 	case LocalGatewayModels:
 		return true
 	case LocalGatewayRestore:
@@ -1074,6 +1085,10 @@ func (e LocalAiControlRequestAction) Valid() bool {
 	case LocalMediaModels:
 		return true
 	case LocalMediaStatus:
+		return true
+	case LocalModelsHubSearch:
+		return true
+	case LocalPerfRollup:
 		return true
 	case MeshStatus:
 		return true
@@ -2540,6 +2555,63 @@ func (e SystemTelemetryCpuClusterKind) Valid() bool {
 	case SystemTelemetryCpuClusterKindPerformance:
 		return true
 	case SystemTelemetryCpuClusterKindSuper:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemTelemetryEventKind.
+const (
+	SystemTelemetryEventKindAirlockHotSkip   SystemTelemetryEventKind = "airlock_hot_skip"
+	SystemTelemetryEventKindDeviceFallback   SystemTelemetryEventKind = "device_fallback"
+	SystemTelemetryEventKindExclusiveLease   SystemTelemetryEventKind = "exclusive_lease"
+	SystemTelemetryEventKindForcedOvercommit SystemTelemetryEventKind = "forced_overcommit"
+	SystemTelemetryEventKindOmlxStall        SystemTelemetryEventKind = "omlx_stall"
+	SystemTelemetryEventKindOomStepdown      SystemTelemetryEventKind = "oom_stepdown"
+	SystemTelemetryEventKindSoftYield        SystemTelemetryEventKind = "soft_yield"
+	SystemTelemetryEventKindThermalThrottle  SystemTelemetryEventKind = "thermal_throttle"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryEventKind enum.
+func (e SystemTelemetryEventKind) Valid() bool {
+	switch e {
+	case SystemTelemetryEventKindAirlockHotSkip:
+		return true
+	case SystemTelemetryEventKindDeviceFallback:
+		return true
+	case SystemTelemetryEventKindExclusiveLease:
+		return true
+	case SystemTelemetryEventKindForcedOvercommit:
+		return true
+	case SystemTelemetryEventKindOmlxStall:
+		return true
+	case SystemTelemetryEventKindOomStepdown:
+		return true
+	case SystemTelemetryEventKindSoftYield:
+		return true
+	case SystemTelemetryEventKindThermalThrottle:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemTelemetryEventSeverity.
+const (
+	SystemTelemetryEventSeverityError SystemTelemetryEventSeverity = "error"
+	SystemTelemetryEventSeverityInfo  SystemTelemetryEventSeverity = "info"
+	SystemTelemetryEventSeverityWarn  SystemTelemetryEventSeverity = "warn"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryEventSeverity enum.
+func (e SystemTelemetryEventSeverity) Valid() bool {
+	switch e {
+	case SystemTelemetryEventSeverityError:
+		return true
+	case SystemTelemetryEventSeverityInfo:
+		return true
+	case SystemTelemetryEventSeverityWarn:
 		return true
 	default:
 		return false
@@ -5001,6 +5073,24 @@ type SystemTelemetryDisk struct {
 	WriteMbS        *float32 `json:"write_mb_s,omitempty"`
 }
 
+// SystemTelemetryEvent Structured local AI lifecycle or incident event from the Daemon's 64-entry ring buffer.
+type SystemTelemetryEvent struct {
+	Detail      *map[string]interface{}      `json:"detail,omitempty"`
+	Id          string                       `json:"id"`
+	Kind        SystemTelemetryEventKind     `json:"kind"`
+	ModelId     *string                      `json:"model_id,omitempty"`
+	Severity    SystemTelemetryEventSeverity `json:"severity"`
+	Subsystem   string                       `json:"subsystem"`
+	Summary     string                       `json:"summary"`
+	TimestampMs int64                        `json:"timestamp_ms"`
+}
+
+// SystemTelemetryEventKind defines model for SystemTelemetryEventKind.
+type SystemTelemetryEventKind string
+
+// SystemTelemetryEventSeverity defines model for SystemTelemetryEventSeverity.
+type SystemTelemetryEventSeverity string
+
 // SystemTelemetryGpu defines model for SystemTelemetryGpu.
 type SystemTelemetryGpu struct {
 	AllocSystemBytes *int64   `json:"alloc_system_bytes,omitempty"`
@@ -5033,6 +5123,20 @@ type SystemTelemetryHardware struct {
 	Platform     SystemTelemetryPlatform     `json:"platform"`
 	Power        SystemTelemetryPower        `json:"power"`
 	Thermal      SystemTelemetryThermal      `json:"thermal"`
+}
+
+// SystemTelemetryHistorySample Compact numeric telemetry tick stored in the 5-minute rolling ring buffer.
+type SystemTelemetryHistorySample struct {
+	ActiveSlots   int      `json:"active_slots"`
+	DecodeTokS    float32  `json:"decode_tok_s"`
+	GpuTempC      *float32 `json:"gpu_temp_c,omitempty"`
+	GpuUtilPct    *float32 `json:"gpu_util_pct,omitempty"`
+	MemoryUsedPct float32  `json:"memory_used_pct"`
+	PrefillTokS   float32  `json:"prefill_tok_s"`
+	SwapUsedBytes *int64   `json:"swap_used_bytes,omitempty"`
+	SystemPowerW  *float32 `json:"system_power_w,omitempty"`
+	TimestampMs   int64    `json:"timestamp_ms"`
+	TtftMs        *float32 `json:"ttft_ms,omitempty"`
 }
 
 // SystemTelemetryInference defines model for SystemTelemetryInference.
@@ -5247,8 +5351,19 @@ type SystemTelemetrySlot struct {
 
 // SystemTelemetrySnapshot Point-in-time rootless hardware and local LLM inference telemetry sampled by a Local Computer Daemon.
 type SystemTelemetrySnapshot struct {
-	Hardware  SystemTelemetryHardware  `json:"hardware"`
-	Inference SystemTelemetryInference `json:"inference"`
+	// Events Structured lifecycle and incident events (last 64 on initial snapshot; incremental new events when events_delta is true).
+	Events *[]SystemTelemetryEvent `json:"events,omitempty"`
+
+	// EventsDelta When true, events contains only newly recorded events since the previous SSE frame.
+	EventsDelta *bool                   `json:"events_delta,omitempty"`
+	Hardware    SystemTelemetryHardware `json:"hardware"`
+
+	// History Rolling 5-minute time-series samples (full window on initial snapshot; incremental ticks when history_delta is true).
+	History *[]SystemTelemetryHistorySample `json:"history,omitempty"`
+
+	// HistoryDelta When true, history contains only incremental samples since the previous SSE frame.
+	HistoryDelta *bool                    `json:"history_delta,omitempty"`
+	Inference    SystemTelemetryInference `json:"inference"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ObservedAt       Timestamp `json:"observed_at"`

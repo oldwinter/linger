@@ -52,6 +52,18 @@ type Tracker struct {
 	ttftLiveMs         *float64
 	totalTokensSession uint64
 	lastModelActivity  map[string]time.Time
+	onRequestCompleted func(CompletedRequestMetric)
+}
+
+// SetOnRequestCompleted registers an optional callback invoked off-lock when a
+// model response is finalized (used to persist per-model local perf rollups).
+func (t *Tracker) SetOnRequestCompleted(fn func(CompletedRequestMetric)) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.onRequestCompleted = fn
+	t.mu.Unlock()
 }
 
 // NewTracker constructs an empty Tracker.
@@ -181,7 +193,6 @@ func (t *Tracker) RecordModelResponse(
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if existing, ok := t.inFlight[id]; ok {
 		delete(t.inFlight, id)
 		if gatewayMs == 0 {
@@ -226,6 +237,30 @@ func (t *Tracker) RecordModelResponse(
 	t.completed = append([]*trackedRequest{entry}, t.completed...)
 	if len(t.completed) > recentRequestsCapacity {
 		t.completed = t.completed[:recentRequestsCapacity]
+	}
+	onCompleted := t.onRequestCompleted
+	t.mu.Unlock()
+
+	if onCompleted != nil {
+		var prefillTokS *float64
+		freshPrompt := inTok
+		if cacheTok < inTok {
+			freshPrompt = inTok - cacheTok
+		}
+		if freshPrompt > 0 && prefillMs > 0 {
+			rate := round1(float64(freshPrompt) / (prefillMs / 1000.0))
+			prefillTokS = &rate
+		}
+		onCompleted(CompletedRequestMetric{
+			ModelID:          entry.modelID,
+			Timestamp:        completedAt,
+			PromptTokens:     inTok,
+			CompletionTokens: outTok,
+			CachedTokens:     cacheTok,
+			DecodeTokS:       cloneFloatPtr(decodeTokS),
+			PrefillTokS:      prefillTokS,
+			TTFTMs:           cloneFloatPtr(ttftMs),
+		})
 	}
 }
 

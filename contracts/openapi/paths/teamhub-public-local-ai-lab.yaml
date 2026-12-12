@@ -751,3 +751,238 @@ localAiCompanionHealth:
         $ref: "../components/common.yaml#/components/responses/Forbidden"
       "503":
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerPerfRollup:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getLocalComputerPerfRollup
+    summary: Read persistent 7d or 30d per-model local inference performance rollups from an owned Local Computer.
+    parameters:
+      - name: window
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [7d, 30d]
+          x-enum-varnames:
+            - LocalComputerPerfRollupParamWindow7d
+            - LocalComputerPerfRollupParamWindow30d
+    responses:
+      "200":
+        description: Per-model local performance rollup summary.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/system-telemetry.yaml#/components/schemas/LocalPerfRollupResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+localComputerBenchmarkRuns:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: startLocalComputerBenchmarkRun
+    summary: Start a single-flight 4-axis local model benchmark run on an owned Local Computer.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalBenchmarkStartRequest"
+    responses:
+      "202":
+        description: Accepted benchmark run status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalBenchmarkRunStatus"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerBenchmarkCurrent:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local AI Lab]
+    operationId: getLocalComputerBenchmarkRun
+    summary: Poll the active or latest 4-axis local model benchmark status and report on an owned Local Computer.
+    responses:
+      "200":
+        description: Active or latest benchmark run status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalBenchmarkRunStatus"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+localComputerBenchmarkCancel:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local AI Lab]
+    operationId: cancelLocalComputerBenchmarkRun
+    summary: Cancel an active 4-axis local model benchmark run on an owned Local Computer.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalBenchmarkCancelRequest"
+    responses:
+      "200":
+        description: Updated benchmark run status after cancellation request.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-ai-lab.yaml#/components/schemas/LocalBenchmarkRunStatus"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localModelsHubSearch:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: searchLocalModelsHub
+    summary: Search HuggingFace and ModelScope repositories via an owned Local Computer with host memory-fit grading.
+    parameters:
+      - name: q
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+      - name: hub
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [all, huggingface, modelscope]
+          x-enum-varnames:
+            - SearchLocalModelsHubParamHubAll
+            - SearchLocalModelsHubParamHubHuggingface
+            - SearchLocalModelsHubParamHubModelscope
+      - name: format
+        in: query
+        required: false
+        schema:
+          type: string
+          enum: [auto, compatible, gguf, mlx, omlx, all]
+          x-enum-varnames:
+            - SearchLocalModelsHubParamFormatAuto
+            - SearchLocalModelsHubParamFormatCompatible
+            - SearchLocalModelsHubParamFormatGguf
+            - SearchLocalModelsHubParamFormatMlx
+            - SearchLocalModelsHubParamFormatOmlx
+            - SearchLocalModelsHubParamFormatAll
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 50
+    responses:
+      "200":
+        description: Normalized community hub search results with 24 GiB memory-fit grading.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-models.yaml#/components/schemas/LocalModelsHubSearchResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "429":
+        $ref: "../components/common.yaml#/components/responses/TooManyRequests"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

@@ -419,6 +419,15 @@ func (s *LocalMediaService) ArbiterStatus() (multimodal.ArbiterStatus, bool) {
 	return s.arbiter.Status(), true
 }
 
+// SetArbiterEventSink wires a structured event observer for MemoryArbiter
+// SoftYield and ExclusiveLease transitions.
+func (s *LocalMediaService) SetArbiterEventSink(fn func(multimodal.ArbiterEvent)) {
+	if s == nil || s.arbiter == nil {
+		return
+	}
+	s.arbiter.SetOnEvent(fn)
+}
+
 // StatusPayloadContext returns the live local multimodal status payload using ctx.
 func (s *LocalMediaService) StatusPayloadContext(ctx context.Context) map[string]any {
 	if s == nil {

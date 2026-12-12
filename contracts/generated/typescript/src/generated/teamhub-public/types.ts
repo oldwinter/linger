@@ -1403,6 +1403,106 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Read persistent 7d or 30d per-model local inference performance rollups from an owned Local Computer. */
+    get: operations["getLocalComputerPerfRollup"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Start a single-flight 4-axis local model benchmark run on an owned Local Computer. */
+    post: operations["startLocalComputerBenchmarkRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs/current": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Poll the active or latest 4-axis local model benchmark status and report on an owned Local Computer. */
+    get: operations["getLocalComputerBenchmarkRun"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel an active 4-axis local model benchmark run on an owned Local Computer. */
+    post: operations["cancelLocalComputerBenchmarkRun"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** Search HuggingFace and ModelScope repositories via an owned Local Computer with host memory-fit grading. */
+    get: operations["searchLocalModelsHub"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/app-grants": {
     parameters: {
       query?: never;
@@ -10973,6 +11073,47 @@ export interface components {
       requests: components["schemas"]["SystemTelemetryRequest"][];
       bottleneck: components["schemas"]["SystemTelemetryBottleneck"];
     };
+    /** @description Compact numeric telemetry tick stored in the 5-minute rolling ring buffer. */
+    SystemTelemetryHistorySample: {
+      /** Format: int64 */
+      timestamp_ms: number;
+      decode_tok_s: number;
+      prefill_tok_s: number;
+      ttft_ms?: number | null;
+      memory_used_pct: number;
+      /** Format: int64 */
+      swap_used_bytes?: number | null;
+      gpu_util_pct?: number | null;
+      system_power_w?: number | null;
+      gpu_temp_c?: number | null;
+      active_slots: number;
+    };
+    /** @enum {string} */
+    SystemTelemetryEventKind:
+      | "soft_yield"
+      | "exclusive_lease"
+      | "oom_stepdown"
+      | "forced_overcommit"
+      | "thermal_throttle"
+      | "omlx_stall"
+      | "device_fallback"
+      | "airlock_hot_skip";
+    /** @enum {string} */
+    SystemTelemetryEventSeverity: "info" | "warn" | "error";
+    /** @description Structured local AI lifecycle or incident event from the Daemon's 64-entry ring buffer. */
+    SystemTelemetryEvent: {
+      id: string;
+      /** Format: int64 */
+      timestamp_ms: number;
+      kind: components["schemas"]["SystemTelemetryEventKind"];
+      severity: components["schemas"]["SystemTelemetryEventSeverity"];
+      model_id?: string | null;
+      subsystem: string;
+      summary: string;
+      detail?: {
+        [key: string]: unknown;
+      } | null;
+    };
     /** @description Point-in-time rootless hardware and local LLM inference telemetry sampled by a Local Computer Daemon. */
     SystemTelemetrySnapshot: {
       observed_at: components["schemas"]["Timestamp"];
@@ -10980,6 +11121,14 @@ export interface components {
       sample_interval_ms?: number | null;
       hardware: components["schemas"]["SystemTelemetryHardware"];
       inference: components["schemas"]["SystemTelemetryInference"];
+      /** @description Rolling 5-minute time-series samples (full window on initial snapshot; incremental ticks when history_delta is true). */
+      history?: components["schemas"]["SystemTelemetryHistorySample"][];
+      /** @description When true, history contains only incremental samples since the previous SSE frame. */
+      history_delta?: boolean;
+      /** @description Structured lifecycle and incident events (last 64 on initial snapshot; incremental new events when events_delta is true). */
+      events?: components["schemas"]["SystemTelemetryEvent"][];
+      /** @description When true, events contains only newly recorded events since the previous SSE frame. */
+      events_delta?: boolean;
     };
     /** @description Live hardware and LLM inference telemetry view of one Local Computer as presented in Settings > System. */
     SystemTelemetryView: {
@@ -11006,6 +11155,296 @@ export interface components {
     };
     SystemTelemetryErrorResponse: {
       error: components["schemas"]["SystemTelemetryError"];
+    };
+    /** @description Persistent per-model local inference performance summary aggregated over 7d or 30d in the Daemon SQLite store. */
+    LocalModelPerfRollup: {
+      model_id: string;
+      engine: string;
+      /** Format: int64 */
+      request_count: number;
+      /** Format: int64 */
+      prompt_tokens: number;
+      /** Format: int64 */
+      completion_tokens: number;
+      /** Format: int64 */
+      cached_tokens: number;
+      decode_tok_s_avg?: number | null;
+      decode_tok_s_p50?: number | null;
+      decode_tok_s_p95?: number | null;
+      prefill_tok_s_avg?: number | null;
+      prefill_tok_s_p50?: number | null;
+      ttft_ms_p50?: number | null;
+      ttft_ms_p95?: number | null;
+      /** Format: int64 */
+      error_count: number;
+      /** Format: int64 */
+      eviction_count: number;
+      last_seen_day?: string | null;
+    };
+    /** @description Read-only 7d or 30d per-model local inference rollup for one owned Local Computer. */
+    LocalPerfRollupResponse: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      supported: boolean;
+      /** @enum {string} */
+      window: "7d" | "30d";
+      window_days: number;
+      generated_at?: components["schemas"]["Timestamp"];
+      models: components["schemas"]["LocalModelPerfRollup"][];
+    };
+    /** @description Request to launch a single-flight 4-axis local model benchmark run against an already-loaded model. */
+    LocalBenchmarkStartRequest: {
+      model_id: string;
+      endurance_windows?: number;
+      /** @description When true, pre-build a PII-stripped anonymized submission payload ready for leaderboard opt-in submission. */
+      opt_in_submission?: boolean;
+    };
+    /** @enum {string} */
+    LocalBenchmarkRunState:
+      | "idle"
+      | "running"
+      | "completed"
+      | "cancelled"
+      | "failed";
+    /** @enum {string} */
+    LocalBenchmarkRunPhase:
+      | "idle"
+      | "starting"
+      | "speed"
+      | "endurance"
+      | "efficiency"
+      | "agent_probe"
+      | "completed"
+      | "cancelled"
+      | "failed";
+    /** @enum {string} */
+    BenchmarkHardwareClass:
+      | "apple_silicon_uma"
+      | "nvidia_discrete"
+      | "amd_discrete"
+      | "cpu_only";
+    LocalBenchmarkHardwareProfile: {
+      hardware_class: components["schemas"]["BenchmarkHardwareClass"];
+      architecture: string;
+      platform: string;
+      arch: string;
+      chip_name: string;
+      gpu_model: string;
+      memory_total_gb: number;
+      vram_total_gb?: number;
+      theoretical_bw_gb_s?: number | null;
+      hardware_fingerprint: string;
+    };
+    LocalBenchmarkSpeedResult: {
+      prefill_tok_s: number;
+      decode_tok_s: number;
+      ttft_ms: number;
+      /** Format: int64 */
+      prompt_tokens: number;
+      /** Format: int64 */
+      completion_tokens: number;
+      /** Format: int64 */
+      active_weights_bytes?: number;
+      theoretical_bandwidth_gb_s?: number | null;
+      effective_decode_bandwidth_gb_s?: number | null;
+      theoretical_decode_ceiling_tok_s?: number | null;
+      bandwidth_efficiency_pct?: number | null;
+    };
+    LocalBenchmarkEfficiencyResult: {
+      tok_s_per_watt?: number | null;
+      average_power_w?: number | null;
+      peak_power_w?: number | null;
+      power_source: string;
+      power_sample_count: number;
+    };
+    LocalBenchmarkEnduranceWindow: {
+      window_index: number;
+      decode_tok_s: number;
+      prefill_tok_s: number;
+      temp_c?: number | null;
+      power_w?: number | null;
+      thermal_throttled: boolean;
+    };
+    LocalBenchmarkEnduranceResult: {
+      windows: components["schemas"]["LocalBenchmarkEnduranceWindow"][];
+      stability_score: number;
+      throughput_retention_pct: number;
+      peak_temp_c?: number | null;
+      thermal_throttled: boolean;
+      throttle_reason?: string | null;
+    };
+    LocalBenchmarkAgentProbeCaseResult: {
+      case_id: string;
+      category: string;
+      passed: boolean;
+      score: number;
+      latency_ms: number;
+      error_code?: string | null;
+    };
+    LocalBenchmarkAgentProbeResult: {
+      json_schema_compliance_pct: number;
+      tool_call_fidelity_pct: number;
+      long_context_accuracy_pct: number;
+      long_context_degradation_ratio: number;
+      short_context_decode_tok_s: number;
+      long_context_decode_tok_s: number;
+      composite_score: number;
+      cases: components["schemas"]["LocalBenchmarkAgentProbeCaseResult"][];
+    };
+    /** @enum {string} */
+    BenchmarkBadge:
+      | "bandwidth_maximizer"
+      | "efficiency_king"
+      | "thermal_ironman"
+      | "tool_precision_ace";
+    LocalBenchmarkReport: {
+      schema_version: string;
+      measured_at: string;
+      model_id: string;
+      quant: string;
+      engine: string;
+      /** Format: int64 */
+      context_window: number;
+      slots: number;
+      kv_quant?: string | null;
+      hardware: components["schemas"]["LocalBenchmarkHardwareProfile"];
+      speed: components["schemas"]["LocalBenchmarkSpeedResult"];
+      efficiency: components["schemas"]["LocalBenchmarkEfficiencyResult"];
+      endurance: components["schemas"]["LocalBenchmarkEnduranceResult"];
+      agent_probe: components["schemas"]["LocalBenchmarkAgentProbeResult"];
+      bottleneck: components["schemas"]["SystemTelemetryBottleneck"];
+      badges: components["schemas"]["BenchmarkBadge"][];
+    };
+    BenchmarkSubmissionInput: {
+      schema_version: string;
+      opt_in: boolean;
+      measured_at?: string;
+      hardware_fingerprint: string;
+      hardware_class?: components["schemas"]["BenchmarkHardwareClass"];
+      architecture?: string;
+      platform?: string;
+      arch?: string;
+      gpu_model: string;
+      memory_total_gb: number;
+      vram_total_gb?: number;
+      model_id: string;
+      quant: string;
+      engine: string;
+      context_window: number;
+      slots: number;
+      kv_quant?: string;
+      prefill_tok_s?: number;
+      decode_tok_s: number;
+      ttft_ms?: number;
+      bandwidth_efficiency_pct?: number | null;
+      tok_s_per_watt?: number | null;
+      average_power_w?: number | null;
+      stability_score?: number;
+      throughput_retention_pct?: number;
+      thermal_throttled?: boolean;
+      json_schema_compliance_pct?: number;
+      tool_call_fidelity_pct?: number;
+      long_context_degradation_ratio?: number;
+      agent_composite_score?: number;
+      bottleneck_kind?: string;
+      integrity_digest?: string;
+    };
+    /** @description Current or latest single-flight 4-axis local benchmark status on an owned Local Computer. */
+    LocalBenchmarkRunStatus: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      supported: boolean;
+      run_id?: string | null;
+      state: components["schemas"]["LocalBenchmarkRunState"];
+      phase: components["schemas"]["LocalBenchmarkRunPhase"];
+      progress_pct: number;
+      model_id?: string | null;
+      model_name?: string | null;
+      engine?: string | null;
+      quant?: string | null;
+      started_at?: components["schemas"]["Timestamp"];
+      finished_at?: components["schemas"]["Timestamp"];
+      error_code?: string | null;
+      error_message?: string | null;
+      report?: components["schemas"]["LocalBenchmarkReport"] | null;
+      submission_payload?:
+        | components["schemas"]["BenchmarkSubmissionInput"]
+        | null;
+    };
+    LocalBenchmarkCancelRequest: {
+      run_id?: string;
+    };
+    /** @description Host unified/system memory ceiling used to grade community hub model candidates. */
+    HubSearchMemoryBudget: {
+      /** Format: int64 */
+      total_bytes: number;
+      /** Format: int64 */
+      metal_working_set_bytes?: number | null;
+      /** Format: int64 */
+      system_reserve_bytes: number;
+      /** Format: int64 */
+      safe_budget_bytes: number;
+      /** Format: int64 */
+      comfortable_bytes: number;
+      constrained_24gb: boolean;
+    };
+    /**
+     * @description 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
+     * @enum {string}
+     */
+    HubSearchFitGrade:
+      | "fits_comfortably"
+      | "tight_fit"
+      | "exceeds_budget"
+      | "unknown";
+    /** @description One normalized HuggingFace or ModelScope repository candidate graded for this Computer. */
+    HubSearchResult: {
+      /** @enum {string} */
+      hub: "huggingface" | "modelscope";
+      repo_id: string;
+      url: string;
+      title: string;
+      owner: string;
+      format: string;
+      family?: string | null;
+      compatible: boolean;
+      compatible_engines?: string[];
+      preferred_engine?: string | null;
+      quantization?: string | null;
+      /** Format: int64 */
+      estimated_memory_bytes?: number | null;
+      fit?: components["schemas"]["HubSearchFitGrade"] | null;
+      gated: boolean;
+      /** Format: int64 */
+      downloads: number;
+      /** Format: int64 */
+      likes: number;
+      updated_at?: string | null;
+      tags?: string[];
+      license?: string | null;
+      incompatibility_code?: string | null;
+    };
+    HubSearchWarning: {
+      hub: string;
+      code: string;
+      detail: string;
+    };
+    /** @description Normalized HuggingFace and ModelScope search results with host memory-fit grading. */
+    LocalModelsHubSearchResponse: {
+      computer_id: components["schemas"]["Id"];
+      online: boolean;
+      supported: boolean;
+      query: string;
+      /** @enum {string} */
+      hub: "all" | "huggingface" | "modelscope";
+      /** @enum {string} */
+      format: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+      platform: string;
+      arch: string;
+      supported_formats: string[];
+      memory_budget?: components["schemas"]["HubSearchMemoryBudget"] | null;
+      results: components["schemas"]["HubSearchResult"][];
+      warnings: components["schemas"]["HubSearchWarning"][];
     };
     LocalComputerAppGrant: {
       id: components["schemas"]["Id"];
@@ -16677,52 +17116,6 @@ export interface components {
       pruned_repos: string[];
       removed_paths: string[];
     };
-    /** @enum {string} */
-    BenchmarkHardwareClass:
-      | "apple_silicon_uma"
-      | "nvidia_discrete"
-      | "amd_discrete"
-      | "cpu_only";
-    BenchmarkSubmissionInput: {
-      schema_version: string;
-      opt_in: boolean;
-      measured_at?: string;
-      hardware_fingerprint: string;
-      hardware_class?: components["schemas"]["BenchmarkHardwareClass"];
-      architecture?: string;
-      platform?: string;
-      arch?: string;
-      gpu_model: string;
-      memory_total_gb: number;
-      vram_total_gb?: number;
-      model_id: string;
-      quant: string;
-      engine: string;
-      context_window: number;
-      slots: number;
-      kv_quant?: string;
-      prefill_tok_s?: number;
-      decode_tok_s: number;
-      ttft_ms?: number;
-      bandwidth_efficiency_pct?: number | null;
-      tok_s_per_watt?: number | null;
-      average_power_w?: number | null;
-      stability_score?: number;
-      throughput_retention_pct?: number;
-      thermal_throttled?: boolean;
-      json_schema_compliance_pct?: number;
-      tool_call_fidelity_pct?: number;
-      long_context_degradation_ratio?: number;
-      agent_composite_score?: number;
-      bottleneck_kind?: string;
-      integrity_digest?: string;
-    };
-    /** @enum {string} */
-    BenchmarkBadge:
-      | "bandwidth_maximizer"
-      | "efficiency_king"
-      | "thermal_ironman"
-      | "tool_precision_ace";
     BenchmarkSubmissionRecord: {
       id: string;
       /** Format: date-time */
@@ -21171,6 +21564,164 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getLocalComputerPerfRollup: {
+    parameters: {
+      query?: {
+        window?: "7d" | "30d";
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Per-model local performance rollup summary. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalPerfRollupResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  startLocalComputerBenchmarkRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["LocalBenchmarkStartRequest"];
+      };
+    };
+    responses: {
+      /** @description Accepted benchmark run status. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalBenchmarkRunStatus"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLocalComputerBenchmarkRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Active or latest benchmark run status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalBenchmarkRunStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  cancelLocalComputerBenchmarkRun: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["LocalBenchmarkCancelRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated benchmark run status after cancellation request. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalBenchmarkRunStatus"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  searchLocalModelsHub: {
+    parameters: {
+      query?: {
+        q?: string;
+        hub?: "all" | "huggingface" | "modelscope";
+        format?: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        computerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Normalized community hub search results with 24 GiB memory-fit grading. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LocalModelsHubSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      429: components["responses"]["TooManyRequests"];
+      502: components["responses"]["BadGateway"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   listLocalComputerAppGrants: {

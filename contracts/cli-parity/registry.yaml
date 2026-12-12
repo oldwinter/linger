@@ -2284,6 +2284,34 @@ operations:
       - apply
     server_action: models_kit_apply
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs/current
+    operation_id: getLocalComputerBenchmarkRun
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive single-flight 4-axis benchmark progress polling in Settings > System.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs
+    operation_id: startLocalComputerBenchmarkRun
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-triggered 4-axis local benchmark execution from Settings > System.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs/cancel
+    operation_id: cancelLocalComputerBenchmarkRun
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-triggered benchmark cancellation from Settings > System.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search
+    operation_id: searchLocalModelsHub
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive HuggingFace and ModelScope hub browser with 24GB fit grading in Settings > Models.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status
     operation_id: getLocalComputerMultimodalStatus
     domain: models
@@ -2546,6 +2574,13 @@ operations:
       - status
     server_action: system_status
     notes: Single snapshot 10-field projection (<250 tokens).
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup
+    operation_id: getLocalComputerPerfRollup
+    domain: system
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: 7d/30d local model performance rollup chart backing Settings > System comparison bars.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/stream
     operation_id: streamLocalComputerSystemTelemetry

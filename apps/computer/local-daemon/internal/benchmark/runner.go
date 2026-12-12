@@ -158,6 +158,13 @@ func (r *Runner) Run(ctx context.Context, cfg RunConfig) (Report, error) {
 		contextWindow = 8192
 	}
 
+	reportProgress := func(phase string, pct int) {
+		if cfg.OnProgress != nil {
+			cfg.OnProgress(phase, pct)
+		}
+	}
+	reportProgress("starting", 5)
+
 	baselineSnap := r.sampleTelemetry(ctx)
 	hwProfile := BuildHardwareProfile(baselineSnap.Hardware)
 
@@ -167,6 +174,7 @@ func (r *Runner) Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	}
 
 	// Axis 1: Pure Speed
+	reportProgress("speed", 20)
 	speedPrompt := buildSpeedPrompt(speedWords)
 	speedCall, err := r.callChatCompletion(ctx, reqTimeout, baseURL, cfg.APIKey, chatCompletionRequest{
 		Model:       requestModel,
@@ -193,6 +201,7 @@ func (r *Runner) Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	speedRes := buildSpeedResult(speedCall, hwProfile, activeWeights)
 
 	// Axis 3: Thermal Endurance (also feeds power samples into Axis 2 Efficiency)
+	reportProgress("endurance", 45)
 	enduranceRes, endPowerSamples, lastSnap, err := r.runEndurance(
 		ctx,
 		reqTimeout,
@@ -210,9 +219,11 @@ func (r *Runner) Run(ctx context.Context, cfg RunConfig) (Report, error) {
 	powerSamples = append(powerSamples, endPowerSamples...)
 
 	// Axis 2: Efficiency (tok/s per Watt)
+	reportProgress("efficiency", 72)
 	effRes := buildEfficiencyResult(speedRes.DecodeTokS, powerSamples)
 
 	// Axis 4: Real Linger Agent Probe
+	reportProgress("agent_probe", 85)
 	agentRes, err := r.runAgentProbe(ctx, reqTimeout, baseURL, cfg.APIKey, requestModel, longPaddingWords)
 	if err != nil {
 		return Report{}, fmt.Errorf("agent probe failed: %w", err)
@@ -255,6 +266,7 @@ func (r *Runner) Run(ctx context.Context, cfg RunConfig) (Report, error) {
 		Bottleneck:    bottleneck,
 	}
 	report.Badges = EvaluateBadges(report)
+	reportProgress("completed", 100)
 	return report, nil
 }
 
