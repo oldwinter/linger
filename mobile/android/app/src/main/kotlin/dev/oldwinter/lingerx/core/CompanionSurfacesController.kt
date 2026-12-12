@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.util.concurrent.atomic.AtomicLong
 
@@ -869,7 +870,8 @@ class CompanionSurfacesController(
 
     // ==================== PINNED WIDGET CARDS ====================
 
-    fun loadPinnedCards(refresh: Boolean = true) {
+    fun loadPinnedCards(refresh: Boolean = true, quiet: Boolean = false) {
+        if (_pinnedCards.value.mutating || (quiet && _pinnedCards.value.loading)) return
         val epoch = hostEpoch.get()
         val gen = pinnedGen.incrementAndGet()
         if (!isNativeCoreActive()) {
@@ -887,7 +889,7 @@ class CompanionSurfacesController(
             return
         }
 
-        _pinnedCards.update { it.copy(loading = true, error = null) }
+        if (!quiet) _pinnedCards.update { it.copy(loading = true, error = null) }
         val payload = buildJsonObject { put("refresh", refresh) }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch("pinned.list", payload)
@@ -907,6 +909,71 @@ class CompanionSurfacesController(
                     runCatching { CoreBridgeJson.decodeFromJsonElement<PinnedWidgetListResponseDto>(it) }.getOrNull()
                 } ?: PinnedWidgetListResponseDto()
                 applyPinnedList(parsed)
+            }
+        }
+    }
+
+    suspend fun renderCommute(
+        card: PinnedWidgetDto,
+        preview: CommuteSettings? = null,
+        outlineId: String? = null,
+        index: Int? = null,
+    ): CommuteOutline? {
+        val epoch = hostEpoch.get()
+        if (!isNativeCoreActive()) return null
+        val payload = buildJsonObject {
+            put("widget_id", card.id)
+            put("expected_updated_at", card.updatedAt)
+            if (preview != null) put("preview", CoreBridgeJson.encodeToJsonElement(preview))
+            if (outlineId != null) put("outline_id", outlineId)
+            if (index != null) put("audio_index", index)
+        }
+        val response = withContext(ioDispatcher) { gateway.dispatch("pinned.briefing", payload) }
+        if (hostEpoch.get() != epoch || !response.ok) return null
+        return response.data?.let { runCatching { CoreBridgeJson.decodeFromJsonElement<CommuteOutline>(it) }.getOrNull() }
+    }
+
+    fun saveCommute(
+        title: String,
+        settings: CommuteSettings,
+        card: PinnedWidgetDto? = null,
+        messageId: String? = null,
+        onDone: (Boolean) -> Unit,
+    ) {
+        if (_pinnedCards.value.mutating) return
+        if (!isNativeCoreActive()) {
+            showToast(strings(R.string.commute_offline), true)
+            return
+        }
+        val epoch = hostEpoch.get()
+        pinnedGen.incrementAndGet()
+        _pinnedCards.update { it.copy(mutating = true, loading = false, error = null) }
+        val payload = buildJsonObject {
+            put("title", title.trim())
+            put("briefing", CoreBridgeJson.encodeToJsonElement(settings))
+            if (card == null) {
+                put("source_message_id", messageId.orEmpty())
+                put("source_room_id", settings.roomIds.first())
+                put("size_preset", "wide")
+            } else {
+                put("widget_id", card.id)
+                put("expected_updated_at", card.updatedAt)
+            }
+        }
+        scope.launch(ioDispatcher) {
+            val result = gateway.dispatch(if (card == null) "pinned.create" else "pinned.update", payload)
+            withContext(mainDispatcher) {
+                if (epoch != hostEpoch.get()) return@withContext
+                val saved = result.data?.let { runCatching { CoreBridgeJson.decodeFromJsonElement<PinnedWidgetMutationResponseDto>(it) }.getOrNull() }
+                if (result.ok && saved?.widget?.summary?.briefing != null) {
+                    applyPinnedList(saved.list)
+                    onDone(true)
+                } else {
+                    val msg = strings(if (result.code == "PINNED_WIDGET_CONFLICT") R.string.commute_conflict else R.string.companion_pinned_err_save)
+                    _pinnedCards.update { it.copy(mutating = false, error = msg) }
+                    showToast(msg, true)
+                    onDone(false)
+                }
             }
         }
     }
@@ -1106,7 +1173,7 @@ class CompanionSurfacesController(
         }
     }
 
-    fun deletePinnedCard(widgetId: String, onDone: (Boolean) -> Unit = {}) {
+    fun deletePinnedCard(widgetId: String, version: String? = null, onDone: (Boolean) -> Unit = {}) {
         val cleanId = widgetId.trim()
         if (cleanId.isEmpty()) {
             onDone(false)
@@ -1123,7 +1190,11 @@ class CompanionSurfacesController(
 
         val epoch = hostEpoch.get()
         _pinnedCards.update { it.copy(mutating = true, error = null) }
-        val payload = buildJsonObject { put("widget_id", cleanId) }
+        pinnedGen.incrementAndGet()
+        val payload = buildJsonObject {
+            put("widget_id", cleanId)
+            if (version != null) put("expected_updated_at", version)
+        }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch("pinned.delete", payload)
             withContext(mainDispatcher) {

@@ -4,6 +4,7 @@ import {
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
+  DragDropVerticalIcon,
   GitForkIcon,
   Link01Icon,
   Message01Icon,
@@ -29,7 +30,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
+import {
+  openTearOff,
+  readBriefingMeasurements,
+} from "@/features/pinned-widgets/tear-off";
+import { tearOffMessages } from "@/features/pinned-widgets/tear-off.messages";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1328,6 +1335,23 @@ function ConversationMessageActions({
       },
     });
   }
+  const tearOff = () =>
+    openTearOff({
+      tenantId,
+      roomId: message.room_id,
+      messageId: message.id,
+      settings: readBriefingMeasurements(
+        messagePlainText(rawMessage),
+        message.room_id,
+      ),
+    });
+  if (!hasCardPayload && rawMessage) {
+    overflowItems.push({
+      icon: <Icon icon={DragDropVerticalIcon} size={14} />,
+      label: t(tearOffMessages.action),
+      onSelect: tearOff,
+    });
+  }
   if (onTogglePin) {
     overflowItems.push({
       icon: <Icon icon={isPinned ? PinOffIcon : PinIcon} size={14} />,
@@ -1351,6 +1375,9 @@ function ConversationMessageActions({
       data-text-copy-status={copyFeedback?.status}
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
+      {!hasCardPayload && rawMessage ? (
+        <TearOffHandle onOpen={tearOff} />
+      ) : null}
       {onToggleReaction ? (
         <MessageActionButton
           aria-label={t(chatMessages.addReaction)}
@@ -1448,6 +1475,80 @@ function ConversationMessageActions({
         </span>
       ) : null}
     </div>
+  );
+}
+
+function TearOffHandle({ onOpen }: { onOpen: () => void }) {
+  const t = useT();
+  const start = useRef<{ x: number; y: number } | null>(null);
+  const [position, setPosition] = useState<{ x: number; y: number } | null>(
+    null,
+  );
+  const opened = useRef(false);
+  return (
+    <span className="message-action-tooltip-trigger relative inline-flex items-center">
+      <Button
+        tone="ghost"
+        size="compactIcon"
+        aria-label={t(tearOffMessages.drag)}
+        className="message-inline-action-button touch-none cursor-grab text-muted-foreground active:cursor-grabbing"
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !event.isPrimary) return;
+          opened.current = false;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          start.current = { x: event.clientX, y: event.clientY };
+        }}
+        onPointerMove={(event) => {
+          if (
+            start.current &&
+            Math.hypot(
+              event.clientX - start.current.x,
+              event.clientY - start.current.y,
+            ) > 12
+          )
+            setPosition({ x: event.clientX, y: event.clientY });
+        }}
+        onPointerCancel={() => {
+          start.current = null;
+          setPosition(null);
+        }}
+        onPointerUp={(event) => {
+          if (!start.current || !event.isPrimary) return;
+          opened.current = !!position;
+          start.current = null;
+          setPosition(null);
+          if (opened.current) onOpen();
+        }}
+        onClick={(event) => {
+          if (!opened.current || event.detail === 0) onOpen();
+        }}
+      >
+        <Icon icon={DragDropVerticalIcon} size={16} />
+      </Button>
+      {position ? (
+        createPortal(
+          <span
+            role="status"
+            className="pointer-events-none fixed z-50 flex items-center gap-2 rounded-full border border-border bg-card px-3 py-2 text-sm text-foreground shadow-lg"
+            style={{
+              left: Math.max(
+                4,
+                Math.min(position.x + 10, window.innerWidth - 220),
+              ),
+              top: Math.max(4, position.y - 50),
+            }}
+          >
+            <Icon icon={DragDropVerticalIcon} size={16} />
+            {t(tearOffMessages.release)}
+          </span>,
+          document.body,
+        )
+      ) : (
+        <span className="message-action-tooltip" role="tooltip">
+          {t(tearOffMessages.drag)}
+        </span>
+      )}
+    </span>
   );
 }
 

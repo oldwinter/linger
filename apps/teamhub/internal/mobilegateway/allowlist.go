@@ -251,6 +251,7 @@ var mobileRoutes = []struct {
 	{"POST", "/v0/tenants/:/pinned-widgets"},
 	{"PATCH", "/v0/tenants/:/pinned-widgets/:"},
 	{"DELETE", "/v0/tenants/:/pinned-widgets/:"},
+	{"POST", "/v0/tenants/:/pinned-widgets/:/briefing"},
 	// Stateless 3-turn Agent package blind-box trial (export/import remain blocked on mobile).
 	{"POST", "/v0/tenants/:/agents/package-preview-chat"},
 	// Personal Life Waste Alchemy (#05 light): monthly stubs, single slow flashback, and 14-day undercurrent actions.

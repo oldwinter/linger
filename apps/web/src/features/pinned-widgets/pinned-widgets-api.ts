@@ -106,9 +106,13 @@ export async function deletePinnedWidget(
   client: Pick<TeamHubClient, "api">,
   tenantId: string,
   widgetId: string,
+  expected?: string,
 ): Promise<void> {
   await client.api.DELETE("/v0/tenants/{tenantId}/pinned-widgets/{widgetId}", {
-    params: { path: { tenantId, widgetId } },
+    params: {
+      path: { tenantId, widgetId },
+      query: expected ? { expected_updated_at: expected } : undefined,
+    },
   });
 }
 

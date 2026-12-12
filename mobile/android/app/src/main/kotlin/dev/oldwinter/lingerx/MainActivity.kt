@@ -1400,6 +1400,11 @@ private fun RenderRoomChatDestination(
         onOpenRunWatch = { runId -> viewModel.openRunWatch(roomId, runId) },
         returnKeySends = state.core.composerReturnSends || state.core.prefs.composerReturnSends,
         chatActions = viewModel.chatActions,
+        onTearOff = { messageId, title, settings ->
+            viewModel.companion.saveCommute(title, settings, messageId = messageId) { ok ->
+                if (ok) viewModel.openPinnedCards()
+            }
+        },
         rooms = state.roomsScope.rooms,
         parentRoomId = parentRoomId,
         parentRoomName = parentRoomName,

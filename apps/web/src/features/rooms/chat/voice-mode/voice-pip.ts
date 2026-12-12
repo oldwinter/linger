@@ -300,7 +300,7 @@ export function useVoicePip(owner: VoicePipOwner) {
  * Copies the page's styles and theme into the new window, including styles a
  * lazily loaded chunk adds later, so the window looks the same in both places.
  */
-function mirrorStyles(
+export function mirrorStyles(
   target: Document,
   options: { readonly transparent?: boolean } = {},
 ) {

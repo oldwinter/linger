@@ -64,6 +64,7 @@ type PinnedWidgetSummaryMetric struct {
 
 // PinnedWidgetSummary is the structured, secret-free summary synced across Web, Desktop, and Mobile.
 type PinnedWidgetSummary struct {
+	Briefing     *CommuteBriefing            `json:"briefing,omitempty"`
 	Headline     string                      `json:"headline,omitempty"`
 	Metrics      []PinnedWidgetSummaryMetric `json:"metrics,omitempty"`
 	UpdatedLabel string                      `json:"updated_label,omitempty"`
@@ -106,10 +107,11 @@ type CreatePinnedWidgetRequest struct {
 
 // UpdatePinnedWidgetRequest matches UpdatePinnedWidgetRequest in OpenAPI (strict JSON).
 type UpdatePinnedWidgetRequest struct {
-	Title         *string                 `json:"title,omitempty"`
-	SizePreset    *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
-	DesktopPinned *bool                   `json:"desktop_pinned,omitempty"`
-	SummaryJSON   *PinnedWidgetSummary    `json:"summary_json,omitempty"`
+	ExpectedUpdatedAt string                  `json:"expected_updated_at,omitempty"`
+	Title             *string                 `json:"title,omitempty"`
+	SizePreset        *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
+	DesktopPinned     *bool                   `json:"desktop_pinned,omitempty"`
+	SummaryJSON       *PinnedWidgetSummary    `json:"summary_json,omitempty"`
 }
 
 // NormalizePinnedWidgetSizePreset clamps unknown presets to medium.
@@ -245,6 +247,7 @@ func BuildSafePinnedWidgetSummary(title, htmlFragment string) PinnedWidgetSummar
 // SanitizePinnedWidgetSummary clamps field lengths and scrubs every summary field.
 func SanitizePinnedWidgetSummary(src PinnedWidgetSummary) PinnedWidgetSummary {
 	out := PinnedWidgetSummary{
+		Briefing:     src.Briefing,
 		Headline:     TruncateRunes(ScrubPinnedWidgetText(src.Headline), MaxPinnedWidgetHeadlineRunes),
 		UpdatedLabel: TruncateRunes(ScrubPinnedWidgetText(src.UpdatedLabel), MaxPinnedWidgetUpdatedLabelRunes),
 	}
@@ -361,12 +364,44 @@ func (c *Client) UpdatePinnedWidget(ctx context.Context, tenantID, widgetID stri
 }
 
 // DeletePinnedWidget calls DELETE /v0/tenants/{tenantId}/pinned-widgets/{widgetId}.
-func (c *Client) DeletePinnedWidget(ctx context.Context, tenantID, widgetID string) error {
+func (c *Client) DeletePinnedWidget(ctx context.Context, tenantID, widgetID, expected string) error {
 	tenantID = strings.TrimSpace(tenantID)
 	widgetID = strings.TrimSpace(widgetID)
 	if tenantID == "" || widgetID == "" {
 		return errors.New("api: tenant_id and widget_id are required")
 	}
 	path := fmt.Sprintf("/v0/tenants/%s/pinned-widgets/%s", url.PathEscape(tenantID), url.PathEscape(widgetID))
+	if expected != "" {
+		path += "?expected_updated_at=" + url.QueryEscape(expected)
+	}
 	return c.DoJSON(ctx, http.MethodDelete, path, nil, nil)
+}
+
+type CommuteBriefing struct {
+	Days    int      `json:"days"`
+	Seconds int      `json:"seconds"`
+	RoomIDs []string `json:"room_ids"`
+}
+
+type RenderBriefingRequest struct {
+	ExpectedUpdatedAt string           `json:"expected_updated_at"`
+	Preview           *CommuteBriefing `json:"preview,omitempty"`
+	OutlineID         string           `json:"outline_id,omitempty"`
+	AudioIndex        *int             `json:"audio_index,omitempty"`
+}
+
+type RenderBriefingResponse struct {
+	Outline     []string `json:"outline"`
+	OutlineID   string   `json:"outline_id"`
+	AudioBase64 string   `json:"audio_base64,omitempty"`
+}
+
+func (c *Client) RenderPinnedBriefing(ctx context.Context, tenantID, widgetID string, req RenderBriefingRequest) (RenderBriefingResponse, error) {
+	var out RenderBriefingResponse
+	if tenantID == "" || widgetID == "" || req.ExpectedUpdatedAt == "" {
+		return out, errors.New("api: missing briefing reference")
+	}
+	path := fmt.Sprintf("/v0/tenants/%s/pinned-widgets/%s/briefing", url.PathEscape(tenantID), url.PathEscape(widgetID))
+	err := c.DoJSON(ctx, http.MethodPost, path, req, &out)
+	return out, err
 }

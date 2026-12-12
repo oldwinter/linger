@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -173,7 +174,7 @@ func TestPinnedWidgetsCRUDAndLimits(t *testing.T) {
 	}
 
 	// Delete widget.
-	if err := cl.DeletePinnedWidget(ctx, srv.TenantID, created.ID); err != nil {
+	if err := cl.DeletePinnedWidget(ctx, srv.TenantID, created.ID, ""); err != nil {
 		t.Fatalf("DeletePinnedWidget: %v", err)
 	}
 	after, err := cl.ListPinnedWidgets(ctx, srv.TenantID)
@@ -443,5 +444,42 @@ func TestPreviewChatAgentPackageEndToEndAndErrors(t *testing.T) {
 		Messages:      []api.AgentPackagePreviewMessage{{Role: "user", Content: "Slow model turn"}},
 	}); err != nil {
 		t.Fatalf("PreviewChatAgentPackage should outlive short c.http.Timeout when ctx permits: %v", err)
+	}
+}
+
+func TestPinnedBriefingConfirmationAndRevision(t *testing.T) {
+	t.Parallel()
+	const version = "2026-12-12T08:01:00.123456Z"
+	const path = "/v0/tenants/ten/pinned-widgets/card"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			if r.URL.Path != path || r.URL.Query().Get("expected_updated_at") != version {
+				t.Error("lost delete revision")
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != path+"/briefing" {
+			t.Error("wrong endpoint")
+		}
+		var req api.RenderBriefingRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ExpectedUpdatedAt != version || req.AudioIndex == nil || *req.AudioIndex != 0 || req.Preview != nil || req.OutlineID != "hash" {
+			t.Errorf("invalid confirmation: %+v", req)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"outline":["Done"],"outline_id":"hash","audio_base64":"YWJj"}`))
+	}))
+	t.Cleanup(srv.Close)
+	cl, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, Mode: api.AuthModeCompanion, AllowPlainHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	out, err := cl.RenderPinnedBriefing(context.Background(), "ten", "card", api.RenderBriefingRequest{ExpectedUpdatedAt: version, OutlineID: "hash", AudioIndex: &index})
+	if err != nil || out.AudioBase64 != "YWJj" || out.OutlineID != "hash" {
+		t.Fatal(out, err)
+	}
+	if err := cl.DeletePinnedWidget(context.Background(), "ten", "card", version); err != nil {
+		t.Fatal(err)
 	}
 }

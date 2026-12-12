@@ -272,6 +272,7 @@ const DJ_EVENT_KINDS: readonly [BotFmDjEventKind, ...BotFmDjEventKind[]] = [
   "done",
   "milestone",
   "briefing_ack",
+  "briefing_excerpt",
 ];
 
 const djSpeakBodySchema = z.object({
@@ -285,6 +286,7 @@ const djSpeakBodySchema = z.object({
 const DJ_COOLDOWN_BYPASS_KINDS: ReadonlySet<BotFmDjEventKind> = new Set([
   "needs_you",
   "briefing_ack",
+  "briefing_excerpt",
 ]);
 
 function parseSingleByteRange(
@@ -902,6 +904,7 @@ export class VoiceCompanionService {
       locale: input.locale,
       roomName: input.roomName,
     });
+    if (!text) return { text, skipped_reason: "empty_excerpt" };
     const locale = detectTextLocale(text, input.locale);
     const nowMs = this.#now().getTime();
     const bypassCooldown = DJ_COOLDOWN_BYPASS_KINDS.has(input.eventKind);

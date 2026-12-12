@@ -1,0 +1,92 @@
+package pinnedwidget
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+func (f *fakeQueries) ListBriefingRooms(_ context.Context, p store.ListBriefingRoomsParams) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for _, id := range p.RoomIds {
+		if f.sources[p.TenantID+"|"+p.OwnerActorID+"|"+id+"|msg"] {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+func (f *fakeQueries) ListBriefingExcerpts(_ context.Context, _ store.ListBriefingExcerptsParams) ([]store.ListBriefingExcerptsRow, error) {
+	return []store.ListBriefingExcerptsRow{{Body: "one"}, {Body: "two"}, {Body: "three"}, {Body: "four"}}, nil
+}
+
+func TestBriefingLifecycle(t *testing.T) {
+	s, q := newTestService()
+	ctx := context.Background()
+	q.allowSource("tenant", "owner", "a", "msg")
+	q.allowSource("tenant", "owner", "b", "msg")
+	b := &Briefing{Days: 7, Seconds: 180, RoomIDs: []string{"b"}}
+	input := CreateInput{SourceRoomID: "a", SourceMessageID: "msg", Title: "Commute", HTMLFragment: "<script>throw 1</script>", Summary: &Summary{Briefing: b}}
+	w, err := s.Create(ctx, "tenant", "owner", input)
+	if err != nil || strings.Contains(w.HTMLFragment, "script") {
+		t.Fatal(w, err)
+	}
+	duplicate, err := s.Create(ctx, "tenant", "owner", input)
+	if err != nil || duplicate.ID != w.ID {
+		t.Fatal("duplicate", err)
+	}
+	if _, err = s.Outline(ctx, "other", "owner", w.ID, w.UpdatedAt, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if _, err = s.Outline(ctx, "tenant", "other", w.ID, w.UpdatedAt, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	b.Seconds = 45
+	lines, err := s.Outline(ctx, "tenant", "owner", w.ID, w.UpdatedAt, b)
+	if err != nil || len(lines) != 3 {
+		t.Fatal(lines, err)
+	}
+	lines, err = s.Outline(ctx, "tenant", "owner", w.ID, w.UpdatedAt, nil)
+	if err != nil || len(lines) != 4 {
+		t.Fatal(lines, err)
+	}
+	patch := UpdateInput{Summary: &Summary{Briefing: b}}
+	if _, err = s.Update(ctx, "tenant", "owner", w.ID, patch); !errors.Is(err, ErrConflict) {
+		t.Fatal("legacy patch", err)
+	}
+	patch.ExpectedUpdatedAt = &w.UpdatedAt
+	saved, err := s.Update(ctx, "tenant", "owner", w.ID, patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Update(ctx, "tenant", "owner", w.ID, patch); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale patch", err)
+	}
+	if err = s.Delete(ctx, "tenant", "owner", w.ID, &w.UpdatedAt); !errors.Is(err, ErrConflict) {
+		t.Fatal("stale delete", err)
+	}
+	delete(q.sources, "tenant|owner|b|msg")
+	if _, err = s.Outline(ctx, "tenant", "owner", w.ID, saved.UpdatedAt, nil); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatal("revoked", err)
+	}
+	list, err := s.List(ctx, "tenant", "owner")
+	if err != nil || len(list.Items) != 0 {
+		t.Fatal(list, err)
+	}
+	if err = s.Delete(ctx, "tenant", "owner", w.ID, &saved.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBriefingInvalidParameters(t *testing.T) {
+	for _, b := range []Briefing{{0, 45, []string{"a"}}, {32, 45, []string{"a"}}, {7, 14, []string{"a"}}, {7, 301, []string{"a"}}, {7, 45, nil}, {7, 45, []string{"a", "a"}}} {
+		if _, err := encodeAndValidateSummary(&Summary{Briefing: &b}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("accepted %+v", b)
+		}
+	}
+}

@@ -3152,6 +3152,14 @@ operations:
     planned_cli: widgets update
     notes: Requires ScanContent; setting desktop_pinned=true requires Tier C confirmation.
   - method: POST
+    path: /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing
+    operation_id: renderPinnedBriefing
+    domain: widgets
+    status: planned
+    wave: wave-2
+    tier: C
+    planned_cli: widgets briefing
+  - method: POST
     path: /v0/tenants/{tenantId}/quick-ask
     operation_id: submitTenantQuickAsk
     domain: agent

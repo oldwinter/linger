@@ -7503,6 +7503,26 @@ export interface paths {
     patch: operations["updatePinnedWidget"];
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Preview a private Room outline or explicitly synthesize one confirmed chapter. */
+    post: operations["renderPinnedBriefing"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/jury-verdicts": {
     parameters: {
       query?: never;
@@ -18178,6 +18198,13 @@ export interface components {
       content_type?: string;
       friendly_status_message?: string;
     };
+    CommuteBriefing: {
+      /** @description Rolling number of 24-hour periods ending now. */
+      days: number;
+      /** @description Target length. Short inputs produce shorter briefings. */
+      seconds: number;
+      room_ids: components["schemas"]["Id"][];
+    };
     /**
      * @description Semantic tone hint for a structured companion widget metric.
      * @enum {string}
@@ -18192,6 +18219,7 @@ export interface components {
     };
     /** @description Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext. */
     PinnedWidgetSummary: {
+      briefing?: components["schemas"]["CommuteBriefing"];
       headline?: string;
       metrics?: components["schemas"]["PinnedWidgetSummaryMetric"][];
       updated_label?: string;
@@ -18234,10 +18262,30 @@ export interface components {
       desktop_pinned?: boolean;
     };
     UpdatePinnedWidgetRequest: {
+      /**
+       * Format: date-time
+       * @description Required for every change to a commute briefing card.
+       */
+      expected_updated_at?: string;
       title?: string;
       size_preset?: components["schemas"]["PinnedWidgetSizePreset"];
       desktop_pinned?: boolean;
       summary_json?: components["schemas"]["PinnedWidgetSummary"];
+    };
+    PinnedBriefingRequest: {
+      /** Format: date-time */
+      expected_updated_at: string;
+      preview?: components["schemas"]["CommuteBriefing"];
+      /** @description Confirm synthesis of one zero-based chapter from the saved settings. */
+      audio_index?: number;
+      /** @description Required for synthesis to bind consent to a specific outline. */
+      outline_id?: string;
+    };
+    PinnedBriefingResponse: {
+      outline: string[];
+      outline_id: string;
+      /** @description Ephemeral WAV for the requested chapter only. */
+      audio_base64?: string;
     };
     /**
      * @description Execution topology enforced by the 24 GB local memory guard.
@@ -32380,7 +32428,10 @@ export interface operations {
   };
   deletePinnedWidget: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Required for a commute briefing card. */
+        expected_updated_at?: string;
+      };
       header?: never;
       path: {
         tenantId: components["schemas"]["Id"];
@@ -32399,6 +32450,7 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   updatePinnedWidget: {
@@ -32433,6 +32485,46 @@ export interface operations {
       413: components["responses"]["PayloadTooLarge"];
       /** @description Structured summary_json was rejected because it contains potential secrets. */
       422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  renderPinnedBriefing: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        widgetId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PinnedBriefingRequest"];
+      };
+    };
+    responses: {
+      /** @description Current outline and optional local speech. Never cached. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PinnedBriefingResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      /** @description Local speech synthesis is unavailable. */
+      503: {
         headers: {
           [name: string]: unknown;
         };

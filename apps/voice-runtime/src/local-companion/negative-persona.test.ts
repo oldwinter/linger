@@ -137,3 +137,15 @@ describe("negative-persona guardrails", () => {
     expect(Date.now() - startMs).toBeLessThan(250);
   });
 });
+
+it("speaks the selected briefing excerpt without adding a DJ introduction", () => {
+  expect(
+    composeBotFmDjDropText({
+      eventKind: "briefing_excerpt",
+      summary: "Build passed.",
+    }),
+  ).toBe("Build passed.");
+  expect(
+    composeBotFmDjDropText({ eventKind: "briefing_excerpt", summary: "" }),
+  ).toBe("");
+});

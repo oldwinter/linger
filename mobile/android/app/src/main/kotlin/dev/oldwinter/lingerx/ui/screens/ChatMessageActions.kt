@@ -191,6 +191,7 @@ fun MessageActionsSheet(
     onDismiss: () -> Unit,
     onReact: (reactionId: String) -> Unit,
     onTogglePin: () -> Unit,
+    onTearOff: (() -> Unit)? = null,
     onForward: () -> Unit,
     onReplyInThread: () -> Unit,
     onCopyText: () -> Unit,
@@ -283,6 +284,13 @@ fun MessageActionsSheet(
             onClick = onForward,
         )
 
+        if (hasCopyableText && onTearOff != null) {
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_pin,
+                label = stringResource(R.string.commute_action),
+                onClick = onTearOff,
+            )
+        }
         if (hasCopyableText) {
             TownSheetActionRow(
                 iconRes = R.drawable.ic_town_copy,

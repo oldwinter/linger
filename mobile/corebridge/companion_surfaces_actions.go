@@ -271,6 +271,22 @@ func (r *Runtime) dispatchCompanionSurfacesAction(
 		data, code, err := r.handlePinnedList(ctx, payload)
 		return data, code, true, err
 
+	case "pinned.briefing":
+		var p struct {
+			WidgetID string `json:"widget_id"`
+			api.RenderBriefingRequest
+		}
+		if err := decodePayload(payload, &p); err != nil {
+			return nil, "INVALID_PAYLOAD", true, err
+		}
+		if r.demoRef() != nil {
+			return nil, "NOT_CONNECTED", true, errors.New("briefing requires a connected host")
+		}
+		out, err := r.store.RenderPinnedBriefing(ctx, p.WidgetID, p.RenderBriefingRequest)
+		if err != nil {
+			return nil, classifyCompanionErrorCode(err), true, errors.New(api.PresentError(err))
+		}
+		return out, "", true, nil
 	case "pinned.create":
 		data, code, err := r.handlePinnedCreate(ctx, payload)
 		return data, code, true, err
@@ -893,6 +909,7 @@ func (r *Runtime) handlePinnedList(ctx context.Context, payload json.RawMessage)
 
 func (r *Runtime) handlePinnedCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
+		Briefing        *api.CommuteBriefing            `json:"briefing,omitempty"`
 		SourceRoomID    string                          `json:"source_room_id,omitempty"`
 		SourceMessageID string                          `json:"source_message_id,omitempty"`
 		Title           string                          `json:"title"`
@@ -916,6 +933,12 @@ func (r *Runtime) handlePinnedCreate(ctx context.Context, payload json.RawMessag
 		Metrics:      p.Metrics,
 		UpdatedLabel: "Just now",
 	})
+	if p.Briefing != nil {
+		if r.demoRef() != nil || p.SourceMessageID == "" || p.SourceRoomID == "" {
+			return nil, "INVALID_PAYLOAD", errors.New("briefing requires a connected message")
+		}
+		summary = api.PinnedWidgetSummary{Briefing: p.Briefing}
+	}
 	htmlFrag := strings.TrimSpace(p.HTMLFragment)
 	if htmlFrag == "" {
 		htmlFrag = buildMinimalPinnedCardHTML(cleanTitle, summary)
@@ -988,12 +1011,14 @@ func (r *Runtime) handlePinnedCreate(ctx context.Context, payload json.RawMessag
 
 func (r *Runtime) handlePinnedUpdate(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
-		WidgetID      string                           `json:"widget_id"`
-		Title         *string                          `json:"title,omitempty"`
-		Headline      *string                          `json:"headline,omitempty"`
-		SizePreset    *string                          `json:"size_preset,omitempty"`
-		DesktopPinned *bool                            `json:"desktop_pinned,omitempty"`
-		Metrics       *[]api.PinnedWidgetSummaryMetric `json:"metrics,omitempty"`
+		Briefing          *api.CommuteBriefing             `json:"briefing,omitempty"`
+		ExpectedUpdatedAt string                           `json:"expected_updated_at,omitempty"`
+		WidgetID          string                           `json:"widget_id"`
+		Title             *string                          `json:"title,omitempty"`
+		Headline          *string                          `json:"headline,omitempty"`
+		SizePreset        *string                          `json:"size_preset,omitempty"`
+		DesktopPinned     *bool                            `json:"desktop_pinned,omitempty"`
+		Metrics           *[]api.PinnedWidgetSummaryMetric `json:"metrics,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -1050,11 +1075,15 @@ func (r *Runtime) handlePinnedUpdate(ctx context.Context, payload json.RawMessag
 		summaryPtr = &san
 	}
 
+	if p.Briefing != nil {
+		summaryPtr = &api.PinnedWidgetSummary{Briefing: p.Briefing}
+	}
 	updated, err := r.store.UpdatePinnedWidget(ctx, widgetID, api.UpdatePinnedWidgetRequest{
-		Title:         cleanTitle,
-		SizePreset:    normPreset,
-		DesktopPinned: p.DesktopPinned,
-		SummaryJSON:   summaryPtr,
+		ExpectedUpdatedAt: p.ExpectedUpdatedAt,
+		Title:             cleanTitle,
+		SizePreset:        normPreset,
+		DesktopPinned:     p.DesktopPinned,
+		SummaryJSON:       summaryPtr,
 	})
 	if err != nil {
 		return nil, classifyCompanionErrorCode(err), errors.New(api.PresentError(err))
@@ -1069,7 +1098,8 @@ func (r *Runtime) handlePinnedUpdate(ctx context.Context, payload json.RawMessag
 
 func (r *Runtime) handlePinnedDelete(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
-		WidgetID string `json:"widget_id"`
+		ExpectedUpdatedAt string `json:"expected_updated_at,omitempty"`
+		WidgetID          string `json:"widget_id"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -1093,7 +1123,7 @@ func (r *Runtime) handlePinnedDelete(ctx context.Context, payload json.RawMessag
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected to a host")
 	}
 
-	if err := r.store.DeletePinnedWidget(ctx, widgetID); err != nil {
+	if err := r.store.DeletePinnedWidget(ctx, widgetID, p.ExpectedUpdatedAt); err != nil {
 		return nil, classifyCompanionErrorCode(err), errors.New(api.PresentError(err))
 	}
 
@@ -1197,7 +1227,7 @@ func toPinnedWidgetItemDTO(w api.PinnedWidget) PinnedWidgetItemDTO {
 	}
 	updatedAt := ""
 	if !w.UpdatedAt.IsZero() {
-		updatedAt = w.UpdatedAt.UTC().Format(time.RFC3339)
+		updatedAt = w.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
 	return PinnedWidgetItemDTO{
 		ID:              w.ID,

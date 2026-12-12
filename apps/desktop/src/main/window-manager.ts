@@ -439,6 +439,7 @@ export class WindowManagerModule implements Module {
   #updatingPageLoaded = false;
   #offlineActionToken: string | undefined;
   // Tracks the active floating voice window, when there is one.
+  #closeBriefing?: () => void;
   #voiceWindow:
     | {
         readonly child: BrowserWindow;
@@ -1474,8 +1475,7 @@ export class WindowManagerModule implements Module {
         event.preventDefault();
       }
     });
-    // The one window the page may open: the floating voice window, which it
-    // fills itself so the call stays in this page.
+    // The trusted page fills blank voice and briefing windows itself.
     contents.setWindowOpenHandler((details) => {
       if (
         isSandboxedFragmentFrame({
@@ -1486,6 +1486,22 @@ export class WindowManagerModule implements Module {
         })
       ) {
         return { action: "deny" };
+      }
+      if (
+        details.frameName === "linger-commute-card" &&
+        details.url === "about:blank" &&
+        this.#serverUrl() &&
+        sameOrigin(contents.getURL(), this.#serverUrl()!)
+      ) {
+        return {
+          action: "allow",
+          overrideBrowserWindowOptions: {
+            ...voiceWindowOptions(process.platform),
+            backgroundColor: currentShellColors().canvas,
+            minWidth: 300,
+            minHeight: 350,
+          },
+        };
       }
       if (voiceWindowRequest(details, this.#serverUrl(), contents.getURL())) {
         const kind: VoiceWindowKind =
@@ -1522,6 +1538,15 @@ export class WindowManagerModule implements Module {
     contents.on("did-create-window", (child, details) => {
       const main = this.#window;
       const frameName = details?.frameName ?? "";
+      if (frameName === "linger-commute-card") {
+        this.#closeBriefing = acceptVoiceWindow(
+          child,
+          contents,
+          this.#closeBriefing,
+          process.platform,
+        );
+        return;
+      }
       const kind: VoiceWindowKind =
         isVoiceIslandFrameName(frameName) &&
         voiceIslandSupported(process.platform)

@@ -17,10 +17,11 @@ import (
 )
 
 type stubPinnedWidgetService struct {
-	listFn   func(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error)
-	createFn func(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error)
-	updateFn func(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error)
-	deleteFn func(ctx context.Context, tenantID, ownerActorID, widgetID string) error
+	outlineFn func(string, string, string, time.Time, *pinnedwidget.Briefing) ([]string, error)
+	listFn    func(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error)
+	createFn  func(ctx context.Context, tenantID, ownerActorID string, input pinnedwidget.CreateInput) (pinnedwidget.Widget, error)
+	updateFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string, input pinnedwidget.UpdateInput) (pinnedwidget.Widget, error)
+	deleteFn  func(ctx context.Context, tenantID, ownerActorID, widgetID string) error
 }
 
 func (s *stubPinnedWidgetService) List(ctx context.Context, tenantID, ownerActorID string) (pinnedwidget.ListResult, error) {
@@ -35,7 +36,7 @@ func (s *stubPinnedWidgetService) Update(ctx context.Context, tenantID, ownerAct
 	return s.updateFn(ctx, tenantID, ownerActorID, widgetID, input)
 }
 
-func (s *stubPinnedWidgetService) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string) error {
+func (s *stubPinnedWidgetService) Delete(ctx context.Context, tenantID, ownerActorID, widgetID string, _ *time.Time) error {
 	return s.deleteFn(ctx, tenantID, ownerActorID, widgetID)
 }
 
@@ -219,4 +220,52 @@ func TestPinnedWidgetsHandlerErrorMappingAndPayloadLimit(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized request status=%d want 413", rec.Code)
 	}
+}
+
+func (s *stubPinnedWidgetService) Outline(_ context.Context, tenant, owner, id string, version time.Time, preview *pinnedwidget.Briefing) ([]string, error) {
+	return s.outlineFn(tenant, owner, id, version, preview)
+}
+
+func TestPinnedBriefingRequiresCurrentOutlineAndAccess(t *testing.T) {
+	t.Parallel()
+	revoked := false
+	app := &App{pinnedWidgets: &stubPinnedWidgetService{outlineFn: func(tenant, owner, id string, version time.Time, preview *pinnedwidget.Briefing) ([]string, error) {
+		if tenant != "ten" || owner != "owner" || id != "card" || version.Nanosecond() != 123456000 {
+			t.Fatal("incorrect scope or version")
+		}
+		if revoked {
+			return nil, pinnedwidget.ErrSourceNotFound
+		}
+		if preview != nil && preview.Seconds != 45 {
+			t.Fatal("lost preview settings")
+		}
+		return []string{"Build passed."}, nil
+	}}}
+	call := func(fields string, status int) httpapi.PinnedBriefingResponse {
+		t.Helper()
+		c, rec := newPinnedWidgetTestContext("POST", "/briefing", `{"expected_updated_at":"2026-12-12T00:00:00.123456Z",`+fields+`}`, "ten", "card", "ten", "owner")
+		app.renderPinnedBriefing(c)
+		if rec.Code != status {
+			t.Fatalf("got %d, want %d: %s", rec.Code, status, rec.Body.String())
+		}
+		var out httpapi.PinnedBriefingResponse
+		if status == http.StatusOK {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		} else if strings.Contains(rec.Body.String(), "Build passed") {
+			t.Fatal("leaked text on failure")
+		}
+		return out
+	}
+	preview := call(`"preview":{"days":7,"seconds":45,"room_ids":["room"]}`, 200)
+	if len(preview.Outline) != 1 || preview.AudioBase64 != nil || preview.OutlineId == "" {
+		t.Fatal(preview)
+	}
+	call(`"audio_index":0`, 400)
+	call(`"outline_id":"stale","audio_index":0`, 409)
+	call(`"outline_id":"`+preview.OutlineId+`","audio_index":1`, 400)
+	call(`"outline_id":"`+preview.OutlineId+`","preview":{},"audio_index":0`, 400)
+	revoked = true
+	call(`"outline_id":"`+preview.OutlineId+`","audio_index":0`, 404)
 }

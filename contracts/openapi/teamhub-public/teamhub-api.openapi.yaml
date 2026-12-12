@@ -7264,6 +7264,8 @@ paths:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidgets'
   /v0/tenants/{tenantId}/pinned-widgets/{widgetId}:
     $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedWidget'
+  /v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing:
+    $ref: '../paths/teamhub-public-pinned-widgets.yaml#/tenantPinnedBriefing'
   /v0/rooms/{roomId}/jury-verdicts:
     $ref: '../paths/teamhub-public-jury-verdict.yaml#/roomJuryVerdicts'
   /v0/tenants/{tenantId}/life-alchemy/overview:

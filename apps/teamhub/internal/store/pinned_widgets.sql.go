@@ -7,6 +7,8 @@ package store
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const countDesktopPinnedWidgetsByOwner = `-- name: CountDesktopPinnedWidgetsByOwner :one
@@ -236,6 +238,107 @@ func (q *Queries) InsertPinnedWidget(ctx context.Context, arg InsertPinnedWidget
 	return i, err
 }
 
+const listBriefingExcerpts = `-- name: ListBriefingExcerpts :many
+SELECT room.id AS room_id, excerpt.id AS message_id, excerpt.body
+FROM rooms room
+JOIN LATERAL (
+  SELECT m.id, left(m.body, 320)::text AS body, m.created_at,
+         row_number() OVER (ORDER BY m.created_at DESC, m.id DESC) AS position
+  FROM messages m
+  WHERE m.tenant_id=room.tenant_id AND m.room_id=room.id
+    AND m.created_at >= $1::timestamptz AND m.created_at <= now()
+    AND m.message_kind='conversation' AND m.card_context_message_id IS NULL
+    AND m.id<>$2::text AND btrim(m.body)<>''
+  ORDER BY m.created_at DESC, m.id DESC
+  LIMIT 20
+) excerpt ON TRUE
+WHERE room.tenant_id=$3::text AND room.id=ANY($4::text[])
+ORDER BY excerpt.position, excerpt.created_at DESC, excerpt.id DESC
+LIMIT 40
+`
+
+type ListBriefingExcerptsParams struct {
+	Since           pgtype.Timestamptz `json:"since"`
+	SourceMessageID string             `json:"source_message_id"`
+	TenantID        string             `json:"tenant_id"`
+	RoomIds         []string           `json:"room_ids"`
+}
+
+type ListBriefingExcerptsRow struct {
+	RoomID    string `json:"room_id"`
+	MessageID string `json:"message_id"`
+	Body      string `json:"body"`
+}
+
+// Keep a busy Room from starving the other selected sources.
+func (q *Queries) ListBriefingExcerpts(ctx context.Context, arg ListBriefingExcerptsParams) ([]ListBriefingExcerptsRow, error) {
+	rows, err := q.db.Query(ctx, listBriefingExcerpts,
+		arg.Since,
+		arg.SourceMessageID,
+		arg.TenantID,
+		arg.RoomIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListBriefingExcerptsRow{}
+	for rows.Next() {
+		var i ListBriefingExcerptsRow
+		if err := rows.Scan(&i.RoomID, &i.MessageID, &i.Body); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listBriefingRooms = `-- name: ListBriefingRooms :many
+SELECT r.id
+FROM rooms r
+JOIN rooms parent ON parent.id=coalesce(r.parent_room_id, r.id) AND parent.tenant_id=r.tenant_id
+JOIN active_room_members member ON member.room_id=parent.id AND member.actor_id=$1::text
+LEFT JOIN room_member_states departure
+  ON departure.room_id=parent.id AND departure.actor_id=member.actor_id
+ AND departure.participation_epoch_id=member.membership_epoch_id
+WHERE r.tenant_id=$2::text AND r.id=ANY($3::text[])
+  AND r.deleted_at IS NULL AND r.deletion_started_at IS NULL
+  AND parent.deleted_at IS NULL AND parent.deletion_started_at IS NULL
+  AND departure.left_at IS NULL AND r.side_chat_kind <> 'btw'
+  AND NOT EXISTS (SELECT 1 FROM work_item_room_links w WHERE w.room_id=r.id AND w.link_type='work')
+`
+
+type ListBriefingRoomsParams struct {
+	OwnerActorID string   `json:"owner_actor_id"`
+	TenantID     string   `json:"tenant_id"`
+	RoomIds      []string `json:"room_ids"`
+}
+
+// The parent grants thread membership. Departed members cannot use frozen
+// history for live cards, even if they can still browse it in Search.
+func (q *Queries) ListBriefingRooms(ctx context.Context, arg ListBriefingRoomsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listBriefingRooms, arg.OwnerActorID, arg.TenantID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPinnedWidgetsByOwner = `-- name: ListPinnedWidgetsByOwner :many
 SELECT
     id,
@@ -319,7 +422,7 @@ SET
     size_preset = $2::text,
     desktop_pinned = $3::boolean,
     summary_json = $4::jsonb,
-    updated_at = now()
+    updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE id = $5::text
   AND tenant_id = $6::text
   AND owner_actor_id = $7::text

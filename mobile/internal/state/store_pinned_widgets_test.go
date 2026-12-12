@@ -90,7 +90,7 @@ func TestStorePinnedWidgetsRAMOnlyAndHostReset(t *testing.T) {
 	}
 
 	// Delete card.
-	if err := store.DeletePinnedWidget(ctx, created.ID); err != nil {
+	if err := store.DeletePinnedWidget(ctx, created.ID, ""); err != nil {
 		t.Fatalf("DeletePinnedWidget: %v", err)
 	}
 	if len(store.Snapshot().PinnedWidgets) != 3 || store.Snapshot().PinnedWidgetsDesktopCount != 2 {

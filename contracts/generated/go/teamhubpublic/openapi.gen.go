@@ -12540,6 +12540,16 @@ type CliActionDiffItem struct {
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
 
+// CommuteBriefing defines model for CommuteBriefing.
+type CommuteBriefing struct {
+	// Days Rolling number of 24-hour periods ending now.
+	Days    int  `json:"days"`
+	RoomIds []Id `json:"room_ids"`
+
+	// Seconds Target length. Short inputs produce shorter briefings.
+	Seconds int `json:"seconds"`
+}
+
 // CompleteExternalConnectionAuthorizationRequest defines model for CompleteExternalConnectionAuthorizationRequest.
 type CompleteExternalConnectionAuthorizationRequest struct {
 	// ConnectedAccountId The connected account the Composio callback named, when it named one.
@@ -19334,6 +19344,25 @@ type PhonePushPreferences struct {
 	WhenActive bool `json:"when_active"`
 }
 
+// PinnedBriefingRequest defines model for PinnedBriefingRequest.
+type PinnedBriefingRequest struct {
+	// AudioIndex Confirm synthesis of one zero-based chapter from the saved settings.
+	AudioIndex        *int      `json:"audio_index,omitempty"`
+	ExpectedUpdatedAt time.Time `json:"expected_updated_at"`
+
+	// OutlineId Required for synthesis to bind consent to a specific outline.
+	OutlineId *string          `json:"outline_id,omitempty"`
+	Preview   *CommuteBriefing `json:"preview,omitempty"`
+}
+
+// PinnedBriefingResponse defines model for PinnedBriefingResponse.
+type PinnedBriefingResponse struct {
+	// AudioBase64 Ephemeral WAV for the requested chapter only.
+	AudioBase64 *string  `json:"audio_base64,omitempty"`
+	Outline     []string `json:"outline"`
+	OutlineId   string   `json:"outline_id"`
+}
+
 // PinnedWidget defines model for PinnedWidget.
 type PinnedWidget struct {
 	CreatedAt     time.Time `json:"created_at"`
@@ -19382,6 +19411,7 @@ type PinnedWidgetSizePreset string
 
 // PinnedWidgetSummary Structured, secret-free card summary projected for mobile companion widgets and compact lists. Must never contain credentials or sensitive plaintext.
 type PinnedWidgetSummary struct {
+	Briefing     *CommuteBriefing             `json:"briefing,omitempty"`
 	Headline     *string                      `json:"headline,omitempty"`
 	Metrics      *[]PinnedWidgetSummaryMetric `json:"metrics,omitempty"`
 	UpdatedLabel *string                      `json:"updated_label,omitempty"`
@@ -22502,6 +22532,9 @@ type UpdatePersonalIdeaRequest struct {
 type UpdatePinnedWidgetRequest struct {
 	DesktopPinned *bool `json:"desktop_pinned,omitempty"`
 
+	// ExpectedUpdatedAt Required for every change to a commute briefing card.
+	ExpectedUpdatedAt *time.Time `json:"expected_updated_at,omitempty"`
+
 	// SizePreset Floating window and companion card size preset.
 	SizePreset *PinnedWidgetSizePreset `json:"size_preset,omitempty"`
 
@@ -24713,6 +24746,12 @@ type SearchPersonalWikiParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// DeletePinnedWidgetParams defines parameters for DeletePinnedWidget.
+type DeletePinnedWidgetParams struct {
+	// ExpectedUpdatedAt Required for a commute briefing card.
+	ExpectedUpdatedAt *time.Time `form:"expected_updated_at,omitempty" json:"expected_updated_at,omitempty"`
+}
+
 // ListRoomsParams defines parameters for ListRooms.
 type ListRoomsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -25430,6 +25469,9 @@ type CreatePinnedWidgetJSONRequestBody = CreatePinnedWidgetRequest
 
 // UpdatePinnedWidgetJSONRequestBody defines body for UpdatePinnedWidget for application/json ContentType.
 type UpdatePinnedWidgetJSONRequestBody = UpdatePinnedWidgetRequest
+
+// RenderPinnedBriefingJSONRequestBody defines body for RenderPinnedBriefing for application/json ContentType.
+type RenderPinnedBriefingJSONRequestBody = PinnedBriefingRequest
 
 // SubmitTenantQuickAskJSONRequestBody defines body for SubmitTenantQuickAsk for application/json ContentType.
 type SubmitTenantQuickAskJSONRequestBody = TenantQuickAskRequest

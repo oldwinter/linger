@@ -146,4 +146,18 @@
     <string name="companion_pinned_err_delete">Could not remove pinned card.</string>
     <string name="companion_pinned_no_summary">Tap to edit summary metrics or open linked room.</string>
     <string name="companion_pinned_remove_metric_a11y">Remove metric</string>
+    <string name="commute_title">Commute briefing</string>
+    <string name="commute_action">Tear off a commute briefing</string>
+    <string name="commute_unsupported">Include a range and duration, for example 7 days and 3 minutes.</string>
+    <string name="commute_summary">Past %1$d days · %2$d sec</string>
+    <string name="commute_days">Past %1$d days</string>
+    <string name="commute_seconds">Target length · %1$d seconds</string>
+    <string name="commute_short">45 sec</string>
+    <string name="commute_long">3 min</string>
+    <string name="commute_sources">Source rooms · Select 1–8</string>
+    <string name="commute_offline">Cannot verify access. Reconnect or check if the card was removed.</string>
+    <string name="commute_conflict">This card changed on another device. Reload before saving.</string>
+    <string name="commute_empty">No other messages. Try a longer range or another room.</string>
+    <string name="commute_generate">Generate and play</string>
+    <string name="commute_voice_error">Check local speech and access, then retry.</string>
 </resources>

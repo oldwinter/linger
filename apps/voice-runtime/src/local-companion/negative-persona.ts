@@ -15,6 +15,7 @@ export type BotFmDjEventKind =
   | "waiting_quota"
   | "done"
   | "milestone"
+  | "briefing_excerpt"
   | "briefing_ack";
 
 export interface ComposeBotFmDjDropInput {
@@ -301,6 +302,14 @@ export function composeBotFmDjDropText(input: ComposeBotFmDjDropInput): string {
     `${summary} ${actor ?? ""} ${room ?? ""}`,
     input.locale,
   );
+
+  if (input.eventKind === "briefing_excerpt") {
+    return sanitizeNegativePersonaText(summary, {
+      locale,
+      maxChineseChars: 60,
+      maxEnglishWords: 40,
+    });
+  }
 
   // Pre-composed briefing barge-in acknowledgements stay intact aside from guardrail sanitization.
   if (input.eventKind === "briefing_ack") {
