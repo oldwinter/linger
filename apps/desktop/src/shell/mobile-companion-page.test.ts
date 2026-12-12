@@ -631,9 +631,9 @@ describe("mobile-companion.html UX, accessibility, security, and dark mode", () 
     // Structural CSS & CSP invariants.
     expect(rawPage).toContain("default-src 'none'");
     expect(rawPage).toContain("@media (prefers-color-scheme: dark)");
-    expect(rawPage).toContain("--canvas: #161614;");
-    expect(rawPage).toContain("--surface: #1f1f1c;");
-    expect(rawPage).toContain("--ink: #f2f1ed;");
+    expect(rawPage).toContain("--canvas: #07080a;");
+    expect(rawPage).toContain("--surface: #121316;");
+    expect(rawPage).toContain("--ink: #f5f5f7;");
     expect(rawPage).toContain(".switch input:focus-visible + .track");
     expect(rawPage).toContain("@media (prefers-reduced-motion: reduce)");
   });

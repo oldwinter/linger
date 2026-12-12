@@ -247,42 +247,42 @@
   --app-activity-fab-shadow-hover: 0 4px 14px rgba(24, 24, 22, 0.12);
 }
 
-/* Town Dark: warm obsidian surfaces aligned with the desktop shell palette
-   (#161614 canvas, #1e1e1b surface, #262622 soft surface, #191917 sidebar,
-   #e8e7e2 ink, #a3a29a muted ink). */
+/* Town Dark uses graphite layers. Keep the canvas, card, selected row and
+   ink in sync with the native clients (#07080a, #121316, #1e2026, #f5f5f7).
+   Coral marks input and the send action. Errors use a lighter red. */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --town-background: 60 4.8% 8.2%;
-  --town-foreground: 50 11.5% 89.8%;
-  --town-card: 60 5.3% 11.2%;
-  --town-popover: 60 5.3% 11.2%;
-  --town-primary: 50 11.5% 89.8%;
-  --town-primary-foreground: 60 4.8% 8.2%;
-  --town-secondary: 60 5.6% 14.1%;
-  --town-secondary-foreground: 52 9% 81.6%;
-  --town-muted: 60 5.6% 14.1%;
-  --town-muted-foreground: 53 4.7% 62.2%;
-  --town-accent: 60 5.6% 14.1%;
-  --town-accent-foreground: 50 11.5% 89.8%;
-  --town-destructive: 12 85% 60%;
-  --town-destructive-foreground: 60 4.8% 8.2%;
-  --town-info: 207 90% 62%;
-  --town-success: 102 45% 54%;
-  --town-warning: 39 95% 58%;
-  --town-border: 60 4.5% 17.3%;
-  --town-border-hover: 60 5.1% 23.1%;
-  --town-border-heavy: 50 11.5% 89.8%;
-  --town-input: 60 4.5% 17.3%;
-  --town-input-hover: 60 5.1% 23.1%;
-  --town-sidebar: 60 4.2% 9.4%;
-  --town-sidebar-foreground: 50 11.5% 89.8%;
-  --town-sidebar-muted: 60 4.5% 13.1%;
-  --town-sidebar-border: 60 4.9% 16.1%;
-  --town-highlight: 207 95% 68%;
-  --town-button-accent: 208 60% 56%;
-  --town-comment-amber: 45 90% 54%;
-  --town-send: 221 92% 62%;
-  --town-send-hover: 221 92% 68%;
+  --town-background: 220 17.6% 3.33%;
+  --town-foreground: 240 11.1% 96.47%;
+  --town-card: 225 10% 7.84%;
+  --town-popover: 222.9 12.3% 11.18%;
+  --town-primary: 240 11.1% 96.47%;
+  --town-primary-foreground: 220 17.6% 3.33%;
+  --town-secondary: 223.6 12.9% 16.67%;
+  --town-secondary-foreground: 222 9.8% 80%;
+  --town-muted: 225 11.8% 13.33%;
+  --town-muted-foreground: 222.9 8.5% 67.84%;
+  --town-accent: 225 11.8% 13.33%;
+  --town-accent-foreground: 240 11.1% 96.47%;
+  --town-destructive: 0 100% 76.08%;
+  --town-destructive-foreground: 220 17.6% 3.33%;
+  --town-info: 214.2 100% 76.27%;
+  --town-success: 158 61.8% 60.98%;
+  --town-warning: 36.5 87.7% 68.04%;
+  --town-border: 225 8.7% 18.04%;
+  --town-border-hover: 226.2 9.1% 28.04%;
+  --town-border-heavy: 226.7 11.7% 84.9%;
+  --town-input: 225 10.7% 21.96%;
+  --town-input-hover: 225 9.1% 34.51%;
+  --town-sidebar: 225 13.3% 5.88%;
+  --town-sidebar-foreground: 240 11.1% 96.47%;
+  --town-sidebar-muted: 225 11.8% 13.33%;
+  --town-sidebar-border: 226.7 10.8% 16.27%;
+  --town-highlight: 212.5 100% 83.33%;
+  --town-button-accent: 214.2 100% 76.27%;
+  --town-comment-amber: 36.5 87.7% 68.04%;
+  --town-send: 0 100% 69.41%;
+  --town-send-hover: 0 100% 75.1%;
   --town-shadow-outline: 0 0 0 1px rgba(255, 255, 255, 0.08);
   --town-shadow-sm:
     0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 3px rgba(0, 0, 0, 0.36);
@@ -296,7 +296,17 @@
     0 4px 12px -4px rgba(0, 0, 0, 0.45);
   --town-shadow-button: 0 1px 2px rgba(0, 0, 0, 0.45);
 
-  --app-placeholder: hsl(var(--town-foreground) / 0.58);
+  --app-subtle: #8e929b;
+  --app-placeholder: hsl(var(--town-foreground) / 0.6);
+  --app-rail: var(--app-canvas);
+  --app-hover: hsl(var(--town-foreground) / 0.055);
+  --app-focus: hsl(var(--town-send));
+  --app-ring: hsl(var(--town-send) / 0.65);
+  --app-field-focus: var(--app-focus);
+  --app-unread: hsl(var(--town-send));
+  --composer-surface: hsl(var(--town-popover));
+  --composer-send: hsl(var(--town-send));
+  --composer-send-hover: hsl(var(--town-send-hover));
   --app-overlay: rgba(0, 0, 0, 0.55);
   --app-voice-island-control: hsl(var(--town-foreground) / 0.08);
   --app-voice-island-control-hover: hsl(var(--town-foreground) / 0.14);
@@ -309,13 +319,13 @@
   --app-status-success-border: hsl(var(--town-success) / 0.35);
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.14);
   --app-status-danger-border: hsl(var(--town-destructive) / 0.35);
-  --app-status-danger-text: hsl(12 85% 65%);
+  --app-status-danger-text: hsl(0 100% 76%);
   --app-card-info-surface: hsl(var(--town-info) / 0.12);
   --app-card-info-border: hsl(var(--town-info) / 0.35);
   --app-card-feedback-surface: hsl(var(--town-destructive) / 0.12);
   --app-card-feedback-border: hsl(var(--town-destructive) / 0.35);
-  --app-mention-surface: hsl(var(--town-info) / 0.18);
-  --app-mention-hover: hsl(var(--town-info) / 0.28);
+  --app-mention-surface: hsl(var(--town-info) / 0.12);
+  --app-mention-hover: hsl(var(--town-info) / 0.18);
   --app-floating-shadow-color: rgba(0, 0, 0, 0.4);
   --app-modal-shadow-color: rgba(0, 0, 0, 0.5);
   --message-hover-shadow-color: rgba(0, 0, 0, 0.3);
@@ -365,10 +375,10 @@
   );
   --composer-attachment-universal-text: #7ec7ce;
   --app-scrollbar: hsl(var(--town-muted-foreground) / 0.36);
-  --app-heat-0: #242420;
-  --app-heat-1: #3b3b34;
-  --app-heat-2: #666559;
-  --app-heat-3: #a3a293;
+  --app-heat-0: #1e2026;
+  --app-heat-1: #393c46;
+  --app-heat-2: #636876;
+  --app-heat-3: #a6aab4;
   --app-wiki-hue-0: #699ee8;
   --app-wiki-hue-1: #dca84c;
   --app-wiki-hue-2: #a380ea;
@@ -386,9 +396,25 @@
   --town-acorn-700: #e3b361;
   --town-bluebell-700: #9bb9ea;
   --town-fawn-700: #d9aca4;
-  --app-sculpt-stroke-start: #6e6c63;
-  --app-sculpt-stroke-mid: #4e4d46;
-  --app-sculpt-stroke-end: #2f2f2a;
-  --app-sculpt-orb-stroke: #5c5a52;
+  --app-sculpt-stroke-start: #727683;
+  --app-sculpt-stroke-mid: #4b4f59;
+  --app-sculpt-stroke-end: #2a2c32;
+  --app-sculpt-orb-stroke: #606573;
   --app-sculpt-orb-local-stroke: rgba(245, 166, 75, 0.72);
+
+  --app-activity-muted: var(--app-muted);
+  --app-activity-muted-hover: var(--app-ink);
+  --app-activity-chevron: var(--app-subtle);
+  --app-activity-hairline: var(--app-border);
+  --app-activity-hairline-inner: hsl(var(--town-sidebar-border));
+  --app-activity-dashed: var(--app-border-strong);
+  --app-activity-hover: var(--app-hover);
+  --app-activity-shimmer-peak: var(--app-ink);
+  --app-activity-dot-pending: var(--app-subtle);
+  --app-activity-diff-add: var(--app-status-success-text);
+  --app-activity-diff-add-surface: var(--app-status-success-surface);
+  --app-activity-diff-del: var(--app-status-danger-text);
+  --app-activity-diff-del-surface: var(--app-status-danger-surface);
+  --app-activity-fab-shadow: var(--town-shadow-sm);
+  --app-activity-fab-shadow-hover: var(--town-shadow-md);
 }

@@ -148,17 +148,18 @@ fun DesktopMinimalComposer(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val shape = TownTheme.shapes.composer
+    val shadow = if (colors.isDark) colors.scrim else colors.ink.copy(alpha = 0.08f)
 
     Column(
         modifier = modifier
             .shadow(
                 elevation = if (colors.isDark) 6.dp else 3.dp,
                 shape = shape,
-                ambientColor = colors.ink.copy(alpha = 0.08f),
-                spotColor = colors.ink.copy(alpha = 0.08f),
+                ambientColor = shadow,
+                spotColor = shadow,
             )
             .clip(shape)
-            .background(colors.surface)
+            .background(colors.surfaceElevated)
             .border(1.dp, colors.borderHairline, shape)
             .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -179,7 +180,7 @@ fun DesktopMinimalComposer(
                 value = draft,
                 onValueChange = onDraftChange,
                 textStyle = TownTheme.typography.body.copy(color = colors.ink),
-                cursorBrush = SolidColor(colors.ink),
+                cursorBrush = SolidColor(colors.focus),
                 maxLines = 5,
                 // Return sends only when the user opted in (prefs.composer_return_sends);
                 // otherwise Return inserts a newline and the send button sends.
@@ -219,7 +220,7 @@ fun DesktopMinimalComposer(
                 )
             }
 
-            // Single dark circular waveform smoothly morphing into solid-ink send arrow when drafting or attached.
+            // Reserve the accent for a sendable draft.
             Box(
                 modifier = Modifier
                     .size(TownTheme.spacing.touchTarget)
@@ -234,7 +235,7 @@ fun DesktopMinimalComposer(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .background(colors.ink),
+                        .background(if (canSend) colors.focus else colors.ink),
                     contentAlignment = Alignment.Center,
                 ) {
                     AnimatedContent(

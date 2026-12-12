@@ -339,9 +339,9 @@ function htmlEmailDocument(html: string, expanded: boolean, dark: boolean) {
   // The email's own styles come later and win.
   const base = owner.createElement("style");
   const colorScheme = dark ? "dark" : "light";
-  const background = dark ? "#1e1e1b" : "#fff";
-  const foreground = dark ? "#e8e7e2" : "#202020";
-  const linkColor = dark ? "#58b2fa" : "#0975ce";
+  const background = dark ? "#121316" : "#fff";
+  const foreground = dark ? "#f5f5f7" : "#202020";
+  const linkColor = dark ? "#86baff" : "#0975ce";
   base.textContent = `html{color-scheme:${colorScheme}}body{margin:0;padding:${expanded ? "16px 0" : "10px 12px"};background:${background};color:${foreground};font:14px/1.5 Inter,system-ui,sans-serif;overflow-wrap:anywhere}a{color:${linkColor}}img{max-width:100%;height:auto}`;
   head.prepend(charset, policy, base);
   for (const link of root.querySelectorAll("a[href]")) {

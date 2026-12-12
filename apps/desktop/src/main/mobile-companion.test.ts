@@ -481,7 +481,7 @@ describe("MobileCompanionModule", () => {
     fake.theme.shouldUseDarkColors = true;
     const fDark = await createFixture();
     try {
-      expect(fDark.window.options.backgroundColor).toBe("#161614");
+      expect(fDark.window.options.backgroundColor).toBe("#07080a");
       expect(fake.theme.listenerCount("updated")).toBe(1);
 
       // OS theme changes live-update the open window background color.
@@ -494,7 +494,7 @@ describe("MobileCompanionModule", () => {
       fake.theme.shouldUseDarkColors = true;
       fake.theme.emit("updated");
       expect(fDark.window.setBackgroundColor).toHaveBeenLastCalledWith(
-        "#161614",
+        "#07080a",
       );
 
       // Closing the window removes the nativeTheme listener cleanly.
@@ -520,7 +520,7 @@ describe("MobileCompanionModule", () => {
     fake.theme.shouldUseDarkColors = true;
     const fDark = await createFixture();
     try {
-      expect(fDark.window.options.backgroundColor).toBe("#161614");
+      expect(fDark.window.options.backgroundColor).toBe("#07080a");
 
       // IPC errors localize dynamically when Desktop language switches from en to zh-CN.
       await expect(fDark.invokeRun({ op: "pairing.open" })).rejects.toThrow(

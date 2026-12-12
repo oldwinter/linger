@@ -662,8 +662,8 @@ button.agent-mention:focus-visible {
   .room-message-bubble
   .message-code-block {
   border-color: rgba(255, 255, 255, 0.14);
-  background: #1c1c19;
-  color: #e8e7e2;
+  background: light-dark(#1c1c19, var(--app-sidebar));
+  color: light-dark(#e8e7e2, var(--app-ink));
 }
 
 .room-message-card[data-current-actor="true"]
@@ -677,7 +677,7 @@ button.agent-mention:focus-visible {
   .message-code-block
   pre {
   background: transparent;
-  color: #e8e7e2;
+  color: light-dark(#e8e7e2, var(--app-ink));
 }
 
 .room-message-card[data-current-actor="true"]
@@ -690,7 +690,7 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-lang {
-  color: #e8e7e2;
+  color: light-dark(#e8e7e2, var(--app-ink));
 }
 
 .room-message-card[data-current-actor="true"]
@@ -705,7 +705,7 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-expand-footer {
-  color: #b4b3aa;
+  color: light-dark(#b4b3aa, var(--app-muted));
 }
 
 .room-message-card[data-current-actor="true"]
@@ -716,7 +716,7 @@ button.agent-mention:focus-visible {
     .message-code-expand-footer
   ):hover {
   background: rgba(255, 255, 255, 0.1);
-  color: #f4f3ee;
+  color: light-dark(#f4f3ee, var(--app-ink));
 }
 
 .room-message-card[data-current-actor="true"]
@@ -729,7 +729,11 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-code-fade {
-  background: linear-gradient(to bottom, transparent, #1c1c19 90%);
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    light-dark(#1c1c19, var(--app-sidebar)) 90%
+  );
 }
 
 .room-message-card[data-current-actor="true"]
@@ -741,13 +745,13 @@ button.agent-mention:focus-visible {
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-mermaid-toggle-btn {
-  color: #b4b3aa;
+  color: light-dark(#b4b3aa, var(--app-muted));
 }
 
 .room-message-card[data-current-actor="true"]
   .room-message-bubble
   .message-mermaid-toggle-btn.is-active {
   background: rgba(255, 255, 255, 0.18);
-  color: #f4f3ee;
+  color: light-dark(#f4f3ee, var(--app-ink));
   box-shadow: none;
 }

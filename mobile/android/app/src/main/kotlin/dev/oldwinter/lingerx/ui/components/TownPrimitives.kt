@@ -214,10 +214,11 @@ fun TownBottomBar(
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val barColor = if (colors.isDark) colors.sidebar else colors.canvasFlush
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(colors.canvasFlush)
+            .background(barColor)
             .navigationBarsPadding(),
     ) {
         TownHairline(color = colors.borderHairline)
@@ -246,7 +247,7 @@ fun TownBottomBar(
                     else -> false
                 }
                 val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
-                val pipCutout = if (selected) colors.muted else colors.canvasFlush
+                val pipCutout = if (selected) colors.muted else barColor
 
                 Column(
                     modifier = Modifier
@@ -314,7 +315,7 @@ fun TownBottomBar(
 
 /**
  * Foldable / tablet left navigation rail matching DESIGN.md section 5.4:
- * calm --town-sidebar (#F3F3EE / #191917), 0.5dp right hairline, LingerX brand mark tile
+ * calm --town-sidebar (#F3F3EE / #0D0E11), 0.5dp right hairline, LingerX brand mark tile
  * with live host status dot at top, soft warm active item tiles (Radius 9), quiet semantic
  * indicator pips, and quick bottom utilities for QuickTalk and global Search.
  */
@@ -560,10 +561,12 @@ fun TownSegmentedPill(
         ) {
             options.forEach { (key, label) ->
                 val active = key == selectedKey
-                // Raised thumb matches Desktop segmented-tabs.tsx & DESIGN.md 2.1/5.3:
-                // crisp #FFFFFF in Light, elevated #2C2C27 with subtle hairline in Dark.
                 val thumbBg by animateColorAsState(
-                    targetValue = if (active) colors.surfaceElevated else Color.Transparent,
+                    targetValue = when {
+                        !active -> Color.Transparent
+                        colors.isDark -> colors.mutedHover
+                        else -> colors.surfaceElevated
+                    },
                     animationSpec = tween(durationMillis = 140),
                     label = "segmented_thumb_$key",
                 )
@@ -730,7 +733,7 @@ fun TownUnderlineTabs(
                                 scaleX = 0.45f + 0.55f * indicatorProgress
                             }
                             .clip(CircleShape)
-                            .background(colors.ink),
+                            .background(colors.focus),
                     )
                 }
             }
@@ -742,7 +745,7 @@ fun TownUnderlineTabs(
 }
 
 /**
- * Floating warm-charcoal (#1A1A16 on Light) / warm-ivory (#E8E7E2 on Dark) toast bar
+ * Floating high-contrast toast bar
  * with subtle shadow, optional bold action pill (e.g. Undo), and high-contrast red error dot.
  */
 @Composable
