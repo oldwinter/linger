@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   BUNDLE_INPUT_SPECS,
-  computeNativeDepsHash,
+  computeProductionInputs,
   planBundleBuilds,
 } from "../../../../apps/desktop/scripts/compute-bundle-inputs.mjs";
 import {
@@ -82,7 +82,7 @@ export const SHELL_ADVISORY_PATHS = new Set([
 
 const TEST_OR_DOC_EXCLUDE = [
   /(?:^|\/)__tests__\//,
-  /\.(?:test|spec)\.[cm]?[jt]sx?$/,
+  /\.(?:test|spec|tear)\.[cm]?[jt]sx?$/,
   /_test\.go$/,
   /_test\.py$/,
   /(?:^|\/)test_[^/]+\.py$/,
@@ -119,7 +119,7 @@ export function matchesBundleSpec(filePath, spec) {
 
 export function classifyChangedFiles(
   files,
-  { nativeDepsLockChanged = true } = {},
+  { nativeDepsLockChanged = true, changedProductionBundles = [] } = {},
 ) {
   const shellRequired = [];
   const shellAdvisory = [];
@@ -157,9 +157,9 @@ export function classifyChangedFiles(
     let matchedAnyBundle = false;
     for (const [bundleId, spec] of Object.entries(BUNDLE_INPUT_SPECS)) {
       const matchedLock =
-        Boolean(spec.usesNativeDepsLock) &&
         file === "pnpm-lock.yaml" &&
-        nativeDepsLockChanged;
+        ((spec.usesNativeDepsLock && nativeDepsLockChanged) ||
+          changedProductionBundles.includes(bundleId));
       if (matchesBundleSpec(file, spec) || matchedLock) {
         appBundles[bundleId].push(file);
         matchedAnyBundle = true;
@@ -571,14 +571,14 @@ export function evaluateReleasePlan({
   );
   const changedFiles = diffOut ? diffOut.split("\n").filter(Boolean) : [];
 
-  // Compare native-deps hash when pnpm-lock.yaml changed so pure JS/TS lockfile
-  // edits do not falsely trigger a node-native-deps rebuild.
+  // Compare the same production closures used by the offline bundle planner.
   const refLock = gitExec(["show", `${ref}:pnpm-lock.yaml`], {
     cwd: repoRoot,
     allowFailure: true,
   });
   const refNodeMajor = readNodeMajorAtRef(repoRoot, ref, gitExec);
   let nativeDepsLockChanged = true;
+  const changedProductionBundles = [];
   if (changedFiles.includes("pnpm-lock.yaml") && refLock) {
     const sinceLock = gitExec(["show", `${sinceTag}:pnpm-lock.yaml`], {
       cwd: repoRoot,
@@ -586,18 +586,23 @@ export function evaluateReleasePlan({
     });
     const sinceNodeMajor = readNodeMajorAtRef(repoRoot, sinceTag, gitExec);
     if (sinceLock) {
-      const prevNative = computeNativeDepsHash(sinceLock, {
+      const before = computeProductionInputs(sinceLock, {
         nodeMajor: sinceNodeMajor ?? "26",
       });
-      const nextNative = computeNativeDepsHash(refLock, {
+      const after = computeProductionInputs(refLock, {
         nodeMajor: refNodeMajor ?? "26",
       });
-      nativeDepsLockChanged = prevNative.hash !== nextNative.hash;
+      nativeDepsLockChanged = before.native.hash !== after.native.hash;
+      for (const bundle of ["web", "backend"]) {
+        if (before[bundle] !== after[bundle])
+          changedProductionBundles.push(bundle);
+      }
     }
   }
 
   const classified = classifyChangedFiles(changedFiles, {
     nativeDepsLockChanged,
+    changedProductionBundles,
   });
 
   const bundlePlan =

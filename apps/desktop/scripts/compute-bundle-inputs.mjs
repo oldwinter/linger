@@ -12,8 +12,19 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parse } from "yaml";
+
+import {
+  externalDependencyPath,
+  filterReleaseLockfile,
+  packageKeyForSnapshot,
+} from "../../../scripts/ci/generate-release-lockfiles.mjs";
 import { NODE_SERVICES_EXTERNALS } from "./bundle-node-services.mjs";
-import { RUNTIME_PACKAGES } from "./build-native-runtime.mjs";
+import {
+  OPTIONAL_IMPORTS,
+  PLATFORMS,
+  RUNTIME_PACKAGES,
+} from "./build-native-runtime.mjs";
 
 const defaultRepoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -48,7 +59,7 @@ export const BUNDLE_INPUT_SPECS = Object.freeze({
     exclude: [
       /^apps\/web\/e2e\//,
       /(?:^|\/)__tests__\//,
-      /\.(?:test|spec)\.[cm]?[jt]sx?$/,
+      /\.(?:test|spec|tear)\.[cm]?[jt]sx?$/,
     ],
   },
   backend: {
@@ -101,7 +112,7 @@ export const BUNDLE_INPUT_SPECS = Object.freeze({
     exclude: [
       /_test\.go$/,
       /(?:^|\/)__tests__\//,
-      /\.(?:test|spec)\.[cm]?[jt]sx?$/,
+      /\.(?:test|spec|tear)\.[cm]?[jt]sx?$/,
     ],
   },
   "node-native-deps": {
@@ -127,61 +138,151 @@ const matchesExternalPattern = (pkgName, pattern) => {
   return pkgName === pattern;
 };
 
-/**
- * Extracts normalized `{ name, version, integrity }` records for native/external
- * runtime dependencies from pnpm-lock.yaml and computes a deterministic hash.
- * Pure JS/TS business edits do not alter this hash.
- */
-export function computeNativeDepsHash(
+const BACKEND_ROOTS = [
+  "apps/node-services",
+  "apps/voice-runtime",
+  "apps/computer",
+  "apps/teamhub-cli",
+  "apps/linger-installer",
+];
+
+function matchesTargets(pkg, targets) {
+  return targets.some((target) => {
+    const platform = PLATFORMS[target];
+    if (!platform) throw new Error(`Unknown bundle target: ${target}`);
+    return ["os", "cpu", "libc"].every((key) => {
+      const allowed = pkg[key];
+      if (!allowed) return true;
+      return (
+        !allowed.includes("!" + platform[key]) &&
+        (!allowed.some((value) => !value.startsWith("!")) ||
+          allowed.includes(platform[key]))
+      );
+    });
+  });
+}
+
+// Follow production workspace links, aliases and peer-qualified snapshots with
+// the same traversal as release lock generation. Drop unsupported optional
+// edges before walking so their entire subtrees stay out of the target hash.
+function productionLock(lock, targets) {
+  const project = ({ dependencies, optionalDependencies }) => ({
+    dependencies,
+    ...(optionalDependencies
+      ? {
+          optionalDependencies: Object.fromEntries(
+            Object.entries(optionalDependencies).filter(([name, value]) => {
+              const ref = typeof value === "string" ? value : value.version;
+              const id = externalDependencyPath(name, ref);
+              return (
+                !id ||
+                matchesTargets(
+                  lock.packages[packageKeyForSnapshot(lock, id)],
+                  targets,
+                )
+              );
+            }),
+          ),
+        }
+      : {}),
+  });
+  const map = (records) =>
+    Object.fromEntries(
+      Object.entries(records ?? {}).map(([key, value]) => [
+        key,
+        project(value),
+      ]),
+    );
+  return {
+    ...lock,
+    importers: map(lock.importers),
+    snapshots: map(lock.snapshots),
+  };
+}
+
+function graphHash({ importers, packages, snapshots }) {
+  return createHash("sha256")
+    .update(JSON.stringify({ importers, packages, snapshots }))
+    .digest("hex");
+}
+
+function packageName(id) {
+  return id.slice(0, id.indexOf("@", 1));
+}
+
+export function computeProductionInputs(
   lockfileText,
   {
     target = "all",
+    targets = target === "all" ? PLATFORM_TARGETS : [target],
     nodeMajor = "26",
     externals = NODE_SERVICES_EXTERNALS,
     runtimePackages = RUNTIME_PACKAGES,
     extraSalts = [],
   } = {},
 ) {
-  const packagesBlockStart = lockfileText.indexOf("\npackages:\n");
-  const packagesBlock =
-    packagesBlockStart >= 0
-      ? lockfileText.slice(packagesBlockStart)
-      : lockfileText;
-  const entryRegex =
-    /\n {2}'?([^'\n:]+?)@([^'\n:]+?)'?:\n(?: {4}[^\n]+\n)*? {4}resolution: \{integrity: (sha\d+-[A-Za-z0-9+/=]+)\}/g;
-
-  const matched = [];
-  for (const match of packagesBlock.matchAll(entryRegex)) {
-    const [, rawName, rawVersion, integrity] = match;
-    const pkgName = rawName;
-    const isExternal =
-      externals.some((p) => matchesExternalPattern(pkgName, p)) ||
-      runtimePackages.includes(pkgName);
-    if (isExternal) {
-      matched.push({ name: pkgName, version: rawVersion, integrity });
-    }
-  }
-  matched.sort((a, b) =>
-    a.name === b.name
-      ? a.version.localeCompare(b.version)
-      : a.name.localeCompare(b.name),
+  const parsed = parse(lockfileText) ?? {};
+  const lock = productionLock(parsed, targets);
+  const select = (roots) =>
+    filterReleaseLockfile(
+      lock,
+      roots.filter((id) => lock.importers[id]),
+    );
+  // Web is built once on Linux, independent of the requested Desktop targets.
+  const web = filterReleaseLockfile(
+    productionLock(parsed, ["linux-x64"]),
+    lock.importers["apps/web"] ? ["apps/web"] : [],
   );
-
+  const backend = select(BACKEND_ROOTS);
+  const services = select(["apps/node-services"]);
+  const external = (id) => {
+    const name = packageName(id);
+    return (
+      !OPTIONAL_IMPORTS.has(name) &&
+      (externals.some((p) => matchesExternalPattern(name, p)) ||
+        runtimePackages.includes(name))
+    );
+  };
+  const native = filterReleaseLockfile(
+    lock,
+    [],
+    Object.keys(services.snapshots).filter(external),
+  );
+  // A packages-only lock has no graph (e.g. standalone native hash callers).
+  if (!parsed.importers) {
+    native.packages = Object.fromEntries(
+      Object.entries(parsed.packages ?? {}).filter(
+        ([id, pkg]) => external(id) && matchesTargets(pkg, targets),
+      ),
+    );
+  }
+  const matched = Object.entries(native.packages).map(([id, pkg]) => {
+    const name = packageName(id);
+    return {
+      name,
+      version: id.slice(name.length + 1),
+      integrity: pkg.resolution?.integrity ?? "",
+    };
+  });
   const hash = createHash("sha256");
-  hash.update(`schema:1\nnodeMajor:${nodeMajor}\ntarget:${target}\n`);
-  for (const salt of [...extraSalts].sort()) {
-    hash.update(`salt:${salt}\n`);
-  }
-  for (const item of matched) {
-    hash.update(`${item.name}@${item.version}=${item.integrity}\n`);
-  }
+  hash.update(`schema:2\nnodeMajor:${nodeMajor}\ntarget:${target}\n`);
+  for (const salt of [...extraSalts].sort()) hash.update(`salt:${salt}\n`);
+  hash.update(graphHash(native));
   const digest = hash.digest("hex");
   return {
-    hash: `sha256:${digest}`,
-    shortId: `nd-${digest.slice(0, 16)}`,
-    packageCount: matched.length,
-    packages: matched,
+    web: graphHash(web),
+    backend: graphHash(backend),
+    native: {
+      hash: `sha256:${digest}`,
+      shortId: `nd-${digest.slice(0, 16)}`,
+      packageCount: matched.length,
+      packages: matched,
+    },
   };
+}
+
+export function computeNativeDepsHash(lockfileText, options) {
+  return computeProductionInputs(lockfileText, options).native;
 }
 
 function readNodeMajor(repoRoot) {
@@ -219,20 +320,7 @@ export function resolveDbSchemaEpoch(repoRoot = defaultRepoRoot, fallback = 0) {
 }
 
 function listTreeEntriesFromGit(repoRoot, ref, ownedPaths) {
-  const existing = ownedPaths.filter((p) => {
-    try {
-      const out = execFileSync("git", ["ls-tree", "-r", ref, "--", p], {
-        cwd: repoRoot,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      return out.trim().length > 0;
-    } catch {
-      return false;
-    }
-  });
-  if (existing.length === 0) return [];
-  const raw = execFileSync("git", ["ls-tree", "-r", ref, "--", ...existing], {
+  const raw = execFileSync("git", ["ls-tree", "-r", ref, "--", ...ownedPaths], {
     cwd: repoRoot,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
@@ -291,6 +379,23 @@ function hasGitRef(repoRoot, ref) {
   }
 }
 
+function readLockfile(repoRoot, ref) {
+  if (ref) {
+    const file = execFileSync("git", ["ls-tree", ref, "--", "pnpm-lock.yaml"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    if (!file) return "";
+    return execFileSync("git", ["show", `${ref}:pnpm-lock.yaml`], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+    });
+  }
+  const file = path.join(repoRoot, "pnpm-lock.yaml");
+  return existsSync(file) ? readFileSync(file, "utf8") : "";
+}
+
 export function computeBundleInputHash(
   repoRoot,
   bundleId,
@@ -299,16 +404,17 @@ export function computeBundleInputHash(
     target = null,
     toolchain = {},
     lockfileText = null,
+    productionInputs,
     useFs = false,
   } = {},
 ) {
   const spec = BUNDLE_INPUT_SPECS[bundleId];
   if (!spec) throw new Error(`Unknown bundle id: ${bundleId}`);
 
-  const entries =
-    !useFs && ref && hasGitRef(repoRoot, ref)
-      ? listTreeEntriesFromGit(repoRoot, ref, spec.paths)
-      : listTreeEntriesFromFs(repoRoot, spec.paths);
+  const fromGit = !useFs && ref && hasGitRef(repoRoot, ref);
+  const entries = fromGit
+    ? listTreeEntriesFromGit(repoRoot, ref, spec.paths)
+    : listTreeEntriesFromFs(repoRoot, spec.paths);
 
   const filtered = entries
     .filter((entry) => !spec.exclude.some((re) => re.test(entry.path)))
@@ -325,24 +431,35 @@ export function computeBundleInputHash(
     hash.update(`toolchain:${k}=${v}\n`);
   }
   for (const entry of filtered) {
-    hash.update(`${entry.path}\0${entry.blobId}\n`);
+    let id = entry.blobId;
+    if (entry.path.endsWith("/package.json")) {
+      const manifest = JSON.parse(
+        fromGit
+          ? execFileSync("git", ["show", `${ref}:${entry.path}`], {
+              cwd: repoRoot,
+              encoding: "utf8",
+            })
+          : readFileSync(path.join(repoRoot, entry.path), "utf8"),
+      );
+      delete manifest.devDependencies;
+      id = JSON.stringify(manifest);
+    }
+    hash.update(`${entry.path}\0${id}\n`);
   }
 
-  let nativeDepsInfo = null;
-  if (spec.usesNativeDepsLock || bundleId === "backend") {
-    const lock =
-      lockfileText ??
-      (existsSync(path.join(repoRoot, "pnpm-lock.yaml"))
-        ? readFileSync(path.join(repoRoot, "pnpm-lock.yaml"), "utf8")
-        : "");
-    nativeDepsInfo = computeNativeDepsHash(lock, {
-      target: spec.arch === "per-target" ? (target ?? "all") : "all",
-      nodeMajor: toolchain.nodeMajor ?? readNodeMajor(repoRoot),
-    });
-    if (spec.usesNativeDepsLock) {
-      hash.update(`nativeDeps:${nativeDepsInfo.hash}\n`);
-    }
-  }
+  const inputs =
+    productionInputs ??
+    computeProductionInputs(
+      lockfileText ?? readLockfile(repoRoot, fromGit ? ref : null),
+      {
+        target: target ?? "all",
+        nodeMajor: toolchain.nodeMajor ?? readNodeMajor(repoRoot),
+      },
+    );
+  const nativeDepsInfo = bundleId === "web" ? null : inputs.native;
+  hash.update(
+    `production:${spec.usesNativeDepsLock ? inputs.native.hash : inputs[bundleId]}\n`,
+  );
 
   return {
     bundleId,
@@ -377,14 +494,15 @@ export function planBundleBuilds(
   const nodeMajor = toolchain.nodeMajor ?? readNodeMajor(repoRoot);
   const lock =
     lockfileText ??
-    (existsSync(path.join(repoRoot, "pnpm-lock.yaml"))
-      ? readFileSync(path.join(repoRoot, "pnpm-lock.yaml"), "utf8")
-      : "");
-
-  const globalNativeDeps = computeNativeDepsHash(lock, {
-    target: "all",
+    readLockfile(
+      repoRoot,
+      !useFs && ref && hasGitRef(repoRoot, ref) ? ref : null,
+    );
+  const productionInputs = computeProductionInputs(lock, {
+    targets,
     nodeMajor,
   });
+  const globalNativeDeps = productionInputs.native;
 
   for (const bundleId of BUNDLE_IDS) {
     const spec = BUNDLE_INPUT_SPECS[bundleId];
@@ -392,7 +510,7 @@ export function planBundleBuilds(
       ref,
       useFs,
       toolchain: { ...toolchain, nodeMajor },
-      lockfileText: lock,
+      productionInputs,
     });
     const prevEntry = prevManifest?.bundles?.[bundleId];
     const sameInput =

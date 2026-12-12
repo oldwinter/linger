@@ -104,6 +104,119 @@ describe("V2 bundle versioning & inputHash planner", () => {
     expect(afterNativeEdit.hash).not.toBe(base.hash);
   });
 
+  it("plans production closures and platform-specific native dependencies through the offline CLI", async () => {
+    const repo = await createMiniRepo();
+    const lock = `lockfileVersion: '9.0'
+importers:
+  apps/web:
+    dependencies:
+      react: {version: 1.0.0}
+    devDependencies:
+      vitest: {version: 1.0.0}
+  apps/node-services:
+    dependencies:
+      '@linger/voice-runtime': {version: 'link:../voice-runtime'}
+      hono: {version: 1.0.0}
+  apps/voice-runtime:
+    dependencies:
+      sharp: {version: 1.0.0}
+packages:
+  react@1.0.0: {resolution: {integrity: sha512-react}}
+  scheduler@1.0.0: {resolution: {integrity: sha512-indirect}}
+  hono@1.0.0: {resolution: {integrity: sha512-hono}}
+  sharp@1.0.0: {resolution: {integrity: sha512-sharp}}
+  codec@1.0.0: {resolution: {integrity: sha512-codec}, cpu: [arm64], os: [darwin]}
+  vitest@1.0.0: {resolution: {integrity: sha512-vitest}}
+snapshots:
+  react@1.0.0: {dependencies: {scheduler: 1.0.0}}
+  scheduler@1.0.0: {}
+  hono@1.0.0: {}
+  sharp@1.0.0: {optionalDependencies: {codec: 1.0.0}}
+  codec@1.0.0: {}
+  vitest@1.0.0: {}
+`;
+    const lockPath = path.join(repo, "pnpm-lock.yaml");
+    const previous = path.join(repo, "previous.json");
+    const run = (target: string, reuse = true) =>
+      JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            path.resolve(
+              import.meta.dirname,
+              "../../scripts/build-app-bundles.mjs",
+            ),
+            "--mode",
+            "plan",
+            "--fs",
+            "--repo",
+            repo,
+            "--targets",
+            target,
+            ...(reuse ? ["--prev-manifest", previous] : []),
+          ],
+          { encoding: "utf8" },
+        ),
+      ) as ReturnType<typeof planBundleBuilds>;
+    for (const target of ["darwin-arm64", "linux-x64", "win32-x64"]) {
+      await writeFile(lockPath, lock);
+      const base = run(target, false);
+      const artifact = { sha256: "a".repeat(64) };
+      await writeFile(
+        previous,
+        JSON.stringify({
+          schema: 3,
+          bundles: Object.fromEntries(
+            Object.entries(base.bundles).map(([id, entry]) => [
+              id,
+              {
+                ...entry,
+                ...(id === "web"
+                  ? { artifact }
+                  : { targets: { [target]: artifact } }),
+              },
+            ]),
+          ),
+        }),
+      );
+      await writeFile(
+        path.join(repo, "apps/web/src/App.tear.ts"),
+        "// model only\n",
+      );
+      await writeFile(
+        path.join(repo, "apps/node-services/src/main.test.ts"),
+        "// test only\n",
+      );
+      expect(run(target).toBuild).toEqual([]);
+      const native = ["backend", "node-native-deps"];
+      const cases: Record<string, string[]> = {
+        codec: target === "darwin-arm64" ? native : [],
+        ...(target === "darwin-arm64"
+          ? {
+              react: ["web"],
+              indirect: ["web"],
+              hono: ["backend"],
+              sharp: native,
+              vitest: [],
+            }
+          : {}),
+      };
+      for (const [key, expected] of Object.entries(cases)) {
+        await writeFile(
+          lockPath,
+          lock.replace("sha512-" + key, "sha512-changed"),
+        );
+        const plan = run(target);
+        expect(plan.toBuild, key).toEqual(expected);
+        for (const id of BUNDLE_IDS) {
+          expect(
+            plan.bundles[id]!.inputHash === base.bundles[id]!.inputHash,
+          ).toBe(!expected.includes(id));
+        }
+      }
+    }
+  }, 60000);
+
   it("reuses unchanged bundles and rebuilds only affected modules on web-only or shared-package edits", async () => {
     const repo = await createMiniRepo();
     const initialPlan = planBundleBuilds(repo, { useFs: true });
