@@ -2,8 +2,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   VoiceModeController,
   type VoiceModeEvent,
+  type VoiceModeMicrophone,
 } from "./voice-mode-controller";
 import { VoiceModeDisconnectedError } from "./voice-mode-errors";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
 
 function setup(
   send = vi.fn<(turn: { id: string; text: string }) => Promise<void>>(
@@ -16,7 +27,13 @@ function setup(
   const commit = vi.fn(async () => undefined);
   const setMuted = vi.fn(async () => undefined);
   const connection = { commit, close, setMuted };
-  const open = vi.fn(async (next: typeof receive, onFailure: typeof fail) => {
+  const open = vi.fn<
+    (
+      next: typeof receive,
+      onFailure: typeof fail,
+      microphone: (current: VoiceModeMicrophone | undefined) => void,
+    ) => Promise<typeof connection>
+  >(async (next, onFailure) => {
     receive = next;
     fail = onFailure;
     return connection;
@@ -68,6 +85,108 @@ describe("Voice Mode turn delivery", () => {
         status: "listening",
         error: undefined,
       });
+    },
+  );
+
+  it("cancels a queued start during recovery without leaking the old connection", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = setup();
+      const drain = deferred<undefined>();
+      f.close.mockReturnValueOnce(drain.promise);
+      await f.controller.start();
+      f.fail(new VoiceModeDisconnectedError("disconnected"));
+      const restart = f.controller.start();
+      const paused = f.controller.pause();
+      drain.resolve(undefined);
+      await Promise.all([restart, paused]);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(f.controller.getState()).toMatchObject({
+        status: "paused",
+        microphoneActive: false,
+        error: undefined,
+      });
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["microphone", "connection"])(
+    "ignores the superseded %s mute rejection while draining a paused start",
+    async (stage) => {
+      const f = setup();
+      const connected = deferred<typeof f.connection>();
+      const mute = deferred<undefined>();
+      f.setMuted.mockReturnValueOnce(mute.promise);
+      f.open.mockImplementationOnce((_receive, _fail, microphone) => {
+        if (stage === "microphone") microphone(f.connection);
+        else connected.resolve(f.connection);
+        return connected.promise;
+      });
+      await f.controller.setMuted(true);
+      const opening = f.controller.start();
+      await tick();
+      expect(f.setMuted).toHaveBeenCalledWith(true);
+      const closing = f.controller.pause();
+      const restart = f.controller.start();
+      mute.reject(new Error("old microphone stopped"));
+      await tick();
+      connected.resolve(f.connection);
+      await Promise.all([opening, closing, restart]);
+      expect(f.controller.getState()).toMatchObject({
+        status: "listening",
+        error: undefined,
+      });
+      expect(f.open).toHaveBeenCalledTimes(2);
+      expect(f.setMuted).toHaveBeenCalledTimes(2);
+      expect(f.close).toHaveBeenCalledOnce();
+      await f.controller.pause();
+      expect(f.close).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("surfaces a mute failure on the current microphone and drains its opening", async () => {
+    const f = setup();
+    const connected = deferred<typeof f.connection>();
+    f.setMuted.mockRejectedValueOnce(new Error("mute failed"));
+    f.open.mockImplementationOnce((_receive, _fail, microphone) => {
+      microphone(f.connection);
+      return connected.promise;
+    });
+    await f.controller.setMuted(true);
+    const opening = f.controller.start();
+    await tick();
+    connected.resolve(f.connection);
+    await opening;
+    expect(f.controller.getState()).toMatchObject({
+      status: "error",
+      error: "mute failed",
+      microphoneActive: false,
+    });
+    expect(f.close).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    "keeps a failed close visible when a restart is pending (still opening=%s)",
+    async (opening) => {
+      const f = setup();
+      const ready = deferred<typeof f.connection>();
+      if (opening) f.open.mockReturnValueOnce(ready.promise);
+      f.close.mockRejectedValueOnce(new Error("close failed"));
+      const first = f.controller.start();
+      await tick();
+      const closing = f.controller.pause();
+      const restart = f.controller.start();
+      ready.resolve(f.connection);
+      await Promise.all([first, closing, restart]);
+      expect(f.controller.getState()).toMatchObject({
+        status: "error",
+        error: "close failed",
+      });
+      expect(f.open).toHaveBeenCalledOnce();
+      expect(f.close).toHaveBeenCalledOnce();
     },
   );
 

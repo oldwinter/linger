@@ -179,6 +179,7 @@ export class VoiceModeController {
     if (this.state.error) return Promise.resolve();
     if (this.state.status === "listening") return Promise.resolve();
     const generation = ++this.generation;
+    const active = () => generation === this.generation && this.automatic;
     this.automatic = true;
     this.finalizedThrough = -1;
     this.carriedText = joinSpoken([
@@ -199,14 +200,13 @@ export class VoiceModeController {
     const operation = (async () => {
       try {
         await this.closing;
-        if (!this.automatic || generation !== this.generation) return;
+        if (!active()) return;
         const connection = await this.options.open(
           (event) => {
             if (generation === this.generation) this.receive(event);
           },
           (error) => {
-            if (generation === this.generation && this.automatic)
-              this.fail(error);
+            if (active()) this.fail(error);
           },
           (microphone) => {
             if (generation !== this.generation) return;
@@ -215,24 +215,29 @@ export class VoiceModeController {
             this.publish({ microphoneActive: Boolean(microphone) });
             if (microphone && this.muted)
               void microphone.setMuted(true).catch((error: unknown) => {
-                if (generation === this.generation) this.fail(error);
+                if (active() && this.microphone === microphone)
+                  this.fail(error);
               });
           },
         );
-        this.connection = connection;
-        if (!this.automatic || generation !== this.generation) {
-          await connection.close();
-          if (this.connection === connection) this.connection = undefined;
+        if (!active()) {
+          // Pause already owns the drain, but this late connection has not
+          // been handed to it. Close it exactly once and report close errors.
+          try {
+            await connection.close();
+          } catch (error) {
+            this.fail(error);
+          }
           return;
         }
+        this.connection = connection;
         if (this.muted) await connection.setMuted?.(true);
+        if (!active() || this.connection !== connection) return;
         this.recoveryAttempts = 0;
         this.publish({ status: "listening" });
         void this.deliver();
       } catch (error) {
-        // A paused opening may reject while close drains. Its failure must
-        // not block the next start. Still surface a failed connection close.
-        if (this.automatic || this.connection) this.fail(error);
+        if (active()) this.fail(error);
       }
     })();
     this.opening = operation;
@@ -445,7 +450,12 @@ export class VoiceModeController {
       });
       void operation.then(() => {
         if (this.closing === operation) this.closing = undefined;
-        if (!this.automatic) return;
+        if (!this.automatic) {
+          if (!this.state.error)
+            this.publish({ status: "paused", flushing: false });
+          return;
+        }
+        if (this.pendingStart) return;
         this.recoveryTimer = setTimeout(() => {
           this.recoveryTimer = undefined;
           void this.start();
