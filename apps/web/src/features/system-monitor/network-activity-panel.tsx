@@ -7,178 +7,19 @@ import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import {
   activityWindow,
-  boundaries,
+  flowGroups,
   byteLabel,
   requests,
   totals,
   useActivity,
-  type Boundary,
   type Selection,
 } from "./network-activity";
+import { Flow, flowColor, Timeline } from "./network-activity-flow";
 import { Approval, label, Transfer } from "./network-activity-shared";
 import { networkMessages as m } from "./network-activity.messages";
-import "./network-activity.css";
 
-const colors = {
-  local: "var(--telemetry-ok)",
-  lan: "var(--telemetry-kv)",
-  internet: "var(--telemetry-apps)",
-  blocked: "var(--telemetry-bad)",
-  unknown: "hsl(var(--town-muted-foreground))",
-};
 function clock(at: number) {
   return new Date(at).toLocaleTimeString(formatLocale(), { hour12: false });
-}
-function Pulse({
-  events,
-  path,
-  reverse,
-  at,
-}: {
-  events: ActivityEvent[];
-  path: string;
-  reverse: boolean;
-  at: number;
-}) {
-  const recent = events.filter(
-    (e) => e.at > at - 1000 && (reverse ? e.received : e.sent) > 0,
-  );
-  const newest = recent.at(-1);
-  if (!newest) return null;
-  const amount = totals(recent);
-  return (
-    <path
-      key={newest.at}
-      className={reverse ? "network-pulse network-in" : "network-pulse"}
-      d={path}
-      stroke="currentColor"
-      strokeLinecap="round"
-      pathLength={100}
-      strokeDasharray="0.1 101"
-      strokeWidth={Math.min(
-        10,
-        3 + Math.log2(1 + (reverse ? amount.down : amount.up)) / 3,
-      )}
-    />
-  );
-}
-function Flow({
-  events,
-  at,
-  paused,
-  select,
-  selected,
-}: {
-  events: ActivityEvent[];
-  at: number;
-  paused: boolean;
-  select: (b: Boundary) => void;
-  selected: Boundary | undefined;
-}) {
-  const t = useT();
-  return (
-    <section
-      aria-label={t(m.flow)}
-      className="network-graph rounded-xl border border-border bg-card"
-    >
-      <div className="network-boundary text-muted-foreground">
-        <span className="bg-card px-2">{t(m.boundary)}</span>
-      </div>
-      {boundaries.map((b) => {
-        const lane = events.filter((e) => e.boundary === b);
-        const latest = lane.at(-1);
-        const usage = totals(lane);
-        const stop = b === "local" || b === "blocked";
-        const path = stop
-          ? "M0 28 C14 28 14 20 29 20"
-          : "M0 28 C36 28 58 12 100 12";
-        const sources = [...new Set(lane.map((e) => t(label(e.source))))];
-        return (
-          <button
-            type="button"
-            key={b}
-            aria-pressed={selected === b}
-            disabled={!lane.length}
-            className="network-row focus-visible:ring-2 focus-visible:ring-ring"
-            style={{ color: colors[b] }}
-            onClick={() => select(b)}
-          >
-            <span className="network-source rounded-lg border border-border bg-background px-2.5 py-2 text-left text-foreground">
-              <span className="block truncate font-medium">
-                {sources.join(" · ") || t(m.device)}
-              </span>
-              <span className="block truncate text-muted-foreground">
-                {latest
-                  ? t(m.requestCount, { count: requests(lane).length })
-                  : t(m.idle)}
-              </span>
-            </span>
-            <svg
-              className="network-branch"
-              aria-hidden="true"
-              viewBox="0 0 100 40"
-              preserveAspectRatio="none"
-              fill="none"
-            >
-              <path
-                d={path}
-                stroke="currentColor"
-                strokeWidth={latest ? 1.8 : 1}
-                vectorEffect="non-scaling-stroke"
-                opacity={latest ? 0.8 : 0.23}
-                strokeDasharray={b === "unknown" ? "4 4" : undefined}
-              />
-              {!paused && latest && b !== "blocked" && (
-                <>
-                  <Pulse events={lane} path={path} at={at} reverse={false} />
-                  <Pulse events={lane} path={path} at={at} reverse />
-                </>
-              )}
-            </svg>
-            <span className={stop ? "network-end network-stop" : "network-end"}>
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <span
-                  className="network-dot"
-                  style={{ background: colors[b] }}
-                />
-                {b === "unknown" ? "? " : ""}
-                {t(m[b])}
-              </span>
-              <span className="block text-muted-foreground">
-                {latest ? (
-                  b === "blocked" ? (
-                    "↑ 0 B"
-                  ) : (
-                    <Transfer {...usage} />
-                  )
-                ) : (
-                  "—"
-                )}
-              </span>
-            </span>
-            {b !== "blocked" && latest && (
-              <span
-                className={
-                  stop
-                    ? "network-direction network-local-arrow"
-                    : "network-direction"
-                }
-                aria-hidden="true"
-              >
-                {usage.up && usage.down
-                  ? "⇄"
-                  : usage.up
-                    ? "→"
-                    : usage.down
-                      ? "←"
-                      : "?"}
-              </span>
-            )}
-          </button>
-        );
-      })}
-    </section>
-  );
 }
 function Detail({ event: e }: { event: ActivityEvent }) {
   const t = useT();
@@ -198,13 +39,15 @@ function Detail({ event: e }: { event: ActivityEvent }) {
                   ? t(m.background)
                   : t(m.other)}
             </span>
-            <span style={{ color: colors[e.boundary as Boundary] }}>
+            <span style={{ color: flowColor(e.boundary) }}>
               {t(label(e.boundary))}
             </span>
           </span>
-          <Transfer {...totals([e])} />
+          {e.state === "blocked" ? t(m.noSend) : <Transfer {...totals([e])} />}
         </span>
       </summary>
+      {e.boundary === "proxy" && <p className="p-2">{t(m.proxyHint)}</p>}
+      {e.boundary === "unknown" && <p className="p-2">{t(m.noPeer)}</p>}
       <dl className="grid grid-cols-2 gap-3 rounded-lg bg-muted/40 p-3 sm:grid-cols-4">
         {[
           [t(m.source), t(label(e.source))],
@@ -213,7 +56,14 @@ function Detail({ event: e }: { event: ActivityEvent }) {
           [t(m.result), t(label(e.state))],
           [t(m.sent), e.state === "blocked" ? "0 B" : byteLabel(e.sent)],
           [t(m.received), byteLabel(e.received)],
-          [t(m.evidence), e.estimated ? t(m.estimate) : t(m.measured)],
+          [
+            t(m.evidence),
+            e.state === "blocked"
+              ? t(m.noSend)
+              : e.estimated
+                ? t(m.estimate)
+                : t(m.measured),
+          ],
           [t(m.turn), e.turn ? t(m.run, { id: e.turn.slice(-8) }) : "—"],
         ].map(([key, value]) => (
           <div key={key}>
@@ -243,7 +93,7 @@ export default function NetworkActivityPanel({
   const [outside, setOutside] = useState(false);
   const [paused, setPaused] = useState<typeof live>();
   const [offset, setOffset] = useState(0);
-  const [selected, setSelected] = useState<Boundary>();
+  const [selected, setSelected] = useState<string>();
   const data = paused ?? live;
   const at = (data?.at ?? Date.now()) - offset * 1000;
   const current = data?.events
@@ -260,9 +110,18 @@ export default function NetworkActivityPanel({
     turnOnly,
     outside,
   );
-  const rows = requests(
-    filtered.filter((e) => !selected || e.boundary === selected),
-  );
+  const groups = flowGroups(filtered, selection, at);
+  const chosen = groups.find((group) => group.key === selected);
+  const rows = requests(chosen?.samples ?? filtered);
+  const recent = offset
+    ? activityWindow(
+        data?.events ?? [],
+        data?.at ?? at,
+        selection,
+        turnOnly,
+        outside,
+      ).filtered
+    : filtered;
   const server = live?.server;
   const reset = () => {
     setPaused(undefined);
@@ -297,16 +156,11 @@ export default function NetworkActivityPanel({
           </div>
         </div>
         <div className="rounded-xl border border-border bg-card p-3">
-          <div className="text-muted-foreground">{t(m.speed)}</div>
+          <div className="text-muted-foreground">
+            {t(turnOnly ? m.turnSpeed : m.speed)}
+          </div>
           <div className="mt-2 text-sm font-medium sm:text-lg">
-            {rate.up || rate.down ? (
-              <>
-                <Transfer {...rate} />
-                /s
-              </>
-            ) : (
-              t(m.unknown)
-            )}
+            {rate.up || rate.down ? <Transfer {...rate} rate /> : t(m.unknown)}
           </div>
         </div>
       </div>
@@ -340,10 +194,9 @@ export default function NetworkActivityPanel({
         </label>
       </div>
       <Flow
-        at={at}
-        events={filtered}
+        groups={groups}
         paused={Boolean(paused)}
-        selected={selected}
+        selected={chosen?.key}
         select={(b) => setSelected(selected === b ? undefined : b)}
       />
       <div className="flex flex-wrap items-center gap-3">
@@ -357,17 +210,16 @@ export default function NetworkActivityPanel({
         <span className="text-muted-foreground">
           {t(paused ? m.paused : m.live)}
         </span>
-        <input
-          aria-label={t(m.scrub)}
-          className="min-w-20 flex-1"
-          type="range"
-          min={-60}
-          max={0}
-          value={-offset}
+        <Timeline
+          events={recent}
+          end={data?.at ?? at}
+          offset={offset}
+          clock={clock(at)}
           disabled={!live}
-          onChange={(e) => {
+          seek={(value) => {
             setPaused(data);
-            setOffset(-Number(e.target.value));
+            setOffset(value);
+            setSelected(undefined);
           }}
         />
         <time className="tabular-nums">{clock(at)}</time>
@@ -377,9 +229,10 @@ export default function NetworkActivityPanel({
           <h2 className="text-sm font-medium">
             {t(m.details)} · {rows.length}
           </h2>
-          {selected && (
+          {chosen && (
             <Button size="compact" onClick={() => setSelected(undefined)}>
-              {t(m[selected])} ×
+              {t(label(chosen.event.source))} ·{" "}
+              {t(label(chosen.event.boundary))} ×
             </Button>
           )}
           <Button
@@ -388,6 +241,7 @@ export default function NetworkActivityPanel({
             disabled={control.isPending}
             onClick={() => {
               reset();
+              setSelected(undefined);
               control.mutate({ action: "clear" });
             }}
           >

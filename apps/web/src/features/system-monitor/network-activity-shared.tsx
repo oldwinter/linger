@@ -38,6 +38,7 @@ const names = {
   lan: m.lan,
   internet: m.internet,
   unknown: m.unknown,
+  proxy: m.proxy,
 };
 export function label(key: string) {
   return Object.hasOwn(names, key)
@@ -90,14 +91,23 @@ export function Transfer({
   up,
   down,
   estimate,
+  rate = false,
 }: {
   up: number;
   down: number;
   estimate: boolean;
+  rate?: boolean;
 }) {
   return (
-    <span className="whitespace-nowrap tabular-nums">
-      {estimate ? "≈ " : ""}↑ {byteLabel(up)} ↓ {byteLabel(down)}
+    <span className="inline-flex flex-wrap gap-x-1.5 tabular-nums">
+      <span className="whitespace-nowrap">
+        {estimate ? "≈ " : ""}↑ {byteLabel(up)}
+        {rate && up > 0 && "/s"}
+      </span>
+      <span className="whitespace-nowrap">
+        ↓ {byteLabel(down)}
+        {rate && down > 0 && "/s"}
+      </span>
     </span>
   );
 }

@@ -134,7 +134,7 @@ func boundary(peer net.Addr, opaque bool) string {
 		return "unknown"
 	case ip.IsLoopback():
 		if opaque {
-			return "unknown"
+			return "proxy"
 		}
 		return "local"
 	case ip.IsPrivate() || ip.IsLinkLocalUnicast():
@@ -227,7 +227,7 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			defer mu.Unlock()
 			e.Boundary = boundary(info.Conn.RemoteAddr(), t.opaque || t.source == "gateway")
 			if e.Boundary == "local" && e.Target != "localhost" && !net.ParseIP(e.Target).IsLoopback() {
-				e.Boundary = "unknown"
+				e.Boundary = "proxy"
 			}
 			log("active", 0, 0, false)
 		},
@@ -336,7 +336,7 @@ func NewSocket(peer net.Addr, host string) Socket {
 	rand.Read(id[:])
 	e := Event{ID: hex.EncodeToString(id[:]), Source: "sync", Kind: "unknown", Target: target(host), Boundary: boundary(peer, false)}
 	if e.Boundary == "local" && e.Target != "localhost" && !net.ParseIP(host).IsLoopback() {
-		e.Boundary = "unknown"
+		e.Boundary = "proxy"
 	}
 	return Socket{event: e}
 }

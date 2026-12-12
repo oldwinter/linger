@@ -55,6 +55,7 @@ export function createTeamHubApi(options: {
   onAuthenticationRequired: (reason: TeamHubAuthenticationReason) => void;
 }): TeamHubApi {
   const { fetchRequest, onAuthenticationRequired } = options;
+  const observation = observeApi(options.baseUrl);
   const api = createClient<paths>({
     baseUrl: options.baseUrl.href,
     credentials: "include",
@@ -62,6 +63,7 @@ export function createTeamHubApi(options: {
       if (silentAuthenticationDepth > 0) {
         silentAuthenticationRequests.add(request);
       }
+      observation.start(request);
       return fetchRequest(request);
     },
   });
@@ -84,7 +86,7 @@ export function createTeamHubApi(options: {
       return new TeamHubTransportError();
     },
   };
-  api.use(errors, observeApi(api, options.baseUrl));
+  api.use(errors, observation.register(api));
   return api;
 }
 

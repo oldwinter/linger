@@ -27,7 +27,7 @@ function peerBoundary(response: Response, url: URL) {
   if (peer === "::1" || peer.startsWith("127."))
     return ["localhost", "[::1]", peer].includes(url.hostname)
       ? "local"
-      : "unknown";
+      : "proxy";
   if (
     /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|169\.254\.|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(
       peer,

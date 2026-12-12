@@ -4,6 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import {
   NetworkActivityBridge,
   observeDesktop,
+  withUpdatePeer,
   desktopActivity,
 } from "./network-activity.js";
 
@@ -39,6 +40,21 @@ it("leaves update redirects and streams intact and keeps only safe metadata", as
     server.close();
   }
 });
+it("distinguishes a verified loopback hop from no peer evidence", async () => {
+  for (const [peer, expected] of [
+    ["127.0.0.1", "proxy"],
+    ["::1", "proxy"],
+    [undefined, "unknown"],
+    ["192.168.0.2", "lan"],
+  ] as const) {
+    const request = observeDesktop(async () =>
+      withUpdatePeer(new Response("body"), peer),
+    );
+    await (await request("https://github.com/")).text();
+    expect(desktopActivity(false).at(-1)?.boundary).toBe(expected);
+  }
+});
+
 it("never converts a failed update into a success", async () => {
   const failure = new Error("private");
   const request = observeDesktop(async () => {

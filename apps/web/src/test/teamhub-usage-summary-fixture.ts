@@ -36,6 +36,11 @@ export function installUsageTelemetrySeedRoutes(
   server: TeamHubTestServer,
 ): void {
   server
+    .on("GET", "/v0/local/network-activity", () => ({
+      events: [],
+      pending: [],
+      confirm: false,
+    }))
     .on("GET", "/v0/rooms/{roomId}/context-telemetry", ({ params, query }) => ({
       items: [],
       room_id: query.get("side_chat_id") || params.roomId!,

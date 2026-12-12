@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, expect, it, vi } from "vitest";
@@ -182,4 +183,141 @@ it("does not send observation or clear requests to a remote TeamHub", async () =
   await screen.findByText(/This browser only/);
   fireEvent.click(screen.getByRole("button", { name: "Clear records" }));
   expect(fetchRequest).not.toHaveBeenCalled();
+});
+
+function showPanel(events: ActivityEvent[]) {
+  const client = createHttpTeamHubClient({
+    baseUrl: "http://127.0.0.1",
+    fetchRequest: async () =>
+      Response.json({ events, pending: [], confirm: false }),
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter
+        initialEntries={[
+          { pathname: "/", state: { room: "room", turn: "turn" } },
+        ]}
+      >
+        <NetworkActivityPanel tenantId="t" client={client} />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return screen.findByRole("region", { name: "Observed data flows" });
+}
+
+it("separates activities, turns and peers, folds the long tail and clears a selected path on scope change", async () => {
+  const at = Date.now();
+  const graph = await showPanel([
+    ...Array.from({ length: 30 }, (_, i) => ({
+      ...background,
+      at,
+      source: "sync",
+      id: "sync-" + String(i),
+      target: "localhost",
+      boundary: "local",
+    })),
+    ...Array.from({ length: 5 }, (_, i) => ({
+      ...background,
+      at,
+      id: "peer-" + String(i),
+      target: "192.168.1." + String(i),
+      boundary: "lan",
+      source: "media",
+    })),
+    { ...background, at },
+    { ...base, at, id: "previous", turn: "earlier" },
+    { ...base, at },
+    { ...base, at, source: "search", id: "query" },
+  ]);
+  const flows = within(graph);
+  expect(
+    flows.getByRole("button", { name: /Check for updates.*Background/ }),
+  ).toBeTruthy();
+  const search = flows.getByRole("button", {
+    name: /Built-in web search.*This turn/,
+  });
+  fireEvent.click(search);
+  expect(search.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("Request details · 1")).toBeTruthy();
+  fireEvent.click(flows.getByRole("button", { name: /More paths/ }));
+  expect(
+    flows.getAllByRole("button", { name: /Model inference/ }),
+  ).toHaveLength(2);
+  expect(flows.getByText(/30 requests/)).toBeTruthy();
+  expect(
+    flows.getAllByRole("button", { name: /Media processing/ }),
+  ).toHaveLength(5);
+  fireEvent.click(screen.getByRole("button", { name: "This turn" }));
+  expect(flows.getAllByRole("button")).toHaveLength(2);
+  expect(flows.queryByText("Internet")).toBeNull();
+  expect(flows.queryByText("No observed bytes")).toBeNull();
+  expect(screen.getByText("Request details · 2")).toBeTruthy();
+  expect(screen.getByText("↑ 2.5 KiB")).toBeTruthy();
+  expect(graph.querySelector("[aria-pressed=true]")).toBeNull();
+  expect(graph.querySelector("[data-crossing=true]")).toBeNull();
+});
+
+it("stops a proxy inside the device and counts confirmed crossings even when content is unknown", async () => {
+  const at = Date.now();
+  const graph = await showPanel([
+    { ...base, at, boundary: "proxy" },
+    { ...background, at, kind: "unknown", target: "203.0.113.7" },
+    { ...background, at, id: "other", boundary: "unknown" },
+    {
+      ...base,
+      at,
+      id: "rejected",
+      source: "search",
+      state: "blocked",
+      boundary: "blocked",
+      sent: 0,
+      received: 0,
+    },
+  ]);
+  const flows = within(graph);
+  expect(flows.getByText("Next hop unknown")).toBeTruthy();
+  expect(flows.getByText("Content unknown")).toBeTruthy();
+  expect(graph.querySelectorAll("[data-crossing=true]")).toHaveLength(1);
+  expect(
+    graph.querySelector("[data-boundary=unknown] .network-pulse"),
+  ).toBeNull();
+  expect(
+    graph.querySelector("[data-boundary=proxy] [data-crossing=false]"),
+  ).toBeTruthy();
+  expect(screen.getByText("↑ 428 B/s")).toBeTruthy();
+  expect(screen.getByText("↓ 64 B/s")).toBeTruthy();
+  expect(flows.queryByText(/1 requests/)).toBeNull();
+  fireEvent.click(flows.getByText("Stopped before sending · 0 B"));
+  expect(screen.getByText("Request details · 1")).toBeTruthy();
+  expect(screen.getAllByText("Stopped before sending · 0 B")).toHaveLength(3);
+  expect(
+    graph.querySelector("[data-boundary=blocked] [data-direction]"),
+  ).toBeNull();
+  fireEvent.click(
+    screen.getByRole("checkbox", { name: "Off device & unknown" }),
+  );
+  expect(flows.queryByText("Blocked")).toBeNull();
+  expect(flows.getAllByRole("button")).toHaveLength(3);
+  fireEvent.click(screen.getByRole("button", { name: "This turn" }));
+  expect(flows.getAllByRole("button")).toHaveLength(1);
+  expect(screen.getByText("↑ 428 B")).toBeTruthy();
+  expect(screen.queryByText(/B\/s/)).toBeNull();
+});
+
+it("uses only the displayed second for direction and never animates while paused", async () => {
+  const at = Date.now() - 50;
+  const graph = await showPanel([
+    { ...base, at: at - 1500, received: 0 },
+    { ...base, at, sent: 0 },
+  ]);
+  expect(graph.querySelector("[data-direction=up]")).toBeNull();
+  expect(
+    graph.querySelector("[data-direction=down] .network-pulse"),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Pause view" }));
+  expect(graph.querySelector(".network-pulse")).toBeNull();
+  fireEvent.change(screen.getByRole("slider"), { target: { value: "-1" } });
+  expect(graph.querySelector("[data-direction=up]")).toBeTruthy();
+  expect(graph.querySelector("[data-direction=down]")).toBeNull();
+  expect(graph.querySelector(".network-pulse")).toBeNull();
 });

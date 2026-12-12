@@ -57,31 +57,30 @@ export function observeBrowser(
     });
   };
 }
-export function observeApi(api: object, base: URL): Middleware {
-  clients.set(api, local(base.hostname));
+// openapi-fetch awaits even synchronous onRequest hooks. Start observation
+// inside its fetch callback so dispatch, cancellation and silent authentication
+// still happen in the caller's original stack.
+export function observeApi(base: URL) {
   const pending = new WeakMap<Request, ReturnType<typeof observeBrowser>>();
-  return {
-    onRequest({ request, schemaPath, params }) {
-      if (schemaPath === activityPath) return;
-      if (schemaPath === "/v0/auth/login" || schemaPath === "/v0/auth/logout")
-        browserRecords(true);
-      const source = schemaPath.startsWith("/v0/auth/")
-        ? "login"
-        : schemaPath.startsWith("/v0/me/phone")
-          ? "pairing"
-          : schemaPath.includes("/attachments")
-            ? "attachment"
-            : "sync";
-      const room = params.path?.roomId;
-      const record = observeBrowser(
-        base,
-        source,
-        "unknown",
-        typeof room === "string" ? room : undefined,
-      );
-      pending.set(request, record);
-      record("active");
-    },
+  const prefix = base.pathname.replace(/\/$/u, "");
+  function start(request: Request) {
+    const path = new URL(request.url).pathname.slice(prefix.length);
+    if (path === activityPath) return;
+    if (path === "/v0/auth/login" || path === "/v0/auth/logout")
+      browserRecords(true);
+    const source = path.startsWith("/v0/auth/")
+      ? "login"
+      : path.startsWith("/v0/me/phone")
+        ? "pairing"
+        : path.includes("/attachments")
+          ? "attachment"
+          : "sync";
+    const room = /^\/v0\/rooms\/([a-f0-9-]{36})(?:\/|$)/iu.exec(path)?.[1];
+    const record = observeBrowser(base, source, "unknown", room);
+    pending.set(request, record);
+    record("active");
+  }
+  const middleware: Middleware = {
     onResponse({ request, response }) {
       const length = Number(response.headers.get("content-length"));
       pending.get(request)?.(
@@ -99,6 +98,13 @@ export function observeApi(api: object, base: URL): Middleware {
         0,
         true,
       );
+    },
+  };
+  return {
+    start,
+    register(api: object) {
+      clients.set(api, local(base.hostname));
+      return middleware;
     },
   };
 }

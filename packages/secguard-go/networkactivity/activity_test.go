@@ -76,7 +76,7 @@ func TestPeerClassification(t *testing.T) {
 		proxy bool
 		want  string
 	}{
-		{"127.0.0.1", false, "local"}, {"::1", false, "local"}, {"127.0.0.1", true, "unknown"}, {"10.1.2.3", false, "lan"}, {"192.168.1.2", false, "lan"}, {"fd00::1", false, "lan"}, {"203.0.113.10", false, "internet"}, {"0.0.0.0", false, "unknown"},
+		{"127.0.0.1", false, "local"}, {"::1", false, "local"}, {"::1", true, "proxy"}, {"192.168.2.9", true, "lan"}, {"127.0.0.1", true, "proxy"}, {"10.1.2.3", false, "lan"}, {"192.168.1.2", false, "lan"}, {"fd00::1", false, "lan"}, {"203.0.113.10", false, "internet"}, {"0.0.0.0", false, "unknown"},
 	} {
 		if got := boundary(&net.TCPAddr{IP: net.ParseIP(tc.addr)}, tc.proxy); got != tc.want {
 			t.Errorf("%s => %s", tc.addr, got)
@@ -160,7 +160,7 @@ func TestControlledBoundaries(t *testing.T) {
 		peer, want string
 		opaque     bool
 	}{
-		{"192.168.2.5", "lan", false}, {"203.0.113.8", "internet", false}, {"127.0.0.1", "unknown", true},
+		{"192.168.2.5", "lan", false}, {"203.0.113.8", "internet", false}, {"127.0.0.1", "proxy", true},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			var read atomic.Int64

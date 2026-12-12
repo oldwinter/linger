@@ -27,15 +27,6 @@ interface Desktop {
     networkActivity?: (clear: boolean) => Promise<DesktopSnapshot | null>;
   };
 }
-export const boundaries = [
-  "local",
-  "lan",
-  "internet",
-  "blocked",
-  "unknown",
-] as const;
-export type Boundary = (typeof boundaries)[number];
-
 export function byteLabel(n: number) {
   if (n <= 0) return "—";
   if (n < 1024) return n + " B";
@@ -75,7 +66,10 @@ export function activityWindow(
   const filtered = all.filter(
     (e) =>
       (!turnOnly || inTurn(e, selection)) &&
-      (!outside || offDevice(e) || e.boundary === "unknown"),
+      (!outside ||
+        offDevice(e) ||
+        e.boundary === "unknown" ||
+        e.boundary === "proxy"),
   );
   return {
     all,
@@ -96,6 +90,81 @@ export function requests(events: ActivityEvent[]) {
     });
   }
   return [...groups.values()].sort((a, b) => b.at - a.at);
+}
+export function flowGroups(
+  events: ActivityEvent[],
+  selection: Selection,
+  at: number,
+) {
+  const grouped = new Map<string, ActivityEvent[]>();
+  for (const e of events) {
+    // Never merge two turns or a background job solely because the peer matches.
+    const key = JSON.stringify([
+      e.room,
+      e.turn,
+      e.source,
+      e.boundary,
+      e.target,
+    ]);
+    const group = grouped.get(key);
+    if (group) group.push(e);
+    else grouped.set(key, [e]);
+  }
+  return [...grouped]
+    .map(([key, samples]) => {
+      const event = samples.at(-1)!;
+      const current = inTurn(event, selection);
+      const active = totals(samples.filter((e) => e.at > at - 1000));
+      const usage = totals(samples);
+      const priority = current
+        ? 0
+        : event.source === "update"
+          ? 1
+          : event.boundary === "blocked"
+            ? 2
+            : event.boundary !== "local"
+              ? 3
+              : [
+                    "model",
+                    "gateway",
+                    "search",
+                    "memory",
+                    "media",
+                    "download",
+                    "attachment",
+                  ].includes(event.source)
+                ? 4
+                : 5;
+      return {
+        key,
+        event,
+        current,
+        usage,
+        active,
+        priority,
+        samples,
+        count: new Set(samples.map((e) => e.id)).size,
+      };
+    })
+    .sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        Number(Boolean(b.active.up || b.active.down)) -
+          Number(Boolean(a.active.up || a.active.down)),
+    );
+}
+export type FlowGroup = ReturnType<typeof flowGroups>[number];
+
+export function histogram(events: ActivityEvent[], end: number) {
+  const bins = Array.from({ length: 60 }, () => ({ up: 0, down: 0 }));
+  for (const e of events) {
+    const bin = bins[59 - Math.floor((end - e.at) / 1000)];
+    if (bin && e.boundary !== "blocked") {
+      bin.up += e.sent;
+      bin.down += e.received;
+    }
+  }
+  return bins;
 }
 export function useActivity(client: TeamHubClient, tenantId: string) {
   const cache = useQueryClient();
