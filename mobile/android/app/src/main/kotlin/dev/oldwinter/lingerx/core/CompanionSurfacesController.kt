@@ -4,6 +4,7 @@ import dev.oldwinter.lingerx.R
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,10 +133,13 @@ class CompanionSurfacesController(
     private val audioGen = AtomicLong(0L)
     private val quickTalkGen = AtomicLong(0L)
     private val pinnedGen = AtomicLong(0L)
+    private var pinnedLoad: Job? = null
     private val localPreviewSeq = AtomicLong(10L)
 
     fun reset() {
         hostEpoch.incrementAndGet()
+        pinnedLoad?.cancel()
+        pinnedLoad = null
         briefingGen.incrementAndGet()
         audioGen.incrementAndGet()
         quickTalkGen.incrementAndGet()
@@ -871,7 +875,7 @@ class CompanionSurfacesController(
     // ==================== PINNED WIDGET CARDS ====================
 
     fun loadPinnedCards(refresh: Boolean = true, quiet: Boolean = false) {
-        if (_pinnedCards.value.mutating || (quiet && _pinnedCards.value.loading)) return
+        if (_pinnedCards.value.mutating || (quiet && pinnedLoad?.isActive == true)) return
         val epoch = hostEpoch.get()
         val gen = pinnedGen.incrementAndGet()
         if (!isNativeCoreActive()) {
@@ -891,7 +895,7 @@ class CompanionSurfacesController(
 
         if (!quiet) _pinnedCards.update { it.copy(loading = true, error = null) }
         val payload = buildJsonObject { put("refresh", refresh) }
-        scope.launch(ioDispatcher) {
+        pinnedLoad = scope.launch(ioDispatcher) {
             val resp = gateway.dispatch("pinned.list", payload)
             withContext(mainDispatcher) {
                 if (hostEpoch.get() != epoch || pinnedGen.get() != gen) return@withContext

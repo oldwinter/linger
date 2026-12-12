@@ -4,6 +4,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -18,6 +19,43 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class CompanionSurfacesTest {
+
+    @Test
+    fun `commute preview never requests audio and confirmation keeps the full revision`() = runBlocking {
+        val card = CoreBridgeJson.decodeFromString(
+            PinnedWidgetDto.serializer(),
+            """{"id":"pw","updated_at":"2026-12-12T07:08:09.123456Z","summary_json":{"briefing":{"days":7,"seconds":180,"room_ids":["r"]}}}""",
+        )
+        val settings = checkNotNull(card.summary.briefing)
+        assertEquals(listOf("r"), settings.roomIds)
+        val calls = mutableListOf<JsonObject>()
+        val gateway = object : CompanionSurfacesGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                assertEquals("pinned.briefing", type)
+                calls.add(payload as JsonObject)
+                return ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement("""{"outline":["Build passed."],"outline_id":"revision"}"""),
+                )
+            }
+        }
+        val controller = CompanionSurfacesController(
+            scope = this,
+            isNativeCoreActive = { true },
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        val result = controller.renderCommute(card, preview = settings.copy(seconds = 45))
+        assertEquals("revision", result?.outlineId)
+        assertFalse(calls.single().containsKey("audio_index"))
+        assertTrue(calls.single().containsKey("preview"))
+        controller.renderCommute(card, outlineId = result?.outlineId, index = 0)
+        assertEquals("0", calls.last()["audio_index"]?.jsonPrimitive?.content)
+        assertEquals("2026-12-12T07:08:09.123456Z", calls.last()["expected_updated_at"]?.jsonPrimitive?.content)
+        assertFalse(calls.last().containsKey("preview"))
+    }
+
 
     @Test
     fun `briefing quicktalk and pinned DTOs decode snake case payloads and resilient empty defaults`() {

@@ -90,3 +90,31 @@ func TestBriefingInvalidParameters(t *testing.T) {
 		}
 	}
 }
+
+type revokeDuringRead struct{ *fakeQueries }
+
+func (q revokeDuringRead) ListBriefingExcerpts(ctx context.Context, p store.ListBriefingExcerptsParams) ([]store.ListBriefingExcerptsRow, error) {
+	rows, err := q.fakeQueries.ListBriefingExcerpts(ctx, p)
+	q.mu.Lock()
+	delete(q.sources, "ten|owner|room|msg")
+	q.mu.Unlock()
+	return rows, err
+}
+
+func TestBriefingRevokedDuringReadDropsAllLines(t *testing.T) {
+	s, q := newTestService()
+	q.allowSource("ten", "owner", "room", "msg")
+	ctx := context.Background()
+	w, err := s.Create(ctx, "ten", "owner", CreateInput{
+		SourceRoomID: "room", SourceMessageID: "msg", Title: "Commute", HTMLFragment: "<div></div>",
+		Summary: &Summary{Briefing: &Briefing{Days: 7, Seconds: 45, RoomIDs: []string{"room"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.inTx = func(_ context.Context, fn func(Queries) error) error { return fn(revokeDuringRead{q}) }
+	lines, err := s.Outline(ctx, "ten", "owner", w.ID, w.UpdatedAt, nil)
+	if !errors.Is(err, ErrSourceNotFound) || len(lines) != 0 {
+		t.Fatal(lines, err)
+	}
+}

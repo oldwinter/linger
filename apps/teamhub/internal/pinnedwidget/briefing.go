@@ -36,13 +36,20 @@ func (b Briefing) validate() error {
 	return nil
 }
 
-func checkRooms(ctx context.Context, q Queries, tenant, owner, source string, b Briefing) error {
-	if err := b.validate(); err != nil {
-		return err
-	}
-	ids := b.RoomIDs
-	if !slices.Contains(ids, source) {
-		ids = append(slices.Clone(ids), source)
+func checkRooms(ctx context.Context, q Queries, tenant, owner, source string, settings ...*Briefing) error {
+	ids := []string{source}
+	for _, b := range settings {
+		if b == nil {
+			continue
+		}
+		if err := b.validate(); err != nil {
+			return err
+		}
+		for _, id := range b.RoomIDs {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
 	}
 	allowed, err := q.ListBriefingRooms(ctx, store.ListBriefingRoomsParams{TenantID: tenant, OwnerActorID: owner, RoomIds: ids})
 	if err != nil {
@@ -52,6 +59,22 @@ func checkRooms(ctx context.Context, q Queries, tenant, owner, source string, b 
 		return ErrSourceNotFound
 	}
 	return nil
+}
+
+func (w Widget) canReadBriefing(allowed []string) bool {
+	b := w.Summary.Briefing
+	if b == nil {
+		return true
+	}
+	if b.validate() != nil || !slices.Contains(allowed, w.SourceRoomID) {
+		return false
+	}
+	for _, id := range b.RoomIDs {
+		if !slices.Contains(allowed, id) {
+			return false
+		}
+	}
+	return true
 }
 
 func checkVersion(w Widget, expected *time.Time) error {
@@ -84,14 +107,11 @@ func (s *Service) Outline(ctx context.Context, tenant, owner, id string, expecte
 		if err := checkVersion(w, &expected); err != nil {
 			return err
 		}
-		if err := checkRooms(ctx, q, tenant, owner, w.SourceRoomID, *b); err != nil {
+		if err := checkRooms(ctx, q, tenant, owner, w.SourceRoomID, b, preview); err != nil {
 			return err
 		}
 		if preview != nil {
 			b = preview
-			if err := checkRooms(ctx, q, tenant, owner, w.SourceRoomID, *b); err != nil {
-				return err
-			}
 		}
 		rows, err := q.ListBriefingExcerpts(ctx, store.ListBriefingExcerptsParams{TenantID: tenant, SourceMessageID: w.SourceMessageID, RoomIds: b.RoomIDs, Since: pgtype.Timestamptz{Valid: true, Time: time.Now().Add(-time.Duration(b.Days) * 24 * time.Hour)}})
 		if err != nil {
@@ -108,7 +128,11 @@ func (s *Service) Outline(ctx context.Context, tenant, owner, id string, expecte
 				break
 			}
 		}
-		return nil
+		// Membership may change while the query is reading several Rooms.
+		return checkRooms(ctx, q, tenant, owner, w.SourceRoomID, w.Summary.Briefing, preview)
 	})
-	return lines, err
+	if err != nil {
+		return nil, err
+	}
+	return lines, nil
 }

@@ -38,7 +38,7 @@ describe("commute measurements", () => {
   });
 });
 
-function mount() {
+function mount(slowPreview?: Promise<string>) {
   const runtime = createTestTeamHubRuntime();
   const tenantId = runtime.seed.tenant.id;
   const speech = vi.fn();
@@ -79,7 +79,11 @@ function mount() {
           );
         }
         preview(req);
-        return { outline: ["Finished verification"], outline_id: "content" };
+        const text =
+          req.preview?.seconds === 45 && slowPreview
+            ? await slowPreview
+            : "Finished verification";
+        return { outline: [text], outline_id: "content" };
       },
     );
   const view = render(
@@ -127,5 +131,27 @@ it("binds explicit speech confirmation to the outline, handles TTS failure and r
   });
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(speech).toHaveBeenCalledTimes(2));
+  view.unmount();
+});
+
+it("keeps the latest preview when a previous request finishes late", async () => {
+  let complete!: (value: string) => void;
+  const slow = new Promise<string>((resolve) => {
+    complete = resolve;
+  });
+  const { preview, speech, view } = mount(slow);
+  await screen.findByText("Finished verification");
+  fireEvent.click(screen.getByRole("button", { name: "45 sec" }));
+  await waitFor(() => expect(preview).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByRole("button", { name: "1 min" }));
+  await screen.findByText("Finished verification");
+  complete("Obsolete preview");
+  await slow;
+  await waitFor(() => expect(preview).toHaveBeenCalledTimes(3));
+  expect(screen.queryByText("Obsolete preview")).toBeNull();
+  expect(screen.getByRole("slider", { name: "Target length" })).toHaveValue(
+    "60",
+  );
+  expect(speech).not.toHaveBeenCalled();
   view.unmount();
 });

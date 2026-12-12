@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -217,22 +218,28 @@ func (s *Service) List(ctx context.Context, tenantID, ownerActorID string) (List
 		return ListResult{}, err
 	}
 	items := make([]Widget, 0, len(rows))
-	desktopCount := 0
+	var ids []string
 	for _, row := range rows {
 		w := widgetFromRow(row)
 		if b := w.Summary.Briefing; b != nil {
-			err := checkRooms(ctx, s.queries, tenantID, ownerActorID, w.SourceRoomID, *b)
-			if errors.Is(err, ErrSourceNotFound) {
-				continue
-			}
-			if err != nil {
-				return ListResult{}, err
-			}
+			ids = append(ids, w.SourceRoomID)
+			ids = append(ids, b.RoomIDs...)
 		}
+		items = append(items, w)
+	}
+	// Polling a wall costs at most one additional access query across all cards.
+	if len(ids) > 0 {
+		allowed, err := s.queries.ListBriefingRooms(ctx, store.ListBriefingRoomsParams{TenantID: tenantID, OwnerActorID: ownerActorID, RoomIds: ids})
+		if err != nil {
+			return ListResult{}, err
+		}
+		items = slices.DeleteFunc(items, func(w Widget) bool { return !w.canReadBriefing(allowed) })
+	}
+	desktopCount := 0
+	for _, w := range items {
 		if w.DesktopPinned {
 			desktopCount++
 		}
-		items = append(items, w)
 	}
 	return ListResult{
 		Items:              items,
@@ -298,7 +305,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 		}
 		if input.Summary != nil && input.Summary.Briefing != nil {
 			b := input.Summary.Briefing
-			if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, *b); err != nil {
+			if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, b); err != nil {
 				return err
 			}
 			htmlFragment = "<div></div>"
@@ -310,7 +317,7 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID string, inp
 			for _, row := range rows {
 				w := widgetFromRow(row)
 				if w.SourceMessageID == sourceMessageID && w.Summary.Briefing != nil {
-					if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, *w.Summary.Briefing); err != nil {
+					if err := checkRooms(ctx, q, tenantID, ownerActorID, sourceRoomID, w.Summary.Briefing); err != nil {
 						return err
 					}
 					created = w
@@ -423,11 +430,11 @@ func (s *Service) Update(ctx context.Context, tenantID, ownerActorID, widgetID s
 			return ErrConflict
 		}
 		if b := w.Summary.Briefing; b != nil {
-			if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, *b); err != nil {
+			if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, b); err != nil {
 				return err
 			}
 			if input.Summary != nil {
-				if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, *input.Summary.Briefing); err != nil {
+				if err := checkRooms(ctx, q, tenantID, ownerActorID, w.SourceRoomID, input.Summary.Briefing); err != nil {
 					return err
 				}
 			}
