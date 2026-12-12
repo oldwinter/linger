@@ -9,7 +9,7 @@ import {
   hasRoomDrafts,
   readRoomComposerDraft,
   readRoomComposerHistory,
-  roomsWithDrafts,
+  draftKeysByRoom,
   subscribeRoomComposerDrafts,
   writeRoomComposerDraft,
 } from "./room-drafts";
@@ -407,7 +407,9 @@ describe("roomsWithDrafts", () => {
     accountId = firstRoom.accountId,
     tenantId = firstRoom.tenantId,
   ) {
-    return roomsWithDrafts(draftStorageEntries(), accountId, tenantId);
+    return new Set(
+      draftKeysByRoom(draftStorageEntries(), accountId, tenantId).keys(),
+    );
   }
 
   it("names a Room whose composer holds text", () => {
@@ -459,7 +461,7 @@ describe("roomsWithDrafts", () => {
     writeRoomComposerDraft(firstRoom, textDraft("Unsent"));
 
     expect(
-      roomsWithDrafts(draftStorageEntries(), undefined, firstRoom.tenantId)
+      draftKeysByRoom(draftStorageEntries(), undefined, firstRoom.tenantId)
         .size,
     ).toBe(0);
   });
