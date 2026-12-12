@@ -549,6 +549,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	kvObs, hasKVObs := t.buildTurnKVCacheObservationLocked(message, fallbackModel, endpoints)
 	t.mu.Unlock()
 	if hasKVObs {
+		kvObs.attachToModelResponse(&response)
 		t.logTurnKVCache(kvObs)
 	}
 	if rest != "" && !failed {

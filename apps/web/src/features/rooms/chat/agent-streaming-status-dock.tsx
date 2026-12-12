@@ -78,6 +78,10 @@ import {
 } from "./background-tasks-indicator";
 import { CancelTaskButton } from "./cancel-task-button";
 import { ChatTimelineNotice } from "./chat-notice-bar";
+import {
+  DockQueueAndElapsedBadges,
+  StatusLineRoll,
+} from "./dock-elapsed-badges";
 import { liveRunCapsuleMessages } from "./live-run-capsule.messages";
 import type { MessageComposition } from "./message-composer";
 import { AgentRunResendButton, AgentRunStopButton } from "./room-run-controls";
@@ -1490,6 +1494,7 @@ function RoomExecutionDockBody({
           <ForegroundExecutionSection
             backgroundChip={backgroundChip}
             cancelRoomRun={cancelRoomRun}
+            clockNowOverride={backgroundTaskControls?.now}
             detailsOpen={detailsOpen}
             entries={entries}
             hasBackground={hasBackground}
@@ -1738,6 +1743,7 @@ function BackgroundOnlyExecutionRow({
 function ForegroundExecutionSection({
   backgroundChip,
   cancelRoomRun,
+  clockNowOverride,
   detailsOpen,
   entries,
   hasBackground,
@@ -1754,6 +1760,7 @@ function ForegroundExecutionSection({
     runId: string,
     requestId: string,
   ) => Promise<TeamHubRoomRunCancelResult>;
+  clockNowOverride?: number;
   detailsOpen: boolean;
   entries: readonly AgentStreamingDockEntry[];
   hasBackground: boolean;
@@ -1955,6 +1962,14 @@ function ForegroundExecutionSection({
           />
         </button>
         <div className="flex shrink-0 items-center gap-1">
+          <DockQueueAndElapsedBadges
+            clockNowOverride={clockNowOverride}
+            createdAt={shownLiveRun?.created_at}
+            line={shownEntry?.runtimeStatus?.line}
+            queued={shownLiveRun?.queued}
+            runId={shownLiveRun?.id}
+            runQueueAhead={shownLiveRun?.queue_ahead}
+          />
           {backgroundChip}
           {hasMultipleWorking ? (
             <span className="shrink-0" ref={menuWrapperRef}>
@@ -2340,50 +2355,6 @@ function StatusLineText({
       <span className="shrink-0 leading-4 text-app-subtle tabular-nums">
         · {t(m.elapsedMinutes, { minutes })}
       </span>
-    </span>
-  );
-}
-
-/** Rolls a new item up from below while the previous one leaves the top. */
-function StatusLineRoll({
-  className,
-  current,
-  itemKey,
-  live = false,
-  previous,
-  render,
-}: {
-  className: string;
-  current?: AgentStatusLineShown;
-  itemKey: (shown: AgentStatusLineShown) => string;
-  live?: boolean;
-  previous?: AgentStatusLineShown;
-  render: (shown: AgentStatusLineShown) => ReactNode;
-}) {
-  const currentKey = current ? itemKey(current) : undefined;
-  return (
-    <span
-      aria-live={live ? "polite" : undefined}
-      className={cn("grid grid-cols-1 overflow-hidden", className)}
-      role={live ? "status" : undefined}
-    >
-      {previous && itemKey(previous) !== currentKey ? (
-        <span
-          aria-hidden="true"
-          className="town-status-roll-out col-start-1 row-start-1 flex min-w-0 items-center"
-          key={`out:${itemKey(previous)}`}
-        >
-          {render(previous)}
-        </span>
-      ) : null}
-      {current ? (
-        <span
-          className="town-status-roll-in col-start-1 row-start-1 flex min-w-0 items-center"
-          key={`in:${currentKey}`}
-        >
-          {render(current)}
-        </span>
-      ) : null}
     </span>
   );
 }

@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import {
   agentAvatarAppearance,
   resolveAgentAvatarKey,
@@ -756,6 +757,38 @@ function StudioAgentDeskCard({
     (agent.state === "working" || agent.state === "look_around" || isOverdrive);
   const showMonitorSmoke = agent.state === "error" && agent.error_streak >= 3;
   const showConfetti = agent.state === "done" && !reducedMotion;
+  const showDeskContextArc =
+    (agent.state === "working" || agent.compacting) &&
+    agent.context_occupancy_pct != null &&
+    Number.isFinite(agent.context_occupancy_pct);
+  const deskOccupancyPct = showDeskContextArc
+    ? Math.max(0, Math.min(100, agent.context_occupancy_pct!))
+    : null;
+  const deskOccupancyStroke =
+    deskOccupancyPct == null
+      ? undefined
+      : deskOccupancyPct >= 85
+        ? "var(--telemetry-bad)"
+        : deskOccupancyPct >= 65
+          ? "var(--telemetry-warn)"
+          : "hsl(var(--town-muted-foreground) / 0.6)";
+  const deskArcRadius = 26;
+  const deskArcCircumference = 2 * Math.PI * deskArcRadius;
+  const deskArcDashOffset =
+    deskOccupancyPct != null
+      ? deskArcCircumference * (1 - deskOccupancyPct / 100)
+      : deskArcCircumference;
+  const deskArcLabel =
+    deskOccupancyPct != null
+      ? agent.context_window
+        ? t(m.deskContextOccupancyWithWindowAria, {
+            percent: String(Math.round(deskOccupancyPct)),
+            window: formatCompactTokens(agent.context_window),
+          })
+        : t(m.deskContextOccupancyAria, {
+            percent: String(Math.round(deskOccupancyPct)),
+          })
+      : undefined;
 
   const hoverTitle =
     agent.state === "idle"
@@ -822,6 +855,37 @@ function StudioAgentDeskCard({
             data-patrol={agent.state === "look_around" ? "true" : undefined}
           >
             <div className="relative size-12 shrink-0">
+              {deskOccupancyPct != null && deskOccupancyStroke ? (
+                <svg
+                  aria-label={deskArcLabel}
+                  className="pointer-events-none absolute -inset-1 size-14 -rotate-90 overflow-visible"
+                  data-occupancy-pct={String(Math.round(deskOccupancyPct))}
+                  data-testid={`studio-desk-context-arc-${agent.actor_id}`}
+                  role="img"
+                  viewBox="0 0 56 56"
+                >
+                  <title>{deskArcLabel}</title>
+                  <circle
+                    cx={28}
+                    cy={28}
+                    fill="none"
+                    r={deskArcRadius}
+                    stroke="var(--telemetry-track)"
+                    strokeWidth={2}
+                  />
+                  <circle
+                    cx={28}
+                    cy={28}
+                    fill="none"
+                    r={deskArcRadius}
+                    stroke={deskOccupancyStroke}
+                    strokeDasharray={deskArcCircumference}
+                    strokeDashoffset={deskArcDashOffset}
+                    strokeLinecap="round"
+                    strokeWidth={2}
+                  />
+                </svg>
+              ) : null}
               <AgentAvatarPortrait
                 animate={shouldAnimateAvatar}
                 avatarKey={avatarKey}
@@ -884,6 +948,15 @@ function StudioAgentDeskCard({
                 <span className="truncate text-sm font-semibold text-app-ink">
                   {agent.display_name}
                 </span>
+                {deskOccupancyPct != null && deskOccupancyPct >= 65 ? (
+                  <span
+                    className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums"
+                    data-testid={`studio-desk-context-pct-${agent.actor_id}`}
+                    style={{ color: deskOccupancyStroke }}
+                  >
+                    {Math.round(deskOccupancyPct)}%
+                  </span>
+                ) : null}
               </div>
               {agent.role ? (
                 <p className="truncate text-xs text-app-muted">{agent.role}</p>

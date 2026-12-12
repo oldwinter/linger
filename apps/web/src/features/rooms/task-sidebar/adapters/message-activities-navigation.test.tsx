@@ -13,7 +13,10 @@ const query = vi.hoisted(() => ({
   isFetching: false,
   refetch: vi.fn(),
 }));
-vi.mock("@tanstack/react-query", () => ({ useQuery: () => query }));
+vi.mock("@tanstack/react-query", () => ({
+  queryOptions: (options: unknown) => options,
+  useQuery: () => query,
+}));
 vi.mock("@/features/teamhub/teamhub-runtime", () => ({
   useTeamHubRuntime: () => ({ client: {} }),
 }));

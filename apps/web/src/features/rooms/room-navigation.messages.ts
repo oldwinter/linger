@@ -100,4 +100,8 @@ export const navigationMessages = defineMessages("navigation", {
     other: "{count} need you",
   },
   statusIdle: "Idle",
+  statusContextAria: "Active Room context {percent}% full. Click for breakdown",
+  statusQuotaHigh: "Quota {percent}%",
+  statusQuotaCooldown: "Quota cooldown",
+  statusQuotaAlertTooltip: "Antigravity {bucket} quota at {percent}%",
 });

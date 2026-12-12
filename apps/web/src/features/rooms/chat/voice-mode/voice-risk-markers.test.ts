@@ -85,6 +85,8 @@ const notActions: Record<string, string> = {
     "dismisses the Idea card (marked data-voice-risk='never'); it closes no dialog or panel",
   "/src/features/personal-pulse/moments-page.tsx: personalPulse.proofCollapse":
     "folds the inline proof detail in place; it closes nothing",
+  "/src/features/rooms/members/agent-runtime-context-card.tsx: agentInfo.airlockBlocked":
+    "static Privacy Airlock telemetry bar segment label, not a clickable block action",
 };
 
 type Need = "confirm" | "never" | "close";

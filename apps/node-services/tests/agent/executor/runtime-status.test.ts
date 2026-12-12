@@ -627,6 +627,144 @@ describe("TeamHub Runtime status publisher", () => {
       ]),
     ).rejects.toThrow("temporary failure");
   });
+
+  it("publishes usage.updated presentation events and strips them on legacy HTTP 400 fallback", async () => {
+    const fixture = createClientFixture();
+    const publisher = createRuntimeStatusPublisher({ client: fixture.client });
+    const session = await publisher.open(validOpenInput());
+
+    await session.publish([
+      {
+        type: "usage.updated",
+        model: "localmodels-lib-omlx-qwen/qwen3-32b",
+        granularity: "delta",
+        startedAtUnixMs: 1_000,
+        firstItemAtUnixMs: 1_240,
+        respondedAtUnixMs: 2_500,
+        lastUsage: {
+          input: 400,
+          cacheRead: 1600,
+          cacheWrite: 0,
+          output: 120,
+        },
+        cumulativeUsage: {
+          input: 400,
+          cacheRead: 1600,
+          cacheWrite: 0,
+          output: 120,
+        },
+        requestCount: 1,
+        toolCount: 2,
+        toolErrorCount: 1,
+        toolTotalMs: 540,
+        kvHitRatio: 0.8,
+        cumulativeKvHitRatio: 0.8,
+        kvDegradedReason: "prefix_eviction",
+        final: true,
+        steps: [
+          {
+            sequence: 1,
+            model: "localmodels-lib-omlx-qwen/qwen3-32b",
+            granularity: "delta",
+            startedAtUnixMs: 1_000,
+            firstItemAtUnixMs: 1_240,
+            respondedAtUnixMs: 2_500,
+            usage: {
+              input: 400,
+              cacheRead: 1600,
+              cacheWrite: 0,
+              output: 120,
+            },
+            kvHitRatio: 0.8,
+            cumulativeKvHitRatio: 0.8,
+            kvDegradedReason: "prefix_eviction",
+          },
+        ],
+      },
+    ]);
+
+    expect(fixture.offers.at(-1)?.event).toEqual({
+      type: "usage.updated",
+      model: "localmodels-lib-omlx-qwen/qwen3-32b",
+      granularity: "delta",
+      started_at_unix_ms: 1_000,
+      first_item_at_unix_ms: 1_240,
+      responded_at_unix_ms: 2_500,
+      last_usage: {
+        input: 400,
+        cache_read: 1600,
+        cache_write: 0,
+        output: 120,
+      },
+      cumulative_usage: {
+        input: 400,
+        cache_read: 1600,
+        cache_write: 0,
+        output: 120,
+      },
+      request_count: 1,
+      tool_count: 2,
+      tool_error_count: 1,
+      tool_total_ms: 540,
+      kv_hit_ratio: 0.8,
+      cumulative_kv_hit_ratio: 0.8,
+      kv_degraded_reason: "prefix_eviction",
+      final: true,
+      steps: [
+        {
+          sequence: 1,
+          model: "localmodels-lib-omlx-qwen/qwen3-32b",
+          granularity: "delta",
+          started_at_unix_ms: 1_000,
+          first_item_at_unix_ms: 1_240,
+          responded_at_unix_ms: 2_500,
+          usage: {
+            input: 400,
+            cache_read: 1600,
+            cache_write: 0,
+            output: 120,
+          },
+          kv_hit_ratio: 0.8,
+          cumulative_kv_hit_ratio: 0.8,
+          kv_degraded_reason: "prefix_eviction",
+        },
+      ],
+    });
+
+    // Legacy TeamHub rejecting usage.updated with HTTP 400 falls back cleanly
+    // while keeping sibling events in the batch.
+    const legacyFixture = createClientFixture((offered) => {
+      if (offered.event.type === "usage.updated") {
+        throw Object.assign(new Error("unknown event type"), { status: 400 });
+      }
+    });
+    const legacyPublisher = createRuntimeStatusPublisher({
+      client: legacyFixture.client,
+    });
+    const legacySession = await legacyPublisher.open(validOpenInput());
+    await expect(
+      legacySession.publish([
+        { type: "status.changed", status: "thinking" },
+        {
+          type: "usage.updated",
+          lastUsage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 5 },
+          cumulativeUsage: {
+            input: 10,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: 5,
+          },
+          requestCount: 1,
+          toolCount: 0,
+          toolErrorCount: 0,
+          toolTotalMs: 0,
+        },
+      ]),
+    ).resolves.toBeUndefined();
+    expect(
+      legacyFixture.batches.at(-1)?.events.map((e) => e.event.type),
+    ).toEqual(["status.changed"]);
+  });
 });
 
 type OpenStatusRequest = RuntimeStateSchemas["OpenAgentRuntimeStatusRequest"];

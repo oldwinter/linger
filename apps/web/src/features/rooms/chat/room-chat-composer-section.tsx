@@ -39,6 +39,7 @@ import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
+import { latestRuntimeUsageEvent } from "../runtime-status/runtime-presentation-events";
 import { btwCabinShortcutLabel } from "../side-chat/btw-side-cabin-shortcut";
 import { btwSideCabinMessages } from "../side-chat/btw-side-cabin.messages";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
@@ -215,6 +216,25 @@ export function RoomChatComposerSection({
     [busyAgentIdsKey],
   );
   const agentWorking = busyAgentIds.length > 0;
+  const targetContextAgentId = directAgentRegistration?.actor.id;
+  const liveContextUsage = useMemo(() => {
+    const eventsByRunStatus = dock.runtimePresentationEventsByRunStatusId;
+    if (!eventsByRunStatus) return undefined;
+    const candidates = agentStreaming.runStatuses.filter((runStatus) =>
+      targetContextAgentId
+        ? runStatus.agent.id === targetContextAgentId
+        : isRunWorking(runStatus),
+    );
+    const activeCandidate =
+      candidates.find((runStatus) => isRunWorking(runStatus)) ??
+      candidates.at(-1);
+    if (!activeCandidate) return undefined;
+    return latestRuntimeUsageEvent(eventsByRunStatus[activeCandidate.id]);
+  }, [
+    agentStreaming.runStatuses,
+    dock.runtimePresentationEventsByRunStatusId,
+    targetContextAgentId,
+  ]);
   const activeSteerableAgentId = activeSteerableRun?.agent.id ?? null;
   const activeSteerableAgentName =
     activeSteerableRun?.agent.display_name ?? null;
@@ -884,6 +904,7 @@ export function RoomChatComposerSection({
                     directAgentRegistration?.runtime?.placement?.computer_id
                   }
                   enabled={!room.archived_at && !room.channel}
+                  liveUsage={liveContextUsage}
                   roomId={roomId}
                   tenantId={tenantId}
                 />

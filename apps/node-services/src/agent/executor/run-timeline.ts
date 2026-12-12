@@ -1,0 +1,465 @@
+import type { AgentLogger } from "../observability/agent-log.js";
+import type { RunEvent } from "./provider.js";
+import type {
+  RuntimeTurnMetricsGranularity,
+  RuntimeTurnMetricsStep,
+  RuntimeUsageTokenCounts,
+  RuntimeUsageUpdatedEvent,
+} from "./runtime-status.js";
+
+/** The Run's own agent in `agent.model_request`; a sub-agent logs its id. */
+const MAIN_AGENT = "main";
+const MAX_TURN_METRICS_STEPS = 32;
+export const DEFAULT_MID_TURN_USAGE_THROTTLE_MS = 2_000;
+
+function nonNegativeInt(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.trunc(value);
+}
+
+function clampUnitRatio(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  if (value <= 0) return 0;
+  if (value >= 1) return 1;
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+function parseKVCacheDegradedActivity(
+  event: Extract<RunEvent, { type: "activity.started" }>,
+): {
+  kvHitRatio?: number;
+  cumulativeKvHitRatio?: number;
+  kvDegradedReason?: string;
+} | null {
+  if (event.kind !== "recovery" || event.title !== "kv_cache_degraded") {
+    return null;
+  }
+  const block = event.content?.find((item) => item.format === "json");
+  if (!block) return null;
+  try {
+    const parsed = JSON.parse(block.content) as Record<string, unknown>;
+    const reason =
+      typeof parsed.kv_degraded_reason === "string" &&
+      parsed.kv_degraded_reason.trim().length > 0
+        ? parsed.kv_degraded_reason.trim().slice(0, 64)
+        : undefined;
+    const kvHitRatio = clampUnitRatio(parsed.kv_hit_ratio);
+    const cumulativeKvHitRatio = clampUnitRatio(parsed.cumulative_kv_hit_ratio);
+    if (
+      reason === undefined &&
+      kvHitRatio === undefined &&
+      cumulativeKvHitRatio === undefined
+    ) {
+      return null;
+    }
+    return {
+      ...(kvHitRatio === undefined ? {} : { kvHitRatio }),
+      ...(cumulativeKvHitRatio === undefined ? {} : { cumulativeKvHitRatio }),
+      ...(reason === undefined ? {} : { kvDegradedReason: reason }),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Logs each model request and tool call of one Run attempt under its run_id,
+ * aggregates compact numeric turn metrics for phase waterfalls, and produces
+ * throttled mid-turn and final `usage.updated` presentation snapshots.
+ */
+export class RunTimeline {
+  readonly #logger: AgentLogger;
+  readonly #runId: string;
+  readonly #attempt: number;
+  readonly #midTurnThrottleMs: number;
+  readonly #sequences = new Map<string, number>();
+  readonly #calledAt = new Map<string, number | undefined>();
+  #firstStartedAtUnixMs: number | undefined;
+  #firstItemAtUnixMs: number | undefined;
+  #lastRespondedAtUnixMs: number | undefined;
+  #lastGranularity: RuntimeTurnMetricsGranularity | undefined;
+  #lastModel: string | undefined;
+  #lastUsage: RuntimeUsageTokenCounts | undefined;
+  #cumulativeInput = 0;
+  #cumulativeCacheRead = 0;
+  #cumulativeCacheWrite = 0;
+  #cumulativeOutput = 0;
+  #cumulativeReasoning = 0;
+  #hasReasoning = false;
+  #requestCount = 0;
+  #toolCount = 0;
+  #toolErrorCount = 0;
+  #toolTotalMs = 0;
+  #kvHitRatio: number | undefined;
+  #cumulativeKvHitRatio: number | undefined;
+  #kvDegradedReason: string | undefined;
+  readonly #steps: RuntimeTurnMetricsStep[] = [];
+  #lastEmittedRequestCount = 0;
+  #lastEmittedToolCount = 0;
+  #lastEmittedAtMs = 0;
+  #lastEmittedKvDegradedReason: string | undefined;
+  #finalEmitted = false;
+
+  constructor(
+    logger: AgentLogger,
+    runId: string,
+    attempt: number,
+    options?: { readonly midTurnThrottleMs?: number },
+  ) {
+    this.#logger = logger;
+    this.#runId = runId;
+    this.#attempt = attempt;
+    this.#midTurnThrottleMs =
+      options?.midTurnThrottleMs ?? DEFAULT_MID_TURN_USAGE_THROTTLE_MS;
+  }
+
+  observe(event: RunEvent): void {
+    switch (event.type) {
+      case "model.responded": {
+        const agent = event.agent?.id ?? MAIN_AGENT;
+        const sequence = (this.#sequences.get(agent) ?? 0) + 1;
+        this.#sequences.set(agent, sequence);
+        const input = nonNegativeInt(event.usage.input);
+        const cacheRead = nonNegativeInt(event.usage.cacheRead);
+        const cacheWrite = nonNegativeInt(event.usage.cacheWrite);
+        const output = nonNegativeInt(event.usage.output);
+        const reasoning =
+          event.usage.reasoning === undefined
+            ? undefined
+            : nonNegativeInt(event.usage.reasoning);
+        const promptTokens = input + cacheRead + cacheWrite;
+
+        this.#requestCount += 1;
+        this.#cumulativeInput += input;
+        this.#cumulativeCacheRead += cacheRead;
+        this.#cumulativeCacheWrite += cacheWrite;
+        this.#cumulativeOutput += output;
+        if (reasoning !== undefined) {
+          this.#hasReasoning = true;
+          this.#cumulativeReasoning += reasoning;
+        }
+        const cumPromptTokens =
+          this.#cumulativeInput +
+          this.#cumulativeCacheRead +
+          this.#cumulativeCacheWrite;
+        const derivedKvHitRatio =
+          clampUnitRatio(event.kvHitRatio) ??
+          (promptTokens > 0
+            ? clampUnitRatio(cacheRead / promptTokens)
+            : undefined);
+        const derivedCumKvHitRatio =
+          clampUnitRatio(event.cumulativeKvHitRatio) ??
+          (cumPromptTokens > 0
+            ? clampUnitRatio(this.#cumulativeCacheRead / cumPromptTokens)
+            : undefined);
+        const degradedReason =
+          typeof event.kvDegradedReason === "string" &&
+          event.kvDegradedReason.trim().length > 0
+            ? event.kvDegradedReason.trim().slice(0, 64)
+            : undefined;
+
+        const usageRecord: RuntimeUsageTokenCounts = {
+          input,
+          cacheRead,
+          cacheWrite,
+          output,
+          ...(reasoning === undefined ? {} : { reasoning }),
+        };
+        const startedAt = nonNegativeInt(event.startedAtUnixMs);
+        const respondedAt = Math.max(
+          startedAt,
+          nonNegativeInt(event.respondedAtUnixMs),
+        );
+        const firstItemAt =
+          event.firstItemAtUnixMs === undefined
+            ? undefined
+            : Math.min(
+                respondedAt,
+                Math.max(startedAt, nonNegativeInt(event.firstItemAtUnixMs)),
+              );
+        const trimmedModel = event.model?.trim().slice(0, 200) || undefined;
+
+        if (agent === MAIN_AGENT || this.#lastUsage === undefined) {
+          this.#lastUsage = usageRecord;
+          this.#lastGranularity = event.granularity;
+          if (trimmedModel) this.#lastModel = trimmedModel;
+          if (
+            this.#firstStartedAtUnixMs === undefined ||
+            startedAt < this.#firstStartedAtUnixMs
+          ) {
+            this.#firstStartedAtUnixMs = startedAt;
+          }
+          if (
+            firstItemAt !== undefined &&
+            (this.#firstItemAtUnixMs === undefined ||
+              firstItemAt < this.#firstItemAtUnixMs)
+          ) {
+            this.#firstItemAtUnixMs = firstItemAt;
+          }
+          if (
+            this.#lastRespondedAtUnixMs === undefined ||
+            respondedAt > this.#lastRespondedAtUnixMs
+          ) {
+            this.#lastRespondedAtUnixMs = respondedAt;
+          }
+          if (derivedKvHitRatio !== undefined) {
+            this.#kvHitRatio = derivedKvHitRatio;
+          }
+          if (derivedCumKvHitRatio !== undefined) {
+            this.#cumulativeKvHitRatio = derivedCumKvHitRatio;
+          }
+          if (degradedReason !== undefined) {
+            this.#kvDegradedReason = degradedReason;
+          }
+        }
+
+        const step: RuntimeTurnMetricsStep = {
+          sequence: this.#requestCount,
+          ...(trimmedModel === undefined ? {} : { model: trimmedModel }),
+          granularity: event.granularity,
+          startedAtUnixMs: startedAt,
+          ...(firstItemAt === undefined
+            ? {}
+            : { firstItemAtUnixMs: firstItemAt }),
+          respondedAtUnixMs: respondedAt,
+          usage: usageRecord,
+          ...(derivedKvHitRatio === undefined
+            ? {}
+            : { kvHitRatio: derivedKvHitRatio }),
+          ...(derivedCumKvHitRatio === undefined
+            ? {}
+            : { cumulativeKvHitRatio: derivedCumKvHitRatio }),
+          ...(degradedReason === undefined
+            ? {}
+            : { kvDegradedReason: degradedReason }),
+        };
+        if (this.#steps.length >= MAX_TURN_METRICS_STEPS) {
+          this.#steps.shift();
+        }
+        this.#steps.push(step);
+
+        this.#logger.log("info", "agent.model_request", {
+          run_id: this.#runId,
+          execution_attempt_count: this.#attempt,
+          agent,
+          ...(event.agent?.parentCallId === undefined
+            ? {}
+            : { parent_call_id: event.agent.parentCallId }),
+          sequence,
+          ...(event.model === undefined ? {} : { model: event.model }),
+          ...(event.messageId === undefined
+            ? {}
+            : { message_id: event.messageId }),
+          granularity: event.granularity,
+          started_at_unix_ms: event.startedAtUnixMs,
+          ...(event.firstItemAtUnixMs === undefined
+            ? {}
+            : {
+                first_item_at_unix_ms: event.firstItemAtUnixMs,
+                first_item_ms: event.firstItemAtUnixMs - event.startedAtUnixMs,
+              }),
+          responded_at_unix_ms: event.respondedAtUnixMs,
+          duration_ms: event.respondedAtUnixMs - event.startedAtUnixMs,
+          // The logger redacts any field named like a token, so the counts
+          // are named after their usage bucket.
+          usage_input: event.usage.input,
+          usage_cache_read: event.usage.cacheRead,
+          usage_cache_write: event.usage.cacheWrite,
+          usage_output: event.usage.output,
+          ...(event.usage.reasoning === undefined
+            ? {}
+            : { usage_reasoning: event.usage.reasoning }),
+          ...(event.kvHitRatio === undefined
+            ? {}
+            : { kv_hit_ratio: clampUnitRatio(event.kvHitRatio) }),
+          ...(event.cumulativeKvHitRatio === undefined
+            ? {}
+            : {
+                cumulative_kv_hit_ratio: clampUnitRatio(
+                  event.cumulativeKvHitRatio,
+                ),
+              }),
+          ...(degradedReason === undefined
+            ? {}
+            : { kv_degraded_reason: degradedReason }),
+        });
+        return;
+      }
+      case "activity.started": {
+        const kv = parseKVCacheDegradedActivity(event);
+        if (!kv) return;
+        if (kv.kvHitRatio !== undefined) this.#kvHitRatio = kv.kvHitRatio;
+        if (kv.cumulativeKvHitRatio !== undefined) {
+          this.#cumulativeKvHitRatio = kv.cumulativeKvHitRatio;
+        }
+        if (kv.kvDegradedReason !== undefined) {
+          this.#kvDegradedReason = kv.kvDegradedReason;
+        }
+        const latestStep = this.#steps[this.#steps.length - 1];
+        if (latestStep) {
+          this.#steps[this.#steps.length - 1] = {
+            ...latestStep,
+            ...(kv.kvHitRatio === undefined
+              ? {}
+              : { kvHitRatio: kv.kvHitRatio }),
+            ...(kv.cumulativeKvHitRatio === undefined
+              ? {}
+              : { cumulativeKvHitRatio: kv.cumulativeKvHitRatio }),
+            ...(kv.kvDegradedReason === undefined
+              ? {}
+              : { kvDegradedReason: kv.kvDegradedReason }),
+          };
+        }
+        return;
+      }
+      case "tool.called":
+        this.#calledAt.set(event.callId, event.observedAtUnixMs);
+        return;
+      case "tool.returned": {
+        const calledAt = this.#calledAt.get(event.callId);
+        this.#calledAt.delete(event.callId);
+        const durationMs =
+          calledAt !== undefined && event.observedAtUnixMs !== undefined
+            ? Math.max(0, Math.trunc(event.observedAtUnixMs - calledAt))
+            : undefined;
+        this.#toolCount += 1;
+        if (event.isError) this.#toolErrorCount += 1;
+        if (durationMs !== undefined) this.#toolTotalMs += durationMs;
+        this.#logger.log("info", "agent.tool_call", {
+          run_id: this.#runId,
+          execution_attempt_count: this.#attempt,
+          call_id: event.callId,
+          tool_name: event.toolName,
+          is_error: event.isError,
+          ...(calledAt === undefined ? {} : { called_at_unix_ms: calledAt }),
+          ...(event.observedAtUnixMs === undefined
+            ? {}
+            : { returned_at_unix_ms: event.observedAtUnixMs }),
+          ...(calledAt === undefined || event.observedAtUnixMs === undefined
+            ? {}
+            : { duration_ms: event.observedAtUnixMs - calledAt }),
+        });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /**
+   * Returns a throttled mid-turn `usage.updated` snapshot when new LLM or KV
+   * telemetry is ready to surface live in the composer ring.
+   */
+  takeMidTurnUsageUpdate(
+    nowMs: number = Date.now(),
+  ): RuntimeUsageUpdatedEvent | undefined {
+    if (this.#requestCount === 0 || !this.#lastUsage) return undefined;
+    const isFirstEmit = this.#lastEmittedRequestCount === 0;
+    const kvDegradedChanged =
+      this.#kvDegradedReason !== undefined &&
+      this.#kvDegradedReason !== this.#lastEmittedKvDegradedReason;
+    const hasProgress =
+      this.#requestCount > this.#lastEmittedRequestCount ||
+      this.#toolCount > this.#lastEmittedToolCount;
+    const throttleElapsed =
+      nowMs - this.#lastEmittedAtMs >= this.#midTurnThrottleMs;
+    if (
+      !isFirstEmit &&
+      !kvDegradedChanged &&
+      (!hasProgress || !throttleElapsed)
+    ) {
+      return undefined;
+    }
+    this.#lastEmittedRequestCount = this.#requestCount;
+    this.#lastEmittedToolCount = this.#toolCount;
+    this.#lastEmittedAtMs = nowMs;
+    this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    return this.#snapshotUsageEvent(false);
+  }
+
+  /**
+   * Returns the final bounded turn metrics summary once at run end so Activity
+   * and Waterfall drawers can render exact phase breakdowns.
+   */
+  takeFinalUsageUpdate(): RuntimeUsageUpdatedEvent | undefined {
+    if (
+      this.#finalEmitted ||
+      (this.#requestCount === 0 && this.#toolCount === 0)
+    ) {
+      return undefined;
+    }
+    this.#finalEmitted = true;
+    this.#lastEmittedRequestCount = this.#requestCount;
+    this.#lastEmittedToolCount = this.#toolCount;
+    this.#lastEmittedKvDegradedReason = this.#kvDegradedReason;
+    return this.#snapshotUsageEvent(true);
+  }
+
+  #snapshotUsageEvent(final: boolean): RuntimeUsageUpdatedEvent {
+    const zeroUsage: RuntimeUsageTokenCounts = {
+      input: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+    };
+    const cumulativeUsage: RuntimeUsageTokenCounts = {
+      input: this.#cumulativeInput,
+      cacheRead: this.#cumulativeCacheRead,
+      cacheWrite: this.#cumulativeCacheWrite,
+      output: this.#cumulativeOutput,
+      ...(this.#hasReasoning ? { reasoning: this.#cumulativeReasoning } : {}),
+    };
+    return {
+      type: "usage.updated",
+      ...(this.#lastModel === undefined ? {} : { model: this.#lastModel }),
+      ...(this.#lastGranularity === undefined
+        ? {}
+        : { granularity: this.#lastGranularity }),
+      ...(this.#firstStartedAtUnixMs === undefined
+        ? {}
+        : { startedAtUnixMs: this.#firstStartedAtUnixMs }),
+      ...(this.#firstItemAtUnixMs === undefined
+        ? {}
+        : { firstItemAtUnixMs: this.#firstItemAtUnixMs }),
+      ...(this.#lastRespondedAtUnixMs === undefined
+        ? {}
+        : { respondedAtUnixMs: this.#lastRespondedAtUnixMs }),
+      lastUsage: this.#lastUsage ? { ...this.#lastUsage } : zeroUsage,
+      cumulativeUsage,
+      requestCount: this.#requestCount,
+      toolCount: this.#toolCount,
+      toolErrorCount: this.#toolErrorCount,
+      toolTotalMs: this.#toolTotalMs,
+      ...(this.#kvHitRatio === undefined
+        ? {}
+        : { kvHitRatio: this.#kvHitRatio }),
+      ...(this.#cumulativeKvHitRatio === undefined
+        ? {}
+        : { cumulativeKvHitRatio: this.#cumulativeKvHitRatio }),
+      ...(this.#kvDegradedReason === undefined
+        ? {}
+        : { kvDegradedReason: this.#kvDegradedReason }),
+      ...(final ? { final: true } : {}),
+      ...(this.#steps.length > 0
+        ? {
+            steps: this.#steps.map((step) => ({
+              ...step,
+              usage: { ...step.usage },
+            })),
+          }
+        : {}),
+    };
+  }
+}
+
+export function shouldCheckMidTurnUsage(event: RunEvent): boolean {
+  return (
+    event.type === "model.responded" ||
+    event.type === "tool.returned" ||
+    (event.type === "activity.started" &&
+      event.kind === "recovery" &&
+      event.title === "kv_cache_degraded")
+  );
+}

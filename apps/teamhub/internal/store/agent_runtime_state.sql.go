@@ -3030,6 +3030,43 @@ func (q *Queries) ListAgentRuntimeSteeringInputs(ctx context.Context, contextKey
 	return items, nil
 }
 
+const listLatestAgentRuntimeUsageUpdatedByRunIDs = `-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs :many
+SELECT DISTINCT ON (event.local_run_id)
+       event.local_run_id,
+       event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = ANY($1::text[])
+  AND event.event_type = 'usage.updated'
+ORDER BY event.local_run_id, event.event_ordinal DESC
+`
+
+type ListLatestAgentRuntimeUsageUpdatedByRunIDsRow struct {
+	LocalRunID string `json:"local_run_id"`
+	Payload    []byte `json:"payload"`
+}
+
+// Latest usage.updated presentation event payload per Run ID so context
+// telemetry surfaces can recover persisted Pi KV diagnostics across reloads.
+func (q *Queries) ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx context.Context, runIds []string) ([]ListLatestAgentRuntimeUsageUpdatedByRunIDsRow, error) {
+	rows, err := q.db.Query(ctx, listLatestAgentRuntimeUsageUpdatedByRunIDs, runIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLatestAgentRuntimeUsageUpdatedByRunIDsRow{}
+	for rows.Next() {
+		var i ListLatestAgentRuntimeUsageUpdatedByRunIDsRow
+		if err := rows.Scan(&i.LocalRunID, &i.Payload); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLocalModelUsersOnComputer = `-- name: ListLocalModelUsersOnComputer :many
 SELECT registration.agent_management_id::text AS agent_id,
        agent.display_name,registration.runtime_model
@@ -3915,6 +3952,127 @@ func (q *Queries) ListTaskContextMetadata(ctx context.Context, taskIds []string)
 			&i.ParticipantAgentManagementID,
 			&i.CoordinatorAgentManagementID,
 			&i.SameSponsor,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantUsageRunsForAccount = `-- name: ListTenantUsageRunsForAccount :many
+SELECT run.run_id,
+       context.agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status,
+       run.usage,
+       run.terminal,
+       run.created_at,
+       run.started_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN actors agent_actor
+  ON agent_actor.id = context.agent_actor_id
+ AND agent_actor.tenant_id = context.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = $2::text
+  AND run.created_at >= $3::timestamptz
+  AND ($4::text = '' OR context.agent_actor_id = $4::text)
+  AND (
+      $5::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = $5::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY run.created_at DESC, run.run_id DESC
+LIMIT 5000
+`
+
+type ListTenantUsageRunsForAccountParams struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RoomID       string             `json:"room_id"`
+}
+
+type ListTenantUsageRunsForAccountRow struct {
+	RunID            string             `json:"run_id"`
+	AgentActorID     string             `json:"agent_actor_id"`
+	AgentDisplayName string             `json:"agent_display_name"`
+	EffectiveRoomID  string             `json:"effective_room_id"`
+	RuntimeType      string             `json:"runtime_type"`
+	RuntimeModel     string             `json:"runtime_model"`
+	Status           string             `json:"status"`
+	Usage            []byte             `json:"usage"`
+	Terminal         []byte             `json:"terminal"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Tenant-scoped Agent Local Runs visible to the signed-in Account within a
+// lookback window, optionally filtered by Agent actor ID and/or Room ID.
+func (q *Queries) ListTenantUsageRunsForAccount(ctx context.Context, arg ListTenantUsageRunsForAccountParams) ([]ListTenantUsageRunsForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageRunsForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.Since,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageRunsForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageRunsForAccountRow
+		if err := rows.Scan(
+			&i.RunID,
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.EffectiveRoomID,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.Status,
+			&i.Usage,
+			&i.Terminal,
+			&i.CreatedAt,
+			&i.StartedAt,
+			&i.FinishedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

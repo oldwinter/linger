@@ -3224,6 +3224,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Settings UI for updating per-workload system and background model routing.
+  - method: GET
+    path: /v0/tenants/{tenantId}/usage-summary
+    operation_id: getTenantUsageSummary
+    domain: untagged
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Usage and Context analytics dashboard and agent profile runtime card.
   - method: POST
     path: /v0/tenants/{tenantId}/voice-companion/barge-in
     operation_id: submitVoiceCompanionBargeIn

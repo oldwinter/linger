@@ -1,4 +1,14 @@
 import type { AgentAvatarMotion } from "@/features/rooms/members/agent-avatar";
+import {
+  buildTimelapseMetricItems,
+  type TimelapseMetricFormatters,
+  type TimelapseMetricItem,
+} from "./timelapse-metrics";
+export {
+  buildTimelapseMetricItems,
+  type TimelapseMetricFormatters,
+  type TimelapseMetricItem,
+};
 
 import {
   computeAvatarMotionTransform,
@@ -21,7 +31,6 @@ import type {
   LiveStudioTimelapseEvent,
   LiveStudioTimelapseEventKind,
   LiveStudioTimelapseResponse,
-  LiveStudioTimelapseSummary,
   TimelapseAspectRatio,
 } from "./types";
 
@@ -43,16 +52,6 @@ export const TIMELAPSE_EXPORT_DIMENSIONS: Record<
   "9:16": { height: 480, width: 270 },
 };
 
-export interface TimelapseMetricItem {
-  readonly id:
-    | "completed_work_items"
-    | "merged_prs"
-    | "look_around_sweeps"
-    | "local_savings_usd"
-    | "quota_waits";
-  readonly text: string;
-}
-
 export interface TimelapseCanvasLabels {
   readonly activeWindow: string;
   readonly brandMark: string;
@@ -64,14 +63,6 @@ export interface TimelapseCanvasLabels {
   readonly metrics: readonly TimelapseMetricItem[];
 }
 
-export interface TimelapseMetricFormatters {
-  readonly completedItems: (count: number) => string;
-  readonly localSavings: (amount: string) => string;
-  readonly lookAroundSweeps: (count: number) => string;
-  readonly mergedPrs: (count: number) => string;
-  readonly quotaWaits: (count: number) => string;
-}
-
 /**
  * Privacy redaction invariant: while `redact` is true, always return the
  * privacy-safe `redacted_label` and never leak `event.label`.
@@ -81,53 +72,6 @@ export function getTimelapseEventDisplayText(
   redact: boolean,
 ): string {
   return redact ? event.redacted_label : event.label;
-}
-
-/**
- * Zero-value metric hiding invariant: omit every zero or non-positive metric,
- * and strictly never format `$0.00` for `local_savings_usd`.
- */
-export function buildTimelapseMetricItems(
-  summary: Partial<LiveStudioTimelapseSummary> | null | undefined,
-  formatters: TimelapseMetricFormatters,
-): TimelapseMetricItem[] {
-  const items: TimelapseMetricItem[] = [];
-  if (!summary) return items;
-  if ((summary.completed_work_items ?? 0) > 0) {
-    items.push({
-      id: "completed_work_items",
-      text: formatters.completedItems(summary.completed_work_items!),
-    });
-  }
-  if ((summary.merged_prs ?? 0) > 0) {
-    items.push({
-      id: "merged_prs",
-      text: formatters.mergedPrs(summary.merged_prs!),
-    });
-  }
-  if ((summary.look_around_sweeps ?? 0) > 0) {
-    items.push({
-      id: "look_around_sweeps",
-      text: formatters.lookAroundSweeps(summary.look_around_sweeps!),
-    });
-  }
-  if (
-    typeof summary.local_savings_usd === "number" &&
-    Number.isFinite(summary.local_savings_usd) &&
-    summary.local_savings_usd > 0
-  ) {
-    items.push({
-      id: "local_savings_usd",
-      text: formatters.localSavings(summary.local_savings_usd.toFixed(2)),
-    });
-  }
-  if ((summary.quota_waits ?? 0) > 0) {
-    items.push({
-      id: "quota_waits",
-      text: formatters.quotaWaits(summary.quota_waits!),
-    });
-  }
-  return items;
 }
 
 export interface SampleTimelapseCopy {
@@ -290,6 +234,7 @@ export function createSampleTimelapseData(
       look_around_sweeps: 3,
       merged_prs: 2,
       quota_waits: 1,
+      tokens_processed: 428_500,
     },
     window_end: "2026-12-06T06:30:00Z",
     window_start: "2026-12-05T23:00:00Z",

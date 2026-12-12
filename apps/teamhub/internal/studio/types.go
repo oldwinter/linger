@@ -64,6 +64,8 @@ type AgentProfile struct {
 	AgentType         string
 	ComputerID        string
 	LocalRuntimeType  string
+	RuntimeModel      string
+	ContextWindow     int64
 	UpdatedAt         time.Time
 }
 
@@ -80,20 +82,22 @@ type NeedsYouSignal struct {
 
 // RunSignal captures a recent or active local execution run for one Agent.
 type RunSignal struct {
-	RunID            string
-	AgentActorID     string
-	RoomID           string
-	WorkItemID       string
-	Status           string // queued, running, succeeded, failed, canceled
-	Replied          bool
-	VisibilityTitle  string
-	ErrorMessage     string
-	QuotaRateLimited bool
-	CompactionCount  int64
-	StartedAt        *time.Time
-	FinishedAt       *time.Time
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	RunID                 string
+	AgentActorID          string
+	RoomID                string
+	WorkItemID            string
+	Status                string // queued, running, succeeded, failed, canceled
+	Replied               bool
+	VisibilityTitle       string
+	ErrorMessage          string
+	QuotaRateLimited      bool
+	CompactionCount       int64
+	TotalTokens           int64
+	LastContextUsedTokens int64
+	StartedAt             *time.Time
+	FinishedAt            *time.Time
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
 }
 
 // CompactionSignal records an execution context compaction signal for an Agent.

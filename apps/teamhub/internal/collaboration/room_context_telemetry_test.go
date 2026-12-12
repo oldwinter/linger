@@ -17,11 +17,14 @@ import (
 
 type roomContextTelemetryFakeDB struct {
 	store.DBTX
-	rooms          map[string]store.Room
-	baseRowsByRoom map[string][][]any
-	usageRows      [][]any
-	queryCount     int
-	queriedKeys    []string
+	rooms           map[string]store.Room
+	baseRowsByRoom  map[string][][]any
+	usageRows       [][]any
+	kvEventRows     [][]any
+	tenantUsageRows [][]any
+	lastUsageArgs   []any
+	queryCount      int
+	queriedKeys     []string
 }
 
 type structFieldRow struct {
@@ -66,6 +69,11 @@ func (db *roomContextTelemetryFakeDB) Query(_ context.Context, sql string, args 
 		keys, _ := args[0].([]string)
 		db.queriedKeys = append([]string(nil), keys...)
 		return &threadBatchRows{values: db.usageRows}, nil
+	case strings.Contains(sql, "-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs "):
+		return &threadBatchRows{values: db.kvEventRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageRunsForAccount "):
+		db.lastUsageArgs = append([]any(nil), args...)
+		return &threadBatchRows{values: db.tenantUsageRows}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query SQL: %s", sql)
 	}
@@ -198,8 +206,8 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 		if got.RoomId != "room_parent" {
 			t.Fatalf("RoomId = %q, want room_parent", got.RoomId)
 		}
-		if db.queryCount-before != 3 {
-			t.Fatalf("expected 3 queries (auth + base + batched usages), ran %d", db.queryCount-before)
+		if db.queryCount-before != 4 {
+			t.Fatalf("expected 4 queries (auth + base + batched usages + latest usage.updated KV events), ran %d", db.queryCount-before)
 		}
 		if len(got.Items) != 2 {
 			t.Fatalf("len(Items) = %d, want 2", len(got.Items))
@@ -231,4 +239,44 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 			t.Fatalf("unexpected local Pi side chat telemetry: %+v", item)
 		}
 	})
+}
+
+func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	db := &roomContextTelemetryFakeDB{
+		tenantUsageRows: [][]any{
+			{
+				"run_t1_1",
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"pi",
+				"localmodels-lib-omlx-qwen/qwen3-32b",
+				"succeeded",
+				[]byte(`{"op_1":[{"model":"localmodels-lib-omlx-qwen/qwen3-32b","provider":"pi","input":600,"cache_read":2400,"cache_write":0,"output":200}]}`),
+				[]byte(`{}`),
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-time.Hour), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+				pgtype.Timestamptz{Time: now.Add(-59 * time.Minute), Valid: true},
+			},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_alpha", httpapi.TenantUsageSummaryRange30d, "actor_a", "room_1")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary returned error: %v", err)
+	}
+	if got.TenantId != "tenant_alpha" || got.Range != httpapi.TenantUsageSummaryRange30d || len(got.Daily) != 30 {
+		t.Fatalf("unexpected summary envelope: tenant=%q range=%q days=%d", got.TenantId, got.Range, len(got.Daily))
+	}
+	if len(db.lastUsageArgs) != 5 || db.lastUsageArgs[0] != "acc_owner" || db.lastUsageArgs[1] != "tenant_alpha" || db.lastUsageArgs[3] != "actor_a" || db.lastUsageArgs[4] != "room_1" {
+		t.Fatalf("expected tenant/account/filter args forwarded to SQL query, got %#v", db.lastUsageArgs)
+	}
+	if got.Kpi.LocalTokens != 3200 || got.Kpi.TotalRuns != 1 || got.Kpi.SucceededRuns != 1 {
+		t.Fatalf("unexpected KPIs: %+v", got.Kpi)
+	}
 }

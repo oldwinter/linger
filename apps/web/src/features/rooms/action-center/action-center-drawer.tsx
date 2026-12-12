@@ -43,9 +43,6 @@ import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import { roomBackgroundTasksQueryKey } from "../chat/use-room-background-tasks";
-import { ActorAvatar } from "../members/actor-avatar";
-import { RoomAvatar } from "../members/room-avatar";
-import { spokenRoomFace } from "../members/room-spoken-face";
 import { requestPocketNoteClose } from "../pocket-notes/pocket-note-hold";
 import { markRoomReadRequest, roomMarkReadCursor } from "../room-mark-read";
 import {
@@ -74,6 +71,8 @@ import {
   InboxHerdrTerminalRow,
   InboxWaitingWorkItemRow,
 } from "./action-center-items";
+import { ActionCenterFailureDistribution } from "./action-center-failure-distribution";
+import { DrawerRoomAvatar, roomDisplayName } from "./action-center-room-avatar";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
   computeActionCenterSummary,
@@ -1256,6 +1255,12 @@ export function ActionCenterDrawer({
                       }
                       title={t(m.needsAttentionTitle)}
                     />
+                    <ActionCenterFailureDistribution
+                      attentionEntries={attentionEntries}
+                      queryClient={queryClient}
+                      runtime={runtime}
+                      tenantId={tenantId}
+                    />
                     <ul className="space-y-2">
                       {attentionEntries.map(
                         ({ failed, failedRun, mentions, room, threads }) => {
@@ -1849,31 +1854,4 @@ function CalmEmptyState({
       ) : null}
     </div>
   );
-}
-
-function DrawerRoomAvatar({ room }: { room: TeamHubRoomListItem }) {
-  if (room.kind === "direct" && room.direct_peer) {
-    return (
-      <ActorAvatar
-        actorId={room.direct_peer.id}
-        kind={room.direct_peer.kind}
-        name={room.direct_peer.display_name}
-        size="nav"
-      />
-    );
-  }
-  return (
-    <RoomAvatar
-      members={spokenRoomFace(
-        room.member_preview ?? [],
-        room.latest_message?.author,
-      )}
-    />
-  );
-}
-
-function roomDisplayName(room: TeamHubRoomListItem): string {
-  return room.kind === "direct" && room.direct_peer
-    ? room.direct_peer.display_name
-    : room.name;
 }

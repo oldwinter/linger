@@ -11,12 +11,18 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { RuntimeHistoryView } from "./runtime-history-view";
 import { extractTurnTelemetry } from "./native-activity-records";
-import { TurnTelemetryHeader } from "./turn-telemetry-header";
+import {
+  latestRuntimeUsageEvent,
+  TurnTelemetryHeader,
+  turnTelemetryFromUsageEvent,
+} from "./turn-telemetry-header";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
 import { ActorAvatar } from "../../members/actor-avatar";
+import { roomMessageRunStatusesQueryOptions } from "../../room-queries";
+import { roomRuntimePresentationEventsQueryOptions } from "../../runtime-status/runtime-presentation-events-query";
 import { PanelLoading } from "../panel-loading";
 import { activityPanelMessages as m } from "./activity-panel.messages";
 import { TaskConversationProvider } from "./task-conversation-dialog";
@@ -67,18 +73,52 @@ export function MessageActivitiesPanelTab({
     refetchIntervalInBackground: false,
     staleTime: 30_000,
   });
+  const linkedRuns = useQuery({
+    ...roomMessageRunStatusesQueryOptions(client, tenantId, roomId, [
+      message.id,
+    ]),
+    enabled:
+      !hidden && typeof client.listRoomRuntimePresentationRuns === "function",
+    retry: false,
+  });
+  const matchedRun = Array.isArray(linkedRuns.data?.items)
+    ? linkedRuns.data.items.at(-1)
+    : undefined;
+  const linkedPresentationEvents = useQuery({
+    ...roomRuntimePresentationEventsQueryOptions(
+      client,
+      tenantId,
+      roomId,
+      matchedRun?.id ?? "",
+    ),
+    enabled:
+      !hidden &&
+      Boolean(matchedRun?.id) &&
+      typeof client.api?.GET === "function",
+    retry: false,
+  });
+  const linkedUsage = useMemo(
+    () =>
+      Array.isArray(linkedPresentationEvents.data?.items)
+        ? latestRuntimeUsageEvent(linkedPresentationEvents.data.items)
+        : undefined,
+    [linkedPresentationEvents.data?.items],
+  );
   const loading = activities.isPending;
   const availableRecords =
     activities.data?.status === "available"
       ? activities.data.records
       : undefined;
-  const turnTelemetry = useMemo(
-    () =>
-      availableRecords && availableRecords.length > 0
-        ? extractTurnTelemetry(availableRecords)
-        : null,
-    [availableRecords],
-  );
+  const turnTelemetry = useMemo(() => {
+    if (availableRecords && availableRecords.length > 0) {
+      return extractTurnTelemetry(availableRecords);
+    }
+    return linkedUsage
+      ? turnTelemetryFromUsageEvent(linkedUsage, {
+          runCreatedAt: matchedRun?.created_at,
+        })
+      : null;
+  }, [availableRecords, linkedUsage, matchedRun?.created_at]);
   // Polling stays silent; only an explicit refresh shows progress.
   const [refreshing, setRefreshing] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -154,8 +194,12 @@ export function MessageActivitiesPanelTab({
           </button>
         </header>
 
-        {turnTelemetry ? (
-          <TurnTelemetryHeader telemetry={turnTelemetry} />
+        {turnTelemetry || linkedUsage ? (
+          <TurnTelemetryHeader
+            liveUsage={linkedUsage}
+            runCreatedAt={matchedRun?.created_at}
+            telemetry={turnTelemetry ?? undefined}
+          />
         ) : null}
 
         <div

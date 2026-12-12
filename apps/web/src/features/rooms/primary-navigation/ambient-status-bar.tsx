@@ -10,13 +10,21 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
+import {
+  ContextRingGauge,
+  contextOccupancyTone,
+} from "@/components/ui/telemetry-viz";
 import { appNames } from "@/features/local-computer/computer-readiness";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import { antigravityAccountsQueryOptions } from "@/features/local-models/antigravity-accounts-queries";
 import { modelSourceQueryOptions } from "@/features/local-models/model-source-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
+
+import { OPEN_COMPOSER_CONTEXT_GAUGE_EVENT } from "../chat/composer-context-gauge";
+import { roomContextTelemetryQueryOptions } from "../room-queries";
 
 import {
   computeActionCenterSummary,
@@ -123,6 +131,23 @@ export function AmbientStatusBar({
     refetchOnMount: false,
     refetchOnWindowFocus: false,
     staleTime: 60_000,
+  });
+
+  const antigravityAccountsQuery = useQuery({
+    ...antigravityAccountsQueryOptions(client, tenantId, primaryComputerId),
+    enabled: Boolean(primaryComputerId) && canQueryApi,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  const activeRoomContextQuery = useQuery({
+    ...roomContextTelemetryQueryOptions(client, tenantId, activeRoomId ?? ""),
+    enabled: Boolean(activeRoomId) && canQueryApi,
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 15_000,
   });
 
   const { failedRoomIds, runningRoomIds, runningTasks } = useRoomActivity(
@@ -296,7 +321,69 @@ export function AmbientStatusBar({
     return null;
   }, [modelSourceQuery.data?.status, primaryOnlineComputer?.runtimes, t]);
 
+  const activeRoomContext = useMemo(() => {
+    if (!activeRoomId) return null;
+    const items = activeRoomContextQuery.data?.items ?? [];
+    let best: {
+      readonly occupancyPct: number;
+      readonly thresholdPct: number | null;
+    } | null = null;
+    for (const item of items) {
+      if (item.availability !== "exact") continue;
+      const pct = item.last_usage?.occupancy_pct;
+      if (pct == null || !Number.isFinite(pct)) continue;
+      const thresholdPct =
+        item.compaction_threshold_tokens &&
+        item.context_window &&
+        item.compaction_threshold_tokens < item.context_window
+          ? (item.compaction_threshold_tokens / item.context_window) * 100
+          : null;
+      if (!best || pct > best.occupancyPct) {
+        best = { occupancyPct: pct, thresholdPct };
+      }
+    }
+    return best;
+  }, [activeRoomContextQuery.data?.items, activeRoomId]);
+
+  const highQuotaAlert = useMemo(() => {
+    const accounts = antigravityAccountsQuery.data?.accounts ?? [];
+    if (accounts.length === 0) return null;
+    const activeAccounts = accounts.filter(
+      (account) => account.is_active || account.is_selected,
+    );
+    const candidates = activeAccounts.length > 0 ? activeAccounts : accounts;
+    let highest: {
+      readonly bucket: string;
+      readonly usedPercent: number;
+      readonly resetsAt?: string;
+    } | null = null;
+    for (const account of candidates) {
+      for (const bucket of account.quota_buckets ?? []) {
+        if (
+          typeof bucket.used_percent === "number" &&
+          Number.isFinite(bucket.used_percent) &&
+          (!highest || bucket.used_percent > highest.usedPercent)
+        ) {
+          highest = {
+            bucket: bucket.bucket,
+            usedPercent: bucket.used_percent,
+            resetsAt: bucket.resets_at,
+          };
+        }
+      }
+    }
+    if (!highest || highest.usedPercent < 70) return null;
+    const isCooldown = highest.usedPercent >= 100;
+    return {
+      ...highest,
+      isCooldown,
+    };
+  }, [antigravityAccountsQuery.data?.accounts]);
+
   const encodedTenant = encodeURIComponent(tenantId);
+  const modelsSettingsPath = primaryComputerId
+    ? `/t/${encodedTenant}/settings/models?computer=${encodeURIComponent(primaryComputerId)}`
+    : `/t/${encodedTenant}/settings/models`;
   const hasAwayOrCatchUp = showingAwayRecap || Boolean(catchUpLink);
   const hasLeadingRightReminder = hasAwayOrCatchUp || Boolean(latestCompleted);
 
@@ -341,6 +428,100 @@ export function AmbientStatusBar({
             >
               <Icon className="shrink-0 opacity-75" icon={CpuIcon} size={12} />
               <span className="truncate">{quotaView.label}</span>
+            </Link>
+          </>
+        ) : null}
+
+        {activeRoomContext && activeRoomId ? (
+          <>
+            {computerStatus || quotaView ? (
+              <span
+                aria-hidden="true"
+                className="h-3 w-px shrink-0 bg-border/80"
+              />
+            ) : null}
+            <button
+              aria-label={t(m.statusContextAria, {
+                percent: String(Math.round(activeRoomContext.occupancyPct)),
+              })}
+              className="inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-testid="status-bar-context"
+              onClick={() => {
+                window.dispatchEvent(
+                  new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+                    detail: { roomId: activeRoomId },
+                  }),
+                );
+              }}
+              title={t(m.statusContextAria, {
+                percent: String(Math.round(activeRoomContext.occupancyPct)),
+              })}
+              type="button"
+            >
+              <ContextRingGauge
+                percent={activeRoomContext.occupancyPct}
+                size={12}
+                state="exact"
+                strokeWidth={1.75}
+                thresholdPct={activeRoomContext.thresholdPct}
+              />
+              <span
+                className={cn(
+                  "tabular-nums",
+                  contextOccupancyTone(
+                    activeRoomContext.occupancyPct,
+                    activeRoomContext.thresholdPct,
+                  ) === "bad"
+                    ? "text-[var(--telemetry-bad)]"
+                    : contextOccupancyTone(
+                          activeRoomContext.occupancyPct,
+                          activeRoomContext.thresholdPct,
+                        ) === "warn"
+                      ? "text-[var(--telemetry-warn)]"
+                      : undefined,
+                )}
+              >
+                {Math.round(activeRoomContext.occupancyPct)}%
+              </span>
+            </button>
+          </>
+        ) : null}
+
+        {highQuotaAlert ? (
+          <>
+            {computerStatus || quotaView || activeRoomContext ? (
+              <span
+                aria-hidden="true"
+                className="h-3 w-px shrink-0 bg-border/80"
+              />
+            ) : null}
+            <Link
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 font-medium text-app-ink transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              data-testid="status-bar-quota-alert"
+              title={t(m.statusQuotaAlertTooltip, {
+                bucket: highQuotaAlert.bucket,
+                percent: String(Math.round(highQuotaAlert.usedPercent)),
+              })}
+              to={modelsSettingsPath}
+            >
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full"
+                style={{
+                  backgroundColor:
+                    highQuotaAlert.isCooldown ||
+                    highQuotaAlert.usedPercent >= 90
+                      ? "var(--telemetry-bad)"
+                      : "var(--telemetry-warn)",
+                }}
+              />
+              <span className="tabular-nums">
+                {highQuotaAlert.isCooldown
+                  ? t(m.statusQuotaCooldown)
+                  : t(m.statusQuotaHigh, {
+                      percent: String(Math.round(highQuotaAlert.usedPercent)),
+                    })}
+              </span>
             </Link>
           </>
         ) : null}

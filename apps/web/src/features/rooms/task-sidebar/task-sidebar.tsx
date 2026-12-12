@@ -825,7 +825,9 @@ function MountedPanelTab({
           members={roomMembers}
           onOpenDocument={onOpenDocument}
           onOpenRoomSettings={onOpenRoomSettings}
+          roomId={roomId}
           roomName={roomName}
+          tenantId={tenantId}
         />
       );
     }

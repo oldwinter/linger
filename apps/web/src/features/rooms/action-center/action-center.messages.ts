@@ -130,4 +130,10 @@ export const actionCenterMessages = defineMessages("actionCenter", {
   markingAsRead: "Marking…",
   markAsReadAria: "Mark {name} as read",
   markAsReadFailed: "Could not mark room as read.",
+  failureDistributionTitle: "7-day failure distribution",
+  failureDistributionAria: "7-day failed runs grouped by error code",
+  failureDistributionCount: {
+    one: "{count} failure",
+    other: "{count} failures",
+  },
 });

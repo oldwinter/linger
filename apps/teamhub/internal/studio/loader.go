@@ -584,6 +584,9 @@ SELECT registration.actor_id,
        registration.agent_type,
        coalesce(registration.computer_id, '')::text AS computer_id,
        coalesce(registration.local_runtime_type, '')::text AS local_runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       computer.runtime_diagnostics,
+       model_snapshot.snapshot AS local_model_snapshot,
        registration.updated_at,
        (
            registration.agent_type IN ('general', 'anotherme')
@@ -603,6 +606,11 @@ JOIN actors caller
  AND caller.id = $3
  AND caller.account_id = $2
  AND caller.kind = 'human'
+LEFT JOIN runtime_local_computers computer
+  ON computer.computer_id = registration.computer_id
+ AND computer.status <> 'removed'
+LEFT JOIN local_computer_model_snapshots model_snapshot
+  ON model_snapshot.computer_id = computer.computer_id
 WHERE registration.tenant_id = $1
   AND registration.status = 'active'
   AND (
@@ -637,6 +645,7 @@ LIMIT 200`
 	}
 	for rows.Next() {
 		var profile AgentProfile
+		var runtimeDiagnostics, localModelSnapshot []byte
 		var updatedAt pgtype.Timestamptz
 		var lookAroundAuthorized bool
 		if err := rows.Scan(
@@ -648,6 +657,9 @@ LIMIT 200`
 			&profile.AgentType,
 			&profile.ComputerID,
 			&profile.LocalRuntimeType,
+			&profile.RuntimeModel,
+			&runtimeDiagnostics,
+			&localModelSnapshot,
 			&updatedAt,
 			&lookAroundAuthorized,
 		); err != nil {
@@ -656,6 +668,7 @@ LIMIT 200`
 		if updatedAt.Valid {
 			profile.UpdatedAt = updatedAt.Time.UTC()
 		}
+		profile.ContextWindow = resolveAgentContextWindow(runtimeDiagnostics, localModelSnapshot, profile.LocalRuntimeType, profile.RuntimeModel)
 		res.agents = append(res.agents, profile)
 		res.agentIDs = append(res.agentIDs, profile.ActorID)
 		res.visibleAgentSet[profile.ActorID] = struct{}{}
@@ -1241,7 +1254,7 @@ func scanRunSignals(rows rowScanner) ([]RunSignal, error) {
 			sig.UpdatedAt = updatedAt.Time.UTC()
 		}
 		sig.ErrorMessage, sig.QuotaRateLimited = parseRunTerminal(terminalRaw)
-		sig.CompactionCount = parseRunUsageCompactions(usageRaw)
+		sig.CompactionCount, sig.TotalTokens, sig.LastContextUsedTokens = parseRunUsageMetrics(usageRaw)
 		runs = append(runs, sig)
 	}
 	return runs, rows.Err()
@@ -1275,25 +1288,6 @@ func parseRunTerminal(raw []byte) (string, bool) {
 		strings.Contains(lowerMsg, "rate_limit") ||
 		strings.Contains(lowerMsg, "rate limit")
 	return msg, quotaLimited
-}
-
-func parseRunUsageCompactions(raw []byte) int64 {
-	if len(raw) == 0 {
-		return 0
-	}
-	var byOperation map[string][]agentruntimestate.RunUsage
-	if err := json.Unmarshal(raw, &byOperation); err != nil {
-		return 0
-	}
-	var total int64
-	for _, entries := range byOperation {
-		for _, usage := range entries {
-			if usage.CompactionCount != nil && *usage.CompactionCount > 0 {
-				total += *usage.CompactionCount
-			}
-		}
-	}
-	return total
 }
 
 func (s *Service) loadRecentCompactions(

@@ -78,4 +78,8 @@ export const sidePanelMessages = defineMessages("sidePanel", {
   kindHuman: "human",
   noMembers: "No members",
   noRoomFiles: "No Room files",
+  roomContextSummaryTitle: "Room Context Summary",
+  roomContextSummaryAria: "Participating Agents context occupancy",
+  roomContextUsagePending: "No turns yet",
+  roomContextCompacted: "Compacted",
 });

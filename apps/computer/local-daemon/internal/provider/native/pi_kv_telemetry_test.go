@@ -1053,3 +1053,32 @@ func TestPiClassifyEngineDoesNotMisclassifyExternalGatewayOrProxyAsLlamaCpp(t *t
 		t.Fatal("IsOMLXPiModel must return false for external gateway models (direct :8000 only)")
 	}
 }
+
+func TestPiTurnKVCachePropagatesToModelResponse(t *testing.T) {
+	obs := piTurnKVCacheObservation{
+		promptTokens:         2000,
+		kvHitRatio:           0.25,
+		cumulativeKVHitRatio: 0.625,
+		degraded: &piTurnKVCacheDegradation{
+			reason: "prefix_eviction",
+		},
+	}
+	var response ModelResponse
+	obs.attachToModelResponse(&response)
+	if response.KVHitRatio == nil || *response.KVHitRatio != 0.25 {
+		t.Fatalf("KVHitRatio = %v, want 0.25", response.KVHitRatio)
+	}
+	if response.CumulativeKVHitRatio == nil || *response.CumulativeKVHitRatio != 0.625 {
+		t.Fatalf("CumulativeKVHitRatio = %v, want 0.625", response.CumulativeKVHitRatio)
+	}
+	if response.KVDegradedReason != "prefix_eviction" {
+		t.Fatalf("KVDegradedReason = %q, want prefix_eviction", response.KVDegradedReason)
+	}
+
+	// Zero prompt tokens must not attach bogus 0% hit ratios.
+	var emptyResp ModelResponse
+	piTurnKVCacheObservation{promptTokens: 0}.attachToModelResponse(&emptyResp)
+	if emptyResp.KVHitRatio != nil || emptyResp.CumulativeKVHitRatio != nil || emptyResp.KVDegradedReason != "" {
+		t.Fatalf("empty observation attached KV fields: %+v", emptyResp)
+	}
+}

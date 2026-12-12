@@ -52,6 +52,8 @@ type eventProjection struct {
 	retryCount                    int
 	retryLastReason               string
 	retryLastEmitAt               time.Time
+	supportsModelResponseKV       bool
+	kvDegradedEpisode             int
 }
 
 // project maps a provider Message to wire events. Thinking follows the Cloud
@@ -399,7 +401,11 @@ func (projection *eventProjection) projectNonRetry(message native.Event) []any {
 		if message.Response == nil {
 			return nil
 		}
-		return []any{modelResponded(*message.Response, message.ObservedAt)}
+		events := []any{modelRespondedWithKV(*message.Response, message.ObservedAt, projection.supportsModelResponseKV)}
+		if reason := strings.TrimSpace(message.Response.KVDegradedReason); reason != "" {
+			events = append(events, projection.projectKVDegraded(*message.Response)...)
+		}
+		return events
 	}
 	if message.Kind == native.EventReasoning {
 		return projection.projectReasoning(message)
@@ -619,8 +625,9 @@ var taskID = regexp.MustCompile(`\bworkitem_[0-9a-f]{32}\b`)
 // is left out of a model record rather than failing the event.
 var gatewayID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
-// modelResponded is the wire record of one model request.
-func modelResponded(response native.ModelResponse, respondedAt time.Time) map[string]any {
+// modelRespondedWithKV is the wire record of one model request, optionally
+// including Pi KV cache hit and degradation diagnostics.
+func modelRespondedWithKV(response native.ModelResponse, respondedAt time.Time, includeKV bool) map[string]any {
 	usage := map[string]any{
 		"input": max(response.Usage.Input, 0), "cache_read": max(response.Usage.CacheRead, 0),
 		"cache_write": max(response.Usage.CacheWrite, 0), "output": max(response.Usage.Output, 0),
@@ -648,5 +655,54 @@ func modelResponded(response native.ModelResponse, respondedAt time.Time) map[st
 		}
 		event["agent"] = agent
 	}
+	if includeKV {
+		if response.KVHitRatio != nil {
+			event["kv_hit_ratio"] = *response.KVHitRatio
+		}
+		if response.CumulativeKVHitRatio != nil {
+			event["cumulative_kv_hit_ratio"] = *response.CumulativeKVHitRatio
+		}
+		if reason := strings.TrimSpace(response.KVDegradedReason); reason != "" && len(reason) <= 64 {
+			event["kv_degraded_reason"] = reason
+		}
+	}
 	return event
+}
+
+func kvCacheDegradedContentJSON(response native.ModelResponse) string {
+	meta := map[string]any{
+		"kv_degraded_reason": strings.TrimSpace(response.KVDegradedReason),
+	}
+	if response.KVHitRatio != nil {
+		meta["kv_hit_ratio"] = *response.KVHitRatio
+	}
+	if response.CumulativeKVHitRatio != nil {
+		meta["cumulative_kv_hit_ratio"] = *response.CumulativeKVHitRatio
+	}
+	if model := strings.TrimSpace(response.Model); model != "" && len(model) <= 200 {
+		meta["model"] = model
+	}
+	metaBytes, _ := json.Marshal(meta)
+	return string(metaBytes)
+}
+
+func (projection *eventProjection) projectKVDegraded(response native.ModelResponse) []any {
+	projection.kvDegradedEpisode++
+	activityID := stableEventID("activity", fmt.Sprintf("%s\x00kv-degraded:%d", projection.operationID, projection.kvDegradedEpisode))
+	return []any{
+		map[string]any{
+			"type":        "activity.started",
+			"activity_id": activityID,
+			"kind":        "recovery",
+			"title":       "kv_cache_degraded",
+			"content": []map[string]any{
+				{"label": "KV Cache", "format": "json", "content": kvCacheDegradedContentJSON(response)},
+			},
+		},
+		map[string]any{
+			"type":        "activity.finished",
+			"activity_id": activityID,
+			"outcome":     "succeeded",
+		},
+	}
 }

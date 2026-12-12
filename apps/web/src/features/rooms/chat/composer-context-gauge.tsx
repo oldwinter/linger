@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
 
 import {
@@ -14,6 +14,7 @@ import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubLocalRuntimeType,
   TeamHubRoomAgentContextTelemetry,
+  TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -42,6 +43,9 @@ const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
   pi: "Pi",
 };
 
+export const OPEN_COMPOSER_CONTEXT_GAUGE_EVENT =
+  "linger:open-composer-context-gauge";
+
 export interface ComposerContextGaugeProps {
   readonly client: TeamHubClient;
   readonly tenantId: string;
@@ -50,6 +54,7 @@ export interface ComposerContextGaugeProps {
   readonly agentActorId?: string;
   readonly computerId?: string;
   readonly agentWorking?: boolean;
+  readonly liveUsage?: TeamHubUsageUpdatedEvent;
   readonly enabled?: boolean;
 }
 
@@ -64,6 +69,7 @@ export function ComposerContextGauge({
   client,
   computerId,
   enabled = true,
+  liveUsage,
   roomId,
   sideChatId,
   tenantId,
@@ -72,6 +78,7 @@ export function ComposerContextGauge({
   const queryClient = useQueryClient();
   const popoverId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wasWorkingRef = useRef(agentWorking);
 
@@ -123,6 +130,29 @@ export function ComposerContextGauge({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!enabled) return;
+    const handleOpenRequest = (event: Event) => {
+      const detail = (event as CustomEvent<{ readonly roomId?: string }>)
+        .detail;
+      if (detail?.roomId && detail.roomId !== (sideChatId ?? roomId)) {
+        return;
+      }
+      setPinnedOpen(true);
+      triggerRef.current?.focus();
+    };
+    window.addEventListener(
+      OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
+      handleOpenRequest,
+    );
+    return () => {
+      window.removeEventListener(
+        OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
+        handleOpenRequest,
+      );
+    };
+  }, [enabled, roomId, sideChatId]);
+
   useEffect(
     () => () => {
       if (hoverCloseTimer.current) clearTimeout(hoverCloseTimer.current);
@@ -133,14 +163,17 @@ export function ComposerContextGauge({
   if (!enabled) return null;
 
   const items = query.data?.items ?? [];
-  const entry = selectAgentTelemetry(items, agentActorId);
-  if (!entry) return null;
+  const baseEntry = selectAgentTelemetry(items, agentActorId);
+  if (!baseEntry) return null;
 
+  const entry = applyLiveUsageToEntry(baseEntry, liveUsage, agentWorking);
+  const isLiveMidTurn = Boolean(agentWorking && liveUsage);
   const lastUsage = entry.last_usage;
   const contextWindow = entry.context_window;
   const occupancyPct =
     entry.availability === "exact" ? (lastUsage?.occupancy_pct ?? null) : null;
   const roundedPct = occupancyPct != null ? Math.round(occupancyPct) : null;
+  const hasKvWarning = Boolean(lastUsage?.kv_degraded_reason);
   const thresholdPct =
     entry.compaction_threshold_tokens &&
     contextWindow &&
@@ -216,8 +249,9 @@ export function ComposerContextGauge({
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-label={triggerAriaLabel}
-        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[9px] px-1.5 text-[11px] font-medium leading-none text-muted-foreground transition-colors duration-150 hover:bg-app-hover/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
+        className="relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-[9px] px-1.5 text-[11px] font-medium leading-none text-muted-foreground transition-colors duration-150 hover:bg-app-hover/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
         data-availability={entry.availability}
+        data-live-mid-turn={isLiveMidTurn ? "true" : undefined}
         data-testid="composer-context-gauge-trigger"
         onBlur={() => setFocused(false)}
         onClick={() => {
@@ -227,15 +261,26 @@ export function ComposerContextGauge({
           if (!next) setHoverOpen(false);
         }}
         onFocus={() => setFocused(true)}
+        ref={triggerRef}
         type="button"
       >
-        <ContextRingGauge
-          percent={occupancyPct}
-          size={16}
-          state={entry.availability}
-          strokeWidth={2}
-          thresholdPct={thresholdPct}
-        />
+        <span className="relative inline-flex items-center">
+          <ContextRingGauge
+            percent={occupancyPct}
+            size={16}
+            state={entry.availability}
+            strokeWidth={2}
+            thresholdPct={thresholdPct}
+          />
+          {hasKvWarning ? (
+            <span
+              aria-hidden="true"
+              className="absolute -right-0.5 -top-0.5 size-1.5 rounded-full ring-1 ring-card"
+              data-testid="composer-context-kv-warning-dot"
+              style={{ backgroundColor: "var(--telemetry-warn)" }}
+            />
+          ) : null}
+        </span>
         {revealPercent ? (
           <span
             className={cn("tabular-nums", percentTextClass)}
@@ -251,6 +296,7 @@ export function ComposerContextGauge({
           computerId={computerId}
           entry={entry}
           id={popoverId}
+          isLiveMidTurn={isLiveMidTurn}
           onClose={() => {
             setPinnedOpen(false);
             setHoverOpen(false);
@@ -260,6 +306,81 @@ export function ComposerContextGauge({
       ) : null}
     </div>
   );
+}
+
+function applyLiveUsageToEntry(
+  entry: TeamHubRoomAgentContextTelemetry,
+  liveUsage: TeamHubUsageUpdatedEvent | undefined,
+  agentWorking: boolean,
+): TeamHubRoomAgentContextTelemetry {
+  if (!liveUsage) return entry;
+  const liveCounts = liveUsage.last_usage;
+  const input = Math.max(0, liveCounts.input);
+  const cacheRead = Math.max(0, liveCounts.cache_read);
+  const cacheWrite = Math.max(0, liveCounts.cache_write);
+  const output = Math.max(0, liveCounts.output);
+  const reasoning = Math.max(0, liveCounts.reasoning ?? 0);
+  const contextUsedTokens = input + cacheRead + cacheWrite + output;
+  const kvHitRatio = liveUsage.kv_hit_ratio ?? entry.last_usage?.kv_hit_ratio;
+  const cumulativeKvHitRatio =
+    liveUsage.cumulative_kv_hit_ratio ??
+    entry.last_usage?.cumulative_kv_hit_ratio;
+  const kvDegradedReason =
+    liveUsage.kv_degraded_reason ?? entry.last_usage?.kv_degraded_reason;
+
+  // Overlay live tokens when actively running or when persisted telemetry has
+  // no usage yet; otherwise still propagate Pi KV diagnostics cleanly.
+  if (!agentWorking && entry.availability === "exact" && entry.last_usage) {
+    if (
+      kvHitRatio === entry.last_usage.kv_hit_ratio &&
+      cumulativeKvHitRatio === entry.last_usage.cumulative_kv_hit_ratio &&
+      kvDegradedReason === entry.last_usage.kv_degraded_reason
+    ) {
+      return entry;
+    }
+    return {
+      ...entry,
+      last_usage: {
+        ...entry.last_usage,
+        ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+        ...(cumulativeKvHitRatio !== undefined
+          ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+          : {}),
+        ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+      },
+    };
+  }
+
+  if (contextUsedTokens === 0) return entry;
+
+  const contextWindow = entry.context_window;
+  const occupancyPct =
+    contextWindow && contextWindow > 0
+      ? Math.min(100, (contextUsedTokens / contextWindow) * 100)
+      : undefined;
+  const promptTotal = input + cacheRead + cacheWrite;
+  const cacheHitPct =
+    promptTotal > 0 ? (cacheRead / promptTotal) * 100 : undefined;
+
+  return {
+    ...entry,
+    availability: "exact",
+    last_usage: {
+      input,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      output,
+      ...(reasoning > 0 ? { reasoning } : {}),
+      context_used_tokens: contextUsedTokens,
+      ...(occupancyPct !== undefined ? { occupancy_pct: occupancyPct } : {}),
+      ...(cacheHitPct !== undefined ? { cache_hit_pct: cacheHitPct } : {}),
+      ...(kvHitRatio !== undefined ? { kv_hit_ratio: kvHitRatio } : {}),
+      ...(cumulativeKvHitRatio !== undefined
+        ? { cumulative_kv_hit_ratio: cumulativeKvHitRatio }
+        : {}),
+      ...(kvDegradedReason ? { kv_degraded_reason: kvDegradedReason } : {}),
+    },
+  };
 }
 
 function selectAgentTelemetry(
@@ -277,12 +398,14 @@ function ComposerContextPopover({
   computerId,
   entry,
   id,
+  isLiveMidTurn = false,
   onClose,
   tenantId,
 }: {
   readonly computerId?: string;
   readonly entry: TeamHubRoomAgentContextTelemetry;
   readonly id: string;
+  readonly isLiveMidTurn?: boolean;
   readonly onClose: () => void;
   readonly tenantId: string;
 }) {
@@ -406,8 +529,23 @@ function ComposerContextPopover({
       role="dialog"
     >
       <div className="space-y-1">
-        <div className="font-medium text-foreground tabular-nums">
-          {headline}
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-medium text-foreground tabular-nums">
+            {headline}
+          </div>
+          {isLiveMidTurn ? (
+            <span
+              className="town-badge h-5 px-1.5 text-[10px] text-secondary-foreground"
+              data-testid="composer-context-live-badge"
+              style={
+                {
+                  "--town-badge-dot": "var(--telemetry-compute)",
+                } as CSSProperties
+              }
+            >
+              <span>{t(m.contextLiveUpdating)}</span>
+            </span>
+          ) : null}
         </div>
         {hasCompactionMarker && entry.compaction_threshold_tokens ? (
           <p className="text-[11px] text-muted-foreground tabular-nums">
@@ -463,6 +601,32 @@ function ComposerContextPopover({
         </p>
       )}
 
+      {last?.kv_degraded_reason ? (
+        <div
+          className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-border/80 bg-muted/50 px-2.5 py-1.5 text-[11px] text-foreground tabular-nums"
+          data-testid="composer-context-kv-diagnostic"
+        >
+          <span
+            aria-hidden="true"
+            className="size-1.5 shrink-0 rounded-full"
+            style={{ backgroundColor: "var(--telemetry-warn)" }}
+          />
+          <span className="min-w-0 flex-1 leading-snug">
+            {last.kv_hit_ratio != null
+              ? t(m.contextKvWarningWithHit, {
+                  label:
+                    last.kv_degraded_reason === "kv_cache_evicted"
+                      ? t(m.contextKvWarningEvicted)
+                      : t(m.contextKvWarningDegraded),
+                  percent: String(Math.round(last.kv_hit_ratio * 100)),
+                })
+              : last.kv_degraded_reason === "kv_cache_evicted"
+                ? t(m.contextKvWarningEvicted)
+                : t(m.contextKvWarningDegraded)}
+          </span>
+        </div>
+      ) : null}
+
       <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border/70 pt-2.5 text-[11px] tabular-nums">
         <div>
           <div className="text-muted-foreground">
@@ -472,6 +636,13 @@ function ComposerContextPopover({
             {entry.availability === "exact" && last?.cache_hit_pct != null
               ? `${Math.round(last.cache_hit_pct)}%`
               : "—"}
+            {last?.kv_hit_ratio != null ? (
+              <span className="ml-1.5 font-normal text-muted-foreground">
+                {t(m.contextKvCacheHit, {
+                  percent: String(Math.round(last.kv_hit_ratio * 100)),
+                })}
+              </span>
+            ) : null}
           </div>
         </div>
         <div>

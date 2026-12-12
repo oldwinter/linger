@@ -1,0 +1,554 @@
+import { Activity01Icon, RefreshIcon } from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  SegmentedBar,
+  formatCompactTokens,
+  formatDurationMs,
+  type SegmentedBarSegment,
+} from "@/components/ui/telemetry-viz";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubTenantUsageAgentBreakdown,
+  TeamHubTenantUsageModelBreakdown,
+  TeamHubTenantUsageSummary,
+  TeamHubTenantUsageSummaryRange,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+
+import { DailyTokenBarChart } from "./daily-token-bar-chart";
+import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
+import { tenantUsageSummaryQueryOptions } from "./usage-telemetry-queries";
+
+export interface UsageTelemetryViewProps {
+  readonly tenantId: string;
+}
+
+function formatUsd(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return "$0.00";
+  if (amount < 0.01) return `<$0.01`;
+  return `$${amount.toFixed(2)}`;
+}
+
+function formatFailureCodeLabel(code: string): string {
+  return code.replaceAll("_", " ");
+}
+
+/**
+ * Tenant-level Usage & Context analytics view mounted as a top-level tab
+ * alongside Hardware Monitor under Settings › System.
+ */
+export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const [range, setRange] = useState<TeamHubTenantUsageSummaryRange>("7d");
+
+  const query = useQuery(
+    tenantUsageSummaryQueryOptions(client, tenantId, { range }),
+  );
+
+  const rangeTabs: readonly SegmentedTab<TeamHubTenantUsageSummaryRange>[] = [
+    { id: "7d", label: t(m.range7d) },
+    { id: "30d", label: t(m.range30d) },
+  ];
+
+  return (
+    <div className="space-y-4" data-testid="usage-telemetry-view">
+      <header className="flex flex-col gap-3.5 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            {t(m.subtitle)}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedTabs
+            items={rangeTabs}
+            label={t(m.rangeLabel)}
+            onChange={setRange}
+            value={range}
+          />
+          <Button
+            aria-label={t(m.refresh)}
+            loading={query.isFetching}
+            onClick={() => void query.refetch()}
+            size="compact"
+            tone="secondary"
+          >
+            {query.isFetching ? null : <Icon icon={RefreshIcon} size={13} />}
+            {t(m.refresh)}
+          </Button>
+        </div>
+      </header>
+
+      {query.isPending && !query.data ? (
+        <UsageTelemetrySkeleton label={t(m.loading)} />
+      ) : query.isError && !query.data ? (
+        <section className="flex flex-col items-center rounded-xl border border-border bg-card px-6 py-12 text-center">
+          <span className="flex size-12 items-center justify-center rounded-2xl bg-muted text-foreground shadow-outline">
+            <Icon icon={Activity01Icon} size={22} />
+          </span>
+          <h2 className="mt-4 text-base font-medium text-foreground">
+            {t(m.loadFailedTitle)}
+          </h2>
+          <p className="mt-1 max-w-md text-sm text-muted-foreground">
+            {t(m.loadFailedBody)}
+          </p>
+          <Button
+            className="mt-4"
+            onClick={() => void query.refetch()}
+            size="default"
+            tone="secondary"
+          >
+            <Icon icon={RefreshIcon} size={14} />
+            {t(m.retry)}
+          </Button>
+        </section>
+      ) : query.data ? (
+        <UsageTelemetryContent summary={query.data} />
+      ) : null}
+    </div>
+  );
+}
+
+function UsageTelemetryContent({
+  summary,
+}: {
+  readonly summary: TeamHubTenantUsageSummary;
+}) {
+  const t = useT();
+  const { kpi } = summary;
+  const terminalRuns = kpi.succeeded_runs + kpi.failed_runs + kpi.canceled_runs;
+  const successRatePct =
+    terminalRuns > 0
+      ? Math.round((kpi.succeeded_runs / terminalRuns) * 100)
+      : 0;
+
+  const healthSegments: SegmentedBarSegment[] = [
+    {
+      color: "var(--telemetry-ok)",
+      formattedValue: String(kpi.succeeded_runs),
+      id: "succeeded",
+      label: t(m.healthSucceeded),
+      value: kpi.succeeded_runs,
+    },
+    {
+      color: "hsl(var(--town-muted-foreground) / 0.55)",
+      formattedValue: String(kpi.canceled_runs),
+      id: "canceled",
+      label: t(m.healthCanceled),
+      value: kpi.canceled_runs,
+    },
+    {
+      color: "var(--telemetry-bad)",
+      formattedValue: String(kpi.failed_runs),
+      id: "failed",
+      label: t(m.healthFailed),
+      value: kpi.failed_runs,
+    },
+  ];
+
+  const isEmpty = kpi.total_runs === 0 && kpi.total_tokens === 0;
+
+  return (
+    <div className="space-y-4">
+      {/* 4-Tile KPI Odometer Ribbon */}
+      <section
+        aria-label={t(m.kpiRegionAria)}
+        className="grid grid-cols-2 gap-3 lg:grid-cols-4"
+        data-testid="usage-kpi-ribbon"
+      >
+        <KpiTile
+          label={t(m.kpiTotalTokens)}
+          subline={t(m.kpiLocalVsCloud, {
+            cloud: formatCompactTokens(kpi.cloud_tokens),
+            local: formatCompactTokens(kpi.local_tokens),
+          })}
+          value={formatCompactTokens(kpi.total_tokens)}
+        />
+        <KpiTile
+          label={t(m.kpiCacheHitRate)}
+          subline={t(m.kpiCachedTokensSubline, {
+            tokens: formatCompactTokens(kpi.cache_read_tokens),
+          })}
+          value={`${kpi.cache_hit_pct.toFixed(1)}%`}
+        />
+        <KpiTile
+          label={t(m.kpiCostAndSavings)}
+          subline={t(m.kpiLocalSavedSubline, {
+            saved: formatUsd(kpi.local_savings_usd),
+          })}
+          sublineAccent={kpi.local_savings_usd > 0}
+          value={formatUsd(kpi.estimated_cloud_cost_usd)}
+        />
+        <KpiTile
+          label={t(m.kpiRunsAndSuccess)}
+          subline={t(m.kpiRunsAndCompactionsSubline, {
+            compactions: kpi.compaction_count,
+            runs: kpi.total_runs,
+          })}
+          value={terminalRuns > 0 ? `${successRatePct}%` : "—"}
+        />
+      </section>
+
+      {isEmpty ? (
+        <section className="flex flex-col items-center rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center">
+          <h2 className="text-base font-medium text-foreground">
+            {t(m.emptyTitle)}
+          </h2>
+          <p className="mt-1 max-w-md text-sm text-muted-foreground">
+            {t(m.emptyBody)}
+          </p>
+        </section>
+      ) : (
+        <>
+          {/* Daily Stacked Token Bar Chart */}
+          <section className="rounded-xl border border-border bg-card p-4">
+            <div className="mb-3">
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.dailyChartTitle)}
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t(m.dailyChartSubtitle)}
+              </p>
+            </div>
+            <DailyTokenBarChart buckets={summary.daily} />
+          </section>
+
+          {/* Run Health & Failure Rate Strip */}
+          <section
+            className="rounded-xl border border-border bg-card p-4"
+            data-testid="usage-run-health"
+          >
+            <div className="mb-3">
+              <h2 className="text-sm font-semibold text-foreground">
+                {t(m.runHealthTitle)}
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {t(m.runHealthSubtitle)}
+              </p>
+            </div>
+            <SegmentedBar
+              ariaLabel={t(m.runHealthBarAria)}
+              height="sm"
+              segments={healthSegments}
+              showLegend
+            />
+            {summary.by_failure_code.length > 0 ? (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                {summary.by_failure_code.map((item) => (
+                  <span
+                    className="town-badge town-badge-danger tabular-nums"
+                    data-testid="usage-failure-code-badge"
+                    key={item.code}
+                  >
+                    <span>{formatFailureCodeLabel(item.code)}</span>
+                    <span className="font-mono text-[10.5px]">
+                      {item.count}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-2.5 text-xs text-muted-foreground">
+                {t(m.noFailuresRecorded)}
+              </p>
+            )}
+          </section>
+
+          {/* Per-Agent & Per-Model Breakdown Tables */}
+          <div className="grid grid-cols-1 gap-4 2xl:grid-cols-2">
+            <AgentBreakdownCard
+              agents={summary.by_agent}
+              maxTokens={Math.max(
+                1,
+                ...summary.by_agent.map((item) => item.total_tokens),
+              )}
+            />
+            <ModelBreakdownCard
+              maxTokens={Math.max(
+                1,
+                ...summary.by_model.map((item) => item.total_tokens),
+              )}
+              models={summary.by_model}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function KpiTile({
+  label,
+  subline,
+  sublineAccent = false,
+  value,
+}: {
+  readonly label: string;
+  readonly subline: string;
+  readonly sublineAccent?: boolean;
+  readonly value: string;
+}) {
+  return (
+    <div className="rounded-xl border border-border bg-card px-3.5 py-3 tabular-nums">
+      <div className="text-[11.5px] font-medium text-muted-foreground">
+        {label}
+      </div>
+      <div className="mt-1.5 text-xl font-semibold tracking-tight text-foreground">
+        {value}
+      </div>
+      <div
+        className={
+          sublineAccent
+            ? "mt-1 truncate text-[11px] text-[var(--telemetry-ok)]"
+            : "mt-1 truncate text-[11px] text-muted-foreground"
+        }
+        title={subline}
+      >
+        {subline}
+      </div>
+    </div>
+  );
+}
+
+function AgentBreakdownCard({
+  agents,
+  maxTokens,
+}: {
+  readonly agents: readonly TeamHubTenantUsageAgentBreakdown[];
+  readonly maxTokens: number;
+}) {
+  const t = useT();
+  return (
+    <section
+      className="rounded-xl border border-border bg-card p-4"
+      data-testid="usage-by-agent-table"
+    >
+      <h2 className="mb-3 text-sm font-semibold text-foreground">
+        {t(m.byAgentTitle)}
+      </h2>
+      {agents.length === 0 ? (
+        <p className="text-xs text-muted-foreground">{t(m.noBreakdownData)}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[440px] border-collapse text-xs tabular-nums">
+            <thead>
+              <tr className="border-b border-border text-left text-[11px] font-medium text-muted-foreground">
+                <th className="pb-2 pr-3 font-medium">{t(m.colAgent)}</th>
+                <th className="pb-2 pr-3 font-medium">{t(m.colShare)}</th>
+                <th className="pb-2 pr-3 text-right font-medium">
+                  {t(m.colTokens)}
+                </th>
+                <th className="pb-2 pr-3 text-right font-medium">
+                  {t(m.colCacheHit)}
+                </th>
+                <th className="pb-2 pr-3 text-right font-medium">
+                  {t(m.colRuns)}
+                </th>
+                <th className="pb-2 text-right font-medium">
+                  {t(m.colAvgDuration)}
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/70">
+              {agents.map((agent) => {
+                const widthPct = Math.max(
+                  4,
+                  Math.round((agent.total_tokens / maxTokens) * 100),
+                );
+                const localPct = Math.round(agent.local_share_pct);
+                return (
+                  <tr key={agent.agent_actor_id}>
+                    <td className="max-w-[140px] truncate py-2 pr-3 font-medium text-foreground">
+                      <span title={agent.agent_display_name}>
+                        {agent.agent_display_name}
+                      </span>
+                      {agent.compactions > 0 ? (
+                        <span className="ml-1.5 text-[10.5px] font-normal text-muted-foreground">
+                          · {agent.compactions}c
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="w-24 py-2 pr-3">
+                      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="flex h-full overflow-hidden rounded-full"
+                          style={{ width: `${widthPct}%` }}
+                        >
+                          {localPct > 0 ? (
+                            <span
+                              className="h-full"
+                              style={{
+                                backgroundColor: "var(--telemetry-weights)",
+                                width: `${localPct}%`,
+                              }}
+                            />
+                          ) : null}
+                          {localPct < 100 ? (
+                            <span
+                              className="h-full"
+                              style={{
+                                backgroundColor: "var(--telemetry-kv)",
+                                width: `${100 - localPct}%`,
+                              }}
+                            />
+                          ) : null}
+                        </div>
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right font-mono text-[11px] text-foreground">
+                      {formatCompactTokens(agent.total_tokens)}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
+                      {agent.cache_hit_pct.toFixed(0)}%
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
+                      {agent.runs}
+                    </td>
+                    <td className="whitespace-nowrap py-2 text-right font-mono text-[11px] text-muted-foreground">
+                      {agent.avg_duration_ms > 0
+                        ? formatDurationMs(agent.avg_duration_ms)
+                        : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function ModelBreakdownCard({
+  maxTokens,
+  models,
+}: {
+  readonly maxTokens: number;
+  readonly models: readonly TeamHubTenantUsageModelBreakdown[];
+}) {
+  const t = useT();
+  return (
+    <section
+      className="rounded-xl border border-border bg-card p-4"
+      data-testid="usage-by-model-table"
+    >
+      <h2 className="mb-3 text-sm font-semibold text-foreground">
+        {t(m.byModelTitle)}
+      </h2>
+      {models.length === 0 ? (
+        <p className="text-xs text-muted-foreground">{t(m.noBreakdownData)}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[440px] border-collapse text-xs tabular-nums">
+            <thead>
+              <tr className="border-b border-border text-left text-[11px] font-medium text-muted-foreground">
+                <th className="pb-2 pr-3 font-medium">{t(m.colModel)}</th>
+                <th className="pb-2 pr-3 font-medium">{t(m.colTokens)}</th>
+                <th className="pb-2 pr-3 text-right font-medium">
+                  {t(m.colCacheHit)}
+                </th>
+                <th className="pb-2 pr-3 text-right font-medium">
+                  {t(m.colRuns)}
+                </th>
+                <th className="pb-2 text-right font-medium">
+                  {t(m.colCostSavings)}
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/70">
+              {models.map((row) => {
+                const widthPct = Math.max(
+                  4,
+                  Math.round((row.total_tokens / maxTokens) * 100),
+                );
+                return (
+                  <tr key={`${row.provider}:${row.model}`}>
+                    <td className="max-w-[240px] py-2 pr-3">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="truncate font-medium text-foreground"
+                          title={row.model}
+                        >
+                          {row.model}
+                        </span>
+                        <span className="shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-secondary-foreground">
+                          {row.is_local ? t(m.badgeLocal) : t(m.badgeCloud)}
+                        </span>
+                      </div>
+                      <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                        <span
+                          className="block h-full rounded-full"
+                          style={{
+                            backgroundColor: row.is_local
+                              ? "var(--telemetry-weights)"
+                              : "var(--telemetry-kv)",
+                            width: `${widthPct}%`,
+                          }}
+                        />
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 font-mono text-[11px] text-foreground">
+                      {formatCompactTokens(row.total_tokens)}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
+                      {row.cache_hit_pct.toFixed(0)}%
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3 text-right text-muted-foreground">
+                      {row.runs}
+                    </td>
+                    <td className="whitespace-nowrap py-2 text-right font-mono text-[11px]">
+                      {row.is_local ? (
+                        <span className="text-[var(--telemetry-ok)]">
+                          {t(m.savedPrefix, {
+                            amount: formatUsd(row.local_savings_usd),
+                          })}
+                        </span>
+                      ) : (
+                        <span className="text-foreground">
+                          {formatUsd(row.estimated_cloud_cost_usd)}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function UsageTelemetrySkeleton({ label }: { readonly label: string }) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className="space-y-4"
+      role="status"
+    >
+      <span className="sr-only">{label}…</span>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Skeleton className="h-24 w-full rounded-xl" />
+        <Skeleton className="h-24 w-full rounded-xl" />
+        <Skeleton className="h-24 w-full rounded-xl" />
+        <Skeleton className="h-24 w-full rounded-xl" />
+      </div>
+      <Skeleton className="h-64 w-full rounded-xl" />
+      <Skeleton className="h-28 w-full rounded-xl" />
+    </div>
+  );
+}

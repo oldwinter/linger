@@ -8,6 +8,7 @@ import type { TeamHubNeedsYouInbox } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import type { ActionCenterTab } from "../action-center/action-center-summary";
+import { OPEN_COMPOSER_CONTEXT_GAUGE_EVENT } from "../chat/composer-context-gauge";
 import { AmbientStatusBar } from "./ambient-status-bar";
 
 function createDecisionInbox(roomId: string): TeamHubNeedsYouInbox {
@@ -415,5 +416,123 @@ describe("AmbientStatusBar", () => {
       "href",
       "/t/tenant-northstar/rooms/catch-up",
     );
+  });
+
+  it("renders active-room context ring pill and conditional >=70% Antigravity quota alert pill", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
+      items: [
+        {
+          computer_id: "comp-mac-1",
+          display_name: "Studio Mac",
+          runtimes: [{ status: "ready", type: "antigravity" }],
+          status: "online",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: [],
+      running_tasks: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      counts: {
+        approval_requests: 0,
+        blocked_work_items: 0,
+        failed_tasks: 0,
+        total: 0,
+        unread_mentions: 0,
+      },
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/context-telemetry", () => ({
+      room_id: "room-active",
+      items: [
+        {
+          agent_actor_id: "actor-agent-1",
+          availability: "exact",
+          compaction_count: 0,
+          context_window: 200_000,
+          instruction_tier: "full",
+          is_local: false,
+          last_usage: {
+            cache_hit_pct: 80,
+            cache_read: 64_000,
+            cache_write: 4_000,
+            context_used_tokens: 84_000,
+            input: 12_000,
+            occupancy_pct: 42,
+            output: 4_000,
+          },
+          model: "claude-sonnet-4-6",
+          runtime_type: "claude",
+        },
+      ],
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/antigravity-accounts",
+      () => ({
+        accounts: [
+          {
+            display_name: "Work",
+            id: "acc-1",
+            is_active: true,
+            is_selected: true,
+            quota_buckets: [
+              {
+                bucket: "claude",
+                id: "bucket-claude",
+                used_percent: 78,
+                window: "5h",
+              },
+            ],
+          },
+        ],
+        computer_id: "comp-mac-1",
+        current_account: { present: true, storage_mode: "keychain" },
+        orca_installed: true,
+        source: "orca",
+        storage_mode: "keychain",
+        viewer_is_owner: true,
+      }),
+    );
+
+    const openSpy = vi.fn();
+    window.addEventListener(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, openSpy);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter>
+              <AmbientStatusBar
+                activeRoomId="room-active"
+                onOpenActionCenter={vi.fn()}
+                rooms={[]}
+                tenantId="tenant-northstar"
+              />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const contextBtn = await screen.findByTestId("status-bar-context");
+      expect(contextBtn).toHaveTextContent("42%");
+      fireEvent.click(contextBtn);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+
+      const quotaAlert = await screen.findByTestId("status-bar-quota-alert");
+      expect(quotaAlert).toHaveTextContent("Quota 78%");
+      expect(quotaAlert).toHaveAttribute(
+        "href",
+        "/t/tenant-northstar/settings/models?computer=comp-mac-1",
+      );
+    } finally {
+      window.removeEventListener(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, openSpy);
+    }
   });
 });

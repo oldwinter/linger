@@ -26,11 +26,12 @@ import { Link } from "react-router";
 import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import { useT } from "@/i18n/use-translation";
 
 import { preloadStudioAvatars } from "./avatar-preloader";
 import { liveStudioMessages as m } from "./live-studio.messages";
-import { normalizeLiveStudioTimelapse } from "./queries";
+import { normalizeLiveStudioTimelapse, splitActiveDuration } from "./queries";
 import type { TimelapseExportStage } from "./timelapse-exporter";
 import {
   readTimelapseThemePalette,
@@ -170,8 +171,16 @@ export function StudioTimelapsePanel({
       lookAroundSweeps: (count) => t(m.metricLookAroundSweeps, { count }),
       mergedPrs: (count) => t(m.metricMergedPrs, { count }),
       quotaWaits: (count) => t(m.metricQuotaWaits, { count }),
+      tokensProcessed: (tokens) => t(m.metricTokensProcessed, { tokens }),
     });
   }, [effectiveData, t]);
+
+  const activeDurationParts = useMemo(
+    () => splitActiveDuration(effectiveData?.summary?.active_duration_sec ?? 0),
+    [effectiveData?.summary?.active_duration_sec],
+  );
+  const tokensProcessed = effectiveData?.summary?.tokens_processed ?? 0;
+  const localSavingsUsd = effectiveData?.summary?.local_savings_usd ?? 0;
 
   const overflowCount = useMemo(
     () =>
@@ -751,6 +760,50 @@ export function StudioTimelapsePanel({
             <span className="text-xs font-medium text-app-muted tabular-nums">
               {elapsedSeconds}s / 10.0s
             </span>
+          </div>
+
+          {/* Overnight key stats: Active duration, Tokens processed, and Local savings */}
+          <div
+            className="grid grid-cols-2 gap-2 sm:grid-cols-3"
+            data-testid="timelapse-summary-strip"
+          >
+            <div className="rounded-lg border border-border/70 bg-app-surface-soft/50 px-3 py-2">
+              <div className="text-[11px] text-app-muted">
+                {t(m.summaryActiveDurationLabel)}
+              </div>
+              <div className="mt-0.5 text-sm font-medium text-app-ink tabular-nums">
+                {t(m.summaryActiveDurationValue, {
+                  hours: activeDurationParts.hours,
+                  mins: activeDurationParts.mins,
+                })}
+              </div>
+            </div>
+            {tokensProcessed > 0 ? (
+              <div
+                className="rounded-lg border border-border/70 bg-app-surface-soft/50 px-3 py-2"
+                data-testid="timelapse-tokens-processed"
+              >
+                <div className="text-[11px] text-app-muted">
+                  {t(m.summaryTokensProcessedLabel)}
+                </div>
+                <div className="mt-0.5 text-sm font-medium text-app-ink tabular-nums">
+                  {formatCompactTokens(tokensProcessed)}
+                </div>
+              </div>
+            ) : null}
+            {localSavingsUsd > 0 ? (
+              <div
+                className="rounded-lg border border-border/70 bg-app-surface-soft/50 px-3 py-2"
+                data-testid="timelapse-local-savings"
+              >
+                <div className="text-[11px] text-app-muted">
+                  {t(m.summaryLocalSavingsLabel)}
+                </div>
+                <div className="mt-0.5 text-sm font-medium text-app-ink tabular-nums">
+                  ${localSavingsUsd.toFixed(2)}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           {/* Zero-value-safe summary achievement watermark bar */}

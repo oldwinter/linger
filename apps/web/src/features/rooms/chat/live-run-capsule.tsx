@@ -1,20 +1,35 @@
 import { Cancel01Icon, SentIcon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useMemo, useState } from "react";
+import {
+  type CSSProperties,
+  type FormEvent,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { formatCompactTokens } from "@/components/ui/telemetry-viz";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubRunStatus,
   TeamHubRuntimePresentationEventRecord,
+  TeamHubUsageUpdatedEvent,
 } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { projectRuntimeChatPresentation } from "../runtime-status/runtime-presentation-events";
+import {
+  projectRuntimeChatPresentation,
+  type RuntimeActivityPresentation,
+} from "../runtime-status/runtime-presentation-events";
 import { roomRuntimePresentationEventsQueryOptions } from "../runtime-status/runtime-presentation-events-query";
 import { runtimeStatusMessages } from "../runtime-status/runtime-status.messages";
+import {
+  parseRecoveryRetryInfo,
+  type ParsedModelRetryInfo,
+} from "../runtime-status/runtime-tool-presentation";
 import { latestPlan, type SteerPlanStep } from "../steer-run";
 import { steerRunMessages } from "../steer-run.messages";
 import type { MessageComposition } from "./message-composer";
@@ -89,6 +104,15 @@ export function LiveRunDetailsPanel({
     [eventRecords],
   );
   const activeToolTitle = resolveActiveToolTitle(presentation);
+  const phaseState = useMemo(
+    () => resolveRunPhaseState(run, presentation),
+    [presentation, run],
+  );
+  const latestUsage = presentation?.latestUsage;
+  const recoveryState = useMemo(
+    () => resolveRecoveryState(presentation),
+    [presentation],
+  );
 
   async function handleSteerSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -157,6 +181,19 @@ export function LiveRunDetailsPanel({
           </button>
         </div>
       ) : null}
+
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <LiveRunPhaseStepper
+          activeStage={phaseState.stage}
+          toolCount={phaseState.toolCount}
+        />
+        <LiveRunTelemetryBadges
+          compacting={recoveryState.compacting}
+          latestUsage={latestUsage}
+          retryInfo={recoveryState.retry}
+        />
+      </div>
+
       {steps.length > 0 ? (
         <ol
           aria-label={t(steerRunMessages.runPlan)}
@@ -310,4 +347,286 @@ function resolveActiveToolTitle(
     if (item.title) return item.title;
   }
   return presentation.currentTitle;
+}
+
+type RunPhaseStage = 0 | 1 | 2 | 3;
+
+const NON_TOOL_ACTIVITY_KINDS = new Set<RuntimeActivityPresentation["kind"]>([
+  "interaction",
+  "message",
+  "recovery",
+  "response",
+  "review",
+]);
+
+function collectPresentationActivities(
+  presentation: ReturnType<typeof projectRuntimeChatPresentation> | undefined,
+): RuntimeActivityPresentation[] {
+  if (!presentation) return [];
+  const seen = new Map<string, RuntimeActivityPresentation>();
+  for (const item of presentation.items) {
+    if (item.type !== "status" || !item.activities) continue;
+    for (const activity of item.activities) {
+      seen.set(activity.activityId, activity);
+    }
+  }
+  return [...seen.values()];
+}
+
+function resolveRunPhaseState(
+  run: TeamHubRunStatus,
+  presentation: ReturnType<typeof projectRuntimeChatPresentation> | undefined,
+): { readonly stage: RunPhaseStage; readonly toolCount: number } {
+  const activities = collectPresentationActivities(presentation);
+  const toolActivities = activities.filter(
+    (activity) => !NON_TOOL_ACTIVITY_KINDS.has(activity.kind),
+  );
+  const toolCount = Math.max(
+    toolActivities.length,
+    presentation?.latestUsage?.tool_count ?? 0,
+  );
+  const hasActiveTool = toolActivities.some(
+    (activity) => activity.outcome === undefined,
+  );
+  const hasActiveResponding = activities.some(
+    (activity) =>
+      activity.kind === "response" &&
+      activity.title === "responding" &&
+      activity.outcome === undefined,
+  );
+  const hasOutput =
+    presentation?.items.some(
+      (item) =>
+        item.type === "message" ||
+        (item.type === "status" && (item.outputs?.length ?? 0) > 0),
+    ) ?? false;
+
+  if (hasActiveResponding || (hasOutput && !hasActiveTool)) {
+    return { stage: 3, toolCount };
+  }
+  if (hasActiveTool) {
+    return { stage: 2, toolCount };
+  }
+  const queued =
+    presentation?.currentStatus === "queued" ||
+    (!presentation?.currentStatus &&
+      (run.queued || (run.queue_ahead ?? 0) > 0));
+  if (queued) {
+    return { stage: 0, toolCount };
+  }
+  if (
+    presentation?.currentStatus === "thinking" ||
+    activities.some(
+      (activity) =>
+        activity.kind === "response" &&
+        activity.title === "awaiting_model" &&
+        activity.outcome === undefined,
+    )
+  ) {
+    return { stage: 1, toolCount };
+  }
+  if (toolCount > 0) {
+    return { stage: 2, toolCount };
+  }
+  return { stage: 1, toolCount };
+}
+
+function resolveRecoveryState(
+  presentation: ReturnType<typeof projectRuntimeChatPresentation> | undefined,
+): {
+  readonly compacting: boolean;
+  readonly retry?: ParsedModelRetryInfo;
+} {
+  const activities = collectPresentationActivities(presentation);
+  let retry: ParsedModelRetryInfo | undefined;
+  let compacting = false;
+  for (let index = activities.length - 1; index >= 0; index -= 1) {
+    const activity = activities[index];
+    if (!activity || activity.kind !== "recovery") continue;
+    if (
+      !compacting &&
+      activity.title === "context_compaction" &&
+      activity.outcome === undefined
+    ) {
+      compacting = true;
+    }
+    if (!retry && activity.title === "model_retry") {
+      retry = parseRecoveryRetryInfo(activity.entries) ?? {};
+    }
+  }
+  return { compacting, ...(retry ? { retry } : {}) };
+}
+
+function LiveRunPhaseStepper({
+  activeStage,
+  toolCount,
+}: {
+  readonly activeStage: RunPhaseStage;
+  readonly toolCount: number;
+}) {
+  const t = useT();
+  const stages: readonly {
+    readonly id: RunPhaseStage;
+    readonly label: string;
+  }[] = [
+    { id: 0, label: t(m.phaseQueued) },
+    { id: 1, label: t(m.phaseThinking) },
+    {
+      id: 2,
+      label:
+        toolCount > 0
+          ? t(m.phaseToolsCount, { count: toolCount })
+          : t(m.phaseTools),
+    },
+    { id: 3, label: t(m.phaseWriting) },
+  ];
+
+  return (
+    <ol
+      aria-label={t(m.phaseStepperAria)}
+      className="flex flex-wrap items-center gap-1 text-[11px] leading-none tabular-nums"
+      data-active-stage={activeStage}
+      data-testid="live-run-phase-stepper"
+    >
+      {stages.map((stage, index) => {
+        const isCurrent = stage.id === activeStage;
+        const isDone = stage.id < activeStage;
+        return (
+          <li className="inline-flex items-center gap-1" key={stage.id}>
+            {index > 0 ? (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "h-px w-2.5",
+                  isDone || isCurrent ? "bg-foreground/30" : "bg-border",
+                )}
+              />
+            ) : null}
+            <span
+              aria-current={isCurrent ? "step" : undefined}
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 transition-colors",
+                isCurrent
+                  ? "bg-card font-medium text-foreground shadow-outline"
+                  : isDone
+                    ? "text-muted-foreground"
+                    : "text-app-subtle/75",
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  isCurrent
+                    ? "bg-[var(--telemetry-compute)] motion-safe:animate-pulse"
+                    : isDone
+                      ? "bg-[var(--telemetry-ok)]"
+                      : "bg-border",
+                )}
+              />
+              <span>{stage.label}</span>
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function LiveRunTelemetryBadges({
+  compacting,
+  latestUsage,
+  retryInfo,
+}: {
+  readonly compacting: boolean;
+  readonly latestUsage?: TeamHubUsageUpdatedEvent;
+  readonly retryInfo?: ParsedModelRetryInfo;
+}) {
+  const t = useT();
+  const usageTokens = latestUsage
+    ? latestUsage.last_usage.input +
+      latestUsage.last_usage.cache_read +
+      latestUsage.last_usage.cache_write +
+      latestUsage.last_usage.output
+    : 0;
+  const hasUsagePill = Boolean(
+    latestUsage && (usageTokens > 0 || latestUsage.request_count > 0),
+  );
+
+  if (!retryInfo && !compacting && !hasUsagePill) return null;
+
+  const retryLabel =
+    retryInfo?.attempt && retryInfo?.httpStatus
+      ? t(m.retryBadgeAttemptHttp, {
+          attempt: retryInfo.attempt,
+          status: retryInfo.httpStatus,
+        })
+      : retryInfo?.attempt
+        ? t(m.retryBadgeAttempt, { attempt: retryInfo.attempt })
+        : t(m.retryBadgeGeneric);
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] tabular-nums">
+      {retryInfo ? (
+        <span
+          className="town-badge h-5 px-1.5 text-[10.5px] text-foreground"
+          data-testid="live-run-retry-badge"
+          style={
+            { "--town-badge-dot": "var(--telemetry-warn)" } as CSSProperties
+          }
+        >
+          <span>{retryLabel}</span>
+        </span>
+      ) : null}
+      {compacting ? (
+        <span
+          className="town-badge h-5 px-1.5 text-[10.5px] text-foreground"
+          data-testid="live-run-compaction-badge"
+          style={
+            {
+              "--town-badge-dot": "var(--telemetry-compressed)",
+            } as CSSProperties
+          }
+        >
+          <span>{t(m.compactionBadge)}</span>
+        </span>
+      ) : null}
+      {hasUsagePill && latestUsage ? (
+        <span
+          className="town-badge h-5 px-1.5 font-mono text-[10.5px] text-secondary-foreground"
+          data-testid="live-run-usage-pill"
+          style={
+            {
+              "--town-badge-dot": latestUsage.kv_degraded_reason
+                ? "var(--telemetry-warn)"
+                : "var(--telemetry-compute)",
+            } as CSSProperties
+          }
+          title={
+            latestUsage.kv_degraded_reason
+              ? t(m.liveUsageKvDegraded)
+              : undefined
+          }
+        >
+          <span>
+            {[
+              usageTokens > 0
+                ? t(m.liveUsageTokens, {
+                    tokens: formatCompactTokens(usageTokens),
+                  })
+                : null,
+              latestUsage.request_count > 0
+                ? t(m.liveUsageSteps, { count: latestUsage.request_count })
+                : null,
+              latestUsage.tool_count > 0
+                ? t(m.liveUsageTools, { count: latestUsage.tool_count })
+                : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+        </span>
+      ) : null}
+    </div>
+  );
 }

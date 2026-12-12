@@ -46,6 +46,7 @@ import {
 } from "../room-queries";
 import { ActorAvatar } from "./actor-avatar";
 import { AgentInfoContent, type AgentInfoTab } from "./agent-info-content";
+import { AgentRuntimeContextCard } from "./agent-runtime-context-card";
 import { DeleteAgentDialog } from "./delete-agent-dialog";
 import { canDeleteTenantAgent } from "./agent-permissions";
 import { useAgentDeletion } from "./use-agent-deletion";
@@ -330,6 +331,15 @@ export function AgentProfileContent({
       tenantId={tenantId}
       actor={actor}
       availability={agentAvailability}
+      runtimeContextCard={
+        <AgentRuntimeContextCard
+          actorId={actor.id}
+          client={client}
+          registration={agentRegistration}
+          roomId={roomId}
+          tenantId={tenantId}
+        />
+      }
       runtimeDetails={
         <PanelAgentRuntimeDetails
           localRuntime={agentSnapshot?.local_runtime_status}

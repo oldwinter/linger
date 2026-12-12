@@ -22,6 +22,7 @@ import { useLocation, useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { ContextRingGauge } from "@/components/ui/telemetry-viz";
 import { showToast } from "@/components/ui/toast-store";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -32,7 +33,11 @@ import type {
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import { roomMessagesQueryKey, roomQueryKey } from "../room-queries";
+import {
+  roomContextTelemetryQueryOptions,
+  roomMessagesQueryKey,
+  roomQueryKey,
+} from "../room-queries";
 import {
   SideChatContextMenu,
   type SideChatContextMenuItem,
@@ -763,6 +768,7 @@ export function SideChatStrip({
           <SideChatTabPill
             active={item.id === currentRoom.id}
             closing={mutating}
+            directRoomId={directRoomId}
             item={item}
             key={item.id}
             onClose={() => archiveSideChat(item.id)}
@@ -778,6 +784,7 @@ export function SideChatStrip({
             running={
               item.run_state === "running" || runningRoomIds.includes(item.id)
             }
+            tenantId={tenantId}
           />
         ))}
 
@@ -786,6 +793,7 @@ export function SideChatStrip({
             active
             archived
             closing={mutating}
+            directRoomId={directRoomId}
             item={currentSideChat}
             onContextMenu={(event) =>
               openSideChatContextMenu(event, currentSideChat, true)
@@ -796,6 +804,7 @@ export function SideChatStrip({
               currentSideChat.run_state === "running" ||
               runningRoomIds.includes(currentSideChat.id)
             }
+            tenantId={tenantId}
           />
         ) : null}
 
@@ -1130,26 +1139,89 @@ export function SideChatStrip({
   );
 }
 
+const SIDE_CHAT_CONTEXT_PRESSURE_THRESHOLD_PCT = 75;
+
+function SideChatContextPressureRing({
+  directRoomId,
+  sideChatId,
+  tenantId,
+}: {
+  readonly directRoomId: string;
+  readonly sideChatId: string;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const { client } = useTeamHubRuntime();
+  const query = useQuery({
+    ...roomContextTelemetryQueryOptions(
+      client,
+      tenantId,
+      directRoomId,
+      sideChatId,
+    ),
+    enabled: Boolean(
+      tenantId &&
+      directRoomId &&
+      sideChatId &&
+      typeof client.api?.GET === "function",
+    ),
+  });
+  const entry = query.data?.items[0];
+  const occupancyPct =
+    entry?.availability === "exact"
+      ? (entry.last_usage?.occupancy_pct ?? null)
+      : null;
+  if (
+    occupancyPct == null ||
+    occupancyPct < SIDE_CHAT_CONTEXT_PRESSURE_THRESHOLD_PCT
+  ) {
+    return null;
+  }
+  const rounded = Math.round(occupancyPct);
+  const label = t(sideChatMessages.contextPressureTooltip, {
+    percent: String(rounded),
+  });
+  return (
+    <span
+      aria-label={label}
+      className="inline-flex shrink-0 items-center"
+      data-testid={`side-chat-context-pressure-${sideChatId}`}
+      title={label}
+    >
+      <ContextRingGauge
+        percent={occupancyPct}
+        size={8}
+        state="exact"
+        strokeWidth={1.5}
+      />
+    </span>
+  );
+}
+
 function SideChatTabPill({
   active,
   archived = false,
   closing = false,
+  directRoomId,
   item,
   onClose,
   onContextMenu,
   onSelect,
   renaming = false,
   running,
+  tenantId,
 }: {
   active: boolean;
   archived?: boolean;
   closing?: boolean;
+  directRoomId: string;
   item: TeamHubSideChatSummary;
   onClose?: () => void;
   onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   onSelect: () => void;
   renaming?: boolean;
   running: boolean;
+  tenantId: string;
 }) {
   const t = useT();
   const unread = !active ? item.unread_message_count : 0;
@@ -1205,6 +1277,13 @@ function SideChatTabPill({
           )}
         />
         <span className="max-w-36 truncate">{item.title}</span>
+        {!archived ? (
+          <SideChatContextPressureRing
+            directRoomId={directRoomId}
+            sideChatId={item.id}
+            tenantId={tenantId}
+          />
+        ) : null}
         {archived ? (
           <span className="rounded bg-muted px-1 py-0.5 text-2xs text-muted-foreground">
             {t(sideChatMessages.archivedBadge)}

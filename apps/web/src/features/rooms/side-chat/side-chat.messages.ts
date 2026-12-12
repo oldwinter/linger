@@ -48,4 +48,5 @@ export const sideChatMessages = defineMessages("sideChat", {
   backToMainChat: "Back to main chat",
   mainContextMenuAria: "Main chat actions",
   tabContextMenuAria: "Side Chat actions",
+  contextPressureTooltip: "Context {percent}% full",
 });

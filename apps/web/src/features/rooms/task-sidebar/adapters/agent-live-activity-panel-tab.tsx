@@ -1,5 +1,6 @@
 import { ArrowLeft01Icon } from "@hugeicons/core-free-icons";
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
 
 import { ActorAvatar } from "../../members/actor-avatar";
 import { Icon } from "@/components/ui/icon";
@@ -26,6 +27,11 @@ import { PanelLoading } from "../panel-loading";
 import { sidePanelMessages } from "../side-panel.messages";
 import { activityPanelMessages as m } from "./activity-panel.messages";
 import { TaskConversationProvider } from "./task-conversation-dialog";
+import {
+  latestRuntimeUsageEvent,
+  TurnTelemetryHeader,
+  turnTelemetryFromUsageEvent,
+} from "./turn-telemetry-header";
 
 const EMPTY_MESSAGES: readonly TeamHubMessage[] = [];
 
@@ -92,6 +98,30 @@ export function AgentLiveActivityPanelTab({
   const hasEvents = events.items.length > 0;
   const pending = events.pending;
   const runStatus = events.runStatus;
+  const liveUsage = useMemo(
+    () => latestRuntimeUsageEvent(events.items),
+    [events.items],
+  );
+  const compactionCount = useMemo(
+    () =>
+      events.items.filter(
+        (record) =>
+          record.event.type === "activity.started" &&
+          record.event.kind === "recovery" &&
+          record.event.title === "context_compaction",
+      ).length,
+    [events.items],
+  );
+  const liveTurnTelemetry = useMemo(
+    () =>
+      liveUsage
+        ? turnTelemetryFromUsageEvent(liveUsage, {
+            compactionCount,
+            runCreatedAt: runStatus?.created_at,
+          })
+        : undefined,
+    [compactionCount, liveUsage, runStatus?.created_at],
+  );
   const runMetadata = runStatus
     ? {
         agentDisplayName: runStatus.agent.display_name || actorName,
@@ -183,6 +213,13 @@ export function AgentLiveActivityPanelTab({
             </p>
           </div>
         </header>
+        {liveUsage && liveTurnTelemetry ? (
+          <TurnTelemetryHeader
+            liveUsage={liveUsage}
+            runCreatedAt={runStatus?.created_at}
+            telemetry={liveTurnTelemetry}
+          />
+        ) : null}
         {events.error && !hasEvents && !waitingForDecision ? (
           <LiveActivityState
             detail={t(m.activityLoadFailedDetail)}

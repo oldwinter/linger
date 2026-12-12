@@ -100,6 +100,7 @@ export function AgentInfoContent({
   dialogs,
   onEditIdentity,
   roomId,
+  runtimeContextCard,
   runtimeDetails,
   tenantId,
 }: {
@@ -117,6 +118,7 @@ export function AgentInfoContent({
   /** Basic info actions placed after the instructions, such as removing the Agent. */
   detailsActions?: ReactNode;
   dialogs?: ReactNode;
+  runtimeContextCard?: ReactNode;
   runtimeDetails?: ReactNode;
   onEditIdentity?: () => void;
   /** Routines are listed per Room, so the Routines tab needs the open Room. */
@@ -296,6 +298,7 @@ export function AgentInfoContent({
             />
           </Link>
         </div>
+        {runtimeContextCard}
         {runtimeDetails ? (
           <section
             aria-label={t(agentInfoMessages.modelAndRuntime)}

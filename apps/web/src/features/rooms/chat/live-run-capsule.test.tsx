@@ -202,4 +202,102 @@ describe("LiveRunDetailsPanel and unified AgentStreamingStatusDock", () => {
     expect(prevented).toBe(true);
     expect(onSendSteer).not.toHaveBeenCalled();
   });
+
+  it("renders tabular elapsed timer, queue pill, 4-stage phase stepper, retry badge, and live mid-turn usage pill", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const run = makeRun({
+      created_at: new Date(Date.now() - 75_000).toISOString(),
+      queue_ahead: 2,
+      queued: true,
+    });
+    const events: TeamHubRuntimePresentationEventRecord[] = [
+      {
+        event: {
+          activity_id: "tool-1",
+          kind: "read",
+          title: "Reading schema",
+          type: "activity.started",
+        },
+        event_ordinal: "1",
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          activity_id: "retry-1",
+          content: [
+            {
+              content: JSON.stringify({
+                attempt: 2,
+                http_status: 429,
+                retry_reason: "rate_limited",
+              }),
+              format: "json",
+            },
+          ],
+          kind: "recovery",
+          title: "model_retry",
+          type: "activity.started",
+        },
+        event_ordinal: "2",
+        segment_id: "seg-1",
+      },
+      {
+        event: {
+          request_count: 3,
+          tool_count: 2,
+          tool_error_count: 0,
+          tool_total_ms: 640,
+          type: "usage.updated",
+          kv_degraded_reason: "kv_cache_evicted",
+          last_usage: {
+            cache_read: 18_000,
+            cache_write: 500,
+            input: 2_500,
+            output: 1_000,
+          },
+          cumulative_usage: {
+            cache_read: 40_000,
+            cache_write: 1_000,
+            input: 5_000,
+            output: 2_000,
+          },
+        },
+        event_ordinal: "3",
+        segment_id: "seg-1",
+      },
+    ];
+
+    renderWithQuery(
+      <AgentStreamingStatusDock
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-live",
+          roomKind: "direct",
+          tenantId: "tenant-northstar",
+        }}
+        runStatuses={[run]}
+        runtimePresentationEventsByRunStatusId={{ [run.id]: events }}
+      />,
+    );
+
+    expect(screen.getByTestId("dock-elapsed-timer")).toHaveTextContent(
+      /1m 1[4-9]s/u,
+    );
+    expect(screen.getByTestId("dock-queue-pill")).toHaveTextContent("Queue #2");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand live run details" }),
+    );
+
+    const stepper = await screen.findByTestId("live-run-phase-stepper");
+    expect(stepper).toHaveAttribute("data-active-stage", "2");
+    expect(stepper).toHaveTextContent("Tools (2)");
+    expect(screen.getByTestId("live-run-retry-badge")).toHaveTextContent(
+      "Retrying · attempt 2, HTTP 429",
+    );
+    expect(screen.getByTestId("live-run-usage-pill")).toHaveTextContent(
+      "22K tok · 3 steps · 2 tools",
+    );
+  });
 });

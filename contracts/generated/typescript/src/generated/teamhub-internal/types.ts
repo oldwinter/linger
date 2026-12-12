@@ -2933,12 +2933,80 @@ export interface components {
       outcome: components["schemas"]["AgentRuntimeActivityOutcome"];
       content?: components["schemas"]["AgentRuntimeActivityContentBlock"][];
     };
+    /**
+     * @description Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+     * @enum {string}
+     */
+    AgentRuntimeTurnMetricsGranularity: "delta" | "block" | "item";
+    AgentRuntimeUsageTokenCounts: {
+      /** Format: int64 */
+      input: number;
+      /** Format: int64 */
+      cache_read: number;
+      /** Format: int64 */
+      cache_write: number;
+      /** Format: int64 */
+      output: number;
+      /** Format: int64 */
+      reasoning?: number;
+    };
+    AgentRuntimeTurnMetricsStep: {
+      /** Format: int32 */
+      sequence: number;
+      model?: string;
+      granularity: components["schemas"]["AgentRuntimeTurnMetricsGranularity"];
+      /** Format: int64 */
+      started_at_unix_ms: number;
+      /** Format: int64 */
+      first_item_at_unix_ms?: number;
+      /** Format: int64 */
+      responded_at_unix_ms: number;
+      usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      /** Format: double */
+      kv_hit_ratio?: number;
+      /** Format: double */
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
+    };
+    AgentRuntimeUsageUpdatedEvent: {
+      /**
+       * @description discriminator enum property added by openapi-typescript
+       * @enum {string}
+       */
+      type: "usage.updated";
+      model?: string;
+      granularity?: components["schemas"]["AgentRuntimeTurnMetricsGranularity"];
+      /** Format: int64 */
+      started_at_unix_ms?: number;
+      /** Format: int64 */
+      first_item_at_unix_ms?: number;
+      /** Format: int64 */
+      responded_at_unix_ms?: number;
+      last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      /** Format: int32 */
+      request_count: number;
+      /** Format: int32 */
+      tool_count: number;
+      /** Format: int32 */
+      tool_error_count: number;
+      /** Format: int64 */
+      tool_total_ms: number;
+      /** Format: double */
+      kv_hit_ratio?: number;
+      /** Format: double */
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
+      final?: boolean;
+      steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
+    };
     AgentRuntimeOfferedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]
       | components["schemas"]["AgentRuntimePlanUpdatedEvent"]
       | components["schemas"]["AgentRuntimeActivityStartedEvent"]
       | components["schemas"]["AgentRuntimeActivityUpdatedEvent"]
-      | components["schemas"]["AgentRuntimeActivityFinishedEvent"];
+      | components["schemas"]["AgentRuntimeActivityFinishedEvent"]
+      | components["schemas"]["AgentRuntimeUsageUpdatedEvent"];
     AgentRuntimeOfferedPresentationEventItem: {
       /** @description Idempotency key of this event; a retried batch returns the stored ordinal. */
       command_id: components["schemas"]["AgentRuntimeCommandId"];

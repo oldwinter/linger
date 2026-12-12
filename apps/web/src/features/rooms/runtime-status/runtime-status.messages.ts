@@ -37,6 +37,8 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   preparingSearch: "Preparing search",
   awaitingModel: "Waiting for model",
   compactingContext: "Compacting context",
+  kvCacheDegradedNotice: "Local KV prefix cache degraded",
+  kvCacheEvictedNotice: "Local KV prefix cache evicted",
   reviewingPermission: "Reviewing permission",
   checkingCompletion: "Checking completion",
   parallelToolsActive: "{count} steps in progress",
@@ -55,6 +57,9 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   stoppedFollowUpUnconfirmedAfterLabel:
     "{reason}. Your follow-up may not have arrived.",
   elapsedMinutes: "{minutes}m",
+  elapsedSeconds: "{seconds}s",
+  elapsedMinutesSeconds: "{minutes}m {seconds}s",
+  queuePositionPill: "Queue #{position}",
   labeled: "{label}: {value}",
   openAgentStatusActivity: "Open Agent status activity",
   openAgentsWorkingActivity: "Open Agents working activity",

@@ -66,6 +66,114 @@ const RETRY_REASON_MESSAGES: Readonly<Record<string, Message<string>>> = {
   retrying: m.retryingModelRequest,
 };
 
+export interface ParsedModelRetryInfo {
+  readonly attempt?: number;
+  readonly delayMs?: number;
+  readonly httpStatus?: number;
+  readonly retryReason?: string;
+}
+
+/**
+ * Extracts structured retry metadata (`retry_reason`, `attempt`, `http_status`,
+ * `delay_ms`) from a `model_retry` recovery activity's JSON content block.
+ */
+export function parseRecoveryRetryInfo(
+  entries: readonly RuntimeActivityEntry[] = [],
+): ParsedModelRetryInfo | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry || entry.type !== "content" || entry.block.format !== "json") {
+      continue;
+    }
+    const fields = inputFields(entry.block.content);
+    const retryReason =
+      typeof fields.retry_reason === "string" && fields.retry_reason.trim()
+        ? fields.retry_reason.trim()
+        : undefined;
+    const attempt =
+      typeof fields.attempt === "number" &&
+      Number.isFinite(fields.attempt) &&
+      fields.attempt > 0
+        ? Math.floor(fields.attempt)
+        : undefined;
+    const httpStatus =
+      typeof fields.http_status === "number" &&
+      Number.isFinite(fields.http_status) &&
+      fields.http_status >= 100
+        ? Math.floor(fields.http_status)
+        : undefined;
+    const delayMs =
+      typeof fields.delay_ms === "number" &&
+      Number.isFinite(fields.delay_ms) &&
+      fields.delay_ms >= 0
+        ? Math.round(fields.delay_ms)
+        : undefined;
+    if (
+      retryReason !== undefined ||
+      attempt !== undefined ||
+      httpStatus !== undefined ||
+      delayMs !== undefined
+    ) {
+      return {
+        ...(attempt !== undefined ? { attempt } : {}),
+        ...(delayMs !== undefined ? { delayMs } : {}),
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        ...(retryReason !== undefined ? { retryReason } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
+export interface ParsedKvCacheDegradedInfo {
+  readonly cumulativeKvHitRatio?: number;
+  readonly kvDegradedReason?: string;
+  readonly kvHitRatio?: number;
+}
+
+/**
+ * Extracts structured Pi KV prefix cache diagnostics from a `kv_cache_degraded`
+ * recovery activity's JSON content block.
+ */
+export function parseKvCacheDegradedInfo(
+  entries: readonly RuntimeActivityEntry[] = [],
+): ParsedKvCacheDegradedInfo | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry || entry.type !== "content" || entry.block.format !== "json") {
+      continue;
+    }
+    const fields = inputFields(entry.block.content);
+    const kvDegradedReason =
+      typeof fields.kv_degraded_reason === "string" &&
+      fields.kv_degraded_reason.trim()
+        ? fields.kv_degraded_reason.trim()
+        : undefined;
+    const kvHitRatio =
+      typeof fields.kv_hit_ratio === "number" &&
+      Number.isFinite(fields.kv_hit_ratio)
+        ? fields.kv_hit_ratio
+        : undefined;
+    const cumulativeKvHitRatio =
+      typeof fields.cumulative_kv_hit_ratio === "number" &&
+      Number.isFinite(fields.cumulative_kv_hit_ratio)
+        ? fields.cumulative_kv_hit_ratio
+        : undefined;
+    if (
+      kvDegradedReason !== undefined ||
+      kvHitRatio !== undefined ||
+      cumulativeKvHitRatio !== undefined
+    ) {
+      return {
+        ...(cumulativeKvHitRatio !== undefined ? { cumulativeKvHitRatio } : {}),
+        ...(kvDegradedReason !== undefined ? { kvDegradedReason } : {}),
+        ...(kvHitRatio !== undefined ? { kvHitRatio } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolves the localized status message for a model retry recovery activity
  * from its structured JSON content block (`retry_reason`), never from prose.
@@ -73,17 +181,10 @@ const RETRY_REASON_MESSAGES: Readonly<Record<string, Message<string>>> = {
 export function recoveryRetryMessage(
   entries: readonly RuntimeActivityEntry[] = [],
 ): Message<string> | undefined {
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (!entry || entry.type !== "content" || entry.block.format !== "json") {
-      continue;
-    }
-    const fields = inputFields(entry.block.content);
-    const reason =
-      typeof fields.retry_reason === "string" ? fields.retry_reason.trim() : "";
-    if (reason && Object.hasOwn(RETRY_REASON_MESSAGES, reason)) {
-      return RETRY_REASON_MESSAGES[reason];
-    }
+  const parsed = parseRecoveryRetryInfo(entries);
+  const reason = parsed?.retryReason ?? "";
+  if (reason && Object.hasOwn(RETRY_REASON_MESSAGES, reason)) {
+    return RETRY_REASON_MESSAGES[reason];
   }
   return undefined;
 }
@@ -372,6 +473,13 @@ export function activityPhaseLabel(
   const { kind, title, activityId, entries } = activity;
   if (kind === "recovery") {
     if (title === "context_compaction") return t(m.compactingContext);
+    if (title === "kv_cache_degraded") {
+      const info = parseKvCacheDegradedInfo(entries);
+      if (info?.kvDegradedReason === "kv_cache_evicted") {
+        return t(m.kvCacheEvictedNotice);
+      }
+      return t(m.kvCacheDegradedNotice);
+    }
     const retry =
       recoveryRetryMessage(entries) ??
       (title === "model_retry" ? m.retryingModelRequest : undefined);
