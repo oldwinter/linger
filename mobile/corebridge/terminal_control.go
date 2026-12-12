@@ -38,7 +38,7 @@ func (r *Runtime) changeTerminalControl(ctx context.Context, payload json.RawMes
 	// Older endpoints may not acknowledge a control frame. Fail closed before
 	// the client's compatibility timeout can assume the requested mode.
 	deadline, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	err := att.SetMode(deadline, *p.Observe)
+	err := setLiveControl(deadline, att, *p.Observe)
 	cancel()
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -50,6 +50,24 @@ func (r *Runtime) changeTerminalControl(ctx context.Context, payload json.RawMes
 	}
 	ts.attachObserve = *p.Observe
 	return result, "", nil
+}
+
+// The relay upgrades the socket before its downstream PTY is ready.
+// Only retry a rejected mode frame on that same attach, never a keystroke.
+func setLiveControl(ctx context.Context, att *herdr.AttachClient, observe bool) error {
+	for att.Mode() == herdr.AttachModeWebSocket {
+		err := att.SetMode(ctx, observe)
+		var server *herdr.ClientError
+		if !errors.As(err, &server) || server.Code != "SESSION_NOT_READY" {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return herdr.ErrNotConnected
 }
 
 func (st *terminalsRuntimeState) stopAttach() {

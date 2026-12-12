@@ -300,6 +300,7 @@ func (h *fakeHerdrHarness) serveWSAttach(w http.ResponseWriter, r *http.Request)
 	writeTestWSFrame(rw, 0x2, []byte("\x1b[32mstreamed chunk\x1b[0m\n"))
 	_ = rw.Flush()
 	h.wsOnce.Do(func() { close(h.wsConnected) })
+	firstMode := true
 
 	for {
 		op, payload, err := readTestMaskedWSFrame(rw.Reader)
@@ -309,6 +310,12 @@ func (h *fakeHerdrHarness) serveWSAttach(w http.ResponseWriter, r *http.Request)
 		if op == 0x1 {
 			var frame herdr.ControlFrame
 			if json.Unmarshal(payload, &frame) == nil && frame.Type == "mode" && frame.Observe != nil {
+				if firstMode {
+					firstMode = false
+					writeTestWSFrame(rw, 0x1, []byte(`{"type":"error","code":"SESSION_NOT_READY"}`))
+					_ = rw.Flush()
+					continue
+				}
 				ack, _ := json.Marshal(map[string]any{"type": "attached", "observe": *frame.Observe})
 				writeTestWSFrame(rw, 0x1, ack)
 				_ = rw.Flush()
