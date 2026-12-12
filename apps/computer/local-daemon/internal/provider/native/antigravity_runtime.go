@@ -1893,7 +1893,6 @@ type acpUpdate struct {
 	RawInput      json.RawMessage `json:"rawInput"`
 	RawOutput     json.RawMessage `json:"rawOutput"`
 	Used          *int64          `json:"used,omitempty"`
-	Size          json.RawMessage `json:"size,omitempty"`
 	Entries       []struct {
 		Content string `json:"content"`
 		Status  string `json:"status"`

@@ -245,10 +245,15 @@ func (u byorPromptUsage) count() TokenCount {
 	}
 }
 
+type byorACPUpdate struct {
+	acpUpdate
+	Size json.RawMessage `json:"size,omitempty"`
+}
+
 func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
 	var envelope struct {
-		SessionID string    `json:"sessionId"`
-		Update    acpUpdate `json:"update"`
+		SessionID string        `json:"sessionId"`
+		Update    byorACPUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return "", nil, 0, false, false
@@ -858,12 +863,13 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	var envelope struct {
-		Update acpUpdate `json:"update"`
+		Update byorACPUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return
 	}
-	update := envelope.Update
+	update := envelope.Update.acpUpdate
+	rawSize := envelope.Update.Size
 	observed := time.Now()
 	switch update.SessionUpdate {
 	case "agent_message_chunk":
@@ -920,7 +926,7 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	case "tool_call_update":
 		t.emitToolResult(update, observed)
 	case "usage_update":
-		size, hasSize := parseAntigravityContextWindow(update.Size)
+		size, hasSize := parseAntigravityContextWindow(rawSize)
 		t.mu.Lock()
 		if hasSize && size > 0 {
 			t.discoveredContextWindow = size
