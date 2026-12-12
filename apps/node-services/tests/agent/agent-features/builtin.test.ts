@@ -369,9 +369,10 @@ describe("createBuiltinAgentFeatures", () => {
     );
     const signal = new AbortController().signal;
     const prepared = await composed.prepare({ signal });
-    expect(prepared.developerInstructions).toEqual([
-      expect.stringContaining('<user-memory version="3">'),
-    ]);
+    // <user-memory> stays out of developerInstructions to preserve Prompt Cache;
+    // it is recorded on the shared tracker and delivered via prepareInput.
+    expect(prepared.developerInstructions).toEqual([]);
+    expect(services.userMemories.latest("agent-1")?.version).toBe(3);
     expect(prepared.checks).toHaveLength(1);
     expect(
       services.agentMemory.agentMemoryProjection.prepare,

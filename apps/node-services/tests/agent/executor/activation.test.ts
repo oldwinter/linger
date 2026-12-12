@@ -913,25 +913,41 @@ describe("Context Runtime Activator", () => {
       return { activate, events, provider, ref, requests };
     };
 
-    it("writes the current memory.md into the Runtime instructions", async () => {
-      const resolveUserMemory = vi.fn(async () => ({
+    it("keeps Runtime developer instructions byte-identical across memory.md revisions while recording memory for prepareInput", async () => {
+      const userMemories = createUserMemoryTracker();
+      let currentMemory = {
         version: 7,
         markdown: "# Memory\n- Keeps orchards [2026-11-01]",
-      }));
-      const harness = wired({ services: { resolveUserMemory } });
-      const active = await harness.activate();
+      };
+      const resolveUserMemory = vi.fn(async () => currentMemory);
+      const harness = wired({ services: { resolveUserMemory, userMemories } });
+      const active1 = await harness.activate();
       try {
         expect(resolveUserMemory).toHaveBeenCalledOnce();
         expect(resolveUserMemory).toHaveBeenCalledWith(
           "agent-1",
           expect.any(AbortSignal),
         );
-        const instructions = harness.requests[0]!.agent.developerInstructions;
-        expect(instructions).toContain("base policy");
-        expect(instructions).toContain('<user-memory version="7">');
-        expect(instructions).toContain("orchards");
+        const instructionsV7 = harness.requests[0]!.agent.developerInstructions;
+        expect(instructionsV7).toBe("base policy");
+        expect(instructionsV7).not.toContain("<user-memory");
+        expect(userMemories.latest("agent-1")).toEqual(currentMemory);
       } finally {
-        await active.deactivate();
+        await active1.deactivate();
+      }
+
+      currentMemory = {
+        version: 8,
+        markdown: "# Memory\n- Keeps orchards and vineyards [2026-11-02]",
+      };
+      const active2 = await harness.activate();
+      try {
+        expect(harness.requests[1]!.agent.developerInstructions).toBe(
+          harness.requests[0]!.agent.developerInstructions,
+        );
+        expect(userMemories.latest("agent-1")).toEqual(currentMemory);
+      } finally {
+        await active2.deactivate();
       }
     });
 
@@ -1065,16 +1081,15 @@ describe("Context Runtime Activator", () => {
           expect(harness.requests[0]!.agent.developerInstructions).toBe(
             `tier:${instructionTier}`,
           );
-          expect(harness.requests[0]!.instructionTier).toBe(
-            instructionTier === "full" ? undefined : instructionTier,
-          );
+          expect(harness.requests[0]!.instructionTier).toBe(instructionTier);
         } finally {
           await active.deactivate();
         }
       },
     );
 
-    it("propagates minimal instruction tier through preflight to developer instructions and user memory", async () => {
+    it("propagates minimal instruction tier through preflight to developer instructions and user memory tracker", async () => {
+      const userMemories = createUserMemoryTracker();
       const oversized = [
         "# Memory",
         "## Communication & Working Style",
@@ -1091,7 +1106,7 @@ describe("Context Runtime Activator", () => {
       }));
       const harness = wired({
         instructionTier: "minimal",
-        services: { resolveUserMemory },
+        services: { resolveUserMemory, userMemories },
         agentResourcesResolver: {
           resolve: vi.fn(async () => ({
             effectiveSha256: "e".repeat(64),
@@ -1107,12 +1122,13 @@ describe("Context Runtime Activator", () => {
       });
       try {
         const instructions = harness.requests[0]!.agent.developerInstructions!;
-        expect(instructions).toContain("tier:minimal");
-        expect(instructions).toContain("if ./memory/ is present");
-        expect(instructions).toContain("./memory/me/memory.md");
-        expect(instructions).toContain("Keep replies to one line");
-        expect(instructions).not.toContain("Entry 39");
+        expect(instructions).toBe("tier:minimal");
+        expect(instructions).not.toContain("<user-memory");
         expect(harness.requests[0]!.instructionTier).toBe("minimal");
+        expect(
+          userMemories.instructionTier(encodeExecutionContextRef(harness.ref)),
+        ).toBe("minimal");
+        expect(userMemories.latest("agent-1")?.version).toBe(3);
       } finally {
         await active.deactivate();
       }

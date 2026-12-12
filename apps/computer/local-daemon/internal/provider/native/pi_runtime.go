@@ -166,7 +166,14 @@ func (p *piRuntime) Start(ctx context.Context, prompt string, spec RunSpec) (*Ru
 }
 
 func shouldDeferExternalMCP(contextWindow int) bool {
-	return contextWindow > 0 && contextWindow <= piMinimalSkillsMaxContextWindow
+	return piCompactSkillsByDefault || (contextWindow > 0 && contextWindow <= piMinimalSkillsMaxContextWindow)
+}
+
+func shouldDeferExternalMCPForSpec(spec RunSpec, effectiveWindow int) bool {
+	if spec.DisableMicroPrefix {
+		return effectiveWindow > 0 && effectiveWindow <= piLegacyMinimalSkillsMaxContextWindow
+	}
+	return shouldDeferExternalMCP(effectiveWindow)
 }
 
 func hasExternalMCPTarget(targets map[string]string) bool {
@@ -207,7 +214,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	if effectiveWindow <= 0 {
 		effectiveWindow = plan.spec.ContextWindow
 	}
-	wantDefer := shouldDeferExternalMCP(effectiveWindow)
+	wantDefer := shouldDeferExternalMCPForSpec(plan.spec, effectiveWindow)
 	deferChanged := proc.canSyncMCP && hasExternalMCPTarget(plan.targets) && proc.deferExternalMCP != wantDefer
 	if proc.shape == nil || proc.shape.mcp != plan.shape.mcp || deferChanged {
 		attachCtx, attachCancel := context.WithTimeout(runCtx, piAttachBudget)
@@ -336,7 +343,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	if usesMinimalSkillIndex(spec) {
 		env[piDeferExternalMCPEnvKey] = "1"
 	} else {
-		delete(env, piDeferExternalMCPEnvKey)
+		env[piDeferExternalMCPEnvKey] = "0"
 	}
 	if p.profile.ManagedMCPExtension != "" {
 		piExtensionNodePath(env, p.profile.ManagedMCPExtension)

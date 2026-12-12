@@ -92,3 +92,14 @@ export const PERSONAL_CONTEXT_METHOD_STATIC = [
   WEB,
   "</personal-context-method>",
 ].join("\n");
+
+/** Concise personal-context routing guide for the default compact tier. */
+export const PERSONAL_CONTEXT_METHOD_COMPACT = `<personal-context-method>
+When an answer needs facts about your Human's work or life:
+1. Start from what is already here (memory.md in this conversation, recent chat, and Agent Memory), then search knowledge first.
+2. Query a live source only for facts knowledge lacks or changing facts (schedules, status, contacts, deadlines, prices); check each changing fact once in its owning live source before stating it as current, and never send, book, or buy without approval.
+3. Weigh recency and authority when sources disagree; say when a fact is unconfirmed instead of guessing.
+Built-in sources (granted connected apps appear in dynamic context below):
+${SHARED}
+${WEB}
+</personal-context-method>`;

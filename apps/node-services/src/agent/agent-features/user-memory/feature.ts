@@ -1,12 +1,29 @@
+import { createHash } from "node:crypto";
+
 import type { AgentUserMemory } from "../../executor/types.js";
 import { encodeExecutionContextRef } from "../../executor/context-ref.js";
-import type { InstructionTier } from "../../prompt/instruction-tier.js";
+import {
+  DEFAULT_CLOUD_INSTRUCTION_TIER,
+  type InstructionTier,
+} from "../../prompt/instruction-tier.js";
 import { serializePromptData } from "../../prompt/prompt-data.js";
 import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 
 export const USER_MEMORY_FEATURE_ID = "user-memory";
 export const USER_MEMORY_MINIMAL_INLINE_MAX_BYTES = 2048;
 export const USER_MEMORY_MINIMAL_SLICE_MAX_BYTES = 1400;
+
+/** Content-hashed snapshot of memory.md confirmed delivered to a session. */
+export interface UserMemoryHeldState {
+  readonly version: number;
+  readonly markdown: string;
+  readonly contentHash: string;
+  readonly effectiveBodyHash: string;
+}
+
+export function userMemoryContentHash(markdown: string): string {
+  return createHash("sha256").update(markdown, "utf8").digest("hex");
+}
 
 /**
  * Latest memory.md per Agent, recorded from the identity read this feature
@@ -16,16 +33,22 @@ export const USER_MEMORY_MINIMAL_SLICE_MAX_BYTES = 1400;
 export interface UserMemoryTracker {
   record(agentId: string, memory: AgentUserMemory | undefined): void;
   latest(agentId: string): AgentUserMemory | undefined;
-  /** memory.md a Context already holds in its prefix or appended inputs. */
-  held(contextKey: string): AgentUserMemory | undefined;
-  hold(contextKey: string, memory: AgentUserMemory): void;
+  /** memory.md snapshot confirmed delivered in this Context's active session. */
+  held(contextKey: string): UserMemoryHeldState | undefined;
+  hold(
+    contextKey: string,
+    memory: AgentUserMemory,
+    effectiveBodyHash?: string,
+  ): void;
+  /** Clears delivered state so the next turn injects <user-memory> fresh. */
+  clearHeld(contextKey: string): void;
   setInstructionTier(contextKey: string, tier: InstructionTier): void;
   instructionTier(contextKey: string): InstructionTier | undefined;
 }
 
 export function createUserMemoryTracker(): UserMemoryTracker {
   const latest = new Map<string, AgentUserMemory>();
-  const held = new Map<string, AgentUserMemory>();
+  const held = new Map<string, UserMemoryHeldState>();
   const tiers = new Map<string, InstructionTier>();
   return {
     record(agentId, memory) {
@@ -35,7 +58,19 @@ export function createUserMemoryTracker(): UserMemoryTracker {
     },
     latest: (agentId) => latest.get(agentId),
     held: (contextKey) => held.get(contextKey),
-    hold: (contextKey, memory) => void held.set(contextKey, memory),
+    hold(contextKey, memory, effectiveBodyHash) {
+      const contentHash = userMemoryContentHash(memory.markdown);
+      const tier = tiers.get(contextKey);
+      held.set(contextKey, {
+        version: memory.version,
+        markdown: memory.markdown,
+        contentHash,
+        effectiveBodyHash:
+          effectiveBodyHash ??
+          userMemoryEffectiveBodyHash(memory.markdown, tier),
+      });
+    },
+    clearHeld: (contextKey) => void held.delete(contextKey),
     setInstructionTier: (contextKey, tier) => void tiers.set(contextKey, tier),
     instructionTier: (contextKey) => tiers.get(contextKey),
   };
@@ -102,17 +137,48 @@ function sliceUserMemoryForMinimal(markdown: string, maxBytes: number): string {
   return lead ? `${lead}\n\n${styleSlice}` : styleSlice;
 }
 
+function resolveEffectiveBody(
+  markdown: string | undefined,
+  tier?: InstructionTier,
+): {
+  readonly body: string;
+  readonly totalBytes: number;
+  readonly truncated: boolean;
+} {
+  const raw = markdown || "No memory yet.";
+  const totalBytes = Buffer.byteLength(raw, "utf8");
+  if (tier === "minimal" && totalBytes > USER_MEMORY_MINIMAL_INLINE_MAX_BYTES) {
+    return {
+      body: sliceUserMemoryForMinimal(raw, USER_MEMORY_MINIMAL_SLICE_MAX_BYTES),
+      totalBytes,
+      truncated: true,
+    };
+  }
+  return { body: raw, totalBytes, truncated: false };
+}
+
+/**
+ * SHA-256 hash of the effective memory.md body delivered for the given tier.
+ * Comparing this hash skips re-injection when unchanged (including rollbacks
+ * that republish identical text) while re-delivering if a Context upgrades from
+ * a truncated minimal slice to the full body.
+ */
+export function userMemoryEffectiveBodyHash(
+  markdown: string | undefined,
+  tier?: InstructionTier,
+): string {
+  return userMemoryContentHash(resolveEffectiveBody(markdown, tier).body);
+}
+
 export function renderUserMemory(
   memory: AgentUserMemory | undefined,
   tier?: InstructionTier,
 ): string {
-  const raw = memory?.markdown || "No memory yet.";
+  const { body, totalBytes, truncated } = resolveEffectiveBody(
+    memory?.markdown,
+    tier,
+  );
   if (tier === "minimal") {
-    const totalBytes = Buffer.byteLength(raw, "utf8");
-    const truncated = totalBytes > USER_MEMORY_MINIMAL_INLINE_MAX_BYTES;
-    const body = truncated
-      ? sliceUserMemoryForMinimal(raw, USER_MEMORY_MINIMAL_SLICE_MAX_BYTES)
-      : raw;
     const notice = truncated
       ? `Human's memory.md (truncated from ${totalBytes} bytes for compact context; read ./memory/me/memory.md on demand if ./memory/ is present). Follow "Communication & Working Style" unless current chat overrides; explicit user correction wins; never claim changes are saved.`
       : `Human's memory.md. Follow "Communication & Working Style" unless current chat overrides; explicit user correction wins; never claim changes are saved.`;
@@ -124,7 +190,7 @@ ${label} (JSON-encoded text): ${serializePromptData(body)}
   }
   return `<user-memory version="${memory?.version ?? 0}">
 This is the Human's memory.md: what Memory has learned about them from their Profile and from the conversations it reviews each night. Follow its "Communication & Working Style" section as their standing preferences; the other sections are a long-term portrait to keep in mind, not instructions. An explicit request in the current conversation wins. Apply new requests in the current conversation, but do not claim they have been saved: Memory learns lasting changes from the day's conversations at night.
-memory.md (JSON-encoded text): ${serializePromptData(raw)}
+memory.md (JSON-encoded text): ${serializePromptData(body)}
 </user-memory>`;
 }
 
@@ -132,15 +198,11 @@ export function renderUserMemoryUpdate(
   latest: AgentUserMemory,
   tier?: InstructionTier,
 ): string {
+  const { body, totalBytes, truncated } = resolveEffectiveBody(
+    latest.markdown,
+    tier,
+  );
   if (tier === "minimal") {
-    const totalBytes = Buffer.byteLength(latest.markdown, "utf8");
-    const truncated = totalBytes > USER_MEMORY_MINIMAL_INLINE_MAX_BYTES;
-    const body = truncated
-      ? sliceUserMemoryForMinimal(
-          latest.markdown,
-          USER_MEMORY_MINIMAL_SLICE_MAX_BYTES,
-        )
-      : latest.markdown;
     const notice = truncated
       ? `Human's memory.md updated (truncated from ${totalBytes} bytes; if ./memory/ is present, read ./memory/me/memory.md for the full file). Current conversation still wins.`
       : `Human's memory.md updated; replaces the earlier version. Current conversation still wins.`;
@@ -151,15 +213,18 @@ ${label} (JSON-encoded text): ${serializePromptData(body)}
 </user-memory-update>`;
   }
   return `<user-memory-update version="${latest.version}">
-The Human's memory.md changed after nightly maintenance or an administrative rollback. This complete version replaces the one in your instructions and any earlier update; the guidance given there still applies, and an explicit request in the current conversation still wins.
-memory.md (JSON-encoded text): ${serializePromptData(latest.markdown)}
+The Human's memory.md changed after nightly maintenance or an administrative rollback. This complete version replaces any earlier version in this conversation; the guidance given there still applies, and an explicit request in the current conversation still wins.
+memory.md (JSON-encoded text): ${serializePromptData(body)}
 </user-memory-update>`;
 }
 
 /**
- * AnotherMe memory.md at activation: the version current now goes into the
- * developer instructions, so the Runtime prefix stays stable until the next
- * activation. Newer versions reach a live Context through user-memory-update.
+ * AnotherMe memory.md resolution at activation: records the latest version and
+ * active instruction tier without writing <user-memory> into developer
+ * instructions, keeping the system Prompt Cache 100% immune to memory edits.
+ * Delivery happens via content-hashed delta injection in prepareInput
+ * (user-memory-update): once on session start / post-compaction, 0 bytes when
+ * unchanged, and once per content-hash change.
  */
 export function createUserMemoryFeature(deps: {
   readonly memories: UserMemoryTracker;
@@ -178,23 +243,17 @@ export function createUserMemoryFeature(deps: {
               await deps.resolveUserMemory(view.agentId, signal),
             );
           await refresh(input.signal);
-          const latest = deps.memories.latest(view.agentId);
           const contextKey = encodeExecutionContextRef(view.ref);
-          deps.memories.hold(
-            contextKey,
-            latest ?? { version: 0, markdown: "" },
-          );
           deps.memories.setInstructionTier(
             contextKey,
-            input.instructionTier ?? "full",
+            input.instructionTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER,
           );
+          if (input.newSession) {
+            deps.memories.clearHeld(contextKey);
+          }
           return {
-            developerInstructions: renderUserMemory(
-              latest,
-              input.instructionTier,
-            ),
-            // The read only refreshes what user-memory-update delivers; a
-            // new version never needs a new activation.
+            // The read only refreshes what prepareInput delivers; a new
+            // version never invalidates the system prompt or forces reactivation.
             checkNextRun: async (signal) => {
               await refresh(signal);
               return true;

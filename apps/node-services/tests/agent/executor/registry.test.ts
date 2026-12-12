@@ -3713,10 +3713,10 @@ describe("Execution Context AgentManager", () => {
       }),
     );
     expect(activation.agent.developerInstructions).toContain(
-      "You are an AlterEgo of the source Agent, working in the background on one delegated Task.",
+      "You are an AlterEgo working in the background on one delegated Task.",
     );
     expect(activation.agent.developerInstructions).toContain(
-      "Your final reply in each turn is the only thing the Meta receives",
+      "Your final reply is the only thing the Meta receives",
     );
     expect(harness.sources.starts).toEqual(
       expect.arrayContaining([
@@ -3752,16 +3752,18 @@ describe("Execution Context AgentManager", () => {
       ).toBe(permissionReview);
       // Each activation renders the instructions again with its own facts.
       expect(options?.agent.developerInstructions).toContain(
-        "Connected app writes",
+        "Never rerun a connected app write whose outcome is unknown",
       );
       expect(
         options?.renderDeveloperInstructions?.({
           connectedApps: false,
           connectedAppKeys: [],
           connectableAppKeys: [],
-          instructionTier: "full",
+          instructionTier: "compact",
         }),
-      ).not.toContain("Connected app writes");
+      ).not.toContain(
+        "Never rerun a connected app write whose outcome is unknown",
+      );
     },
   );
 
@@ -3774,7 +3776,7 @@ describe("Execution Context AgentManager", () => {
 
     const { agent } = await activationOf(harness, ref);
     expect(agent.developerInstructions).toContain(
-      "You work only on the active Document comment and its current Document.",
+      "You work only on the active Document comment.",
     );
     expect(agent.developerInstructions).toContain(
       "./<document-id>/comments.md",
@@ -3843,7 +3845,7 @@ describe("Execution Context AgentManager", () => {
     ).toBeLessThan(instructions?.indexOf("\n## Who you are\n") ?? -1);
     expect(instructions).not.toContain("Test Sponsor");
     expect(instructions).toContain(
-      "The current tool inventory is authoritative",
+      "teamhub <domain> <action> --help explains each",
     );
   });
 

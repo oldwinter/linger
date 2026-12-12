@@ -40,7 +40,10 @@ import type {
   ActivationFeatureView,
   ContextInstructionFacts,
 } from "../agent-features/contracts.js";
-import type { InstructionTier } from "../prompt/instruction-tier.js";
+import {
+  DEFAULT_CLOUD_INSTRUCTION_TIER,
+  type InstructionTier,
+} from "../prompt/instruction-tier.js";
 import { isWindowsShellDialect, type ShellDialect } from "../prompt/index.js";
 import {
   isLocalComputerOfflineError,
@@ -449,7 +452,7 @@ async function activateContextRuntime<TRuntimeSettings>(
         : {}),
     });
     const instructionTier: InstructionTier =
-      preflight?.instructionTier ?? "full";
+      preflight?.instructionTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER;
     const shellDialect = preflight?.shellDialect;
     signal.throwIfAborted();
     // A-class activation features own memory.md resolution and
@@ -739,7 +742,7 @@ const instructedAgent = <TRuntimeSettings>(
   const instructed =
     request.renderDeveloperInstructions &&
     (connectedApps !== undefined ||
-      instructionTier !== "full" ||
+      instructionTier !== DEFAULT_CLOUD_INSTRUCTION_TIER ||
       isWindowsShellDialect(shellDialect))
       ? request.renderDeveloperInstructions({
           connectedApps: connectedApps ?? true,
@@ -778,9 +781,7 @@ const activationBackendRequest = <TRuntimeSettings>(
   ...(request.executionEpoch ? { executionEpoch: request.executionEpoch } : {}),
   ...(request.permissionReview ? { permissionReview: true as const } : {}),
   ...(request.stopHook ? { stopHook: true as const } : {}),
-  ...(activation.instructionTier === "full"
-    ? {}
-    : { instructionTier: activation.instructionTier }),
+  instructionTier: activation.instructionTier,
   ...(request.mode === "resume"
     ? { previousSession: request.previousSession }
     : {}),

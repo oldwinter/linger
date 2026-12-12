@@ -611,7 +611,7 @@ func TestPiLaunchArguments(t *testing.T) {
 	sessionDir := filepath.Join(h.root, "args-session")
 	want := append([]string{"--mode", "rpc", "--session-dir", sessionDir, "--session-id", "args-session"}, PiRPCResourceArgs(filepath.Join(sessionDir, piInstructionsName))...)
 	want = append(want, "--model", "localmodels-byok/model", "--thinking", "off", "--name", "Title",
-		"--skill", filepath.Join(h.dir, ".agents", "skills"), "--extension", extension, "--tools", baseTools+",tool_search,mcp__*")
+		"--extension", extension, "--tools", baseTools+",tool_search,mcp__*")
 	if got := strings.Split(string(data), "\n"); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("argv\n got %q\nwant %q", got, want)
 	}
@@ -1726,25 +1726,29 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 		t.Fatalf("32K rollback launch should pass --skill, got argv %q", argvBytes)
 	}
 
-	// Context window above 64K keeps --skill and omits the inline index.
-	_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
-		AssignSessionID: "compact-128k",
-		SystemPrompt:    staticPrefix,
-		ContextWindow:   128 * 1024,
-	}))
-	if outcome.Status != statusCompleted {
-		t.Fatalf("128K run outcome = %+v", outcome)
-	}
-	argvBytes, _ = os.ReadFile(argv)
-	if !strings.Contains(string(argvBytes), "--skill\n"+filepath.Join(h.dir, ".agents", "skills")) {
-		t.Fatalf("128K launch should pass --skill, got argv %q", argvBytes)
-	}
-	compactInstructions, err := os.ReadFile(filepath.Join(h.root, "compact-128k", piInstructionsName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(compactInstructions) != staticPrefix {
-		t.Fatalf("128K instructions should equal SystemPrompt without inline index, got %q", compactInstructions)
+	// Context windows above 64K (128K, 200K, 1M) also use the compact single-line
+	// <skills> index by default and omit --skill expansion.
+	for _, cw := range []int{128 * 1024, 200_000, 1_000_000} {
+		sessionID := "compact-" + strconv.Itoa(cw)
+		_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
+			AssignSessionID: sessionID,
+			SystemPrompt:    staticPrefix,
+			ContextWindow:   cw,
+		}))
+		if outcome.Status != statusCompleted {
+			t.Fatalf("%d run outcome = %+v", cw, outcome)
+		}
+		argvBytes, _ = os.ReadFile(argv)
+		if strings.Contains(string(argvBytes), "--skill") {
+			t.Fatalf("%d launch should omit --skill with universal compact skills, got argv %q", cw, argvBytes)
+		}
+		compactInstructions, readErr := os.ReadFile(filepath.Join(h.root, sessionID, piInstructionsName))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !strings.HasPrefix(string(compactInstructions), staticPrefix+"\n\n<skills>") {
+			t.Fatalf("%d instructions should append compact skill index strictly after StaticPrefixEndMarker:\n%s", cw, compactInstructions)
+		}
 	}
 }
 
@@ -1769,14 +1773,17 @@ func TestPiMinimalSkillsThresholdMatchesNode(t *testing.T) {
 }
 
 func TestPiDeferExternalMCPHelpers(t *testing.T) {
-	if shouldDeferExternalMCP(0) {
-		t.Fatal("shouldDeferExternalMCP(0) = true, want false")
+	// Universal external MCP deferral applies across all context windows (local and cloud).
+	for _, cw := range []int{0, 16 * 1024, 32768, 65536, 65537, 128 * 1024, 200000, 1_000_000} {
+		if !shouldDeferExternalMCP(cw) {
+			t.Fatalf("shouldDeferExternalMCP(%d) = false, want true", cw)
+		}
 	}
-	if !shouldDeferExternalMCP(32768) || !shouldDeferExternalMCP(65536) {
-		t.Fatal("expected shouldDeferExternalMCP == true for <= 65536 windows")
+	if !shouldDeferExternalMCPForSpec(RunSpec{DisableMicroPrefix: true}, 16*1024) {
+		t.Fatal("expected rollback mode to keep <= 16K deferred")
 	}
-	if shouldDeferExternalMCP(65537) || shouldDeferExternalMCP(200000) {
-		t.Fatal("expected shouldDeferExternalMCP == false for > 65536 windows")
+	if shouldDeferExternalMCPForSpec(RunSpec{DisableMicroPrefix: true}, 64*1024) {
+		t.Fatal("expected rollback mode to disable deferral above 16K")
 	}
 	if hasExternalMCPTarget(nil) || hasExternalMCPTarget(map[string]string{"computer": "http://127.0.0.1:1"}) {
 		t.Fatal("expected hasExternalMCPTarget == false when only computer server is present")
@@ -1794,13 +1801,17 @@ func TestPiMinimalSkillIndexHonorsDisableMicroPrefix(t *testing.T) {
 		disableMicroPrefix bool
 		want               bool
 	}{
+		{name: "0/unknown default", contextWindow: 0, disableMicroPrefix: false, want: true},
 		{name: "16K default", contextWindow: 16 * 1024, disableMicroPrefix: false, want: true},
 		{name: "16K rollback", contextWindow: 16 * 1024, disableMicroPrefix: true, want: true},
 		{name: "32K default", contextWindow: 32 * 1024, disableMicroPrefix: false, want: true},
 		{name: "32K rollback", contextWindow: 32 * 1024, disableMicroPrefix: true, want: false},
 		{name: "64K default", contextWindow: 64 * 1024, disableMicroPrefix: false, want: true},
 		{name: "64K rollback", contextWindow: 64 * 1024, disableMicroPrefix: true, want: false},
-		{name: "128K default", contextWindow: 128 * 1024, disableMicroPrefix: false, want: false},
+		{name: "128K default", contextWindow: 128 * 1024, disableMicroPrefix: false, want: true},
+		{name: "128K rollback", contextWindow: 128 * 1024, disableMicroPrefix: true, want: false},
+		{name: "200K default", contextWindow: 200_000, disableMicroPrefix: false, want: true},
+		{name: "1M default", contextWindow: 1_000_000, disableMicroPrefix: false, want: true},
 	}
 	for _, tc := range cases {
 		spec := RunSpec{ContextWindow: tc.contextWindow, DisableMicroPrefix: tc.disableMicroPrefix}

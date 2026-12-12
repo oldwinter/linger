@@ -366,8 +366,9 @@ describe("Local Context Runtime backend", () => {
     [65_536, "minimal"],
     [65_537, "compact"],
     [131_072, "compact"],
-    [262_144, "full"],
-    [undefined, "full"],
+    [262_144, "compact"],
+    [1_000_000, "compact"],
+    [undefined, "compact"],
   ] as const)(
     "selects instruction tier for a %s-token context window: tier=%s",
     async (contextWindow, instructionTier) => {
@@ -391,42 +392,42 @@ describe("Local Context Runtime backend", () => {
   );
 
   it.each([
-    ["win32", "pi", true, { instructionTier: "full" }],
-    ["windows", "pi", true, { instructionTier: "full" }],
+    ["win32", "pi", true, { instructionTier: "compact" }],
+    ["windows", "pi", true, { instructionTier: "compact" }],
     [
       "win32",
       "pi",
       false,
-      { instructionTier: "full", shellDialect: "windows-pi" },
+      { instructionTier: "compact", shellDialect: "windows-pi" },
     ],
     [
       "windows",
       "pi",
       undefined,
-      { instructionTier: "full", shellDialect: "windows-pi" },
+      { instructionTier: "compact", shellDialect: "windows-pi" },
     ],
     [
       "win32",
       "codex",
       true,
-      { instructionTier: "full", shellDialect: "windows" },
+      { instructionTier: "compact", shellDialect: "windows" },
     ],
     [
       "win32",
       "antigravity",
       false,
-      { instructionTier: "full", shellDialect: "windows" },
+      { instructionTier: "compact", shellDialect: "windows" },
     ],
     [
       "windows",
       "codex",
       undefined,
-      { instructionTier: "full", shellDialect: "windows" },
+      { instructionTier: "compact", shellDialect: "windows" },
     ],
-    ["win32", "claude", false, { instructionTier: "full" }],
-    ["windows", "claude", undefined, { instructionTier: "full" }],
-    ["darwin", "pi", false, { instructionTier: "full" }],
-    ["linux", "codex", false, { instructionTier: "full" }],
+    ["win32", "claude", false, { instructionTier: "compact" }],
+    ["windows", "claude", undefined, { instructionTier: "compact" }],
+    ["darwin", "pi", false, { instructionTier: "compact" }],
+    ["linux", "codex", false, { instructionTier: "compact" }],
   ] as const)(
     "returns %s (%s, windowsGitBash=%s) platform shell dialect from preflight",
     async (platform, runtimeType, windowsGitBash, expected) => {
@@ -532,7 +533,7 @@ describe("Local Context Runtime backend", () => {
       const { backend, targets } = backendFixture(viewContent(FIRST).content);
       const activation = await backend.activate({
         ...requestFixture(),
-        ...(tier === "full" ? {} : { instructionTier: tier }),
+        instructionTier: tier,
       });
       await runOnce(activation, "run-1");
       await activation.deactivate();

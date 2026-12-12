@@ -589,6 +589,19 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 				t.Fatalf("uiExecCompactDescription(%s) leaked %q: %s", tc.os, stale, compact)
 			}
 		}
+		// Default unifiedUIToolsForOS emits the compact ui_exec description (~400c vs ~1,520c),
+		// while unifiedUIToolsForOSWithCompact(os, false) restores the verbose description on rollback.
+		defaultTools := unifiedUIToolsForOS(tc.os)
+		if len(defaultTools) == 0 || defaultTools[0].Name != "ui_exec" || defaultTools[0].Description != compact {
+			t.Fatalf("unifiedUIToolsForOS(%s) ui_exec description = %q, want compact %q", tc.os, defaultTools[0].Description, compact)
+		}
+		if len(defaultTools[0].Description) >= len(description)/2 {
+			t.Fatalf("compact ui_exec (%d chars) should cut >50%% of full description (%d chars)", len(defaultTools[0].Description), len(description))
+		}
+		rollbackTools := unifiedUIToolsForOSWithCompact(tc.os, false)
+		if rollbackTools[0].Description != description {
+			t.Fatalf("rollback unifiedUIToolsForOSWithCompact(%s, false) did not restore full description", tc.os)
+		}
 	}
 
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
