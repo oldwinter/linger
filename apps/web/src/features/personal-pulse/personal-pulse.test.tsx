@@ -865,4 +865,236 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     ).not.toHaveAttribute("aria-current");
     expect(screen.getAllByText("Local-first · Private desk")).toHaveLength(1);
   });
+
+  it("logs quiet Dreaming clues on snooze by default, promotes a permanent rule only on explicit opt-in, and marks edition read", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const feedbackCalls: Array<Record<string, unknown>> = [];
+    const seenSpy = vi.fn();
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/moments",
+      (): PersonalMomentsEdition =>
+        makeMomentsEdition(tenantId, {
+          clues_count: 2,
+          hidden_count: 1,
+          moments: [
+            {
+              ...makeMomentsEdition(tenantId).moments[0]!,
+              is_new: true,
+            },
+          ],
+          new_count: 1,
+        }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/seen",
+      () => {
+        seenSpy();
+        return { last_seen_at: "2026-12-09T09:00:00Z" };
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/moments/feedback",
+      (request): PersonalMomentFeedbackResponse => {
+        const body = request.body as {
+          moment_key?: string;
+          promote_to_rule?: boolean;
+          rule_text?: string;
+        };
+        feedbackCalls.push(body);
+        if (body.promote_to_rule) {
+          return {
+            action: "follow_up_later",
+            applied_rule_id: "pr_0123456789abcdef0123456789abcdef",
+            applied_rule_text: body.rule_text ?? "",
+            moment_key: body.moment_key ?? "",
+            recorded_clue: true,
+            saved_to_pocket_note: false,
+            updated_at: "2026-12-09T09:02:00Z",
+          };
+        }
+        return {
+          action: "follow_up_later",
+          moment_key: body.moment_key ?? "",
+          recorded_clue: true,
+          saved_to_pocket_note: false,
+          snoozed_until: "2026-12-09T17:00:00Z",
+          updated_at: "2026-12-09T09:01:00Z",
+        };
+      },
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/moments`);
+
+    expect(await screen.findByText("New")).toBeVisible();
+    expect(
+      screen.getByText("2 quiet clues queued for tonight's Dreaming"),
+    ).toBeVisible();
+
+    // Mark edition read calls /moments/seen
+    fireEvent.click(screen.getByRole("button", { name: "Mark read" }));
+    await waitFor(() => expect(seenSpy).toHaveBeenCalledTimes(1));
+
+    // Default Follow up later snoozes + logs clue WITHOUT promoting a permanent rule
+    fireEvent.click(screen.getByRole("button", { name: "Follow up later" }));
+    await waitFor(() => expect(feedbackCalls).toHaveLength(1));
+    expect(feedbackCalls[0]?.promote_to_rule).toBe(false);
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /Snoozed for 8h/i,
+    );
+
+    // Explicit opt-in saves a general permanent rule
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save as permanent rule" }),
+    );
+    const ruleInput = screen.getByPlaceholderText(/General rule/i);
+    fireEvent.change(ruleInput, {
+      target: { value: "Weekly synthesis updates -> Hold until evening" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
+    await waitFor(() => expect(feedbackCalls).toHaveLength(2));
+    expect(feedbackCalls[1]?.promote_to_rule).toBe(true);
+    expect(feedbackCalls[1]?.rule_text).toBe(
+      "Weekly synthesis updates -> Hold until evening",
+    );
+  });
+
+  it("renders rich linked Work Items, ready-to-verify evidence pre-fill, health reason, unlocked brief edit, and atomic spawn on Goals", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const spawnCalls: Array<Record<string, unknown>> = [];
+    const patchCalls: Array<Record<string, unknown>> = [];
+
+    let goal = makeGoal(tenantId, {
+      checkpoints: [
+        {
+          id: "cp_ready",
+          kind: "work_item",
+          linked_work_item: {
+            id: "wi_done_42",
+            kind: "issue",
+            number: 42,
+            priority: "high",
+            resolution: "completed",
+            state: "resolved",
+            title: "Ship telemetry alert",
+            updated_at: "2026-12-09T08:00:00Z",
+          },
+          ready_to_verify: true,
+          title: "Deliver telemetry alert",
+          verified: false,
+          work_item_id: "wi_done_42",
+        },
+      ],
+      contract_locked: false,
+      contract_revision: 1,
+      health: "waiting_on_you",
+      health_reason: "checkpoint_ready_to_verify",
+      linked_work_item_ids: ["wi_done_42"],
+      linked_work_items: [
+        {
+          id: "wi_done_42",
+          kind: "issue",
+          number: 42,
+          priority: "high",
+          resolution: "completed",
+          state: "resolved",
+          title: "Ship telemetry alert",
+          updated_at: "2026-12-09T08:00:00Z",
+        },
+      ],
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [goal],
+        summary: {
+          achieved: 0,
+          active: 1,
+          locked_contracts: 0,
+          total_checkpoints: 1,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}",
+      (request): PersonalGoal => {
+        const body = request.body as Record<string, unknown>;
+        patchCalls.push(body);
+        if (typeof body.title === "string") {
+          goal = { ...goal, title: body.title };
+        }
+        return goal;
+      },
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item",
+      (request) => {
+        spawnCalls.push(request.body as Record<string, unknown>);
+        return {
+          goal,
+          work_item: {
+            id: "wi_new_99",
+            kind: "issue",
+            number: 99,
+            priority: "medium",
+            state: "open",
+            title: "Advance goal: Ship Personal Pulse v2",
+            updated_at: "2026-12-09T09:00:00Z",
+          },
+        };
+      },
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/goals`);
+
+    expect(
+      await screen.findByText(
+        "A linked task completed — ready to verify and seal proof",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Task #42 completed — click Verify to seal proof"),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: "View in Tasks" })).toHaveAttribute(
+      "href",
+      `/t/${tenantId}/dashboard?goal=goal_1`,
+    );
+
+    // Clicking Verify pre-fills evidence input with completed task info
+    fireEvent.click(screen.getAllByRole("button", { name: "Verify" })[0]!);
+    expect(
+      screen.getByPlaceholderText(/Record concrete local proof/i),
+    ).toHaveValue("Completed task #42: Ship telemetry alert");
+
+    // Unlocked brief edit updates title
+    fireEvent.click(screen.getByRole("button", { name: "Edit brief" }));
+    const titleInput = screen.getByLabelText("Goal title");
+    fireEvent.change(titleInput, {
+      target: { value: "Ship Personal Pulse v2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(patchCalls).toHaveLength(1));
+    expect(patchCalls[0]?.title).toBe("Ship Personal Pulse v2");
+
+    // Atomic spawn calls the dedicated server endpoint
+    fireEvent.click(
+      screen.getByRole("button", { name: "Spawn Work Item for Goal" }),
+    );
+    await waitFor(() => expect(spawnCalls).toHaveLength(1));
+    expect(spawnCalls[0]?.assign_another_me).toBe(true);
+  });
 });

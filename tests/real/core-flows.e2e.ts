@@ -44,7 +44,7 @@ describe(
       await app.open("/");
       await expect(browser).toHaveURL(/\/t\/[^/]+\/rooms\/[^/]+\/chat$/);
 
-      await screen.getByRole("link", "Dashboard").tap();
+      await screen.getByRole("link", "Tasks").tap();
       await expect(browser).toHaveURL(/\/t\/[^/]+\/dashboard$/);
 
       const title = `Real stack E2E issue ${Date.now()}`;

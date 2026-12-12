@@ -23,6 +23,13 @@ tenantPersonalMomentsEdition:
         schema:
           type: string
           pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+      - name: include_hidden
+        in: query
+        required: false
+        description: When true, include snoozed and muted Moment cards in the returned stream.
+        schema:
+          type: boolean
+          default: false
     responses:
       "200":
         description: Live Moments edition payload for the signed-in Human.
@@ -69,6 +76,29 @@ tenantPersonalMomentFeedback:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "413":
         $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+
+tenantPersonalMomentsSeen:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Pulse]
+    operationId: markPersonalMomentsSeen
+    summary: Advance the signed-in Human's Moments edition read watermark.
+    responses:
+      "200":
+        description: Updated read watermark.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/personal-pulse.yaml#/components/schemas/MarkPersonalMomentsSeenResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
 
 tenantPersonalIdeas:
   parameters:
@@ -348,3 +378,43 @@ tenantPersonalGoal:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+
+tenantPersonalGoalSpawnWorkItem:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: goalId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Personal Pulse]
+    operationId: spawnPersonalGoalWorkItem
+    summary: Atomically create a linked Work Item for a Goal (and optional checkpoint) with Another Me assignment and boundary context.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/personal-pulse.yaml#/components/schemas/SpawnPersonalGoalWorkItemRequest"
+    responses:
+      "201":
+        description: Created Work Item and updated Goal in a single transaction.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/personal-pulse.yaml#/components/schemas/SpawnPersonalGoalWorkItemResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"

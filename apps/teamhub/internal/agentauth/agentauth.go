@@ -515,7 +515,7 @@ func businessCapabilityForPolicy(i Authorization, action string, policy ActionPo
 	case "wiki_sync_export", "wiki_sync_pull", "wiki_garden_export":
 		// Bulk Wiki Vault sync and Knowledge Garden export require a Meta Context with a bound Human owner.
 		return i.ParticipantTaskID == "" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"
-	case "get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile":
+	case "get_personal_profile", "get_personal_goals", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile":
 		// Only an AnotherMe acts on its owner's Profile, from its Meta or a Task.
 		return i.AgentType == "anotherme" && i.UserArtifactOwnerActorID != "" && i.Target.Kind != "document"
 	case "ask_herdr_pane", "ask_herdr_core_terminal":

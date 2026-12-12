@@ -1,0 +1,29 @@
+personalGoalsQuery:
+  post:
+    tags: [Agent Business API]
+    operationId: queryAgentPersonalGoals
+    summary: Read the owner Human's Personal Goals, locked acceptance checkpoints, and execution boundaries (read-only)
+    security: [{ agentBearer: [] }]
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-personal-pulse.yaml#/components/schemas/AgentPersonalGoalsQueryRequest"
+    responses:
+      "200":
+        description: Read-only snapshot of the owner Human's Personal Goals and host-locked acceptance contracts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-personal-pulse.yaml#/components/schemas/AgentPersonalGoalsQueryResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

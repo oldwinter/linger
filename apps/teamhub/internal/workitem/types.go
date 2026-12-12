@@ -86,6 +86,8 @@ type Item struct {
 	// Mandate is set when Another Me created the Work Item under one of its
 	// Human's rules.
 	Mandate    *ItemMandate `json:"mandate,omitempty"`
+	GoalID     *string      `json:"goal_id,omitempty"`
+	GoalTitle  *string      `json:"goal_title,omitempty"`
 	ArchivedAt *time.Time   `json:"archived_at,omitempty"`
 	CreatedAt  time.Time    `json:"created_at"`
 	UpdatedAt  time.Time    `json:"updated_at"`
@@ -114,6 +116,7 @@ type ListFilter struct {
 	AssigneeActorID string
 	OriginRoomID    string
 	WorkRoomID      string
+	GoalID          string
 	IncludeArchived bool
 }
 
@@ -136,6 +139,7 @@ type CreateInput struct {
 	AssigneeActorIDs    []string       `json:"assignee_actor_ids"`
 	AssigneeActorIDsSet bool           `json:"-"`
 	OriginRoomID        string         `json:"origin_room_id,omitempty"`
+	GoalID              string         `json:"goal_id,omitempty"`
 	ExternalLinks       []ExternalLink `json:"external_links,omitempty"`
 }
 
@@ -151,6 +155,8 @@ type UpdateInput struct {
 	SnoozedUntil       *time.Time      `json:"snoozed_until,omitempty"`
 	ClearSnooze        bool            `json:"clear_snooze,omitempty"`
 	ExternalLinks      *[]ExternalLink `json:"external_links,omitempty"`
+	GoalID             *string         `json:"goal_id,omitempty"`
+	ClearGoal          bool            `json:"clear_goal,omitempty"`
 }
 
 // TransitionInput defines target state and optional metadata for a Work Item state transition.

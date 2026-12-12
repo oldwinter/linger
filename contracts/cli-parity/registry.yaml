@@ -2764,6 +2764,13 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Deleting a host-owned Goal is strictly human-only.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item
+    operation_id: spawnPersonalGoalWorkItem
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Atomically spawning and binding a Work Item from a host-owned Goal is a human-only UI command deck action.
   - method: GET
     path: /v0/tenants/{tenantId}/personal-pulse/ideas
     operation_id: listPersonalIdeas
@@ -2820,6 +2827,13 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Tuning Proactive Dreaming rules from Moments feedback is strictly human-only.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-pulse/moments/seen
+    operation_id: markPersonalMomentsSeen
+    domain: personal-pulse
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human private Moments edition read-watermark UI workflow endpoint.
   - method: GET
     path: /v0/tenants/{tenantId}/personal-profile
     operation_id: getPersonalProfile

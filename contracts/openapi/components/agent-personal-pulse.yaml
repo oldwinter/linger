@@ -1,0 +1,103 @@
+components:
+  schemas:
+    AgentPersonalGoalsQueryRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum: [all, active, paused, achieved, archived]
+          default: active
+
+    AgentPersonalGoalCheckpoint:
+      type: object
+      additionalProperties: false
+      required: [id, title, kind, verified]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        kind:
+          type: string
+        verified:
+          type: boolean
+        ready_to_verify:
+          type: boolean
+        work_item_id:
+          type: string
+        evidence_note:
+          type: string
+
+    AgentPersonalGoalBoundaries:
+      type: object
+      additionalProperties: false
+      properties:
+        write_policy:
+          type: string
+        budget_cap:
+          type: string
+        quiet_hours:
+          type: string
+        notes:
+          type: string
+
+    AgentPersonalGoal:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - outcome
+        - status
+        - health
+        - cadence
+        - contract_locked
+        - contract_revision
+        - progress_percent
+        - checkpoints
+        - boundaries
+        - linked_work_item_ids
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        outcome:
+          type: string
+        status:
+          type: string
+        health:
+          type: string
+        health_reason:
+          type: string
+        cadence:
+          type: string
+        target_date:
+          type: string
+        contract_locked:
+          type: boolean
+        contract_revision:
+          type: integer
+        progress_percent:
+          type: integer
+        checkpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentPersonalGoalCheckpoint"
+        boundaries:
+          $ref: "#/components/schemas/AgentPersonalGoalBoundaries"
+        linked_work_item_ids:
+          type: array
+          items:
+            type: string
+
+    AgentPersonalGoalsQueryResponse:
+      type: object
+      additionalProperties: false
+      required: [goals]
+      properties:
+        goals:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentPersonalGoal"

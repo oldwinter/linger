@@ -87,7 +87,7 @@ describe("jump places", () => {
       "product-v0",
       "Nov 12, 15:30",
       "Nov 10, 09:00",
-      "Dashboard",
+      "Tasks",
       "Library",
       "Moments",
       "Ideas",
@@ -110,7 +110,7 @@ describe("jump places", () => {
       "Models",
     ]);
     expect(places.some((place) => place.title === "A thread")).toBe(false);
-    expect(places.find((place) => place.title === "Dashboard")?.path).toBe(
+    expect(places.find((place) => place.title === "Tasks")?.path).toBe(
       "/t/tenant%20northstar/dashboard",
     );
     expect(places.find((place) => place.title === "Library")?.path).toBe(
@@ -169,7 +169,7 @@ describe("jump places", () => {
     ).toEqual(["Models"]);
     expect(
       filterJumpPlaces(places, "\u4efb\u52a1").map((place) => place.title),
-    ).toEqual(["Dashboard"]);
+    ).toEqual(["Tasks"]);
     expect(
       filterJumpPlaces(places, "\u76ee\u6807").map((place) => place.title),
     ).toEqual(["Goals"]);

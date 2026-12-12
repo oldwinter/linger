@@ -9,6 +9,7 @@ export type WorkItemDashboardAssignment = "all" | "mine" | "unassigned";
 
 export interface WorkItemDashboardFilters {
   room: string;
+  goal: string;
   state: WorkItemDashboardState | "";
   priority: WorkItemDashboardPriority | "";
   assignment: WorkItemDashboardAssignment;
@@ -37,6 +38,7 @@ export const EMPTY_WORK_ITEM_DASHBOARD_FILTERS: WorkItemDashboardFilters = {
   archived: false,
   assignment: "all",
   execution: "",
+  goal: "",
   priority: "",
   room: "",
   state: "",
@@ -95,6 +97,7 @@ export function createWorkItemDashboardFilters(
         searchParams.get("execution"),
         WORK_ITEM_DASHBOARD_EXECUTION_STATUSES,
       ) ?? "",
+    goal: searchParams.get("goal")?.trim() ?? "",
     priority:
       oneOf(searchParams.get("priority"), WORK_ITEM_DASHBOARD_PRIORITIES) ?? "",
     room: searchParams.get("room")?.trim() ?? "",
@@ -108,6 +111,7 @@ export function workItemDashboardFiltersSearch(
 ): string {
   const searchParams = new URLSearchParams();
   if (filters.room) searchParams.set("room", filters.room);
+  if (filters.goal) searchParams.set("goal", filters.goal);
   if (filters.text.trim()) searchParams.set("q", filters.text);
   if (filters.state) searchParams.set("state", filters.state);
   if (filters.priority) searchParams.set("priority", filters.priority);
@@ -169,6 +173,7 @@ export function workItemDashboardListFilterSearch(
     workItemDashboardFiltersSearch(filters),
   );
   searchParams.delete("room");
+  searchParams.delete("goal");
   searchParams.delete("q");
   return searchParams.toString();
 }

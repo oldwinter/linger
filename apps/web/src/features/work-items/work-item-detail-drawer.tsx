@@ -1,6 +1,7 @@
 import {
   Cancel01Icon,
   Delete02Icon,
+  Flag01Icon,
   PencilEdit02Icon,
   PlusSignIcon,
 } from "@hugeicons/core-free-icons";
@@ -592,6 +593,23 @@ export function WorkItemDetailDrawer({
                     className="mt-0"
                     links={item.external_links}
                   />
+                </dd>
+              </>
+            ) : null}
+
+            {item.goal_id ? (
+              <>
+                <dt className="text-muted-foreground">{t(m.goal)}</dt>
+                <dd className="min-w-0 [overflow-wrap:anywhere]">
+                  <Link
+                    className="inline-flex max-w-full items-center gap-1 font-medium text-app-link hover:underline"
+                    to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
+                  >
+                    <Icon className="shrink-0" icon={Flag01Icon} size={12} />
+                    <span className="truncate">
+                      {item.goal_title || t(m.openGoal)}
+                    </span>
+                  </Link>
                 </dd>
               </>
             ) : null}

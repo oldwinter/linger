@@ -246,6 +246,12 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
       void queryClient.invalidateQueries({
         queryKey: needsYouInboxQueryKey(tenantId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "goals", tenantId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "moments", tenantId],
+      });
     },
   });
 }
@@ -309,6 +315,12 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
       void queryClient.invalidateQueries({
         queryKey: needsYouInboxQueryKey(tenantId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "goals", tenantId],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["personal-pulse", "moments", tenantId],
+      });
     },
   });
 }
@@ -339,6 +351,12 @@ export function refreshWorkItemsAfterArchive(
   }
   void queryClient.invalidateQueries({
     queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
+  });
+  void queryClient.invalidateQueries({
+    queryKey: ["personal-pulse", "goals", tenantId],
+  });
+  void queryClient.invalidateQueries({
+    queryKey: ["personal-pulse", "moments", tenantId],
   });
 }
 

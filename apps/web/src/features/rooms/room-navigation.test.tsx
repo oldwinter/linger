@@ -159,7 +159,7 @@ describe("Room navigation", () => {
         "Library",
         "Pulse",
         "Wiki",
-        "Dashboard",
+        "Tasks",
         "Connectors",
       ]);
       expect(
@@ -271,7 +271,7 @@ describe("Room navigation", () => {
         "Library",
         "Pulse",
         "Wiki",
-        "Dashboard",
+        "Tasks",
         "Connectors",
       ]);
       const toolbar = await screen.findByRole("toolbar", {
@@ -546,7 +546,7 @@ describe("Room navigation", () => {
       "Library",
       "Pulse",
       "Wiki",
-      "Dashboard",
+      "Tasks",
       "Connectors",
     ]) {
       const link = screen.getByRole("link", { name: label });
@@ -674,7 +674,7 @@ describe("Room navigation", () => {
     ["/ideas", "Pulse"],
     ["/goals", "Pulse"],
     ["/apps", "Connectors"],
-    ["/work-items/wi-1", "Dashboard"],
+    ["/work-items/wi-1", "Tasks"],
     ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
     ["/library/remembered", "Wiki"],
@@ -750,7 +750,7 @@ describe("Room navigation", () => {
 
     renderNavigation(fixture, new QueryClient());
 
-    const dashboardLink = screen.getByRole("link", { name: "Dashboard" });
+    const dashboardLink = screen.getByRole("link", { name: "Tasks" });
     expect(dashboardLink).toHaveAttribute(
       "href",
       `/t/${fixture.tenant.id}/dashboard`,
@@ -1258,14 +1258,7 @@ describe("Room navigation", () => {
       within(primary)
         .getAllByRole("link")
         .map((link) => link.getAttribute("aria-label")),
-    ).toEqual([
-      "Messages",
-      "Library",
-      "Pulse",
-      "Wiki",
-      "Dashboard",
-      "Connectors",
-    ]);
+    ).toEqual(["Messages", "Library", "Pulse", "Wiki", "Tasks", "Connectors"]);
 
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     const moreMenu = screen.getByRole("menu", { name: "More" });
@@ -1370,7 +1363,7 @@ describe("Room navigation", () => {
       "Library",
       "Pulse",
       "Wiki",
-      "Dashboard",
+      "Tasks",
       "Connectors",
       "Live Studio",
     ]);

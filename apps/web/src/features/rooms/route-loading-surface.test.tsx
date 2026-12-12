@@ -32,7 +32,7 @@ describe("AuthenticatedRouteLoading", () => {
 
   it.each([
     ["/t/tenant-northstar/documents/document-1", "Document", "document"],
-    ["/t/tenant-northstar/dashboard/work-item-a", "Dashboard", "dashboard"],
+    ["/t/tenant-northstar/dashboard/work-item-a", "Tasks", "dashboard"],
     ["/t/tenant-northstar/library/my-documents", "Library", "library"],
     ["/t/tenant-northstar/library/wiki", "Wiki", "library"],
     ["/t/tenant-northstar/wiki-preview", "Wiki", "library"],

@@ -6397,6 +6397,7 @@ func (e PersonalMomentFeedbackAction) Valid() bool {
 
 // Defines values for PersonalMomentKind.
 const (
+	PersonalMomentKindCheckpointReady  PersonalMomentKind = "checkpoint_ready"
 	PersonalMomentKindDreamingRule     PersonalMomentKind = "dreaming_rule"
 	PersonalMomentKindGoalCheckpoint   PersonalMomentKind = "goal_checkpoint"
 	PersonalMomentKindGoalDrift        PersonalMomentKind = "goal_drift"
@@ -6405,12 +6406,15 @@ const (
 	PersonalMomentKindPocketReflection PersonalMomentKind = "pocket_reflection"
 	PersonalMomentKindUndercurrent     PersonalMomentKind = "undercurrent"
 	PersonalMomentKindWorkCompleted    PersonalMomentKind = "work_completed"
+	PersonalMomentKindWorkFailed       PersonalMomentKind = "work_failed"
 	PersonalMomentKindWorkRunning      PersonalMomentKind = "work_running"
 )
 
 // Valid indicates whether the value is a known member of the PersonalMomentKind enum.
 func (e PersonalMomentKind) Valid() bool {
 	switch e {
+	case PersonalMomentKindCheckpointReady:
+		return true
 	case PersonalMomentKindDreamingRule:
 		return true
 	case PersonalMomentKindGoalCheckpoint:
@@ -6426,6 +6430,8 @@ func (e PersonalMomentKind) Valid() bool {
 	case PersonalMomentKindUndercurrent:
 		return true
 	case PersonalMomentKindWorkCompleted:
+		return true
+	case PersonalMomentKindWorkFailed:
 		return true
 	case PersonalMomentKindWorkRunning:
 		return true
@@ -16530,6 +16536,12 @@ type ManagedSetupRuntime string
 // ManifestVersion Immutable strict Semantic Version for a Skill Manifest.
 type ManifestVersion = string
 
+// MarkPersonalMomentsSeenResponse defines model for MarkPersonalMomentsSeenResponse.
+type MarkPersonalMomentsSeenResponse struct {
+	// LastSeenAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSeenAt Timestamp `json:"last_seen_at"`
+}
+
 // MeetingFiles defines model for MeetingFiles.
 type MeetingFiles struct {
 	CaptureId           string    `json:"capture_id"`
@@ -17367,13 +17379,17 @@ type PersonalGoal struct {
 	CreatedAt Timestamp          `json:"created_at"`
 	Health    PersonalGoalHealth `json:"health"`
 
+	// HealthReason Structured reason explaining the live derived Goal health state.
+	HealthReason *string `json:"health_reason,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id Id `json:"id"`
 
 	// LastCheckinAt UTC timestamp in RFC 3339 format with an explicit offset.
-	LastCheckinAt     *Timestamp `json:"last_checkin_at,omitempty"`
-	LinkedWorkItemIds []Id       `json:"linked_work_item_ids"`
-	Outcome           string     `json:"outcome"`
+	LastCheckinAt     *Timestamp                    `json:"last_checkin_at,omitempty"`
+	LinkedWorkItemIds []Id                          `json:"linked_work_item_ids"`
+	LinkedWorkItems   *[]PersonalGoalLinkedWorkItem `json:"linked_work_items,omitempty"`
+	Outcome           string                        `json:"outcome"`
 
 	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OwnerActorId    Id  `json:"owner_actor_id"`
@@ -17406,12 +17422,16 @@ type PersonalGoalCadence string
 // PersonalGoalCheckpoint defines model for PersonalGoalCheckpoint.
 type PersonalGoalCheckpoint struct {
 	// EvidenceDigest Host-computed SHA-256 prefix over verified evidence text so completion stays auditable.
-	EvidenceDigest *string                    `json:"evidence_digest,omitempty"`
-	EvidenceNote   *string                    `json:"evidence_note,omitempty"`
-	Id             string                     `json:"id"`
-	Kind           PersonalGoalCheckpointKind `json:"kind"`
-	Title          string                     `json:"title"`
-	Verified       bool                       `json:"verified"`
+	EvidenceDigest *string                     `json:"evidence_digest,omitempty"`
+	EvidenceNote   *string                     `json:"evidence_note,omitempty"`
+	Id             string                      `json:"id"`
+	Kind           PersonalGoalCheckpointKind  `json:"kind"`
+	LinkedWorkItem *PersonalGoalLinkedWorkItem `json:"linked_work_item,omitempty"`
+
+	// ReadyToVerify True when the linked Work Item is resolved as completed and the checkpoint has not yet been host-verified.
+	ReadyToVerify *bool  `json:"ready_to_verify,omitempty"`
+	Title         string `json:"title"`
+	Verified      bool   `json:"verified"`
 
 	// VerifiedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	VerifiedAt *Timestamp `json:"verified_at,omitempty"`
@@ -17447,6 +17467,24 @@ type PersonalGoalCheckpointVerificationInput struct {
 
 // PersonalGoalHealth defines model for PersonalGoalHealth.
 type PersonalGoalHealth string
+
+// PersonalGoalLinkedWorkItem defines model for PersonalGoalLinkedWorkItem.
+type PersonalGoalLinkedWorkItem struct {
+	// ExecutionStatus A delegated Task's state. None is terminal: a Meta message wakes every state but running.
+	ExecutionStatus *TaskExecutionStatus `json:"execution_status,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id                  `json:"id"`
+	Kind       WorkItemKind        `json:"kind"`
+	Number     int64               `json:"number"`
+	Priority   WorkItemPriority    `json:"priority"`
+	Resolution *WorkItemResolution `json:"resolution,omitempty"`
+	State      WorkItemState       `json:"state"`
+	Title      string              `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
 
 // PersonalGoalListResponse defines model for PersonalGoalListResponse.
 type PersonalGoalListResponse struct {
@@ -17567,10 +17605,20 @@ type PersonalMomentFeedbackAction string
 
 // PersonalMomentFeedbackRequest defines model for PersonalMomentFeedbackRequest.
 type PersonalMomentFeedbackRequest struct {
-	Action       PersonalMomentFeedbackAction `json:"action"`
-	MomentKey    string                       `json:"moment_key"`
-	Note         *string                      `json:"note,omitempty"`
-	SubjectTitle *string                      `json:"subject_title,omitempty"`
+	Action     PersonalMomentFeedbackAction `json:"action"`
+	MomentKey  string                       `json:"moment_key"`
+	MomentKind *string                      `json:"moment_kind,omitempty"`
+	Note       *string                      `json:"note,omitempty"`
+
+	// PromoteToRule When true, explicitly writes a permanent human Proactive Rule instead of only recording a Dreaming clue.
+	PromoteToRule *bool `json:"promote_to_rule,omitempty"`
+
+	// RuleText Optional custom general rule text used when promote_to_rule is true.
+	RuleText *string `json:"rule_text,omitempty"`
+
+	// SnoozeHours Optional snooze duration in hours for follow_up_later (defaults to 8 hours).
+	SnoozeHours  *int    `json:"snooze_hours,omitempty"`
+	SubjectTitle *string `json:"subject_title,omitempty"`
 }
 
 // PersonalMomentFeedbackResponse defines model for PersonalMomentFeedbackResponse.
@@ -17579,7 +17627,12 @@ type PersonalMomentFeedbackResponse struct {
 	AppliedRuleId     *string                      `json:"applied_rule_id,omitempty"`
 	AppliedRuleText   *string                      `json:"applied_rule_text,omitempty"`
 	MomentKey         string                       `json:"moment_key"`
+	Muted             *bool                        `json:"muted,omitempty"`
+	RecordedClue      *bool                        `json:"recorded_clue,omitempty"`
 	SavedToPocketNote bool                         `json:"saved_to_pocket_note"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	UpdatedAt Timestamp `json:"updated_at"`
@@ -17590,13 +17643,24 @@ type PersonalMomentItem struct {
 	Category       PersonalMomentCategory        `json:"category"`
 	FeedbackAction *PersonalMomentFeedbackAction `json:"feedback_action,omitempty"`
 	FeedbackRuleId *string                       `json:"feedback_rule_id,omitempty"`
-	Key            string                        `json:"key"`
-	Kind           PersonalMomentKind            `json:"kind"`
-	Proof          *PersonalMomentProof          `json:"proof,omitempty"`
-	RoutePath      *string                       `json:"route_path,omitempty"`
-	SourceLabel    string                        `json:"source_label"`
-	SourceRef      *string                       `json:"source_ref,omitempty"`
-	Summary        string                        `json:"summary"`
+
+	// GoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GoalId *Id `json:"goal_id,omitempty"`
+
+	// IsNew True when this Moment occurred after the Human's last seen Moments watermark.
+	IsNew         *bool                `json:"is_new,omitempty"`
+	Key           string               `json:"key"`
+	Kind          PersonalMomentKind   `json:"kind"`
+	Muted         *bool                `json:"muted,omitempty"`
+	PriorityScore *int                 `json:"priority_score,omitempty"`
+	Proof         *PersonalMomentProof `json:"proof,omitempty"`
+	RoutePath     *string              `json:"route_path,omitempty"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	SourceLabel  string     `json:"source_label"`
+	SourceRef    *string    `json:"source_ref,omitempty"`
+	Summary      string     `json:"summary"`
 
 	// Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 	Timestamp Timestamp `json:"timestamp"`
@@ -17626,17 +17690,28 @@ type PersonalMomentsDreamingRule struct {
 
 // PersonalMomentsEditionResponse defines model for PersonalMomentsEditionResponse.
 type PersonalMomentsEditionResponse struct {
+	// CluesCount Number of quiet learning clues waiting for nightly Dreaming.
+	CluesCount      *int                           `json:"clues_count,omitempty"`
 	DreamingRules   []PersonalMomentsDreamingRule  `json:"dreaming_rules"`
 	EditionSlot     PersonalMomentsEditionSlot     `json:"edition_slot"`
 	FocusPriorities []PersonalMomentsFocusPriority `json:"focus_priorities"`
 
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	GeneratedAt      Timestamp              `json:"generated_at"`
-	Headline         string                 `json:"headline"`
-	Metrics          PersonalMomentsMetrics `json:"metrics"`
-	Moments          []PersonalMomentItem   `json:"moments"`
-	ReferenceDay     string                 `json:"reference_day"`
-	SummaryNarration string                 `json:"summary_narration"`
+	GeneratedAt Timestamp `json:"generated_at"`
+	Headline    string    `json:"headline"`
+
+	// HiddenCount Number of snoozed or muted Moment cards omitted from the default stream.
+	HiddenCount *int `json:"hidden_count,omitempty"`
+
+	// LastSeenAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastSeenAt *Timestamp             `json:"last_seen_at,omitempty"`
+	Metrics    PersonalMomentsMetrics `json:"metrics"`
+	Moments    []PersonalMomentItem   `json:"moments"`
+
+	// NewCount Number of visible Moments newer than last_seen_at.
+	NewCount         *int   `json:"new_count,omitempty"`
+	ReferenceDay     string `json:"reference_day"`
+	SummaryNarration string `json:"summary_narration"`
 }
 
 // PersonalMomentsEditionSlot defines model for PersonalMomentsEditionSlot.
@@ -19924,6 +19999,24 @@ type SlackConversationPage struct {
 	NextCursor    *string             `json:"next_cursor,omitempty"`
 }
 
+// SpawnPersonalGoalWorkItemRequest defines model for SpawnPersonalGoalWorkItemRequest.
+type SpawnPersonalGoalWorkItemRequest struct {
+	AssignAnotherMe *bool   `json:"assign_another_me,omitempty"`
+	CheckpointId    *string `json:"checkpoint_id,omitempty"`
+	Description     *string `json:"description,omitempty"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId *Id               `json:"origin_room_id,omitempty"`
+	Priority     *WorkItemPriority `json:"priority,omitempty"`
+	Title        string            `json:"title"`
+}
+
+// SpawnPersonalGoalWorkItemResponse defines model for SpawnPersonalGoalWorkItemResponse.
+type SpawnPersonalGoalWorkItemResponse struct {
+	Goal     PersonalGoal `json:"goal"`
+	WorkItem WorkItem     `json:"work_item"`
+}
+
 // StateVector defines model for StateVector.
 type StateVector = string
 
@@ -20839,6 +20932,9 @@ type UpdatePersonalGoalRequest struct {
 	ContractLocked           *bool                                    `json:"contract_locked,omitempty"`
 	ExpectedContractRevision *int                                     `json:"expected_contract_revision,omitempty"`
 	Health                   *PersonalGoalHealth                      `json:"health,omitempty"`
+
+	// HealthReason Structured reason explaining the live derived Goal health state.
+	HealthReason *string `json:"health_reason,omitempty"`
 
 	// LinkWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	LinkWorkItemId *Id                 `json:"link_work_item_id,omitempty"`
@@ -22041,6 +22137,12 @@ type WorkItem struct {
 	// ExternalLinks Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item.
 	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
 
+	// GoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GoalId *Id `json:"goal_id,omitempty"`
+
+	// GoalTitle Display title of the linked Personal Goal when owned by the signed-in Human.
+	GoalTitle *string `json:"goal_title,omitempty"`
+
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id           `json:"id"`
 	Kind WorkItemKind `json:"kind"`
@@ -22231,7 +22333,10 @@ type WorkItemCreateRequest struct {
 	AssigneeActorIds *[]Id                   `json:"assignee_actor_ids,omitempty"`
 	Description      *string                 `json:"description,omitempty"`
 	ExternalLinks    *[]WorkItemExternalLink `json:"external_links,omitempty"`
-	Kind             WorkItemKind            `json:"kind"`
+
+	// GoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GoalId *Id          `json:"goal_id,omitempty"`
+	Kind   WorkItemKind `json:"kind"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	OriginRoomId       *Id               `json:"origin_room_id,omitempty"`
@@ -22344,15 +22449,21 @@ type WorkItemTransitionRequest struct {
 
 // WorkItemUpdateRequest defines model for WorkItemUpdateRequest.
 type WorkItemUpdateRequest struct {
+	// ClearGoal When true, removes any linked Personal Goal from this Work Item.
+	ClearGoal *bool `json:"clear_goal,omitempty"`
+
 	// ClearSnooze When true, clears snoozed_until on the Work Item.
 	ClearSnooze     *bool   `json:"clear_snooze,omitempty"`
 	Description     *string `json:"description,omitempty"`
 	ExpectedVersion int64   `json:"expected_version"`
 
 	// ExternalLinks Replaces the Work Item's structured external links.
-	ExternalLinks      *[]WorkItemExternalLink `json:"external_links,omitempty"`
-	Priority           *WorkItemPriority       `json:"priority,omitempty"`
-	ReferencedActorIds *[]Id                   `json:"referenced_actor_ids,omitempty"`
+	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
+
+	// GoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GoalId             *Id               `json:"goal_id,omitempty"`
+	Priority           *WorkItemPriority `json:"priority,omitempty"`
+	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
 
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
@@ -22978,6 +23089,9 @@ type ListPersonalIdeasParamsStatus string
 type GetPersonalMomentsEditionParams struct {
 	Category *GetPersonalMomentsEditionParamsCategory `form:"category,omitempty" json:"category,omitempty"`
 	Day      *string                                  `form:"day,omitempty" json:"day,omitempty"`
+
+	// IncludeHidden When true, include snoozed and muted Moment cards in the returned stream.
+	IncludeHidden *bool `form:"include_hidden,omitempty" json:"include_hidden,omitempty"`
 }
 
 // GetPersonalMomentsEditionParamsCategory defines parameters for GetPersonalMomentsEdition.
@@ -23086,7 +23200,10 @@ type ListWorkItemsParams struct {
 	AssigneeActorId *Id   `form:"assignee_actor_id,omitempty" json:"assignee_actor_id,omitempty"`
 	OriginRoomId    *Id   `form:"origin_room_id,omitempty" json:"origin_room_id,omitempty"`
 	WorkRoomId      *Id   `form:"work_room_id,omitempty" json:"work_room_id,omitempty"`
-	Archived        *bool `form:"archived,omitempty" json:"archived,omitempty"`
+
+	// GoalId Filter Work Items linked to a specific Personal Goal.
+	GoalId   *Id   `form:"goal_id,omitempty" json:"goal_id,omitempty"`
+	Archived *bool `form:"archived,omitempty" json:"archived,omitempty"`
 }
 
 // ListWorkItemsParamsScope defines parameters for ListWorkItems.
@@ -23671,6 +23788,9 @@ type CreatePersonalGoalJSONRequestBody = CreatePersonalGoalRequest
 
 // UpdatePersonalGoalJSONRequestBody defines body for UpdatePersonalGoal for application/json ContentType.
 type UpdatePersonalGoalJSONRequestBody = UpdatePersonalGoalRequest
+
+// SpawnPersonalGoalWorkItemJSONRequestBody defines body for SpawnPersonalGoalWorkItem for application/json ContentType.
+type SpawnPersonalGoalWorkItemJSONRequestBody = SpawnPersonalGoalWorkItemRequest
 
 // CreatePersonalIdeaJSONRequestBody defines body for CreatePersonalIdea for application/json ContentType.
 type CreatePersonalIdeaJSONRequestBody = CreatePersonalIdeaRequest

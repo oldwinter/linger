@@ -83,9 +83,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
-    expect(
-      await screen.findByRole("heading", { name: "Dashboard" }),
-    ).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Tasks" })).toBeVisible();
     // Default Active tab keeps focus on active columns while Completed tracks resolved items.
     expect(
       within(screen.getByRole("region", { name: "Todo" })).getByText(
@@ -596,7 +594,7 @@ describe("Dashboard page", () => {
     expect(newIssueButton).toHaveClass("rounded-lg");
     const filters = screen.getByRole("group", { name: "Work Item filters" });
     const sidebar = screen.queryByRole("complementary", {
-      name: "Dashboard sidebar",
+      name: "Tasks sidebar",
     });
     fireEvent.click(within(filters).getByRole("button", { name: /^More/ }));
     expect(
@@ -1299,7 +1297,7 @@ describe("Dashboard page", () => {
     renderPage(runtime, "/t/tenant-northstar/dashboard/workitem-focus");
 
     const focused = await screen.findByRole("link", { name: /Focused work/ });
-    expect(screen.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Tasks" })).toBeVisible();
     expect(focused).toHaveAttribute("aria-current", "location");
     expect(focused).toHaveFocus();
   });
@@ -1374,7 +1372,7 @@ describe("Dashboard page", () => {
 
     renderPage(runtime, "/t/tenant-northstar/dashboard/workitem-delayed");
     expect(
-      await screen.findByRole("status", { name: "Loading Dashboard" }),
+      await screen.findByRole("status", { name: "Loading Tasks" }),
     ).toBeVisible();
 
     await act(async () => {
@@ -1455,7 +1453,7 @@ describe("Dashboard page", () => {
     renderPage(runtime);
 
     expect(
-      await screen.findByRole("status", { name: "Loading Dashboard" }),
+      await screen.findByRole("status", { name: "Loading Tasks" }),
     ).toBeVisible();
   });
 
@@ -1482,7 +1480,7 @@ describe("Dashboard page", () => {
     renderPage(runtime);
 
     expect(
-      await screen.findByRole("heading", { name: "Dashboard unavailable" }),
+      await screen.findByRole("heading", { name: "Tasks unavailable" }),
     ).toBeVisible();
     expect(
       screen.getByText("TeamHub could not load Work Items."),

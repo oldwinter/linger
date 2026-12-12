@@ -7448,6 +7448,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-pulse/moments/seen": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Advance the signed-in Human's Moments edition read watermark. */
+    post: operations["markPersonalMomentsSeen"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/personal-pulse/ideas": {
     parameters: {
       query?: never;
@@ -7567,6 +7586,26 @@ export interface paths {
     head?: never;
     /** Update Goal fields, toggle Host Contract Lock, verify checkpoints with evidence, or link Work Items. */
     patch: operations["updatePersonalGoal"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        goalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Atomically create a linked Work Item for a Goal (and optional checkpoint) with Another Me assignment and boundary context. */
+    post: operations["spawnPersonalGoalWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
     trace?: never;
   };
   "/v0/channels": {
@@ -11766,6 +11805,10 @@ export interface components {
       task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
       /** @description Set when Another Me created the Work Item under one of its Human's rules. */
       mandate?: components["schemas"]["WorkItemMandate"];
+      /** @description Optional Personal Goal ID this Work Item advances. */
+      goal_id?: components["schemas"]["Id"];
+      /** @description Display title of the linked Personal Goal when owned by the signed-in Human. */
+      goal_title?: string;
       archived_at?: components["schemas"]["Timestamp"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
@@ -13876,6 +13919,8 @@ export interface components {
       priority: components["schemas"]["WorkItemPriority"];
       assignee_actor_ids?: components["schemas"]["Id"][];
       origin_room_id?: components["schemas"]["Id"];
+      /** @description Optional Personal Goal ID owned by the creator to link this Work Item to. */
+      goal_id?: components["schemas"]["Id"];
       external_links?: components["schemas"]["WorkItemExternalLink"][];
     };
     UnifiedDocumentActor: components["schemas"]["ActorRef"];
@@ -14910,6 +14955,10 @@ export interface components {
       clear_snooze?: boolean;
       /** @description Replaces the Work Item's structured external links. */
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      /** @description Links this Work Item to a Personal Goal owned by the signed-in Human. */
+      goal_id?: components["schemas"]["Id"];
+      /** @description When true, removes any linked Personal Goal from this Work Item. */
+      clear_goal?: boolean;
     };
     WorkItemTransitionRequest: {
       /** Format: int64 */
@@ -17316,7 +17365,9 @@ export interface components {
     PersonalMomentKind:
       | "work_completed"
       | "work_running"
+      | "work_failed"
       | "goal_checkpoint"
+      | "checkpoint_ready"
       | "goal_drift"
       | "dreaming_rule"
       | "idea_spark"
@@ -17349,6 +17400,12 @@ export interface components {
       proof?: components["schemas"]["PersonalMomentProof"];
       feedback_action?: components["schemas"]["PersonalMomentFeedbackAction"];
       feedback_rule_id?: string;
+      /** @description True when this Moment occurred after the Human's last seen Moments watermark. */
+      is_new?: boolean;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      muted?: boolean;
+      priority_score?: number;
+      goal_id?: components["schemas"]["Id"];
     };
     PersonalMomentsDreamingRule: {
       id: string;
@@ -17367,20 +17424,43 @@ export interface components {
       focus_priorities: components["schemas"]["PersonalMomentsFocusPriority"][];
       moments: components["schemas"]["PersonalMomentItem"][];
       dreaming_rules: components["schemas"]["PersonalMomentsDreamingRule"][];
+      last_seen_at?: components["schemas"]["Timestamp"];
+      /** @description Number of snoozed or muted Moment cards omitted from the default stream. */
+      hidden_count?: number;
+      /** @description Number of visible Moments newer than last_seen_at. */
+      new_count?: number;
+      /** @description Number of quiet learning clues waiting for nightly Dreaming. */
+      clues_count?: number;
     };
     PersonalMomentFeedbackRequest: {
       moment_key: string;
       action: components["schemas"]["PersonalMomentFeedbackAction"];
       subject_title?: string;
+      moment_kind?: string;
       note?: string;
+      /**
+       * @description When true, explicitly writes a permanent human Proactive Rule instead of only recording a Dreaming clue.
+       * @default false
+       */
+      promote_to_rule: boolean;
+      /** @description Optional custom general rule text used when promote_to_rule is true. */
+      rule_text?: string;
+      /** @description Optional snooze duration in hours for follow_up_later (defaults to 8 hours). */
+      snooze_hours?: number;
     };
     PersonalMomentFeedbackResponse: {
       moment_key: string;
       action: components["schemas"]["PersonalMomentFeedbackAction"];
       applied_rule_id?: string;
       applied_rule_text?: string;
+      recorded_clue?: boolean;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      muted?: boolean;
       saved_to_pocket_note: boolean;
       updated_at: components["schemas"]["Timestamp"];
+    };
+    MarkPersonalMomentsSeenResponse: {
+      last_seen_at: components["schemas"]["Timestamp"];
     };
     /**
      * @description Local context source that sparked an Idea.
@@ -17496,6 +17576,18 @@ export interface components {
       | "waiting_on_you"
       | "achieved"
       | "paused";
+    PersonalGoalLinkedWorkItem: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      kind: components["schemas"]["WorkItemKind"];
+      title: string;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+      priority: components["schemas"]["WorkItemPriority"];
+      execution_status?: components["schemas"]["TaskExecutionStatus"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
     PersonalGoalCheckpoint: {
       id: string;
       title: string;
@@ -17506,6 +17598,9 @@ export interface components {
       /** @description Host-computed SHA-256 prefix over verified evidence text so completion stays auditable. */
       evidence_digest?: string;
       work_item_id?: components["schemas"]["Id"];
+      /** @description True when the linked Work Item is resolved as completed and the checkpoint has not yet been host-verified. */
+      ready_to_verify?: boolean;
+      linked_work_item?: components["schemas"]["PersonalGoalLinkedWorkItem"];
     };
     PersonalGoal: {
       id: components["schemas"]["Id"];
@@ -17516,6 +17611,8 @@ export interface components {
       outcome: string;
       status: components["schemas"]["PersonalGoalStatus"];
       health: components["schemas"]["PersonalGoalHealth"];
+      /** @description Structured reason explaining the live derived Goal health state. */
+      health_reason?: string;
       cadence: components["schemas"]["PersonalGoalCadence"];
       target_date?: string;
       /** @description When true, acceptance criteria are host-locked; agents cannot edit or weaken checkpoints. */
@@ -17525,6 +17622,7 @@ export interface components {
       checkpoints: components["schemas"]["PersonalGoalCheckpoint"][];
       boundaries: components["schemas"]["PersonalGoalBoundaries"];
       linked_work_item_ids: components["schemas"]["Id"][];
+      linked_work_items?: components["schemas"]["PersonalGoalLinkedWorkItem"][];
       progress_percent: number;
       last_checkin_at?: components["schemas"]["Timestamp"];
       created_at: components["schemas"]["Timestamp"];
@@ -17565,6 +17663,8 @@ export interface components {
       outcome?: string;
       status?: components["schemas"]["PersonalGoalStatus"];
       health?: components["schemas"]["PersonalGoalHealth"];
+      /** @description Structured reason explaining the live derived Goal health state. */
+      health_reason?: string;
       cadence?: components["schemas"]["PersonalGoalCadence"];
       target_date?: string;
       contract_locked?: boolean;
@@ -17575,6 +17675,19 @@ export interface components {
       link_work_item_id?: components["schemas"]["Id"];
       unlink_work_item_id?: components["schemas"]["Id"];
       record_checkin?: boolean;
+    };
+    SpawnPersonalGoalWorkItemRequest: {
+      title: string;
+      description?: string;
+      priority?: components["schemas"]["WorkItemPriority"];
+      checkpoint_id?: string;
+      /** @default true */
+      assign_another_me: boolean;
+      origin_room_id?: components["schemas"]["Id"];
+    };
+    SpawnPersonalGoalWorkItemResponse: {
+      goal: components["schemas"]["PersonalGoal"];
+      work_item: components["schemas"]["WorkItem"];
     };
     /**
      * @description Network IM channel provider identifier.
@@ -23818,6 +23931,8 @@ export interface operations {
         assignee_actor_id?: components["schemas"]["Id"];
         origin_room_id?: components["schemas"]["Id"];
         work_room_id?: components["schemas"]["Id"];
+        /** @description Filter Work Items linked to a specific Personal Goal. */
+        goal_id?: components["schemas"]["Id"];
         archived?: boolean;
       };
       header?: never;
@@ -31045,6 +31160,8 @@ export interface operations {
           | "needs_you"
           | "reflections";
         day?: string;
+        /** @description When true, include snoozed and muted Moment cards in the returned stream. */
+        include_hidden?: boolean;
       };
       header?: never;
       path: {
@@ -31096,6 +31213,30 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  markPersonalMomentsSeen: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Updated read watermark. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["MarkPersonalMomentsSeenResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   listPersonalIdeas: {
@@ -31368,6 +31509,38 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["PersonalGoal"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+    };
+  };
+  spawnPersonalGoalWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        goalId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SpawnPersonalGoalWorkItemRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Work Item and updated Goal in a single transaction. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SpawnPersonalGoalWorkItemResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

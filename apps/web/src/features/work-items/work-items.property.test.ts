@@ -144,6 +144,7 @@ describe("work-item dashboard filters URL roundtrip, clear, and list query [ff21
     archived: fc.boolean(),
     assignment: fc.constantFrom(...WORK_ITEM_DASHBOARD_ASSIGNMENTS),
     execution: fc.constantFrom("", ...WORK_ITEM_DASHBOARD_EXECUTION_STATUSES),
+    goal: fc.oneof(fc.constant(""), fc.stringMatching(/^goal_[a-z0-9]{4,10}$/)),
     priority: fc.constantFrom("", ...WORK_ITEM_DASHBOARD_PRIORITIES),
     room: fc.oneof(fc.constant(""), fc.stringMatching(/^[a-z0-9_-]{1,12}$/)),
     state: fc.constantFrom("", ...WORK_ITEM_DASHBOARD_STATES),

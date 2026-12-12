@@ -1100,6 +1100,33 @@ func (e AgentPackageSecretFindingSeverity) Valid() bool {
 	}
 }
 
+// Defines values for AgentPersonalGoalsQueryRequestStatus.
+const (
+	AgentPersonalGoalsQueryRequestStatusAchieved AgentPersonalGoalsQueryRequestStatus = "achieved"
+	AgentPersonalGoalsQueryRequestStatusActive   AgentPersonalGoalsQueryRequestStatus = "active"
+	AgentPersonalGoalsQueryRequestStatusAll      AgentPersonalGoalsQueryRequestStatus = "all"
+	AgentPersonalGoalsQueryRequestStatusArchived AgentPersonalGoalsQueryRequestStatus = "archived"
+	AgentPersonalGoalsQueryRequestStatusPaused   AgentPersonalGoalsQueryRequestStatus = "paused"
+)
+
+// Valid indicates whether the value is a known member of the AgentPersonalGoalsQueryRequestStatus enum.
+func (e AgentPersonalGoalsQueryRequestStatus) Valid() bool {
+	switch e {
+	case AgentPersonalGoalsQueryRequestStatusAchieved:
+		return true
+	case AgentPersonalGoalsQueryRequestStatusActive:
+		return true
+	case AgentPersonalGoalsQueryRequestStatusAll:
+		return true
+	case AgentPersonalGoalsQueryRequestStatusArchived:
+		return true
+	case AgentPersonalGoalsQueryRequestStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPresentationSequencePause.
 const (
 	Brief   AgentPresentationSequencePause = "brief"
@@ -2995,22 +3022,22 @@ func (e WorkItemExternalLinkKind) Valid() bool {
 
 // Defines values for WorkItemState.
 const (
-	WorkItemStateInProgress WorkItemState = "in_progress"
-	WorkItemStateOpen       WorkItemState = "open"
-	WorkItemStateResolved   WorkItemState = "resolved"
-	WorkItemStateWaiting    WorkItemState = "waiting"
+	InProgress WorkItemState = "in_progress"
+	Open       WorkItemState = "open"
+	Resolved   WorkItemState = "resolved"
+	Waiting    WorkItemState = "waiting"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemState enum.
 func (e WorkItemState) Valid() bool {
 	switch e {
-	case WorkItemStateInProgress:
+	case InProgress:
 		return true
-	case WorkItemStateOpen:
+	case Open:
 		return true
-	case WorkItemStateResolved:
+	case Resolved:
 		return true
-	case WorkItemStateWaiting:
+	case Waiting:
 		return true
 	default:
 		return false
@@ -4879,6 +4906,56 @@ type AgentPackageStrippedItem struct {
 	Kind   string `json:"kind"`
 	Name   string `json:"name"`
 	Reason string `json:"reason"`
+}
+
+// AgentPersonalGoal defines model for AgentPersonalGoal.
+type AgentPersonalGoal struct {
+	Boundaries        AgentPersonalGoalBoundaries   `json:"boundaries"`
+	Cadence           string                        `json:"cadence"`
+	Checkpoints       []AgentPersonalGoalCheckpoint `json:"checkpoints"`
+	ContractLocked    bool                          `json:"contract_locked"`
+	ContractRevision  int                           `json:"contract_revision"`
+	Health            string                        `json:"health"`
+	HealthReason      *string                       `json:"health_reason,omitempty"`
+	Id                string                        `json:"id"`
+	LinkedWorkItemIds []string                      `json:"linked_work_item_ids"`
+	Outcome           string                        `json:"outcome"`
+	ProgressPercent   int                           `json:"progress_percent"`
+	Status            string                        `json:"status"`
+	TargetDate        *string                       `json:"target_date,omitempty"`
+	Title             string                        `json:"title"`
+}
+
+// AgentPersonalGoalBoundaries defines model for AgentPersonalGoalBoundaries.
+type AgentPersonalGoalBoundaries struct {
+	BudgetCap   *string `json:"budget_cap,omitempty"`
+	Notes       *string `json:"notes,omitempty"`
+	QuietHours  *string `json:"quiet_hours,omitempty"`
+	WritePolicy *string `json:"write_policy,omitempty"`
+}
+
+// AgentPersonalGoalCheckpoint defines model for AgentPersonalGoalCheckpoint.
+type AgentPersonalGoalCheckpoint struct {
+	EvidenceNote  *string `json:"evidence_note,omitempty"`
+	Id            string  `json:"id"`
+	Kind          string  `json:"kind"`
+	ReadyToVerify *bool   `json:"ready_to_verify,omitempty"`
+	Title         string  `json:"title"`
+	Verified      bool    `json:"verified"`
+	WorkItemId    *string `json:"work_item_id,omitempty"`
+}
+
+// AgentPersonalGoalsQueryRequest defines model for AgentPersonalGoalsQueryRequest.
+type AgentPersonalGoalsQueryRequest struct {
+	Status *AgentPersonalGoalsQueryRequestStatus `json:"status,omitempty"`
+}
+
+// AgentPersonalGoalsQueryRequestStatus defines model for AgentPersonalGoalsQueryRequest.Status.
+type AgentPersonalGoalsQueryRequestStatus string
+
+// AgentPersonalGoalsQueryResponse defines model for AgentPersonalGoalsQueryResponse.
+type AgentPersonalGoalsQueryResponse struct {
+	Goals []AgentPersonalGoal `json:"goals"`
 }
 
 // AgentPersonalProfileBuildRequest Records that this Agent has started writing its owner's Personal Profile. The next revision ends the build; otherwise it ends after 30 minutes. Repeating it keeps the original start, so the invocation ID is not stored.
@@ -7756,6 +7833,9 @@ type GetAgentPersonalProfileJSONRequestBody = AgentPersonalProfileQueryRequest
 
 // WriteAgentPersonalProfileJSONRequestBody defines body for WriteAgentPersonalProfile for application/json ContentType.
 type WriteAgentPersonalProfileJSONRequestBody = AgentPersonalProfileWriteRequest
+
+// QueryAgentPersonalGoalsJSONRequestBody defines body for QueryAgentPersonalGoals for application/json ContentType.
+type QueryAgentPersonalGoalsJSONRequestBody = AgentPersonalGoalsQueryRequest
 
 // SendAgentPresentationSequenceJSONRequestBody defines body for SendAgentPresentationSequence for application/json ContentType.
 type SendAgentPresentationSequenceJSONRequestBody = AgentSendPresentationSequenceRequest

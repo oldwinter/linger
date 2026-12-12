@@ -102,6 +102,15 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 		}
 		externalLinksJSON = encodedLinks
 	}
+	goalID := command.item.GoalID
+	if normalized.ClearGoal {
+		goalID = pgtype.Text{}
+	} else if normalized.GoalID != nil {
+		if err := validateGoalForOwner(ctx, command.queries, command.item.TenantID, command.actor.ID, *normalized.GoalID); err != nil {
+			return Result[Item]{}, err
+		}
+		goalID = optionalText(*normalized.GoalID)
+	}
 	var referenceActors map[string]store.Actor
 	var affectedReferenceAgentIDs []string
 	if normalized.ReferencedActorIDs != nil {
@@ -141,6 +150,7 @@ func (s *Service) UpdateForHuman(ctx context.Context, accountID, workItemID, key
 		Title: title, Description: description, Priority: priority,
 		WaitReason: waitReason, WakeSource: wakeSource, SnoozedUntil: snoozedUntil,
 		ExternalLinks:    externalLinksJSON,
+		GoalID:           goalID,
 		UpdatedByActorID: command.actor.ID, ID: workItemID, TenantID: command.item.TenantID,
 	})
 	if err != nil {
@@ -356,7 +366,7 @@ func (s *Service) beginHumanItemCommand(ctx context.Context, accountID, workItem
 }
 
 func itemCommandResult(ctx context.Context, queries *store.Queries, record store.WorkItem, actorID string) (Result[Item], error) {
-	items, err := loadItems(ctx, queries, []store.WorkItem{record})
+	items, err := loadItemsForViewer(ctx, queries, []store.WorkItem{record}, actorID)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -373,10 +383,21 @@ func normalizeUpdate(input UpdateInput) (UpdateInput, error) {
 	if input.SnoozedUntil != nil && input.ClearSnooze {
 		return UpdateInput{}, ErrInvalid
 	}
+	if input.GoalID != nil && input.ClearGoal {
+		return UpdateInput{}, ErrInvalid
+	}
 	if input.Title == nil && input.Description == nil && input.ReferencedActorIDs == nil &&
 		input.Priority == nil && input.WaitReason == nil && input.WakeSource == nil &&
-		input.SnoozedUntil == nil && !input.ClearSnooze && input.ExternalLinks == nil {
+		input.SnoozedUntil == nil && !input.ClearSnooze && input.ExternalLinks == nil &&
+		input.GoalID == nil && !input.ClearGoal {
 		return UpdateInput{}, ErrInvalid
+	}
+	if input.GoalID != nil {
+		trimmed := strings.TrimSpace(*input.GoalID)
+		if trimmed == "" {
+			return UpdateInput{}, ErrInvalid
+		}
+		input.GoalID = &trimmed
 	}
 	if input.Title != nil {
 		trimmed := strings.TrimSpace(*input.Title)

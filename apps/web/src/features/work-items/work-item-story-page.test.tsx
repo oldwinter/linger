@@ -445,9 +445,7 @@ describe("WorkItemStoryPage", () => {
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("TeamHub is temporarily unavailable.");
-    expect(
-      screen.queryByText("This Work Item is not on the Dashboard."),
-    ).toBeNull();
+    expect(screen.queryByText("This Work Item is not in Tasks.")).toBeNull();
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
 
     expect(
@@ -509,7 +507,7 @@ describe("WorkItemStoryPage", () => {
     );
 
     const backLink = await screen.findByRole("link", {
-      name: "Back to the Dashboard",
+      name: "Back to Tasks",
     });
     expect(backLink).toHaveAttribute(
       "href",

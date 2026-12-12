@@ -5,6 +5,7 @@ import {
   Cancel01Icon,
   CheckListIcon,
   FilterHorizontalIcon,
+  Flag01Icon,
   KanbanIcon,
   ListViewIcon,
   PlusSignIcon,
@@ -637,16 +638,36 @@ function WorkItemsLoadedView({
     Number(sort !== DEFAULT_WORK_ITEM_DASHBOARD_SORT);
   const activeSecondaryFilterCount =
     Number(Boolean(filters.room)) +
+    Number(Boolean(filters.goal)) +
     Number(Boolean(filters.state)) +
     Number(Boolean(filters.priority)) +
     Number(filters.assignment !== "all") +
     Number(Boolean(filters.execution)) +
     secondaryMoreCount;
   const roomFilter = createWorkItemRoomFilterModel(rooms, items, t);
+  const goalOptions = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const item of items) {
+      if (item.goal_id) {
+        byId.set(item.goal_id, item.goal_title || item.goal_id);
+      }
+    }
+    if (filters.goal && !byId.has(filters.goal)) {
+      byId.set(filters.goal, filters.goal);
+    }
+    return [...byId.entries()]
+      .map(([id, label]) => ({ id, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [filters.goal, items]);
+  const selectedGoalLabel = filters.goal
+    ? (goalOptions.find((option) => option.id === filters.goal)?.label ??
+      filters.goal)
+    : "";
   const filteredItems = items.filter(
     (item) =>
       matchesWorkItemText(item, filters.text) &&
       roomFilter.matches(item, filters.room) &&
+      (!filters.goal || item.goal_id === filters.goal) &&
       (!filters.state || item.state === filters.state) &&
       (filters.assignment !== "unassigned" ||
         (Array.isArray(item.assignees) ? item.assignees.length === 0 : true)),
@@ -660,7 +681,9 @@ function WorkItemsLoadedView({
     explicitScope ??
     (filters.state === "resolved"
       ? "completed"
-      : filters.archived || focusedWorkItem?.state === "resolved"
+      : filters.archived ||
+          Boolean(filters.goal) ||
+          focusedWorkItem?.state === "resolved"
         ? "all"
         : "active");
   const resetPagingKey = `${effectiveScope}|${dashboardSearch}`;
@@ -819,7 +842,7 @@ function WorkItemsLoadedView({
     }),
   );
   const boardMarkdown = workItemBoardMarkdown({
-    filters: activeFilterLabels(filters, roomFilter.options, t),
+    filters: activeFilterLabels(filters, roomFilter.options, goalOptions, t),
     origin: window.location.origin,
     sections: exportSections,
     sortLabel: t(sortMessages[sort]),
@@ -942,6 +965,7 @@ function WorkItemsLoadedView({
             currentActorId={currentActorId}
             effectiveScope={effectiveScope}
             filters={filters}
+            goalOptions={goalOptions}
             items={items}
             mobileOpen={mobileSidebarOpen}
             onCollapse={() => setSidebarCollapsed(true)}
@@ -1245,6 +1269,20 @@ function WorkItemsLoadedView({
                     </SelectItem>
                   ))}
                 </Select>
+                {filters.goal ? (
+                  <button
+                    aria-label={t(m.clearGoalFilter)}
+                    className="select-pill border-app-focus/50 bg-app-selected/60 text-app-ink"
+                    onClick={() => onUpdateFilters({ ...filters, goal: "" })}
+                    type="button"
+                  >
+                    <Icon icon={Flag01Icon} size={12} />
+                    <span>
+                      {t(m.filterGoalSummary, { name: selectedGoalLabel })}
+                    </span>
+                    <Icon icon={Cancel01Icon} size={12} />
+                  </button>
+                ) : null}
                 {filters.state ? (
                   <button
                     aria-label={t(vm.clearStatusFilter)}
@@ -2251,6 +2289,7 @@ const priorityMessages: Record<WorkItemDashboardPriority, Message<string>> = {
 function activeFilterLabels(
   filters: WorkItemDashboardFilters,
   roomOptions: readonly { id: string; label: string }[],
+  goalOptions: readonly { id: string; label: string }[],
   t: ReturnType<typeof useT>,
 ) {
   const labels: string[] = [];
@@ -2260,6 +2299,15 @@ function activeFilterLabels(
         name:
           roomOptions.find((option) => option.id === filters.room)?.label ??
           filters.room,
+      }),
+    );
+  }
+  if (filters.goal) {
+    labels.push(
+      t(m.filterGoalSummary, {
+        name:
+          goalOptions.find((option) => option.id === filters.goal)?.label ??
+          filters.goal,
       }),
     );
   }
@@ -2692,6 +2740,14 @@ function WorkItemColumn({
                     mandate={item.mandate}
                   />
                 ) : null}
+                {item.goal_id ? (
+                  <span className="mt-2 inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted/60 px-1.5 py-0.5 text-[11px] font-medium text-foreground">
+                    <Icon className="shrink-0" icon={Flag01Icon} size={11} />
+                    <span className="truncate">
+                      {item.goal_title || t(m.goal)}
+                    </span>
+                  </span>
+                ) : null}
                 <span className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-2 text-[12px] leading-4 text-app-subtle">
                   <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     <span className="min-w-0 [overflow-wrap:anywhere]">
@@ -2739,7 +2795,7 @@ function WorkItemColumn({
                   />
                 </span>
               </div>
-              <div className="mt-1.5 flex items-center px-1 pb-0.5">
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 px-1 pb-0.5">
                 <Link
                   className="inline-flex items-center gap-1 rounded-md border border-border/80 bg-card/80 px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   to={workItemStoryPath(tenantId, item.id)}
@@ -2747,6 +2803,15 @@ function WorkItemColumn({
                   <span>{t(m.whatHappened)}</span>
                   <Icon icon={ArrowRight01Icon} size={12} />
                 </Link>
+                {item.goal_id ? (
+                  <Link
+                    className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/80 bg-card/80 px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-card hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    to={`/t/${encodeURIComponent(tenantId)}/goals?goal=${encodeURIComponent(item.goal_id)}`}
+                  >
+                    <Icon className="shrink-0" icon={Flag01Icon} size={11} />
+                    <span className="truncate">{t(m.openGoal)}</span>
+                  </Link>
+                ) : null}
               </div>
             </li>
           ))}

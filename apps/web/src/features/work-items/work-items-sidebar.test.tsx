@@ -139,11 +139,11 @@ describe("Dashboard left view and filter sidebar", () => {
 
     await screen.findByText("Ship launch checklist");
     const sidebar = screen.getByRole("complementary", {
-      name: "Dashboard sidebar",
+      name: "Tasks sidebar",
     });
     expect(sidebar).toBeVisible();
     expect(
-      screen.getByRole("separator", { name: "Resize Dashboard sidebar" }),
+      screen.getByRole("separator", { name: "Resize Tasks sidebar" }),
     ).toBeVisible();
     const focusSection = within(sidebar).getByRole("region", {
       name: "Focus",
@@ -180,10 +180,10 @@ describe("Dashboard left view and filter sidebar", () => {
     }
 
     fireEvent.click(
-      within(sidebar).getByRole("button", { name: "Hide Dashboard sidebar" }),
+      within(sidebar).getByRole("button", { name: "Hide Tasks sidebar" }),
     );
     expect(
-      screen.queryByRole("complementary", { name: "Dashboard sidebar" }),
+      screen.queryByRole("complementary", { name: "Tasks sidebar" }),
     ).toBeNull();
     expect(scopeTablist).not.toHaveClass("md:hidden");
 
@@ -217,11 +217,9 @@ describe("Dashboard left view and filter sidebar", () => {
     expect(allTab).toHaveFocus();
     expect(allTab).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "Show Dashboard sidebar" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Show Tasks sidebar" }));
     expect(
-      screen.getByRole("complementary", { name: "Dashboard sidebar" }),
+      screen.getByRole("complementary", { name: "Tasks sidebar" }),
     ).toBeVisible();
     expect(scopeTablist).toHaveClass("md:hidden");
   });
@@ -282,7 +280,7 @@ describe("Dashboard left view and filter sidebar", () => {
 
     await screen.findByText("Open task");
     const sidebar = screen.getByRole("complementary", {
-      name: "Dashboard sidebar",
+      name: "Tasks sidebar",
     });
     const statusSection = within(sidebar).getByRole("region", {
       name: "Status",
@@ -368,13 +366,11 @@ describe("Dashboard left view and filter sidebar", () => {
     expect(viewsTrigger).toHaveClass("md:hidden");
     expect(viewsTrigger).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("mobile-views-active-dot")).toBeNull();
-    expect(
-      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
-    ).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Tasks sidebar" })).toBeNull();
 
     // Open mobile drawer and switch to Completed scope even when items.length === 0.
     fireEvent.click(viewsTrigger);
-    const drawer = screen.getByRole("dialog", { name: "Dashboard sidebar" });
+    const drawer = screen.getByRole("dialog", { name: "Tasks sidebar" });
     expect(drawer).toBeVisible();
     expect(viewsTrigger).toHaveAttribute("aria-expanded", "true");
 
@@ -382,9 +378,7 @@ describe("Dashboard left view and filter sidebar", () => {
     fireEvent.click(
       within(viewsSection).getByRole("button", { name: /Completed/ }),
     );
-    expect(
-      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
-    ).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Tasks sidebar" })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/tenant-northstar/dashboard?tab=completed",
     );
@@ -393,7 +387,7 @@ describe("Dashboard left view and filter sidebar", () => {
     // Reopen drawer and select a Focus filter ("Waiting for approval").
     fireEvent.click(viewsTrigger);
     const reopenedDrawer = screen.getByRole("dialog", {
-      name: "Dashboard sidebar",
+      name: "Tasks sidebar",
     });
     const focusSection = within(reopenedDrawer).getByRole("region", {
       name: "Focus",
@@ -403,9 +397,7 @@ describe("Dashboard left view and filter sidebar", () => {
         name: /Waiting for approval/,
       }),
     );
-    expect(
-      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
-    ).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Tasks sidebar" })).toBeNull();
     expect(screen.getByTestId("location")).toHaveTextContent(
       "execution=waiting_for_approval",
     );
@@ -463,7 +455,7 @@ describe("Dashboard left view and filter sidebar", () => {
 
     const viewsTrigger = screen.getByRole("button", { name: "Views" });
     fireEvent.click(viewsTrigger);
-    const drawer = screen.getByRole("dialog", { name: "Dashboard sidebar" });
+    const drawer = screen.getByRole("dialog", { name: "Tasks sidebar" });
     const statusSection = within(drawer).getByRole("region", {
       name: "Status",
     });
@@ -471,9 +463,7 @@ describe("Dashboard left view and filter sidebar", () => {
       within(statusSection).getByRole("button", { name: /Waiting/ }),
     );
 
-    expect(
-      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
-    ).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Tasks sidebar" })).toBeNull();
     expect(screen.getByText("Mobile waiting item")).toBeVisible();
     expect(screen.queryByText("Mobile open item")).toBeNull();
     expect(screen.getByTestId("mobile-views-active-dot")).toBeVisible();

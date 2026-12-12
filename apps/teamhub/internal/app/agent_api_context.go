@@ -190,6 +190,7 @@ func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
 		http.MethodPost + " /api/agent/v1/apps/tools/search",
 		http.MethodPost + " /api/agent/v1/apps/auto-reminders/list",
 		http.MethodPost + " /api/agent/v1/personal-profile/query",
+		http.MethodPost + " /api/agent/v1/personal-pulse/goals/query",
 		http.MethodPost + " /api/agent/v1/account-profile/query",
 		http.MethodPost + " /api/agent/v1/computer/permissions/status",
 		// callAgentHerdrCore enforces the strict read-only tool allowlist.

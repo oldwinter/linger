@@ -1795,6 +1795,8 @@ type PersonalMomentFeedback struct {
 	AppliedRuleID string             `json:"applied_rule_id"`
 	CreatedAt     pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+	SnoozedUntil  pgtype.Timestamptz `json:"snoozed_until"`
+	Muted         bool               `json:"muted"`
 }
 
 type PersonalProfileActivitySyncState struct {
@@ -1849,6 +1851,14 @@ type PersonalProfileRevision struct {
 	SourceProfileGenerationID pgtype.Text        `json:"source_profile_generation_id"`
 	SourceApps                []string           `json:"source_apps"`
 	Profile                   []byte             `json:"profile"`
+}
+
+type PersonalPulseState struct {
+	TenantID          string             `json:"tenant_id"`
+	OwnerActorID      string             `json:"owner_actor_id"`
+	LastMomentsSeenAt pgtype.Timestamptz `json:"last_moments_seen_at"`
+	LastDistilledAt   pgtype.Timestamptz `json:"last_distilled_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
 type PersonalWiki struct {
@@ -2901,6 +2911,7 @@ type WorkItem struct {
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
 	ExternalTaint                 []byte             `json:"external_taint"`
+	GoalID                        pgtype.Text        `json:"goal_id"`
 }
 
 type WorkItemAccessGrant struct {

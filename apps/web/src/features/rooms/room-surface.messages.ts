@@ -49,7 +49,7 @@ export const roomSurfaceMessages = defineMessages("chat", {
   routeRooms: "Rooms",
   routeLocalComputers: "Local computers",
   routeApps: "Apps",
-  routeDashboard: "Dashboard",
+  routeDashboard: "Tasks",
   routeCatchUp: "Catch up",
   routeSettings: "Settings",
   routeWorkItem: "Work Item",

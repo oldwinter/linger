@@ -1234,7 +1234,7 @@ describe("Global search dialog", () => {
   });
 
   it.each([
-    ["dashboard", /^Dashboard/, `/t/${TENANT}/dashboard`],
+    ["dashboard", /^Tasks/, `/t/${TENANT}/dashboard`],
     ["library", /^Library/, `/t/${TENANT}/library`],
     ["moments", /^Moments/, `/t/${TENANT}/moments`],
     ["pulse", /^Moments/, `/t/${TENANT}/moments`],
@@ -1299,7 +1299,7 @@ describe("Global search dialog", () => {
   });
 
   it.each([
-    ["\u4efb\u52a1", /^Dashboard/, `/t/${TENANT}/dashboard`],
+    ["\u4efb\u52a1", /^Tasks/, `/t/${TENANT}/dashboard`],
     ["\u8bed\u97f3", /^Voice/, `/t/${TENANT}/settings/voice`],
     ["\u8bb0\u5fc6", /^Wiki/, `/t/${TENANT}/library/wiki`],
     ["\u8bbe\u7f6e", /^Settings/, `/t/${TENANT}/settings/general`],
@@ -1438,7 +1438,7 @@ describe("Global search dialog", () => {
         "Moments",
         "Ideas",
         "Goals",
-        "Dashboard",
+        "Tasks",
         "Bot FM & Briefing",
         "Live Studio",
         "Connectors",

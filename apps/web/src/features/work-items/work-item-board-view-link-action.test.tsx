@@ -93,6 +93,7 @@ describe("Copy the Work Items board's view link", () => {
       archived: false,
       assignment: "all",
       execution: "",
+      goal: "",
       priority: "high",
       room: "",
       state: "",

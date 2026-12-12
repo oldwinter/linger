@@ -59,6 +59,7 @@ describe("workItemBoardViewUrl", () => {
   it("writes every filter, sort, view, and tab in one order, whatever order they were set in", () => {
     const first: WorkItemDashboardFilters = {
       room: "room-gtm-launch",
+      goal: "",
       text: "release PLAN",
       state: "waiting",
       priority: "high",
@@ -73,6 +74,7 @@ describe("workItemBoardViewUrl", () => {
       priority: "high",
       state: "waiting",
       text: "release PLAN",
+      goal: "",
       room: "room-gtm-launch",
     };
 
@@ -127,6 +129,7 @@ describe("workItemBoardViewUrl", () => {
       archived: true,
       assignment: "unassigned",
       execution: "waiting_for_approval",
+      goal: "goal_q2_launch",
       priority: "urgent",
       room: "room-gtm-launch",
       state: "waiting",
@@ -159,6 +162,7 @@ describe("workItemBoardViewUrl", () => {
     const cases: WorkItemDashboardFilters[] = [
       { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS },
       { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS, room: "room-gtm-launch" },
+      { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS, goal: "goal_q2_launch" },
       { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS, text: "release" },
       { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS, priority: "high" },
       { ...EMPTY_WORK_ITEM_DASHBOARD_FILTERS, assignment: "mine" },

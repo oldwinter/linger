@@ -49,6 +49,9 @@ const (
 	// lookAroundSweepInterval checks for due proactive read-only Look Around
 	// schedules and wakes expired snoozed suggestions.
 	lookAroundSweepInterval = 5 * time.Minute
+	// personalPulseGoalHealthSweepInterval reconciles active Personal Goals'
+	// persisted health against cadence staleness, deadlines, and linked tasks.
+	personalPulseGoalHealthSweepInterval = 15 * time.Minute
 	// proactiveListenerSweepInterval installs missing app listeners.
 	proactiveListenerSweepInterval = 10 * time.Minute
 	agentCredentialGCInterval      = time.Hour
@@ -77,20 +80,21 @@ var maintenanceInsertOpts = river.InsertOpts{
 // River identifies a job kind by its args type, so each sweep has its own
 // empty args type.
 type (
-	agentCredentialGCArgs        struct{}
-	documentCommentInputArgs     struct{}
-	documentAssetCollectArgs     struct{}
-	documentRetentionArgs        struct{}
-	scheduleRepairArgs           struct{}
-	connectionAuthReconcileArgs  struct{}
-	connectionReconcileSweepArgs struct{}
-	mailSyncSweepArgs            struct{}
-	timelineBackfillSweepArgs    struct{}
-	activitySyncSweepArgs        struct{}
-	retentionArgs                struct{}
-	lookAroundSweepArgs          struct{}
-	quotaWatchdogSweepArgs       struct{}
-	interruptWatchdogSweepArgs   struct{}
+	agentCredentialGCArgs            struct{}
+	documentCommentInputArgs         struct{}
+	documentAssetCollectArgs         struct{}
+	documentRetentionArgs            struct{}
+	scheduleRepairArgs               struct{}
+	connectionAuthReconcileArgs      struct{}
+	connectionReconcileSweepArgs     struct{}
+	mailSyncSweepArgs                struct{}
+	timelineBackfillSweepArgs        struct{}
+	activitySyncSweepArgs            struct{}
+	retentionArgs                    struct{}
+	lookAroundSweepArgs              struct{}
+	personalPulseGoalHealthSweepArgs struct{}
+	quotaWatchdogSweepArgs           struct{}
+	interruptWatchdogSweepArgs       struct{}
 )
 
 func (agentCredentialGCArgs) Kind() string                 { return "maintenance.agent_credential_gc" }
@@ -134,6 +138,11 @@ func (retentionArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpt
 
 func (lookAroundSweepArgs) Kind() string                 { return "maintenance.look_around_sweep" }
 func (lookAroundSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (personalPulseGoalHealthSweepArgs) Kind() string {
+	return "maintenance.personal_pulse_goal_health_sweep"
+}
+func (personalPulseGoalHealthSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (quotaWatchdogSweepArgs) Kind() string                 { return "maintenance.quota_watchdog_sweep" }
 func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
@@ -240,6 +249,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.lookAround.EnqueueDueSweeps(ctx)
 		return err
 	})
+	addSweepWorker[personalPulseGoalHealthSweepArgs](workers, func(ctx context.Context) error {
+		if a.personalPulse == nil {
+			return nil
+		}
+		_, err := a.personalPulse.ReconcileActiveGoalHealths(ctx)
+		return err
+	})
 	addSweepWorker[quotaWatchdogSweepArgs](workers, func(ctx context.Context) error {
 		if a.taskExecutions == nil {
 			return nil
@@ -264,6 +280,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
 		sweepSchedule[interruptWatchdogSweepArgs](interruptWatchdogSweepInterval),
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
+		sweepSchedule[personalPulseGoalHealthSweepArgs](personalPulseGoalHealthSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),
 	)
 }

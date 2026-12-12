@@ -111,7 +111,7 @@ RETURNING id,tenant_id,number,kind,title,description,priority,state,resolution,v
           task_control_requested_at,task_control_payload,
           task_execution_updated_at,task_next_reconcile_at,task_worker_id,
           task_lease_token_hash,task_lease_generation,task_lease_expires_at, quiet,
-          wait_reason,wake_source,snoozed_until,external_links,external_taint
+          wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id
 `
 
 type CreateTypedCardWorkItemParams struct {
@@ -179,6 +179,7 @@ func (q *Queries) CreateTypedCardWorkItem(ctx context.Context, arg CreateTypedCa
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }
@@ -269,7 +270,7 @@ SELECT id,tenant_id,number,kind,title,description,priority,state,resolution,vers
        task_control_requested_at,task_control_payload,
        task_execution_updated_at,task_next_reconcile_at,task_worker_id,
        task_lease_token_hash,task_lease_generation,task_lease_expires_at, quiet,
-       wait_reason,wake_source,snoozed_until,external_links,external_taint
+       wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id
 FROM work_items
 WHERE id=$1
 `
@@ -319,6 +320,7 @@ func (q *Queries) GetTypedCardWorkItem(ctx context.Context, id string) (WorkItem
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
 		&i.ExternalTaint,
+		&i.GoalID,
 	)
 	return i, err
 }

@@ -9,6 +9,7 @@ import {
   Delete02Icon,
   Flag01Icon,
   Idea01Icon,
+  PencilEdit01Icon,
   PlusSignIcon,
   RefreshIcon,
   SentIcon,
@@ -26,8 +27,10 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { showToast } from "@/components/ui/toast-store";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
+import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
+import { formatMomentTime } from "./moments-time";
 import { personalPulseMessages as m } from "./personal-pulse.messages";
 import { PersonalPulseNav } from "./personal-pulse-nav";
 import {
@@ -44,6 +47,49 @@ import {
   type PersonalIdeaOriginKind,
   type PersonalIdeaStatus,
 } from "./queries";
+
+function routeForEvidence(
+  tenantId: string,
+  kind: string,
+  ref?: string,
+): string | null {
+  const t = encodeURIComponent(tenantId);
+  if (!ref) return null;
+  switch (kind) {
+    case "work_item":
+      return `/t/${t}/dashboard/${encodeURIComponent(ref)}`;
+    case "meeting":
+      return `/t/${t}/library/meetings?entry=${encodeURIComponent(ref)}`;
+    case "pocket_note":
+      return `/t/${t}/library/day`;
+    case "wiki":
+      return `/t/${t}/wiki`;
+    case "undercurrent":
+      return `/t/${t}/library/life-alchemy`;
+    default:
+      return null;
+  }
+}
+
+function localizeScannedSource(
+  raw: string,
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (raw) {
+    case "work_items":
+      return t(m.sourceNameWorkItems);
+    case "pocket_notes":
+      return t(m.sourceNamePocketNotes);
+    case "meetings":
+      return t(m.sourceNameMeetings);
+    case "life_undercurrents":
+      return t(m.sourceNameUndercurrents);
+    case "personal_wiki":
+      return t(m.sourceNamePersonalWiki);
+    default:
+      return raw.replace(/_/g, " ");
+  }
+}
 
 function isPersonalGoalCadence(value: string): value is PersonalGoalCadence {
   return (
@@ -86,7 +132,8 @@ function originLabel(kind: PersonalIdeaOriginKind | undefined) {
 }
 
 export function IdeasPage() {
-  const { t } = useTranslation();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const navigate = useNavigate();
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
 
@@ -102,8 +149,17 @@ export function IdeasPage() {
   const [captureTitle, setCaptureTitle] = useState("");
   const [captureExpanded, setCaptureExpanded] = useState(false);
   const [captureSummary, setCaptureSummary] = useState("");
+  const [captureWhyNow, setCaptureWhyNow] = useState("");
   const [captureFirstStep, setCaptureFirstStep] = useState("");
   const [captureTags, setCaptureTags] = useState("");
+
+  // Inline editing state
+  const [editingIdeaId, setEditingIdeaId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editSummary, setEditSummary] = useState("");
+  const [editWhyNow, setEditWhyNow] = useState("");
+  const [editFirstStep, setEditFirstStep] = useState("");
+  const [editTags, setEditTags] = useState("");
 
   // Banner & action state
   const [banner, setBanner] = useState<{
@@ -199,9 +255,11 @@ export function IdeasPage() {
         summary: captureSummary.trim() || undefined,
         tags: parsedTags.length > 0 ? parsedTags : undefined,
         title,
+        why_now: captureWhyNow.trim() || undefined,
       });
       setCaptureTitle("");
       setCaptureSummary("");
+      setCaptureWhyNow("");
       setCaptureFirstStep("");
       setCaptureTags("");
       setCaptureExpanded(false);
@@ -213,11 +271,50 @@ export function IdeasPage() {
     }
   }
 
+  function startEditingIdea(idea: PersonalIdea) {
+    setEditingIdeaId(idea.id);
+    setEditTitle(idea.title);
+    setEditSummary(idea.summary);
+    setEditWhyNow(idea.why_now);
+    setEditFirstStep(idea.suggested_first_step);
+    setEditTags(idea.tags.join(", "));
+  }
+
+  async function handleSaveIdeaEdit(event: FormEvent, ideaId: string) {
+    event.preventDefault();
+    const cleanedTitle = editTitle.trim();
+    if (!cleanedTitle) return;
+    setBanner(null);
+    const parsedTags = editTags
+      .split(",")
+      .map((tag) => tag.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    try {
+      await updateIdea.mutateAsync({
+        body: {
+          suggested_first_step: editFirstStep.trim(),
+          summary: editSummary.trim(),
+          tags: parsedTags,
+          title: cleanedTitle,
+          why_now: editWhyNow.trim(),
+        },
+        ideaId,
+      });
+      setEditingIdeaId(null);
+      setBanner({ text: t(m.ideaSaveSuccess) });
+    } catch {
+      setBanner({ isError: true, text: t(m.ideaUpdateFailed) });
+    }
+  }
+
   async function handleDistill() {
     setBanner(null);
     try {
       const res = await distillIdeas.mutateAsync();
-      const sourceText = res.scanned_sources.join(", ");
+      const sourceText = res.scanned_sources
+        .map((src) => localizeScannedSource(src, t))
+        .join(", ");
       setBanner({
         text:
           res.created_count > 0
@@ -344,6 +441,16 @@ export function IdeasPage() {
             <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
               {t(m.ideasSubtitle)}
             </p>
+            {ideasQuery.data?.last_distilled_at ? (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t(m.ideaLastScanned, {
+                  time: formatMomentTime(
+                    ideasQuery.data.last_distilled_at,
+                    locale,
+                  ),
+                })}
+              </p>
+            ) : null}
           </div>
 
           <Button
@@ -422,6 +529,14 @@ export function IdeasPage() {
                 placeholder={t(m.captureSummaryPlaceholder)}
                 type="text"
                 value={captureSummary}
+              />
+              <input
+                className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none sm:col-span-2"
+                maxLength={400}
+                onChange={(e) => setCaptureWhyNow(e.target.value)}
+                placeholder={t(m.captureWhyNowPlaceholder)}
+                type="text"
+                value={captureWhyNow}
               />
               <input
                 className="rounded-lg border border-border bg-app-surface px-3 py-2 text-xs text-foreground placeholder:text-app-placeholder focus:border-foreground focus:outline-none"
@@ -575,32 +690,119 @@ export function IdeasPage() {
                         </span>
                       </div>
 
-                      <button
-                        aria-label={t(m.delete)}
-                        className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-                        data-voice-risk="never"
-                        disabled={isCardBusy}
-                        onClick={() => {
-                          setDeleteError(null);
-                          setDeletingIdea(idea);
-                        }}
-                        type="button"
-                      >
-                        <Icon icon={Delete02Icon} size={14} />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        {idea.status !== "promoted" &&
+                        editingIdeaId !== idea.id ? (
+                          <button
+                            aria-label={t(m.ideaEditButton)}
+                            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                            disabled={isCardBusy}
+                            onClick={() => startEditingIdea(idea)}
+                            type="button"
+                          >
+                            <Icon icon={PencilEdit01Icon} size={14} />
+                          </button>
+                        ) : null}
+                        <button
+                          aria-label={t(m.delete)}
+                          className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                          data-voice-risk="never"
+                          disabled={isCardBusy}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeletingIdea(idea);
+                          }}
+                          type="button"
+                        >
+                          <Icon icon={Delete02Icon} size={14} />
+                        </button>
+                      </div>
                     </div>
 
-                    {/* Title & Summary */}
-                    <div>
-                      <h2 className="text-base font-medium leading-snug text-foreground">
-                        {idea.title}
-                      </h2>
-                      {idea.summary ? (
-                        <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-                          {idea.summary}
-                        </p>
-                      ) : null}
-                    </div>
+                    {/* Title & Summary or Inline Editor */}
+                    {editingIdeaId === idea.id ? (
+                      <form
+                        className="flex flex-col gap-2 rounded-lg border border-border bg-app-surface p-3"
+                        onSubmit={(event) =>
+                          void handleSaveIdeaEdit(event, idea.id)
+                        }
+                      >
+                        <input
+                          className="ui-field-control w-full text-sm text-foreground"
+                          maxLength={140}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          required
+                          type="text"
+                          value={editTitle}
+                        />
+                        <textarea
+                          className="ui-field-control min-h-16 w-full text-xs text-foreground"
+                          maxLength={600}
+                          onChange={(e) => setEditSummary(e.target.value)}
+                          placeholder={t(m.captureSummaryPlaceholder)}
+                          value={editSummary}
+                        />
+                        <input
+                          className="ui-field-control w-full text-xs text-foreground"
+                          maxLength={400}
+                          onChange={(e) => setEditWhyNow(e.target.value)}
+                          placeholder={t(m.captureWhyNowPlaceholder)}
+                          type="text"
+                          value={editWhyNow}
+                        />
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <input
+                            className="ui-field-control w-full text-xs text-foreground"
+                            maxLength={320}
+                            onChange={(e) => setEditFirstStep(e.target.value)}
+                            placeholder={t(m.captureFirstStepPlaceholder)}
+                            type="text"
+                            value={editFirstStep}
+                          />
+                          <input
+                            className="ui-field-control w-full text-xs text-foreground"
+                            maxLength={120}
+                            onChange={(e) => setEditTags(e.target.value)}
+                            placeholder={t(m.captureTagsPlaceholder)}
+                            type="text"
+                            value={editTags}
+                          />
+                        </div>
+                        <div className="flex justify-end gap-1.5 pt-1">
+                          <Button
+                            className="rounded-lg"
+                            disabled={updateIdea.isPending}
+                            onClick={() => setEditingIdeaId(null)}
+                            size="compact"
+                            tone="secondary"
+                            type="button"
+                          >
+                            {t(m.cancel)}
+                          </Button>
+                          <Button
+                            className="rounded-lg"
+                            disabled={!editTitle.trim()}
+                            loading={updateIdea.isPending}
+                            size="compact"
+                            tone="primary"
+                            type="submit"
+                          >
+                            {t(m.save)}
+                          </Button>
+                        </div>
+                      </form>
+                    ) : (
+                      <div>
+                        <h2 className="text-base font-medium leading-snug text-foreground">
+                          {idea.title}
+                        </h2>
+                        {idea.summary ? (
+                          <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
+                            {idea.summary}
+                          </p>
+                        ) : null}
+                      </div>
+                    )}
 
                     {/* Expandable Evidence & Suggested First Step Drawer */}
                     {idea.why_now ||
@@ -644,15 +846,34 @@ export function IdeasPage() {
                                   {t(m.localEvidenceLabel)}
                                 </p>
                                 <div className="flex flex-wrap gap-1.5">
-                                  {idea.evidence.map((ev, evIdx) => (
-                                    <span
-                                      className="rounded bg-card px-2 py-0.5 text-[11px] text-foreground"
-                                      key={`${ev.kind}-${evIdx}`}
-                                    >
-                                      {ev.label}
-                                      {ev.date ? ` · ${ev.date}` : ""}
-                                    </span>
-                                  ))}
+                                  {idea.evidence.map((ev, evIdx) => {
+                                    const href = routeForEvidence(
+                                      tenantId,
+                                      ev.kind,
+                                      ev.ref,
+                                    );
+                                    const label = `${ev.label}${ev.date ? ` · ${ev.date}` : ""}`;
+                                    return href ? (
+                                      <Link
+                                        className="inline-flex items-center gap-1 rounded bg-card px-2 py-0.5 text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
+                                        key={`${ev.kind}-${evIdx}`}
+                                        to={href}
+                                      >
+                                        {label}
+                                        <Icon
+                                          icon={ArrowRight01Icon}
+                                          size={10}
+                                        />
+                                      </Link>
+                                    ) : (
+                                      <span
+                                        className="rounded bg-card px-2 py-0.5 text-[11px] text-foreground"
+                                        key={`${ev.kind}-${evIdx}`}
+                                      >
+                                        {label}
+                                      </span>
+                                    );
+                                  })}
                                 </div>
                               </div>
                             ) : null}
@@ -661,9 +882,9 @@ export function IdeasPage() {
                       </div>
                     ) : null}
 
-                    {/* Tags */}
-                    {idea.tags.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
+                    {/* Tags & Last Run Room link */}
+                    {idea.tags.length > 0 || idea.last_run_room_id ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {idea.tags.map((tag) => (
                           <span
                             className="rounded-md bg-muted px-2 py-0.5 text-[11px] text-muted-foreground"
@@ -672,6 +893,15 @@ export function IdeasPage() {
                             #{tag}
                           </span>
                         ))}
+                        {idea.last_run_room_id ? (
+                          <Link
+                            className="inline-flex items-center gap-1 rounded-md bg-muted/80 px-2 py-0.5 text-[11px] font-medium text-foreground hover:underline"
+                            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(idea.last_run_room_id)}/chat`}
+                          >
+                            {t(m.ideaContinueChat)}
+                            <Icon icon={ArrowRight01Icon} size={10} />
+                          </Link>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>
@@ -775,26 +1005,103 @@ export function IdeasPage() {
             })}
           </div>
         ) : (
-          <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-muted/25 p-6">
-            <p className="text-sm font-medium text-foreground">
-              {t(m.ideasEmptyTitle)}
-            </p>
-            <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
-              {t(m.ideasEmptyBody)}
-            </p>
-            <Button
-              className="rounded-lg"
-              loading={distillIdeas.isPending}
-              onClick={() => void handleDistill()}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {distillIdeas.isPending ? null : (
-                <Icon icon={RefreshIcon} size={13} />
-              )}
-              {t(distillIdeas.isPending ? m.distillingButton : m.distillButton)}
-            </Button>
+          <div className="flex flex-col gap-5">
+            <div className="flex flex-col items-start gap-3 rounded-xl border border-border bg-muted/25 p-6">
+              <p className="text-sm font-medium text-foreground">
+                {t(m.ideasEmptyTitle)}
+              </p>
+              <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
+                {t(m.ideasEmptyBody)}
+              </p>
+              <Button
+                className="rounded-lg"
+                loading={distillIdeas.isPending}
+                onClick={() => void handleDistill()}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {distillIdeas.isPending ? null : (
+                  <Icon icon={RefreshIcon} size={13} />
+                )}
+                {t(
+                  distillIdeas.isPending ? m.distillingButton : m.distillButton,
+                )}
+              </Button>
+            </div>
+
+            {statusFilter === "fresh" && originFilter === "all" ? (
+              <section className="flex flex-col gap-3">
+                <h2 className="text-xs font-medium text-muted-foreground">
+                  {t(m.ideaStarterSectionTitle)}
+                </h2>
+                <div className="grid gap-3 md:grid-cols-3">
+                  {[
+                    {
+                      firstStep: t(m.ideaStarterWikiFirstStep),
+                      origin: "wiki_collision" as const,
+                      summary: t(m.ideaStarterWikiSummary),
+                      tags: ["local-first", "wiki", "weekly"],
+                      title: t(m.ideaStarterWikiTitle),
+                      whyNow: t(m.ideaStarterWikiWhyNow),
+                    },
+                    {
+                      firstStep: t(m.ideaStarterFollowupsFirstStep),
+                      origin: "unmet_promise" as const,
+                      summary: t(m.ideaStarterFollowupsSummary),
+                      tags: ["proactive", "follow-up"],
+                      title: t(m.ideaStarterFollowupsTitle),
+                      whyNow: t(m.ideaStarterFollowupsWhyNow),
+                    },
+                    {
+                      firstStep: t(m.ideaStarterDeepWorkFirstStep),
+                      origin: "local_pattern" as const,
+                      summary: t(m.ideaStarterDeepWorkSummary),
+                      tags: ["focus", "quiet-hours"],
+                      title: t(m.ideaStarterDeepWorkTitle),
+                      whyNow: t(m.ideaStarterDeepWorkWhyNow),
+                    },
+                  ].map((tpl, idx) => (
+                    <div
+                      className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4"
+                      key={tpl.title}
+                    >
+                      <div>
+                        <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                          0{idx + 1}
+                        </span>
+                        <p className="mt-1 text-sm font-medium leading-snug text-foreground">
+                          {tpl.title}
+                        </p>
+                        <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
+                          {tpl.summary}
+                        </p>
+                      </div>
+                      <Button
+                        className="self-start rounded-lg"
+                        disabled={createIdea.isPending}
+                        onClick={() =>
+                          void createIdea.mutateAsync({
+                            origin_kind: tpl.origin,
+                            suggested_first_step: tpl.firstStep,
+                            summary: tpl.summary,
+                            tags: tpl.tags,
+                            title: tpl.title,
+                            why_now: tpl.whyNow,
+                          })
+                        }
+                        size="compact"
+                        tone="secondary"
+                        type="button"
+                      >
+                        <Icon icon={PlusSignIcon} size={12} />
+                        {t(m.ideaStarterCaptureButton)}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ) : null}
           </div>
         )}
       </div>
@@ -858,12 +1165,14 @@ function PromoteIdeaModal({
     title: string;
     outcome: string;
     cadence: PersonalGoalCadence;
+    target_date?: string;
     contract_locked: boolean;
     checkpoints: { title: string; kind: "work_item" | "local_evidence" }[];
     boundaries: {
       write_policy: string;
       quiet_hours: string;
       budget_cap?: string;
+      notes?: string;
     };
   }) => Promise<void>;
 }) {
@@ -871,6 +1180,7 @@ function PromoteIdeaModal({
   const [title, setTitle] = useState(idea.title);
   const [outcome, setOutcome] = useState(idea.summary || idea.why_now);
   const [cadence, setCadence] = useState<PersonalGoalCadence>("weekly");
+  const [targetDate, setTargetDate] = useState("");
   const [checkpointsText, setCheckpointsText] = useState(() =>
     [
       idea.suggested_first_step || t(m.promoteDefaultFirstCheckpoint),
@@ -882,6 +1192,7 @@ function PromoteIdeaModal({
   );
   const [quietHours, setQuietHours] = useState(t(m.boundaryQuietHoursDefault));
   const [budgetCap, setBudgetCap] = useState("");
+  const [notes, setNotes] = useState("");
   const [lockContract, setLockContract] = useState(true);
 
   async function handleSubmit(event: FormEvent) {
@@ -900,6 +1211,7 @@ function PromoteIdeaModal({
     await onConfirm({
       boundaries: {
         budget_cap: budgetCap.trim() || undefined,
+        notes: notes.trim() || undefined,
         quiet_hours: quietHours.trim(),
         write_policy: writePolicy.trim(),
       },
@@ -907,6 +1219,7 @@ function PromoteIdeaModal({
       checkpoints,
       contract_locked: lockContract,
       outcome: outcome.trim(),
+      target_date: targetDate.trim() || undefined,
       title: title.trim() || idea.title,
     });
   }
@@ -1006,6 +1319,16 @@ function PromoteIdeaModal({
           </label>
 
           <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldTargetDateLabel)}
+            <input
+              className="ui-field-control w-full text-xs text-foreground"
+              onChange={(e) => setTargetDate(e.target.value)}
+              type="date"
+              value={targetDate}
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
             {t(m.fieldQuietHoursLabel)}
             <input
               className="ui-field-control w-full text-xs text-foreground"
@@ -1013,6 +1336,19 @@ function PromoteIdeaModal({
               onChange={(e) => setQuietHours(e.target.value)}
               type="text"
               value={quietHours}
+            />
+          </label>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
+            {t(m.fieldWritePolicyLabel)}
+            <input
+              className="ui-field-control w-full text-xs text-foreground"
+              maxLength={120}
+              onChange={(e) => setWritePolicy(e.target.value)}
+              type="text"
+              value={writePolicy}
             />
           </label>
 
@@ -1030,13 +1366,14 @@ function PromoteIdeaModal({
         </div>
 
         <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
-          {t(m.fieldWritePolicyLabel)}
+          {t(m.fieldNotesLabel)}
           <input
-            className="ui-field-control w-full text-xs text-foreground"
-            maxLength={120}
-            onChange={(e) => setWritePolicy(e.target.value)}
+            className="ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder"
+            maxLength={400}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder={t(m.fieldNotesPlaceholder)}
             type="text"
-            value={writePolicy}
+            value={notes}
           />
         </label>
 

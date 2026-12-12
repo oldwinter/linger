@@ -161,6 +161,7 @@ describe("Work Item Dashboard query", () => {
       archived: true,
       assignment: "mine" as const,
       execution: "running" as const,
+      goal: "",
       priority: "high" as const,
       room: "room-launch",
       state: "" as const,

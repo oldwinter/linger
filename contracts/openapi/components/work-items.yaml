@@ -222,6 +222,14 @@ components:
         mandate:
           $ref: "./proactive.yaml#/components/schemas/WorkItemMandate"
           description: Set when Another Me created the Work Item under one of its Human's rules.
+        goal_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Personal Goal ID this Work Item advances.
+        goal_title:
+          type: string
+          minLength: 1
+          maxLength: 140
+          description: Display title of the linked Personal Goal when owned by the signed-in Human.
         archived_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         created_at:
@@ -273,6 +281,9 @@ components:
             $ref: "./common.yaml#/components/schemas/Id"
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        goal_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Personal Goal ID owned by the creator to link this Work Item to.
         external_links:
           type: array
           maxItems: 20
@@ -365,6 +376,12 @@ components:
           items:
             $ref: "#/components/schemas/WorkItemExternalLink"
           description: Replaces the Work Item's structured external links.
+        goal_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Links this Work Item to a Personal Goal owned by the signed-in Human.
+        clear_goal:
+          type: boolean
+          description: When true, removes any linked Personal Goal from this Work Item.
     WorkItemTransitionRequest:
       type: object
       additionalProperties: false
