@@ -127,8 +127,9 @@ type ExternalGatewayBinding struct {
 	GeminiBaseURL    string
 	AttributionKey   string
 	AirlockActive    bool
-	// SkipNativeOAuth suppresses copying host OAuth credentials into an isolated
-	// BYOR runtime home (e.g. Gemini oauth_creds.json) so API-key auth wins.
+	// SkipNativeOAuth suppresses copying host native credentials into an isolated
+	// BYOR runtime home (e.g. Gemini oauth_creds.json, OpenCode auth.json) and
+	// purges stale copies so explicit gateway authentication wins.
 	SkipNativeOAuth bool
 	// Release revokes the per-Operation capability lease and purges its Privacy
 	// Airlock Vault session when the Operation terminates or fails to start.
@@ -727,6 +728,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		if spec.ExternalGateway != nil {
 			switch spec.Provider {
 			case "opencode":
+				byorOpts.SkipNativeOAuth = true
 				if strings.TrimSpace(spec.ExternalGateway.OpenAIBaseURL) != "" {
 					byorOpts.OpenCodeGateway = &localworkspace.BYOROpenCodeGatewayConfig{
 						ProviderID: spec.ExternalGateway.ProviderID,
@@ -1631,15 +1633,22 @@ func applyBYORExternalGatewayEnv(providerType string, env map[string]string, gw 
 	}
 	switch providerType {
 	case "opencode":
-		if strings.TrimSpace(gw.OpenAIBaseURL) == "" {
-			return env
-		}
 		out := cloneEnvironment(env)
-		if out == nil {
-			out = make(map[string]string, 1)
+		if out != nil {
+			deleteCaseInsensitiveKeys(out,
+				"OPENCODE_API_KEY",
+				"OPENCODE_AUTH_CONTENT",
+				"OPENCODE_AUTH_PATH",
+				"OPENCODE_AUTH_JSON",
+				"LINGER_GATEWAY_API_KEY",
+			)
 		}
-		deleteCaseInsensitiveKeys(out, "OPENCODE_API_KEY", "LINGER_GATEWAY_API_KEY")
-		out["LINGER_GATEWAY_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+		if strings.TrimSpace(gw.OpenAIBaseURL) != "" {
+			if out == nil {
+				out = make(map[string]string, 1)
+			}
+			out["LINGER_GATEWAY_API_KEY"] = strings.TrimSpace(gw.AttributionKey)
+		}
 		return out
 	case "gemini":
 		if strings.TrimSpace(gw.GeminiBaseURL) == "" {
