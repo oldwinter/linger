@@ -24,16 +24,16 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 			w.WriteHeader(http.StatusTemporaryRedirect)
 			return
 		}
-		io.WriteString(w, "hello")
+		_, _ = io.WriteString(w, "hello")
 		w.(http.Flusher).Flush()
-		io.WriteString(w, "world")
+		_, _ = io.WriteString(w, "world")
 	}))
 	defer srv.Close()
 	l := &Ledger{}
 	ctx := l.WithScope(context.Background(), Scope{Owner: "account", Room: "r", Turn: "turn"}, nil)
 	c := &http.Client{Transport: ServerTransport(nil, "model", "prompt")}
 	for i := 0; i < 2; i++ {
-		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/private-file.pdf?private=secret", strings.NewReader("private prompt"))
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/private-file.pdf?private=secret", strings.NewReader("private prompt"))
 		req.Header.Set("Authorization", "private-token")
 		resp, err := c.Do(req)
 		if err != nil {
@@ -42,7 +42,7 @@ func TestStreamRedirectRetryAndMinimization(t *testing.T) {
 		if _, err = io.Copy(io.Discard, resp.Body); err != nil {
 			t.Fatal(err)
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
 	}
 	events := l.Snapshot("account")
 	ids := map[string]bool{}
@@ -117,7 +117,7 @@ func TestBoundedConcurrentCaptureAndClear(t *testing.T) {
 
 func TestCancellationKeepsApplicationBytes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, "chunk")
+		_, _ = io.WriteString(w, "chunk")
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
 	}))
@@ -125,7 +125,7 @@ func TestCancellationKeepsApplicationBytes(t *testing.T) {
 	l := &Ledger{}
 	ctx, cancel := context.WithCancel(l.WithScope(context.Background(), Scope{}, nil))
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL, strings.NewReader("test"))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, strings.NewReader("test"))
 	resp, err := (&http.Client{Transport: ServerTransport(nil, "model", "prompt")}).Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func TestCancellationKeepsApplicationBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	var up, down int64
 	events := l.Snapshot("")
 	for _, e := range events {
@@ -167,7 +167,7 @@ func TestControlledBoundaries(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				n, _ := io.Copy(io.Discard, r.Body)
 				read.Add(n)
-				io.WriteString(w, "reply")
+				_, _ = io.WriteString(w, "reply")
 			}))
 			defer server.Close()
 			tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -180,14 +180,16 @@ func TestControlledBoundaries(t *testing.T) {
 			defer tr.CloseIdleConnections()
 			l := &Ledger{}
 			ctx := l.WithScope(context.Background(), Scope{Room: "r", Turn: "t"}, nil)
-			request, _ := http.NewRequestWithContext(ctx, "POST", server.URL, strings.NewReader("question"))
+			request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, strings.NewReader("question"))
 			client := &http.Client{Transport: DeviceTransport(tr, "model", "prompt", tc.opaque)}
 			resp, err := client.Do(request)
 			if err != nil {
 				t.Fatal(err)
 			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
 			var sent, received int64
 			for _, event := range l.Snapshot("") {
 				if event.Boundary != tc.want || event.Room != "r" || event.Turn != "t" {

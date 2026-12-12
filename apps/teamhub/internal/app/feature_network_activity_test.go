@@ -29,7 +29,7 @@ func TestLocalDisplayExcludesRemoteAndCompanion(t *testing.T) {
 		{"127.0.0.1:80", "example.org", "", "", "", false},
 		{"127.0.0.1:80", "localhost", "", "", "https://example.org", false},
 	} {
-		r := httptest.NewRequest("GET", "http://"+tc.host+"/", nil)
+		r := httptest.NewRequest(http.MethodGet, "http://"+tc.host+"/", nil)
 		r.RemoteAddr = tc.peer
 		if tc.forward != "" {
 			r.Header.Set("X-Forwarded-For", tc.forward)
@@ -48,7 +48,7 @@ func TestSearchNetworkConsentIsOneShot(t *testing.T) {
 		calls.Add(1)
 		n, _ := io.Copy(io.Discard, r.Body)
 		bytes.Add(n)
-		io.WriteString(w, "result")
+		_, _ = io.WriteString(w, "result")
 	}))
 	defer srv.Close()
 	var s localActivity
@@ -60,13 +60,13 @@ func TestSearchNetworkConsentIsOneShot(t *testing.T) {
 	c := &http.Client{Transport: networkactivity.ServerTransport(nil, "search", "query"), Timeout: 3 * time.Second}
 	for i, action := range []string{"deny", "approve", "deny"} {
 		ctx := s.context(context.Background(), networkactivity.Scope{Owner: "a", Room: "r", Turn: "t"})
-		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/sensitive", strings.NewReader("private-query"))
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/sensitive", strings.NewReader("private-query"))
 		done := make(chan error, 1)
 		go func() {
 			resp, err := c.Do(req)
 			if err == nil {
 				_, err = io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
+				_ = resp.Body.Close()
 			}
 			done <- err
 		}()
