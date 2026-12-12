@@ -2,14 +2,22 @@ import { describe, expect, it } from "vitest";
 
 import type {
   TeamHubLocalComputerPage,
+  TeamHubRoomListItem,
   TeamHubTenantAgent,
+  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
 import {
   buildAgentComputerMap,
   buildComputerDirectoryIndex,
+  deriveOwnerShortName,
   deriveShortComputerLabels,
+  groupDirectRoomsByComputer,
+  hasUnownedLocalPlacement,
+  needsComputerDisambiguation,
   normalizeComputerHostName,
+  OTHER_COMPUTER_GROUP_ID,
+  shouldShowAgentHostTag,
 } from "./agent-computer-identity";
 
 type LocalComputer = TeamHubLocalComputerPage["items"][number];
@@ -37,6 +45,10 @@ function makeAgent(
   actorId: string,
   computerId?: string,
   runtimeType: "claude" | "codex" | "antigravity" = "claude",
+  createdBy: { id: string; display_name: string } = {
+    display_name: "Human",
+    id: "actor-human",
+  },
 ): TeamHubTenantAgent {
   return {
     actor: {
@@ -52,8 +64,8 @@ function makeAgent(
     configuration_revision: 1,
     created_at: "2026-12-10T00:00:00Z",
     created_by: {
-      display_name: "Human",
-      id: "actor-human",
+      display_name: createdBy.display_name,
+      id: createdBy.id,
       kind: "human",
       tenant_id: "tenant-a",
     },
@@ -78,6 +90,75 @@ function makeAgent(
   };
 }
 
+function makeAvailability(
+  actorId: string,
+  computerId: string,
+  displayName: string,
+  computerStatus: "online" | "offline" | "unknown" = "online",
+  runtimeType: "claude" | "codex" | "antigravity" = "claude",
+): TeamHubTenantAgentAvailabilitySnapshot {
+  return {
+    actor_id: actorId,
+    availability: {
+      active_task_count: 0,
+      label: computerStatus === "online" ? "Online" : "Offline",
+      status: computerStatus === "online" ? "online" : "offline",
+    },
+    local_runtime_status: {
+      computer_id: computerId,
+      computer_status: computerStatus,
+      display_name: displayName,
+      runtime_type: runtimeType,
+      status: computerStatus === "online" ? "ready" : "error",
+    },
+  };
+}
+
+function makeDirectRoom(
+  id: string,
+  actorId: string,
+  latestIso: string,
+): TeamHubRoomListItem {
+  return {
+    created_at: latestIso,
+    created_by: {
+      display_name: "Human",
+      id: "actor-human",
+      kind: "human",
+      tenant_id: "tenant-a",
+    },
+    description: "",
+    direct_peer: {
+      display_name: actorId,
+      id: actorId,
+      kind: "agent",
+      tenant_id: "tenant-a",
+    },
+    direct_peer_active: true,
+    id,
+    kind: "direct",
+    latest_message: {
+      author: {
+        display_name: actorId,
+        id: actorId,
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      created_at: latestIso,
+      id: `msg-${id}`,
+      raw_message: "Hello",
+      room_seq: 1,
+    },
+    latest_room_seq: 1,
+    name: actorId,
+    read_through_room_seq: 1,
+    tenant_id: "tenant-a",
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    updated_at: latestIso,
+  };
+}
+
 describe("agent-computer-identity", () => {
   it("strips structural host suffixes while preserving raw host names", () => {
     expect(normalizeComputerHostName("cdddeMac-Mini.local")).toBe(
@@ -85,7 +166,16 @@ describe("agent-computer-identity", () => {
     );
     expect(normalizeComputerHostName("studio.tail1234.ts.net")).toBe("studio");
     expect(normalizeComputerHostName("workstation.lan")).toBe("workstation");
+    expect(normalizeComputerHostName("box.home.arpa")).toBe("box");
     expect(normalizeComputerHostName("192.168.1.42")).toBe("192.168.1.42");
+  });
+
+  it("derives concise teammate owner names", () => {
+    expect(deriveOwnerShortName("Alice Wang")).toBe("Alice");
+    expect(deriveOwnerShortName("\u9648\u51ac\u51ac")).toBe(
+      "\u9648\u51ac\u51ac",
+    );
+    expect(deriveOwnerShortName("   ")).toBeUndefined();
   });
 
   it("disambiguates shared prefixes at matching token boundaries without breaking dissimilar peers", () => {
@@ -113,7 +203,7 @@ describe("agent-computer-identity", () => {
     expect(ownerPrefixed.get("c2")).toBe("mbp");
   });
 
-  it("disables multi-computer UI and returns an empty map when only one Computer exists", () => {
+  it("disables multi-computer UI and returns an empty map when only one owned Computer exists", () => {
     const directory = buildComputerDirectoryIndex(
       [makeComputer("c1", "cdddeMac-Mini.local")],
       "c1",
@@ -123,9 +213,13 @@ describe("agent-computer-identity", () => {
 
     const map = buildAgentComputerMap([makeAgent("agent-1", "c1")], directory);
     expect(map.size).toBe(0);
+    expect(shouldShowAgentHostTag(map.get("agent-1"), directory)).toBe(false);
+    expect(needsComputerDisambiguation(["agent-1"], map, directory)).toBe(
+      false,
+    );
   });
 
-  it("assigns distinct monograms and collision-free tones across multiple Computers", () => {
+  it("orders owned computers cleanly and assigns collision-free Town Nature tones", () => {
     const directory = buildComputerDirectoryIndex(
       [
         makeComputer("c-remote-2", "Win-RTX4090", "offline", "win32"),
@@ -137,7 +231,6 @@ describe("agent-computer-identity", () => {
 
     expect(directory.showMultiComputerUI).toBe(true);
     expect(directory.hasThisComputer).toBe(true);
-    // Ordered: this computer first, then online remotes, then offline remotes.
     expect(directory.computers.map((item) => item.computerId)).toEqual([
       "c-local",
       "c-remote-1",
@@ -150,16 +243,15 @@ describe("agent-computer-identity", () => {
 
     expect(local.tone).toBe("local");
     expect(local.isThisComputer).toBe(true);
-    expect(local.monogram).toBe("M");
+    expect(local.isRemoteTeammate).toBe(false);
 
     expect(mbp.tone).not.toBe("local");
     expect(mbp.isThisComputer).toBe(false);
-    expect(mbp.monogram).toBe("P");
+    expect(mbp.isRemoteTeammate).toBe(false);
 
     expect(win.tone).not.toBe("local");
     expect(win.tone).not.toBe(mbp.tone);
     expect(win.online).toBe(false);
-    expect(win.monogram).toBe("W");
   });
 
   it("guarantees distinct remote palette tones for up to six Computers regardless of input order", () => {
@@ -174,6 +266,81 @@ describe("agent-computer-identity", () => {
     for (const item of forward.computers) {
       expect(reversed.byId.get(item.computerId)?.tone).toBe(item.tone);
     }
+  });
+
+  it("bridges multiplayer teammates' computers from availability local_runtime_status and created_by", () => {
+    const owned = [makeComputer("c-mine", "My-Mac-Mini.local", "online")];
+    const agents = [
+      makeAgent("agent-mine", "c-mine", "codex", {
+        display_name: "Jenny",
+        id: "actor-jenny",
+      }),
+      makeAgent("agent-alice", "c-alice", "claude", {
+        display_name: "Alice Wang",
+        id: "actor-alice",
+      }),
+      makeAgent("agent-bob", "c-bob", "antigravity", {
+        display_name: "Bob Chen",
+        id: "actor-bob",
+      }),
+    ];
+    const availability = [
+      makeAvailability(
+        "agent-alice",
+        "c-alice",
+        "Alice-MacBook-Pro.local",
+        "online",
+        "claude",
+      ),
+      makeAvailability(
+        "agent-bob",
+        "c-bob",
+        "GPU-Box.tail99.ts.net",
+        "offline",
+        "antigravity",
+      ),
+    ];
+
+    expect(hasUnownedLocalPlacement(agents, owned)).toBe(true);
+
+    const directory = buildComputerDirectoryIndex(owned, "c-mine", {
+      agents,
+      availability,
+      currentActorId: "actor-jenny",
+    });
+
+    expect(directory.showMultiComputerUI).toBe(true);
+    expect(directory.computers.map((c) => c.computerId)).toEqual([
+      "c-mine",
+      "c-alice",
+      "c-bob",
+    ]);
+
+    const aliceComputer = directory.byId.get("c-alice")!;
+    expect(aliceComputer.isRemoteTeammate).toBe(true);
+    expect(aliceComputer.ownerLabel).toBe("Alice");
+    expect(aliceComputer.ownerDisplayName).toBe("Alice Wang");
+    expect(aliceComputer.shortLabel).toBe("MacBook-Pro");
+    expect(aliceComputer.online).toBe(true);
+    expect(aliceComputer.tone).not.toBe("local");
+
+    const bobComputer = directory.byId.get("c-bob")!;
+    expect(bobComputer.isRemoteTeammate).toBe(true);
+    expect(bobComputer.ownerLabel).toBe("Bob");
+    expect(bobComputer.shortLabel).toBe("GPU-Box");
+    expect(bobComputer.online).toBe(false);
+
+    const map = buildAgentComputerMap(agents, directory, availability);
+    expect(map.get("agent-mine")?.computer.isThisComputer).toBe(true);
+    expect(map.get("agent-alice")?.computer.isRemoteTeammate).toBe(true);
+    expect(map.get("agent-bob")?.runtimeType).toBe("antigravity");
+    expect(
+      needsComputerDisambiguation(
+        ["agent-mine", "agent-alice"],
+        map,
+        directory,
+      ),
+    ).toBe(true);
   });
 
   it("maps Agents to their placed Computers and ignores unplaced or unknown placements", () => {
@@ -197,5 +364,73 @@ describe("agent-computer-identity", () => {
     expect(map.get("agent-remote")?.runtimeType).toBe("antigravity");
     expect(map.has("agent-unplaced")).toBe(false);
     expect(map.has("agent-removed-computer")).toBe(false);
+  });
+
+  it("groups Specialist Agent direct rooms in local -> remote online (by recency) -> offline -> Other order", () => {
+    const directory = buildComputerDirectoryIndex(
+      [
+        makeComputer("c-local", "Mac-Mini", "online"),
+        makeComputer("c-remote-a", "Studio-A", "online"),
+        makeComputer("c-remote-b", "Studio-B", "online"),
+        makeComputer("c-offline", "Win-GPU", "offline"),
+      ],
+      "c-local",
+    );
+    const map = buildAgentComputerMap(
+      [
+        makeAgent("a-local-1", "c-local"),
+        makeAgent("a-local-2", "c-local"),
+        makeAgent("a-remote-a", "c-remote-a"),
+        makeAgent("a-remote-b", "c-remote-b"),
+        makeAgent("a-offline", "c-offline"),
+        makeAgent("a-cloud"),
+      ],
+      directory,
+    );
+
+    const rooms = [
+      makeDirectRoom("r-remote-b", "a-remote-b", "2026-12-10T05:00:00Z"),
+      makeDirectRoom("r-remote-a", "a-remote-a", "2026-12-10T03:00:00Z"),
+      makeDirectRoom("r-offline", "a-offline", "2026-12-10T06:00:00Z"),
+      makeDirectRoom("r-local-1", "a-local-1", "2026-12-10T02:00:00Z"),
+      makeDirectRoom("r-cloud", "a-cloud", "2026-12-10T07:00:00Z"),
+      makeDirectRoom("r-local-2", "a-local-2", "2026-12-10T01:00:00Z"),
+    ];
+
+    const groups = groupDirectRoomsByComputer({
+      agentComputerByActorId: map,
+      directory,
+      rooms,
+    });
+
+    expect(groups?.map((group) => group.id)).toEqual([
+      "c-local",
+      "c-remote-b",
+      "c-remote-a",
+      "c-offline",
+      OTHER_COMPUTER_GROUP_ID,
+    ]);
+    // Relative ordering within each group is preserved.
+    expect(groups?.[0]?.rooms.map((room) => room.id)).toEqual([
+      "r-local-1",
+      "r-local-2",
+    ]);
+    expect(groups?.[4]?.computer).toBeUndefined();
+    expect(groups?.[4]?.rooms.map((room) => room.id)).toEqual(["r-cloud"]);
+  });
+
+  it("returns null from groupDirectRoomsByComputer when single-computer workspace is flat", () => {
+    const directory = buildComputerDirectoryIndex(
+      [makeComputer("c1", "Mac-Mini")],
+      "c1",
+    );
+    const map = buildAgentComputerMap([makeAgent("a1", "c1")], directory);
+    expect(
+      groupDirectRoomsByComputer({
+        agentComputerByActorId: map,
+        directory,
+        rooms: [makeDirectRoom("r1", "a1", "2026-12-10T02:00:00Z")],
+      }),
+    ).toBeNull();
   });
 });

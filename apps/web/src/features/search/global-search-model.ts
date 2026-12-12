@@ -20,6 +20,8 @@ import {
 import { documentFormatLabel } from "@/features/library/document-format-label";
 import { documentSourceLabels } from "@/features/library/document-source-label";
 import { documentDetailPath } from "@/features/rooms/files/document-detail-routes";
+import type { AgentComputerIdentity } from "@/features/rooms/agent-computer-identity";
+export type { AgentComputerIdentity };
 import { navigationMessages } from "@/features/rooms/room-navigation.messages";
 import { roomChatPath } from "@/features/rooms/room-routes";
 import { spokenRoomFace } from "@/features/rooms/members/room-spoken-face";
@@ -721,6 +723,8 @@ export interface ResultSection {
 }
 
 export interface TargetContext {
+  /** Resolved host computer identities for Agent search rows when multi-computer applies. */
+  agentComputerByActorId?: ReadonlyMap<string, AgentComputerIdentity>;
   /** Direct Room id by peer Actor id: an Agent's row opens that conversation. */
   directRoomIdByPeer: Map<string, string>;
   roomNames: Map<string, string>;

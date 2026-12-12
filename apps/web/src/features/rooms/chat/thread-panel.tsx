@@ -105,6 +105,7 @@ import {
   tenantActorsQueryOptions,
   tenantAgentsQueryOptions,
 } from "../room-queries";
+import { useAgentComputerDirectory } from "../use-agent-computer-directory";
 import {
   requestThreadComposerFocus,
   subscribeThreadComposerFocus,
@@ -246,6 +247,13 @@ function ThreadPanelContent({
         : boundSkillOptions,
     [boundSkillOptions, localSkillOptions],
   );
+  const { agentComputerByActorId } = useAgentComputerDirectory({
+    agents: rowContext.agents,
+    client,
+    currentActorId,
+    enabled: rowContext.agents.length > 0,
+    tenantId,
+  });
   const navigation = useRoomChatNavigation(client, tenantId, parentRoomId);
   const { filePreviewError, previewMessageFile } = useMessageFilePreview(
     navigation.openMessageFile,
@@ -460,6 +468,7 @@ function ThreadPanelContent({
         <MessageRow
           actorDisplayNames={rowContext.actorDisplayNames}
           actorKinds={rowContext.actorKinds}
+          authorComputerIdentity={agentComputerByActorId.get(message.author.id)}
           canMentionAuthor={rowContext.mentionableIds.has(message.author.id)}
           currentActorId={currentActorId}
           directAgentPeer={directPeer}
@@ -668,6 +677,7 @@ function ThreadPanelContent({
           initialMentions={initialDraft.mentions}
           initialSkillReferences={initialDraft.skillReferences}
           initialValue={initialDraft.body}
+          mentionComputerIdentities={agentComputerByActorId}
           mentionOptions={mentionOptions}
           onCancelAttachment={conversation.delivery.cancelAttachment}
           onDraftStateChange={(draft) => {

@@ -14,6 +14,8 @@ import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { useT } from "@/i18n/use-translation";
 
 import { eligibleRoomAgents } from "../agent-admission";
+import { AgentHostTag } from "../agent-computer-badge";
+import { useAgentComputerDirectory } from "../use-agent-computer-directory";
 import {
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
@@ -55,6 +57,14 @@ export function RoomCreateMembers({
     enabled: open,
     retry: false,
   });
+  const { agentComputerByActorId, directory: computerDirectory } =
+    useAgentComputerDirectory({
+      agents: agents.data?.items,
+      client,
+      currentActorId: owner?.id,
+      enabled: open || selected.some((actor) => actor.kind === "agent"),
+      tenantId,
+    });
   const queries = [identity, actors, agents];
   const loading = queries.some((query) => query.isPending);
   const failed = queries.some((query) => query.isError);
@@ -93,7 +103,7 @@ export function RoomCreateMembers({
       const rect = triggerRef.current?.getBoundingClientRect();
       if (!rect || !popup) return;
       const height = Math.min(280, window.innerHeight - 16);
-      popup.style.width = `${Math.min(280, window.innerWidth - 32)}px`;
+      popup.style.width = `${Math.min(computerDirectory.showMultiComputerUI ? 340 : 280, window.innerWidth - 32)}px`;
       popup.style.maxHeight = `${height}px`;
       popup.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - popup.offsetWidth - 8))}px`;
       popup.style.top = `${Math.max(8, rect.bottom + popup.offsetHeight + 8 < window.innerHeight ? rect.bottom + 6 : rect.top - popup.offsetHeight - 6)}px`;
@@ -118,7 +128,7 @@ export function RoomCreateMembers({
       window.removeEventListener("resize", schedulePlace);
       window.removeEventListener("scroll", schedulePlace, true);
     };
-  }, [open]);
+  }, [computerDirectory.showMultiComputerUI, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -177,32 +187,41 @@ export function RoomCreateMembers({
             <span className="sr-only"> {t(m.youOwner)}</span>
           </span>
         ) : null}
-        {selected.map((actor) => (
-          <span
-            className="inline-flex max-w-full items-center gap-1 h-6 rounded-lg border border-dashed border-border-hover px-1.5 text-xs text-muted-foreground"
-            key={actor.id}
-          >
-            <ActorAvatar
-              actorId={actor.id}
-              kind={actor.kind}
-              name={actor.display_name}
-              size="micro"
-            />
-            <span className="truncate">{actorDisplayName(actor, t)}</span>
-            <button
-              data-voice-risk="never"
-              aria-label={t(m.removeMember, {
-                name: actorDisplayName(actor, t),
-              })}
-              className="rounded-sm text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus"
-              disabled={disabled}
-              onClick={() => toggle(actor)}
-              type="button"
+        {selected.map((actor) => {
+          const actorComputer =
+            actor.kind === "agent"
+              ? agentComputerByActorId.get(actor.id)
+              : undefined;
+          return (
+            <span
+              className="inline-flex max-w-full items-center gap-1 h-6 rounded-lg border border-dashed border-border-hover px-1.5 text-xs text-muted-foreground"
+              key={actor.id}
             >
-              <Icon icon={Cancel01Icon} size={12} />
-            </button>
-          </span>
-        ))}
+              <ActorAvatar
+                actorId={actor.id}
+                kind={actor.kind}
+                name={actor.display_name}
+                size="micro"
+              />
+              <span className="truncate">{actorDisplayName(actor, t)}</span>
+              {actorComputer ? (
+                <AgentHostTag identity={actorComputer} variant="quiet" />
+              ) : null}
+              <button
+                data-voice-risk="never"
+                aria-label={t(m.removeMember, {
+                  name: actorDisplayName(actor, t),
+                })}
+                className="rounded-sm text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-app-focus"
+                disabled={disabled}
+                onClick={() => toggle(actor)}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={12} />
+              </button>
+            </span>
+          );
+        })}
       </div>
       {open ? (
         <dialog
@@ -291,6 +310,10 @@ export function RoomCreateMembers({
                   const checked = selected.some(
                     (member) => member.id === actor.id,
                   );
+                  const actorComputer =
+                    kind === "agent"
+                      ? agentComputerByActorId.get(actor.id)
+                      : undefined;
                   return (
                     <button
                       aria-pressed={checked}
@@ -309,8 +332,13 @@ export function RoomCreateMembers({
                         name={actor.display_name}
                         size="micro"
                       />
-                      <span className="min-w-0 flex-1 truncate">
-                        {actorDisplayName(actor, t)}
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <span className="min-w-0 truncate">
+                          {actorDisplayName(actor, t)}
+                        </span>
+                        {actorComputer ? (
+                          <AgentHostTag identity={actorComputer} />
+                        ) : null}
                       </span>
                       {checked ? <Icon icon={Tick02Icon} size={14} /> : null}
                     </button>
