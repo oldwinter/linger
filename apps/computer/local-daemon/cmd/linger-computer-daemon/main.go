@@ -534,6 +534,7 @@ func run(args []string) (resultErr error) {
 	windowsGitBashEnabled := func() bool {
 		return localDaemon != nil && localDaemon.WindowsGitBashActive()
 	}
+	sharedWorktrees := daemon.NewSharedWorktreeManager(computer.StateDirectory)
 	resolver := lingercontext.ExecutionResolver{
 		ServiceCommand:        serviceCommand,
 		TeamHubCLIBin:         teamhubBin,
@@ -541,7 +542,7 @@ func run(args []string) (resultErr error) {
 		HostEnvironmentGuide:  hostEnvironmentGuide(runtime.GOOS),
 		WindowsGitBashEnabled: windowsGitBashEnabled,
 		ProviderLookup:        providerCatalog.Lookup, WorkspaceGrants: workspaceGrants, Views: views,
-		CLICredentials: cliCredentials,
+		CLICredentials: cliCredentials, Worktrees: sharedWorktrees,
 		RegistrationLookup: func(ctx context.Context, registrationID string) (lingercontext.RegistrationBinding, bool, error) {
 			items, err := registrationStore.List(ctx)
 			if err != nil {
@@ -914,11 +915,10 @@ func run(args []string) (resultErr error) {
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
 		LocalSkills: localSkills, LocalTools: toolBinder,
 		BrowserConnections: browserConnections, Owners: owners,
-		ComputerPermissions:      localtools.NewComputerPermissions(permissionOptions),
-		CLICredentials:           cliCredentials,
-		TeamHubCLIBin:            teamhubBin,
-		HerdrPanes:               herdrPanes,
-		HerdrCore:                herdrCore,
+		ComputerPermissions: localtools.NewComputerPermissions(permissionOptions),
+		CLICredentials:      cliCredentials,
+		TeamHubCLIBin:       teamhubBin,
+		HerdrPanes:          herdrPanes, HerdrCore: herdrCore, Worktrees: sharedWorktrees,
 		WindowsGitBash:           daemonWindowsGitBash,
 		LocalModels:              localModels,
 		LocalModelsStateDir:      localModelsStateDir,

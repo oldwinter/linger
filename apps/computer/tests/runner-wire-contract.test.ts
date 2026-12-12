@@ -84,6 +84,7 @@ const agentFrames = [
     heartbeat_interval_ms: 10_000,
     reconcile_operation_ids: [],
     context_content_url: "https://agent.example/v1/context-content/token",
+    service_features: ["agent_task_worktree"],
   },
   {
     type: "runner.reconciled",
@@ -389,6 +390,11 @@ const agentFrames = [
       run_context: {
         execution_run_ref: "run-1",
         source_inbox_ids: ["inbox-1"],
+        worktree_isolation: {
+          enabled: true,
+          task_id: "task-wt-1",
+          base_branch: "main",
+        },
       },
       run_resources: { mcp_servers: [] },
     },

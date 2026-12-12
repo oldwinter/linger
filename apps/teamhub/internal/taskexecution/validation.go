@@ -27,6 +27,17 @@ func NormalizeRunSpecV1(input RunSpecV1) (RunSpecV1, []byte, []byte, error) {
 		input.AttemptPolicy.TimeoutSeconds < 1 || input.AttemptPolicy.TimeoutSeconds > 24*60*60 {
 		return RunSpecV1{}, nil, nil, ErrInvalid
 	}
+	if input.Worktree != nil {
+		normalizedWT, err := NormalizeWorktreeSpec(*input.Worktree)
+		if err != nil {
+			return RunSpecV1{}, nil, nil, err
+		}
+		if normalizedWT.Enabled {
+			input.Worktree = &normalizedWT
+		} else {
+			input.Worktree = nil
+		}
+	}
 	encoded, err := json.Marshal(input)
 	if err != nil || len(encoded) > maxRunSpecBytes {
 		return RunSpecV1{}, nil, nil, ErrInvalid

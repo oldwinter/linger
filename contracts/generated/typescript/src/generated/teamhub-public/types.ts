@@ -7346,6 +7346,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/bind-work-item": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Bind a linked external conversation thread to a Work Item and route it to that Work Item's dedicated Room or Side Chat when present. */
+    post: operations["bindAgentExternalThreadWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/voice-companion/briefing-context": {
     parameters: {
       query?: never;
@@ -11758,6 +11779,8 @@ export interface components {
       /** Format: int64 */
       unread_message_count: number;
       forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links. */
+      bound_work_item_id?: components["schemas"]["Id"];
       created_at: components["schemas"]["Timestamp"];
       updated_at: components["schemas"]["Timestamp"];
       archived_at?: components["schemas"]["Timestamp"];
@@ -15681,6 +15704,8 @@ export interface components {
       ephemeral?: boolean;
       /** @description Optional per-Side-Chat reasoning effort override while keeping the Agent's primary model and harness. */
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
+      /** @description Optional Work Item ID to bind this standard Side Chat to via work_item_room_links so item-bound routing resolves deterministically to this dedicated Side Chat. Not permitted on btw Side Cabins. */
+      work_item_id?: components["schemas"]["Id"];
     };
     SideChatUpdateRequest: {
       title?: string;
@@ -16171,12 +16196,17 @@ export interface components {
       retry_on_agent_failure: boolean;
       retry_on_timeout: boolean;
     };
+    TaskWorktreeSpecV1: {
+      enabled: boolean;
+      base_branch?: string;
+    };
     TaskRunSpecV1: {
       /** @constant */
       schema_version: 1;
       /** @description The Actor of the Agent whose AlterEgo runs the Task. */
       result_agent_actor_id: components["schemas"]["Id"];
       attempt_policy: components["schemas"]["TaskAttemptPolicyV1"];
+      worktree?: components["schemas"]["TaskWorktreeSpecV1"];
     };
     TaskAttemptSummary: {
       id: components["schemas"]["Id"];
@@ -18008,6 +18038,10 @@ export interface components {
     };
     ExternalConversationContextListResponse: {
       items: components["schemas"]["ExternalConversationContextEntry"][];
+    };
+    ExternalThreadBindWorkItemRequest: {
+      /** @description Work Item ID to bind this external conversation thread to. */
+      work_item_id: components["schemas"]["Id"];
     };
     VoiceCompanionBriefingAwayRecapItem: {
       room_name: string;
@@ -32140,6 +32174,8 @@ export interface operations {
       query?: {
         include_muted?: boolean;
         limit?: number;
+        /** @description Optional Work Item ID filter returning only external threads bound to that Work Item. */
+        work_item_id?: components["schemas"]["Id"];
       };
       header?: never;
       path: {
@@ -32215,6 +32251,38 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  bindAgentExternalThreadWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalThreadBindWorkItemRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated external conversation link bound to the Work Item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLink"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
     };
   };

@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
 func (d *Daemon) awaitOperation(ctx context.Context, command protocol.Command, spec provider.OperationSpec, resultCh <-chan provider.Result) {
@@ -145,7 +146,14 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	slog.Info("runner.operation.finished", finishLogArgs...)
 	includeDetail := d.runtimeFailureDetail.Load()
 	includeQuotaMetadata := d.quotaLimitMetadata.Load()
-	payload := terminalPayloadForWithQuota(spec, result, includeDetail, includeQuotaMetadata, canonicalUsageProviderFeatures)
+	var worktreeSummary *worktree.TaskSummary
+	if terminalType == protocol.EventOperationCompleted && spec.WorktreeIsolation != nil && d.agentTaskWorktree.Load() {
+		worktreeSummary = d.captureTaskWorktreeSummary(context.WithoutCancel(ctx), spec)
+	}
+	if terminalType == protocol.EventOperationCancelled && !yieldRequested && spec.WorktreeIsolation != nil {
+		d.releaseTaskWorktreeOnCancel(context.WithoutCancel(ctx), spec)
+	}
+	payload := terminalPayloadForWithQuotaAndWorktree(spec, result, includeDetail, includeQuotaMetadata, canonicalUsageProviderFeatures, worktreeSummary)
 	if terminalType == protocol.EventOperationCancelled {
 		payload = terminalWithUsage(map[string]any{"reason": reason}, spec, result, canonicalUsageProviderFeatures)
 	}
@@ -452,6 +460,10 @@ func terminalPayloadFor(spec provider.OperationSpec, result provider.Result, inc
 }
 
 func terminalPayloadForWithQuota(spec provider.OperationSpec, result provider.Result, includeDetail, includeQuotaMetadata bool, features usageProviderFeatures) json.RawMessage {
+	return terminalPayloadForWithQuotaAndWorktree(spec, result, includeDetail, includeQuotaMetadata, features, nil)
+}
+
+func terminalPayloadForWithQuotaAndWorktree(spec provider.OperationSpec, result provider.Result, includeDetail, includeQuotaMetadata bool, features usageProviderFeatures, worktreeSummary *worktree.TaskSummary) json.RawMessage {
 	if result.CleanupUnconfirmed {
 		return terminalWithUsage(map[string]any{"code": cleanupUnconfirmedCode, "message": cleanupUnconfirmedMessage, "retryable": false}, spec, result, features)
 	}
@@ -495,5 +507,9 @@ func terminalPayloadForWithQuota(spec provider.OperationSpec, result provider.Re
 	default:
 		session = map[string]any{"thread_id": sessionID}
 	}
-	return terminalWithUsage(map[string]any{"type": "run", "final_response": result.Output, "session": session}, spec, result, features)
+	runPayload := map[string]any{"type": "run", "final_response": result.Output, "session": session}
+	if worktreeSummary != nil {
+		runPayload["worktree_summary"] = worktreeSummary
+	}
+	return terminalWithUsage(runPayload, spec, result, features)
 }

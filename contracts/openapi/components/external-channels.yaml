@@ -450,6 +450,28 @@ components:
           type: integer
           minimum: 1
           maximum: 200
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Work Item ID filter returning only external threads bound to that Work Item.
+
+    ExternalThreadBindWorkItemRequest:
+      type: object
+      additionalProperties: false
+      required: [work_item_id]
+      properties:
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Work Item ID to bind this external conversation thread to.
+
+    AgentExternalThreadBindWorkItemRequest:
+      type: object
+      additionalProperties: false
+      required: [link_id, work_item_id]
+      properties:
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
 
     AgentExternalThreadLeaveRequest:
       type: object

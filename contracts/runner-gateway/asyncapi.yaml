@@ -249,6 +249,11 @@ info:
     a Runtime Operation or consuming LLM tokens. The service sends it only to
     Computer 0.81.0 and later after advertising look_around_probe in
     runner.welcome's service_features.
+    run_context.worktree_isolation requests an isolated Git worktree for a
+    native Agent Task under <StateDirectory>/worktrees/agent-tasks/<task_id>.
+    The service sends worktree_isolation only to Computer 0.82.0 and later, and
+    the Daemon attaches RunResult.worktree_summary only after a runner.welcome
+    whose service_features names agent_task_worktree.
 x-frame-limits:
   maxBytes: 4194304
   maxDepth: 32

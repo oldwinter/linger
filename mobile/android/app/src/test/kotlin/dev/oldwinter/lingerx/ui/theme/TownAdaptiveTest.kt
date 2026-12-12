@@ -141,7 +141,23 @@ class TownAdaptiveTest {
     @Test
     fun themeSidebarTokens_matchDesignMdSpec() {
         assertEquals(Color(0xFFF3F3EE), TownLightColors.sidebar)
-        assertEquals(Color(0xFF191917), TownDarkColors.sidebar)
+        assertEquals(Color(0xFF0D0E11), TownDarkColors.sidebar)
+    }
+
+    @Test
+    fun darkInkAndControlsMeetContrastOnTheirSurfaces() {
+        with(TownDarkColors) {
+            for (background in listOf(canvas, sidebar, surface, surfaceElevated, selectedRow)) {
+                for (text in listOf(ink, inkSecondary, inkMuted, inkSubtle, focus)) {
+                    assertTrue("$text on $background", BotBubbleTheme.contrastRatio(text, background) >= 4.5)
+                }
+            }
+            for (fill in listOf(ink, unread, focus)) {
+                assertTrue(BotBubbleTheme.contrastRatio(onPrimary, fill) >= 4.5)
+            }
+            assertTrue(BotBubbleTheme.contrastRatio(bubbleOwnInk, bubbleOwn) >= 4.5)
+            assertTrue(BotBubbleTheme.contrastRatio(ink, bubblePeer) >= 4.5)
+        }
     }
 
     @Test

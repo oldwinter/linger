@@ -122,7 +122,10 @@ type Profile struct {
 }
 
 type RunSpec struct {
-	Dir          string
+	Dir string
+	// SkillsDir optionally overrides where `.agents/skills` lives when Dir is
+	// an isolated Git worktree distinct from the Context View workspace.
+	SkillsDir    string
 	Model        string
 	DefaultModel string
 	// OfferedModels lists the model IDs last discovered for this Runtime; empty

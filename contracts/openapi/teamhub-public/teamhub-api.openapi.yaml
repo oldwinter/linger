@@ -7250,6 +7250,8 @@ paths:
     $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationLeave'
   /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/context:
     $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationContext'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/bind-work-item:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationBindWorkItem'
   /v0/tenants/{tenantId}/voice-companion/briefing-context:
     $ref: '../paths/teamhub-public-top3-experiences.yaml#/voiceCompanionBriefingContext'
   /v0/tenants/{tenantId}/voice-companion/barge-in:

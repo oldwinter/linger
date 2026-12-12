@@ -114,6 +114,7 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPost, "/api/agent/v1/external-channels/bindings/deletion", nil, a.deleteAgentCliExternalChannelBinding),
 		route(http.MethodPost, "/api/agent/v1/external-channels/threads/query", nil, a.listAgentCliExternalThreads),
 		route(http.MethodPost, "/api/agent/v1/external-channels/threads/leave", nil, a.leaveAgentCliExternalThread),
+		route(http.MethodPost, "/api/agent/v1/external-channels/threads/bind-work-item", nil, a.bindAgentCliExternalThreadWorkItem),
 		route(http.MethodPost, "/api/agent/v1/external-channels/replies/prepare", nil, a.prepareAgentCliExternalReply),
 		route(http.MethodGet, "/api/agent/v1/privacy/status", nil, a.getAgentPrivacyStatus),
 		route(http.MethodGet, "/api/agent/v1/privacy/savings", nil, a.getAgentPrivacySavings),

@@ -33,18 +33,23 @@ type toolServer struct {
 	calls     map[string]context.CancelFunc
 	timeout   time.Duration
 	pauseGate *pauseGate
+	guard     *toolOutputGuard
 }
 
 func openToolServer(ctx context.Context, identity mcpproxy.OperationIdentity, tools []tool, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), timeout time.Duration) (*toolServer, error) {
-	return openToolServerWithPauseGate(ctx, identity, tools, call, timeout, nil)
+	return openToolServerWithOptions(ctx, identity, tools, call, timeout, nil, nil)
 }
 
 func openToolServerWithPauseGate(ctx context.Context, identity mcpproxy.OperationIdentity, tools []tool, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), timeout time.Duration, gate *pauseGate) (*toolServer, error) {
+	return openToolServerWithOptions(ctx, identity, tools, call, timeout, gate, nil)
+}
+
+func openToolServerWithOptions(ctx context.Context, identity mcpproxy.OperationIdentity, tools []tool, call func(context.Context, string, json.RawMessage) (json.RawMessage, error), timeout time.Duration, gate *pauseGate, guard *toolOutputGuard) (*toolServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	s := &toolServer{path: "/mcp/" + rand.Text(), tools: tools, identity: identity, ctx: ctx, call: call, ready: make(chan struct{}), slots: make(chan struct{}, 16), calls: make(map[string]context.CancelFunc), timeout: timeout, pauseGate: gate}
+	s := &toolServer{path: "/mcp/" + rand.Text(), tools: tools, identity: identity, ctx: ctx, call: call, ready: make(chan struct{}), slots: make(chan struct{}, 16), calls: make(map[string]context.CancelFunc), timeout: timeout, pauseGate: gate, guard: guard}
 	s.url = "http://" + listener.Addr().String() + s.path
 	s.server = &http.Server{Handler: http.HandlerFunc(s.handle), ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = s.server.Serve(listener) }()
@@ -201,7 +206,12 @@ func (s *toolServer) handle(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		startedTool = true
-		result, err = s.call(ctx, params.Name, params.Arguments)
+		var rawResult json.RawMessage
+		rawResult, err = s.call(ctx, params.Name, params.Arguments)
+		if err == nil && s.guard != nil {
+			rawResult = s.guard.MaskResult(params.Name, rawResult)
+		}
+		result = rawResult
 	default:
 		err = errors.New("MCP method is unavailable")
 	}

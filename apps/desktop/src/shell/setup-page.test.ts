@@ -4356,10 +4356,10 @@ describe("setup page dark mode, branding, and accessibility tokens", () => {
       "body:not([data-ready]) {\n        background: var(--wizard-canvas);",
     );
     expect(rawPage).toContain(':root,\n        body[data-look="wizard"] {');
-    expect(rawPage).toContain("--wizard-canvas: #161614;");
-    expect(rawPage).toContain("--surface: #1f1f1c;");
-    expect(rawPage).toContain("--field: #242420;");
-    expect(rawPage).toContain("--chip-ink: #d4d3cd;");
+    expect(rawPage).toContain("--wizard-canvas: #07080a;");
+    expect(rawPage).toContain("--surface: #121316;");
+    expect(rawPage).toContain("--field: #191b20;");
+    expect(rawPage).toContain("--chip-ink: #c7cad1;");
     expect(rawPage).toContain("color: var(--chip-ink);");
     expect(rawPage).toContain(
       "background: var(--surface);\n        box-shadow: var(--sh-agent);",

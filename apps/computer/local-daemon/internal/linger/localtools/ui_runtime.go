@@ -185,7 +185,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return err
 	}
 	u.engine = engine
-	server, err := openToolServerWithPauseGate(ctx, identity, unifiedUIToolsForOSWithCompact(u.targetOS(), u.features.MicroPrefix), u.call, unifiedToolTimeout, u.pauseGate)
+	server, err := openToolServerWithOptions(ctx, identity, unifiedUIToolsForOSWithCompact(u.targetOS(), u.features.MicroPrefix), u.call, unifiedToolTimeout, u.pauseGate, m.resolveUIOutputGuard(spec, identity))
 	if err != nil {
 		return errors.Join(err, u.close())
 	}

@@ -110,6 +110,10 @@ func (a *App) createRoomSideChat(c *gin.Context) {
 		a.writeError(c, http.StatusConflict, "ROOM_ARCHIVED", "Restore this Room before opening a /btw Side Cabin")
 	case errors.Is(err, collaboration.ErrSideChatForkMessageNotFound):
 		a.writeError(c, http.StatusNotFound, "MESSAGE_NOT_FOUND", "Forked source Message was not found")
+	case errors.Is(err, collaboration.ErrSideChatWorkItemNotFound):
+		a.writeError(c, http.StatusNotFound, "WORK_ITEM_NOT_FOUND", "Bound Work Item was not found")
+	case errors.Is(err, collaboration.ErrSideChatWorkItemAlreadyBound):
+		a.writeError(c, http.StatusConflict, "WORK_ITEM_ALREADY_BOUND", "Work Item is already bound to a dedicated Room")
 	case errors.Is(err, pgx.ErrNoRows):
 		a.writeError(c, http.StatusNotFound, "ROOM_NOT_FOUND", "Room was not found")
 	case err != nil:

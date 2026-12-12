@@ -1101,6 +1101,18 @@ components:
             type: string
             minLength: 1
             maxLength: 64
+        worktree:
+          type: boolean
+          description: >-
+            When true, provision an isolated Git worktree on the assigned Local
+            Computer for this Task so concurrent Tasks never collide on disk.
+        base_branch:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: >-
+            Optional Git base branch or ref used when worktree is true. Defaults
+            to the repository HEAD.
     AgentCreateTaskResponse:
       type: object
       description: The created and started delegated Task.
@@ -1316,6 +1328,30 @@ components:
           format: date-time
         body:
           type: string
+    AgentTaskWorktreeSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - branch
+        - head_sha
+        - changed_files_count
+      properties:
+        branch:
+          type: string
+          minLength: 1
+          maxLength: 128
+        head_sha:
+          type: string
+          minLength: 1
+          maxLength: 64
+        changed_files_count:
+          type: integer
+          minimum: 0
+        diff_stat:
+          type: string
+          maxLength: 4096
+        dirty:
+          type: boolean
     AgentTaskDetail:
       type: object
       additionalProperties: false
@@ -1390,6 +1426,8 @@ components:
           maxItems: 20
           items:
             $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
+        worktree_summary:
+          $ref: "#/components/schemas/AgentTaskWorktreeSummary"
     AgentCheckTaskResponse:
       type: object
       description: Exactly one of task (with task_id) or tasks (without).

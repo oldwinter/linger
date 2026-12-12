@@ -4562,15 +4562,46 @@ func (AgentInput) FixedFields() map[string]string { return map[string]string{"ty
 // RequiredFields lists the keys a AgentInput must carry.
 func (AgentInput) RequiredFields() []string { return []string{"type", "text"} }
 
+// WorktreeIsolation mirrors the WorktreeIsolation schema shape.
+type WorktreeIsolation struct {
+	Enabled    bool   `json:"enabled"`
+	TaskID     string `json:"task_id"`
+	BaseBranch string `json:"base_branch,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a WorktreeIsolation.
+func (WorktreeIsolation) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a WorktreeIsolation must carry.
+func (WorktreeIsolation) RequiredFields() []string { return []string{"enabled", "task_id"} }
+
+// WorktreeSummary mirrors the WorktreeSummary schema shape.
+type WorktreeSummary struct {
+	Branch            string `json:"branch"`
+	HeadSha           string `json:"head_sha"`
+	ChangedFilesCount uint64 `json:"changed_files_count"`
+	DiffStat          string `json:"diff_stat,omitempty"`
+	Dirty             *bool  `json:"dirty,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a WorktreeSummary.
+func (WorktreeSummary) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a WorktreeSummary must carry.
+func (WorktreeSummary) RequiredFields() []string {
+	return []string{"branch", "head_sha", "changed_files_count"}
+}
+
 // ContextRunContext mirrors the ContextRunContext schema shape.
 type ContextRunContext struct {
-	HumanInteractions *bool    `json:"human_interactions,omitempty"`
-	PermissionReview  *bool    `json:"permission_review,omitempty"`
-	StopHook          *bool    `json:"stop_hook,omitempty"`
-	ResumeAfterYield  *bool    `json:"resume_after_yield,omitempty"`
-	PolicyMode        string   `json:"policy_mode,omitempty"`
-	ExecutionRunRef   string   `json:"execution_run_ref"`
-	SourceInboxIDs    []string `json:"source_inbox_ids"`
+	HumanInteractions *bool              `json:"human_interactions,omitempty"`
+	PermissionReview  *bool              `json:"permission_review,omitempty"`
+	StopHook          *bool              `json:"stop_hook,omitempty"`
+	ResumeAfterYield  *bool              `json:"resume_after_yield,omitempty"`
+	PolicyMode        string             `json:"policy_mode,omitempty"`
+	WorktreeIsolation *WorktreeIsolation `json:"worktree_isolation,omitempty"`
+	ExecutionRunRef   string             `json:"execution_run_ref"`
+	SourceInboxIDs    []string           `json:"source_inbox_ids"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a ContextRunContext.
@@ -5462,6 +5493,7 @@ type RunResult struct {
 	NativeResume        *NativeResumeMeasurement `json:"native_resume,omitempty"`
 	PrepareNativeResume *NativeResumeMeasurement `json:"prepare_native_resume,omitempty"`
 	Usage               []RunUsageItem           `json:"usage,omitempty"`
+	WorktreeSummary     *WorktreeSummary         `json:"worktree_summary,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunResult.

@@ -14327,6 +14327,12 @@ type ExternalProviderKeyStatus struct {
 // ExternalProviderKeyStatusSource environment is COMPOSIO_API_KEY and always wins; stored was saved in the product.
 type ExternalProviderKeyStatusSource string
 
+// ExternalThreadBindWorkItemRequest defines model for ExternalThreadBindWorkItemRequest.
+type ExternalThreadBindWorkItemRequest struct {
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
+
 // FileSegment Legacy immutable attachment reference retained for historical Messages.
 type FileSegment struct {
 	Content string `json:"content"`
@@ -21069,6 +21075,9 @@ type SideChatCreateRequest struct {
 
 	// Title Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
 	Title *string `json:"title,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
 }
 
 // SideChatEphemeralFilter Controls whether unpromoted Quick Ask ephemeral Side Chats are excluded (default), returned exclusively, or included alongside regular Side Chats.
@@ -21117,6 +21126,9 @@ type SideChatRunState string
 type SideChatSummary struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
+	// BoundWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BoundWorkItemId *Id `json:"bound_work_item_id,omitempty"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt Timestamp `json:"created_at"`
@@ -21924,8 +21936,9 @@ type TaskRunSpecV1 struct {
 	AttemptPolicy TaskAttemptPolicyV1 `json:"attempt_policy"`
 
 	// ResultAgentActorId The Actor of the Agent whose AlterEgo runs the Task.
-	ResultAgentActorId Id  `json:"result_agent_actor_id"`
-	SchemaVersion      int `json:"schema_version"`
+	ResultAgentActorId Id                  `json:"result_agent_actor_id"`
+	SchemaVersion      int                 `json:"schema_version"`
+	Worktree           *TaskWorktreeSpecV1 `json:"worktree,omitempty"`
 }
 
 // TaskRuntimePresentationRunPage Room-authorized public Task activities. Unfinished Runs are independent of history pagination; both lists may contain the same Run. History is newest first by Run creation. A Task without a work Room omits work_room_id.
@@ -21981,6 +21994,12 @@ type TaskSubscriptionSourceType string
 
 // TaskSubscriptionStatus defines model for TaskSubscriptionStatus.
 type TaskSubscriptionStatus string
+
+// TaskWorktreeSpecV1 defines model for TaskWorktreeSpecV1.
+type TaskWorktreeSpecV1 struct {
+	BaseBranch *string `json:"base_branch,omitempty"`
+	Enabled    bool    `json:"enabled"`
+}
 
 // TeamMdDocument One Room's parsed collaboration protocol document. TeamHub owns parsing so every consumer reads the same structure; raw_markdown is the verbatim submitted content.
 type TeamMdDocument struct {
@@ -24561,6 +24580,9 @@ type ListAgentExternalAskersParams struct {
 type ListAgentExternalConversationLinksParams struct {
 	IncludeMuted *bool `form:"include_muted,omitempty" json:"include_muted,omitempty"`
 	Limit        *int  `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// WorkItemId Optional Work Item ID filter returning only external threads bound to that Work Item.
+	WorkItemId *Id `form:"work_item_id,omitempty" json:"work_item_id,omitempty"`
 }
 
 // ListAgentExternalThreadContextParams defines parameters for ListAgentExternalThreadContext.
@@ -25244,6 +25266,9 @@ type CreateAgentExternalChannelBindingJSONRequestBody = ExternalChannelBindingCr
 
 // UpdateAgentExternalChannelBindingJSONRequestBody defines body for UpdateAgentExternalChannelBinding for application/json ContentType.
 type UpdateAgentExternalChannelBindingJSONRequestBody = ExternalChannelBindingUpdateRequest
+
+// BindAgentExternalThreadWorkItemJSONRequestBody defines body for BindAgentExternalThreadWorkItem for application/json ContentType.
+type BindAgentExternalThreadWorkItemJSONRequestBody = ExternalThreadBindWorkItemRequest
 
 // UpdateAgentLookAroundConfigJSONRequestBody defines body for UpdateAgentLookAroundConfig for application/json ContentType.
 type UpdateAgentLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdateRequest

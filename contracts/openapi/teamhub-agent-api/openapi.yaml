@@ -1636,6 +1636,8 @@ paths:
     $ref: "../paths/agent-external-channels.yaml#/listThreads"
   /api/agent/v1/external-channels/threads/leave:
     $ref: "../paths/agent-external-channels.yaml#/leaveThread"
+  /api/agent/v1/external-channels/threads/bind-work-item:
+    $ref: "../paths/agent-external-channels.yaml#/bindThreadWorkItem"
   /api/agent/v1/external-channels/replies/prepare:
     $ref: "../paths/agent-external-channels.yaml#/prepareReply"
   /api/agent/v1/agents/package/export:

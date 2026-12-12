@@ -653,6 +653,17 @@ async function activateLocalContextRuntime(
         ? { reasoningEffortOverride: request.reasoningEffortOverride }
         : {}),
       ...(request.stopHook ? { stopHook: true } : {}),
+      ...(request.ref.kind === "alter_ego" && request.taskWorktree?.enabled
+        ? {
+            worktreeIsolation: {
+              enabled: true,
+              task_id: request.ref.taskId,
+              ...(request.taskWorktree.baseBranch
+                ? { base_branch: request.taskWorktree.baseBranch }
+                : {}),
+            },
+          }
+        : {}),
       ...(cliRuntimeConfiguration
         ? { beforePresencePrepare: cliRuntimeConfiguration.refresh }
         : {}),

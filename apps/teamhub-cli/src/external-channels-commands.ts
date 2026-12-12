@@ -151,6 +151,7 @@ const threadLinkSchema = {
     channel_id: { type: "string" },
     thread_id: { type: "string" },
     room_id: { type: "string" },
+    task_id: { type: "string" },
     trigger_external_user_id: { type: "string" },
     trigger_display_name: { type: "string" },
     triggered_by_owner: { type: "boolean" },
@@ -192,7 +193,8 @@ function renderThreadLink(link: Json): string {
     ? "owner"
     : line(link.trigger_display_name || link.trigger_external_user_id);
   const deepLink = (link.deep_link as Json | undefined)?.url;
-  return `${line(link.id)}  ${line(link.provider)}  ${line(link.workspace_id)}/${line(link.channel_id)}:${line(link.thread_id)}  room=${line(link.room_id)}  asker=${asker}  [${state}]${deepLink ? `  ${line(deepLink)}` : ""}`;
+  const itemPart = link.task_id ? `  item=${line(link.task_id)}` : "";
+  return `${line(link.id)}  ${line(link.provider)}  ${line(link.workspace_id)}/${line(link.channel_id)}:${line(link.thread_id)}  room=${line(link.room_id)}${itemPart}  asker=${asker}  [${state}]${deepLink ? `  ${line(deepLink)}` : ""}`;
 }
 
 const channelAskersList: CommandDefinition = {
@@ -617,23 +619,30 @@ const channelThreadsList: CommandDefinition = {
   readOnly: true,
   description:
     "List bidirectional external thread links for this Agent, with Open in Linger deep links.",
-  usage: ["teamhub channel threads list [--include-muted] [--limit <1-200>]"],
+  usage: [
+    "teamhub channel threads list [--include-muted] [--limit <1-200>] [--work-item <work-item-id>]",
+  ],
   options: {
     "--include-muted": {
       description: "Include threads muted via --leave-thread.",
       boolean: true,
     },
     "--limit": flag("Maximum number of links to return (1-200, default 50)."),
+    "--work-item": flag(
+      "Filter to external threads bound to a specific Work Item ID.",
+    ),
   },
   examples: [
     "teamhub channel threads list",
     "teamhub channel threads list --include-muted --limit 25",
+    "teamhub channel threads list --work-item wi_0123456789abcdef",
   ],
   inputSchema: {
     type: "object",
     properties: {
       include_muted: { type: "boolean" },
       limit: { type: "integer", minimum: 1, maximum: 200 },
+      work_item_id: { type: "string", minLength: 1, maxLength: 64 },
     },
     additionalProperties: false,
   },
@@ -647,12 +656,18 @@ const channelThreadsList: CommandDefinition = {
   normalize: async (args) => {
     assertPositionals(args, 0);
     const limit = parseIntegerFlag(option(args, "--limit"), "--limit", 1, 200);
+    const workItemId = parseOptionalString(
+      option(args, "--work-item"),
+      "--work-item",
+      64,
+    );
     return {
       input: {
         ...(option(args, "--include-muted") !== undefined
           ? { include_muted: true }
           : {}),
         ...optional("limit", limit),
+        ...optional("work_item_id", workItemId),
       },
     };
   },
@@ -732,6 +747,53 @@ const channelThreadsLeave: CommandDefinition = {
     ),
   render: (result) =>
     `Left and muted external thread: ${renderThreadLink(result)}`,
+};
+
+const channelThreadsBind: CommandDefinition = {
+  command: ["channel", "threads", "bind"],
+  toolName: "bind_external_thread",
+  operationId: false,
+  readOnly: false,
+  unavailableInTask: channelUnavailableInTask,
+  description:
+    "Bind a linked external thread to a Work Item so follow-up messages route deterministically to that Work Item's dedicated Room or Side Chat.",
+  usage: ["teamhub channel threads bind <link-id> --work-item <work-item-id>"],
+  arguments: ["<link-id>  External conversation link ID (ecl_...)."],
+  options: {
+    "--work-item": flag("Work Item ID to bind this external thread to."),
+  },
+  examples: [
+    "teamhub channel threads bind ecl_0123456789abcdef0123456789abcdef --work-item wi_0123456789abcdef",
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      link_id: { type: "string", minLength: 1, maxLength: 64 },
+      work_item_id: { type: "string", minLength: 1, maxLength: 64 },
+    },
+    required: ["link_id", "work_item_id"],
+    additionalProperties: false,
+  },
+  outputSchema: threadLinkSchema,
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    const linkId = parseRequiredString(args.positionals[0], "<link-id>", 64);
+    const workItemId = parseRequiredString(
+      option(args, "--work-item"),
+      "--work-item",
+      64,
+    );
+    return { input: { link_id: linkId, work_item_id: workItemId } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST(
+        "/api/agent/v1/external-channels/threads/bind-work-item",
+        { body: input as never },
+      ),
+    ),
+  render: (result) =>
+    `Bound external thread to Work Item: ${renderThreadLink(result)}`,
 };
 
 const channelReplyPrepare: CommandDefinition = {
@@ -828,5 +890,6 @@ export const externalChannelCommandDefinitions: readonly CommandDefinition[] = [
   channelBindingsRemove,
   channelThreadsList,
   channelThreadsLeave,
+  channelThreadsBind,
   channelReplyPrepare,
 ];

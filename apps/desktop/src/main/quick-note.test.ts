@@ -400,7 +400,7 @@ describe("QuickNoteModule", () => {
     expect(f.window.options.title).toBe(zhCN.quickNote.pageTitle);
     expect(f.window.options.frame).toBe(false);
     expect(f.window.options.transparent).toBe(false);
-    expect(f.window.options.backgroundColor).toBe("#161614");
+    expect(f.window.options.backgroundColor).toBe("#07080a");
     expect(await f.invoke("A new idea")).toEqual({
       ok: false,
       message: zhCN.quickNote.notSignedIn,
@@ -434,7 +434,7 @@ describe("QuickNoteModule", () => {
       "darwin",
       368,
       "Quick Ask",
-      "#161614",
+      "#07080a",
     );
     expect(darwinOpts).toMatchObject({
       width: QUICK_PANEL_WIDTH,
@@ -452,7 +452,7 @@ describe("QuickNoteModule", () => {
       "win32",
       368,
       "Quick Ask",
-      "#161614",
+      "#07080a",
     );
     expect(winOpts).toMatchObject({
       width: QUICK_PANEL_WIDTH + QUICK_PANEL_SHADOW_INSET * 2,

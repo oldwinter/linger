@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
+  FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
   FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
   FIRST_STOP_HOOK_COMPUTER_VERSION,
   findRuntimeModelOverride,
@@ -1008,18 +1009,28 @@ function filterOperationTargetForDaemon(
       daemonVersion,
       FIRST_STOP_HOOK_COMPUTER_VERSION,
     ) && target.request.run_context.stop_hook !== undefined;
+  const stripWorktreeIsolation =
+    !isComputerVersionAtLeast(
+      daemonVersion,
+      FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
+    ) && target.request.run_context.worktree_isolation !== undefined;
   const stripPreviousSession =
     !isComputerVersionAtLeast(
       daemonVersion,
       FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
     ) && target.request.previous_session !== undefined;
-  if (!stripStopHook && !stripPreviousSession) {
+  if (!stripStopHook && !stripWorktreeIsolation && !stripPreviousSession) {
     return target;
   }
   const filteredRequest = { ...target.request };
-  if (stripStopHook) {
+  if (stripStopHook || stripWorktreeIsolation) {
     const filteredRunContext = { ...filteredRequest.run_context };
-    delete filteredRunContext.stop_hook;
+    if (stripStopHook) {
+      delete filteredRunContext.stop_hook;
+    }
+    if (stripWorktreeIsolation) {
+      delete filteredRunContext.worktree_isolation;
+    }
     filteredRequest.run_context = filteredRunContext;
   }
   if (stripPreviousSession) {

@@ -1157,6 +1157,105 @@ describe("RunnerGateway", () => {
     },
   );
 
+  it.each([
+    {
+      daemonVersion: "0.81.0",
+      expectedWorktree: undefined,
+      expectFeature: false,
+    },
+    {
+      daemonVersion: "0.82.0",
+      expectedWorktree: {
+        enabled: true,
+        task_id: "task-wt-1",
+        base_branch: "main",
+      },
+      expectFeature: true,
+    },
+  ])(
+    "gates worktree_isolation and agent_task_worktree by Computer version ($daemonVersion)",
+    async ({ daemonVersion, expectedWorktree, expectFeature }) => {
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 1_000,
+        createId: sequenceIds(),
+      });
+      const peer = new RecordingPeer();
+      const connection = await acceptReadyConnection(
+        gateway,
+        peer,
+        { ...contextHello(), daemon_version: daemonVersion },
+        defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+      );
+      const welcome = peer.sent.find(
+        (envelope) => envelope.type === "runner.welcome",
+      );
+      if (welcome?.type !== "runner.welcome") {
+        throw new Error("Expected runner.welcome");
+      }
+      if (expectFeature) {
+        expect(welcome.service_features).toContain("agent_task_worktree");
+      } else {
+        expect(welcome.service_features).not.toContain("agent_task_worktree");
+      }
+
+      const context = localContextViewIdentity();
+      const baseTarget = contextRunTarget(context, []);
+      const operation = await gateway.startOperation({
+        ...baseTarget,
+        request: {
+          ...baseTarget.request,
+          run_context: {
+            ...baseTarget.request.run_context,
+            worktree_isolation: {
+              enabled: true,
+              task_id: "task-wt-1",
+              base_branch: "main",
+            },
+          },
+        },
+      });
+      const start = peer.sent.find(
+        (envelope) => envelope.type === "operation.start",
+      );
+      if (start?.type !== "operation.start") {
+        throw new Error("Expected operation.start");
+      }
+      expect(start.request.run_context.worktree_isolation).toEqual(
+        expectedWorktree,
+      );
+
+      await connection.receive(
+        event(start, 1, {
+          type: "operation.accepted",
+          command_id: start.command_id,
+          runner_pid: 100,
+        }),
+      );
+      const summary = {
+        branch: "linger/taskwt1-task",
+        head_sha: "abc12345",
+        changed_files_count: 1,
+        diff_stat: "a.txt | 1 +\n1 file changed, 1 insertion(+)",
+        dirty: false,
+      };
+      await connection.receive(
+        event(start, 2, {
+          type: "operation.completed",
+          result: {
+            type: "run",
+            final_response: "done",
+            session: { thread_id: "thread-1" },
+            ...(expectFeature ? { worktree_summary: summary } : {}),
+          },
+        }),
+      );
+      const result = await operation.result;
+      expect(result.worktree_summary).toEqual(
+        expectFeature ? summary : undefined,
+      );
+    },
+  );
+
   it("validates and sends provider.prepare for Antigravity with a blank session", async () => {
     const gateway = createTestRunnerGateway({
       heartbeatIntervalMs: 1_000,

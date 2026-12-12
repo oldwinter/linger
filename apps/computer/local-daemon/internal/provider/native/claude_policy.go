@@ -288,7 +288,7 @@ func claudeInitializeFrame(spec RunSpec) []byte {
 	}
 	if spec.ClaudePolicy != nil && !spec.ClaudePolicy.ReadOnlySweep {
 		if !spec.DisableMicroPrefix && len(spec.ClaudePolicy.SkillNames) > 0 {
-			if index, indexed := compactSkillIndexForAllowed(spec.Dir, spec.ClaudePolicy.SkillNames); index != "" {
+			if index, indexed := compactSkillIndexForAllowedWithBase(spec.effectiveSkillsDir(), spec.Dir, spec.ClaudePolicy.SkillNames); index != "" {
 				systemPrompt = strings.TrimSpace(systemPrompt + "\n\n" + index)
 				for _, name := range spec.ClaudePolicy.SkillNames {
 					if !indexed[name] {

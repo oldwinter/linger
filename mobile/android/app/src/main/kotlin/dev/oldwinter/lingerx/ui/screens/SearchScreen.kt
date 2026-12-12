@@ -188,7 +188,7 @@ fun SearchScreen(
                         },
                         singleLine = true,
                         textStyle = TownTheme.typography.body.copy(color = colors.ink, fontSize = 14.sp),
-                        cursorBrush = SolidColor(colors.ink),
+                        cursorBrush = SolidColor(colors.focus),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
                             onSearch = {

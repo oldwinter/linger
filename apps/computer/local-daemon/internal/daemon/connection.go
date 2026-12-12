@@ -547,6 +547,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
 	d.routinePrecheck.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRoutinePrecheck))
 	d.lookAroundProbe.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLookAroundProbe))
+	d.agentTaskWorktree.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAgentTaskWorktree))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
 	d.dynamicReasoningEfforts.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDynamicReasoningEfforts))
 	d.herdrCoreV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreV1))

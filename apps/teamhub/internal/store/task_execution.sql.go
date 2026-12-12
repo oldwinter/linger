@@ -221,6 +221,38 @@ func (q *Queries) GetTaskEffect(ctx context.Context, arg GetTaskEffectParams) (T
 	return i, err
 }
 
+const getTaskExecutionGeneration = `-- name: GetTaskExecutionGeneration :one
+SELECT task_id, tenant_id, generation, source_key, result_agent_actor_id, spec, spec_hash, terminal_status, terminal_reason_code, created_at, terminal_at, coordinator_actor_id, coordinator_context_key FROM task_execution_generations
+WHERE task_id=$1::text
+  AND generation=$2::bigint
+`
+
+type GetTaskExecutionGenerationParams struct {
+	TaskID     string `json:"task_id"`
+	Generation int64  `json:"generation"`
+}
+
+func (q *Queries) GetTaskExecutionGeneration(ctx context.Context, arg GetTaskExecutionGenerationParams) (TaskExecutionGeneration, error) {
+	row := q.db.QueryRow(ctx, getTaskExecutionGeneration, arg.TaskID, arg.Generation)
+	var i TaskExecutionGeneration
+	err := row.Scan(
+		&i.TaskID,
+		&i.TenantID,
+		&i.Generation,
+		&i.SourceKey,
+		&i.ResultAgentActorID,
+		&i.Spec,
+		&i.SpecHash,
+		&i.TerminalStatus,
+		&i.TerminalReasonCode,
+		&i.CreatedAt,
+		&i.TerminalAt,
+		&i.CoordinatorActorID,
+		&i.CoordinatorContextKey,
+	)
+	return i, err
+}
+
 const getTaskExecutionSnapshot = `-- name: GetTaskExecutionSnapshot :one
 SELECT item.id AS task_id,item.tenant_id,item.state AS work_item_state,item.resolution,
        item.task_source_key,item.task_execution_generation,
@@ -1517,4 +1549,35 @@ func (q *Queries) TaskExecutionDatabaseNow(ctx context.Context) (pgtype.Timestam
 	var column_1 pgtype.Timestamptz
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const updateTaskExecutionGenerationSpec = `-- name: UpdateTaskExecutionGenerationSpec :execrows
+UPDATE task_execution_generations
+SET spec=$1::jsonb,
+    spec_hash=$2::bytea
+WHERE task_id=$3::text
+  AND tenant_id=$4::text
+  AND generation=$5::bigint
+`
+
+type UpdateTaskExecutionGenerationSpecParams struct {
+	Spec       []byte `json:"spec"`
+	SpecHash   []byte `json:"spec_hash"`
+	TaskID     string `json:"task_id"`
+	TenantID   string `json:"tenant_id"`
+	Generation int64  `json:"generation"`
+}
+
+func (q *Queries) UpdateTaskExecutionGenerationSpec(ctx context.Context, arg UpdateTaskExecutionGenerationSpecParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateTaskExecutionGenerationSpec,
+		arg.Spec,
+		arg.SpecHash,
+		arg.TaskID,
+		arg.TenantID,
+		arg.Generation,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
