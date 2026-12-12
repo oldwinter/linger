@@ -6,6 +6,10 @@ import { sidePanelMessages as m } from "./side-panel.messages";
 
 const ALL_PANEL_CREATE_ITEMS = [
   {
+    kind: "agentTasks",
+    label: m.tasksTab,
+  },
+  {
     kind: "file",
     label: m.filesTab,
   },

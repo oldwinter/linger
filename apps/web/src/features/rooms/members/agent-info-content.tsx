@@ -83,7 +83,7 @@ const AGENT_INFO_TABS = [
   ["memory", agentInfoMessages.tabMemory],
 ] as const satisfies readonly (readonly [string, Message<string>])[];
 
-type AgentInfoTab = (typeof AGENT_INFO_TABS)[number][0];
+export type AgentInfoTab = (typeof AGENT_INFO_TABS)[number][0];
 
 export function AgentInfoContent({
   actor,
@@ -91,6 +91,7 @@ export function AgentInfoContent({
   canEditIdentity = false,
   canEditName = false,
   currentActorId,
+  initialTab = "basic",
   nameBusy = false,
   nameError,
   onSaveName,
@@ -108,6 +109,7 @@ export function AgentInfoContent({
   canEditIdentity?: boolean;
   canEditName?: boolean;
   currentActorId?: string;
+  initialTab?: AgentInfoTab;
   nameBusy?: boolean;
   nameError?: string;
   onSaveName?: (name: string) => Promise<unknown>;
@@ -121,7 +123,13 @@ export function AgentInfoContent({
   roomId?: string;
 }) {
   const t = useT();
-  const [tab, setTab] = useState<AgentInfoTab>("basic");
+  const [tab, setTab] = useState<AgentInfoTab>(initialTab);
+  const [prevInitialTab, setPrevInitialTab] =
+    useState<AgentInfoTab>(initialTab);
+  if (prevInitialTab !== initialTab) {
+    setPrevInitialTab(initialTab);
+    setTab(initialTab);
+  }
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const tabId = useId();
   const tablistRef = useRef<HTMLDivElement | null>(null);

@@ -13,6 +13,7 @@ import {
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
+  TeamHubWorkItem,
   TeamHubWorkItemCreateInput,
   TeamHubWorkItemPriority,
 } from "@/features/teamhub/teamhub-types";
@@ -68,14 +69,20 @@ export function WorkItemCreateAction({
 }
 
 export function WorkItemCreateDialog({
+  assigneeActorIds,
   initial,
   onClose,
+  onCreated,
   rooms,
   tenantId,
 }: {
+  /** Optional default assignees when created from an Agent-scoped surface. */
+  assigneeActorIds?: readonly string[];
   /** Values another surface already knows, such as a Message's draft. */
   initial?: WorkItemCreateDraft;
   onClose: () => void;
+  /** Optional callback to handle creation in-place instead of navigating to the board. */
+  onCreated?: (item: TeamHubWorkItem) => void;
   rooms: readonly WorkItemCreateRoom[];
   tenantId: string;
 }) {
@@ -114,11 +121,18 @@ export function WorkItemCreateDialog({
           queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
         }),
         queryClient.invalidateQueries({
+          queryKey: ["teamhub", tenantId, "work-items", "room"],
+        }),
+        queryClient.invalidateQueries({
           exact: true,
           queryKey: tenantWorkItemTargetQueryKey(tenantId, item.id),
         }),
       ]);
       onClose();
+      if (onCreated) {
+        onCreated(item);
+        return;
+      }
       const preserveSearch = location.pathname.startsWith(
         dashboardPath(tenantId),
       )
@@ -177,6 +191,9 @@ export function WorkItemCreateDialog({
     setCloseBlocked(false);
     createIssue.mutate({
       body: {
+        ...(assigneeActorIds?.length
+          ? { assignee_actor_ids: [...assigneeActorIds] }
+          : {}),
         description: description.trim(),
         kind: "issue",
         priority,

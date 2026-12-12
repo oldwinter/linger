@@ -45,7 +45,7 @@ import {
   tenantAgentsQueryOptions,
 } from "../room-queries";
 import { ActorAvatar } from "./actor-avatar";
-import { AgentInfoContent } from "./agent-info-content";
+import { AgentInfoContent, type AgentInfoTab } from "./agent-info-content";
 import { DeleteAgentDialog } from "./delete-agent-dialog";
 import { canDeleteTenantAgent } from "./agent-permissions";
 import { useAgentDeletion } from "./use-agent-deletion";
@@ -224,6 +224,7 @@ function AgentProfileDialogGroup({
 
 interface AgentProfileContentProps {
   actor: TeamHubActor;
+  initialTab?: AgentInfoTab;
   onAfterDelete?: () => void;
   roomId?: string;
   tenantId: string;
@@ -244,6 +245,7 @@ function useAgentProfileData(client: TeamHubClient, tenantId: string) {
 
 export function AgentProfileContent({
   actor,
+  initialTab,
   onAfterDelete,
   roomId,
   tenantId,
@@ -317,6 +319,7 @@ export function AgentProfileContent({
     <AgentInfoContent
       canEditIdentity={canEditAvatar}
       canEditName={canEditName && !agentBusy}
+      initialTab={initialTab}
       nameBusy={updateAgent.isPending}
       nameError={updateAgent.error?.message}
       onSaveName={(name) => updateAgent.mutateAsync({ name })}

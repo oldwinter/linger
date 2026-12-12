@@ -238,6 +238,9 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
       });
       void queryClient.invalidateQueries({
+        queryKey: ["teamhub", tenantId, "work-items", "room"],
+      });
+      void queryClient.invalidateQueries({
         queryKey: tenantWorkItemTargetQueryKey(tenantId, workItemId),
       });
       void queryClient.invalidateQueries({
@@ -261,11 +264,13 @@ export function tenantWorkItemsDashboardQueryPrefix(tenantId: string) {
 }
 
 interface WorkItemUpdateInput {
+  clearSnooze?: boolean;
   description?: string;
   /** The revision the person saw, so a concurrent change conflicts. */
   expectedVersion: number;
   externalLinks?: TeamHubWorkItemExternalLink[];
   priority?: TeamHubWorkItem["priority"];
+  snoozedUntil?: string;
   title?: string;
   waitReason?: string;
   wakeSource?: string;
@@ -284,10 +289,14 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
       teamHubData(
         client.api.PATCH("/v0/work-items/{workItemId}", {
           body: {
+            ...(input.clearSnooze ? { clear_snooze: true } : {}),
             description: input.description,
             expected_version: input.expectedVersion,
             external_links: input.externalLinks,
             priority: input.priority,
+            ...(input.snoozedUntil
+              ? { snoozed_until: input.snoozedUntil }
+              : {}),
             title: input.title,
             wait_reason: input.waitReason,
             wake_source: input.wakeSource,
@@ -305,6 +314,9 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
       );
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemsDashboardQueryPrefix(tenantId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["teamhub", tenantId, "work-items", "room"],
       });
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemTargetQueryKey(tenantId, workItemId),

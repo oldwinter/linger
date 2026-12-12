@@ -1,0 +1,301 @@
+import {
+  AlarmClockIcon,
+  Clock01Icon,
+  Moon02Icon,
+  PauseIcon,
+  PlayIcon,
+  PlusSignIcon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+
+import { Icon } from "@/components/ui/icon";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type {
+  TeamHubActorRef,
+  TeamHubRoutine,
+  TeamHubScheduledRoutine,
+} from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { agentMemoryQueryOptions } from "../../members/agent-memory-panel";
+import {
+  roomRoutinesQueryKey,
+  roomRoutinesQueryOptions,
+} from "../../room-queries";
+import {
+  isEditableRoutine,
+  isScheduled,
+  waitEventSourceLabel,
+} from "../routine-cadence";
+import { RoutineDialog } from "../routine-dialog";
+import {
+  formatCompactFutureTime,
+  formatCompactRelativeTime,
+} from "./agent-task-sidebar-model";
+import { agentTaskSidebarMessages as m } from "./agent-task-sidebar.messages";
+
+interface AgentTaskAutomationsSectionProps {
+  agentActorId?: string;
+  agentName: string;
+  isDirectRoom: boolean;
+  mentionOptions: readonly TeamHubActorRef[];
+  nowMs: number;
+  onOpenMemory?: () => void;
+  roomArchived?: boolean;
+  roomId: string;
+  tenantId: string;
+}
+
+const MAX_INLINE_ROUTINES = 6;
+
+/**
+ * Bottom Automations section matching Orca Bot's sidebar:
+ * - Dedicated `Tidy memory` row with crescent moon icon linked to Agent memory
+ * - Active Routines & Waits for this Agent/Room with quick pause/resume/inspect
+ * - Inviting empty-state helper prompt when no user routines exist yet
+ */
+export function AgentTaskAutomationsSection({
+  agentActorId,
+  agentName,
+  isDirectRoom,
+  mentionOptions,
+  nowMs,
+  onOpenMemory,
+  roomArchived = false,
+  roomId,
+  tenantId,
+}: AgentTaskAutomationsSectionProps) {
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const [dialogTarget, setDialogTarget] = useState<
+    null | "new" | TeamHubScheduledRoutine
+  >(null);
+
+  const memoryQuery = useQuery({
+    ...agentMemoryQueryOptions(client, tenantId, agentActorId ?? ""),
+    enabled: Boolean(agentActorId),
+  });
+
+  const routinesQuery = useQuery({
+    ...roomRoutinesQueryOptions(client, tenantId, roomId),
+    enabled: Boolean(roomId),
+  });
+
+  const toggleRoutine = useMutation({
+    mutationFn: (routine: TeamHubRoutine) =>
+      teamHubData(
+        client.api.PATCH("/v0/routines/{routineId}", {
+          body: {
+            enabled: !routine.enabled,
+            expected_revision: routine.revision,
+          },
+          params: { path: { routineId: routine.id } },
+        }),
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({
+        queryKey: roomRoutinesQueryKey(tenantId, roomId),
+      });
+    },
+  });
+
+  const allRoutines = routinesQuery.data?.items ?? [];
+  const scheduledRoutines = allRoutines.filter(
+    (routine): routine is TeamHubScheduledRoutine => {
+      if (!isScheduled(routine)) return false;
+      if (!agentActorId) return true;
+      return (
+        routine.created_by_actor_id === agentActorId ||
+        routine.mention_actor_id === agentActorId ||
+        (isDirectRoom && !routine.mention_actor_id)
+      );
+    },
+  );
+
+  // Filter out expired one-shot routines from the compact sidebar view.
+  const activeRoutines = scheduledRoutines.filter((routine) => {
+    if (routine.enabled) return true;
+    if (
+      routine.cadence.kind === "once" ||
+      routine.cadence.kind === "once_wait"
+    ) {
+      const at = Date.parse(routine.cadence.run_at ?? "");
+      if (!Number.isNaN(at) && at <= nowMs) return false;
+    }
+    return true;
+  });
+
+  const visibleRoutines = activeRoutines.slice(0, MAX_INLINE_ROUTINES);
+  const memoryUpdatedAt = memoryQuery.data?.updated_at;
+  const memoryStatusText = memoryUpdatedAt
+    ? t(m.tidyMemoryUpdated, {
+        when: formatCompactRelativeTime(memoryUpdatedAt, nowMs, locale),
+      })
+    : null;
+
+  return (
+    <section
+      aria-label={t(m.automationsHeading)}
+      className="flex flex-col gap-0.5"
+      data-testid="agent-task-automations-section"
+    >
+      <div className="group/section flex h-7 min-w-0 items-center justify-between gap-1 px-2">
+        <h3 className="text-xs font-medium text-muted-foreground">
+          {t(m.automationsHeading)}
+        </h3>
+        {!roomArchived ? (
+          <button
+            aria-label={t(m.newRoutine)}
+            className="flex size-5 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/section:opacity-100"
+            onClick={() => setDialogTarget("new")}
+            title={t(m.newRoutine)}
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={13} />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="flex flex-col">
+        {/* Dedicated Tidy memory row (matching Orca's crescent moon row) */}
+        {agentActorId ? (
+          <button
+            aria-label={t(m.tidyMemoryOpenLabel)}
+            className="group/row flex min-h-7 w-full items-center gap-2 rounded-sm px-2 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            data-testid="agent-tidy-memory-row"
+            onClick={onOpenMemory}
+            title={t(m.tidyMemoryNightly)}
+            type="button"
+          >
+            <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
+              <Icon icon={Moon02Icon} size={14} />
+            </span>
+            <span className="min-w-0 flex-1 truncate text-[13px] leading-5 text-foreground">
+              {t(m.tidyMemoryTitle)}
+            </span>
+            {memoryStatusText ? (
+              <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
+                {memoryStatusText}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+
+        {/* Active Routines & Waits */}
+        {visibleRoutines.map((routine) => {
+          const isWait = routine.cadence.kind === "once_wait";
+          const title =
+            routine.name.trim() ||
+            routine.instruction.trim() ||
+            routine.cadence.kind;
+          const nextLabel = !routine.enabled
+            ? t(m.routinePaused)
+            : routine.next_run_at
+              ? formatCompactFutureTime(routine.next_run_at, nowMs, locale)
+              : isWait && routine.cadence.wait_event_source
+                ? waitEventSourceLabel(routine.cadence.wait_event_source, t)
+                : "";
+          const editable = !roomArchived && isEditableRoutine(routine);
+
+          return (
+            <div
+              className="group/routine relative flex min-w-0 items-center gap-2 rounded-sm px-2 py-1 transition-colors hover:bg-accent"
+              data-testid={`agent-routine-row-${routine.id}`}
+              key={routine.id}
+            >
+              <button
+                className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                disabled={!editable}
+                onClick={() => {
+                  if (editable) setDialogTarget(routine);
+                }}
+                title={title}
+                type="button"
+              >
+                <span className="flex h-5 w-4 shrink-0 items-center justify-center text-muted-foreground">
+                  <Icon
+                    icon={isWait ? AlarmClockIcon : Clock01Icon}
+                    size={13}
+                  />
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-[13px] leading-5",
+                    routine.enabled
+                      ? "text-foreground"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {title}
+                </span>
+                {nextLabel ? (
+                  <span className="shrink-0 text-xs tabular-nums text-muted-foreground group-hover/routine:invisible">
+                    {nextLabel}
+                  </span>
+                ) : null}
+              </button>
+
+              {!roomArchived ? (
+                <span className="pointer-events-none absolute right-1 flex items-center gap-0.5 bg-[linear-gradient(to_right,transparent,var(--app-hover)_14px)] pl-4 opacity-0 transition-opacity group-hover/routine:pointer-events-auto group-hover/routine:opacity-100 group-focus-within/routine:pointer-events-auto group-focus-within/routine:opacity-100">
+                  <button
+                    aria-label={t(
+                      routine.enabled ? m.routinePause : m.routineResume,
+                    )}
+                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/70 hover:text-foreground disabled:opacity-40"
+                    disabled={toggleRoutine.isPending}
+                    onClick={() => toggleRoutine.mutate(routine)}
+                    title={t(
+                      routine.enabled ? m.routinePause : m.routineResume,
+                    )}
+                    type="button"
+                  >
+                    <Icon
+                      icon={routine.enabled ? PauseIcon : PlayIcon}
+                      size={12}
+                    />
+                  </button>
+                </span>
+              ) : null}
+            </div>
+          );
+        })}
+
+        {/* Empty-state helper text matching Orca screenshot */}
+        {visibleRoutines.length === 0 ? (
+          <p
+            className="py-1 pr-2 pl-8 text-xs leading-4 text-muted-foreground"
+            data-testid="agent-automations-empty-prompt"
+          >
+            {t(m.automationsEmptyPrompt, { name: agentName })}
+          </p>
+        ) : null}
+      </div>
+
+      {dialogTarget ? (
+        <RoutineDialog
+          agentScoped={Boolean(agentActorId)}
+          client={client}
+          mentionActorId={agentActorId}
+          mentionOptions={mentionOptions.filter(
+            (actor) => actor.kind === "agent",
+          )}
+          onClose={() => setDialogTarget(null)}
+          onSaved={async () => {
+            await queryClient.invalidateQueries({
+              queryKey: roomRoutinesQueryKey(tenantId, roomId),
+            });
+            setDialogTarget(null);
+          }}
+          roomId={roomId}
+          routine={dialogTarget === "new" ? undefined : dialogTarget}
+        />
+      ) : null}
+    </section>
+  );
+}

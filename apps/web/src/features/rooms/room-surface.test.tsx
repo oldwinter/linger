@@ -1962,6 +1962,34 @@ describe("RoomSurface command availability", () => {
 
     expect(await screen.findByRole("main")).toBeVisible();
   });
+
+  it("toggles the Agent Tasks sidebar from the Room header and persists the pinned preference", async () => {
+    window.localStorage.clear();
+    const runtime = surfaceRuntime();
+    await renderRoomSurface("room-dm-codex", "", runtime);
+
+    const toggle = await screen.findByTestId("room-header-task-sidebar-toggle");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(toggle);
+    expect(await screen.findByTestId("agent-task-sidebar-panel")).toBeVisible();
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(
+      window.localStorage.getItem(
+        "linger.agent-task-sidebar.pinned.v1:account-jenny",
+      ),
+    ).toBe("1");
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveAttribute("aria-pressed", "false"),
+    );
+    expect(
+      window.localStorage.getItem(
+        "linger.agent-task-sidebar.pinned.v1:account-jenny",
+      ),
+    ).toBe("0");
+  });
 });
 
 function mockRoomHeaderWidth(width: number) {

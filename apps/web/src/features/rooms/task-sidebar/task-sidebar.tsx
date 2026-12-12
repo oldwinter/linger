@@ -40,6 +40,7 @@ import { RoomSettingsPanel } from "../room-settings-panel";
 import { RoomInfoPanel } from "./room-info-panel";
 import type { PanelTask } from "./panel-task";
 import { PanelTabStrip, type PanelCreateChoice } from "./panel-tab-strip";
+import type { PanelAgentInfoSubTab } from "./panel-tab-types";
 import { isPanelCollectionTab, type PanelTab } from "./panel-tab-types";
 import { clampPanelSidebarWidth, readPanelSidebarWidth } from "./panel-width";
 import { selectMountedTaskTabs } from "./task-keep-alive";
@@ -74,6 +75,11 @@ const RemindersPanel = lazy(() =>
 const HerdrCoreRoomPanel = lazy(() =>
   import("@/features/herdr-core/herdr-core-room-panel").then((module) => ({
     default: module.HerdrCoreRoomPanel,
+  })),
+);
+const AgentTaskSidebarPanel = lazy(() =>
+  import("./agent-task-sidebar/agent-task-sidebar-panel").then((module) => ({
+    default: module.AgentTaskSidebarPanel,
   })),
 );
 /** Matches the panel reveal/collapse duration declared in globals.css. */
@@ -170,6 +176,7 @@ interface TaskSidebarProps {
   onCreate: (choice: PanelCreateChoice) => void;
   onExitAnimationEnd?: () => void;
   onOpenDocument?: (document: TeamHubDocument) => void;
+  onOpenAgentSettings?: (actorId: string, tab?: PanelAgentInfoSubTab) => void;
   onOpenProfile?: (actorId: string) => void;
   onOpenRoomSettings?: () => void;
   onReady?: () => void;
@@ -208,6 +215,7 @@ export function TaskSidebar({
   onCreate,
   onExitAnimationEnd,
   onOpenDocument,
+  onOpenAgentSettings,
   onOpenProfile,
   onOpenRoomSettings,
   onReady,
@@ -352,7 +360,9 @@ export function TaskSidebar({
 
   // Agent and Room panels read as one profile surface, not a framed card.
   const profileTab =
-    activeTab?.kind === "agentInfo" || activeTab?.kind === "roomSettings";
+    activeTab?.kind === "agentInfo" ||
+    activeTab?.kind === "agentTasks" ||
+    activeTab?.kind === "roomSettings";
   return (
     <aside
       aria-busy={activeResolution === "loading" || undefined}
@@ -482,6 +492,7 @@ export function TaskSidebar({
                       roomMembers={roomMembers}
                       roomMessages={roomMessages}
                       onOpenDocument={onOpenDocument}
+                      onOpenAgentSettings={onOpenAgentSettings}
                       onOpenProfile={onOpenProfile}
                       onOpenRoomSettings={onOpenRoomSettings}
                       onOpenRoutines={() => {
@@ -587,6 +598,7 @@ interface MountedPanelTabProps {
   onAgentInfoActivityChange: AgentActivityChange;
   onAgentActivityChange: AgentActivityChange;
   onOpenDocument?: (document: TeamHubDocument) => void;
+  onOpenAgentSettings?: (actorId: string, tab?: PanelAgentInfoSubTab) => void;
   onOpenProfile?: (actorId: string) => void;
   onOpenRoomSettings?: () => void;
   onOpenRoutines?: () => void;
@@ -617,6 +629,7 @@ function MountedPanelTab({
   onAgentInfoActivityChange,
   onAgentActivityChange,
   onOpenDocument,
+  onOpenAgentSettings,
   onOpenProfile,
   onOpenRoomSettings,
   onOpenRoutines,
@@ -668,6 +681,32 @@ function MountedPanelTab({
     );
   }
 
+  if (tab.kind === "agentTasks") {
+    const actor = resolvePanelAgentActor(actors, tab.actorId, directPeer);
+    return (
+      <Suspense fallback={<PanelLoading label={t(m.loadingAgentTasks)} />}>
+        <AgentTaskSidebarPanel
+          agentActor={actor}
+          currentActorId={currentActorId}
+          hidden={hidden || !sidebarOpen}
+          isDirectRoom={Boolean(directPeer)}
+          mentionOptions={mentionOptions}
+          onOpenAgentSettings={
+            actor && onOpenAgentSettings
+              ? (destination) => onOpenAgentSettings(actor.id, destination)
+              : undefined
+          }
+          onOpenRoomSettings={onOpenRoomSettings}
+          roomArchived={roomArchived}
+          roomId={roomId}
+          roomMembers={roomMembers}
+          roomName={roomName}
+          tenantId={tenantId}
+        />
+      </Suspense>
+    );
+  }
+
   if (tab.kind === "agentInfo") {
     const actor = resolvePanelAgentActor(actors, tab.actorId, directPeer);
     const activityActorId = tab.actorId ?? actor?.id ?? "";
@@ -685,6 +724,7 @@ function MountedPanelTab({
         <AgentInfoPanelTab
           actor={actor}
           hidden={hidden || activityOpen}
+          initialTab={tab.agentInfoTab}
           roomId={roomId}
           tenantId={tenantId}
         />
