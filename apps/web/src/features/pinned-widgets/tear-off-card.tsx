@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent,
@@ -29,6 +30,7 @@ import {
   upsertPinnedWidgetInCache,
   type PinnedWidget,
 } from "./pinned-widgets-api";
+import { readBriefingMeasurements } from "./briefing-measurements";
 import { closeTearOff, type Briefing, type TearOffSource } from "./tear-off";
 import { tearOffMessages as m } from "./tear-off.messages";
 
@@ -103,23 +105,36 @@ export default function TearOffCard({
       window.removeEventListener("online", update);
     };
   }, []);
-  const unsupported = "settings" in source && !source.settings;
+  const settings = useMemo(
+    () =>
+      "text" in source
+        ? readBriefingMeasurements(source.text, source.roomId)
+        : undefined,
+    [source],
+  );
+  const unsupported = settings === null;
   const create = useQuery({
-    queryKey: ["tear-off", source],
+    // Keep the original message out of the query cache.
+    queryKey: [
+      "tear-off",
+      tenant,
+      "messageId" in source ? source.messageId : null,
+      settings,
+    ],
     gcTime: 0,
     staleTime: Infinity,
-    enabled: "settings" in source && !!source.settings,
+    enabled: !!settings,
     retry: false,
     networkMode: "always",
     queryFn: async () => {
-      if (!("settings" in source) || !source.settings)
+      if (!("messageId" in source) || !settings)
         throw new Error("Invalid source");
       const created = await createPinnedWidget(client, tenant, {
         source_room_id: source.roomId,
         source_message_id: source.messageId,
         title: t(m.title),
         html_fragment: "<div></div>",
-        summary_json: { briefing: source.settings },
+        summary_json: { briefing: settings },
         size_preset: "wide",
       });
       await cache.cancelQueries({ queryKey: pinnedWidgetsQueryKey(tenant) });

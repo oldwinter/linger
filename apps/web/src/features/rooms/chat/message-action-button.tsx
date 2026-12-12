@@ -3,7 +3,7 @@ import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { tearOffMessages } from "@/features/pinned-widgets/tear-off.messages";
+import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
 import { useT } from "@/i18n/use-translation";
 
 export function TearOffHandle({ onOpen }: { onOpen: () => void }) {

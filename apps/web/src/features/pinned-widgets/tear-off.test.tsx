@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
-import { readBriefingMeasurements } from "./tear-off";
+import { readBriefingMeasurements } from "./briefing-measurements";
 import TearOffCard from "./tear-off-card";
 
 describe("commute measurements", () => {

@@ -32,11 +32,8 @@ import {
 } from "react";
 import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
-import {
-  openTearOff,
-  readBriefingMeasurements,
-} from "@/features/pinned-widgets/tear-off";
-import { tearOffMessages } from "@/features/pinned-widgets/tear-off.messages";
+import { openTearOff } from "@/features/pinned-widgets/tear-off";
+import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1340,10 +1337,7 @@ function ConversationMessageActions({
       tenantId,
       roomId: message.room_id,
       messageId: message.id,
-      settings: readBriefingMeasurements(
-        messagePlainText(rawMessage),
-        message.room_id,
-      ),
+      text: messagePlainText(rawMessage),
     });
   if (!hasCardPayload && rawMessage) {
     overflowItems.push({
