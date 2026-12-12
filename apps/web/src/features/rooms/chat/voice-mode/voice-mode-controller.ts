@@ -116,6 +116,7 @@ export class VoiceModeController {
   private microphone?: VoiceModeMicrophone;
   private opening?: Promise<void>;
   private closing?: Promise<void>;
+  private pendingStart?: Promise<void>;
   private automatic = false;
   private generation = 0;
   private finalizedThrough = -1;
@@ -164,11 +165,21 @@ export class VoiceModeController {
   }
 
   start(): Promise<void> {
+    if (this.closing) {
+      if (this.pendingStart) return this.pendingStart;
+      const restart: Promise<void> = this.closing.then(() => {
+        if (this.pendingStart !== restart) return;
+        this.pendingStart = undefined;
+        return this.start();
+      });
+      this.pendingStart = restart;
+      return restart;
+    }
     if (this.opening) return this.opening;
-    if (this.closing) return this.closing.then(() => this.start());
     if (this.state.error) return Promise.resolve();
     if (this.state.status === "listening") return Promise.resolve();
     const generation = ++this.generation;
+    const active = () => generation === this.generation && this.automatic;
     this.automatic = true;
     this.finalizedThrough = -1;
     this.carriedText = joinSpoken([
@@ -189,13 +200,13 @@ export class VoiceModeController {
     const operation = (async () => {
       try {
         await this.closing;
-        if (!this.automatic || generation !== this.generation) return;
+        if (!active()) return;
         const connection = await this.options.open(
           (event) => {
             if (generation === this.generation) this.receive(event);
           },
           (error) => {
-            if (generation === this.generation) this.fail(error);
+            if (active()) this.fail(error);
           },
           (microphone) => {
             if (generation !== this.generation) return;
@@ -204,22 +215,29 @@ export class VoiceModeController {
             this.publish({ microphoneActive: Boolean(microphone) });
             if (microphone && this.muted)
               void microphone.setMuted(true).catch((error: unknown) => {
-                if (generation === this.generation) this.fail(error);
+                if (active() && this.microphone === microphone)
+                  this.fail(error);
               });
           },
         );
-        this.connection = connection;
-        if (!this.automatic || generation !== this.generation) {
-          await connection.close();
-          if (this.connection === connection) this.connection = undefined;
+        if (!active()) {
+          // Pause already owns the drain, but this late connection has not
+          // been handed to it. Close it exactly once and report close errors.
+          try {
+            await connection.close();
+          } catch (error) {
+            this.fail(error);
+          }
           return;
         }
+        this.connection = connection;
         if (this.muted) await connection.setMuted?.(true);
+        if (!active() || this.connection !== connection) return;
         this.recoveryAttempts = 0;
         this.publish({ status: "listening" });
         void this.deliver();
       } catch (error) {
-        this.fail(error);
+        if (active()) this.fail(error);
       }
     })();
     this.opening = operation;
@@ -245,6 +263,7 @@ export class VoiceModeController {
 
   /** Disable automatic sends synchronously before waiting for trailing finals. */
   pause(): Promise<void> {
+    this.pendingStart = undefined;
     this.automatic = false;
     this.recoveryAttempts = 0;
     if (this.recoveryTimer !== undefined) clearTimeout(this.recoveryTimer);
@@ -256,7 +275,10 @@ export class VoiceModeController {
         // The transport cuts the physical track before its bounded final drain.
         await this.connection?.close();
         await this.opening;
-        this.publish({ status: "paused", flushing: false });
+        this.publish({
+          status: this.state.error ? "error" : "paused",
+          flushing: false,
+        });
       } catch (error) {
         this.publish({
           status: "error",
@@ -417,6 +439,12 @@ export class VoiceModeController {
       this.recoveryAttempts < 3
     ) {
       this.recoveryAttempts += 1;
+      // Recovery now owns the connection. Its initial mute may still be
+      // pending after close, so a restart must not join that old opening.
+      if (connection && this.opening) {
+        this.generation++;
+        this.opening = undefined;
+      }
       const operation =
         connection?.close().catch(() => undefined) ?? Promise.resolve();
       this.closing = operation;
@@ -428,7 +456,12 @@ export class VoiceModeController {
       });
       void operation.then(() => {
         if (this.closing === operation) this.closing = undefined;
-        if (!this.automatic) return;
+        if (!this.automatic) {
+          if (!this.state.error)
+            this.publish({ status: "paused", flushing: false });
+          return;
+        }
+        if (this.pendingStart) return;
         this.recoveryTimer = setTimeout(() => {
           this.recoveryTimer = undefined;
           void this.start();
