@@ -56,7 +56,8 @@ internal fun replayDigest(vararg parts: String): String =
 
 internal fun canRecordReplay(core: CoreScopeDto, room: RoomListItemDto?): Boolean =
     room != null && room.isGroup && !room.isLeft && !room.isArchived &&
-        !core.demoMode && core.phase == "connected" && !core.biometricLocked &&
+        !core.demoMode && (core.phase == "connected" || core.phase == "reconnecting") &&
+        !core.biometricLocked &&
         !core.activeHost?.id.isNullOrBlank() && !core.tenantId.isNullOrBlank() &&
         core.tenantId == room.tenantId && core.currentActorId().isNotBlank()
 

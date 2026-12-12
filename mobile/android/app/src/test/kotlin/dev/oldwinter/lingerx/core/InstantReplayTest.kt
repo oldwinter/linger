@@ -102,6 +102,9 @@ class InstantReplayTest {
         val core = CoreScopeDto(phase="connected",tenantId="tenant",activeHost=HostProfileDto(id="host"),
             identity=CurrentIdentityDto(listOf(ActorDto(id="actor",tenantId="tenant", kind="human"))))
         assertTrue(canRecordReplay(core,room))
+        assertTrue(canRecordReplay(core.copy(phase="reconnecting"),room))
+        assertFalse(canRecordReplay(core.copy(phase="disconnected"),room))
+        assertFalse(canRecordReplay(core.copy(phase="connecting"),room))
         assertFalse(canRecordReplay(core.copy(identity=null),room))
         assertFalse(canRecordReplay(core.copy(phase="expired"),room))
         assertFalse(canRecordReplay(core.copy(biometricLocked=true),room))
