@@ -302,9 +302,10 @@
     },
     "routine-precheck": {
       "owner": "docs",
-      "description": "Optional Routine precheck command executor settings read by TeamHub and defaulted to enabled by the Desktop local-server launcher. Off by default (TEAMHUB_ROUTINE_PRECHECK_ENABLED=false) for multi-tenant safety; TEAMHUB_ROUTINE_PRECHECK_TIMEOUT defaults to 15s (max 60s).",
+      "description": "Routine precheck command executor settings read by TeamHub. Read-only Local Computer Daemon sandboxed prechecks are enabled by default (TEAMHUB_ROUTINE_PRECHECK_ENABLED=true); server-side shell fallback stays off unless explicitly opted in (TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=false); TEAMHUB_ROUTINE_PRECHECK_TIMEOUT defaults to 15s (max 60s, Daemon clamps to 30s).",
       "names": [
         "TEAMHUB_ROUTINE_PRECHECK_ENABLED",
+        "TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK",
         "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT"
       ]
     },

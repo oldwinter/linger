@@ -59,6 +59,13 @@ interface RunnerOperationTargetBase {
   readonly agentId: string;
   readonly workspaceGrantId: string;
   readonly request: RuntimeOperationRequest;
+  /**
+   * Optional per-Run model override (for example from a fired Routine). Kept
+   * separate from `request.runtime` so placement fencing validates the Agent's
+   * placed primary model while RunnerOperations resolves and applies the
+   * override model on the wire OperationSpec.
+   */
+  readonly modelOverride?: string;
   readonly capacityPermit?: RunnerCapacityPermit;
 }
 

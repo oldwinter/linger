@@ -101,6 +101,7 @@ type PrecheckResult struct {
 	Passed   bool
 	ExitCode int
 	Detail   string
+	Output   string
 }
 
 // PrecheckRunner runs a Routine's optional precheck command before waking an
@@ -112,6 +113,7 @@ type PrecheckRunner func(ctx context.Context, routine Reminder) (PrecheckResult,
 // Listener instead.
 type Reminder struct {
 	ID               string     `json:"id"`
+	TenantID         string     `json:"-"`
 	RoomID           string     `json:"room_id"`
 	CreatedByActorID string     `json:"created_by_actor_id"`
 	Name             string     `json:"name"`

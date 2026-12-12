@@ -32,6 +32,7 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	var precheckRan bool
 	var precheckPassed bool
 	var precheckDetail string
+	var precheckOutput string
 	var precheckCmd string
 	peek, err := store.New(s.pool).GetDueRoomReminderOccurrence(ctx, store.GetDueRoomReminderOccurrenceParams{
 		ID: reminderID, DueAt: requiredTimestamptz(dueAt),
@@ -57,7 +58,9 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 				return ScheduleResult{}, false, runErr
 			}
 			precheckPassed = res.Passed
-			if !res.Passed {
+			if res.Passed {
+				precheckOutput = res.Output
+			} else {
 				if strings.TrimSpace(res.Detail) != "" {
 					precheckDetail = res.Detail
 				} else {
@@ -182,6 +185,9 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		fireStatus = "deadline_triggered"
 		fireDetail = "deadline reached without matching event"
 		extraContext = "[Once-wait deadline reached without matching event]\n"
+	}
+	if precheckOutput != "" {
+		extraContext += formatPrecheckOutputContext(precheckOutput)
 	}
 	if err := queries.RecordRoomReminderFireOutcome(ctx, store.RecordRoomReminderFireOutcomeParams{
 		ID: record.ID, LastFireStatus: fireStatus, LastFireAt: requiredTimestamptz(now), LastFireDetail: fireDetail,
@@ -375,15 +381,11 @@ func firedRoutineOrigin(record store.RoomReminder) *messagecreation.FiredRoutine
 	}
 }
 
-// wakeInstruction is what a fired Routine tells its Agent: optional model
-// override metadata, the tracking note if any, then the Routine's own
-// instruction.
+// wakeInstruction is what a fired Routine tells its Agent: the tracking note
+// if any, then the Routine's own instruction. Model overrides are carried as a
+// structured field on ClaimedLocalRun instead of prompt prose.
 func wakeInstruction(record store.RoomReminder) string {
-	prefix := ""
-	if record.ModelOverride.Valid && strings.TrimSpace(record.ModelOverride.String) != "" {
-		prefix = "[Model override: " + strings.TrimSpace(record.ModelOverride.String) + "]\n"
-	}
-	return prefix + trackingNote(record) + record.Instruction
+	return trackingNote(record) + record.Instruction
 }
 
 // trackingNote names the Tracking Item a Routine serves and how to carry out

@@ -219,6 +219,9 @@ type ClaimedLocalRun struct {
 	// ReasoningEffortOverride carries an optional per-Side-Chat reasoning effort
 	// read atomically when this Local Run was claimed.
 	ReasoningEffortOverride string `json:"reasoning_effort_override,omitempty"`
+	// ModelOverride carries an optional per-Run model override from a fired
+	// Routine, read atomically when this Local Run was claimed.
+	ModelOverride string `json:"model_override,omitempty"`
 }
 
 // RecentMessage is one bounded product message preceding a fresh Run's first input.

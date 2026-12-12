@@ -10,7 +10,7 @@ import (
 
 func reminderFromRecord(record store.RoomReminder) Reminder {
 	value := Reminder{
-		ID: record.ID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
+		ID: record.ID, TenantID: record.TenantID, RoomID: record.RoomID, CreatedByActorID: record.CreatedByActorID,
 		Name: record.Name, Instruction: record.Instruction, Cadence: cadenceFromRecord(record), Enabled: record.Enabled,
 		LastFireDetail: record.LastFireDetail,
 		Revision:       record.Revision, CreatedAt: record.CreatedAt.Time, UpdatedAt: record.UpdatedAt.Time,

@@ -625,6 +625,22 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.reminders = reminder.New(a.pool)
 	if deps.ReminderPrecheckRunner != nil {
 		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)
+	} else if cfg.RoutinePrecheck.Enabled {
+		var serverFallback reminder.PrecheckRunner
+		if cfg.RoutinePrecheck.ServerFallbackEnabled {
+			serverFallback = reminder.NewPrecheckRunner(reminder.PrecheckRunnerConfig{
+				Enabled: true,
+				Timeout: cfg.RoutinePrecheck.Timeout,
+			})
+		}
+		a.reminders.SetPrecheckRunner(reminder.NewDaemonPrecheckRunner(reminder.DaemonPrecheckConfig{
+			Pool:            a.pool,
+			NodeServicesURL: cfg.NodeServicesURL,
+			InternalToken:   cfg.NodeServicesInternalToken,
+			Timeout:         cfg.RoutinePrecheck.Timeout,
+			Logger:          a.logger,
+			ServerFallback:  serverFallback,
+		}))
 	}
 	agentAuthorization := a.registerAgentAuthorization()
 	if err := a.registerExternalApps(ctx, cfg.ExternalApps, deps.Composio, agentAuthorization); err != nil {

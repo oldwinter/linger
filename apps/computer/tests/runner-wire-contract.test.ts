@@ -273,6 +273,14 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "routine_precheck",
+    ...localCapability,
+    workspace_grant_id: "grant-1",
+    command: "git status --porcelain",
+    timeout_ms: 15_000,
+  },
+  {
+    type: "execute",
     kind: "runtime_setup",
     ...localCapability,
     runtime: "codex",

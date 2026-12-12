@@ -8,7 +8,6 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
 func main() {
@@ -57,17 +56,11 @@ func main() {
 }
 
 // appDeps constructs runtime-wired application dependencies from cfg. Routine
-// precheck execution stays fail-closed unless TEAMHUB_ROUTINE_PRECHECK_ENABLED
-// is explicitly enabled.
-func appDeps(cfg config.Config) app.Deps {
-	var deps app.Deps
-	if cfg.RoutinePrecheck.Enabled {
-		deps.ReminderPrecheckRunner = reminder.NewPrecheckRunner(reminder.PrecheckRunnerConfig{
-			Enabled: true,
-			Timeout: cfg.RoutinePrecheck.Timeout,
-		})
-	}
-	return deps
+// precheck execution is wired inside app.New using the Local Computer
+// Daemon-sandboxed runner by default (with unsafe server-side shell fallback
+// remaining disabled unless TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=true).
+func appDeps(_ config.Config) app.Deps {
+	return app.Deps{}
 }
 
 // TEAMHUB_SKIP_STARTUP_SKILL_RECONCILIATION=1 skips built-in Skill

@@ -4341,6 +4341,9 @@ type ClaimedAgentLocalRun struct {
 	ContinuesContext bool                      `json:"continues_context"`
 	Inputs           []StoredAgentRuntimeInput `json:"inputs"`
 
+	// ModelOverride Optional per-Run model or tier override from a fired Routine, read atomically when this Local Run was claimed. Omitted when using the Agent's configured model.
+	ModelOverride *string `json:"model_override,omitempty"`
+
 	// ProfileUpdate The Agent's current profile, present when this Context's Runtime Session was started under an older profile. Agent Service puts it before the Run's inputs as one hidden update; TeamHub returns each profile revision to a Session once.
 	ProfileUpdate           *AgentProfileUpdate   `json:"profile_update,omitempty"`
 	ReasoningEffortOverride *AgentReasoningEffort `json:"reasoning_effort_override,omitempty"`

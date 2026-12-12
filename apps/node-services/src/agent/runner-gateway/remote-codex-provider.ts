@@ -876,6 +876,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       beforeYieldResume,
       preemptSignal,
       onQueueWait,
+      modelOverride,
     }: Pick<
       ExecutionSpec,
       | "runKind"
@@ -883,6 +884,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       | "beforeYieldResume"
       | "preemptSignal"
       | "onQueueWait"
+      | "modelOverride"
     > = {},
   ): Promise<RunnerOperation> {
     if (this.#closePromise) {
@@ -909,6 +911,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         ...(onQueueWait ? { onQueueWait } : {}),
         contextViewRef: this.#contextRunResources.currentContextViewRef(),
         request,
+        ...(modelOverride ? { modelOverride } : {}),
         ...(permit ? { capacityPermit: permit } : {}),
       });
       this.#track(operation);

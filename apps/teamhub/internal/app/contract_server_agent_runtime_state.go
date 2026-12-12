@@ -313,6 +313,10 @@ func (a *App) claimAgentLocalRun(c *gin.Context) {
 			effort := result.Run.ReasoningEffortOverride
 			response.Run.ReasoningEffortOverride = &effort
 		}
+		if result.Run.ModelOverride != "" {
+			override := result.Run.ModelOverride
+			response.Run.ModelOverride = &override
+		}
 		if update := result.Run.ProfileUpdate; update != nil {
 			response.Run.ProfileUpdate = &teamhubinternal.AgentProfileUpdate{
 				ConfigurationRevision: update.ConfigurationRevision, Name: update.Name, Instructions: update.Instructions,

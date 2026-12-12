@@ -19,6 +19,7 @@ import {
   LocalGoogleDirectError,
   LocalLookAroundSweepError,
   LocalModelSourceError,
+  LocalRoutinePrecheckError,
   LocalRuntimeSetupError,
   LocalSkillOperationError,
   LocalSystemTelemetryError,
@@ -51,6 +52,11 @@ import {
   MAX_LOOK_AROUND_MAX_DURATION_SEC,
   MIN_LOOK_AROUND_MAX_DURATION_SEC,
 } from "../../runner-gateway/runner-look-around.js";
+import {
+  MAX_ROUTINE_PRECHECK_COMMAND_LENGTH,
+  MAX_ROUTINE_PRECHECK_TIMEOUT_MS,
+  MIN_ROUTINE_PRECHECK_TIMEOUT_MS,
+} from "../../runner-gateway/runner-routine-precheck.js";
 import {
   LocalTtsActionTimeoutError,
   LocalTtsSynthesizeFailedError,
@@ -146,6 +152,9 @@ export interface LocalComputerRouteHandlers {
     context: Context,
   ): Promise<Response> | Response;
   executeLocalComputerGoogleDirect(
+    context: Context,
+  ): Promise<Response> | Response;
+  executeLocalComputerRoutinePrecheck(
     context: Context,
   ): Promise<Response> | Response;
   runLocalComputerLookAround(context: Context): Promise<Response> | Response;
@@ -981,6 +990,50 @@ export const createLocalComputerRouteHandlers = (options: {
       throw googleDirectRequestError(error);
     }
   },
+  executeLocalComputerRoutinePrecheck: async (context) => {
+    const available = requireLocalComputerManagement(
+      options.localComputerManagement,
+    );
+    if (!available.executeRoutinePrecheck) {
+      throw new LocalComputerHttpError(
+        503,
+        "ROUTINE_PRECHECK_UNAVAILABLE",
+        "Local Computer Routine precheck is unavailable",
+      );
+    }
+    const body = parseRoutinePrecheckRequest(
+      await options.readJsonBody(context),
+    );
+    try {
+      const outcome = await available.executeRoutinePrecheck({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        workspaceGrantId: body.workspace_grant_id,
+        command: body.command,
+        ...(body.timeout_ms !== undefined
+          ? { timeoutMs: body.timeout_ms }
+          : {}),
+        ...(body.expires_at ? { expiresAt: body.expires_at } : {}),
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, outcome);
+    } catch (error) {
+      if (error instanceof LocalRoutinePrecheckError) {
+        const status = routinePrecheckHttpStatus(error.code);
+        context.header("cache-control", "no-store");
+        context.status(status);
+        return context.json({
+          error: {
+            code: error.code,
+            message: error.message,
+            retryable: error.retryable,
+          },
+        });
+      }
+      throw routinePrecheckRequestError(error);
+    }
+  },
   runLocalComputerLookAround: async (context) => {
     const available = requireLocalComputerManagement(
       options.localComputerManagement,
@@ -1612,6 +1665,104 @@ export function registerLocalComputerAntigravityVaultRoutes(
   const path =
     "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/antigravity-vault:execute";
   app.post(path, handlers.executeLocalComputerAntigravityVault);
+  app.all(path, (context) => methodNotAllowed(context, "POST"));
+}
+
+const parseRoutinePrecheckRequest = (value: unknown) => {
+  const allowedKeys = new Set([
+    "workspace_grant_id",
+    "command",
+    "timeout_ms",
+    "expires_at",
+  ]);
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some((key) => !allowedKeys.has(key)) ||
+    typeof value.workspace_grant_id !== "string" ||
+    value.workspace_grant_id.trim().length === 0 ||
+    value.workspace_grant_id.length > 128 ||
+    typeof value.command !== "string" ||
+    value.command.trim().length === 0 ||
+    value.command.length > MAX_ROUTINE_PRECHECK_COMMAND_LENGTH ||
+    (value.timeout_ms !== undefined &&
+      (!Number.isSafeInteger(value.timeout_ms) ||
+        Number(value.timeout_ms) < MIN_ROUTINE_PRECHECK_TIMEOUT_MS ||
+        Number(value.timeout_ms) > MAX_ROUTINE_PRECHECK_TIMEOUT_MS)) ||
+    (value.expires_at !== undefined && !isTimestamp(value.expires_at))
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "ROUTINE_PRECHECK_INVALID",
+      "Routine precheck execution request is invalid",
+    );
+  }
+  return {
+    workspace_grant_id: value.workspace_grant_id.trim(),
+    command: value.command,
+    ...(typeof value.timeout_ms === "number"
+      ? { timeout_ms: value.timeout_ms }
+      : {}),
+    ...(typeof value.expires_at === "string"
+      ? { expires_at: value.expires_at }
+      : {}),
+  };
+};
+
+const routinePrecheckHttpStatus = (code: string): LocalComputerHttpStatus => {
+  switch (code) {
+    case "ROUTINE_PRECHECK_FORBIDDEN":
+      return 403;
+    case "ROUTINE_PRECHECK_INVALID":
+      return 400;
+    case "ROUTINE_PRECHECK_UNSUPPORTED":
+    case "ROUTINE_PRECHECK_GRANT_UNAVAILABLE":
+      return 409;
+    case "ROUTINE_PRECHECK_TIMEOUT":
+    case "ROUTINE_PRECHECK_EXPIRED":
+      return 504;
+    default:
+      return 502;
+  }
+};
+
+const routinePrecheckRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerHttpError) return error;
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "LOCAL_COMPUTER_OFFLINE",
+      "Local Computer is offline",
+    );
+  }
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "LOCAL_COMPUTER_NOT_FOUND",
+      "Local Computer was not found",
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "ROUTINE_PRECHECK_UNSUPPORTED",
+      error.message,
+    );
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Local Computer Routine precheck request failed");
+};
+
+export function registerLocalComputerRoutinePrecheckRoutes(
+  app: Hono,
+  handlers: Pick<
+    LocalComputerRouteHandlers,
+    "executeLocalComputerRoutinePrecheck"
+  >,
+): void {
+  const path =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/routine-precheck:execute";
+  app.post(path, handlers.executeLocalComputerRoutinePrecheck);
   app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 

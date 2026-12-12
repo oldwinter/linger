@@ -52,6 +52,8 @@ export interface ClaimedLocalRun {
   readonly profileUpdate?: ProfileUpdate;
   /** Optional per-Side-Chat reasoning effort override read when this Run was claimed. */
   readonly reasoningEffortOverride?: string;
+  /** Optional per-Run model override from a fired Routine read when this Run was claimed. */
+  readonly modelOverride?: string;
   runId: string;
   attemptCount: number;
   messages: NonEmptyReadonlyArray<Message>;
@@ -621,6 +623,9 @@ class TeamHubContextRuntimeState implements ContextRuntimeStatePort {
         : {}),
       ...(result.run.reasoning_effort_override
         ? { reasoningEffortOverride: result.run.reasoning_effort_override }
+        : {}),
+      ...(result.run.model_override
+        ? { modelOverride: result.run.model_override }
         : {}),
       messages: asNonEmpty(
         result.run.inputs.map((input) => toMessage(input.payload)),

@@ -12,6 +12,7 @@ import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
   FIRST_STOP_HOOK_COMPUTER_VERSION,
+  findRuntimeModelOverride,
   isComputerVersionAtLeast,
   LocalComputerOfflineError,
   resolveOperationModel,
@@ -210,11 +211,21 @@ export class RunnerOperations {
       ));
     try {
       // Holding this Context excludes a second Operation in the same session.
+      const runtimeCatalog = this.owners
+        .preparation()
+        .runtimeModelsForComputer(target.runnerId);
+      const queuedOverrideModel = target.modelOverride
+        ? findRuntimeModelOverride(
+            runtimeCatalog,
+            target.request.runtime.type,
+            target.modelOverride,
+          )
+        : undefined;
       const endpoint = resolveQueueEndpoint(
         target.runnerId,
         target.request.runtime.type,
-        target.request.runtime.model,
-        this.owners.preparation().runtimeModelsForComputer(target.runnerId),
+        queuedOverrideModel?.id ?? target.request.runtime.model,
+        runtimeCatalog,
       );
       const lease = await this.owners.queue().acquire(
         endpoint,
@@ -332,17 +343,52 @@ export class RunnerOperations {
     const model = this.owners
       .preparation()
       .requireEligibleRunner(target, target.request.runtime);
-    const resolvedTarget = resolveOperationModel(target, model);
+    const baseResolvedTarget = resolveOperationModel(target, model);
     const desiredRunner = this.owners.lifecycle().desiredAssertOperation(
       {
-        computerId: resolvedTarget.runnerId,
-        tenantId: resolvedTarget.tenantId,
-        agentId: resolvedTarget.agentId,
-        runtime: resolvedTarget.request.runtime,
-        workspaceGrantId: resolvedTarget.workspaceGrantId,
+        computerId: baseResolvedTarget.runnerId,
+        tenantId: baseResolvedTarget.tenantId,
+        agentId: baseResolvedTarget.agentId,
+        runtime: baseResolvedTarget.request.runtime,
+        workspaceGrantId: baseResolvedTarget.workspaceGrantId,
       },
       model,
     );
+    let resolvedTarget = baseResolvedTarget;
+    if (target.modelOverride && target.modelOverride.trim().length > 0) {
+      const runtimeCatalog = this.owners
+        .preparation()
+        .runtimeModelsForComputer(target.runnerId);
+      const overrideModel = findRuntimeModelOverride(
+        runtimeCatalog,
+        target.request.runtime.type,
+        target.modelOverride,
+      );
+      if (overrideModel) {
+        resolvedTarget = resolveOperationModel(target, overrideModel);
+        logAgentEvent("info", "runner.operation.model_override_applied", {
+          runnerId: target.runnerId,
+          agentId: target.agentId,
+          runId: target.request.run_context.execution_run_ref,
+          runtimeType: target.request.runtime.type,
+          primaryModel: baseResolvedTarget.request.runtime.model,
+          requestedModelOverride: target.modelOverride,
+          resolvedModel:
+            resolvedTarget.request.runtime.model ?? overrideModel.id,
+        });
+      } else {
+        logAgentEvent("warn", "runner.operation.model_override_unavailable", {
+          runnerId: target.runnerId,
+          agentId: target.agentId,
+          runId: target.request.run_context.execution_run_ref,
+          runtimeType: target.request.runtime.type,
+          requestedModelOverride: target.modelOverride,
+          fallbackModel: baseResolvedTarget.request.runtime.model,
+          offeredModelCount: (runtimeCatalog[target.request.runtime.type] ?? [])
+            .length,
+        });
+      }
+    }
     const connection = this.owners
       .connections()
       .getConnection(resolvedTarget.runnerId);

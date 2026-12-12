@@ -1,15 +1,11 @@
 package main
 
 import (
-	"context"
-	"runtime"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
 func TestSkippedWorkersSkipStartupSkillReconciliation(t *testing.T) {
@@ -34,39 +30,17 @@ func TestSkippedWorkersSkipStartupSkillReconciliation(t *testing.T) {
 	}
 }
 
-func TestAppDepsRoutinePrecheckWiring(t *testing.T) {
+func TestAppDepsDoesNotInjectUnsafeServerPrecheckRunner(t *testing.T) {
 	t.Parallel()
 
-	disabledCfg := config.Default()
-	if deps := appDeps(disabledCfg); deps.ReminderPrecheckRunner != nil {
-		t.Fatal("appDeps(disabled) unexpectedly wired ReminderPrecheckRunner")
+	defaultCfg := config.Default()
+	if !defaultCfg.RoutinePrecheck.Enabled {
+		t.Fatal("default RoutinePrecheck.Enabled must be true for Daemon-sandboxed precheck")
 	}
-
-	enabledCfg := config.Default()
-	enabledCfg.RoutinePrecheck.Enabled = true
-	enabledCfg.RoutinePrecheck.Timeout = 5 * time.Second
-	deps := appDeps(enabledCfg)
-	if deps.ReminderPrecheckRunner == nil {
-		t.Fatal("appDeps(enabled) did not wire ReminderPrecheckRunner")
+	if defaultCfg.RoutinePrecheck.ServerFallbackEnabled {
+		t.Fatal("default RoutinePrecheck.ServerFallbackEnabled must be false")
 	}
-
-	if runtime.GOOS == "windows" {
-		return
-	}
-	passCmd := "exit 0"
-	res, err := deps.ReminderPrecheckRunner(context.Background(), reminder.Reminder{
-		ID:              "routine_main_pass",
-		PrecheckCommand: &passCmd,
-	})
-	if err != nil || !res.Passed || res.ExitCode != 0 {
-		t.Fatalf("wired runner(exit 0) = %+v err=%v, want Passed=true ExitCode=0", res, err)
-	}
-	failCmd := "exit 1"
-	res, err = deps.ReminderPrecheckRunner(context.Background(), reminder.Reminder{
-		ID:              "routine_main_fail",
-		PrecheckCommand: &failCmd,
-	})
-	if err != nil || res.Passed || res.ExitCode != 1 {
-		t.Fatalf("wired runner(exit 1) = %+v err=%v, want Passed=false ExitCode=1", res, err)
+	if deps := appDeps(defaultCfg); deps.ReminderPrecheckRunner != nil {
+		t.Fatal("appDeps must leave Routine precheck wiring to app.New's Daemon-backed runner")
 	}
 }

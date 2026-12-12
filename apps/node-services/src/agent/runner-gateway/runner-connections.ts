@@ -44,6 +44,7 @@ import {
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
+  FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -82,6 +83,7 @@ import {
 } from "./runner-local-tts.js";
 import { isAntigravityVaultOutcome } from "./runner-antigravity-vault.js";
 import { isGoogleDirectOutcome } from "./runner-google-direct.js";
+import { isRoutinePrecheckOutcome } from "./runner-routine-precheck.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -141,6 +143,7 @@ export class RunnerConnections {
       | "localTts"
       | "antigravityVault"
       | "googleDirect"
+      | "routinePrecheck"
       | "operations"
       | "preparation"
       | "queue"
@@ -633,6 +636,12 @@ export class RunnerConnections {
               )
                 ? (["google_direct"] as const)
                 : []),
+              ...(isComputerVersionAtLeast(
+                connection.hello.daemon_version,
+                FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
+              )
+                ? (["routine_precheck"] as const)
+                : []),
               // A Computer ignores a feature it does not know, so these
               // need no release gate.
               "local_model_unavailable",
@@ -1065,6 +1074,10 @@ export class RunnerConnections {
       this.owners.googleDirect().receiveOutcome(connection, envelope);
       return;
     }
+    if (isRoutinePrecheckOutcome(envelope)) {
+      this.owners.routinePrecheck().receiveOutcome(connection, envelope);
+      return;
+    }
     if (envelope.type === "prepared" && envelope.target === "provider") {
       // Advisory: a prepare outcome carries no Operation identity or state.
       logAgentEvent("info", "runner.provider.prepared", {
@@ -1462,6 +1475,7 @@ export class RunnerConnections {
     this.owners.localTts().disconnected(connection);
     this.owners.antigravityVault().disconnected(connection);
     this.owners.googleDirect().disconnected(connection);
+    this.owners.routinePrecheck().disconnected(connection);
     this.owners.computerTools().disconnected(connection);
     this.owners.herdrCore().disconnected(connection);
     this.owners.debug().rejectWaitersForConnection(connection);

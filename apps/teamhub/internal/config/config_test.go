@@ -12,6 +12,7 @@ import (
 var teamhubEnvironment = []string{
 	"TEAMHUB_PERMISSION_REVIEW",
 	"TEAMHUB_ROUTINE_PRECHECK_ENABLED",
+	"TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK",
 	"TEAMHUB_ROUTINE_PRECHECK_TIMEOUT",
 	"TEAMHUB_MOBILE_LAN_ADDRESS",
 	"TEAMHUB_MOBILE_RELAY_URL",
@@ -568,8 +569,11 @@ func TestRoutinePrecheckConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.RoutinePrecheck.Enabled {
-		t.Fatal("routine precheck execution must default to disabled")
+	if !cfg.RoutinePrecheck.Enabled {
+		t.Fatal("daemon-sandboxed routine precheck execution must default to enabled")
+	}
+	if cfg.RoutinePrecheck.ServerFallbackEnabled {
+		t.Fatal("server-side routine precheck shell fallback must default to disabled")
 	}
 	if cfg.RoutinePrecheck.Timeout != DefaultRoutinePrecheckTimeout {
 		t.Fatalf("default RoutinePrecheck.Timeout = %s, want %s", cfg.RoutinePrecheck.Timeout, DefaultRoutinePrecheckTimeout)
@@ -595,6 +599,18 @@ func TestRoutinePrecheckConfiguration(t *testing.T) {
 	}
 
 	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED", "true")
+	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK", "maybe")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "true or false") {
+		t.Fatalf("invalid TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK must fail: %v", err)
+	}
+	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK", "true")
+	if cfg, err = Load(); err != nil || !cfg.RoutinePrecheck.ServerFallbackEnabled {
+		t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=true must enable fallback: enabled=%v err=%v", cfg.RoutinePrecheck.ServerFallbackEnabled, err)
+	}
+	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK", "false")
+	if cfg, err = Load(); err != nil || cfg.RoutinePrecheck.ServerFallbackEnabled {
+		t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK=false must disable fallback: enabled=%v err=%v", cfg.RoutinePrecheck.ServerFallbackEnabled, err)
+	}
 	for _, bad := range []string{"not-a-duration", "0s", "-5s", "61s", "2m"} {
 		t.Setenv("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT", bad)
 		if _, err = Load(); err == nil || !strings.Contains(err.Error(), "positive duration up to 60s") {
