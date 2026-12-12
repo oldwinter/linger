@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"time"
-	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pinnedwidget"
@@ -23,15 +22,7 @@ func fromPublicBriefing(b *httpapi.CommuteBriefing) *pinnedwidget.Briefing {
 func briefingOutline(lines []string) httpapi.PinnedBriefingResponse {
 	outline := make([]string, 0, len(lines))
 	for _, line := range lines {
-		// Aim for one short spoken chapter per slot, in either supported script.
-		limit := 190
-		for _, r := range line {
-			if unicode.Is(unicode.Han, r) {
-				limit = 60
-				break
-			}
-		}
-		if text := sanitizeBriefingText(line, limit); text != "" {
+		if text := sanitizeBriefingText(line, 190); text != "" {
 			outline = append(outline, text)
 		}
 	}

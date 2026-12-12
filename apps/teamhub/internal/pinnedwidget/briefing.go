@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -88,6 +89,34 @@ func checkVersion(w Widget, expected *time.Time) error {
 	return nil
 }
 
+// An English word and a Han character take about a quarter second each
+// on the local reader. Estimate from bounded excerpts without invoking TTS.
+func timedExcerpt(text string) (string, time.Duration) {
+	runes := []rune(text)
+	for _, r := range runes {
+		if unicode.Is(unicode.Han, r) {
+			runes = runes[:min(len(runes), 60)]
+			return string(runes), time.Duration(len(runes)) * 250 * time.Millisecond
+		}
+	}
+	if len(runes) > 190 {
+		end := 190
+		for end > 0 && !unicode.IsSpace(runes[end]) {
+			end--
+		}
+		if end == 0 {
+			end = 190
+		}
+		text = string(runes[:end])
+	}
+	words := strings.Fields(text)
+	if len(words) > 40 {
+		words = words[:40]
+		text = strings.Join(words, " ")
+	}
+	return text, time.Duration(len(words)) * 280 * time.Millisecond
+}
+
 // Outline is also the permission check before and after each local synthesis.
 // Never hold the transaction open while the speech engine runs.
 func (s *Service) Outline(ctx context.Context, tenant, owner, id string, expected time.Time, preview *Briefing) ([]string, error) {
@@ -118,14 +147,24 @@ func (s *Service) Outline(ctx context.Context, tenant, owner, id string, expecte
 		if err != nil {
 			return err
 		}
-		// Roughly fifteen seconds per excerpt. Do not fill gaps with synthetic text.
+		// Pick the nearest whole excerpt, keeping synthesis bounded even for
+		// Rooms full of one-word replies.
+		remaining := time.Duration(b.Seconds) * time.Second
 		for _, item := range rows {
 			text := strings.Join(strings.Fields(item.Body), " ")
-			if text == "" || slices.Contains(lines, text) || len(agentpackage.ScanContent("briefing", text)) > 0 {
+			if text == "" || len(agentpackage.ScanContent("briefing", text)) > 0 {
 				continue
 			}
+			text, cost := timedExcerpt(text)
+			if slices.Contains(lines, text) {
+				continue
+			}
+			if len(lines) > 0 && cost/2 > remaining {
+				break
+			}
 			lines = append(lines, text)
-			if len(lines) >= (b.Seconds+14)/15 {
+			remaining -= cost
+			if remaining <= 0 || len(lines) == 20 {
 				break
 			}
 		}

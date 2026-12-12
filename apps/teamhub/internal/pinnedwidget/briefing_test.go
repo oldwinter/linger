@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -22,7 +23,11 @@ func (f *fakeQueries) ListBriefingRooms(_ context.Context, p store.ListBriefingR
 }
 
 func (f *fakeQueries) ListBriefingExcerpts(_ context.Context, _ store.ListBriefingExcerptsParams) ([]store.ListBriefingExcerptsRow, error) {
-	return []store.ListBriefingExcerptsRow{{Body: "one"}, {Body: "two"}, {Body: "three"}, {Body: "four"}}, nil
+	var rows []store.ListBriefingExcerptsRow
+	for _, prefix := range []string{"a", "b", "c", "d"} {
+		rows = append(rows, store.ListBriefingExcerptsRow{Body: prefix + strings.Repeat("\u9879", 60)})
+	}
+	return rows, nil
 }
 
 func TestBriefingLifecycle(t *testing.T) {
@@ -165,4 +170,22 @@ func TestBriefingUpdateAndDeleteShareVersion(t *testing.T) {
 		return
 	}
 	t.Fatalf("update=%v delete=%v remaining=%+v", updateErr, deleteErr, result.Items)
+}
+
+func TestTimedExcerptKeepsWordsAndCapsSpokenLength(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		text, want string
+		cost       time.Duration
+	}{
+		{"this week", "this week", 560 * time.Millisecond},
+		{strings.Repeat("a ", 45), strings.TrimSpace(strings.Repeat("a ", 40)), 11200 * time.Millisecond},
+		{strings.Repeat("work ", 37) + "review", strings.TrimSpace(strings.Repeat("work ", 37)), 10360 * time.Millisecond},
+		{strings.Repeat("\u9879", 70), strings.Repeat("\u9879", 60), 15 * time.Second},
+	} {
+		got, cost := timedExcerpt(tc.text)
+		if got != tc.want || cost != tc.cost {
+			t.Fatalf("got %q (%s), want %q (%s)", got, cost, tc.want, tc.cost)
+		}
+	}
 }
