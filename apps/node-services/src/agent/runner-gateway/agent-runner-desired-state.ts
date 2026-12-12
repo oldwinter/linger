@@ -368,18 +368,15 @@ export class AgentRunnerDesiredState {
 
   /** Whether the Computer has confirmed this revision of a ready Runner. */
   observedState(
-    identity: AgentRunnerIdentity,
-    runnerRevision: number,
+    expected: AgentRunnerDesiredRecord,
   ):
     | { readonly state: "pending" }
     | { readonly state: "matched" }
     | { readonly state: "failed"; readonly message: string } {
-    const record = this.#records.get(agentRunnerKey(identity));
-    if (
-      record?.runnerRevision !== runnerRevision ||
-      record.desiredMode !== "ready"
-    ) {
-      return { state: "pending" };
+    // A reconnect can reuse the same numeric revision for a different record.
+    const record = this.#records.get(agentRunnerKey(expected));
+    if (record !== expected || record.desiredMode !== "ready") {
+      return { state: "failed", message: "Local Agent Runner was superseded" };
     }
     if (record.observedMode === "ready") return { state: "matched" };
     if (record.observedMode === "failed") {

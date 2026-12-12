@@ -408,6 +408,7 @@ export class RunnerConnections {
         connection_epoch: connection.connectionEpoch,
         registrations,
       });
+      this.assertCurrentConnection(connection);
       this.armHeartbeat(connection);
       await connection.agentRunnerReconciliation.start(
         this.owners
@@ -415,6 +416,8 @@ export class RunnerConnections {
           .connectionPlacements(connection.runnerId, placements),
         hello.agent_runners,
       );
+      this.assertCurrentConnection(connection);
+      this.#finishAgentRunnerHandshake(connection);
       return this.#connectionHandle(connection);
     } catch (error) {
       this.disconnect(connection);
@@ -517,6 +520,7 @@ export class RunnerConnections {
       pendingOperations,
       reportedActiveOperations: hello.active_operations,
       agentRunnerReconciliation,
+      agentRunnerHandshake: new Set(),
       connected: true,
       draining: false,
       retiredOperationPreparations: new Map(),
@@ -534,6 +538,9 @@ export class RunnerConnections {
       this.#cleanupConnectionWaiters(previous);
       this.#clearHeartbeat(previous);
       previous.connected = false;
+      this.owners
+        .lifecycle()
+        .rejectAgentRunnerStateWaitersForComputer(previous.runnerId);
       this.owners.modelInvocation().rejectWaitersForComputer(previous.runnerId);
       previous.peer.close(1012, "Runner connection replaced");
       this.owners.operations().expireInputReceipts(previous.runnerId);
@@ -1424,7 +1431,15 @@ export class RunnerConnections {
     return model;
   }
 
+  #finishAgentRunnerHandshake(connection: ConnectedRunner): void {
+    const waiters = connection.agentRunnerHandshake;
+    if (!waiters) return;
+    delete connection.agentRunnerHandshake;
+    for (const wake of waiters) wake();
+  }
+
   #cleanupConnectionWaiters(connection: ConnectedRunner): void {
+    this.#finishAgentRunnerHandshake(connection);
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);
     this.owners.localModelsKit().disconnected(connection);

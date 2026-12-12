@@ -69,6 +69,12 @@ export class AgentRunnerLifecycle {
         options.modelId,
         options.reasoningEffort,
       );
+    if (
+      this.owners.connections().getConnection(options.placement.computerId)
+        ?.agentRunnerHandshake
+    ) {
+      throw new LocalAgentRunnerReadinessError();
+    }
     const placement = this.#runnerPlacement(
       options.agentId,
       options.placement,
@@ -104,10 +110,32 @@ export class AgentRunnerLifecycle {
           options.modelId,
           options.reasoningEffort,
         );
-      await this.#leaveOtherComputers(
-        options.agentId,
-        options.placement.computerId,
-      );
+      const computerId = options.placement.computerId;
+      const connection = this.owners.connections().getConnection(computerId);
+      if (!connection?.connected) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
+      await this.#leaveOtherComputers(options.agentId, computerId);
+      options.signal?.throwIfAborted();
+      let timeoutMs = this.context.agentRunnerReadyTimeoutMs;
+      if (connection.agentRunnerHandshake) {
+        // Never bind to the previous connection's record while welcome is in flight.
+        const started = performance.now();
+        await waitForHandshake(
+          connection.agentRunnerHandshake,
+          timeoutMs,
+          options.signal,
+        );
+        options.signal?.throwIfAborted();
+        timeoutMs -= performance.now() - started;
+        if (timeoutMs <= 0) throw new LocalAgentRunnerReadinessError();
+      }
+      if (
+        !connection.connected ||
+        this.owners.connections().getConnection(computerId) !== connection
+      ) {
+        throw new LocalAgentRunnerReadinessError("Local Computer disconnected");
+      }
       this.#setRawPlacement(options.placement.computerId, {
         agentId: options.agentId,
         tenantId: options.placement.tenantId,
@@ -129,8 +157,23 @@ export class AgentRunnerLifecycle {
             : {}),
         }),
       );
-      if (changed) await this.#apply(record);
-      await this.#waitForAgentRunnerReady(record, options.signal);
+      await this.#ensureAndWaitForReady(
+        record,
+        changed,
+        timeoutMs,
+        options.signal,
+      );
+      options.signal?.throwIfAborted();
+      if (
+        !connection.connected ||
+        this.owners.connections().getConnection(record.computerId) !==
+          connection ||
+        this.#agentRunners.observedState(record).state !== "matched"
+      ) {
+        throw new LocalAgentRunnerReadinessError(
+          "Local Agent Runner was superseded",
+        );
+      }
       return record.runnerRevision;
     });
   }
@@ -214,7 +257,19 @@ export class AgentRunnerLifecycle {
       const resolved = this.#tryResolveRawPlacement(computerId, placement);
       if (!resolved) continue;
       const { changed, record } = this.#agentRunners.ensure(resolved);
-      if (changed) await this.#apply(record);
+      if (changed) {
+        const key = agentRunnerKey(record);
+        for (const waiter of this.#agentRunnerStateWaiters.get(key) ?? []) {
+          this.#finishAgentRunnerStateWaiter(
+            key,
+            waiter,
+            new LocalAgentRunnerReadinessError(
+              "Local Agent Runner was superseded",
+            ),
+          );
+        }
+        await this.#apply(record);
+      }
     }
   }
 
@@ -340,7 +395,13 @@ export class AgentRunnerLifecycle {
     this.owners.cli().observeAgentRunnerOutcome(connection, outcome);
     try {
       await connection.agentRunnerReconciliation.receive(outcome);
-      this.#settleAgentRunnerStateWaiters(outcome);
+      if (
+        connection.connected &&
+        this.owners.connections().getConnection(outcome.runner_id) ===
+          connection
+      ) {
+        this.#settleAgentRunnerStateWaiters(outcome);
+      }
     } catch (error) {
       if (error instanceof AgentRunnerDesiredStateError) {
         throw new RunnerGatewayProtocolError(error.message);
@@ -349,13 +410,15 @@ export class AgentRunnerLifecycle {
     }
   }
 
-  #waitForAgentRunnerReady(
+  #ensureAndWaitForReady(
     record: AgentRunnerDesiredRecord,
+    changed: boolean,
+    timeoutMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
     const runnerRevision = record.runnerRevision;
-    const observed = this.#agentRunners.observedState(record, runnerRevision);
+    const observed = this.#agentRunners.observedState(record);
     if (observed.state === "matched") return Promise.resolve();
     if (observed.state === "failed") {
       return Promise.reject(
@@ -387,7 +450,7 @@ export class AgentRunnerLifecycle {
             waiter,
             new LocalAgentRunnerReadinessError(),
           );
-        }, this.context.agentRunnerReadyTimeoutMs),
+        }, timeoutMs),
         ...(signal ? { signal } : {}),
         ...(onAbort ? { onAbort } : {}),
       };
@@ -398,26 +461,9 @@ export class AgentRunnerLifecycle {
         onAbort!();
         return;
       }
-      if (
-        !this.owners.connections().getConnection(record.computerId)?.connected
-      ) {
-        this.#finishAgentRunnerStateWaiter(
-          key,
-          waiter,
-          new LocalAgentRunnerReadinessError("Local Computer disconnected"),
-        );
-        return;
-      }
-      const current = this.#agentRunners.observedState(record, runnerRevision);
-      if (current.state === "matched") {
-        this.#finishAgentRunnerStateWaiter(key, waiter, undefined);
-      } else if (current.state === "failed") {
-        this.#finishAgentRunnerStateWaiter(
-          key,
-          waiter,
-          new LocalAgentRunnerReadinessError(current.message),
-        );
-      }
+      // Register before sending. A valid outcome confirms delivery even if
+      // the write callback stalls. A failed write disconnects its own peer.
+      if (changed) void this.#apply(record).catch(reject);
     });
   }
 
@@ -555,3 +601,27 @@ const resolveRuntimeConfig = (
     ...(reasoning_effort === undefined ? {} : { reasoning_effort }),
   };
 };
+
+function waitForHandshake(
+  waiters: Set<() => void>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", wake);
+      waiters.delete(wake);
+    };
+    const wake = () => {
+      finish();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      finish();
+      reject(new LocalAgentRunnerReadinessError());
+    }, timeoutMs);
+    waiters.add(wake);
+    signal?.addEventListener("abort", wake, { once: true });
+  });
+}
