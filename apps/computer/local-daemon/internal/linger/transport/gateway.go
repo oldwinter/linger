@@ -502,6 +502,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		var payload struct {
 			ActiveOperationIDs []string              `json:"active_operation_ids"`
 			ManagedServices    []wire.ManagedService `json:"managed_services"`
+			Draining           *bool                 `json:"draining,omitempty"`
 		}
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			return fmt.Errorf("decode Runner heartbeat payload: %w", err)
@@ -513,6 +514,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 			Type: wire.TypeRunnerHeartbeat, ProtocolVersion: protocol.Version,
 			RunnerID: event.RunnerID, SentAt: event.SentAt.Format(time.RFC3339Nano),
 			ActiveOperationIDs: payload.ActiveOperationIDs, ManagedServices: payload.ManagedServices,
+			Draining: payload.Draining,
 		}
 	case replyShapes[event.Type] != nil:
 		frame, err := replyFrame(event)

@@ -53,6 +53,8 @@ Commands:
   start                        Start the background daemon
   stop [--if-idle] [--stop-models]
                                Stop the background daemon
+  drain (--enter | --exit) [--reason <reason>] [--json]
+                               Toggle the reversible update drain fence
   restart                      Restart the background daemon
   status [--json]              Show the process, connection, and runtime status
   logs [-f] [-n <lines>]       Show daemon logs
@@ -75,6 +77,12 @@ Start the background daemon and wait for the server to confirm the connection.
 Options:
   --if-idle                    Stop only when no Operation is running
   --stop-models                Also stop loaded local models and voice sidecars
+`,
+	"daemon drain": `Usage:
+  linger-computer daemon drain (--enter | --exit) [--reason <reason>] [--json] [--config <path>]
+
+Toggle a reversible admission drain fence so in-flight work finishes cleanly
+while new Runs pause without failing.
 `,
 	"daemon restart": `Usage:
   linger-computer daemon restart [--config <path>]

@@ -153,6 +153,30 @@ func (c *cli) execute(ctx context.Context, parsed command) (int, error) {
 			c.out("Computer daemon is not running\n")
 		}
 		return 0, nil
+	case "daemon-drain":
+		client, err := c.configuredClient(parsed.configPath)
+		if err != nil {
+			return 0, err
+		}
+		drainClient, ok := client.(drainControlClient)
+		if !ok {
+			return 0, newError(categoryDaemonLifecycle, "Computer daemon control client does not support drain")
+		}
+		result, err := drainClient.SetDraining(ctx, control.DrainRequest{
+			Draining: parsed.drainEnter,
+			Reason:   parsed.drainReason,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if parsed.json {
+			c.out(marshalReport(result))
+		} else if parsed.drainEnter {
+			c.out("Computer daemon drain fence enabled\n")
+		} else {
+			c.out("Computer daemon drain fence cleared\n")
+		}
+		return 0, nil
 	case "doctor":
 		if parsed.prune {
 			return c.executeDoctorPrune(ctx, parsed)

@@ -57,6 +57,13 @@ export interface ReleaseOrchestratorHooks {
   // Quiet window after running tasks drop to 0 before an automatic or
   // deferred V2 release transition begins.
   readonly idleDebounceMs?: number;
+  // Engages / releases a reversible admission drain fence while waiting for
+  // active backend work to finish before applying a V2 backend update.
+  readonly enterUpdateDrain?: (reason: string) => void;
+  readonly exitUpdateDrain?: () => void;
+  // Maximum time an automatic waiting backend update stays busy before arming
+  // the admission drain fence so continuous background tasks cannot livelock it.
+  readonly drainFenceAfterMs?: number;
   // Gracefully stops active operations when the user chooses to apply a
   // waiting backend service update immediately instead of waiting for drain.
   readonly stopActiveOperations?: () => Promise<void>;
@@ -167,6 +174,7 @@ export type OrchestratorState =
 const ALL_MODULES: readonly BundleModuleId[] = ["web", "backend"];
 const DEFAULT_SHUTDOWN_WAIT_MS = 8_000;
 export const DEFAULT_IDLE_APPLY_DEBOUNCE_MS = 10_000;
+export const DEFAULT_DRAIN_FENCE_AFTER_MS = 5 * 60_000;
 const VOICE_RECHECK_MIN_MS = 10;
 const DEFAULT_UPDATE_COOLDOWN_MS = 10 * 60_000;
 
@@ -239,6 +247,8 @@ export class ReleaseOrchestratorModule implements Module {
   #prepareShutdownPromise: Promise<void> | undefined;
   #rollbackNotice: RollbackNotice | undefined;
   #idleDebounceTimer: NodeJS.Timeout | undefined;
+  #drainFenceTimer: NodeJS.Timeout | undefined;
+  #drainFenceArmed = false;
   #waitingSource: "auto" | "manual" | undefined;
   #waitingUserInitiated = false;
   readonly #autoApplyDismissedVersions = new Set<string>();
@@ -280,6 +290,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#shutdownController = new AbortController();
     this.#prepareShutdownPromise = undefined;
     this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
     this.#waitingSource = undefined;
     this.#waitingUserInitiated = false;
     const onRuntimeActivity = (count: number): void => {
@@ -382,6 +393,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#prepareShutdownPromise) return this.#prepareShutdownPromise;
     this.#shuttingDown = true;
     this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
     this.#waitingSource = undefined;
     this.#waitingUserInitiated = false;
     clearTimeout(this.#cooldownTimer);
@@ -460,8 +472,14 @@ export class ReleaseOrchestratorModule implements Module {
         this.#clearCooldownTimer();
         this.#stagedVersion = appVersion;
         this.#setState({ kind: "waiting", version: appVersion, diff });
-        if (!diff.requiresDrain || this.#hooks.activeOperations() === 0) {
+        if (!diff.requiresDrain) {
+          this.#releaseDrainFence();
           this.#scheduleIdleApply(appVersion);
+        } else {
+          if (this.#hooks.activeOperations() === 0) {
+            this.#scheduleIdleApply(appVersion);
+          }
+          this.#scheduleDrainFence(appVersion);
         }
         return;
       }
@@ -478,8 +496,13 @@ export class ReleaseOrchestratorModule implements Module {
           activeOperations: this.#hooks.activeOperations(),
           debounceMs: this.#idleDebounceMs(),
         });
-        if (!diff.requiresDrain || this.#hooks.activeOperations() === 0) {
+        if (!diff.requiresDrain) {
           this.#scheduleIdleApply(appVersion);
+        } else {
+          if (this.#hooks.activeOperations() === 0) {
+            this.#scheduleIdleApply(appVersion);
+          }
+          this.#scheduleDrainFence(appVersion);
         }
         return;
       }
@@ -508,6 +531,90 @@ export class ReleaseOrchestratorModule implements Module {
     this.#idleDebounceTimer = undefined;
   }
 
+  #drainFenceAfterMs(): number {
+    const raw = this.#hooks.drainFenceAfterMs;
+    return raw !== undefined && Number.isFinite(raw)
+      ? Math.max(0, raw)
+      : DEFAULT_DRAIN_FENCE_AFTER_MS;
+  }
+
+  #clearDrainFenceTimer(): void {
+    clearTimeout(this.#drainFenceTimer);
+    this.#drainFenceTimer = undefined;
+  }
+
+  #armDrainFence(
+    version: string,
+    trigger: "manual" | "idle_window" | "wait_timeout",
+  ): void {
+    if (
+      this.#shuttingDown ||
+      !this.#hooks.enterUpdateDrain ||
+      this.#drainFenceArmed
+    ) {
+      return;
+    }
+    if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
+      return;
+    }
+    this.#clearDrainFenceTimer();
+    this.#drainFenceArmed = true;
+    this.#hooks.enterUpdateDrain("update_install");
+    this.#ctx?.log.info("release_orchestrator.drain_fence_armed", {
+      version,
+      trigger,
+    });
+  }
+
+  #releaseDrainFence(): void {
+    this.#clearDrainFenceTimer();
+    if (!this.#drainFenceArmed) return;
+    this.#drainFenceArmed = false;
+    this.#hooks.exitUpdateDrain?.();
+    this.#ctx?.log.info("release_orchestrator.drain_fence_released");
+  }
+
+  #scheduleDrainFence(version: string): void {
+    this.#clearDrainFenceTimer();
+    if (
+      this.#shuttingDown ||
+      !this.#ctx ||
+      !this.#hooks.enterUpdateDrain ||
+      this.#drainFenceArmed
+    ) {
+      return;
+    }
+    if (this.#state.kind !== "waiting" || !this.#state.diff.requiresDrain) {
+      return;
+    }
+    const isManual = this.#waitingSource === "manual";
+    const delayMs = isManual
+      ? 0
+      : Math.max(this.#drainFenceAfterMs(), this.#remainingCooldownMs());
+    if (delayMs === 0) {
+      this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
+      return;
+    }
+    this.#drainFenceTimer = setTimeout(() => {
+      this.#drainFenceTimer = undefined;
+      if (
+        this.#shuttingDown ||
+        !this.#ctx ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version ||
+        !this.#state.diff.requiresDrain
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
+        this.#scheduleDrainFence(version);
+        return;
+      }
+      this.#armDrainFence(version, "wait_timeout");
+    }, delayMs);
+    this.#drainFenceTimer.unref?.();
+  }
+
   #clearCooldownTimer(): void {
     clearTimeout(this.#cooldownTimer);
     this.#cooldownTimer = undefined;
@@ -516,6 +623,14 @@ export class ReleaseOrchestratorModule implements Module {
   #scheduleIdleApply(version: string, delayOverrideMs?: number): void {
     this.#clearIdleDebounceTimer();
     if (this.#shuttingDown || !this.#ctx) return;
+    if (
+      delayOverrideMs === undefined &&
+      this.#state.kind === "waiting" &&
+      this.#state.diff.requiresDrain &&
+      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
+    ) {
+      this.#armDrainFence(version, "idle_window");
+    }
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
       this.#idleDebounceTimer = undefined;
@@ -546,6 +661,7 @@ export class ReleaseOrchestratorModule implements Module {
     if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
       this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
+      this.#releaseDrainFence();
       this.#waitingSource = undefined;
       this.#waitingUserInitiated = false;
       this.#setState({
@@ -572,6 +688,7 @@ export class ReleaseOrchestratorModule implements Module {
         if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
           this.#clearCooldownTimer();
           this.#clearIdleDebounceTimer();
+          this.#releaseDrainFence();
           this.#waitingSource = undefined;
           this.#waitingUserInitiated = false;
           this.#setState({
@@ -605,6 +722,7 @@ export class ReleaseOrchestratorModule implements Module {
     this.#clearCooldownTimer();
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
     this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
     this.#waitingSource = undefined;
     this.#waitingUserInitiated = false;
     this.#autoApplyDismissedVersions.add(this.#state.version);
@@ -624,8 +742,13 @@ export class ReleaseOrchestratorModule implements Module {
         this.#waitingSource = "auto";
         this.#waitingUserInitiated = false;
         this.#setState({ kind: "waiting", version, diff });
-        if (!diff.requiresDrain || this.#hooks.activeOperations() === 0) {
+        if (!diff.requiresDrain) {
           this.#scheduleIdleApply(version);
+        } else {
+          if (this.#hooks.activeOperations() === 0) {
+            this.#scheduleIdleApply(version);
+          }
+          this.#scheduleDrainFence(version);
         }
       }
       return;
@@ -634,6 +757,7 @@ export class ReleaseOrchestratorModule implements Module {
       const { version, diff } = this.#state;
       this.#clearCooldownTimer();
       this.#clearIdleDebounceTimer();
+      this.#releaseDrainFence();
       this.#waitingSource = undefined;
       this.#waitingUserInitiated = false;
       this.#setState({ kind: "ready", version, diff });
@@ -787,6 +911,7 @@ export class ReleaseOrchestratorModule implements Module {
             this.#waitingSource ??= "manual";
           }
           this.#setState({ kind: "waiting", version, diff });
+          this.#scheduleDrainFence(version);
           if (activeOps === 0 && !voiceIdle) {
             this.#scheduleIdleApply(
               version,
@@ -1079,9 +1204,11 @@ export class ReleaseOrchestratorModule implements Module {
       }
 
       // Async GC in background after a healthy commit.
+      this.#releaseDrainFence();
       void store.gc().catch(() => undefined);
       return true;
     } catch (error) {
+      this.#releaseDrainFence();
       const reason = error instanceof Error ? error.message : String(error);
       if (this.#shuttingDown) {
         await this.#handleShutdownAbort(store, {

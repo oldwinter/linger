@@ -510,6 +510,7 @@ export class RunnerConnections {
       reportedActiveOperations: hello.active_operations,
       agentRunnerReconciliation,
       connected: true,
+      draining: false,
       retiredOperationPreparations: new Map(),
       phase: "reconciling",
       operationReconciled: false,
@@ -670,6 +671,7 @@ export class RunnerConnections {
               "local_gateway_v1",
               "model_invoke_delta",
               "antigravity_model_source",
+              "runner_draining",
             ],
           }
         : {}),
@@ -741,6 +743,13 @@ export class RunnerConnections {
       throw new RunnerGatewayProtocolError("Runner sent runner.hello twice");
     }
     if (envelope.type === "runner.heartbeat") {
+      if (
+        typeof envelope.draining === "boolean" &&
+        connection.draining !== envelope.draining
+      ) {
+        connection.draining = envelope.draining;
+        this.owners.operations().wakeCapacityWaiters();
+      }
       if (connection.operationReconciled) {
         const now = Date.now();
         try {

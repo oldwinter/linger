@@ -1108,6 +1108,11 @@ func run(args []string) (resultErr error) {
 	}
 	if desktopBridgeServer != nil {
 		desktopBridgeServer.SetComputerUseHandlers(localDaemon.StopComputerUseApp, localDaemon.StopAllComputerUse)
+		desktopBridgeServer.SetUpdateDrainHandlers(
+			func(reason string) { _ = localDaemon.BeginUpdateDrain(reason) },
+			func() { _ = localDaemon.EndUpdateDrain() },
+			controller.InterruptForUpdate,
+		)
 		if err := desktopBridgeServer.Start(ctx, localDaemon, controller.ShutdownWithReason); err != nil {
 			return err
 		}
@@ -1115,6 +1120,9 @@ func run(args []string) (resultErr error) {
 	} else if desktop != nil {
 		desktop.onStopComputerUseApp = localDaemon.StopComputerUseApp
 		desktop.onStopAllComputerUse = localDaemon.StopAllComputerUse
+		desktop.onDrainEnter = func(reason string) { _ = localDaemon.BeginUpdateDrain(reason) }
+		desktop.onDrainExit = func() { _ = localDaemon.EndUpdateDrain() }
+		desktop.onInterruptForUpdate = controller.InterruptForUpdate
 		go desktop.readWithShutdown(os.Stdin, controller.ShutdownWithReason)
 		go reportDesktopStatus(ctx, desktop.encode, localDaemon, desktopStatusInterval)
 	}
@@ -1262,7 +1270,9 @@ func (c *controlController) Status(ctx context.Context) (map[string]any, error) 
 		"pid": os.Getpid(), "computer_id": c.computerID, "state": "running", "daemon_version": transport.ReleaseVersion,
 		"gateway_state":  c.daemon.GatewayState(),
 		"reconciled":     c.daemon.Reconciled(),
+		"draining":       c.daemon.IsDraining(),
 		"active_runners": activeRunners, "active_operations": c.daemon.ActiveOperationCount(),
+		"active_model_invokes": c.daemon.ActiveModelInvokeCount(),
 	}
 	if c.launchNonce != "" {
 		result["launch_nonce"] = c.launchNonce
@@ -1388,6 +1398,30 @@ func (c *controlController) ShutdownWithOptions(opts lingercontrol.ShutdownOptio
 
 func (c *controlController) ShutdownIfIdle() int {
 	return c.daemon.DrainIfIdle()
+}
+
+func (c *controlController) InterruptForUpdate(reason string) {
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
+	defer drainCancel()
+	c.daemon.InterruptForUpdate(drainCtx, reason)
+}
+
+func (c *controlController) SetDraining(_ context.Context, req lingercontrol.DrainRequest) (map[string]any, error) {
+	if req.Draining {
+		_ = c.daemon.BeginUpdateDrain(req.Reason)
+	} else {
+		_ = c.daemon.EndUpdateDrain()
+	}
+	draining, reason := c.daemon.DrainingState()
+	result := map[string]any{
+		"draining":             draining,
+		"active_operations":    c.daemon.ActiveOperationCount(),
+		"active_model_invokes": c.daemon.ActiveModelInvokeCount(),
+	}
+	if reason != "" {
+		result["reason"] = reason
+	}
+	return result, nil
 }
 
 // LocalModelsStateDirectory names the localmodels state directory this

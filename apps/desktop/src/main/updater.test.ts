@@ -6916,6 +6916,60 @@ describe("UpdaterModule legacy cleanup and staged bundle reuse", () => {
       vi.useRealTimers();
     }
   });
+
+  it("arms the update drain fence after drainFenceAfterMs while waiting busy, and releases it on cancelWait", async () => {
+    vi.useFakeTimers();
+    try {
+      const feed = release("0.19.0", { channel: "stable" });
+      const enterDrain = vi.fn();
+      const exitDrain = vi.fn();
+      const { updater, host, setRunning } = await setup(
+        feed,
+        {
+          checkDelayMs: 60_000,
+          idleDebounceMs: 2_000,
+          drainFenceAfterMs: 5_000,
+          enterUpdateDrain: enterDrain,
+          exitUpdateDrain: exitDrain,
+        },
+        { autoInstallUpdatesWhenIdle: true },
+      );
+      setRunning(1);
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.19.0" });
+      expect(enterDrain).not.toHaveBeenCalled();
+
+      // Still busy before drainFenceAfterMs -> fence not armed yet.
+      await vi.advanceTimersByTimeAsync(4_900);
+      expect(enterDrain).not.toHaveBeenCalled();
+
+      // Past drainFenceAfterMs -> fence arms automatically to break livelock.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(enterDrain).toHaveBeenCalledTimes(1);
+      expect(enterDrain).toHaveBeenCalledWith("update_install");
+
+      // Canceling the wait lifts the drain fence cleanly.
+      updater.cancelWait();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.19.0" });
+      expect(exitDrain).toHaveBeenCalledTimes(1);
+
+      // Manual non-forced install while busy arms the fence immediately.
+      await updater.install({ userInitiated: true });
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.19.0" });
+      expect(enterDrain).toHaveBeenCalledTimes(2);
+
+      // Once active work drains to 0 and stays idle for debounce, install runs.
+      setRunning(0);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(updater.state()).toEqual({
+        kind: "installing",
+        version: "0.19.0",
+      });
+      await host.stop("quit");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 const waitFor = async (condition: () => boolean): Promise<void> => {

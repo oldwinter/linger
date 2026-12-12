@@ -252,6 +252,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -300,6 +301,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -347,6 +349,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -394,6 +397,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -440,6 +444,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -486,6 +491,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -532,6 +538,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -577,6 +584,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -621,6 +629,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -665,6 +674,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -708,6 +718,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -751,6 +762,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -793,6 +805,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     [
@@ -835,6 +848,7 @@ describe("Runner Gateway local models", () => {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     ],
     ["0.51.0", undefined],

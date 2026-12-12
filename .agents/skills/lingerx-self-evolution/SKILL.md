@@ -207,6 +207,15 @@ node evolution/canary/self-upgrade.mjs run-cycle \
   --sha256 "$CANDIDATE_SHA256" \
   --finding-out "$OUT/canary-rollback-finding.json" \
   --dry-run
+
+# Local read-only main runtime worktree rolling self-upgrade (subcommands: plan | upgrade | rollback | status)
+node evolution/runtime/rolling-upgrade.mjs plan \
+  --worktree "$HOME/linger-runtime"
+node evolution/runtime/rolling-upgrade.mjs upgrade \
+  --worktree "$HOME/linger-runtime" \
+  --runtime-dir "$HOME/.lingerx/runtime" \
+  --finding-out "$OUT/runtime-rollback-finding.json" \
+  --dry-run
 ```
 
 On failed health probes (`/healthz`, `/readyz`, daemon

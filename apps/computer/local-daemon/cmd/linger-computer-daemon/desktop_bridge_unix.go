@@ -296,6 +296,9 @@ type desktopBridge struct {
 	pending                map[string]chan desktopLine
 	onStopComputerUseApp   func(bundleID string, pid int)
 	onStopAllComputerUse   func()
+	onDrainEnter           func(reason string)
+	onDrainExit            func()
+	onInterruptForUpdate   func(reason string)
 	shutdown               func(reason string)
 	shutdownOnce           sync.Once
 
@@ -343,6 +346,14 @@ func (b *desktopBridge) SetComputerUseHandlers(stopApp func(bundleID string, pid
 	b.mu.Lock()
 	b.onStopComputerUseApp = stopApp
 	b.onStopAllComputerUse = stopAll
+	b.mu.Unlock()
+}
+
+func (b *desktopBridge) SetUpdateDrainHandlers(onEnter func(reason string), onExit func(), onInterrupt func(reason string)) {
+	b.mu.Lock()
+	b.onDrainEnter = onEnter
+	b.onDrainExit = onExit
+	b.onInterruptForUpdate = onInterrupt
 	b.mu.Unlock()
 }
 
@@ -698,13 +709,21 @@ func (b *desktopBridge) serveClient(ctx context.Context, client *desktopBridgeCl
 }
 
 func (b *desktopBridge) dropClient(client *desktopBridgeClient) {
+	var onDrainExit func()
 	b.mu.Lock()
 	if b.active == client {
 		b.active = nil
 		b.permissions = false
 		b.failPendingLocked()
+		onDrainExit = b.onDrainExit
 	}
 	b.mu.Unlock()
+	// If the attached Desktop exits or detaches while holding a reversible
+	// update drain fence, release it immediately so the Daemon never remains
+	// wedged without a controller.
+	if onDrainExit != nil {
+		onDrainExit()
+	}
 }
 
 func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (detached bool) {
@@ -755,6 +774,29 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		b.mu.Unlock()
 		if cb != nil {
 			go cb()
+		}
+		return false
+	case "drain_enter":
+		cb := b.onDrainEnter
+		reason := line.Reason
+		b.mu.Unlock()
+		if cb != nil {
+			cb(reason)
+		}
+		return false
+	case "drain_exit":
+		cb := b.onDrainExit
+		b.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+		return false
+	case "interrupt_for_update":
+		cb := b.onInterruptForUpdate
+		reason := line.Reason
+		b.mu.Unlock()
+		if cb != nil {
+			go cb(reason)
 		}
 		return false
 	default:

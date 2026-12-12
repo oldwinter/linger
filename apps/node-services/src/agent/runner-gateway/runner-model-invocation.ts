@@ -162,6 +162,13 @@ export class RunnerModelInvocation {
       throw new RangeError("Model invocation prompt exceeds 3 MiB");
     }
     this.#assertAvailable(computerId, request.runtimeType);
+    if (this.owners.connections().getConnection(computerId)?.draining) {
+      return {
+        outcome: "unavailable",
+        duration_ms: 0,
+        reason: "Local Computer Daemon is draining",
+      };
+    }
     if (request.expectedSessionInstanceId !== undefined) {
       const connections = this.owners.connections();
       const initialConnection = connections.getConnection(computerId);
@@ -222,6 +229,13 @@ export class RunnerModelInvocation {
       const connection = connections.getConnection(computerId);
       this.#assertAvailable(computerId, request.runtimeType);
       if (!connection) throw new LocalComputerOfflineError();
+      if (connection.draining) {
+        return {
+          outcome: "unavailable",
+          duration_ms: 0,
+          reason: "Local Computer Daemon is draining",
+        };
+      }
       const supportsDeltaFields = connections.supportsModelInvokeDelta(
         computerId,
         connection.connectionEpoch,

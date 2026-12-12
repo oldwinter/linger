@@ -158,6 +158,7 @@ export class RunnerOperations {
         other.tenantId === target.tenantId &&
         other.executionContextKey === target.executionContextKey;
       const busy =
+        connection.draining ||
         this.activeOperations(target.runnerId).some(
           ({ start }) =>
             start.tenant_id === target.tenantId &&

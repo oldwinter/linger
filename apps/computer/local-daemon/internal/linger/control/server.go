@@ -71,6 +71,19 @@ type ShutdownOptionsController interface {
 	ShutdownWithOptions(ShutdownOptions)
 }
 
+// DrainRequest configures one POST /drain call to engage or release a
+// reversible update drain fence.
+type DrainRequest struct {
+	Draining bool   `json:"draining"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// DrainController is optionally implemented by a Controller that supports
+// toggling a reversible admission drain fence via POST /drain.
+type DrainController interface {
+	SetDraining(context.Context, DrainRequest) (map[string]any, error)
+}
+
 type Controller interface {
 	Status(context.Context) (map[string]any, error)
 	Runtimes(context.Context) (any, error)
@@ -249,6 +262,22 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		default:
 			writeMethod(writer)
 		}
+	case "/drain":
+		if request.Method != http.MethodPost {
+			writeMethod(writer)
+			return
+		}
+		drainController, ok := s.controller.(DrainController)
+		if !ok {
+			writeError(writer, http.StatusNotImplemented, "unsupported", "Drain control is not supported by this Daemon")
+			return
+		}
+		req, ok := readDrainRequest(writer, request)
+		if !ok {
+			return
+		}
+		data, err := drainController.SetDraining(ctx, req)
+		writeResult(writer, data, err)
 	case "/shutdown":
 		if request.Method != http.MethodPost {
 			writeMethod(writer)
@@ -409,6 +438,35 @@ func readShutdownOptions(writer http.ResponseWriter, request *http.Request) (Shu
 		return ShutdownOptions{}, false
 	}
 	return opts, true
+}
+
+func readDrainRequest(writer http.ResponseWriter, request *http.Request) (DrainRequest, bool) {
+	body, err := io.ReadAll(io.LimitReader(request.Body, 8193))
+	if err != nil || len(strings.TrimSpace(string(body))) == 0 {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid drain request")
+		return DrainRequest{}, false
+	}
+	if len(body) > 8192 {
+		writeError(writer, http.StatusRequestEntityTooLarge, "payload_too_large", "Control request is too large")
+		return DrainRequest{}, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	var req DrainRequest
+	if err := decoder.Decode(&req); err != nil {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid drain request")
+		return DrainRequest{}, false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid drain request")
+		return DrainRequest{}, false
+	}
+	if len(req.Reason) > 128 {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Drain reason is too long")
+		return DrainRequest{}, false
+	}
+	return req, true
 }
 
 func readLocalModelsStopOptions(writer http.ResponseWriter, request *http.Request) (LocalModelsStopOptions, bool) {

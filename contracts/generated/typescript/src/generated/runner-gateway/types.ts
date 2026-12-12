@@ -92,7 +92,8 @@ export type ServiceFeature =
   | "byok_concurrency"
   | "local_gateway_v1"
   | "model_invoke_delta"
-  | "antigravity_model_source";
+  | "antigravity_model_source"
+  | "runner_draining";
 export type JsonValue =
   | null
   | boolean
@@ -2248,6 +2249,10 @@ export interface RunnerHeartbeat {
   sent_at: Timestamp;
   active_operation_ids: Id[];
   managed_services?: ManagedServices;
+  /**
+   * Whether the Computer is temporarily holding new Run and model_invoke admissions (for example during an update drain fence). Sent only when runner.welcome service_features names runner_draining.
+   */
+  draining?: boolean;
 }
 export interface RunnerRuntimeDiagnostics {
   type: "runner.runtime_diagnostics";

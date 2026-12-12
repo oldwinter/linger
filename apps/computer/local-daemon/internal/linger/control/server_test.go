@@ -415,3 +415,69 @@ func TestServerLocalModelsKitUpdateEndpoints(t *testing.T) {
 		}
 	})
 }
+
+type drainFakeController struct {
+	*fakeController
+	mu       sync.Mutex
+	draining bool
+	reason   string
+}
+
+func (c *drainFakeController) SetDraining(_ context.Context, req DrainRequest) (map[string]any, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.draining = req.Draining
+	if req.Draining {
+		c.reason = req.Reason
+	} else {
+		c.reason = ""
+	}
+	return map[string]any{
+		"draining":          c.draining,
+		"reason":            c.reason,
+		"active_operations": c.active,
+	}, nil
+}
+
+func TestControlDrainEndpoint(t *testing.T) {
+	controller := &drainFakeController{fakeController: &fakeController{active: 1}}
+	dir := controlTestDirectory(t)
+	server, err := New(dir, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close(context.Background())
+
+	resp, err := Call(context.Background(), dir, http.MethodPost, "/drain", json.RawMessage(`{"draining":true,"reason":"update_install"}`))
+	if err != nil {
+		t.Fatalf("POST /drain enter: %v", err)
+	}
+	if resp.Status != http.StatusOK {
+		t.Fatalf("enter status=%d body=%s", resp.Status, string(resp.Body))
+	}
+	if !controller.draining || controller.reason != "update_install" {
+		t.Fatalf("unexpected drain state: draining=%v reason=%q", controller.draining, controller.reason)
+	}
+
+	resp, err = Call(context.Background(), dir, http.MethodPost, "/drain", json.RawMessage(`{"draining":false}`))
+	if err != nil {
+		t.Fatalf("POST /drain exit: %v", err)
+	}
+	if resp.Status != http.StatusOK {
+		t.Fatalf("exit status=%d body=%s", resp.Status, string(resp.Body))
+	}
+	if controller.draining || controller.reason != "" {
+		t.Fatalf("drain fence did not clear: draining=%v reason=%q", controller.draining, controller.reason)
+	}
+
+	resp, err = Call(context.Background(), dir, http.MethodPost, "/drain", json.RawMessage(`{"unknown":true}`))
+	if err != nil {
+		t.Fatalf("POST /drain invalid: %v", err)
+	}
+	if resp.Status != http.StatusBadRequest {
+		t.Fatalf("invalid payload status=%d, want 400", resp.Status)
+	}
+}

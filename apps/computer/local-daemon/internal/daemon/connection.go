@@ -540,6 +540,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.modelInvokeDelta.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeDelta))
 	d.sessionCompactUsage.Store(slices.Contains(command.ServiceFeatures, serviceFeatureSessionCompactUsage))
 	d.browserPairing.Store(slices.Contains(command.ServiceFeatures, serviceFeatureBrowserPairing))
+	d.runnerDraining.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRunnerDraining))
 	localModels := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModels)
 	localModelsKit := slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitUpdate)
 	d.localModelsKitCurrentEngines.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsKitCurrentEngines))
@@ -1119,9 +1120,31 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 	return connectionLockWait, time.Since(sendStartedAt)
 }
 
+// serviceFeatureRunnerDraining in runner.welcome's service_features says the
+// Agent Service decodes the optional draining boolean on runner.heartbeat.
+const serviceFeatureRunnerDraining = "runner_draining"
+
 func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, intervalMs int64) {
 	if intervalMs < 1000 {
 		return
+	}
+	send := func(now time.Time) {
+		type heartbeatPayload struct {
+			ActiveOperationIDs []string `json:"active_operation_ids"`
+			Draining           *bool    `json:"draining,omitempty"`
+		}
+		payload := heartbeatPayload{ActiveOperationIDs: d.activeOperationIDs()}
+		if d.runnerDraining.Load() {
+			draining := d.IsDraining()
+			payload.Draining = &draining
+		}
+		_ = stream.Send(ctx, protocol.Event{
+			Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
+			RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(payload),
+		})
+	}
+	if d.runnerDraining.Load() && d.IsDraining() {
+		send(time.Now())
 	}
 	ticker := time.NewTicker(time.Duration(intervalMs) * time.Millisecond)
 	defer ticker.Stop()
@@ -1130,12 +1153,9 @@ func (d *Daemon) heartbeatLoop(ctx context.Context, stream transport.Stream, int
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			_ = stream.Send(ctx, protocol.Event{
-				Type: protocol.EventRunnerHeartbeat, ProtocolVersion: d.protocolVersion,
-				RunnerID: d.computerID, SentAt: now.UTC(), Payload: mustJSON(struct {
-					ActiveOperationIDs []string `json:"active_operation_ids"`
-				}{d.activeOperationIDs()}),
-			})
+			send(now)
+		case <-d.heartbeatNotify:
+			send(time.Now())
 		}
 	}
 }

@@ -20,6 +20,10 @@ type command struct {
 	// daemon stop
 	ifIdle     bool
 	stopModels bool
+	// daemon drain
+	drainEnter  bool
+	drainExit   bool
+	drainReason string
 	// doctor
 	prune bool
 	// runtime check
@@ -163,6 +167,24 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			return command{}, err
 		}
 		parsed.name = "daemon-stop"
+		return parsed, requireEmpty()
+	case "daemon drain":
+		if parsed.drainEnter, err = removeFlag(&args, "--enter"); err != nil {
+			return command{}, err
+		}
+		if parsed.drainExit, err = removeFlag(&args, "--exit"); err != nil {
+			return command{}, err
+		}
+		if parsed.drainReason, err = removeOption(&args, "--reason"); err != nil {
+			return command{}, err
+		}
+		if parsed.json, err = removeFlag(&args, "--json"); err != nil {
+			return command{}, err
+		}
+		if parsed.drainEnter == parsed.drainExit {
+			return command{}, newError(categoryUsage, "daemon drain requires exactly one of --enter or --exit")
+		}
+		parsed.name = "daemon-drain"
 		return parsed, requireEmpty()
 	case "daemon start", "daemon restart":
 		parsed.name = strings.ReplaceAll(name, " ", "-")

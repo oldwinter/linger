@@ -212,6 +212,13 @@ export interface UpdaterOptions {
   // Quiet window after running tasks drop to 0 before an automatic or
   // deferred update restarts the app, preventing restarts between rapid turns.
   readonly idleDebounceMs?: number;
+  // Engages / releases a reversible admission drain fence while waiting for
+  // active work to finish before installing an update.
+  readonly enterUpdateDrain?: (reason: string) => void;
+  readonly exitUpdateDrain?: () => void;
+  // Maximum time an automatic "waiting" update stays busy before arming the
+  // admission drain fence so continuous background tasks cannot livelock it.
+  readonly drainFenceAfterMs?: number;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -320,6 +327,7 @@ const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 const CLEANUP_DELAY_MS = 60_000;
 const POST_BUSY_CLEANUP_DELAY_MS = 5_000;
 export const DEFAULT_IDLE_INSTALL_DEBOUNCE_MS = 10_000;
+export const DEFAULT_DRAIN_FENCE_AFTER_MS = 5 * 60_000;
 const VOICE_RECHECK_MIN_MS = 10;
 const STAGED_PREFIX = ".LingerX-update-";
 const OLD_PREFIX = ".LingerX-old-";
@@ -1748,6 +1756,8 @@ export class UpdaterModule implements Module {
   readonly #unsubscribe: (() => void)[] = [];
   readonly #waitOffs: (() => void)[] = [];
   #idleDebounceTimer: NodeJS.Timeout | undefined;
+  #drainFenceTimer: NodeJS.Timeout | undefined;
+  #drainFenceArmed = false;
   #waitingSource: "auto" | "manual" | undefined;
   #cooldownTimer: NodeJS.Timeout | undefined;
   #rollingBack: Promise<DesktopRollbackResult> | undefined;
@@ -1904,6 +1914,85 @@ export class UpdaterModule implements Module {
     this.#idleDebounceTimer = undefined;
   }
 
+  #drainFenceAfterMs(): number {
+    const raw = this.#options.drainFenceAfterMs;
+    return raw !== undefined && Number.isFinite(raw)
+      ? Math.max(0, raw)
+      : DEFAULT_DRAIN_FENCE_AFTER_MS;
+  }
+
+  #clearDrainFenceTimer(): void {
+    clearTimeout(this.#drainFenceTimer);
+    this.#drainFenceTimer = undefined;
+  }
+
+  #armDrainFence(
+    version: string,
+    trigger: "manual" | "idle_window" | "wait_timeout",
+  ): void {
+    if (
+      this.#stopped ||
+      !this.#options.enterUpdateDrain ||
+      this.#drainFenceArmed
+    ) {
+      return;
+    }
+    if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
+      return;
+    }
+    this.#clearDrainFenceTimer();
+    this.#drainFenceArmed = true;
+    this.#options.enterUpdateDrain("update_install");
+    this.#ctx?.log.info("update.drain_fence_armed", { version, trigger });
+  }
+
+  #releaseDrainFence(): void {
+    this.#clearDrainFenceTimer();
+    if (!this.#drainFenceArmed) return;
+    this.#drainFenceArmed = false;
+    this.#options.exitUpdateDrain?.();
+    this.#ctx?.log.info("update.drain_fence_released");
+  }
+
+  #scheduleDrainFence(version: string): void {
+    this.#clearDrainFenceTimer();
+    if (
+      this.#stopped ||
+      !this.#ctx ||
+      !this.#options.enterUpdateDrain ||
+      this.#drainFenceArmed
+    ) {
+      return;
+    }
+    const isManual = this.#waitingSource === "manual";
+    const delayMs = isManual
+      ? 0
+      : Math.max(this.#drainFenceAfterMs(), this.#remainingCooldownMs());
+    if (delayMs === 0) {
+      this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
+      return;
+    }
+    const generation = this.#generation;
+    this.#drainFenceTimer = setTimeout(() => {
+      this.#drainFenceTimer = undefined;
+      if (
+        this.#stopped ||
+        !this.#ctx ||
+        this.#generation !== generation ||
+        this.#state.kind !== "waiting" ||
+        this.#state.version !== version
+      ) {
+        return;
+      }
+      if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
+        this.#scheduleDrainFence(version);
+        return;
+      }
+      this.#armDrainFence(version, "wait_timeout");
+    }, delayMs);
+    this.#drainFenceTimer.unref?.();
+  }
+
   #activeWorkCount(runtime: ComputerDaemonModule): number {
     const modelInvokes =
       typeof runtime.modelInvokes === "function" ? runtime.modelInvokes() : 0;
@@ -1920,15 +2009,25 @@ export class UpdaterModule implements Module {
     }
   }
 
-  #clearWaitState(): void {
+  #clearWaitState(options?: { readonly keepDrainFence?: boolean }): void {
     this.#clearWaitListener();
     this.#clearIdleDebounceTimer();
+    this.#clearDrainFenceTimer();
+    if (!options?.keepDrainFence) {
+      this.#releaseDrainFence();
+    }
     this.#waitingSource = undefined;
   }
 
   #scheduleIdleInstall(version: string, delayOverrideMs?: number): void {
     this.#clearIdleDebounceTimer();
     if (this.#stopped || !this.#ctx) return;
+    if (
+      delayOverrideMs === undefined &&
+      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
+    ) {
+      this.#armDrainFence(version, "idle_window");
+    }
     const generation = this.#generation;
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
@@ -2037,6 +2136,7 @@ export class UpdaterModule implements Module {
     if (this.#activeWorkCount(runtime) === 0) {
       this.#scheduleIdleInstall(version);
     }
+    this.#scheduleDrainFence(version);
   }
 
   // Cancels a deferred "waiting for tasks" update and returns to "ready" so
@@ -2316,6 +2416,7 @@ export class UpdaterModule implements Module {
       if (activeWork > 0 || voiceBusy) {
         if (this.#state.kind === "waiting") {
           this.#waitingSource = "manual";
+          this.#scheduleDrainFence(version);
           if (activeWork === 0 && voiceBusy && !this.#idleDebounceTimer) {
             this.#scheduleIdleInstall(
               version,
@@ -2543,7 +2644,7 @@ export class UpdaterModule implements Module {
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
     this.#activeCheckAbort?.abort();
     this.#prepareAbort?.abort();
-    this.#clearWaitState();
+    this.#clearWaitState({ keepDrainFence: true });
     this.#setState({ kind: "installing", version });
     this.#ctx.log.info("update.installing", {
       version,
@@ -2594,6 +2695,7 @@ export class UpdaterModule implements Module {
         await this.#options.restart();
       }
     } catch (error) {
+      this.#releaseDrainFence();
       this.#fail("update.install_failed", error);
     }
   }

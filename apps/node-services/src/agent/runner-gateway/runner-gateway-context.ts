@@ -313,6 +313,7 @@ export interface ConnectedRunner {
   lastActivityAtMs?: number;
   lastSeenWrittenAtMs?: number;
   connected: boolean;
+  draining: boolean;
   phase: "reconciling" | "ready";
   operationReconciled: boolean;
   runtimeDiagnosticsRevision: number;
