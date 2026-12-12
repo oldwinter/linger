@@ -733,6 +733,10 @@ func (b *desktopBridge) receive(client *desktopBridgeClient, line desktopLine) (
 		return false
 	}
 	switch line.Type {
+	case "network.snapshot", "network.clear":
+		b.mu.Unlock()
+		_ = client.writeJSON(networkSnapshot(line))
+		return false
 	case "hello":
 		b.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
 		b.mu.Unlock()

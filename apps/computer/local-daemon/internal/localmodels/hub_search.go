@@ -529,7 +529,7 @@ func hubDo(ctx context.Context, client *http.Client, method, rawURL, token strin
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
-	response, err := client.Do(request)
+	response, err := doObserved(client, request, "catalog", "query")
 	if err != nil {
 		return nil, 0, err
 	}

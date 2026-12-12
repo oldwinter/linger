@@ -1,0 +1,205 @@
+package networkactivity
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestStreamRedirectRetryAndMinimization(t *testing.T) {
+	var sent atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		sent.Add(n + int64(len(r.URL.RawQuery)))
+		if r.URL.Path == "/private-file.pdf" {
+			w.Header().Set("Location", "/second?private=secret")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		io.WriteString(w, "hello")
+		w.(http.Flusher).Flush()
+		io.WriteString(w, "world")
+	}))
+	defer srv.Close()
+	l := &Ledger{}
+	ctx := l.WithScope(context.Background(), Scope{Owner: "account", Room: "r", Turn: "turn"}, nil)
+	c := &http.Client{Transport: ServerTransport(nil, "model", "prompt")}
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/private-file.pdf?private=secret", strings.NewReader("private prompt"))
+		req.Header.Set("Authorization", "private-token")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	events := l.Snapshot("account")
+	ids := map[string]bool{}
+	var up, down int64
+	for _, e := range events {
+		ids[e.ID] = true
+		up += e.Sent
+		down += e.Received
+		if e.Room != "r" || e.Turn != "turn" || e.Boundary != "local" || e.Estimated {
+			t.Errorf("incorrect attribution: %+v", e)
+		}
+	}
+	if up != sent.Load() || down != 20 || len(ids) != 4 {
+		t.Fatalf("got %d/%d over %d, expected %d/20 over four sends", up, down, len(ids), sent.Load())
+	}
+	b, _ := json.Marshal(events)
+	for _, canary := range []string{"secret", "private", "prompt text", "hello", "Authorization", "account", "second", "pdf"} {
+		if strings.Contains(string(b), canary) {
+			t.Errorf("retained %s", canary)
+		}
+	}
+	if len(l.Snapshot("other")) != 0 {
+		t.Error("leaked account activity")
+	}
+	t.Logf("two POSTs with 307 redirects: four network sends, %d bytes sent, %d bytes received", up, down)
+}
+
+func TestPeerClassification(t *testing.T) {
+	for _, tc := range []struct {
+		addr  string
+		proxy bool
+		want  string
+	}{
+		{"127.0.0.1", false, "local"}, {"::1", false, "local"}, {"127.0.0.1", true, "unknown"}, {"10.1.2.3", false, "lan"}, {"192.168.1.2", false, "lan"}, {"fd00::1", false, "lan"}, {"203.0.113.10", false, "internet"}, {"0.0.0.0", false, "unknown"},
+	} {
+		if got := boundary(&net.TCPAddr{IP: net.ParseIP(tc.addr)}, tc.proxy); got != tc.want {
+			t.Errorf("%s => %s", tc.addr, got)
+		}
+	}
+	if target("tenant-token.sensitive.example") != "…" {
+		t.Fatal("retained arbitrary host")
+	}
+}
+
+func TestBoundedConcurrentCaptureAndClear(t *testing.T) {
+	l := &Ledger{}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Go(func() {
+			for j := 0; j < 380; j++ {
+				l.record(Event{ID: time.Now().String(), owner: "a", Received: 1})
+				if j%100 == 0 {
+					l.Snapshot("a")
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := len(l.Snapshot("a")); n != MaxEvents {
+		t.Fatalf("length %d", n)
+	}
+	l.record(Event{owner: "b", ID: "second"})
+	l.Clear("a")
+	if len(l.Snapshot("a")) != 0 || len(l.Snapshot("b")) != 1 {
+		t.Fatal("clear crossed owner boundary")
+	}
+	l.prune(time.Now().Add(Retention + time.Second).UnixMilli())
+	if len(l.events) > 0 {
+		t.Fatal("expired records remain")
+	}
+}
+
+func TestCancellationKeepsApplicationBytes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "chunk")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	l := &Ledger{}
+	ctx, cancel := context.WithCancel(l.WithScope(context.Background(), Scope{}, nil))
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL, strings.NewReader("test"))
+	resp, err := (&http.Client{Transport: ServerTransport(nil, "model", "prompt")}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.ReadFull(resp.Body, make([]byte, 5)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	resp.Body.Close()
+	var up, down int64
+	events := l.Snapshot("")
+	for _, e := range events {
+		up += e.Sent
+		down += e.Received
+	}
+	if up != 4 || down != 5 || events[len(events)-1].State != "cancelled" {
+		t.Fatalf("unexpected partial transfer: %+v", events)
+	}
+}
+
+// reportedPeer changes only the peer metadata supplied to httptrace. All
+// requests and replies still travel through an actual loopback HTTP server.
+type reportedPeer struct {
+	net.Conn
+	address net.Addr
+}
+
+func (c reportedPeer) RemoteAddr() net.Addr { return c.address }
+
+func TestControlledBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		peer, want string
+		opaque     bool
+	}{
+		{"192.168.2.5", "lan", false}, {"203.0.113.8", "internet", false}, {"127.0.0.1", "unknown", true},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			var read atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n, _ := io.Copy(io.Discard, r.Body)
+				read.Add(n)
+				io.WriteString(w, "reply")
+			}))
+			defer server.Close()
+			tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if err != nil {
+					return nil, err
+				}
+				return reportedPeer{c, &net.TCPAddr{IP: net.ParseIP(tc.peer), Port: 443}}, nil
+			}}
+			defer tr.CloseIdleConnections()
+			l := &Ledger{}
+			ctx := l.WithScope(context.Background(), Scope{Room: "r", Turn: "t"}, nil)
+			request, _ := http.NewRequestWithContext(ctx, "POST", server.URL, strings.NewReader("question"))
+			client := &http.Client{Transport: DeviceTransport(tr, "model", "prompt", tc.opaque)}
+			resp, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			var sent, received int64
+			for _, event := range l.Snapshot("") {
+				if event.Boundary != tc.want || event.Room != "r" || event.Turn != "t" {
+					t.Fatalf("wrong path %+v", event)
+				}
+				sent += event.Sent
+				received += event.Received
+			}
+			if sent != read.Load() || sent != 8 || received != 5 {
+				t.Fatalf("server got %d, observed %d/%d", read.Load(), sent, received)
+			}
+			t.Logf("controlled peer %s, transport sent %d, received %d", tc.want, sent, received)
+		})
+	}
+}

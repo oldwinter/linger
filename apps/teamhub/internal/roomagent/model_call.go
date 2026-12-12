@@ -17,6 +17,7 @@ import (
 	"time"
 
 	agentapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -137,7 +138,7 @@ func NewModelCallClient(baseURL, token string) (*ModelCallClient, error) {
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(token) == "" {
 		return nil, ErrModelCallUnconfigured
 	}
-	api, err := NewAgentManagementClient(baseURL, token, &http.Client{})
+	api, err := NewAgentManagementClient(baseURL, token, &http.Client{Transport: networkactivity.ServerTransport(nil, "gateway", "prompt")})
 	if err != nil {
 		return nil, err
 	}

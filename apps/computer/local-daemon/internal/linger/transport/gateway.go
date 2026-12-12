@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // MaxFrameBytes is the Runner Gateway frame limit; the Agent Service closes
@@ -99,7 +100,8 @@ func (p GatewayControlPlane) Connect(ctx context.Context, hello Hello) (Stream, 
 		readTimeout = defaultReadTimeout
 	}
 	stream := &gatewayStream{
-		socket: socket, hello: hello, writeMu: &sync.Mutex{}, writeTimeout: writeTimeout,
+		activity: networkactivity.NewSocket(socket.RemoteAddr(), parsed.Hostname()),
+		socket:   socket, hello: hello, writeMu: &sync.Mutex{}, writeTimeout: writeTimeout,
 		readTimeout: readTimeout, done: make(chan struct{}),
 	}
 	if err := stream.extendReadDeadline(); err != nil {
@@ -112,6 +114,7 @@ func (p GatewayControlPlane) Connect(ctx context.Context, hello Hello) (Stream, 
 }
 
 type gatewayStream struct {
+	activity     networkactivity.Socket
 	socket       *websocket.Conn
 	hello        Hello
 	writeMu      *sync.Mutex
@@ -144,6 +147,9 @@ func (s *gatewayStream) Receive(ctx context.Context) (protocol.Command, error) {
 		return protocol.Command{}, err
 	}
 	encoded, err := s.readMessage()
+	if len(encoded) > 0 {
+		s.activity.Frame(0, len(encoded))
+	}
 	contextDeadline := s.contextDeadline
 	s.contextDeadline = time.Time{}
 	if err != nil {
@@ -577,6 +583,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		_ = s.Close()
 		return fmt.Errorf("send Runner Gateway event: %w", err)
 	}
+	s.activity.Frame(len(encoded), 0)
 	return nil
 }
 

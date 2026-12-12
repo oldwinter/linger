@@ -73,6 +73,12 @@ func (s *Service) SetRoomParticipation(ctx context.Context, accountID, roomID st
 	return model, nil
 }
 
+// CanParticipateInRoom rechecks active membership before exposing local
+// observations or accepting a pending decision for that Room.
+func (s *Service) CanParticipateInRoom(ctx context.Context, accountID, roomID string) bool {
+	return roomParticipationAllowed(ctx, s.queries, accountID, roomID)
+}
+
 func roomParticipationAllowed(ctx context.Context, queries *store.Queries, accountID, roomID string) bool {
 	left, err := queries.GetRoomParticipationForAccount(ctx, store.GetRoomParticipationForAccountParams{ID: roomID, AccountID: textValue(accountID)})
 	return err == nil && left.Valid && !left.Bool

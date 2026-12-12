@@ -4081,6 +4081,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/local/network-activity": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Read volatile request metadata for this account from a loopback-only TeamHub. */
+    get: operations["getLocalNetworkActivity"];
+    put?: never;
+    /** Clear this account's records, opt into search confirmation or decide a single pending request. */
+    post: operations["controlLocalNetworkActivity"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/web-search/backends": {
     parameters: {
       query?: never;
@@ -15319,6 +15337,33 @@ export interface components {
        */
       framing: "allowed" | "refused" | "unknown";
     };
+    NetworkActivityEvent: {
+      id: string;
+      /** Format: int64 */
+      at: number;
+      source: string;
+      kind: string;
+      target: string;
+      boundary: string;
+      /** Format: int64 */
+      sent: number;
+      /** Format: int64 */
+      received: number;
+      estimated: boolean;
+      state: string;
+      room?: string;
+      turn?: string;
+    };
+    NetworkActivitySnapshot: {
+      events: components["schemas"]["NetworkActivityEvent"][];
+      pending: components["schemas"]["NetworkActivityEvent"][];
+      confirm: boolean;
+    };
+    NetworkActivityControl: {
+      /** @enum {string} */
+      action: "clear" | "enable" | "disable" | "approve" | "deny";
+      id?: string;
+    };
     /**
      * @description A backend that runs searches.
      * @enum {string}
@@ -26041,6 +26086,53 @@ export interface operations {
       };
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getLocalNetworkActivity: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Sanitized application byte deltas and single-request confirmations. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["NetworkActivitySnapshot"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  controlLocalNetworkActivity: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["NetworkActivityControl"];
+      };
+    };
+    responses: {
+      /** @description Applied locally. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
     };
   };
   listWebSearchBackends: {

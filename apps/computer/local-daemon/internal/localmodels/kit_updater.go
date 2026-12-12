@@ -2454,7 +2454,7 @@ func (u *KitUpdater) downloadVerifiedArchiveOnce(
 	}
 	req.Header.Set("User-Agent", "linger-computer-daemon")
 
-	resp, err := u.httpClient.Do(req)
+	resp, err := doObserved(u.httpClient, req, "download", "metadata")
 	if err != nil {
 		return &kitUpdaterError{code: "download_failed", message: err.Error(), err: err}
 	}
@@ -2575,7 +2575,7 @@ func (u *KitUpdater) fetchBoundedBytes(ctx context.Context, rawURL string, maxBy
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	resp, err := u.httpClient.Do(req)
+	resp, err := doObserved(u.httpClient, req, "update", "metadata")
 	if err != nil {
 		return nil, &kitUpdaterError{
 			code:     "fetch_failed",

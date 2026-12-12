@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	xhtml "golang.org/x/net/html"
 )
 
@@ -107,7 +108,28 @@ func newProviders(endpoints Endpoints) *providers {
 		}
 		client = &cloned
 	}
+	client.Transport = providerTransport{client.Transport}
 	return &providers{endpoints: endpoints, client: client, requireHTTPS: requireHTTPS}
+}
+
+type categoryKey struct{}
+type providerTransport struct{ base http.RoundTripper }
+
+func (t providerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	kind, _ := r.Context().Value(categoryKey{}).(string)
+	source := "search"
+	if kind == "" {
+		source = "probe"
+		kind = "metadata"
+	}
+	return networkactivity.ServerTransport(t.base, source, kind).RoundTrip(r)
+}
+func providerContext(ctx context.Context, command string) context.Context {
+	kind := "query"
+	if command == CommandOpen {
+		kind = "url"
+	}
+	return context.WithValue(ctx, categoryKey{}, kind)
 }
 
 func (p *providers) validateEndpointURL(endpoint string) bool {
@@ -161,6 +183,9 @@ func (p *providers) call(ctx context.Context, method, endpoint string, header ma
 		request.Header.Set(name, value)
 	}
 	response, err := p.client.Do(request)
+	if errors.Is(err, networkactivity.ErrDenied) {
+		return answer{}, networkactivity.ErrDenied
+	}
 	if err != nil {
 		return answer{}, &Failure{Code: CodeProviderUnavailable}
 	}

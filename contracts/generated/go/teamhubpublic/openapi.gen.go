@@ -6479,6 +6479,33 @@ func (e NeedsYouInboxRoomKind) Valid() bool {
 	}
 }
 
+// Defines values for NetworkActivityControlAction.
+const (
+	Approve NetworkActivityControlAction = "approve"
+	Clear   NetworkActivityControlAction = "clear"
+	Deny    NetworkActivityControlAction = "deny"
+	Disable NetworkActivityControlAction = "disable"
+	Enable  NetworkActivityControlAction = "enable"
+)
+
+// Valid indicates whether the value is a known member of the NetworkActivityControlAction enum.
+func (e NetworkActivityControlAction) Valid() bool {
+	switch e {
+	case Approve:
+		return true
+	case Clear:
+		return true
+	case Deny:
+		return true
+	case Disable:
+		return true
+	case Enable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for NotionResourceKind.
 const (
 	NotionResourceKindNotionDatabase NotionResourceKind = "notion_database"
@@ -18429,6 +18456,38 @@ type NeedsYouInboxWorkItemEntry struct {
 	WorkItem           WorkItem `json:"work_item"`
 }
 
+// NetworkActivityControl defines model for NetworkActivityControl.
+type NetworkActivityControl struct {
+	Action NetworkActivityControlAction `json:"action"`
+	Id     *string                      `json:"id,omitempty"`
+}
+
+// NetworkActivityControlAction defines model for NetworkActivityControl.Action.
+type NetworkActivityControlAction string
+
+// NetworkActivityEvent defines model for NetworkActivityEvent.
+type NetworkActivityEvent struct {
+	At        int64   `json:"at"`
+	Boundary  string  `json:"boundary"`
+	Estimated bool    `json:"estimated"`
+	Id        string  `json:"id"`
+	Kind      string  `json:"kind"`
+	Received  int64   `json:"received"`
+	Room      *string `json:"room,omitempty"`
+	Sent      int64   `json:"sent"`
+	Source    string  `json:"source"`
+	State     string  `json:"state"`
+	Target    string  `json:"target"`
+	Turn      *string `json:"turn,omitempty"`
+}
+
+// NetworkActivitySnapshot defines model for NetworkActivitySnapshot.
+type NetworkActivitySnapshot struct {
+	Confirm bool                   `json:"confirm"`
+	Events  []NetworkActivityEvent `json:"events"`
+	Pending []NetworkActivityEvent `json:"pending"`
+}
+
 // NotionResource defines model for NotionResource.
 type NotionResource struct {
 	Id    string             `json:"id"`
@@ -25101,6 +25160,9 @@ type SetLocalComputerComputeMeshGameModeJSONRequestBody = ComputeMeshGameModeReq
 
 // ProveLocalIdentityJSONRequestBody defines body for ProveLocalIdentity for application/json ContentType.
 type ProveLocalIdentityJSONRequestBody = LocalIdentityChallenge
+
+// ControlLocalNetworkActivityJSONRequestBody defines body for ControlLocalNetworkActivity for application/json ContentType.
+type ControlLocalNetworkActivityJSONRequestBody = NetworkActivityControl
 
 // CreateLocalSessionJSONRequestBody defines body for CreateLocalSession for application/json ContentType.
 type CreateLocalSessionJSONRequestBody = LocalSessionRequest

@@ -17,6 +17,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // serviceFeatureLocalGatewayV1 is the Runner Gateway welcome capability flag
@@ -697,12 +698,14 @@ func (s *ExternalGatewayService) BindOperation(spec *provider.OperationSpec) (fa
 		}
 	}
 
+	activity := networkactivity.RoomScope(spec.ScopeID, spec.AgentID, spec.ExecutionRunRef)
 	target, targetErr := localmodels.ResolveExternalGatewayTarget(localmodels.ExternalGatewayTargetRequest{
 		RuntimeName: spec.Provider,
 		State:       state,
 		Airlock:     s.airlock,
 		Proxy:       proxy,
 		Operation: localmodels.ExternalGatewayOperationSpec{
+			Activity:              activity,
 			ShortAgentID:          shortAgentID,
 			ConversationSessionID: convSessionID,
 		},

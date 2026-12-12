@@ -1,0 +1,103 @@
+import { Button } from "@/components/ui/button";
+import type { ActivityEvent } from "@/features/teamhub/network-observation";
+import { useT } from "@/i18n/use-translation";
+import { byteLabel, type Activity } from "./network-activity";
+import { networkMessages as m } from "./network-activity.messages";
+
+const names = {
+  model: m.model,
+  search: m.search,
+  memory: m.memory,
+  probe: m.probe,
+  download: m.download,
+  update: m.update,
+  catalog: m.catalog,
+  gateway: m.gateway,
+  stream: m.stream,
+  sync: m.sync,
+  attachment: m.attachment,
+  login: m.login,
+  pairing: m.pairing,
+  media: m.media,
+  query: m.query,
+  url: m.url,
+  prompt: m.prompt,
+  audio: m.audio,
+  text: m.text,
+  metadata: m.metadata,
+  active: m.active,
+  receiving: m.receiving,
+  complete: m.complete,
+  cancelled: m.cancelled,
+  failed: m.failed,
+  partial: m.partial,
+  sent: m.sent,
+  redirect: m.redirect,
+  blocked: m.blocked,
+  local: m.local,
+  lan: m.lan,
+  internet: m.internet,
+  unknown: m.unknown,
+};
+export function label(key: string) {
+  return Object.hasOwn(names, key)
+    ? names[key as keyof typeof names]
+    : m.unknown;
+}
+export function Approval({
+  activity,
+  request,
+}: {
+  activity: Activity;
+  request: ActivityEvent;
+}) {
+  const t = useT();
+  const { control } = activity;
+  return (
+    <div
+      className="space-y-2 rounded-xl border border-border bg-card p-3 text-xs"
+      role="status"
+    >
+      <p className="font-medium">
+        {t(m.consent, {
+          kind: t(label(request.kind)),
+          host: request.target,
+          amount: request.estimated ? t(m.unknown) : byteLabel(request.sent),
+        })}
+      </p>
+      <p className="text-muted-foreground">{t(m.approvalHint)}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="compact"
+          disabled={control.isPending}
+          onClick={() => control.mutate({ action: "deny", id: request.id })}
+        >
+          {t(m.deny)}
+        </Button>
+        <Button
+          size="compact"
+          tone="primary"
+          disabled={control.isPending}
+          onClick={() => control.mutate({ action: "approve", id: request.id })}
+        >
+          {t(m.allow)}
+        </Button>
+      </div>
+    </div>
+  );
+}
+export function Transfer({
+  up,
+  down,
+  estimate,
+}: {
+  up: number;
+  down: number;
+  estimate: boolean;
+}) {
+  return (
+    <span className="whitespace-nowrap tabular-nums">
+      {estimate ? "≈ " : ""}↑ {byteLabel(up)} ↓ {byteLabel(down)}
+    </span>
+  );
+}

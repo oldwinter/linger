@@ -903,7 +903,7 @@ func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
-	resp, err := b.client.Do(req)
+	resp, err := doObserved(b.client, req, "probe", "metadata")
 	if err != nil {
 		return errors.New("omlx unload request failed")
 	}
@@ -1022,7 +1022,7 @@ func (b *OMLXBackend) ConfigureModelSettings(ctx context.Context, modelID string
 		req.Header.Set("Authorization", "Bearer "+b.apiKey)
 	}
 	ApplyOMLXCacheStoreOffHeader(req.Header)
-	resp, err := b.client.Do(req)
+	resp, err := doObserved(b.client, req, "probe", "metadata")
 	if err != nil {
 		return errors.New("omlx settings request failed")
 	}
@@ -1180,7 +1180,7 @@ func (b *OMLXBackend) postChatCompletion(ctx context.Context, payload map[string
 	if cacheStoreOff {
 		ApplyOMLXCacheStoreOffHeader(req.Header)
 	}
-	resp, err := b.client.Do(req)
+	resp, err := doObserved(b.client, req, "model", "prompt")
 	if err != nil {
 		return errors.New("omlx chat completion request failed")
 	}

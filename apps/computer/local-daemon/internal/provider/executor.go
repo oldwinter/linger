@@ -26,8 +26,7 @@ import (
 
 const operationMCPPrepareKind = "internal.mcp.prepare"
 
-// operationProviderPrepareKind is a run.start without input: it parks the
-// Provider process the Context's next Run adopts.
+// This input-free run.start parks a Provider for the Context's next Run.
 const operationProviderPrepareKind = "internal.provider.prepare"
 
 // reasoningFlushDelay bounds how long Executor waits for a newline or closing
@@ -866,6 +865,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		RetainProcessTemp:   retainProcessTemp,
 		TempBase:            e.TempBase,
 		ContextKey:          spec.ScopeID,
+		ExecutionRunRef:     spec.ExecutionRunRef,
 		AgentID:             spec.AgentID,
 		Logger:              logger,
 		TaskID:              spec.TaskID,

@@ -2052,7 +2052,7 @@ func (s *SpeechLibrary) postTranscription(
 	httpReq.Header.Set("Content-Type", writer.FormDataContentType())
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := s.httpClient.Do(httpReq)
+	resp, err := doObserved(s.httpClient, httpReq, "media", "audio")
 	if err != nil {
 		return SpeechTranscribeResult{}, err
 	}

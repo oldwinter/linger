@@ -36,6 +36,7 @@ import type {
   CredentialStore,
 } from "./computer-credential.js";
 import type { DesktopConfig } from "./config.js";
+import { NetworkActivityBridge } from "./network-activity.js";
 import {
   applyDevLocalmodelsEnvironment,
   ensureDevLocalmodelsDirectories,
@@ -984,6 +985,9 @@ export class ComputerDaemonModule implements Module {
   #extraEnv: Readonly<Record<string, string>> | undefined;
   #ctx: ModuleContext | undefined;
   #child: DaemonChild | undefined;
+  readonly networkActivity = new NetworkActivityBridge((message) =>
+    this.#send(this.#child, message),
+  );
   #driver?: HostDriver;
   #closingDriver?: Promise<void>;
   #state: RuntimeState = "stopped";
@@ -1095,12 +1099,9 @@ export class ComputerDaemonModule implements Module {
     return this.#computerUseApps;
   }
 
-  // Ask the daemon to stop ScreenCaptureKit overlays and cancel active tasks
-  // targeting the given application.
+  // Stop ScreenCaptureKit overlays and tasks targeting this application.
   stopComputerUseApp(app: Pick<ComputerUseApp, "bundleId" | "pid">): void {
-    const child = this.#child;
-    if (!child) return;
-    this.#send(child, {
+    this.#send(this.#child, {
       type: "computer_use.stop_app",
       bundle_id: app.bundleId,
       pid: app.pid,
@@ -1109,9 +1110,7 @@ export class ComputerDaemonModule implements Module {
 
   // Ask the daemon to stop all active Computer Use overlays and tasks.
   stopAllComputerUse(): void {
-    const child = this.#child;
-    if (!child) return;
-    this.#send(child, { type: "computer_use.stop_all" });
+    this.#send(this.#child, { type: "computer_use.stop_all" });
   }
 
   // Engages a reversible admission drain fence on the live Daemon so active
@@ -1119,16 +1118,12 @@ export class ComputerDaemonModule implements Module {
   enterUpdateDrain(
     reason: string = DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
   ): void {
-    const child = this.#child;
-    if (!child) return;
-    this.#send(child, { type: "drain_enter", reason });
+    this.#send(this.#child, { type: "drain_enter", reason });
   }
 
   // Lifts a reversible admission drain fence on the live Daemon.
   exitUpdateDrain(): void {
-    const child = this.#child;
-    if (!child) return;
-    this.#send(child, { type: "drain_exit" });
+    this.#send(this.#child, { type: "drain_exit" });
   }
 
   // Engages the update drain fence and interrupts active Daemon work with a
@@ -1844,12 +1839,14 @@ export class ComputerDaemonModule implements Module {
       active_operations?: unknown;
       active_model_invokes?: unknown;
       computer_use_apps?: unknown;
+      events?: unknown;
     };
     try {
       status = JSON.parse(line) as typeof status;
     } catch {
       return;
     }
+    if (this.networkActivity.receive(status)) return;
     if (status.type === "permission.request") {
       if (typeof status.id === "string")
         void this.#answer(child, {
@@ -1902,7 +1899,7 @@ export class ComputerDaemonModule implements Module {
   // Requests run independently; each writes its own complete response line.
   async #answer(child: DaemonChild, request: PermissionRequest): Promise<void> {
     const respond = (body: object): void =>
-      this.#send(child, {
+      void this.#send(child, {
         type: "permission.response",
         id: request.id,
         ...body,
@@ -1945,13 +1942,16 @@ export class ComputerDaemonModule implements Module {
     if (request.op === "relaunch") this.#options.relaunch!();
   }
 
-  #send(child: DaemonChild, message: object): void {
+  #send(child: DaemonChild | undefined, message: object): boolean {
+    if (!child) return false;
     try {
       child.write(JSON.stringify(message));
+      return true;
     } catch (error) {
       this.#ctx?.log.warn("computer_daemon.write_failed", {
         error: String(error),
       });
+      return false;
     }
   }
 

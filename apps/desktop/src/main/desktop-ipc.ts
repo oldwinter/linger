@@ -780,17 +780,17 @@ export class DesktopIpcModule implements Module {
       this.#tray?.setUnreadCount(unread);
     });
 
-    // The handler already checked that the caller is the window's server, so
-    // only the window's server needs to be the installed one.
+    // Origin is already checked. Local activity also requires the installed server.
     handle(
       IPC.localAccountAvailable,
       () => localServer?.servesWindow() ?? Promise.resolve(false),
     );
-    handle(
-      IPC.localServerOwned,
-      () =>
-        localServer?.ownsWindow(ctx.config.get().serverUrl) ??
-        Promise.resolve(false),
+    const owns = () =>
+      localServer?.ownsWindow(ctx.config.get().serverUrl) ??
+      Promise.resolve(false);
+    handle(IPC.localServerOwned, owns);
+    handle(IPC.networkActivity, (clear) =>
+      daemon.networkActivity.read(clear, owns),
     );
     handle(IPC.localAccountSignIn, async (): Promise<LocalAccountSignIn> => {
       if (!localServer) {

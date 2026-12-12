@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	"github.com/simplexai-labs/linger/secguard-go/fence"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // webSearchAction is the business action every web search command runs as.
@@ -35,6 +36,9 @@ func (a *App) authorizeWebSearchWithAuth(c *gin.Context, input any, optional boo
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, webSearchAction)
 	if a.writeAgentAuthError(c, "authorize web search", err) {
 		return "", false, false
+	}
+	if auth.SponsorAccountID != "" {
+		c.Request = c.Request.WithContext(a.activity.context(c.Request.Context(), networkactivity.Scope{Owner: auth.SponsorAccountID, Room: auth.RoomID, Turn: auth.RunID}))
 	}
 	c.Header("Cache-Control", "no-store")
 	return token, auth.IsReadOnlySweep(), true
@@ -92,6 +96,8 @@ func (a *App) runAgentWebRequest(c *gin.Context, token string, request websearch
 		c.JSON(http.StatusOK, fenceWebPage(outcome.Page))
 	case err == nil:
 		c.JSON(http.StatusOK, gin.H{"results": fenceWebSearchResults(outcome.Results)})
+	case errors.Is(err, networkactivity.ErrDenied):
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Search was declined or expired. Continue locally without retrying or using another backend.")
 	case !errors.As(err, &failure):
 		a.logger.Error("web_search.request_failed", "request_id", c.GetString("request_id"), "error_type", fmt.Sprintf("%T", err))
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Web search could not complete the request")

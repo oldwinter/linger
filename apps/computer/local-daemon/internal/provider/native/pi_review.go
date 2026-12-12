@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // piReviewDialog titles the input dialog the managed extension opens for
@@ -67,6 +68,16 @@ func (p *piProcess) answerDialog(frame []byte) {
 		StatusText  string `json:"statusText"`
 	}
 	if json.Unmarshal(frame, &request) != nil || request.ID == "" {
+		return
+	}
+	if request.Method == "setStatus" && request.StatusKey == "linger.network" {
+		var sample struct {
+			ID, Peer, State string
+			Sent, Received  int64
+		}
+		if turn := p.boundTurn(); turn != nil && len(request.StatusText) <= 256 && json.Unmarshal([]byte(request.StatusText), &sample) == nil {
+			networkactivity.ModelChunk(turn.activity, turn.localEngine != "", sample.ID, sample.Peer, sample.State, sample.Sent, sample.Received)
+		}
 		return
 	}
 	if request.Method == "setStatus" && request.StatusKey == piProviderRequestStatusKey {

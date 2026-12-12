@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/localtools"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // desktopStatusInterval is how often a Desktop-owned Daemon checks its state.
@@ -161,6 +162,9 @@ func (c *desktopChannel) readWithShutdown(stdin io.Reader, shutdown func(reason 
 func (c *desktopChannel) receive(line desktopLine) {
 	c.mu.Lock()
 	switch line.Type {
+	case "network.snapshot", "network.clear":
+		c.mu.Unlock()
+		_ = c.encode(networkSnapshot(line))
 	case "hello":
 		c.permissions = slices.Contains(line.Features, desktopPermissionsFeature)
 		c.mu.Unlock()
@@ -368,4 +372,15 @@ func desktopStatusEqual(a, b desktopStatus) bool {
 		}
 	}
 	return true
+}
+
+func networkSnapshot(line desktopLine) any {
+	if line.Type == "network.clear" {
+		networkactivity.Device.Clear("")
+	}
+	return struct {
+		Type   string                  `json:"type"`
+		ID     string                  `json:"id"`
+		Events []networkactivity.Event `json:"events"`
+	}{"network.snapshot", line.ID, networkactivity.Device.Snapshot("")}
 }

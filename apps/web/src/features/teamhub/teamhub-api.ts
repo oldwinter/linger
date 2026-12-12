@@ -7,6 +7,7 @@ import createClient, {
 } from "openapi-fetch";
 import type { paths } from "@linger/wire-contracts/teamhub-public/types";
 
+import { observeApi } from "./network-observation";
 import type { TeamHubAuthenticationReason } from "./teamhub-authentication";
 import { readTeamHubError, TeamHubTransportError } from "./teamhub-error";
 
@@ -83,7 +84,7 @@ export function createTeamHubApi(options: {
       return new TeamHubTransportError();
     },
   };
-  api.use(errors);
+  api.use(errors, observeApi(api, options.baseUrl));
   return api;
 }
 

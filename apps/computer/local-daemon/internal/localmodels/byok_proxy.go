@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // piAPIForByokProtocol maps a BYOK wire protocol to Pi's native provider API.
@@ -128,6 +129,7 @@ func startByokPathProxyWithAirlock(
 		ownedTransport = t
 		transport = t
 	}
+	transport = networkactivity.DeviceTransport(transport, "model", "unknown", true)
 	airlockActive := airlock != nil
 	if airlock != nil {
 		cfg := *airlock
