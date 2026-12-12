@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { logAgentEvent } from "../observability/agent-log.js";
 import type { EstimatedContextBreakdown } from "./estimated-context-breakdown.js";
+export type { EstimatedContextBreakdown };
 import {
   formatRuntimeFailureDiagnostics,
   RuntimeExecutionError,
@@ -68,7 +69,6 @@ interface RunnerOperationTargetBase {
    */
   readonly modelOverride?: string;
   readonly capacityPermit?: RunnerCapacityPermit;
-  /** Pre-send byte/token census across context sources (kept separate from billing usage). */
   readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
 }
 
@@ -138,9 +138,7 @@ export interface RunnerProviderPrepareOptions {
 export type RunnerSessionCompactTarget = Pick<
   RunnerProviderPrepareTarget,
   "runnerId" | "agentId" | "executionContextKey"
-> & {
-  readonly tenantId?: string;
-};
+> & { readonly tenantId?: string };
 
 export interface RunnerSessionCompactOptions {
   readonly runtimeType: SessionCompact["runtime_type"];
@@ -1507,11 +1505,9 @@ const encodedBytes = (value: unknown): number => {
   }
 };
 
-// Codex and Antigravity name their own sessions and keep them as a thread
-// id; Claude and Pi run a session id that Linger materialized.
-function namesOwnSession(runtime: string): boolean {
-  return runtime === "codex" || runtime === "antigravity";
-}
+// Codex and Antigravity name their own sessions (thread id); Claude and Pi use Linger UUIDs.
+const namesOwnSession = (runtime: string): boolean =>
+  runtime === "codex" || runtime === "antigravity";
 
 const assertNever = (value: never): never => {
   throw new RunnerGatewayProtocolError(
@@ -1529,14 +1525,5 @@ const settleWithin = <T>(
       () => reject(new RunnerGatewayError(message)),
       timeoutMs,
     );
-    void promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+    void promise.finally(() => clearTimeout(timer)).then(resolve, reject);
   });
