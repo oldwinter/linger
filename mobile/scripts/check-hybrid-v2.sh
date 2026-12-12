@@ -9,6 +9,7 @@ set -euo pipefail
 #   5. Canonical 81 music agent avatar VectorDrawables under mobile/android/app/src/main/res/drawable/ (and zero retired .webp avatars)
 #
 # Optional standalone modes:
+#   --all-go                 Run the full module race suite in place of the core subset
 #   --verify-elf <path.so>   Verify ELF64 PT_LOAD p_align >= 16384 (16 KB Android page alignment)
 #   --verify-apk <path.apk>  Verify uncompressed liblingercore*.so + 16 KB ELF alignment inside APK
 
@@ -214,20 +215,24 @@ echo "==> [2/5] Running mobile core Go vet & race tests..."
 (
   cd "${MOBILE_DIR}"
   go vet ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...
-  go test -race -count=1 \
-    ./internal/i18n/... \
-    ./internal/config/... \
-    ./internal/cache/... \
-    ./internal/deeplink/... \
-    ./internal/discovery/... \
-    ./internal/herdr/... \
-    ./internal/pushbridge/... \
-    ./internal/qrscan/... \
-    ./internal/relaytransport/... \
-    ./internal/updater/... \
-    ./internal/voice/... \
-    ./internal/state/... \
-    ./corebridge/...
+  if [[ "${1:-}" == "--all-go" ]]; then
+    go test -race -p 2 -count=1 ./...
+  else
+    go test -race -count=1 \
+      ./internal/i18n/... \
+      ./internal/config/... \
+      ./internal/cache/... \
+      ./internal/deeplink/... \
+      ./internal/discovery/... \
+      ./internal/herdr/... \
+      ./internal/pushbridge/... \
+      ./internal/qrscan/... \
+      ./internal/relaytransport/... \
+      ./internal/updater/... \
+      ./internal/voice/... \
+      ./internal/state/... \
+      ./corebridge/...
+  fi
 )
 
 echo "==> [3/5] Smoke-building host C ABI shared library (./cmd/liblingercore)..."
