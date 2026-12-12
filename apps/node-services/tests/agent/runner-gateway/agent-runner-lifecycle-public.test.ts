@@ -8,6 +8,7 @@ import {
   contextHello,
   authenticatedPrincipal,
   RecordingPeer,
+  deferred,
   assignmentFence,
   defaultAgentPlacement,
   localContextViewIdentity,
@@ -68,6 +69,58 @@ describe("RunnerGateway", () => {
     ).rejects.toThrow("Agent Runner desired state is not ready");
     connection.disconnect();
   });
+
+  it.each(["disconnect", "replace"])(
+    "releases an Agent while the old ensure send is blocked on %s",
+    async (mode) => {
+      const gateway = createTestRunnerGateway({ createId: sequenceIds() });
+      const peer = new RecordingPeer();
+      const old = await gateway.acceptConnection(
+        authenticatedPrincipal(),
+        contextHello(),
+        peer,
+      );
+      const send = deferred<void>();
+      const sending = deferred<void>();
+      vi.spyOn(peer, "send").mockImplementationOnce(async (command) => {
+        peer.sent.push(command);
+        sending.resolve();
+        await send.promise;
+      });
+      const options = {
+        placement: ownerPlacement,
+        modelId: "codex-default",
+        agentId: "agent-reviewer",
+      };
+      const stale = gateway.ensureReadyLocalAgentRunner(options);
+      const rejected = expect(stale).rejects.toThrow(/disconnected/);
+      await sending.promise;
+      if (mode === "disconnect") old.disconnect();
+      const next = new RecordingPeer();
+      const current = await gateway.acceptConnection(
+        authenticatedPrincipal(),
+        contextHello(),
+        next,
+      );
+      try {
+        const retry = gateway.ensureReadyLocalAgentRunner(options);
+        await vi.waitFor(() =>
+          expect(next.sent.at(-1)?.type).toBe("agent_runner.ensure"),
+        );
+        await rejected;
+        send.resolve();
+        await expect(acknowledgeEnsuredAgent(old, peer)).rejects.toThrow();
+        expect(() =>
+          gateway.readReadyLocalAgentRunnerRevision(options),
+        ).toThrow();
+        await acknowledgeEnsuredAgent(current, next);
+        await expect(retry).resolves.toBe(1);
+      } finally {
+        send.resolve();
+        current.disconnect();
+      }
+    },
+  );
 
   it("reuses a confirmed ready Runner without another ensure", async () => {
     const gateway = createTestRunnerGateway({ createId: sequenceIds() });

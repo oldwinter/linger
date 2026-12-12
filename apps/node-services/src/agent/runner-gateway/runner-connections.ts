@@ -534,6 +534,9 @@ export class RunnerConnections {
       this.#cleanupConnectionWaiters(previous);
       this.#clearHeartbeat(previous);
       previous.connected = false;
+      this.owners
+        .lifecycle()
+        .rejectAgentRunnerStateWaitersForComputer(previous.runnerId);
       this.owners.modelInvocation().rejectWaitersForComputer(previous.runnerId);
       previous.peer.close(1012, "Runner connection replaced");
       this.owners.operations().expireInputReceipts(previous.runnerId);
