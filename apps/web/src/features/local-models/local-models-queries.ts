@@ -32,9 +32,17 @@ export type LocalMultimodalActionRequest =
   Schemas["LocalMultimodalActionRequest"];
 export type LocalMultimodalActionResponse =
   Schemas["LocalMultimodalActionResponse"];
+export type HubSearchFitGrade = Schemas["HubSearchFitGrade"];
+export type HubSearchMemoryBudget = Schemas["HubSearchMemoryBudget"];
+export type HubSearchResult = Schemas["HubSearchResult"];
+export type HubSearchWarning = Schemas["HubSearchWarning"];
+export type LocalModelsHubSearchResponse =
+  Schemas["LocalModelsHubSearchResponse"];
 
 const localModelsPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models";
+export const localModelsHubSearchPath =
+  "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search";
 const localMultimodalStatusPath =
   "/v0/tenants/{tenantId}/local-computers/{computerId}/local-models/multimodal-status";
 const localMultimodalActionPath =
@@ -212,6 +220,57 @@ export interface LocalModelActionInput {
 }
 
 /** Asks the Computer to start an action; the outcome arrives as a new snapshot. */
+export interface LocalModelsHubSearchQueryInput {
+  readonly query: string;
+  readonly hub: "all" | "huggingface" | "modelscope";
+  readonly format: "auto" | "compatible" | "gguf" | "mlx" | "omlx" | "all";
+  readonly limit?: number;
+}
+
+export function localModelsHubSearchQueryKey(
+  tenantId: string,
+  computerId: string,
+  input: LocalModelsHubSearchQueryInput,
+) {
+  return [
+    ...localModelsQueryKey(tenantId, computerId),
+    "hub-search",
+    input.hub,
+    input.format,
+    input.query,
+    input.limit ?? 20,
+  ] as const;
+}
+
+export function localModelsHubSearchQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  computerId: string,
+  input: LocalModelsHubSearchQueryInput,
+) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      teamHubData(
+        client.api.GET(localModelsHubSearchPath, {
+          params: {
+            path: { computerId, tenantId },
+            query: {
+              q: input.query,
+              hub: input.hub,
+              format: input.format,
+              limit: input.limit ?? 20,
+            },
+          },
+          signal,
+        }),
+      ),
+    queryKey: localModelsHubSearchQueryKey(tenantId, computerId, input),
+    refetchOnWindowFocus: false,
+    retry: false,
+    staleTime: 60_000,
+  });
+}
+
 export function actOnLocalComputerModel(
   client: TeamHubClient,
   tenantId: string,

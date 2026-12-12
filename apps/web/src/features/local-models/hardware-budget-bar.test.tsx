@@ -275,4 +275,67 @@ describe("HardwareBudgetBar", () => {
     expect(nonOwnerById.get("llm_weights")).toBe(gb(10));
     expect(nonOwnerById.get("mmproj")).toBeUndefined();
   });
+
+  it("renders a compact 60x18 live memory-pressure and swap sparkline when telemetry history has >=2 points and omits it offline", () => {
+    const view = labView({
+      pools: [
+        memoryPool("unified", 24, [{ gb: 6.5, id: "m1", name: "Qwen3" }]),
+      ],
+    });
+
+    const { rerender } = renderWithRouter(
+      <HardwareBudgetBar
+        computerId="computer-lab"
+        telemetryHistory={[
+          {
+            active_slots: 1,
+            decode_tok_s: 38,
+            gpu_temp_c: 55,
+            gpu_util_pct: 62,
+            memory_used_pct: 64,
+            prefill_tok_s: 280,
+            swap_used_bytes: 0,
+            system_power_w: 22,
+            timestamp_ms: 1_700_000_000_000,
+            ttft_ms: 95,
+          },
+          {
+            active_slots: 1,
+            decode_tok_s: 42,
+            gpu_temp_c: 58,
+            gpu_util_pct: 68,
+            memory_used_pct: 71,
+            prefill_tok_s: 310,
+            swap_used_bytes: 512 * 1024 * 1024,
+            system_power_w: 24,
+            timestamp_ms: 1_700_000_002_000,
+            ttft_ms: 90,
+          },
+        ]}
+        tenantId="tenant-northstar"
+        view={view}
+      />,
+    );
+
+    const spark = screen.getByTestId("hardware-budget-sparkline");
+    expect(spark).toBeVisible();
+    expect(spark).toHaveAttribute("width", "60");
+    expect(spark).toHaveAttribute("height", "18");
+    expect(spark.querySelector("[data-sparkline-primary]")).not.toBeNull();
+    expect(spark.querySelector("[data-sparkline-secondary]")).not.toBeNull();
+
+    // Graceful no-op when offline / no history available.
+    rerender(
+      <MemoryRouter>
+        <HardwareBudgetBar
+          computerId="computer-lab"
+          tenantId="tenant-northstar"
+          view={view}
+        />
+      </MemoryRouter>,
+    );
+    expect(
+      screen.queryByTestId("hardware-budget-sparkline"),
+    ).not.toBeInTheDocument();
+  });
 });

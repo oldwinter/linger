@@ -634,7 +634,11 @@ func New(options Options) (*Daemon, error) {
 		d.localAiControl.SetDisplayName(d.displayName)
 		if d.systemTelemetry != nil {
 			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
+			if rollup, ok := d.systemTelemetry.(PerfRollupProvider); ok {
+				d.localAiControl.SetPerfRollupProvider(rollup)
+			}
 		}
+		d.localAiControl.SetHubSearchConfig(options.DownloadSourceFile, options.LegacyDownloadSourceFile, options.DownloadSourceEnv)
 		d.localAiControl.SetDecisionWaitTimeout(defaultLocalAiDecisionWaitTimeout)
 		d.localAiControl.SetHasActiveOperation(func() bool {
 			d.activeMu.Lock()

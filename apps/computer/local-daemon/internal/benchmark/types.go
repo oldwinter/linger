@@ -104,6 +104,8 @@ type RunConfig struct {
 	LongContextPaddingWords int
 	// RequestTimeout bounds each individual OpenAI-compatible request.
 	RequestTimeout time.Duration
+	// OnProgress is an optional callback reporting phase transitions and 0..100 progress.
+	OnProgress func(phase string, progressPct int)
 }
 
 // HardwareProfile captures sanitized hardware attributes observed during a benchmark.

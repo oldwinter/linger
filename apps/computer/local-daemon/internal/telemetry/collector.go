@@ -3,7 +3,9 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -41,6 +43,16 @@ type CompanionMemorySample struct {
 	VoiceRAMBytes        uint64
 }
 
+// VoiceFallbackState captures device fallback metadata from local Speech (STT)
+// or TTS runtimes for rising-edge incident event recording.
+type VoiceFallbackState struct {
+	Subsystem       string
+	ModelID         string
+	RequestedDevice string
+	EffectiveDevice string
+	FallbackReason  string
+}
+
 // Options configures a Collector.
 type Options struct {
 	// SnapshotLocalModels returns the latest local-models library snapshot when installed.
@@ -51,6 +63,9 @@ type Options struct {
 	// SnapshotCompanionMemory returns reconciled companion memory footprints
 	// (arbiter pinned retrieval, active multimodal leases, local STT/TTS).
 	SnapshotCompanionMemory func() CompanionMemorySample
+	// SnapshotVoiceFallbacks returns current local STT/TTS runtime fallback states
+	// so device_fallback transitions are captured in the structured incident ring.
+	SnapshotVoiceFallbacks func() []VoiceFallbackState
 	// LocalModelsStateDir is the localmodels state directory holding library/models/*.json
 	// deploy records.
 	LocalModelsStateDir string
@@ -61,6 +76,16 @@ type Options struct {
 	DiskPath string
 	// Tracker records in-flight and completed local inference requests; if nil a new one is created.
 	Tracker *Tracker
+	// HistoryCapacity overrides the 5-minute circular history sample ring capacity (default 150).
+	HistoryCapacity int
+	// HistoryMinInterval overrides the minimum spacing between stored history samples (default 1.5s).
+	HistoryMinInterval time.Duration
+	// EventCapacity overrides the structured incident event ring capacity (default 64).
+	EventCapacity int
+	// PerfRollupStore injects an already-opened persistent SQLite rollup store.
+	PerfRollupStore *PerfRollupStore
+	// PerfRollupPath opens a SQLite rollup store at this path when PerfRollupStore is nil.
+	PerfRollupPath string
 	// Now overrides the clock in tests.
 	Now func() time.Time
 	// HTTPClient overrides the loopback HTTP client in tests.
@@ -79,23 +104,36 @@ type Collector struct {
 	snapshotLocalModels     func() *wire.LocalModelsSnapshot
 	scrapeEngineTelemetry   EngineTelemetryScraper
 	snapshotCompanionMemory func() CompanionMemorySample
+	snapshotVoiceFallbacks  func() []VoiceFallbackState
 	localModelsStateDir     string
 	localModelsBaseDir      string
 	diskPath                string
 	tracker                 *Tracker
+	history                 *HistoryRing
+	historyMinInterval      time.Duration
+	events                  *EventRing
+	perfRollup              *PerfRollupStore
+	ownsPerfRollup          bool
 	now                     func() time.Time
 	httpClient              *http.Client
 	host                    *hostSampler
 	sampleCacheTTL          time.Duration
 
-	mu               sync.Mutex
-	cachedSnapshot   *wire.SystemTelemetrySnapshot
-	cachedAt         time.Time
-	lastSampleAt     time.Time
-	prevMetrics      map[string]metricsObservation
-	omlxClients      map[string]*omlxClient
-	cachedModelBytes *uint64
-	cachedModelAt    time.Time
+	mu                    sync.Mutex
+	cachedSnapshot        *wire.SystemTelemetrySnapshot
+	cachedAt              time.Time
+	lastSampleAt          time.Time
+	lastHistoryAt         time.Time
+	prevMetrics           map[string]metricsObservation
+	omlxClients           map[string]*omlxClient
+	cachedModelBytes      *uint64
+	cachedModelAt         time.Time
+	prevThermalThrottling bool
+	prevThrottleReason    string
+	prevOMLXStalled       map[string]bool
+	prevModelOOMRetries   map[string]uint64
+	prevModelForced       map[string]bool
+	prevVoiceFallbacks    map[string]string
 }
 
 // NewCollector builds a rootless telemetry Collector.
@@ -125,21 +163,139 @@ func NewCollector(options Options) *Collector {
 	if ttl <= 0 {
 		ttl = defaultSampleCacheTTL
 	}
-	return &Collector{
+	histMin := options.HistoryMinInterval
+	if histMin <= 0 {
+		histMin = DefaultHistoryMinInterval
+	}
+	rollupStore := options.PerfRollupStore
+	ownsRollup := false
+	if rollupStore == nil && strings.TrimSpace(options.PerfRollupPath) != "" {
+		opened, err := OpenPerfRollupStore(strings.TrimSpace(options.PerfRollupPath), now)
+		if err != nil {
+			slog.Warn("telemetry.perf_rollup_open_failed", "error", err)
+		} else {
+			rollupStore = opened
+			ownsRollup = true
+		}
+	}
+	c := &Collector{
 		snapshotLocalModels:     options.SnapshotLocalModels,
 		scrapeEngineTelemetry:   options.ScrapeEngineTelemetry,
 		snapshotCompanionMemory: options.SnapshotCompanionMemory,
+		snapshotVoiceFallbacks:  options.SnapshotVoiceFallbacks,
 		localModelsStateDir:     strings.TrimSpace(options.LocalModelsStateDir),
 		localModelsBaseDir:      strings.TrimSpace(options.LocalModelsBaseDir),
 		diskPath:                strings.TrimSpace(options.DiskPath),
 		tracker:                 tracker,
+		history:                 NewHistoryRing(options.HistoryCapacity),
+		historyMinInterval:      histMin,
+		events:                  NewEventRing(options.EventCapacity, now),
+		perfRollup:              rollupStore,
+		ownsPerfRollup:          ownsRollup,
 		now:                     now,
 		httpClient:              client,
 		host:                    newHostSampler(),
 		sampleCacheTTL:          ttl,
 		prevMetrics:             make(map[string]metricsObservation),
 		omlxClients:             make(map[string]*omlxClient),
+		prevOMLXStalled:         make(map[string]bool),
+		prevModelOOMRetries:     make(map[string]uint64),
+		prevModelForced:         make(map[string]bool),
+		prevVoiceFallbacks:      make(map[string]string),
 	}
+	if rollupStore != nil {
+		tracker.SetOnRequestCompleted(func(metric CompletedRequestMetric) {
+			if metric.Engine == "" {
+				metric.Engine = c.resolveModelEngineForRollup(metric.ModelID)
+			}
+			if err := rollupStore.RecordRequest(metric); err != nil {
+				slog.Debug("telemetry.perf_rollup_record_failed", "model_id", metric.ModelID, "error", err)
+			}
+		})
+	}
+	return c
+}
+
+// Close releases resources owned by the Collector (such as the SQLite rollup DB).
+func (c *Collector) Close() error {
+	if c == nil || !c.ownsPerfRollup || c.perfRollup == nil {
+		return nil
+	}
+	return c.perfRollup.Close()
+}
+
+// RecordEvent appends a structured lifecycle or incident event into the 64-entry ring.
+func (c *Collector) RecordEvent(input IncidentEventInput) {
+	if c == nil || c.events == nil {
+		return
+	}
+	if input.Timestamp.IsZero() {
+		input.Timestamp = c.now()
+	}
+	c.events.Record(input)
+}
+
+// RecordModelEviction records a model eviction in the persistent rollup store.
+func (c *Collector) RecordModelEviction(modelID, engine string) {
+	if c == nil || c.perfRollup == nil || strings.TrimSpace(modelID) == "" {
+		return
+	}
+	if strings.TrimSpace(engine) == "" {
+		engine = c.resolveModelEngineForRollup(modelID)
+	}
+	_ = c.perfRollup.RecordEviction(modelID, engine, c.now())
+}
+
+// RecordModelError records a model inference error in the persistent rollup store.
+func (c *Collector) RecordModelError(modelID, engine string) {
+	if c == nil || c.perfRollup == nil || strings.TrimSpace(modelID) == "" {
+		return
+	}
+	if strings.TrimSpace(engine) == "" {
+		engine = c.resolveModelEngineForRollup(modelID)
+	}
+	_ = c.perfRollup.RecordError(modelID, engine, c.now())
+}
+
+// PerfRollupSummary returns persistent 7d or 30d per-model local inference aggregates.
+func (c *Collector) PerfRollupSummary(windowDays int) (PerfRollupSummary, error) {
+	if c == nil || c.perfRollup == nil {
+		if windowDays != 30 {
+			windowDays = 7
+		}
+		windowLabel := "7d"
+		if windowDays == 30 {
+			windowLabel = "30d"
+		}
+		now := time.Now()
+		if c != nil && c.now != nil {
+			now = c.now()
+		}
+		return PerfRollupSummary{
+			Window:      windowLabel,
+			WindowDays:  windowDays,
+			GeneratedAt: now.UTC().Format(time.RFC3339),
+			Models:      []ModelPerfRollup{},
+		}, nil
+	}
+	return c.perfRollup.Summary(windowDays)
+}
+
+func (c *Collector) resolveModelEngineForRollup(modelID string) string {
+	if c == nil || c.snapshotLocalModels == nil {
+		return "local"
+	}
+	snap := c.snapshotLocalModels()
+	if snap == nil {
+		return "local"
+	}
+	needle := strings.TrimSpace(modelID)
+	for _, m := range snap.Models {
+		if m.ID == needle || m.PiModel == needle || m.Name == needle {
+			return normalizeModelEngine(m.Engine)
+		}
+	}
+	return "local"
 }
 
 // Tracker returns the Collector's privacy-safe inference request tracker.
@@ -157,6 +313,12 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	if c.cachedSnapshot != nil && now.Sub(c.cachedAt) < c.sampleCacheTTL {
 		snap := *c.cachedSnapshot
 		c.mu.Unlock()
+		if c.history != nil {
+			snap.History = c.history.Snapshot()
+		}
+		if c.events != nil {
+			snap.Events = c.events.Snapshot()
+		}
 		return snap, nil
 	}
 	var sampleIntervalMs *uint64
@@ -199,11 +361,35 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 
 	inf.Bottleneck = DiagnoseBottleneck(hw, inf)
 
+	c.observeIncidentTransitions(now, hw, inf, library)
+
+	shouldPushHistory := false
+	c.mu.Lock()
+	if c.history != nil && (c.lastHistoryAt.IsZero() || now.Sub(c.lastHistoryAt) >= c.historyMinInterval) {
+		c.lastHistoryAt = now
+		shouldPushHistory = true
+	}
+	c.mu.Unlock()
+	if shouldPushHistory {
+		c.history.Push(BuildHistorySample(now, hw, inf))
+	}
+
+	var historySnap []wire.SystemTelemetryHistorySample
+	if c.history != nil {
+		historySnap = c.history.Snapshot()
+	}
+	var eventsSnap []wire.SystemTelemetryEvent
+	if c.events != nil {
+		eventsSnap = c.events.Snapshot()
+	}
+
 	snapshot := wire.SystemTelemetrySnapshot{
 		ObservedAt:       now.UTC().Format(time.RFC3339Nano),
 		SampleIntervalMs: sampleIntervalMs,
 		Hardware:         hw,
 		Inference:        inf,
+		History:          historySnap,
+		Events:           eventsSnap,
 	}
 
 	c.mu.Lock()
@@ -213,6 +399,197 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	c.mu.Unlock()
 
 	return snapshot, nil
+}
+
+func (c *Collector) observeIncidentTransitions(
+	now time.Time,
+	hw wire.SystemTelemetryHardware,
+	inf wire.SystemTelemetryInference,
+	library *wire.LocalModelsSnapshot,
+) {
+	if c == nil || c.events == nil {
+		return
+	}
+	var voiceFallbacks []VoiceFallbackState
+	if c.snapshotVoiceFallbacks != nil {
+		voiceFallbacks = c.snapshotVoiceFallbacks()
+	}
+
+	type pendingEvent struct {
+		input           IncidentEventInput
+		evictionModelID string
+		evictionEngine  string
+	}
+	var pending []pendingEvent
+
+	c.mu.Lock()
+	// 1. Thermal throttling rising edge or reason change.
+	reason := strings.TrimSpace(hw.Thermal.ThrottleReason)
+	if hw.Thermal.Throttling && (!c.prevThermalThrottling || (reason != "" && reason != c.prevThrottleReason)) {
+		sev := EventSeverityWarn
+		if hw.Thermal.State == "critical" {
+			sev = EventSeverityError
+		}
+		summary := "Thermal throttling engaged on host silicon"
+		if reason != "" {
+			summary = fmt.Sprintf("Thermal throttling engaged (%s)", reason)
+		}
+		detail := map[string]any{"thermal_state": hw.Thermal.State}
+		if reason != "" {
+			detail["throttle_reason"] = reason
+		}
+		if hw.Thermal.GpuTempC != nil {
+			detail["gpu_temp_c"] = round1(*hw.Thermal.GpuTempC)
+		}
+		if hw.Thermal.CpuSpeedLimitPct != nil {
+			detail["cpu_speed_limit_pct"] = round1(*hw.Thermal.CpuSpeedLimitPct)
+		}
+		pending = append(pending, pendingEvent{
+			input: IncidentEventInput{
+				Timestamp: now,
+				Kind:      EventKindThermalThrottle,
+				Severity:  sev,
+				Subsystem: "telemetry",
+				Summary:   summary,
+				Detail:    detail,
+			},
+		})
+	}
+	c.prevThermalThrottling = hw.Thermal.Throttling
+	c.prevThrottleReason = reason
+
+	// 2. oMLX inference stall rising edge.
+	seenStalled := make(map[string]struct{}, len(inf.LoadedModels))
+	for _, m := range inf.LoadedModels {
+		seenStalled[m.ID] = struct{}{}
+		isStalled := m.Stalled != nil && *m.Stalled
+		wasStalled := c.prevOMLXStalled[m.ID]
+		if isStalled && !wasStalled {
+			detail := map[string]any{"engine": m.Engine}
+			summary := fmt.Sprintf("oMLX detected a stalled inference loop on %s", m.Name)
+			if m.OldestActiveSeconds != nil {
+				detail["oldest_active_seconds"] = round1(*m.OldestActiveSeconds)
+				summary = fmt.Sprintf("oMLX stall on %s (oldest request %.0fs)", m.Name, *m.OldestActiveSeconds)
+			}
+			pending = append(pending, pendingEvent{
+				input: IncidentEventInput{
+					Timestamp: now,
+					Kind:      EventKindOMLXStall,
+					Severity:  EventSeverityError,
+					ModelID:   m.ID,
+					Subsystem: "telemetry",
+					Summary:   summary,
+					Detail:    detail,
+				},
+			})
+		}
+		c.prevOMLXStalled[m.ID] = isStalled
+	}
+	for id := range c.prevOMLXStalled {
+		if _, ok := seenStalled[id]; !ok {
+			delete(c.prevOMLXStalled, id)
+		}
+	}
+
+	// 3. Local models OOM posture step-downs & forced overcommits.
+	if library != nil && library.Available {
+		for _, m := range library.Models {
+			retries := uint64(0)
+			if m.OomRetries != nil {
+				retries = *m.OomRetries
+			}
+			prevRetries := c.prevModelOOMRetries[m.ID]
+			if retries > prevRetries {
+				detail := map[string]any{"oom_retries": retries}
+				if m.DegradationReason != "" {
+					detail["degradation_reason"] = m.DegradationReason
+				}
+				pending = append(pending, pendingEvent{
+					input: IncidentEventInput{
+						Timestamp: now,
+						Kind:      EventKindOOMStepdown,
+						Severity:  EventSeverityWarn,
+						ModelID:   m.ID,
+						Subsystem: "localmodels",
+						Summary:   fmt.Sprintf("Model %s stepped down posture after OOM retry #%d", m.Name, retries),
+						Detail:    detail,
+					},
+					evictionModelID: m.ID,
+					evictionEngine:  normalizeModelEngine(m.Engine),
+				})
+			}
+			c.prevModelOOMRetries[m.ID] = retries
+
+			isForced := m.State == "loaded" && m.Forced != nil && *m.Forced
+			wasForced := c.prevModelForced[m.ID]
+			if isForced && !wasForced {
+				pending = append(pending, pendingEvent{
+					input: IncidentEventInput{
+						Timestamp: now,
+						Kind:      EventKindForcedOvercommit,
+						Severity:  EventSeverityWarn,
+						ModelID:   m.ID,
+						Subsystem: "localmodels",
+						Summary:   fmt.Sprintf("Model %s loaded with forced memory overcommit", m.Name),
+						Detail:    map[string]any{"engine": normalizeModelEngine(m.Engine), "memory_bytes": m.MemoryBytes},
+					},
+				})
+			}
+			c.prevModelForced[m.ID] = isForced
+		}
+	}
+
+	// 4. Local Speech (STT) & TTS device fallbacks (e.g., CUDA -> CPU).
+	for _, vf := range voiceFallbacks {
+		sub := strings.TrimSpace(vf.Subsystem)
+		if sub == "" {
+			sub = "speech"
+		}
+		fbReason := strings.TrimSpace(vf.FallbackReason)
+		key := sub + ":" + strings.TrimSpace(vf.ModelID)
+		sig := ""
+		if fbReason != "" {
+			sig = strings.ToLower(strings.TrimSpace(vf.RequestedDevice)) + "->" + strings.ToLower(strings.TrimSpace(vf.EffectiveDevice)) + ":" + fbReason
+		}
+		if sig != "" && sig != c.prevVoiceFallbacks[key] {
+			reqDev := strings.ToUpper(strings.TrimSpace(vf.RequestedDevice))
+			effDev := strings.ToUpper(strings.TrimSpace(vf.EffectiveDevice))
+			if reqDev == "" {
+				reqDev = "GPU"
+			}
+			if effDev == "" {
+				effDev = "CPU"
+			}
+			pending = append(pending, pendingEvent{
+				input: IncidentEventInput{
+					Timestamp: now,
+					Kind:      EventKindDeviceFallback,
+					Severity:  EventSeverityWarn,
+					ModelID:   vf.ModelID,
+					Subsystem: sub,
+					Summary:   fmt.Sprintf("%s fell back %s -> %s (%s)", strings.ToUpper(sub), reqDev, effDev, fbReason),
+					Detail: map[string]any{
+						"requested_device": vf.RequestedDevice,
+						"effective_device": vf.EffectiveDevice,
+						"fallback_reason":  fbReason,
+					},
+				},
+			})
+		}
+		if sig == "" {
+			delete(c.prevVoiceFallbacks, key)
+		} else {
+			c.prevVoiceFallbacks[key] = sig
+		}
+	}
+	c.mu.Unlock()
+
+	for _, p := range pending {
+		c.events.Record(p.input)
+		if p.evictionModelID != "" && c.perfRollup != nil {
+			_ = c.perfRollup.RecordEviction(p.evictionModelID, p.evictionEngine, now)
+		}
+	}
 }
 
 func buildHardwareTelemetry(

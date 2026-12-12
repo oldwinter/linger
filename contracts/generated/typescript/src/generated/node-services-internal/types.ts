@@ -3095,6 +3095,47 @@ export interface components {
       requests: components["schemas"]["SystemTelemetryRequest"][];
       bottleneck: components["schemas"]["SystemTelemetryBottleneck"];
     };
+    /** @description Compact numeric telemetry tick stored in the 5-minute rolling ring buffer. */
+    SystemTelemetryHistorySample: {
+      /** Format: int64 */
+      timestamp_ms: number;
+      decode_tok_s: number;
+      prefill_tok_s: number;
+      ttft_ms?: number | null;
+      memory_used_pct: number;
+      /** Format: int64 */
+      swap_used_bytes?: number | null;
+      gpu_util_pct?: number | null;
+      system_power_w?: number | null;
+      gpu_temp_c?: number | null;
+      active_slots: number;
+    };
+    /** @enum {string} */
+    SystemTelemetryEventKind:
+      | "soft_yield"
+      | "exclusive_lease"
+      | "oom_stepdown"
+      | "forced_overcommit"
+      | "thermal_throttle"
+      | "omlx_stall"
+      | "device_fallback"
+      | "airlock_hot_skip";
+    /** @enum {string} */
+    SystemTelemetryEventSeverity: "info" | "warn" | "error";
+    /** @description Structured local AI lifecycle or incident event from the Daemon's 64-entry ring buffer. */
+    SystemTelemetryEvent: {
+      id: string;
+      /** Format: int64 */
+      timestamp_ms: number;
+      kind: components["schemas"]["SystemTelemetryEventKind"];
+      severity: components["schemas"]["SystemTelemetryEventSeverity"];
+      model_id?: string | null;
+      subsystem: string;
+      summary: string;
+      detail?: {
+        [key: string]: unknown;
+      } | null;
+    };
     /** @description Point-in-time rootless hardware and local LLM inference telemetry sampled by a Local Computer Daemon. */
     SystemTelemetrySnapshot: {
       observed_at: components["schemas"]["Timestamp"];
@@ -3102,6 +3143,14 @@ export interface components {
       sample_interval_ms?: number | null;
       hardware: components["schemas"]["SystemTelemetryHardware"];
       inference: components["schemas"]["SystemTelemetryInference"];
+      /** @description Rolling 5-minute time-series samples (full window on initial snapshot; incremental ticks when history_delta is true). */
+      history?: components["schemas"]["SystemTelemetryHistorySample"][];
+      /** @description When true, history contains only incremental samples since the previous SSE frame. */
+      history_delta?: boolean;
+      /** @description Structured lifecycle and incident events (last 64 on initial snapshot; incremental new events when events_delta is true). */
+      events?: components["schemas"]["SystemTelemetryEvent"][];
+      /** @description When true, events contains only newly recorded events since the previous SSE frame. */
+      events_delta?: boolean;
     };
     /**
      * @description Which browser extension backs this user Chrome connection.
@@ -3756,7 +3805,12 @@ export interface components {
         | "local_gateway_restore"
         | "local_media_status"
         | "local_media_models"
-        | "local_media_manage";
+        | "local_media_manage"
+        | "local_benchmark_start"
+        | "local_benchmark_status"
+        | "local_benchmark_cancel"
+        | "local_models_hub_search"
+        | "local_perf_rollup";
       payload?: {
         [key: string]: unknown;
       };

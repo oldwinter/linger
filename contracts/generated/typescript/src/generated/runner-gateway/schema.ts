@@ -3263,6 +3263,120 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    SystemTelemetryHistorySample: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "timestamp_ms",
+        "decode_tok_s",
+        "prefill_tok_s",
+        "memory_used_pct",
+        "active_slots",
+      ],
+      properties: {
+        timestamp_ms: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        decode_tok_s: {
+          type: "number",
+          minimum: 0,
+        },
+        prefill_tok_s: {
+          type: "number",
+          minimum: 0,
+        },
+        ttft_ms: {
+          type: "number",
+          minimum: 0,
+        },
+        memory_used_pct: {
+          type: "number",
+          minimum: 0,
+          maximum: 100,
+        },
+        swap_used_bytes: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        gpu_util_pct: {
+          type: "number",
+          minimum: 0,
+          maximum: 100,
+        },
+        system_power_w: {
+          type: "number",
+          minimum: 0,
+        },
+        gpu_temp_c: {
+          type: "number",
+        },
+        active_slots: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+      },
+    },
+    SystemTelemetryEventKind: {
+      type: "string",
+      enum: [
+        "soft_yield",
+        "exclusive_lease",
+        "oom_stepdown",
+        "forced_overcommit",
+        "thermal_throttle",
+        "omlx_stall",
+        "device_fallback",
+        "airlock_hot_skip",
+      ],
+    },
+    SystemTelemetryEventSeverity: {
+      type: "string",
+      enum: ["info", "warn", "error"],
+    },
+    SystemTelemetryEvent: {
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "id",
+        "timestamp_ms",
+        "kind",
+        "severity",
+        "subsystem",
+        "summary",
+      ],
+      properties: {
+        id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+        },
+        timestamp_ms: {
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        kind: {
+          $ref: "#/$defs/SystemTelemetryEventKind",
+        },
+        severity: {
+          $ref: "#/$defs/SystemTelemetryEventSeverity",
+        },
+        model_id: {
+          type: "string",
+          maxLength: 160,
+        },
+        subsystem: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
+        summary: {
+          type: "string",
+          minLength: 1,
+          maxLength: 320,
+        },
+        detail: {
+          type: "object",
+          additionalProperties: true,
+        },
+      },
+    },
     SystemTelemetrySnapshot: {
       type: "object",
       additionalProperties: false,
@@ -3279,6 +3393,26 @@ export const runnerGatewayEnvelopeSchema = {
         },
         inference: {
           $ref: "#/$defs/SystemTelemetryInference",
+        },
+        history: {
+          type: "array",
+          maxItems: 150,
+          items: {
+            $ref: "#/$defs/SystemTelemetryHistorySample",
+          },
+        },
+        history_delta: {
+          type: "boolean",
+        },
+        events: {
+          type: "array",
+          maxItems: 64,
+          items: {
+            $ref: "#/$defs/SystemTelemetryEvent",
+          },
+        },
+        events_delta: {
+          type: "boolean",
         },
       },
     },
@@ -3383,6 +3517,11 @@ export const runnerGatewayEnvelopeSchema = {
         "local_gateway_models",
         "local_gateway_takeover",
         "local_gateway_restore",
+        "local_benchmark_start",
+        "local_benchmark_status",
+        "local_benchmark_cancel",
+        "local_models_hub_search",
+        "local_perf_rollup",
       ],
     },
     CapabilityLocalAiControl: {

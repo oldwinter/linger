@@ -1488,12 +1488,58 @@ func (SystemTelemetryInference) RequiredFields() []string {
 	return []string{"prefill_tok_s", "decode_tok_s", "active_requests_count", "queued_requests_count", "active_slots", "total_slots", "kv_cache_tokens_used", "kv_cache_tokens_capacity", "total_tokens_session", "loaded_models", "slots", "requests", "bottleneck"}
 }
 
+// SystemTelemetryHistorySample mirrors the SystemTelemetryHistorySample schema shape.
+type SystemTelemetryHistorySample struct {
+	TimestampMs   uint64   `json:"timestamp_ms"`
+	DecodeTokS    float64  `json:"decode_tok_s"`
+	PrefillTokS   float64  `json:"prefill_tok_s"`
+	TtftMs        *float64 `json:"ttft_ms,omitempty"`
+	MemoryUsedPct float64  `json:"memory_used_pct"`
+	SwapUsedBytes *uint64  `json:"swap_used_bytes,omitempty"`
+	GpuUtilPct    *float64 `json:"gpu_util_pct,omitempty"`
+	SystemPowerW  *float64 `json:"system_power_w,omitempty"`
+	GpuTempC      *float64 `json:"gpu_temp_c,omitempty"`
+	ActiveSlots   uint64   `json:"active_slots"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SystemTelemetryHistorySample.
+func (SystemTelemetryHistorySample) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SystemTelemetryHistorySample must carry.
+func (SystemTelemetryHistorySample) RequiredFields() []string {
+	return []string{"timestamp_ms", "decode_tok_s", "prefill_tok_s", "memory_used_pct", "active_slots"}
+}
+
+// SystemTelemetryEvent mirrors the SystemTelemetryEvent schema shape.
+type SystemTelemetryEvent struct {
+	ID          string          `json:"id"`
+	TimestampMs uint64          `json:"timestamp_ms"`
+	Kind        string          `json:"kind"`
+	Severity    string          `json:"severity"`
+	ModelID     string          `json:"model_id,omitempty"`
+	Subsystem   string          `json:"subsystem"`
+	Summary     string          `json:"summary"`
+	Detail      json.RawMessage `json:"detail,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a SystemTelemetryEvent.
+func (SystemTelemetryEvent) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a SystemTelemetryEvent must carry.
+func (SystemTelemetryEvent) RequiredFields() []string {
+	return []string{"id", "timestamp_ms", "kind", "severity", "subsystem", "summary"}
+}
+
 // SystemTelemetrySnapshot mirrors the SystemTelemetrySnapshot schema shape.
 type SystemTelemetrySnapshot struct {
-	ObservedAt       string                   `json:"observed_at"`
-	SampleIntervalMs *uint64                  `json:"sample_interval_ms,omitempty"`
-	Hardware         SystemTelemetryHardware  `json:"hardware"`
-	Inference        SystemTelemetryInference `json:"inference"`
+	ObservedAt       string                         `json:"observed_at"`
+	SampleIntervalMs *uint64                        `json:"sample_interval_ms,omitempty"`
+	Hardware         SystemTelemetryHardware        `json:"hardware"`
+	Inference        SystemTelemetryInference       `json:"inference"`
+	History          []SystemTelemetryHistorySample `json:"history,omitempty"`
+	HistoryDelta     *bool                          `json:"history_delta,omitempty"`
+	Events           []SystemTelemetryEvent         `json:"events,omitempty"`
+	EventsDelta      *bool                          `json:"events_delta,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a SystemTelemetrySnapshot.

@@ -380,7 +380,12 @@ export type LocalAiControlAction =
   | "local_gateway_status"
   | "local_gateway_models"
   | "local_gateway_takeover"
-  | "local_gateway_restore";
+  | "local_gateway_restore"
+  | "local_benchmark_start"
+  | "local_benchmark_status"
+  | "local_benchmark_cancel"
+  | "local_models_hub_search"
+  | "local_perf_rollup";
 /**
  * Runs a Computer-Owner-authorized read-only Antigravity status inspection on the host Computer without transmitting raw OAuth credentials.
  */
@@ -1529,6 +1534,16 @@ export type CapabilitySystemTelemetrySucceeded = LocalSkillCommandIdentity & {
   outcome: "succeeded";
   telemetry: SystemTelemetrySnapshot;
 };
+export type SystemTelemetryEventKind =
+  | "soft_yield"
+  | "exclusive_lease"
+  | "oom_stepdown"
+  | "forced_overcommit"
+  | "thermal_throttle"
+  | "omlx_stall"
+  | "device_fallback"
+  | "airlock_hot_skip";
+export type SystemTelemetryEventSeverity = "info" | "warn" | "error";
 export type CapabilitySystemTelemetryFailed = LocalSkillCommandIdentity & {
   type: "executed";
   kind: "system_telemetry";
@@ -4347,6 +4362,16 @@ export interface SystemTelemetrySnapshot {
   sample_interval_ms?: NonNegativeInteger;
   hardware: SystemTelemetryHardware;
   inference: SystemTelemetryInference;
+  /**
+   * @maxItems 150
+   */
+  history?: SystemTelemetryHistorySample[];
+  history_delta?: boolean;
+  /**
+   * @maxItems 64
+   */
+  events?: SystemTelemetryEvent[];
+  events_delta?: boolean;
 }
 export interface SystemTelemetryHardware {
   architecture: "uma" | "discrete" | "host";
@@ -4571,6 +4596,30 @@ export interface SystemTelemetryBottleneck {
   severity: "healthy" | "info" | "warning" | "critical";
   dominant_factor_pct?: number;
   reason_code: string;
+}
+export interface SystemTelemetryHistorySample {
+  timestamp_ms: NonNegativeInteger;
+  decode_tok_s: number;
+  prefill_tok_s: number;
+  ttft_ms?: number;
+  memory_used_pct: number;
+  swap_used_bytes?: NonNegativeInteger;
+  gpu_util_pct?: number;
+  system_power_w?: number;
+  gpu_temp_c?: number;
+  active_slots: NonNegativeInteger;
+}
+export interface SystemTelemetryEvent {
+  id: string;
+  timestamp_ms: NonNegativeInteger;
+  kind: SystemTelemetryEventKind;
+  severity: SystemTelemetryEventSeverity;
+  model_id?: string;
+  subsystem: string;
+  summary: string;
+  detail?: {
+    [k: string]: unknown;
+  };
 }
 /**
  * Secret-free read-only snapshot of Antigravity accounts (via Orca when running, or native agy CLI single-account state otherwise).
