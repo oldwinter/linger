@@ -1,5 +1,3 @@
-import type { LocalMcpRelayDescriptor } from "@linger/wire-contracts/runner-gateway/types";
-
 /** Zero-I/O byte totals collected while building a Context View snapshot. */
 export interface ContextViewByteSummary {
   readonly memoryBytes: number;
@@ -30,12 +28,17 @@ export interface EstimatedContextSkillSource {
   readonly config?: unknown;
 }
 
+export interface EstimatedContextMcpServerSource {
+  readonly name: string;
+  readonly tool_names: readonly string[];
+}
+
 export interface EstimatedContextBreakdownInput {
   readonly baseInstructions?: string;
   readonly developerInstructions?: string;
   readonly contextViewBytes?: ContextViewByteSummary;
   readonly skills?: readonly EstimatedContextSkillSource[];
-  readonly mcpServers?: readonly LocalMcpRelayDescriptor[];
+  readonly mcpServers?: readonly EstimatedContextMcpServerSource[];
   readonly inputText?: string;
 }
 
@@ -138,5 +141,34 @@ export function computeEstimatedContextBreakdown(
     total_estimated_tokens,
     method: "char_estimate_v1",
     estimated: true,
+  });
+}
+
+/**
+ * Convenience helper for RemoteRuntimeProvider: returns an estimated context
+ * breakdown when either Context View byte totals or mounted skills exist.
+ */
+export function buildRunStartEstimatedContextBreakdown(
+  sessionOptions: {
+    readonly base_instructions?: string;
+    readonly developer_instructions?: string;
+  },
+  resources: {
+    currentContextViewByteSummary?(): ContextViewByteSummary | undefined;
+    mountedSkills?(): readonly EstimatedContextSkillSource[];
+  },
+  mcpServers: readonly EstimatedContextMcpServerSource[] | undefined,
+  inputText: string | undefined,
+): EstimatedContextBreakdown | undefined {
+  const contextViewBytes = resources.currentContextViewByteSummary?.();
+  const skills = resources.mountedSkills?.();
+  if (contextViewBytes === undefined && skills === undefined) return undefined;
+  return computeEstimatedContextBreakdown({
+    baseInstructions: sessionOptions.base_instructions,
+    developerInstructions: sessionOptions.developer_instructions,
+    ...(contextViewBytes ? { contextViewBytes } : {}),
+    ...(skills ? { skills } : {}),
+    ...(mcpServers ? { mcpServers } : {}),
+    ...(inputText ? { inputText } : {}),
   });
 }
