@@ -87,6 +87,6 @@ it("falls back to the Agent's seeded mascot when a custom uploaded image fails t
   expect(tile).toHaveAttribute("data-kind", "figure");
   expect(tile.style.backgroundColor).toBe("rgb(33, 106, 122)");
   expect(tile.querySelector("img")?.getAttribute("src")).toMatch(
-    /^\/agent-avatars\/[a-z_]+\.webp$/u,
+    /^\/agent-avatars\/(?:note|beat|band)_\d{2}\.svg$/u,
   );
 });
