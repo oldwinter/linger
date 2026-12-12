@@ -16,8 +16,18 @@ import {
 } from "../shared/quick-note.js";
 
 // Sandboxed preload for the unified local Quick Panel window only.
+const surface =
+  process.platform === "darwin"
+    ? "vibrant"
+    : process.platform === "win32"
+      ? "translucent"
+      : "solid";
+const shadowInset = process.platform === "win32" ? 16 : 0;
+
 const api: LingerQuickNoteApi = {
   platform: process.platform as LingerQuickNoteApi["platform"],
+  surface,
+  shadowInset,
   submit: (text) =>
     ipcRenderer.invoke(QUICK_NOTE_IPC.submit, text) as Promise<QuickNoteResult>,
   cancel: () => ipcRenderer.send(QUICK_NOTE_IPC.cancel),

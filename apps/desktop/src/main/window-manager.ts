@@ -16,7 +16,7 @@ import {
   type WebContents,
 } from "electron";
 
-import geistWoff2 from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2";
+import { shellGeistFontResponse } from "./shell-font.js";
 
 import iconPng from "../../resources/icon.png";
 import { localizePage } from "../i18n/page.js";
@@ -1921,10 +1921,7 @@ export class WindowManagerModule implements Module {
       return new Response(Buffer.from(iconPng), {
         headers: { "content-type": "image/png" },
       });
-    if (url.pathname === "/geist.woff2")
-      return new Response(Buffer.from(geistWoff2), {
-        headers: { "content-type": "font/woff2" },
-      });
+    if (url.pathname === "/geist.woff2") return shellGeistFontResponse();
     const isOfflineAction =
       url.pathname === "/logs" ||
       url.pathname === "/diagnostics" ||

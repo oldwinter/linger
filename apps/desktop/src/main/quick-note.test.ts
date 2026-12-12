@@ -30,6 +30,9 @@ const fake = vi.hoisted(() => {
   const theme = Object.assign(new EventEmitter(), {
     shouldUseDarkColors: false,
   });
+  let cursorPoint = { x: 400, y: 300 };
+  let primaryWorkArea = { x: 0, y: 0, width: 1440, height: 900 };
+  let cursorWorkArea = { x: 0, y: 0, width: 1440, height: 900 };
   const windows: FakeWindow[] = [];
 
   class FakeWindow {
@@ -41,17 +44,46 @@ const fake = vi.hoisted(() => {
       send: vi.fn(),
     };
     readonly events = new Map<string, () => void>();
+    visible = true;
+    bounds: { x: number; y: number; width: number; height: number };
     loadURL = vi.fn(async () => {});
-    show = vi.fn();
+    show = vi.fn(() => {
+      this.visible = true;
+    });
+    hide = vi.fn(() => {
+      this.visible = false;
+    });
     focus = vi.fn();
-    close = vi.fn(() => this.events.get("closed")?.());
+    close = vi.fn(() => {
+      this.visible = false;
+      this.events.get("closed")?.();
+    });
     destroy = vi.fn();
     isDestroyed = vi.fn(() => false);
+    isVisible = vi.fn(() => this.visible);
     setBackgroundColor = vi.fn();
     setTitle = vi.fn();
+    setBounds = vi.fn(
+      (next: { x: number; y: number; width: number; height: number }) => {
+        this.bounds = { ...next };
+      },
+    );
+    getBounds = vi.fn(() => ({ ...this.bounds }));
+    setContentSize = vi.fn((width: number, height: number) => {
+      this.bounds = { ...this.bounds, width, height };
+    });
+    setVisibleOnAllWorkspaces = vi.fn();
+    setAlwaysOnTop = vi.fn();
+    setMenuBarVisibility = vi.fn();
 
     constructor(options: Record<string, unknown>) {
       this.options = options;
+      this.bounds = {
+        x: typeof options.x === "number" ? options.x : 0,
+        y: typeof options.y === "number" ? options.y : 0,
+        width: typeof options.width === "number" ? options.width : 640,
+        height: typeof options.height === "number" ? options.height : 368,
+      };
       windows.push(this);
     }
 
@@ -72,6 +104,28 @@ const fake = vi.hoisted(() => {
     windows,
     FakeWindow,
     getProtocolHandler: () => protocolHandler,
+    getCursorPoint: () => cursorPoint,
+    setCursorPoint: (pt: { x: number; y: number }) => {
+      cursorPoint = pt;
+    },
+    getPrimaryWorkArea: () => primaryWorkArea,
+    setPrimaryWorkArea: (area: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }) => {
+      primaryWorkArea = area;
+    },
+    getCursorWorkArea: () => cursorWorkArea,
+    setCursorWorkArea: (area: {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }) => {
+      cursorWorkArea = area;
+    },
   };
 });
 
@@ -96,8 +150,18 @@ vi.mock("electron", () => ({
     },
   },
   nativeTheme: fake.theme,
+  screen: {
+    getCursorScreenPoint: () => fake.getCursorPoint(),
+    getDisplayNearestPoint: () => ({ workArea: fake.getCursorWorkArea() }),
+    getPrimaryDisplay: () => ({ workArea: fake.getPrimaryWorkArea() }),
+    getDisplayMatching: () => ({ workArea: fake.getCursorWorkArea() }),
+  },
   session: { fromPartition: () => fake.pages },
 }));
+vi.mock(
+  "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2",
+  () => ({ default: new Uint8Array([0x77, 0x4f, 0x46, 0x32]) }),
+);
 vi.mock("../shell/quick-note.html", () => ({
   default: '<html lang="en"><script>/* quick-note */</script></html>',
 }));
@@ -109,8 +173,17 @@ import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
 const { EventBus } = await import("./modules.js");
 const { LanguageModule } = await import("./language.js");
-const { AUTO_CLOSE_MS, QUICK_NOTE_URL, QuickNoteModule } =
-  await import("./quick-note.js");
+const {
+  AUTO_CLOSE_MS,
+  BLUR_DISMISS_GRACE_MS,
+  QUICK_NOTE_URL,
+  QUICK_PANEL_SHADOW_INSET,
+  QUICK_PANEL_WIDTH,
+  QuickNoteModule,
+  quickPanelPosition,
+  quickPanelResizedBounds,
+  quickPanelWindowOptions,
+} = await import("./quick-note.js");
 const { stubModule, testHost } = await import("./test-support.js");
 
 const SERVER = "http://localhost:3000";
@@ -134,6 +207,8 @@ const fixture = async (
     cookie?: string | undefined;
     tenantId?: string | undefined;
     systemLanguages?: string[];
+    platform?: NodeJS.Platform;
+    now?: () => number;
   } = {},
 ) => {
   const sessionCookie = vi.fn(async () =>
@@ -145,6 +220,8 @@ const fixture = async (
   const module = new QuickNoteModule({
     preload: "/preload/quick-note.cjs",
     sessionCookie,
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.now ? { now: options.now } : {}),
   });
   const bus = new EventBus();
   const host = testHost(
@@ -191,6 +268,9 @@ beforeEach(() => {
   fake.windows.length = 0;
   fake.theme.shouldUseDarkColors = false;
   fake.theme.removeAllListeners("updated");
+  fake.setCursorPoint({ x: 400, y: 300 });
+  fake.setPrimaryWorkArea({ x: 0, y: 0, width: 1440, height: 900 });
+  fake.setCursorWorkArea({ x: 0, y: 0, width: 1440, height: 900 });
 });
 
 afterEach(() => {
@@ -309,14 +389,17 @@ describe("QuickNoteModule", () => {
     await f.host.stop("quit");
   });
 
-  it("localizes the page, window title, and errors in zh-CN and follows OS dark mode", async () => {
+  it("localizes the page, window title, and errors in zh-CN and follows OS dark mode on opaque fallback", async () => {
     fake.theme.shouldUseDarkColors = true;
     const f = await fixture({
       cookie: undefined,
       systemLanguages: ["zh-CN"],
+      platform: "linux",
     });
 
     expect(f.window.options.title).toBe(zhCN.quickNote.pageTitle);
+    expect(f.window.options.frame).toBe(false);
+    expect(f.window.options.transparent).toBe(false);
     expect(f.window.options.backgroundColor).toBe("#161614");
     expect(await f.invoke("A new idea")).toEqual({
       ok: false,
@@ -329,9 +412,97 @@ describe("QuickNoteModule", () => {
     expect(served).toContain('<html lang="zh-CN"');
     expect(served).toContain(zhCN.quickNote.label);
 
+    // Serves bundled Geist variable font and 404s unknown paths cleanly.
+    const fontRes = fake.getProtocolHandler()!(
+      new Request(`${QUICK_NOTE_URL}geist.woff2`),
+    );
+    expect(fontRes.status).toBe(200);
+    expect(fontRes.headers.get("content-type")).toBe("font/woff2");
+    expect(
+      fake.getProtocolHandler()!(new Request(`${QUICK_NOTE_URL}missing`))
+        .status,
+    ).toBe(404);
+
     fake.theme.shouldUseDarkColors = false;
     fake.theme.emit("updated");
     expect(f.window.setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    await f.host.stop("quit");
+  });
+
+  it("configures Raycast-style frameless window options per platform, positions on cursor display, and hides on blur after grace window", async () => {
+    const darwinOpts = quickPanelWindowOptions(
+      "darwin",
+      368,
+      "Quick Ask",
+      "#161614",
+    );
+    expect(darwinOpts).toMatchObject({
+      width: QUICK_PANEL_WIDTH,
+      frame: false,
+      transparent: true,
+      backgroundColor: "#00000000",
+      vibrancy: "under-window",
+      visualEffectState: "active",
+      roundedCorners: true,
+      hasShadow: true,
+      skipTaskbar: true,
+    });
+
+    const winOpts = quickPanelWindowOptions(
+      "win32",
+      368,
+      "Quick Ask",
+      "#161614",
+    );
+    expect(winOpts).toMatchObject({
+      width: QUICK_PANEL_WIDTH + QUICK_PANEL_SHADOW_INSET * 2,
+      frame: false,
+      transparent: true,
+      backgroundColor: "#00000000",
+      hasShadow: false,
+      roundedCorners: false,
+      thickFrame: false,
+    });
+
+    const pos = quickPanelPosition(
+      { width: 640, height: 368 },
+      { x: 1920, y: 0, width: 2560, height: 1440 },
+    );
+    expect(pos).toEqual({ x: 1920 + 960, y: 176 });
+
+    const resized = quickPanelResizedBounds(
+      { x: 400, y: 160, width: 640, height: 300 },
+      540,
+      { x: 0, y: 0, width: 1440, height: 680 },
+    );
+    expect(resized).toEqual({ x: 400, y: 140, width: 640, height: 540 });
+
+    let clock = 1_000;
+    fake.setCursorWorkArea({ x: 100, y: 50, width: 1440, height: 900 });
+    const f = await fixture({ platform: "darwin", now: () => clock });
+    f.window.events.get("ready-to-show")?.();
+    expect(f.window.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: true,
+    });
+    expect(f.window.setAlwaysOnTop).toHaveBeenCalledWith(true, "floating");
+
+    // Immediate blur within grace window does NOT hide the window.
+    clock += BLUR_DISMISS_GRACE_MS - 20;
+    f.window.events.get("blur")?.();
+    expect(f.window.hide).not.toHaveBeenCalled();
+
+    // Blur after grace window hides cleanly, and next show() repositions onto new monitor.
+    clock += 40;
+    f.window.events.get("blur")?.();
+    expect(f.window.hide).toHaveBeenCalledOnce();
+
+    fake.setCursorWorkArea({ x: 1600, y: 0, width: 1920, height: 1080 });
+    f.module.show("ask");
+    expect(f.window.setBounds).toHaveBeenCalledWith(
+      expect.objectContaining({ x: 1600 + 640 }),
+    );
+    expect(f.window.show).toHaveBeenCalledTimes(2);
     await f.host.stop("quit");
   });
 

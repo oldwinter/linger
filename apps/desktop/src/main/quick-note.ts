@@ -1,6 +1,7 @@
 import {
   BrowserWindow,
   ipcMain,
+  screen,
   session,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
@@ -34,8 +35,42 @@ import quickNoteHtml from "../shell/quick-note.html";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
 import type { LanguageModule } from "./language.js";
 import type { Module, ModuleContext } from "./modules.js";
+import {
+  BLUR_DISMISS_GRACE_MS,
+  clampQuickPanelContentHeight,
+  FALLBACK_QUICK_PANEL_WORK_AREA,
+  QUICK_PANEL_DEFAULT_HEIGHT,
+  QUICK_PANEL_MAX_HEIGHT,
+  QUICK_PANEL_MIN_HEIGHT,
+  QUICK_PANEL_SHADOW_INSET,
+  QUICK_PANEL_WIDTH,
+  quickPanelPosition,
+  quickPanelResizedBounds,
+  quickPanelShadowInset,
+  quickPanelUsesTransparency,
+  quickPanelWindowOptions,
+  type QuickPanelSize,
+  type QuickPanelWorkArea,
+} from "./quick-panel-window.js";
+import { shellGeistFontResponse } from "./shell-font.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 import type { WindowManagerModule } from "./window-manager.js";
+
+export {
+  BLUR_DISMISS_GRACE_MS,
+  QUICK_PANEL_DEFAULT_HEIGHT,
+  QUICK_PANEL_MAX_HEIGHT,
+  QUICK_PANEL_MIN_HEIGHT,
+  QUICK_PANEL_SHADOW_INSET,
+  QUICK_PANEL_WIDTH,
+  quickPanelPosition,
+  quickPanelResizedBounds,
+  quickPanelShadowInset,
+  quickPanelUsesTransparency,
+  quickPanelWindowOptions,
+  type QuickPanelSize,
+  type QuickPanelWorkArea,
+};
 
 type Schemas = components["schemas"];
 type AnotherMe = Schemas["AnotherMe"];
@@ -63,10 +98,6 @@ export const AUTO_CLOSE_MS = 1_600;
 const MAXIMUM_NOTE_LENGTH = 20_000;
 const MAXIMUM_PROMPT_LENGTH = 50_000;
 const MAX_CONFLICT_RETRIES = 3;
-const QUICK_PANEL_WIDTH = 580;
-const QUICK_PANEL_MIN_HEIGHT = 264;
-const QUICK_PANEL_DEFAULT_HEIGHT = 296;
-const QUICK_PANEL_MAX_HEIGHT = 560;
 const ASK_POLL_INTERVAL_MS = 900;
 const MAX_RECENT_QUICK_ASKS = 5;
 const DEFAULT_ANOTHER_ME_NAME = "Another Me";
@@ -103,6 +134,8 @@ export interface QuickNoteOptions {
   // Optional override for opening a Room path in the main Desktop window.
   readonly openInMainWindow?: (roomId: string) => void;
   readonly fetcher?: typeof fetch;
+  readonly platform?: NodeJS.Platform;
+  readonly now?: () => number;
 }
 
 interface AuthSession {
@@ -134,10 +167,13 @@ export class QuickNoteModule implements Module {
   readonly dependsOn = ["Config", "Language"];
   readonly #options: QuickNoteOptions;
   readonly #fetch: typeof fetch;
+  readonly #platform: NodeJS.Platform;
+  readonly #now: () => number;
   #ctx: ModuleContext | undefined;
   #window: BrowserWindow | undefined;
   #mode: QuickPanelMode = "note";
   #stopping = false;
+  #lastShownAt = 0;
   #closeTimer: NodeJS.Timeout | undefined;
   #autoClosePending = false;
   #autoClosePaused = false;
@@ -152,6 +188,8 @@ export class QuickNoteModule implements Module {
   constructor(options: QuickNoteOptions) {
     this.#options = options;
     this.#fetch = options.fetcher ?? ((...args) => fetch(...args));
+    this.#platform = options.platform ?? process.platform;
+    this.#now = options.now ?? (() => Date.now());
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -196,11 +234,31 @@ export class QuickNoteModule implements Module {
     const resize = (event: IpcMainEvent, height: unknown): void => {
       if (!fromCapture(event) || typeof height !== "number") return;
       if (!Number.isFinite(height)) return;
-      const clamped = Math.min(
-        QUICK_PANEL_MAX_HEIGHT,
-        Math.max(QUICK_PANEL_MIN_HEIGHT, Math.round(height)),
+      const win = this.#window;
+      if (!win || win.isDestroyed()) return;
+      const inset = quickPanelShadowInset(this.#platform);
+      if (
+        typeof win.getBounds === "function" &&
+        typeof win.setBounds === "function"
+      ) {
+        const current = win.getBounds();
+        const workArea = this.#workAreaForBounds(current);
+        const next = quickPanelResizedBounds(current, height, workArea, inset);
+        if (
+          next.x !== current.x ||
+          next.y !== current.y ||
+          next.width !== current.width ||
+          next.height !== current.height
+        ) {
+          win.setBounds(next);
+        }
+        return;
+      }
+      const pad = inset * 2;
+      win.setContentSize?.(
+        QUICK_PANEL_WIDTH + pad,
+        clampQuickPanelContentHeight(height) + pad,
       );
-      this.#window?.setContentSize?.(QUICK_PANEL_WIDTH, clamped);
     };
 
     ipcMain.handle(
@@ -287,8 +345,13 @@ export class QuickNoteModule implements Module {
       () => ipcMain.removeListener(QUICK_NOTE_IPC.resize, resize),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {
-        if (this.#window && !this.#window.isDestroyed())
+        if (
+          this.#window &&
+          !this.#window.isDestroyed() &&
+          !quickPanelUsesTransparency(this.#platform)
+        ) {
           this.#window.setBackgroundColor(colors.content);
+        }
       }),
       ctx.bus.on("language.changed", () => {
         if (this.#window && !this.#window.isDestroyed()) {
@@ -331,23 +394,39 @@ export class QuickNoteModule implements Module {
     this.#mode = mode;
     this.#resetAutoClose();
     if (this.#window && !this.#window.isDestroyed()) {
+      const wasHidden =
+        typeof this.#window.isVisible === "function" &&
+        !this.#window.isVisible();
+      if (wasHidden) {
+        this.#repositionToCursorDisplay(this.#window);
+      }
+      this.#lastShownAt = this.#now();
       this.#window.setTitle(this.#titleForMode(mode));
       this.#window.webContents.send(QUICK_NOTE_IPC.modeChanged, mode);
       this.#window.show();
       this.#window.focus();
       return;
     }
+    const baseOptions = quickPanelWindowOptions(
+      this.#platform,
+      QUICK_PANEL_DEFAULT_HEIGHT,
+      this.#titleForMode(mode),
+      currentShellColors().content,
+    );
+    const inset = quickPanelShadowInset(this.#platform);
+    const workArea = this.#cursorWorkArea();
+    const pos = quickPanelPosition(
+      {
+        width: baseOptions.width ?? QUICK_PANEL_WIDTH,
+        height: baseOptions.height ?? QUICK_PANEL_DEFAULT_HEIGHT,
+      },
+      workArea,
+      inset,
+    );
     const window = new BrowserWindow({
-      width: QUICK_PANEL_WIDTH,
-      height: QUICK_PANEL_DEFAULT_HEIGHT,
-      resizable: false,
-      maximizable: false,
-      fullscreenable: false,
-      alwaysOnTop: true,
-      show: false,
-      title: this.#titleForMode(mode),
-      backgroundColor: currentShellColors().content,
-      ...(process.platform === "darwin" ? {} : { autoHideMenuBar: true }),
+      ...baseOptions,
+      x: pos.x,
+      y: pos.y,
       webPreferences: {
         preload: this.#options.preload,
         session: this.#session(),
@@ -357,6 +436,16 @@ export class QuickNoteModule implements Module {
         spellcheck: true,
       },
     });
+    if (this.#platform === "darwin") {
+      window.setVisibleOnAllWorkspaces?.(true, {
+        visibleOnFullScreen: true,
+        skipTransformProcessType: true,
+      });
+      window.setAlwaysOnTop?.(true, "floating");
+    } else {
+      window.setMenuBarVisibility?.(false);
+      window.setAlwaysOnTop?.(true, "pop-up-menu");
+    }
     const contents = window.webContents;
     contents.on("will-navigate", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -367,8 +456,13 @@ export class QuickNoteModule implements Module {
       }
     });
     window.once("ready-to-show", () => {
+      if (this.#stopping || window.isDestroyed()) return;
+      this.#lastShownAt = this.#now();
       window.show();
       window.focus();
+    });
+    window.on("blur", () => {
+      this.#handleBlur(window);
     });
     window.on("closed", () => {
       if (this.#window === window) this.#window = undefined;
@@ -377,6 +471,62 @@ export class QuickNoteModule implements Module {
     });
     this.#window = window;
     void window.loadURL(QUICK_NOTE_URL).catch(() => undefined);
+  }
+
+  #cursorWorkArea(): QuickPanelWorkArea {
+    try {
+      const point = screen?.getCursorScreenPoint?.();
+      const display =
+        (point ? screen?.getDisplayNearestPoint?.(point) : undefined) ??
+        screen?.getPrimaryDisplay?.();
+      return display?.workArea ?? FALLBACK_QUICK_PANEL_WORK_AREA;
+    } catch {
+      return FALLBACK_QUICK_PANEL_WORK_AREA;
+    }
+  }
+
+  #workAreaForBounds(bounds: QuickPanelWorkArea): QuickPanelWorkArea {
+    try {
+      const display =
+        screen?.getDisplayMatching?.(bounds) ?? screen?.getPrimaryDisplay?.();
+      return display?.workArea ?? FALLBACK_QUICK_PANEL_WORK_AREA;
+    } catch {
+      return FALLBACK_QUICK_PANEL_WORK_AREA;
+    }
+  }
+
+  #repositionToCursorDisplay(win: BrowserWindow): void {
+    if (
+      typeof win.getBounds !== "function" ||
+      typeof win.setBounds !== "function"
+    ) {
+      return;
+    }
+    const current = win.getBounds();
+    const workArea = this.#cursorWorkArea();
+    const pos = quickPanelPosition(
+      { width: current.width, height: current.height },
+      workArea,
+      quickPanelShadowInset(this.#platform),
+    );
+    win.setBounds({
+      x: pos.x,
+      y: pos.y,
+      width: current.width,
+      height: current.height,
+    });
+  }
+
+  #handleBlur(win: BrowserWindow): void {
+    if (this.#stopping || this.#window !== win || win.isDestroyed()) return;
+    if (this.#now() - this.#lastShownAt < BLUR_DISMISS_GRACE_MS) return;
+    this.#stopAskPolling();
+    this.#resetAutoClose();
+    if (typeof win.hide === "function") {
+      win.hide();
+    } else {
+      win.close();
+    }
   }
 
   #titleForMode(mode: QuickPanelMode): string {
@@ -1159,8 +1309,12 @@ export class QuickNoteModule implements Module {
   }
 
   #serve(request: Request): Response {
-    if (new URL(request.url).host !== "quick-note")
+    const url = new URL(request.url);
+    if (url.host !== "quick-note") return new Response(null, { status: 404 });
+    if (url.pathname === "/geist.woff2") return shellGeistFontResponse();
+    if (url.pathname !== "/" && url.pathname !== "") {
       return new Response(null, { status: 404 });
+    }
     const page = localizePage(
       quickNoteHtml,
       messagesHtml,
