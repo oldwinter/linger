@@ -98,6 +98,19 @@ export type TeamHubAgentMemoryHistoryResponse =
 export type TeamHubAgentMemoryUndoResponse =
   components["schemas"]["AgentMemoryUndoResponse"];
 export type TeamHubSkillManifest = components["schemas"]["SkillManifest"];
+export type TeamHubSkillManifestContent =
+  components["schemas"]["SkillManifestContent"];
+export type TeamHubSkillManifestFileEntry =
+  components["schemas"]["SkillManifestFileEntry"];
+export type TeamHubAgentSkillBinding =
+  components["schemas"]["AgentSkillBinding"];
+export type TeamHubAgentSkillBindingList =
+  components["schemas"]["AgentSkillBindingList"];
+export type TeamHubAgentSkillBindingPutRequest =
+  components["schemas"]["AgentSkillBindingPutRequest"];
+export type TeamHubLocalSkillScan = components["schemas"]["LocalSkillScan"];
+export type TeamHubLocalSkillCandidate =
+  components["schemas"]["LocalSkillCandidate"];
 export type TeamHubDocument = components["schemas"]["Document"];
 export type TeamHubDocumentContentRole =
   components["schemas"]["DocumentContentRoleV2"];

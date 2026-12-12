@@ -1741,7 +1741,16 @@ export const runnerGatewayEnvelopeSchema = {
               $ref: "#/$defs/Id",
             },
             runtime_type: {
-              enum: ["codex", "claude", "pi"],
+              enum: [
+                "codex",
+                "claude",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes",
+              ],
             },
             kind: {
               const: "skills_scan",
@@ -1775,7 +1784,16 @@ export const runnerGatewayEnvelopeSchema = {
               $ref: "#/$defs/Id",
             },
             runtime_type: {
-              enum: ["codex", "claude", "pi"],
+              enum: [
+                "codex",
+                "claude",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes",
+              ],
             },
             items: {
               type: "array",

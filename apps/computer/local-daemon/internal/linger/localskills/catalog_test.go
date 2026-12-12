@@ -165,3 +165,39 @@ func TestCatalogReportsClaudeSkillsAsInherited(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogScansAntigravityAndPiSkillTrees(t *testing.T) {
+	home := t.TempDir()
+	writeSkillFile(t, filepath.Join(home, ".gemini", "config", "skills", "architect", "SKILL.md"),
+		"---\nname: architect\ndescription: Sketch types before code\npaths:\n  - \"**/*.ts\"\n---\n# Architect\n", 0o600)
+	writeSkillFile(t, filepath.Join(home, ".agents", "skills", "shared-review", "SKILL.md"),
+		"---\nname: shared-review\ndescription: Review diffs carefully\n---\n", 0o600)
+	writeSkillFile(t, filepath.Join(home, ".pi", "agent", "skills", "pi-tool", "SKILL.md"),
+		"---\nname: pi-tool\ndescription: Pi workflow helper\n---\n", 0o600)
+	now := time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC)
+	catalog := openTestCatalog(t, home, now)
+
+	agyScan := testCommand(now)
+	agyScan.RuntimeType = "antigravity"
+	agyOutcome := handleOutcome[scannedOutcome](t, catalog, agyScan)
+	if len(agyOutcome.Items) != 2 {
+		t.Fatalf("expected 2 antigravity skills, got %+v", agyOutcome.Items)
+	}
+	byName := map[string]Candidate{}
+	for _, item := range agyOutcome.Items {
+		byName[item.Name] = item
+	}
+	if byName["architect"].NativeSource != "antigravity" || byName["architect"].Description != "Sketch types before code" {
+		t.Fatalf("unexpected architect candidate: %+v", byName["architect"])
+	}
+	if byName["shared-review"].NativeSource != "user" || byName["shared-review"].Importability != "ready" {
+		t.Fatalf("unexpected shared-review candidate: %+v", byName["shared-review"])
+	}
+
+	piScan := testCommand(now)
+	piScan.RuntimeType = "pi"
+	piOutcome := handleOutcome[scannedOutcome](t, catalog, piScan)
+	if len(piOutcome.Items) != 2 {
+		t.Fatalf("expected 2 pi skills, got %+v", piOutcome.Items)
+	}
+}

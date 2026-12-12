@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -53,13 +54,15 @@ type InspectedSkill struct {
 }
 
 // Native Skill roots follow the installed tools' public directory conventions.
-func skillRoots(home, runtimeType string) []string {
-	namespaces := map[string][]string{"codex": {".agents", ".codex"}, "claude": {".claude"}}
-	var roots []string
-	for _, namespace := range namespaces[runtimeType] {
-		roots = append(roots, filepath.Join(home, namespace, "skills"))
+func skillRoots(home, runtimeType, piAgentDir string) []string {
+	switch runtimeType {
+	case "codex":
+		return []string{filepath.Join(home, ".agents", "skills"), filepath.Join(home, ".codex", "skills")}
+	case "claude":
+		return []string{filepath.Join(home, ".claude", "skills")}
+	default:
+		return workspace.HarnessSkillRoots(runtimeType, home, piAgentDir)
 	}
-	return roots
 }
 
 func immediateDirectories(root string) ([]string, error) {

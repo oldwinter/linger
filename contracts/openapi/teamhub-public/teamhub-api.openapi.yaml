@@ -4251,6 +4251,34 @@ paths:
                 $ref: '../components/skills.yaml#/components/schemas/SkillManifestPage'
         '401':
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+  /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: skillId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/SkillIdentifier'
+      - name: manifestVersion
+        in: path
+        required: true
+        schema:
+          $ref: '../components/common.yaml#/components/schemas/ManifestVersion'
+    get:
+      tags: [Skills]
+      operationId: getSkillManifestContent
+      summary: Read the verified SKILL.md text and file index of one Skill Manifest version.
+      responses:
+        '200':
+          description: Verified SKILL.md content and immutable package file metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/skills.yaml#/components/schemas/SkillManifestContent'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
   /v0/tenants/{tenantId}/work-items:
     parameters:
       - $ref: '#/components/parameters/TenantId'

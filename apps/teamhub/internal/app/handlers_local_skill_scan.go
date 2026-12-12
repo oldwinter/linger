@@ -71,7 +71,12 @@ func localSkillScanModel(scan roomagent.LocalSkillScan) httpapi.LocalSkillScan {
 }
 
 func validLocalSkillRuntime(runtimeType string) bool {
-	return runtimeType == "codex" || runtimeType == "claude"
+	switch runtimeType {
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) writeLocalSkillGatewayError(c *gin.Context, action string, err error) {

@@ -112,3 +112,32 @@ LEFT JOIN skill_manifests manifest
  AND manifest.skill_id=skill.skill_id
 WHERE sqlc.arg(agent_type)::text=ANY(skill.default_agent_types)
 ORDER BY skill.skill_id COLLATE "C";
+
+-- name: GetReadableSkillManifest :one
+-- Reads one sealed Skill Manifest version the caller may inspect in this Tenant,
+-- including platform default Skills so Humans can review built-in SKILL.md files.
+SELECT skill.skill_id,
+       manifest.manifest_version,
+       skill.name,
+       manifest.description,
+       manifest.config_schema,
+       manifest.content_hash,
+       manifest.file_count,
+       manifest.size_bytes,
+       manifest.files,
+       (cardinality(skill.default_agent_types)>0)::boolean AS is_default,
+       CASE WHEN manifest.state='active' THEN 'active' ELSE 'disabled' END AS availability,
+       skill.access_scope
+FROM skills skill
+JOIN skill_manifests manifest
+  ON manifest.skill_id=skill.skill_id
+ AND manifest.manifest_version=sqlc.arg(manifest_version)::text
+ AND manifest.package_state='sealed'
+ AND manifest.state IN ('active','disabled')
+WHERE skill.skill_id=sqlc.arg(skill_id)::text
+  AND (
+      (skill.owner_kind='tenant' AND skill.tenant_id=sqlc.arg(tenant_id)::text
+       AND (skill.access_scope='tenant'
+            OR skill.owner_actor_id=sqlc.arg(caller_actor_id)::text))
+      OR (skill.owner_kind='platform' AND skill.tenant_id IS NULL)
+  );

@@ -5,6 +5,7 @@ export type SettingsRouteKey =
   | "general"
   | "my-rules-review"
   | "my-rules"
+  | "skills"
   | "shortcuts"
   | "rule-changes"
   | "computer-can-do"
@@ -41,6 +42,11 @@ export async function loadSettingsRoute(
       return {
         Component: (await import("@/features/settings/my-rules-page"))
           .MyRulesPage,
+      };
+    case "skills":
+      return {
+        Component: (await import("@/features/skills/skills-settings-page"))
+          .SkillsSettingsPage,
       };
     case "shortcuts":
       return {

@@ -2107,7 +2107,15 @@ export interface components {
       request_id: components["schemas"]["Id"];
       scan_id: components["schemas"]["Id"];
       /** @enum {string} */
-      runtime_type: "codex" | "claude";
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
       expires_at: components["schemas"]["Timestamp"];
     };
     LocalSkillCandidate: {
@@ -2132,7 +2140,15 @@ export interface components {
       scan_id: components["schemas"]["Id"];
       computer_id: components["schemas"]["Id"];
       /** @enum {string} */
-      runtime_type: "codex" | "claude";
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };

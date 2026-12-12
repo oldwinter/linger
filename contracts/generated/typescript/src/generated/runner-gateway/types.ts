@@ -127,7 +127,15 @@ export type Sha256 = string;
 export type CapabilitySkillsScan = LocalSkillCommandIdentity & {
   type: "execute";
   scan_id: Id;
-  runtime_type: "codex" | "claude" | "pi";
+  runtime_type:
+    | "codex"
+    | "claude"
+    | "pi"
+    | "antigravity"
+    | "gemini"
+    | "cursor"
+    | "opencode"
+    | "hermes";
   kind: "skills_scan";
 };
 export type Timestamp = string;
@@ -891,7 +899,15 @@ export type DebugInspectionStatus = "available" | "unsupported" | "unavailable";
 export type CapabilitySkillsScanned = LocalSkillCommandIdentity & {
   type: "executed";
   scan_id: Id;
-  runtime_type: "codex" | "claude" | "pi";
+  runtime_type:
+    | "codex"
+    | "claude"
+    | "pi"
+    | "antigravity"
+    | "gemini"
+    | "cursor"
+    | "opencode"
+    | "hermes";
   /**
    * @maxItems 256
    */

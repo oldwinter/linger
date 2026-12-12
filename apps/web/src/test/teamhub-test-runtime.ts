@@ -1340,6 +1340,63 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/tenants/{tenantId}/skill-manifests", () =>
       page(seed.skillManifests),
     )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content",
+      ({ params }) => {
+        const manifest = seed.skillManifests.find(
+          (item) =>
+            item.skill_id === params.skillId &&
+            item.manifest_version === params.manifestVersion,
+        );
+        if (!manifest) return notFound("NOT_FOUND");
+        const skillMd = `---\nname: ${manifest.name}\ndescription: ${JSON.stringify(manifest.description)}\n---\n\n# ${manifest.name}\n`;
+        return {
+          access_scope: manifest.access_scope,
+          availability: manifest.availability,
+          config_schema: manifest.config_schema,
+          description: manifest.description,
+          file_count: manifest.file_count,
+          files: [
+            {
+              media_type: "text/markdown",
+              path: "SKILL.md",
+              sha256: manifest.package_sha256,
+              size_bytes: skillMd.length,
+            },
+          ],
+          is_default: false,
+          manifest_version: manifest.manifest_version,
+          name: manifest.name,
+          package_name: manifest.package_name,
+          package_sha256: manifest.package_sha256,
+          size_bytes: manifest.size_bytes,
+          skill_id: manifest.skill_id,
+          skill_md: skillMd,
+          tenant_id: manifest.tenant_id,
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      ({ body, params }) => {
+        const computer = seed.localComputers.find(
+          (item) => item.computer_id === params.computerId,
+        );
+        if (!computer) return notFound("LOCAL_COMPUTER_NOT_FOUND");
+        const runtimeType =
+          (body as { runtime_type?: string } | undefined)?.runtime_type ??
+          "codex";
+        return {
+          computer_id: computer.computer_id,
+          expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+          items: [],
+          runtime_type: runtimeType as "codex",
+          scan_id: `scan-${computer.computer_id}-${runtimeType}`,
+        };
+      },
+    )
     .on("GET", "/v0/tenants/{tenantId}/local-computers", () => ({
       items: seed.localComputers,
     }))

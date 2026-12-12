@@ -86,7 +86,7 @@ async function setup(
 
 describe("Agent Info", () => {
   afterEach(() => resetLanguageForTest());
-  it("shows Details, Tasks, Routines, Look Around, Connectors, and Memory tabs in a single non-wrapping scrollable strip with WAI-ARIA keyboard navigation", async () => {
+  it("shows Details, Tasks, Routines, Look Around, Connectors, Skills, and Memory tabs in a single non-wrapping scrollable strip with WAI-ARIA keyboard navigation", async () => {
     await setup();
     expect(await screen.findByRole("tab", { name: "Details" })).toBeVisible();
     const tablist = screen.getByRole("tablist", { name: "Agent settings" });
@@ -100,6 +100,7 @@ describe("Agent Info", () => {
       "Routines",
       "Look Around",
       "Connectors",
+      "Skills",
       "Memory",
     ]);
     // Pills stay compact without stretching or clipping labels such as Connectors.
@@ -125,19 +126,20 @@ describe("Agent Info", () => {
     expect(allTabs[1]).toHaveAttribute("tabindex", "0");
     expect(allTabs[0]).toHaveAttribute("tabindex", "-1");
 
+    const lastTab = allTabs.at(-1)!;
     fireEvent.keyDown(allTabs[1]!, { key: "End" });
-    expect(allTabs[5]).toHaveFocus();
-    expect(allTabs[5]).toHaveAttribute("aria-selected", "true");
+    expect(lastTab).toHaveFocus();
+    expect(lastTab).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(allTabs[5]!, { key: "ArrowRight" });
+    fireEvent.keyDown(lastTab, { key: "ArrowRight" });
     expect(allTabs[0]).toHaveFocus();
     expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
 
     fireEvent.keyDown(allTabs[0]!, { key: "ArrowLeft" });
-    expect(allTabs[5]).toHaveFocus();
-    expect(allTabs[5]).toHaveAttribute("aria-selected", "true");
+    expect(lastTab).toHaveFocus();
+    expect(lastTab).toHaveAttribute("aria-selected", "true");
 
-    fireEvent.keyDown(allTabs[5]!, { key: "Home" });
+    fireEvent.keyDown(lastTab, { key: "Home" });
     expect(allTabs[0]).toHaveFocus();
     expect(allTabs[0]).toHaveAttribute("aria-selected", "true");
   });

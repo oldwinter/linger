@@ -209,6 +209,7 @@ describe("Settings surfaces", () => {
     ).toEqual([
       "/t/tenant-northstar/settings/general",
       "/t/tenant-northstar/settings/my-rules",
+      "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
@@ -444,6 +445,7 @@ describe("Settings surfaces", () => {
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "/t/tenant-northstar/settings/general",
       "/t/tenant-northstar/settings/my-rules",
+      "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
@@ -697,7 +699,7 @@ describe("Browser preferences", () => {
       within(accountWorkspace)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["General", "My Rules", "Shortcuts"]);
+    ).toEqual(["General", "My Rules", "Skills", "Shortcuts"]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;
     expect(

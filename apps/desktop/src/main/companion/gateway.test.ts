@@ -1677,6 +1677,10 @@ describe("CompanionGateway end-to-end", () => {
       ["GET", "/v0/tenants/ten_1/voice-media-policy"],
       ["POST", "/v0/voice-captures/vc_1/questions"],
       ["PUT", "/v0/tenants/ten_1/agents/ag_1/skill-bindings/skill.git"],
+      [
+        "GET",
+        "/v0/tenants/ten_1/skill-manifests/skill.git/versions/1.0.0/content",
+      ],
       ["GET", "/v0/tenants/ten_1/sidebar-organization"],
       ["PUT", "/v0/tenants/ten_1/sidebar-organization"],
     ];

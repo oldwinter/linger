@@ -51,6 +51,25 @@ func (a *App) listSkillManifests(c *gin.Context) {
 	c.JSON(http.StatusOK, page)
 }
 
+func (a *App) getSkillManifestContent(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	callerID, ok := a.spaceHuman(c, tenantID)
+	if !ok {
+		return
+	}
+	content, err := a.agents.GetSkillManifestContent(
+		c.Request.Context(),
+		tenantID,
+		callerID,
+		c.Param("skillId"),
+		c.Param("manifestVersion"),
+	)
+	if a.writeSkillError(c, "get skill manifest content", err) {
+		return
+	}
+	c.JSON(http.StatusOK, content)
+}
+
 func (a *App) writeSkillError(c *gin.Context, action string, err error) bool {
 	if err == nil {
 		return false

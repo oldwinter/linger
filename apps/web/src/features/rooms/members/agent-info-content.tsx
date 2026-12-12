@@ -67,12 +67,19 @@ const DirectRoomWorkItemsPanel = lazy(() =>
   })),
 );
 
+const AgentSkillsManager = lazy(() =>
+  import("@/features/skills/agent-skills-manager").then((module) => ({
+    default: module.AgentSkillsManager,
+  })),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
   ["tasks", agentInfoMessages.tabTasks],
   ["routines", agentInfoMessages.tabRoutines],
   ["look-around", agentInfoMessages.tabLookAround],
   ["connectors", agentInfoMessages.tabConnectors],
+  ["skills", agentInfoMessages.tabSkills],
   ["memory", agentInfoMessages.tabMemory],
 ] as const satisfies readonly (readonly [string, Message<string>])[];
 
@@ -364,6 +371,22 @@ export function AgentInfoContent({
             agentId={actor.id}
             tenantId={tenantId}
           />
+        </div>
+      ) : null}
+      {tab === "skills" ? (
+        <div
+          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pb-6 [scrollbar-gutter:stable_both-edges]"
+          role="tabpanel"
+          id={`${tabId}-skills`}
+          aria-labelledby={`${tabId}-tab-skills`}
+        >
+          <Suspense fallback={null}>
+            <AgentSkillsManager
+              agentId={actor.id}
+              compact
+              tenantId={tenantId}
+            />
+          </Suspense>
         </div>
       ) : null}
       {tab === "memory" ? (

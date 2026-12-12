@@ -3151,6 +3151,13 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human Skills UI workflow endpoint.
   - method: GET
+    path: /v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content
+    operation_id: getSkillManifestContent
+    domain: skills
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Skills UI viewer and editor endpoint.
+  - method: GET
     path: /v0/tenants/{tenantId}/studio/snapshot
     operation_id: getLiveStudioSnapshot
     domain: studio

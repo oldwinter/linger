@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
+	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/skill"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -126,4 +129,72 @@ func (s *Service) ListSkillManifests(ctx context.Context, tenantID, callerID, cu
 		page.NextCursor = &next
 	}
 	return httpapi.SkillManifestPage{Items: items, Page: page}, nil
+}
+
+// GetSkillManifestContent reads the verified SKILL.md content and immutable
+// file metadata of one Skill Manifest version visible to callerID in tenantID.
+func (s *Service) GetSkillManifestContent(ctx context.Context, tenantID, callerID, skillID, manifestVersion string) (httpapi.SkillManifestContent, error) {
+	row, err := s.queries.GetReadableSkillManifest(ctx, store.GetReadableSkillManifestParams{
+		TenantID:        tenantID,
+		CallerActorID:   callerID,
+		SkillID:         skillID,
+		ManifestVersion: manifestVersion,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return httpapi.SkillManifestContent{}, err
+		}
+		return httpapi.SkillManifestContent{}, internal("read skill manifest content", err)
+	}
+	var manifestFiles []skill.ManifestFile
+	if err := json.Unmarshal(row.Files, &manifestFiles); err != nil {
+		return httpapi.SkillManifestContent{}, internal("decode skill manifest file index", err)
+	}
+	entries := make([]httpapi.SkillManifestFileEntry, 0, len(manifestFiles))
+	var skillMDFile *skill.ManifestFile
+	for index := range manifestFiles {
+		file := manifestFiles[index]
+		entries = append(entries, httpapi.SkillManifestFileEntry{
+			Path:      file.Path,
+			MediaType: file.MediaType,
+			SizeBytes: file.SizeBytes,
+			Sha256:    file.SHA256,
+		})
+		if skillMDFile == nil && strings.EqualFold(file.Path, "SKILL.md") {
+			skillMDFile = &manifestFiles[index]
+		}
+	}
+	if skillMDFile == nil {
+		return httpapi.SkillManifestContent{}, internal("locate SKILL.md in manifest", errors.New("SKILL.md missing from sealed manifest"))
+	}
+	expectedHash, err := hex.DecodeString(skillMDFile.SHA256)
+	if err != nil {
+		return httpapi.SkillManifestContent{}, internal("decode SKILL.md digest", err)
+	}
+	contentBytes, err := s.readSkillPackageObject(ctx, skillMDFile.ObjectKey, skillMDFile.SizeBytes, expectedHash)
+	if err != nil {
+		return httpapi.SkillManifestContent{}, internal("read SKILL.md object", err)
+	}
+	if !utf8.Valid(contentBytes) {
+		return httpapi.SkillManifestContent{}, internal("validate SKILL.md utf-8", errors.New("stored SKILL.md is not valid UTF-8"))
+	}
+	configSchema := map[string]any{}
+	_ = json.Unmarshal(row.ConfigSchema, &configSchema)
+	return httpapi.SkillManifestContent{
+		TenantId:        tenantID,
+		SkillId:         row.SkillID,
+		ManifestVersion: row.ManifestVersion,
+		Name:            row.Name,
+		Description:     row.Description,
+		PackageName:     row.Name,
+		PackageSha256:   hex.EncodeToString(row.ContentHash),
+		AccessScope:     httpapi.SkillManifestContentAccessScope(row.AccessScope),
+		Availability:    httpapi.SkillManifestAvailability(row.Availability),
+		IsDefault:       row.IsDefault,
+		FileCount:       int(row.FileCount),
+		SizeBytes:       row.SizeBytes,
+		ConfigSchema:    configSchema,
+		SkillMd:         string(contentBytes),
+		Files:           entries,
+	}, nil
 }

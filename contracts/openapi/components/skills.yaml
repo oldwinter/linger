@@ -105,6 +105,97 @@ components:
             $ref: "#/components/schemas/SkillManifest"
         page:
           $ref: "./common.yaml#/components/schemas/PageMeta"
+    SkillManifestFileEntry:
+      type: object
+      additionalProperties: false
+      required: [path, media_type, size_bytes, sha256]
+      properties:
+        path:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        media_type:
+          type: string
+          minLength: 1
+          maxLength: 255
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+    SkillManifestContent:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - skill_id
+        - manifest_version
+        - name
+        - description
+        - package_name
+        - package_sha256
+        - access_scope
+        - availability
+        - is_default
+        - file_count
+        - size_bytes
+        - config_schema
+        - skill_md
+        - files
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        skill_id:
+          $ref: "./common.yaml#/components/schemas/SkillIdentifier"
+        manifest_version:
+          $ref: "./common.yaml#/components/schemas/ManifestVersion"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        package_name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        package_sha256:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+        access_scope:
+          type: string
+          enum: [platform, tenant, owner]
+          x-enum-varnames:
+            [
+              SkillManifestContentAccessScopePlatform,
+              SkillManifestContentAccessScopeTenant,
+              SkillManifestContentAccessScopeOwner,
+            ]
+        availability:
+          $ref: "#/components/schemas/SkillManifestAvailability"
+        is_default:
+          type: boolean
+        file_count:
+          type: integer
+          minimum: 1
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+        config_schema:
+          type: object
+          additionalProperties: true
+        skill_md:
+          type: string
+          description: Verified UTF-8 content of the package's root SKILL.md file.
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/SkillManifestFileEntry"
     AgentSkillPackageUploadRequest:
       type: object
       additionalProperties: false
