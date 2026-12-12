@@ -11,6 +11,49 @@ import type {
 } from "./provider.js";
 import type { RuntimeStateAwaitable } from "./context-runtime-state.js";
 
+export interface RuntimeUsageTokenCounts {
+  readonly input: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly output: number;
+  readonly reasoning?: number;
+}
+
+export type RuntimeTurnMetricsGranularity = "delta" | "block" | "item";
+
+export interface RuntimeTurnMetricsStep {
+  readonly sequence: number;
+  readonly model?: string;
+  readonly granularity: RuntimeTurnMetricsGranularity;
+  readonly startedAtUnixMs: number;
+  readonly firstItemAtUnixMs?: number;
+  readonly respondedAtUnixMs: number;
+  readonly usage: RuntimeUsageTokenCounts;
+  readonly kvHitRatio?: number;
+  readonly cumulativeKvHitRatio?: number;
+  readonly kvDegradedReason?: string;
+}
+
+export interface RuntimeUsageUpdatedEvent {
+  readonly type: "usage.updated";
+  readonly model?: string;
+  readonly granularity?: RuntimeTurnMetricsGranularity;
+  readonly startedAtUnixMs?: number;
+  readonly firstItemAtUnixMs?: number;
+  readonly respondedAtUnixMs?: number;
+  readonly lastUsage: RuntimeUsageTokenCounts;
+  readonly cumulativeUsage: RuntimeUsageTokenCounts;
+  readonly requestCount: number;
+  readonly toolCount: number;
+  readonly toolErrorCount: number;
+  readonly toolTotalMs: number;
+  readonly kvHitRatio?: number;
+  readonly cumulativeKvHitRatio?: number;
+  readonly kvDegradedReason?: string;
+  readonly final?: boolean;
+  readonly steps?: readonly RuntimeTurnMetricsStep[];
+}
+
 /** The Run events TeamHub persists as the status line and Activity log. */
 export type RuntimeStatusUpdate = Readonly<
   | Extract<
@@ -31,6 +74,7 @@ export type RuntimeStatusUpdate = Readonly<
       readonly queueAhead?: number;
       readonly title?: string;
     }
+  | RuntimeUsageUpdatedEvent
 >;
 
 type ReconcileRevocation = (error: unknown) => Promise<boolean>;
@@ -196,10 +240,10 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         await this.#offer(executionId, events.slice(mid), isRunRevoked);
         return;
       }
-      if (
-        !isHttpBadRequest(error) ||
-        !events.some(({ event }) => "queue_ahead" in event)
-      ) {
+      const hasLegacyIncompatibleEvent = events.some(
+        ({ event }) => "queue_ahead" in event || event.type === "usage.updated",
+      );
+      if (!isHttpBadRequest(error) || !hasLegacyIncompatibleEvent) {
         throw error;
       }
       this.#log("warn", "runtime_status.legacy_teamhub_fallback", {
@@ -207,6 +251,7 @@ class TeamHubRuntimeStatusPublisher implements RuntimeStatusPublisher {
         operation: "offerPresentationEvents",
       });
       const legacy = events.flatMap((offered) => {
+        if (offered.event.type === "usage.updated") return [];
         if (!("queue_ahead" in offered.event)) return [offered];
         const { queue_ahead: _, ...event } = offered.event;
         return event.stage === undefined && event.title === undefined
@@ -384,6 +429,9 @@ const toContractEvent = (
         : { content: update.content.map((block) => ({ ...block })) }),
     };
   }
+  if (update.type === "usage.updated") {
+    return toContractUsageUpdatedEvent(update);
+  }
   if (!Array.isArray(update.steps)) {
     throw new TypeError("Runtime status update type is invalid");
   }
@@ -416,6 +464,190 @@ const assertPublicActivityText = (value: string, field: string): void => {
       `Runtime activity ${field} must be a non-empty string of at most 200 characters`,
     );
   }
+};
+
+const assertNonNegativeInt = (value: number, field: string): number => {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(
+      `Runtime usage ${field} must be a non-negative integer`,
+    );
+  }
+  return value;
+};
+
+const assertUnitRatio = (value: number, field: string): number => {
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new TypeError(`Runtime usage ${field} must be in [0, 1]`);
+  }
+  return value;
+};
+
+const toContractUsageTokenCounts = (counts: RuntimeUsageTokenCounts) => {
+  const input = assertNonNegativeInt(counts.input, "input");
+  const cache_read = assertNonNegativeInt(counts.cacheRead, "cache_read");
+  const cache_write = assertNonNegativeInt(counts.cacheWrite, "cache_write");
+  const output = assertNonNegativeInt(counts.output, "output");
+  const reasoning =
+    counts.reasoning === undefined
+      ? undefined
+      : assertNonNegativeInt(counts.reasoning, "reasoning");
+  return {
+    input,
+    cache_read,
+    cache_write,
+    output,
+    ...(reasoning === undefined ? {} : { reasoning }),
+  };
+};
+
+const toContractUsageUpdatedEvent = (
+  update: RuntimeUsageUpdatedEvent,
+): Extract<OfferedEvent["event"], { type: "usage.updated" }> => {
+  if (
+    update.granularity !== undefined &&
+    update.granularity !== "delta" &&
+    update.granularity !== "block" &&
+    update.granularity !== "item"
+  ) {
+    throw new TypeError("Runtime usage granularity is invalid");
+  }
+  if (
+    update.model !== undefined &&
+    (update.model.trim().length === 0 || [...update.model].length > 200)
+  ) {
+    throw new TypeError("Runtime usage model is invalid");
+  }
+  if (
+    update.kvDegradedReason !== undefined &&
+    (update.kvDegradedReason.trim().length === 0 ||
+      [...update.kvDegradedReason].length > 64)
+  ) {
+    throw new TypeError("Runtime usage kv_degraded_reason is invalid");
+  }
+  if (update.steps !== undefined && update.steps.length > 32) {
+    throw new TypeError("Runtime usage steps must contain at most 32 items");
+  }
+  const steps = update.steps?.map((step) => {
+    if (
+      step.granularity !== "delta" &&
+      step.granularity !== "block" &&
+      step.granularity !== "item"
+    ) {
+      throw new TypeError("Runtime usage step granularity is invalid");
+    }
+    if (
+      step.model !== undefined &&
+      (step.model.trim().length === 0 || [...step.model].length > 200)
+    ) {
+      throw new TypeError("Runtime usage step model is invalid");
+    }
+    if (
+      step.kvDegradedReason !== undefined &&
+      (step.kvDegradedReason.trim().length === 0 ||
+        [...step.kvDegradedReason].length > 64)
+    ) {
+      throw new TypeError("Runtime usage step kv_degraded_reason is invalid");
+    }
+    if (!Number.isSafeInteger(step.sequence) || step.sequence < 1) {
+      throw new TypeError(
+        "Runtime usage step sequence must be a positive integer",
+      );
+    }
+    return {
+      sequence: step.sequence,
+      ...(step.model === undefined ? {} : { model: step.model.trim() }),
+      granularity: step.granularity,
+      started_at_unix_ms: assertNonNegativeInt(
+        step.startedAtUnixMs,
+        "step.started_at_unix_ms",
+      ),
+      ...(step.firstItemAtUnixMs === undefined
+        ? {}
+        : {
+            first_item_at_unix_ms: assertNonNegativeInt(
+              step.firstItemAtUnixMs,
+              "step.first_item_at_unix_ms",
+            ),
+          }),
+      responded_at_unix_ms: assertNonNegativeInt(
+        step.respondedAtUnixMs,
+        "step.responded_at_unix_ms",
+      ),
+      usage: toContractUsageTokenCounts(step.usage),
+      ...(step.kvHitRatio === undefined
+        ? {}
+        : {
+            kv_hit_ratio: assertUnitRatio(step.kvHitRatio, "step.kv_hit_ratio"),
+          }),
+      ...(step.cumulativeKvHitRatio === undefined
+        ? {}
+        : {
+            cumulative_kv_hit_ratio: assertUnitRatio(
+              step.cumulativeKvHitRatio,
+              "step.cumulative_kv_hit_ratio",
+            ),
+          }),
+      ...(step.kvDegradedReason === undefined
+        ? {}
+        : { kv_degraded_reason: step.kvDegradedReason.trim() }),
+    };
+  });
+  return {
+    type: "usage.updated",
+    ...(update.model === undefined ? {} : { model: update.model.trim() }),
+    ...(update.granularity === undefined
+      ? {}
+      : { granularity: update.granularity }),
+    ...(update.startedAtUnixMs === undefined
+      ? {}
+      : {
+          started_at_unix_ms: assertNonNegativeInt(
+            update.startedAtUnixMs,
+            "started_at_unix_ms",
+          ),
+        }),
+    ...(update.firstItemAtUnixMs === undefined
+      ? {}
+      : {
+          first_item_at_unix_ms: assertNonNegativeInt(
+            update.firstItemAtUnixMs,
+            "first_item_at_unix_ms",
+          ),
+        }),
+    ...(update.respondedAtUnixMs === undefined
+      ? {}
+      : {
+          responded_at_unix_ms: assertNonNegativeInt(
+            update.respondedAtUnixMs,
+            "responded_at_unix_ms",
+          ),
+        }),
+    last_usage: toContractUsageTokenCounts(update.lastUsage),
+    cumulative_usage: toContractUsageTokenCounts(update.cumulativeUsage),
+    request_count: assertNonNegativeInt(update.requestCount, "request_count"),
+    tool_count: assertNonNegativeInt(update.toolCount, "tool_count"),
+    tool_error_count: assertNonNegativeInt(
+      update.toolErrorCount,
+      "tool_error_count",
+    ),
+    tool_total_ms: assertNonNegativeInt(update.toolTotalMs, "tool_total_ms"),
+    ...(update.kvHitRatio === undefined
+      ? {}
+      : { kv_hit_ratio: assertUnitRatio(update.kvHitRatio, "kv_hit_ratio") }),
+    ...(update.cumulativeKvHitRatio === undefined
+      ? {}
+      : {
+          cumulative_kv_hit_ratio: assertUnitRatio(
+            update.cumulativeKvHitRatio,
+            "cumulative_kv_hit_ratio",
+          ),
+        }),
+    ...(update.kvDegradedReason === undefined
+      ? {}
+      : { kv_degraded_reason: update.kvDegradedReason.trim() }),
+    ...(update.final === undefined ? {} : { final: update.final }),
+    ...(steps === undefined || steps.length === 0 ? {} : { steps }),
+  };
 };
 
 const assertPublicActivityContent = (

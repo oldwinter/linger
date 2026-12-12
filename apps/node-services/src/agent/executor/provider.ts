@@ -237,6 +237,10 @@ export interface ModelRespondedEvent {
   usage: ModelRequestUsage;
   /** Present for a sub-agent's request. */
   agent?: { id: string; parentCallId?: string };
+  /** Optional Pi local KV prefix cache diagnostics when reported. */
+  kvHitRatio?: number;
+  cumulativeKvHitRatio?: number;
+  kvDegradedReason?: string;
 }
 
 export type RunActivityStatus = "working" | "thinking" | "waiting_background";

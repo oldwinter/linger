@@ -620,6 +620,27 @@ func (e AgentRuntimeStoppedStatusChangedEventOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeTurnMetricsGranularity.
+const (
+	AgentRuntimeTurnMetricsGranularityBlock AgentRuntimeTurnMetricsGranularity = "block"
+	AgentRuntimeTurnMetricsGranularityDelta AgentRuntimeTurnMetricsGranularity = "delta"
+	AgentRuntimeTurnMetricsGranularityItem  AgentRuntimeTurnMetricsGranularity = "item"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTurnMetricsGranularity enum.
+func (e AgentRuntimeTurnMetricsGranularity) Valid() bool {
+	switch e {
+	case AgentRuntimeTurnMetricsGranularityBlock:
+		return true
+	case AgentRuntimeTurnMetricsGranularityDelta:
+		return true
+	case AgentRuntimeTurnMetricsGranularityItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeWorkingStatusChangedEventStage.
 const (
 	LoadingLocalModel AgentRuntimeWorkingStatusChangedEventStage = "loading_local_model"
@@ -9011,6 +9032,51 @@ func (e TenantRunningTaskStatus) Valid() bool {
 	}
 }
 
+// Defines values for TenantUsageRecentRunStatus.
+const (
+	TenantUsageRecentRunStatusCanceled  TenantUsageRecentRunStatus = "canceled"
+	TenantUsageRecentRunStatusFailed    TenantUsageRecentRunStatus = "failed"
+	TenantUsageRecentRunStatusQueued    TenantUsageRecentRunStatus = "queued"
+	TenantUsageRecentRunStatusRunning   TenantUsageRecentRunStatus = "running"
+	TenantUsageRecentRunStatusSucceeded TenantUsageRecentRunStatus = "succeeded"
+)
+
+// Valid indicates whether the value is a known member of the TenantUsageRecentRunStatus enum.
+func (e TenantUsageRecentRunStatus) Valid() bool {
+	switch e {
+	case TenantUsageRecentRunStatusCanceled:
+		return true
+	case TenantUsageRecentRunStatusFailed:
+		return true
+	case TenantUsageRecentRunStatusQueued:
+		return true
+	case TenantUsageRecentRunStatusRunning:
+		return true
+	case TenantUsageRecentRunStatusSucceeded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TenantUsageSummaryRange.
+const (
+	TenantUsageSummaryRange30d TenantUsageSummaryRange = "30d"
+	TenantUsageSummaryRange7d  TenantUsageSummaryRange = "7d"
+)
+
+// Valid indicates whether the value is a known member of the TenantUsageSummaryRange enum.
+func (e TenantUsageSummaryRange) Valid() bool {
+	switch e {
+	case TenantUsageSummaryRange30d:
+		return true
+	case TenantUsageSummaryRange7d:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for UnifiedDocumentFromBindingKind.
 const (
 	UnifiedDocumentFromBindingKindRoom       UnifiedDocumentFromBindingKind = "room"
@@ -11256,6 +11322,57 @@ type AgentRuntimeStoppedStatusChangedEvent struct {
 
 // AgentRuntimeStoppedStatusChangedEventOutcome defines model for AgentRuntimeStoppedStatusChangedEvent.Outcome.
 type AgentRuntimeStoppedStatusChangedEventOutcome string
+
+// AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+type AgentRuntimeTurnMetricsGranularity string
+
+// AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
+type AgentRuntimeTurnMetricsStep struct {
+	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
+
+	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+	Granularity       AgentRuntimeTurnMetricsGranularity `json:"granularity"`
+	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
+	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
+	Model             *string                            `json:"model,omitempty"`
+	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
+	Sequence          int32                              `json:"sequence"`
+	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
+}
+
+// AgentRuntimeUsageTokenCounts defines model for AgentRuntimeUsageTokenCounts.
+type AgentRuntimeUsageTokenCounts struct {
+	CacheRead  int64  `json:"cache_read"`
+	CacheWrite int64  `json:"cache_write"`
+	Input      int64  `json:"input"`
+	Output     int64  `json:"output"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+}
+
+// AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
+type AgentRuntimeUsageUpdatedEvent struct {
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+	Final                *bool                        `json:"final,omitempty"`
+	FirstItemAtUnixMs    *int64                       `json:"first_item_at_unix_ms,omitempty"`
+
+	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+	Granularity       *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	KvDegradedReason  *string                             `json:"kv_degraded_reason,omitempty"`
+	KvHitRatio        *float64                            `json:"kv_hit_ratio,omitempty"`
+	LastUsage         AgentRuntimeUsageTokenCounts        `json:"last_usage"`
+	Model             *string                             `json:"model,omitempty"`
+	RequestCount      int32                               `json:"request_count"`
+	RespondedAtUnixMs *int64                              `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs   *int64                              `json:"started_at_unix_ms,omitempty"`
+	Steps             *[]AgentRuntimeTurnMetricsStep      `json:"steps,omitempty"`
+	ToolCount         int32                               `json:"tool_count"`
+	ToolErrorCount    int32                               `json:"tool_error_count"`
+	ToolTotalMs       int64                               `json:"tool_total_ms"`
+	Type              string                              `json:"type"`
+}
 
 // AgentRuntimeWorkingStatusChangedEvent defines model for AgentRuntimeWorkingStatusChangedEvent.
 type AgentRuntimeWorkingStatusChangedEvent struct {
@@ -14854,6 +14971,12 @@ type LiveStudioAgentEntry struct {
 	AvatarKey  string `json:"avatar_key"`
 	Compacting bool   `json:"compacting"`
 
+	// ContextOccupancyPct Latest active room context window occupancy percentage for this Agent; omitted or null when unavailable.
+	ContextOccupancyPct *float64 `json:"context_occupancy_pct,omitempty"`
+
+	// ContextWindow Resolved effective context window size in tokens for this Agent; omitted or null when unknown.
+	ContextWindow *int64 `json:"context_window,omitempty"`
+
 	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	DecisionId   *Id        `json:"decision_id,omitempty"`
 	DisplayName  string     `json:"display_name"`
@@ -14951,6 +15074,9 @@ type LiveStudioTimelapseSummary struct {
 	LookAroundSweeps int      `json:"look_around_sweeps"`
 	MergedPrs        int      `json:"merged_prs"`
 	QuotaWaits       int      `json:"quota_waits"`
+
+	// TokensProcessed Total tokens processed across authorized Agent runs during the timelapse window.
+	TokensProcessed *int64 `json:"tokens_processed,omitempty"`
 }
 
 // LocalAgentRuntimeStatus defines model for LocalAgentRuntimeStatus.
@@ -19040,7 +19166,16 @@ type RoomContextLastUsage struct {
 
 	// ContextUsedTokens Total tokens occupying the context window on the latest step (input + cache_read + cache_write + output).
 	ContextUsedTokens int64 `json:"context_used_tokens"`
-	Input             int64 `json:"input"`
+
+	// CumulativeKvHitRatio Cumulative Pi local KV prefix cache hit ratio in [0, 1] across the run when reported.
+	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	Input                int64    `json:"input"`
+
+	// KvDegradedReason Structured Pi KV cache degradation reason (e.g. prefix_eviction, hit_ratio_drop, consecutive_low_hit, deferred_tools_loaded).
+	KvDegradedReason *string `json:"kv_degraded_reason,omitempty"`
+
+	// KvHitRatio Latest Pi local KV prefix cache hit ratio in [0, 1] when reported.
+	KvHitRatio *float64 `json:"kv_hit_ratio,omitempty"`
 
 	// OccupancyPct Clamped context window occupancy percentage when context_window is known.
 	OccupancyPct *float64 `json:"occupancy_pct,omitempty"`
@@ -21304,6 +21439,117 @@ type TenantRunningTaskStatus string
 type TenantSharedMcpServerListResponse struct {
 	Servers []AgentMcpServer `json:"servers"`
 }
+
+// TenantUsageAgentBreakdown defines model for TenantUsageAgentBreakdown.
+type TenantUsageAgentBreakdown struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId          Id      `json:"agent_actor_id"`
+	AgentDisplayName      string  `json:"agent_display_name"`
+	AvgDurationMs         int64   `json:"avg_duration_ms"`
+	CacheHitPct           float64 `json:"cache_hit_pct"`
+	CloudTokens           int64   `json:"cloud_tokens"`
+	Compactions           int64   `json:"compactions"`
+	EstimatedCloudCostUsd float64 `json:"estimated_cloud_cost_usd"`
+	FailedRuns            int64   `json:"failed_runs"`
+	LocalSavingsUsd       float64 `json:"local_savings_usd"`
+	LocalSharePct         float64 `json:"local_share_pct"`
+	LocalTokens           int64   `json:"local_tokens"`
+	Runs                  int64   `json:"runs"`
+	TotalTokens           int64   `json:"total_tokens"`
+}
+
+// TenantUsageDailyBucket defines model for TenantUsageDailyBucket.
+type TenantUsageDailyBucket struct {
+	CloudCachedTokens   int64 `json:"cloud_cached_tokens"`
+	CloudUncachedTokens int64 `json:"cloud_uncached_tokens"`
+	Compactions         int64 `json:"compactions"`
+
+	// Date UTC calendar day in YYYY-MM-DD format.
+	Date         string `json:"date"`
+	Failures     int64  `json:"failures"`
+	LocalTokens  int64  `json:"local_tokens"`
+	OutputTokens int64  `json:"output_tokens"`
+	Runs         int64  `json:"runs"`
+}
+
+// TenantUsageFailureCodeCount defines model for TenantUsageFailureCodeCount.
+type TenantUsageFailureCodeCount struct {
+	Code  string `json:"code"`
+	Count int64  `json:"count"`
+}
+
+// TenantUsageKpiSummary defines model for TenantUsageKpiSummary.
+type TenantUsageKpiSummary struct {
+	CacheHitPct           float64 `json:"cache_hit_pct"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CanceledRuns          int64   `json:"canceled_runs"`
+	CloudTokens           int64   `json:"cloud_tokens"`
+	CompactionCount       int64   `json:"compaction_count"`
+	EstimatedCloudCostUsd float64 `json:"estimated_cloud_cost_usd"`
+	FailedRuns            int64   `json:"failed_runs"`
+	LocalSavingsUsd       float64 `json:"local_savings_usd"`
+	LocalTokens           int64   `json:"local_tokens"`
+	SucceededRuns         int64   `json:"succeeded_runs"`
+	TotalRuns             int64   `json:"total_runs"`
+	TotalTokens           int64   `json:"total_tokens"`
+}
+
+// TenantUsageModelBreakdown defines model for TenantUsageModelBreakdown.
+type TenantUsageModelBreakdown struct {
+	CacheHitPct           float64 `json:"cache_hit_pct"`
+	EstimatedCloudCostUsd float64 `json:"estimated_cloud_cost_usd"`
+	IsLocal               bool    `json:"is_local"`
+	LocalSavingsUsd       float64 `json:"local_savings_usd"`
+	Model                 string  `json:"model"`
+	Provider              string  `json:"provider"`
+	Runs                  int64   `json:"runs"`
+	TotalTokens           int64   `json:"total_tokens"`
+}
+
+// TenantUsageRecentRun defines model for TenantUsageRecentRun.
+type TenantUsageRecentRun struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt    Timestamp `json:"created_at"`
+	DurationMs   int64     `json:"duration_ms"`
+	FailureCode  *string   `json:"failure_code,omitempty"`
+	OutputTokens int64     `json:"output_tokens"`
+	PromptTokens int64     `json:"prompt_tokens"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId *Id `json:"room_id,omitempty"`
+
+	// RunId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RunId  Id                         `json:"run_id"`
+	Status TenantUsageRecentRunStatus `json:"status"`
+}
+
+// TenantUsageRecentRunStatus defines model for TenantUsageRecentRunStatus.
+type TenantUsageRecentRunStatus string
+
+// TenantUsageSummary defines model for TenantUsageSummary.
+type TenantUsageSummary struct {
+	ByAgent       []TenantUsageAgentBreakdown   `json:"by_agent"`
+	ByFailureCode []TenantUsageFailureCodeCount `json:"by_failure_code"`
+	ByModel       []TenantUsageModelBreakdown   `json:"by_model"`
+	Daily         []TenantUsageDailyBucket      `json:"daily"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt Timestamp             `json:"generated_at"`
+	Kpi         TenantUsageKpiSummary `json:"kpi"`
+
+	// Range Time window for Tenant usage aggregation.
+	Range      TenantUsageSummaryRange `json:"range"`
+	RecentRuns *[]TenantUsageRecentRun `json:"recent_runs,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+}
+
+// TenantUsageSummaryRange Time window for Tenant usage aggregation.
+type TenantUsageSummaryRange string
 
 // TextSegment defines model for TextSegment.
 type TextSegment struct {
@@ -23638,6 +23884,18 @@ type GetLiveStudioTimelapseParams struct {
 
 	// Redact When true (default), marks the response for privacy-redacted presentation.
 	Redact *bool `form:"redact,omitempty" json:"redact,omitempty"`
+}
+
+// GetTenantUsageSummaryParams defines parameters for GetTenantUsageSummary.
+type GetTenantUsageSummaryParams struct {
+	// Range Time window to aggregate (7d or 30d; defaults to 7d).
+	Range *TenantUsageSummaryRange `form:"range,omitempty" json:"range,omitempty"`
+
+	// AgentActorId Optional Agent actor ID filter.
+	AgentActorId *string `form:"agent_actor_id,omitempty" json:"agent_actor_id,omitempty"`
+
+	// RoomId Optional Room ID filter.
+	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
 // ListTenantWebhooksParams defines parameters for ListTenantWebhooks.
@@ -26717,6 +26975,32 @@ func (t *AgentRuntimePersistedPresentationEvent) FromAgentRuntimePresentationOut
 
 // MergeAgentRuntimePresentationOutputCreatedEvent performs a merge with any union data inside the AgentRuntimePersistedPresentationEvent, using the provided AgentRuntimePresentationOutputCreatedEvent
 func (t *AgentRuntimePersistedPresentationEvent) MergeAgentRuntimePresentationOutputCreatedEvent(v AgentRuntimePresentationOutputCreatedEvent) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsAgentRuntimeUsageUpdatedEvent returns the union data inside the AgentRuntimePersistedPresentationEvent as a AgentRuntimeUsageUpdatedEvent
+func (t AgentRuntimePersistedPresentationEvent) AsAgentRuntimeUsageUpdatedEvent() (AgentRuntimeUsageUpdatedEvent, error) {
+	var body AgentRuntimeUsageUpdatedEvent
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentRuntimeUsageUpdatedEvent overwrites any union data inside the AgentRuntimePersistedPresentationEvent as the provided AgentRuntimeUsageUpdatedEvent
+func (t *AgentRuntimePersistedPresentationEvent) FromAgentRuntimeUsageUpdatedEvent(v AgentRuntimeUsageUpdatedEvent) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentRuntimeUsageUpdatedEvent performs a merge with any union data inside the AgentRuntimePersistedPresentationEvent, using the provided AgentRuntimeUsageUpdatedEvent
+func (t *AgentRuntimePersistedPresentationEvent) MergeAgentRuntimeUsageUpdatedEvent(v AgentRuntimeUsageUpdatedEvent) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err

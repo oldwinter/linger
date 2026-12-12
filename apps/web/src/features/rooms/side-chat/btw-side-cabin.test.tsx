@@ -274,4 +274,43 @@ describe("BtwSideCabin", () => {
     });
     expect(screen.getByTestId("btw-side-cabin-empty")).toBeVisible();
   });
+
+  it("displays Stealth · No memory and active reasoning_effort_override badges in header", async () => {
+    writeBtwCabinSession(SCOPE, {
+      cabinId: "room_btw_effort",
+      draft: "",
+      targetAgentActorId: "actor_agent_1",
+    });
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/side-chats", () => ({
+      items: [
+        {
+          created_at: "2026-12-12T08:00:00Z",
+          id: "room_btw_effort",
+          memory_excluded: true,
+          mute_notifications: true,
+          reasoning_effort_override: "high",
+          run_state: "idle",
+          side_chat_kind: "btw",
+          side_chat_of_room_id: SCOPE.parentRoomId,
+          tenant_id: SCOPE.tenantId,
+          title: "Quick check",
+          unread_message_count: 0,
+          updated_at: "2026-12-12T08:00:00Z",
+        },
+      ],
+    }));
+    runtime.server.on("GET", "/v0/rooms/{roomId}/messages", () => ({
+      items: [],
+    }));
+
+    renderCabin({ client: runtime.client });
+
+    expect(screen.getByTestId("btw-stealth-badge")).toHaveTextContent(
+      "Stealth · No memory",
+    );
+    expect(await screen.findByTestId("btw-effort-badge")).toHaveTextContent(
+      "Effort · High",
+    );
+  });
 });

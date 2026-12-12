@@ -39,6 +39,7 @@ import {
 } from "./teamhub-seed";
 import { installLocalAiTestSeedRoutes } from "./teamhub-test-companion-health";
 import { teamHubErrorResponse, TeamHubTestServer } from "./teamhub-test-server";
+import { installUsageTelemetrySeedRoutes } from "./teamhub-usage-summary-fixture";
 
 export interface TestTeamHubRuntime extends TeamHubRuntime {
   events: TestEventTransport;
@@ -62,6 +63,7 @@ export function createTestTeamHubRuntime(
 ): TestTeamHubRuntime {
   const server = new TeamHubTestServer();
   installSeedRoutes(server, seed);
+  installUsageTelemetrySeedRoutes(server);
   const client = createHttpTeamHubClient({
     fetchRequest: server.fetch,
     onAuthenticationRequired: () => undefined,
@@ -1872,10 +1874,6 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/rooms/{roomId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/tenants/{tenantId}/side-chats", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/queued-messages", () => ({ items: [] }))
-    .on("GET", "/v0/rooms/{roomId}/context-telemetry", ({ params, query }) => ({
-      items: [],
-      room_id: query.get("side_chat_id") || params.roomId!,
-    }))
     .on(
       "POST",
       "/v0/rooms/{roomId}/queued-messages/{messageId}/steer",

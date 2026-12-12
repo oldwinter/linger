@@ -22,6 +22,24 @@ export type TeamHubRoomQueuedMessageCancelResult =
   components["schemas"]["RoomQueuedMessageCancelResult"];
 export type TeamHubRoomContextTelemetryList =
   components["schemas"]["RoomContextTelemetryList"];
+export type TeamHubTenantUsageSummaryRange =
+  components["schemas"]["TenantUsageSummaryRange"];
+export type TeamHubTenantUsageKpiSummary =
+  components["schemas"]["TenantUsageKpiSummary"];
+export type TeamHubTenantUsageDailyBucket =
+  components["schemas"]["TenantUsageDailyBucket"];
+export type TeamHubTenantUsageAgentBreakdown =
+  components["schemas"]["TenantUsageAgentBreakdown"];
+export type TeamHubTenantUsageModelBreakdown =
+  components["schemas"]["TenantUsageModelBreakdown"];
+export type TeamHubTenantUsageFailureCodeCount =
+  components["schemas"]["TenantUsageFailureCodeCount"];
+export type TeamHubTenantUsageRecentRun =
+  components["schemas"]["TenantUsageRecentRun"];
+export type TeamHubTenantUsageSummary =
+  components["schemas"]["TenantUsageSummary"];
+export type TeamHubUsageUpdatedEvent =
+  components["schemas"]["AgentRuntimeUsageUpdatedEvent"];
 export type TeamHubRoomAgentContextTelemetry =
   components["schemas"]["RoomAgentContextTelemetry"];
 export type TeamHubRoomContextLastUsage =

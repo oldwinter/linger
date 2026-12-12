@@ -581,3 +581,19 @@ func (t *piTurn) logTurnKVCache(obs piTurnKVCacheObservation) {
 		)
 	}
 }
+
+// attachToModelResponse propagates structured KV prefix cache diagnostics onto
+// the turn's ModelResponse so downstream telemetry and UI surfaces can report
+// hit ratios and eviction warnings without scraping logs.
+func (obs piTurnKVCacheObservation) attachToModelResponse(response *ModelResponse) {
+	if response == nil || obs.promptTokens <= 0 {
+		return
+	}
+	hitRatio := obs.kvHitRatio
+	cumHitRatio := obs.cumulativeKVHitRatio
+	response.KVHitRatio = &hitRatio
+	response.CumulativeKVHitRatio = &cumHitRatio
+	if obs.degraded != nil {
+		response.KVDegradedReason = obs.degraded.reason
+	}
+}

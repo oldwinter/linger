@@ -1741,6 +1741,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/usage-summary": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Aggregate Tenant token usage, cache hit rate, compactions, cost/savings, and run health */
+    get: operations["getTenantUsageSummary"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/sidebar-organization": {
     parameters: {
       query?: never;
@@ -12168,6 +12185,133 @@ export interface components {
       running_tasks?: components["schemas"]["TenantRunningTask"][];
     };
     /**
+     * @description Time window for Tenant usage aggregation.
+     * @enum {string}
+     */
+    TenantUsageSummaryRange: "7d" | "30d";
+    TenantUsageKpiSummary: {
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int64 */
+      local_tokens: number;
+      /** Format: int64 */
+      cloud_tokens: number;
+      /** Format: int64 */
+      cache_read_tokens: number;
+      /** Format: double */
+      cache_hit_pct: number;
+      /** Format: int64 */
+      compaction_count: number;
+      /** Format: int64 */
+      total_runs: number;
+      /** Format: int64 */
+      succeeded_runs: number;
+      /** Format: int64 */
+      failed_runs: number;
+      /** Format: int64 */
+      canceled_runs: number;
+      /** Format: double */
+      estimated_cloud_cost_usd: number;
+      /** Format: double */
+      local_savings_usd: number;
+    };
+    TenantUsageDailyBucket: {
+      /** @description UTC calendar day in YYYY-MM-DD format. */
+      date: string;
+      /** Format: int64 */
+      local_tokens: number;
+      /** Format: int64 */
+      cloud_cached_tokens: number;
+      /** Format: int64 */
+      cloud_uncached_tokens: number;
+      /** Format: int64 */
+      output_tokens: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: int64 */
+      compactions: number;
+      /** Format: int64 */
+      failures: number;
+    };
+    TenantUsageAgentBreakdown: {
+      agent_actor_id: components["schemas"]["Id"];
+      agent_display_name: string;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: int64 */
+      local_tokens: number;
+      /** Format: int64 */
+      cloud_tokens: number;
+      /** Format: double */
+      cache_hit_pct: number;
+      /** Format: int64 */
+      compactions: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: int64 */
+      failed_runs: number;
+      /** Format: int64 */
+      avg_duration_ms: number;
+      /** Format: double */
+      local_share_pct: number;
+      /** Format: double */
+      estimated_cloud_cost_usd: number;
+      /** Format: double */
+      local_savings_usd: number;
+    };
+    TenantUsageModelBreakdown: {
+      provider: string;
+      model: string;
+      is_local: boolean;
+      /** Format: int64 */
+      total_tokens: number;
+      /** Format: double */
+      cache_hit_pct: number;
+      /** Format: int64 */
+      runs: number;
+      /** Format: double */
+      estimated_cloud_cost_usd: number;
+      /** Format: double */
+      local_savings_usd: number;
+    };
+    TenantUsageFailureCodeCount: {
+      code: string;
+      /** Format: int64 */
+      count: number;
+    };
+    /** @enum {string} */
+    TenantUsageRecentRunStatus:
+      | "succeeded"
+      | "failed"
+      | "canceled"
+      | "running"
+      | "queued";
+    TenantUsageRecentRun: {
+      run_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      room_id?: components["schemas"]["Id"];
+      status: components["schemas"]["TenantUsageRecentRunStatus"];
+      /** Format: int64 */
+      prompt_tokens: number;
+      /** Format: int64 */
+      output_tokens: number;
+      /** Format: int64 */
+      duration_ms: number;
+      failure_code?: string;
+      created_at: components["schemas"]["Timestamp"];
+    };
+    TenantUsageSummary: {
+      tenant_id: components["schemas"]["Id"];
+      range: components["schemas"]["TenantUsageSummaryRange"];
+      generated_at: components["schemas"]["Timestamp"];
+      kpi: components["schemas"]["TenantUsageKpiSummary"];
+      daily: components["schemas"]["TenantUsageDailyBucket"][];
+      by_agent: components["schemas"]["TenantUsageAgentBreakdown"][];
+      by_model: components["schemas"]["TenantUsageModelBreakdown"][];
+      by_failure_code: components["schemas"]["TenantUsageFailureCodeCount"][];
+      recent_runs?: components["schemas"]["TenantUsageRecentRun"][];
+    };
+    /**
      * @description Ordering strategy for the Messages sidebar room list.
      * @enum {string}
      */
@@ -12277,6 +12421,18 @@ export interface components {
        * @description Prompt prefix cache hit ratio (cache_read / prompt_tokens * 100) when prompt tokens are non-zero.
        */
       cache_hit_pct?: number;
+      /**
+       * Format: double
+       * @description Latest Pi local KV prefix cache hit ratio in [0, 1] when reported.
+       */
+      kv_hit_ratio?: number;
+      /**
+       * Format: double
+       * @description Cumulative Pi local KV prefix cache hit ratio in [0, 1] across the run when reported.
+       */
+      cumulative_kv_hit_ratio?: number;
+      /** @description Structured Pi KV cache degradation reason (e.g. prefix_eviction, hit_ratio_drop, consecutive_low_hit, deferred_tools_loaded). */
+      kv_degraded_reason?: string;
     };
     RoomContextSessionUsage: {
       /** Format: int64 */
@@ -13178,6 +13334,70 @@ export interface components {
        */
       continues?: true;
     };
+    /**
+     * @description Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+     * @enum {string}
+     */
+    AgentRuntimeTurnMetricsGranularity: "delta" | "block" | "item";
+    AgentRuntimeUsageTokenCounts: {
+      /** Format: int64 */
+      input: number;
+      /** Format: int64 */
+      cache_read: number;
+      /** Format: int64 */
+      cache_write: number;
+      /** Format: int64 */
+      output: number;
+      /** Format: int64 */
+      reasoning?: number;
+    };
+    AgentRuntimeTurnMetricsStep: {
+      /** Format: int32 */
+      sequence: number;
+      model?: string;
+      granularity: components["schemas"]["AgentRuntimeTurnMetricsGranularity"];
+      /** Format: int64 */
+      started_at_unix_ms: number;
+      /** Format: int64 */
+      first_item_at_unix_ms?: number;
+      /** Format: int64 */
+      responded_at_unix_ms: number;
+      usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      /** Format: double */
+      kv_hit_ratio?: number;
+      /** Format: double */
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
+    };
+    AgentRuntimeUsageUpdatedEvent: {
+      /** @constant */
+      type: "usage.updated";
+      model?: string;
+      granularity?: components["schemas"]["AgentRuntimeTurnMetricsGranularity"];
+      /** Format: int64 */
+      started_at_unix_ms?: number;
+      /** Format: int64 */
+      first_item_at_unix_ms?: number;
+      /** Format: int64 */
+      responded_at_unix_ms?: number;
+      last_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      cumulative_usage: components["schemas"]["AgentRuntimeUsageTokenCounts"];
+      /** Format: int32 */
+      request_count: number;
+      /** Format: int32 */
+      tool_count: number;
+      /** Format: int32 */
+      tool_error_count: number;
+      /** Format: int64 */
+      tool_total_ms: number;
+      /** Format: double */
+      kv_hit_ratio?: number;
+      /** Format: double */
+      cumulative_kv_hit_ratio?: number;
+      kv_degraded_reason?: string;
+      final?: boolean;
+      steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
+    };
     AgentRuntimePersistedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]
       | components["schemas"]["AgentRuntimeStoppedStatusChangedEvent"]
@@ -13185,7 +13405,8 @@ export interface components {
       | components["schemas"]["AgentRuntimeActivityStartedEvent"]
       | components["schemas"]["AgentRuntimeActivityUpdatedEvent"]
       | components["schemas"]["AgentRuntimeActivityFinishedEvent"]
-      | components["schemas"]["AgentRuntimePresentationOutputCreatedEvent"];
+      | components["schemas"]["AgentRuntimePresentationOutputCreatedEvent"]
+      | components["schemas"]["AgentRuntimeUsageUpdatedEvent"];
     RuntimePresentationEventRecord: {
       event_ordinal: components["schemas"]["AgentRuntimePositiveInt64"];
       /** @description Stable TeamHub identity of the presentation Segment containing this event. */
@@ -17299,6 +17520,16 @@ export interface components {
       compacting: boolean;
       /** Format: date-time */
       quota_reset_at?: string | null;
+      /**
+       * Format: double
+       * @description Latest active room context window occupancy percentage for this Agent; omitted or null when unavailable.
+       */
+      context_occupancy_pct?: number | null;
+      /**
+       * Format: int64
+       * @description Resolved effective context window size in tokens for this Agent; omitted or null when unknown.
+       */
+      context_window?: number | null;
       updated_at?: components["schemas"]["Timestamp"];
     };
     /** @enum {string} */
@@ -17327,6 +17558,11 @@ export interface components {
       quota_waits: number;
       /** @description Estimated USD saved by local inference during the timelapse window; omitted when <= 0. */
       local_savings_usd?: number;
+      /**
+       * Format: int64
+       * @description Total tokens processed across authorized Agent runs during the timelapse window.
+       */
+      tokens_processed?: number;
     };
     /** @enum {string} */
     LiveStudioTimelapseEventKind:
@@ -21365,6 +21601,39 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getTenantUsageSummary: {
+    parameters: {
+      query?: {
+        /** @description Time window to aggregate (7d or 30d; defaults to 7d). */
+        range?: components["schemas"]["TenantUsageSummaryRange"];
+        /** @description Optional Agent actor ID filter. */
+        agent_actor_id?: string;
+        /** @description Optional Room ID filter. */
+        room_id?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Tenant-scoped usage summary across authorized Agent runs. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantUsageSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
     };
   };

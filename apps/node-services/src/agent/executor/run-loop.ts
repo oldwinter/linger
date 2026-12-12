@@ -48,6 +48,12 @@ import type {
   RuntimeStatusUpdate,
 } from "./runtime-status.js";
 import {
+  DEFAULT_MID_TURN_USAGE_THROTTLE_MS,
+  RunTimeline,
+  shouldCheckMidTurnUsage,
+} from "./run-timeline.js";
+export { DEFAULT_MID_TURN_USAGE_THROTTLE_MS, RunTimeline };
+import {
   type RecentContextMessages,
   renderInterruptedRunReminder,
   renderRuntimeContinuationReminder,
@@ -55,96 +61,6 @@ import {
 import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { allowsSteerDelivery, runKind } from "./run-kind.js";
 import { TeamHubRuntimeStateError } from "./teamhub-runtime-state-client.js";
-
-/** The Run's own agent in `agent.model_request`; a sub-agent logs its id. */
-const MAIN_AGENT = "main";
-
-/**
- * Logs each model request and tool call of one Run attempt under its run_id,
- * so `local_run.provider_ready`, the requests, the tool calls and
- * `local_run.provider_completed` read as one timeline. Times are the
- * Computer's wall clock.
- */
-export class RunTimeline {
-  readonly #logger: AgentLogger;
-  readonly #runId: string;
-  readonly #attempt: number;
-  readonly #sequences = new Map<string, number>();
-  readonly #calledAt = new Map<string, number | undefined>();
-
-  constructor(logger: AgentLogger, runId: string, attempt: number) {
-    this.#logger = logger;
-    this.#runId = runId;
-    this.#attempt = attempt;
-  }
-
-  observe(event: RunEvent): void {
-    switch (event.type) {
-      case "model.responded": {
-        const agent = event.agent?.id ?? MAIN_AGENT;
-        const sequence = (this.#sequences.get(agent) ?? 0) + 1;
-        this.#sequences.set(agent, sequence);
-        this.#logger.log("info", "agent.model_request", {
-          run_id: this.#runId,
-          execution_attempt_count: this.#attempt,
-          agent,
-          ...(event.agent?.parentCallId === undefined
-            ? {}
-            : { parent_call_id: event.agent.parentCallId }),
-          sequence,
-          ...(event.model === undefined ? {} : { model: event.model }),
-          ...(event.messageId === undefined
-            ? {}
-            : { message_id: event.messageId }),
-          granularity: event.granularity,
-          started_at_unix_ms: event.startedAtUnixMs,
-          ...(event.firstItemAtUnixMs === undefined
-            ? {}
-            : {
-                first_item_at_unix_ms: event.firstItemAtUnixMs,
-                first_item_ms: event.firstItemAtUnixMs - event.startedAtUnixMs,
-              }),
-          responded_at_unix_ms: event.respondedAtUnixMs,
-          duration_ms: event.respondedAtUnixMs - event.startedAtUnixMs,
-          // The logger redacts any field named like a token, so the counts
-          // are named after their usage bucket.
-          usage_input: event.usage.input,
-          usage_cache_read: event.usage.cacheRead,
-          usage_cache_write: event.usage.cacheWrite,
-          usage_output: event.usage.output,
-          ...(event.usage.reasoning === undefined
-            ? {}
-            : { usage_reasoning: event.usage.reasoning }),
-        });
-        return;
-      }
-      case "tool.called":
-        this.#calledAt.set(event.callId, event.observedAtUnixMs);
-        return;
-      case "tool.returned": {
-        const calledAt = this.#calledAt.get(event.callId);
-        this.#calledAt.delete(event.callId);
-        this.#logger.log("info", "agent.tool_call", {
-          run_id: this.#runId,
-          execution_attempt_count: this.#attempt,
-          call_id: event.callId,
-          tool_name: event.toolName,
-          is_error: event.isError,
-          ...(calledAt === undefined ? {} : { called_at_unix_ms: calledAt }),
-          ...(event.observedAtUnixMs === undefined
-            ? {}
-            : { returned_at_unix_ms: event.observedAtUnixMs }),
-          ...(calledAt === undefined || event.observedAtUnixMs === undefined
-            ? {}
-            : { duration_ms: event.observedAtUnixMs - calledAt }),
-        });
-        return;
-      }
-      default:
-        return;
-    }
-  }
-}
 
 export const formatMessagesForRuntime = (
   messages: NonEmptyReadonlyArray<Message>,
@@ -2404,6 +2320,10 @@ export class RunLoop {
           });
         }
         timeline.observe(event);
+        if (shouldCheckMidTurnUsage(event)) {
+          const midTurnUsage = timeline.takeMidTurnUsageUpdate();
+          if (midTurnUsage) enqueue(midTurnUsage);
+        }
         replyDelivery.observe(event);
         // The first native compaction continues the recovery already visible during startup.
         if (
@@ -2441,6 +2361,8 @@ export class RunLoop {
       });
     } finally {
       cancelUnfinishedCompaction();
+      const finalUsage = timeline.takeFinalUsageUpdate();
+      if (finalUsage) enqueue(finalUsage);
       closed = true;
       notify();
       await drain;
@@ -2874,11 +2796,15 @@ function coalescePendingStatusUpdates(pending: RuntimeStatusUpdate[]) {
   const retained: RuntimeStatusUpdate[] = [];
   const updated = new Set<string>();
   let hasNewerStatus = false;
+  let hasNewerUsage = false;
   for (let index = pending.length - 1; index >= 0; index--) {
     const update = pending[index]!;
     if (update.type === "status.changed") {
       if (hasNewerStatus) continue;
       hasNewerStatus = true;
+    } else if (update.type === "usage.updated") {
+      if (hasNewerUsage) continue;
+      hasNewerUsage = true;
     } else if (update.type === "activity.updated") {
       if (updated.has(update.activityId)) continue;
       updated.add(update.activityId);

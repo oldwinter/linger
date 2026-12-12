@@ -2,7 +2,6 @@ package studio
 
 import (
 	"fmt"
-	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -626,6 +625,7 @@ func BuildSnapshot(input SnapshotInput) httpapi.LiveStudioSnapshotResponse {
 			ErrorStreak: errorStreak,
 			Compacting:  compactingByAgent[actorID] || runCompacting,
 		}
+		applyAgentContextTelemetry(&entry, profile.ContextWindow, agentRuns)
 
 		// Apply strict 7-state priority:
 		// 1. needs_you > 2. error > 3. waiting_quota > 4. look_around > 5. working > 6. done (15s TTL) > 7. idle
@@ -1175,10 +1175,12 @@ func BuildTimelapse(input TimelapseInput) httpapi.LiveStudioTimelapseResponse {
 	}
 
 	// 4. Local execution runs (exact active intervals + error / quota / compaction / standalone completion events).
+	var tokensProcessed int64
 	for _, run := range input.Runs {
 		if _, visible := visibleAgents[run.AgentActorID]; !visible {
 			continue
 		}
+		tokensProcessed += max(run.TotalTokens, 0)
 		start := run.CreatedAt.UTC()
 		if run.StartedAt != nil && !run.StartedAt.IsZero() {
 			start = run.StartedAt.UTC()
@@ -1261,6 +1263,7 @@ func BuildTimelapse(input TimelapseInput) httpapi.LiveStudioTimelapseResponse {
 		LookAroundSweeps:   len(lookAroundSweepKeys),
 		QuotaWaits:         len(quotaWaitKeys),
 		LocalSavingsUsd:    formatOptionalLocalSavings(input.LocalSavingsUSD),
+		TokensProcessed:    formatOptionalTokensProcessed(tokensProcessed),
 	}
 
 	return httpapi.LiveStudioTimelapseResponse{
@@ -1270,18 +1273,6 @@ func BuildTimelapse(input TimelapseInput) httpapi.LiveStudioTimelapseResponse {
 		Summary:     summary,
 		Events:      events,
 	}
-}
-
-func formatOptionalLocalSavings(raw float64) *float32 {
-	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
-		return nil
-	}
-	rounded := math.Round(raw*100) / 100
-	if rounded <= 0 {
-		return nil
-	}
-	val := float32(rounded)
-	return &val
 }
 
 func downsampleTimelapseEvents(events []httpapi.LiveStudioTimelapseEvent, limit int) []httpapi.LiveStudioTimelapseEvent {

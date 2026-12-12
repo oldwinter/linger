@@ -256,3 +256,46 @@ contextTelemetry:
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"
+tenantUsageSummary:
+  get:
+    operationId: getTenantUsageSummary
+    summary: Aggregate Tenant token usage, cache hit rate, compactions, cost/savings, and run health
+    parameters:
+      - name: tenantId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: range
+        in: query
+        required: false
+        description: Time window to aggregate (7d or 30d; defaults to 7d).
+        schema:
+          $ref: "../components/room-run-control.yaml#/components/schemas/TenantUsageSummaryRange"
+      - name: agent_actor_id
+        in: query
+        required: false
+        description: Optional Agent actor ID filter.
+        schema:
+          type: string
+      - name: room_id
+        in: query
+        required: false
+        description: Optional Room ID filter.
+        schema:
+          type: string
+    responses:
+      "200":
+        description: Tenant-scoped usage summary across authorized Agent runs.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/room-run-control.yaml#/components/schemas/TenantUsageSummary"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

@@ -1,6 +1,20 @@
-import type { TeamHubRuntimePresentationEventRecord } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRuntimePresentationEventRecord,
+  TeamHubUsageUpdatedEvent,
+} from "@/features/teamhub/teamhub-types";
 
 type RuntimeEvent = TeamHubRuntimePresentationEventRecord["event"];
+
+export function latestRuntimeUsageEvent(
+  records: readonly TeamHubRuntimePresentationEventRecord[] | undefined,
+): TeamHubUsageUpdatedEvent | undefined {
+  if (!records) return undefined;
+  for (let i = records.length - 1; i >= 0; i -= 1) {
+    const event = records[i]?.event;
+    if (event?.type === "usage.updated") return event;
+  }
+  return undefined;
+}
 
 export function runtimeStoppedEvent(
   records: readonly TeamHubRuntimePresentationEventRecord[] | undefined,
@@ -55,7 +69,8 @@ export function isRuntimePhaseNotice(activity: RuntimeActivityPresentation) {
         activity.title === "stop_review")) ||
     (activity.kind === "recovery" &&
       (activity.title === "model_retry" ||
-        activity.title === "context_compaction"))
+        activity.title === "context_compaction" ||
+        activity.title === "kv_cache_degraded"))
   );
 }
 
@@ -120,6 +135,7 @@ export interface RuntimeChatPresentation {
   currentStatus?: "queued" | "working" | "thinking" | "waiting_background";
   currentTitle?: string;
   items: readonly RuntimeChatPresentationItem[];
+  latestUsage?: TeamHubUsageUpdatedEvent;
 }
 
 type MutableActivity = RuntimeActivityPresentation & {
@@ -159,6 +175,7 @@ export function projectRuntimeChatPresentation(
     | "waiting_background"
     | undefined;
   let currentTitle: string | undefined;
+  let latestUsage: TeamHubUsageUpdatedEvent | undefined;
   let segment: MutableSegment | undefined;
 
   const flushSegment = () => {
@@ -256,6 +273,10 @@ export function projectRuntimeChatPresentation(
 
   for (const record of records) {
     const event = record.event;
+    if (event.type === "usage.updated") {
+      latestUsage = event;
+      continue;
+    }
     const selected = selectSegment(record);
     if (event.type === "status.changed") {
       if (event.status === "stopped") {
@@ -386,6 +407,7 @@ export function projectRuntimeChatPresentation(
     ...(currentStage === undefined ? {} : { currentStage }),
     ...(currentStatus === undefined ? {} : { currentStatus }),
     ...(currentTitle === undefined ? {} : { currentTitle }),
+    ...(latestUsage === undefined ? {} : { latestUsage }),
     items,
   };
 }

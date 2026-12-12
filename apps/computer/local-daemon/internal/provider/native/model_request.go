@@ -33,6 +33,11 @@ type ModelResponse struct {
 	// requests are attributed instead of summed into the parent.
 	Agent        string
 	ParentCallID string
+	// KVHitRatio, CumulativeKVHitRatio, and KVDegradedReason carry structured
+	// Pi local KV prefix cache diagnostics when observed on a Pi turn.
+	KVHitRatio           *float64
+	CumulativeKVHitRatio *float64
+	KVDegradedReason     string
 }
 
 // modelRequestClock derives each agent's request start and first item from

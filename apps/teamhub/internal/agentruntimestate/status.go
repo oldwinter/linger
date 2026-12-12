@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -489,6 +490,47 @@ type activityContentBlock struct {
 	Content string  `json:"content"`
 }
 
+type usageUpdatedTokenCounts struct {
+	Input      int64  `json:"input"`
+	CacheRead  int64  `json:"cache_read"`
+	CacheWrite int64  `json:"cache_write"`
+	Output     int64  `json:"output"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+}
+
+type usageUpdatedStep struct {
+	Sequence             int32                   `json:"sequence"`
+	Model                *string                 `json:"model,omitempty"`
+	Granularity          string                  `json:"granularity"`
+	StartedAtUnixMs      int64                   `json:"started_at_unix_ms"`
+	FirstItemAtUnixMs    *int64                  `json:"first_item_at_unix_ms,omitempty"`
+	RespondedAtUnixMs    int64                   `json:"responded_at_unix_ms"`
+	Usage                usageUpdatedTokenCounts `json:"usage"`
+	KVHitRatio           *float64                `json:"kv_hit_ratio,omitempty"`
+	CumulativeKVHitRatio *float64                `json:"cumulative_kv_hit_ratio,omitempty"`
+	KVDegradedReason     *string                 `json:"kv_degraded_reason,omitempty"`
+}
+
+type usageUpdatedEvent struct {
+	Type                 string                  `json:"type"`
+	Model                *string                 `json:"model,omitempty"`
+	Granularity          *string                 `json:"granularity,omitempty"`
+	StartedAtUnixMs      *int64                  `json:"started_at_unix_ms,omitempty"`
+	FirstItemAtUnixMs    *int64                  `json:"first_item_at_unix_ms,omitempty"`
+	RespondedAtUnixMs    *int64                  `json:"responded_at_unix_ms,omitempty"`
+	LastUsage            usageUpdatedTokenCounts `json:"last_usage"`
+	CumulativeUsage      usageUpdatedTokenCounts `json:"cumulative_usage"`
+	RequestCount         int32                   `json:"request_count"`
+	ToolCount            int32                   `json:"tool_count"`
+	ToolErrorCount       int32                   `json:"tool_error_count"`
+	ToolTotalMs          int64                   `json:"tool_total_ms"`
+	KVHitRatio           *float64                `json:"kv_hit_ratio,omitempty"`
+	CumulativeKVHitRatio *float64                `json:"cumulative_kv_hit_ratio,omitempty"`
+	KVDegradedReason     *string                 `json:"kv_degraded_reason,omitempty"`
+	Final                *bool                   `json:"final,omitempty"`
+	Steps                []usageUpdatedStep      `json:"steps,omitempty"`
+}
+
 func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentationEvent, error) {
 	if len(raw) == 0 || len(raw) > 200000 {
 		return normalizedPresentationEvent{}, ErrInvalid
@@ -552,9 +594,78 @@ func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentat
 		normalized, err := normalizedEvent(event.Type, event)
 		normalized.ActivityID, normalized.Outcome = event.ActivityID, event.Outcome
 		return normalized, err
+	case "usage.updated":
+		var event usageUpdatedEvent
+		if strictJSON(raw, &event) != nil || !validUsageUpdatedEvent(event) {
+			return normalizedPresentationEvent{}, ErrInvalid
+		}
+		return normalizedEvent(event.Type, event)
 	default:
 		return normalizedPresentationEvent{}, ErrInvalid
 	}
+}
+
+func validUsageUpdatedGranularity(value string) bool {
+	return value == "delta" || value == "block" || value == "item"
+}
+
+func validUsageUpdatedCounts(counts usageUpdatedTokenCounts) bool {
+	return counts.Input >= 0 && counts.CacheRead >= 0 && counts.CacheWrite >= 0 && counts.Output >= 0 &&
+		(counts.Reasoning == nil || *counts.Reasoning >= 0)
+}
+
+func validUsageUpdatedRatio(ratio *float64) bool {
+	if ratio == nil {
+		return true
+	}
+	return !math.IsNaN(*ratio) && !math.IsInf(*ratio, 0) && *ratio >= 0 && *ratio <= 1
+}
+
+func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
+	if event.Type != "usage.updated" ||
+		!validUsageUpdatedCounts(event.LastUsage) ||
+		!validUsageUpdatedCounts(event.CumulativeUsage) ||
+		event.RequestCount < 0 || event.ToolCount < 0 || event.ToolErrorCount < 0 || event.ToolTotalMs < 0 ||
+		!validUsageUpdatedRatio(event.KVHitRatio) ||
+		!validUsageUpdatedRatio(event.CumulativeKVHitRatio) ||
+		len(event.Steps) > 32 {
+		return false
+	}
+	if event.Model != nil && (strings.TrimSpace(*event.Model) == "" || len([]rune(*event.Model)) > 200) {
+		return false
+	}
+	if event.Granularity != nil && !validUsageUpdatedGranularity(*event.Granularity) {
+		return false
+	}
+	if event.StartedAtUnixMs != nil && *event.StartedAtUnixMs < 0 {
+		return false
+	}
+	if event.FirstItemAtUnixMs != nil && *event.FirstItemAtUnixMs < 0 {
+		return false
+	}
+	if event.RespondedAtUnixMs != nil && *event.RespondedAtUnixMs < 0 {
+		return false
+	}
+	if event.KVDegradedReason != nil && (strings.TrimSpace(*event.KVDegradedReason) == "" || len([]rune(*event.KVDegradedReason)) > 64) {
+		return false
+	}
+	for _, step := range event.Steps {
+		if step.Sequence < 1 || !validUsageUpdatedGranularity(step.Granularity) ||
+			step.StartedAtUnixMs < 0 || step.RespondedAtUnixMs < 0 ||
+			(step.FirstItemAtUnixMs != nil && *step.FirstItemAtUnixMs < 0) ||
+			!validUsageUpdatedCounts(step.Usage) ||
+			!validUsageUpdatedRatio(step.KVHitRatio) ||
+			!validUsageUpdatedRatio(step.CumulativeKVHitRatio) {
+			return false
+		}
+		if step.Model != nil && (strings.TrimSpace(*step.Model) == "" || len([]rune(*step.Model)) > 200) {
+			return false
+		}
+		if step.KVDegradedReason != nil && (strings.TrimSpace(*step.KVDegradedReason) == "" || len([]rune(*step.KVDegradedReason)) > 64) {
+			return false
+		}
+	}
+	return true
 }
 
 func validActivityKind(value string) bool {

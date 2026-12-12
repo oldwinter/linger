@@ -1,0 +1,309 @@
+import { useMemo, useState } from "react";
+
+import { formatCompactTokens } from "@/components/ui/telemetry-viz";
+import type { TeamHubTenantUsageDailyBucket } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { usageTelemetryMessages as m } from "./usage-telemetry.messages";
+
+export interface DailyTokenBarChartProps {
+  readonly buckets: readonly TeamHubTenantUsageDailyBucket[];
+  readonly className?: string;
+}
+
+const CHART_WIDTH = 720;
+const CHART_HEIGHT = 200;
+const PAD_LEFT = 46;
+const PAD_RIGHT = 12;
+const PAD_TOP = 14;
+const PAD_BOTTOM = 26;
+const INNER_WIDTH = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
+const INNER_HEIGHT = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
+
+function formatShortDate(isoDay: string): string {
+  // isoDay is YYYY-MM-DD (UTC).
+  const parts = isoDay.split("-");
+  if (parts.length !== 3) return isoDay;
+  return `${parts[1]}/${parts[2]}`;
+}
+
+function niceAxisCeiling(maxValue: number): number {
+  if (!Number.isFinite(maxValue) || maxValue <= 0) return 1_000;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(maxValue)));
+  const normalized = maxValue / magnitude;
+  if (normalized <= 1.2) return 1.2 * magnitude;
+  if (normalized <= 2) return 2 * magnitude;
+  if (normalized <= 5) return 5 * magnitude;
+  return 10 * magnitude;
+}
+
+/**
+ * Pure SVG stacked daily token chart using Town Nature tokens (`Local`,
+ * `Cloud Cached`, `Cloud Uncached`, `Output`) with hover/focus crosshair
+ * inspection and zero external charting dependencies.
+ */
+export function DailyTokenBarChart({
+  buckets,
+  className,
+}: DailyTokenBarChartProps) {
+  const t = useT();
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+
+  const seriesMeta = useMemo(
+    () => [
+      {
+        color: "var(--telemetry-weights)",
+        id: "local",
+        label: t(m.seriesLocal),
+      },
+      {
+        color: "var(--telemetry-kv)",
+        id: "cloud-cached",
+        label: t(m.seriesCloudCached),
+      },
+      {
+        color: "var(--telemetry-apps)",
+        id: "cloud-uncached",
+        label: t(m.seriesCloudUncached),
+      },
+      {
+        color: "var(--telemetry-compute)",
+        id: "output",
+        label: t(m.seriesOutput),
+      },
+    ],
+    [t],
+  );
+
+  const totals = useMemo(
+    () =>
+      buckets.map(
+        (b) =>
+          b.local_tokens +
+          b.cloud_cached_tokens +
+          b.cloud_uncached_tokens +
+          b.output_tokens,
+      ),
+    [buckets],
+  );
+  const rawMax = totals.reduce((acc, v) => Math.max(acc, v), 0);
+  const ceiling = niceAxisCeiling(rawMax);
+  const yTicks = [0, 0.5, 1];
+
+  const count = Math.max(1, buckets.length);
+  const slotWidth = INNER_WIDTH / count;
+  const barWidth = Math.max(
+    4,
+    Math.min(34, slotWidth * (count > 14 ? 0.66 : 0.56)),
+  );
+
+  const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : 5;
+  const hoveredBucket =
+    activeIndex !== null && activeIndex >= 0 && activeIndex < buckets.length
+      ? buckets[activeIndex]
+      : null;
+
+  return (
+    <div className={cn("w-full", className)} data-testid="daily-token-chart">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-muted-foreground">
+          {seriesMeta.map((series) => (
+            <span className="inline-flex items-center gap-1.5" key={series.id}>
+              <span
+                aria-hidden="true"
+                className="size-2 shrink-0 rounded-[2px]"
+                style={{ backgroundColor: series.color }}
+              />
+              <span>{series.label}</span>
+            </span>
+          ))}
+        </div>
+
+        {hoveredBucket ? (
+          <div
+            className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-md border border-border bg-muted/60 px-2 py-0.5 text-[11px] text-foreground tabular-nums"
+            data-testid="daily-token-chart-tooltip"
+          >
+            <span className="font-mono text-[10.5px] text-muted-foreground">
+              {hoveredBucket.date}
+            </span>
+            <span className="font-medium">
+              {formatCompactTokens(
+                hoveredBucket.local_tokens +
+                  hoveredBucket.cloud_cached_tokens +
+                  hoveredBucket.cloud_uncached_tokens +
+                  hoveredBucket.output_tokens,
+              )}
+            </span>
+            <span className="text-muted-foreground">
+              {t(m.tooltipRuns, { count: hoveredBucket.runs })}
+            </span>
+            {hoveredBucket.compactions > 0 ? (
+              <span className="text-muted-foreground">
+                {t(m.tooltipCompactions, { count: hoveredBucket.compactions })}
+              </span>
+            ) : null}
+            {hoveredBucket.failures > 0 ? (
+              <span className="text-app-danger">
+                {t(m.tooltipFailures, { count: hoveredBucket.failures })}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="relative w-full overflow-hidden">
+        <svg
+          aria-label={t(m.dailyChartAria)}
+          className="block h-auto w-full select-none"
+          onMouseLeave={() => setActiveIndex(null)}
+          role="img"
+          viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
+        >
+          {/* Horizontal grid hairlines & Y-axis ticks */}
+          {yTicks.map((ratio) => {
+            const y = PAD_TOP + INNER_HEIGHT * (1 - ratio);
+            const value = ceiling * ratio;
+            return (
+              <g key={ratio}>
+                <line
+                  stroke="hsl(var(--town-border))"
+                  strokeDasharray={ratio === 0 ? undefined : "2 3"}
+                  strokeWidth={1}
+                  x1={PAD_LEFT}
+                  x2={CHART_WIDTH - PAD_RIGHT}
+                  y1={y}
+                  y2={y}
+                />
+                <text
+                  dominantBaseline="middle"
+                  fill="hsl(var(--town-muted-foreground))"
+                  fontSize="10"
+                  textAnchor="end"
+                  x={PAD_LEFT - 6}
+                  y={y}
+                >
+                  {ratio === 0 ? "0" : formatCompactTokens(value)}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Crosshair guide for hovered / focused day */}
+          {activeIndex !== null ? (
+            <line
+              stroke="hsl(var(--town-border-hover))"
+              strokeDasharray="2 2"
+              strokeWidth={1}
+              x1={PAD_LEFT + activeIndex * slotWidth + slotWidth / 2}
+              x2={PAD_LEFT + activeIndex * slotWidth + slotWidth / 2}
+              y1={PAD_TOP}
+              y2={PAD_TOP + INNER_HEIGHT}
+            />
+          ) : null}
+
+          {/* Stacked day columns */}
+          {buckets.map((bucket, index) => {
+            const centerX = PAD_LEFT + index * slotWidth + slotWidth / 2;
+            const barX = centerX - barWidth / 2;
+            const segments = [
+              {
+                color: "var(--telemetry-weights)",
+                id: "local",
+                value: bucket.local_tokens,
+              },
+              {
+                color: "var(--telemetry-kv)",
+                id: "cloud-cached",
+                value: bucket.cloud_cached_tokens,
+              },
+              {
+                color: "var(--telemetry-apps)",
+                id: "cloud-uncached",
+                value: bucket.cloud_uncached_tokens,
+              },
+              {
+                color: "var(--telemetry-compute)",
+                id: "output",
+                value: bucket.output_tokens,
+              },
+            ].filter((seg) => seg.value > 0);
+
+            let cursorY = PAD_TOP + INNER_HEIGHT;
+            const showDateLabel =
+              index === 0 ||
+              index === buckets.length - 1 ||
+              index % labelStep === 0;
+            const isHovered = activeIndex === index;
+
+            return (
+              <g
+                className="cursor-pointer"
+                data-day={bucket.date}
+                key={bucket.date}
+                onBlur={() => setActiveIndex(null)}
+                onFocus={() => setActiveIndex(index)}
+                onMouseEnter={() => setActiveIndex(index)}
+                tabIndex={0}
+              >
+                <rect
+                  fill={
+                    isHovered ? "hsl(var(--town-muted) / 0.55)" : "transparent"
+                  }
+                  height={INNER_HEIGHT}
+                  rx={3}
+                  width={Math.max(slotWidth - 2, barWidth)}
+                  x={PAD_LEFT + index * slotWidth + 1}
+                  y={PAD_TOP}
+                />
+                {segments.map((seg, segIdx) => {
+                  const h = Math.max(1.5, (seg.value / ceiling) * INNER_HEIGHT);
+                  const y = Math.max(PAD_TOP, cursorY - h);
+                  const clampedH = Math.max(0, cursorY - y);
+                  cursorY = y;
+                  const isTop = segIdx === segments.length - 1;
+                  return (
+                    <rect
+                      fill={seg.color}
+                      height={clampedH}
+                      key={seg.id}
+                      opacity={activeIndex === null || isHovered ? 0.94 : 0.65}
+                      rx={isTop ? 2 : 0}
+                      width={barWidth}
+                      x={barX}
+                      y={y}
+                    />
+                  );
+                })}
+                {bucket.failures > 0 ? (
+                  <circle
+                    cx={centerX}
+                    cy={Math.max(PAD_TOP + 3, cursorY - 5)}
+                    fill="var(--telemetry-bad)"
+                    r={2.5}
+                  />
+                ) : null}
+                {showDateLabel ? (
+                  <text
+                    fill={
+                      isHovered
+                        ? "hsl(var(--town-foreground))"
+                        : "hsl(var(--town-muted-foreground))"
+                    }
+                    fontSize="10"
+                    textAnchor="middle"
+                    x={centerX}
+                    y={CHART_HEIGHT - 8}
+                  >
+                    {formatShortDate(bucket.date)}
+                  </text>
+                ) : null}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </div>
+  );
+}

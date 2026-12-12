@@ -389,18 +389,19 @@ type RoomContextRunUsageRow struct {
 // RoomAgentContextTelemetryInput holds the database facts for one Agent member
 // in a Room or Side Chat.
 type RoomAgentContextTelemetryInput struct {
-	AgentActorID       string
-	AgentDisplayName   string
-	RuntimeType        string
-	RuntimeModel       string
-	RuntimeDiagnostics []byte
-	LocalModelSnapshot []byte
-	HasContext         bool
-	HasSession         bool
-	SessionUpdatedAt   pgtype.Timestamptz
-	CompactionState    []byte
-	ContextUpdatedAt   pgtype.Timestamptz
-	Runs               []RoomContextRunUsageRow
+	AgentActorID              string
+	AgentDisplayName          string
+	RuntimeType               string
+	RuntimeModel              string
+	RuntimeDiagnostics        []byte
+	LocalModelSnapshot        []byte
+	HasContext                bool
+	HasSession                bool
+	SessionUpdatedAt          pgtype.Timestamptz
+	CompactionState           []byte
+	ContextUpdatedAt          pgtype.Timestamptz
+	Runs                      []RoomContextRunUsageRow
+	LatestUsageUpdatedPayload []byte
 }
 
 // BuildRoomAgentContextTelemetry projects an Agent's persisted runs, session
@@ -606,6 +607,7 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 			hitPct := roundOneDecimal(clampFloat64((float64(cacheRead)/float64(promptTokens))*100, 0, 100))
 			last.CacheHitPct = &hitPct
 		}
+		applyPersistedUsageUpdatedKV(last, input.LatestUsageUpdatedPayload)
 		entry.LastUsage = last
 	}
 
@@ -733,4 +735,31 @@ func clampFloat64(value, minVal, maxVal float64) float64 {
 
 func roundOneDecimal(value float64) float64 {
 	return math.Round(value*10) / 10
+}
+
+func applyPersistedUsageUpdatedKV(last *httpapi.RoomContextLastUsage, raw []byte) {
+	if last == nil || len(raw) == 0 {
+		return
+	}
+	var payload struct {
+		KVHitRatio           *float64 `json:"kv_hit_ratio"`
+		CumulativeKVHitRatio *float64 `json:"cumulative_kv_hit_ratio"`
+		KVDegradedReason     *string  `json:"kv_degraded_reason"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return
+	}
+	if payload.KVHitRatio != nil && !math.IsNaN(*payload.KVHitRatio) && !math.IsInf(*payload.KVHitRatio, 0) {
+		v := clampFloat64(*payload.KVHitRatio, 0, 1)
+		last.KvHitRatio = &v
+	}
+	if payload.CumulativeKVHitRatio != nil && !math.IsNaN(*payload.CumulativeKVHitRatio) && !math.IsInf(*payload.CumulativeKVHitRatio, 0) {
+		v := clampFloat64(*payload.CumulativeKVHitRatio, 0, 1)
+		last.CumulativeKvHitRatio = &v
+	}
+	if payload.KVDegradedReason != nil {
+		if reason := strings.TrimSpace(*payload.KVDegradedReason); reason != "" && len(reason) <= 64 {
+			last.KvDegradedReason = &reason
+		}
+	}
 }

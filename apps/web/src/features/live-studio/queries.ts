@@ -23,6 +23,7 @@ const EMPTY_TIMELAPSE_SUMMARY: LiveStudioTimelapseSummary = {
   look_around_sweeps: 0,
   merged_prs: 0,
   quota_waits: 0,
+  tokens_processed: 0,
 };
 
 /**

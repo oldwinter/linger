@@ -590,6 +590,27 @@ func (e AgentRuntimeSharedTaskScopeVersion) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeTurnMetricsGranularity.
+const (
+	AgentRuntimeTurnMetricsGranularityBlock AgentRuntimeTurnMetricsGranularity = "block"
+	AgentRuntimeTurnMetricsGranularityDelta AgentRuntimeTurnMetricsGranularity = "delta"
+	AgentRuntimeTurnMetricsGranularityItem  AgentRuntimeTurnMetricsGranularity = "item"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeTurnMetricsGranularity enum.
+func (e AgentRuntimeTurnMetricsGranularity) Valid() bool {
+	switch e {
+	case AgentRuntimeTurnMetricsGranularityBlock:
+		return true
+	case AgentRuntimeTurnMetricsGranularityDelta:
+		return true
+	case AgentRuntimeTurnMetricsGranularityItem:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeWorkingStatusChangedEventStage.
 const (
 	LoadingLocalModel AgentRuntimeWorkingStatusChangedEventStage = "loading_local_model"
@@ -4054,6 +4075,57 @@ type AgentRuntimeTaskSkill struct {
 	Description    string                   `json:"description"`
 	Name           string                   `json:"name"`
 	ThinkingEffort *TaskSkillThinkingEffort `json:"thinking_effort,omitempty"`
+}
+
+// AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+type AgentRuntimeTurnMetricsGranularity string
+
+// AgentRuntimeTurnMetricsStep defines model for AgentRuntimeTurnMetricsStep.
+type AgentRuntimeTurnMetricsStep struct {
+	CumulativeKvHitRatio *float64 `json:"cumulative_kv_hit_ratio,omitempty"`
+	FirstItemAtUnixMs    *int64   `json:"first_item_at_unix_ms,omitempty"`
+
+	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+	Granularity       AgentRuntimeTurnMetricsGranularity `json:"granularity"`
+	KvDegradedReason  *string                            `json:"kv_degraded_reason,omitempty"`
+	KvHitRatio        *float64                           `json:"kv_hit_ratio,omitempty"`
+	Model             *string                            `json:"model,omitempty"`
+	RespondedAtUnixMs int64                              `json:"responded_at_unix_ms"`
+	Sequence          int32                              `json:"sequence"`
+	StartedAtUnixMs   int64                              `json:"started_at_unix_ms"`
+	Usage             AgentRuntimeUsageTokenCounts       `json:"usage"`
+}
+
+// AgentRuntimeUsageTokenCounts defines model for AgentRuntimeUsageTokenCounts.
+type AgentRuntimeUsageTokenCounts struct {
+	CacheRead  int64  `json:"cache_read"`
+	CacheWrite int64  `json:"cache_write"`
+	Input      int64  `json:"input"`
+	Output     int64  `json:"output"`
+	Reasoning  *int64 `json:"reasoning,omitempty"`
+}
+
+// AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
+type AgentRuntimeUsageUpdatedEvent struct {
+	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
+	Final                *bool                        `json:"final,omitempty"`
+	FirstItemAtUnixMs    *int64                       `json:"first_item_at_unix_ms,omitempty"`
+
+	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
+	Granularity       *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
+	KvDegradedReason  *string                             `json:"kv_degraded_reason,omitempty"`
+	KvHitRatio        *float64                            `json:"kv_hit_ratio,omitempty"`
+	LastUsage         AgentRuntimeUsageTokenCounts        `json:"last_usage"`
+	Model             *string                             `json:"model,omitempty"`
+	RequestCount      int32                               `json:"request_count"`
+	RespondedAtUnixMs *int64                              `json:"responded_at_unix_ms,omitempty"`
+	StartedAtUnixMs   *int64                              `json:"started_at_unix_ms,omitempty"`
+	Steps             *[]AgentRuntimeTurnMetricsStep      `json:"steps,omitempty"`
+	ToolCount         int32                               `json:"tool_count"`
+	ToolErrorCount    int32                               `json:"tool_error_count"`
+	ToolTotalMs       int64                               `json:"tool_total_ms"`
+	Type              string                              `json:"type"`
 }
 
 // AgentRuntimeWaitingContexts defines model for AgentRuntimeWaitingContexts.
@@ -7657,6 +7729,34 @@ func (t *AgentRuntimeOfferedPresentationEvent) MergeAgentRuntimeActivityFinished
 	return err
 }
 
+// AsAgentRuntimeUsageUpdatedEvent returns the union data inside the AgentRuntimeOfferedPresentationEvent as a AgentRuntimeUsageUpdatedEvent
+func (t AgentRuntimeOfferedPresentationEvent) AsAgentRuntimeUsageUpdatedEvent() (AgentRuntimeUsageUpdatedEvent, error) {
+	var body AgentRuntimeUsageUpdatedEvent
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromAgentRuntimeUsageUpdatedEvent overwrites any union data inside the AgentRuntimeOfferedPresentationEvent as the provided AgentRuntimeUsageUpdatedEvent
+func (t *AgentRuntimeOfferedPresentationEvent) FromAgentRuntimeUsageUpdatedEvent(v AgentRuntimeUsageUpdatedEvent) error {
+	v.Type = "usage.updated"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeAgentRuntimeUsageUpdatedEvent performs a merge with any union data inside the AgentRuntimeOfferedPresentationEvent, using the provided AgentRuntimeUsageUpdatedEvent
+func (t *AgentRuntimeOfferedPresentationEvent) MergeAgentRuntimeUsageUpdatedEvent(v AgentRuntimeUsageUpdatedEvent) error {
+	v.Type = "usage.updated"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 func (t AgentRuntimeOfferedPresentationEvent) Discriminator() (string, error) {
 	var discriminator struct {
 		Discriminator string `json:"type"`
@@ -7681,6 +7781,8 @@ func (t AgentRuntimeOfferedPresentationEvent) ValueByDiscriminator() (interface{
 		return t.AsAgentRuntimePlanUpdatedEvent()
 	case "status.changed":
 		return t.AsAgentRuntimeWorkingStatusChangedEvent()
+	case "usage.updated":
+		return t.AsAgentRuntimeUsageUpdatedEvent()
 	default:
 		return nil, errors.New("unknown discriminator value: " + discriminator)
 	}

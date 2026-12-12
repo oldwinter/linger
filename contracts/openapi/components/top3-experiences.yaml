@@ -413,6 +413,19 @@ components:
           type: string
           format: date-time
           nullable: true
+        context_occupancy_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          nullable: true
+          description: Latest active room context window occupancy percentage for this Agent; omitted or null when unavailable.
+        context_window:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Resolved effective context window size in tokens for this Agent; omitted or null when unknown.
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
 
@@ -514,6 +527,11 @@ components:
           type: number
           minimum: 0
           description: Estimated USD saved by local inference during the timelapse window; omitted when <= 0.
+        tokens_processed:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total tokens processed across authorized Agent runs during the timelapse window.
 
     LiveStudioTimelapseEvent:
       type: object

@@ -344,6 +344,23 @@ components:
           minimum: 0
           maximum: 100
           description: Prompt prefix cache hit ratio (cache_read / prompt_tokens * 100) when prompt tokens are non-zero.
+        kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Latest Pi local KV prefix cache hit ratio in [0, 1] when reported.
+        cumulative_kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+          description: Cumulative Pi local KV prefix cache hit ratio in [0, 1] across the run when reported.
+        kv_degraded_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Structured Pi KV cache degradation reason (e.g. prefix_eviction, hit_ratio_drop, consecutive_low_hit, deferred_tools_loaded).
     RoomContextSessionUsage:
       type: object
       additionalProperties: false
@@ -510,3 +527,335 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/RoomAgentContextTelemetry"
+    TenantUsageSummaryRange:
+      type: string
+      enum: [7d, 30d]
+      x-enum-varnames:
+        - TenantUsageSummaryRange7d
+        - TenantUsageSummaryRange30d
+      description: Time window for Tenant usage aggregation.
+    TenantUsageKpiSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - total_tokens
+        - local_tokens
+        - cloud_tokens
+        - cache_read_tokens
+        - cache_hit_pct
+        - compaction_count
+        - total_runs
+        - succeeded_runs
+        - failed_runs
+        - canceled_runs
+        - estimated_cloud_cost_usd
+        - local_savings_usd
+      properties:
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        local_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cloud_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_read_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_hit_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        compaction_count:
+          type: integer
+          format: int64
+          minimum: 0
+        total_runs:
+          type: integer
+          format: int64
+          minimum: 0
+        succeeded_runs:
+          type: integer
+          format: int64
+          minimum: 0
+        failed_runs:
+          type: integer
+          format: int64
+          minimum: 0
+        canceled_runs:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_cloud_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        local_savings_usd:
+          type: number
+          format: double
+          minimum: 0
+    TenantUsageDailyBucket:
+      type: object
+      additionalProperties: false
+      required:
+        - date
+        - local_tokens
+        - cloud_cached_tokens
+        - cloud_uncached_tokens
+        - output_tokens
+        - runs
+        - compactions
+        - failures
+      properties:
+        date:
+          type: string
+          minLength: 10
+          maxLength: 10
+          description: UTC calendar day in YYYY-MM-DD format.
+        local_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cloud_cached_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cloud_uncached_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        runs:
+          type: integer
+          format: int64
+          minimum: 0
+        compactions:
+          type: integer
+          format: int64
+          minimum: 0
+        failures:
+          type: integer
+          format: int64
+          minimum: 0
+    TenantUsageAgentBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - agent_actor_id
+        - agent_display_name
+        - total_tokens
+        - local_tokens
+        - cloud_tokens
+        - cache_hit_pct
+        - compactions
+        - runs
+        - failed_runs
+        - avg_duration_ms
+        - local_share_pct
+        - estimated_cloud_cost_usd
+        - local_savings_usd
+      properties:
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_display_name:
+          type: string
+          maxLength: 120
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        local_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cloud_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_hit_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        compactions:
+          type: integer
+          format: int64
+          minimum: 0
+        runs:
+          type: integer
+          format: int64
+          minimum: 0
+        failed_runs:
+          type: integer
+          format: int64
+          minimum: 0
+        avg_duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        local_share_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        estimated_cloud_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        local_savings_usd:
+          type: number
+          format: double
+          minimum: 0
+    TenantUsageModelBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - provider
+        - model
+        - is_local
+        - total_tokens
+        - cache_hit_pct
+        - runs
+        - estimated_cloud_cost_usd
+        - local_savings_usd
+      properties:
+        provider:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 128
+        is_local:
+          type: boolean
+        total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_hit_pct:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        runs:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_cloud_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        local_savings_usd:
+          type: number
+          format: double
+          minimum: 0
+    TenantUsageFailureCodeCount:
+      type: object
+      additionalProperties: false
+      required: [code, count]
+      properties:
+        code:
+          type: string
+          minLength: 1
+          maxLength: 128
+        count:
+          type: integer
+          format: int64
+          minimum: 1
+    TenantUsageRecentRunStatus:
+      type: string
+      enum: [succeeded, failed, canceled, running, queued]
+      x-enum-varnames:
+        - TenantUsageRecentRunStatusSucceeded
+        - TenantUsageRecentRunStatusFailed
+        - TenantUsageRecentRunStatusCanceled
+        - TenantUsageRecentRunStatusRunning
+        - TenantUsageRecentRunStatusQueued
+    TenantUsageRecentRun:
+      type: object
+      additionalProperties: false
+      required:
+        - run_id
+        - agent_actor_id
+        - status
+        - prompt_tokens
+        - output_tokens
+        - duration_ms
+        - created_at
+      properties:
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/TenantUsageRecentRunStatus"
+        prompt_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        duration_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        failure_code:
+          type: string
+          minLength: 1
+          maxLength: 128
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    TenantUsageSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - tenant_id
+        - range
+        - generated_at
+        - kpi
+        - daily
+        - by_agent
+        - by_model
+        - by_failure_code
+      properties:
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        range:
+          $ref: "#/components/schemas/TenantUsageSummaryRange"
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        kpi:
+          $ref: "#/components/schemas/TenantUsageKpiSummary"
+        daily:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantUsageDailyBucket"
+        by_agent:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantUsageAgentBreakdown"
+        by_model:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantUsageModelBreakdown"
+        by_failure_code:
+          type: array
+          items:
+            $ref: "#/components/schemas/TenantUsageFailureCodeCount"
+        recent_runs:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/TenantUsageRecentRun"

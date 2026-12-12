@@ -1575,6 +1575,163 @@ components:
           description: >-
             Present only when the Agent declared, when sending this output, that more work in the same turn follows.
             Clients must not treat the linked reply as the turn's final reply.
+    AgentRuntimeUsageTokenCounts:
+      type: object
+      additionalProperties: false
+      required: [input, cache_read, cache_write, output]
+      properties:
+        input:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_read:
+          type: integer
+          format: int64
+          minimum: 0
+        cache_write:
+          type: integer
+          format: int64
+          minimum: 0
+        output:
+          type: integer
+          format: int64
+          minimum: 0
+        reasoning:
+          type: integer
+          format: int64
+          minimum: 0
+    AgentRuntimeTurnMetricsGranularity:
+      type: string
+      enum: [delta, block, item]
+      x-enum-varnames:
+        - AgentRuntimeTurnMetricsGranularityDelta
+        - AgentRuntimeTurnMetricsGranularityBlock
+        - AgentRuntimeTurnMetricsGranularityItem
+      description: >-
+        Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity),
+        block (first content block on Claude), or item (whole message item on Codex).
+    AgentRuntimeTurnMetricsStep:
+      type: object
+      additionalProperties: false
+      required:
+        - sequence
+        - granularity
+        - started_at_unix_ms
+        - responded_at_unix_ms
+        - usage
+      properties:
+        sequence:
+          type: integer
+          format: int32
+          minimum: 1
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+        granularity:
+          $ref: "#/components/schemas/AgentRuntimeTurnMetricsGranularity"
+        started_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        first_item_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        responded_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        usage:
+          $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        cumulative_kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        kv_degraded_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+    AgentRuntimeUsageUpdatedEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - type
+        - last_usage
+        - cumulative_usage
+        - request_count
+        - tool_count
+        - tool_error_count
+        - tool_total_ms
+      properties:
+        type:
+          type: string
+          const: usage.updated
+        model:
+          type: string
+          minLength: 1
+          maxLength: 200
+        granularity:
+          $ref: "#/components/schemas/AgentRuntimeTurnMetricsGranularity"
+        started_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        first_item_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        responded_at_unix_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        last_usage:
+          $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        cumulative_usage:
+          $ref: "#/components/schemas/AgentRuntimeUsageTokenCounts"
+        request_count:
+          type: integer
+          format: int32
+          minimum: 0
+        tool_count:
+          type: integer
+          format: int32
+          minimum: 0
+        tool_error_count:
+          type: integer
+          format: int32
+          minimum: 0
+        tool_total_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        cumulative_kv_hit_ratio:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        kv_degraded_reason:
+          type: string
+          minLength: 1
+          maxLength: 64
+        final:
+          type: boolean
+        steps:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/AgentRuntimeTurnMetricsStep"
     AgentRuntimeOfferedPresentationEvent:
       oneOf:
         - $ref: "#/components/schemas/AgentRuntimeWorkingStatusChangedEvent"
@@ -1582,6 +1739,7 @@ components:
         - $ref: "#/components/schemas/AgentRuntimeActivityStartedEvent"
         - $ref: "#/components/schemas/AgentRuntimeActivityUpdatedEvent"
         - $ref: "#/components/schemas/AgentRuntimeActivityFinishedEvent"
+        - $ref: "#/components/schemas/AgentRuntimeUsageUpdatedEvent"
       discriminator:
         propertyName: type
         mapping:
@@ -1590,6 +1748,7 @@ components:
           activity.started: "#/components/schemas/AgentRuntimeActivityStartedEvent"
           activity.updated: "#/components/schemas/AgentRuntimeActivityUpdatedEvent"
           activity.finished: "#/components/schemas/AgentRuntimeActivityFinishedEvent"
+          usage.updated: "#/components/schemas/AgentRuntimeUsageUpdatedEvent"
     AgentRuntimePersistedPresentationEvent:
       oneOf:
         - $ref: "#/components/schemas/AgentRuntimeWorkingStatusChangedEvent"
@@ -1599,6 +1758,7 @@ components:
         - $ref: "#/components/schemas/AgentRuntimeActivityUpdatedEvent"
         - $ref: "#/components/schemas/AgentRuntimeActivityFinishedEvent"
         - $ref: "#/components/schemas/AgentRuntimePresentationOutputCreatedEvent"
+        - $ref: "#/components/schemas/AgentRuntimeUsageUpdatedEvent"
     AgentRuntimeOfferedPresentationEventItem:
       type: object
       additionalProperties: false

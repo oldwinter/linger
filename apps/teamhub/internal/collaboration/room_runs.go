@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -101,6 +103,7 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 	}
 
 	runsByContext := make(map[string][]agentruntimestate.RoomContextRunUsageRow, len(contextKeys))
+	latestRunIDByContext := make(map[string]string, len(contextKeys))
 	if len(contextKeys) > 0 {
 		usageRows, usageErr := s.queries.ListAgentLocalRunUsagesByContextKeys(ctx, contextKeys)
 		if usageErr != nil {
@@ -115,24 +118,44 @@ func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, s
 				FinishedAt: usageRow.FinishedAt,
 				UpdatedAt:  usageRow.UpdatedAt,
 			})
+			latestRunIDByContext[usageRow.ContextKey] = usageRow.RunID
+		}
+	}
+
+	latestUsageUpdatedByRunID := make(map[string][]byte, len(latestRunIDByContext))
+	if len(latestRunIDByContext) > 0 {
+		latestRunIDs := make([]string, 0, len(latestRunIDByContext))
+		for _, runID := range latestRunIDByContext {
+			if runID != "" {
+				latestRunIDs = append(latestRunIDs, runID)
+			}
+		}
+		if len(latestRunIDs) > 0 {
+			if eventRows, eventErr := s.queries.ListLatestAgentRuntimeUsageUpdatedByRunIDs(ctx, latestRunIDs); eventErr == nil {
+				for _, ev := range eventRows {
+					latestUsageUpdatedByRunID[ev.LocalRunID] = ev.Payload
+				}
+			}
 		}
 	}
 
 	items := make([]httpapi.RoomAgentContextTelemetry, 0, len(baseRows))
 	for _, row := range baseRows {
+		latestRunID := latestRunIDByContext[row.ContextKey]
 		items = append(items, agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
-			AgentActorID:       row.AgentActorID,
-			AgentDisplayName:   row.AgentDisplayName,
-			RuntimeType:        row.RuntimeType,
-			RuntimeModel:       row.RuntimeModel,
-			RuntimeDiagnostics: row.RuntimeDiagnostics,
-			LocalModelSnapshot: row.LocalModelSnapshot,
-			HasContext:         row.ContextKey != "",
-			HasSession:         row.HasSession,
-			SessionUpdatedAt:   row.SessionUpdatedAt,
-			CompactionState:    row.CompactionState,
-			ContextUpdatedAt:   row.ContextUpdatedAt,
-			Runs:               runsByContext[row.ContextKey],
+			AgentActorID:              row.AgentActorID,
+			AgentDisplayName:          row.AgentDisplayName,
+			RuntimeType:               row.RuntimeType,
+			RuntimeModel:              row.RuntimeModel,
+			RuntimeDiagnostics:        row.RuntimeDiagnostics,
+			LocalModelSnapshot:        row.LocalModelSnapshot,
+			HasContext:                row.ContextKey != "",
+			HasSession:                row.HasSession,
+			SessionUpdatedAt:          row.SessionUpdatedAt,
+			CompactionState:           row.CompactionState,
+			ContextUpdatedAt:          row.ContextUpdatedAt,
+			Runs:                      runsByContext[row.ContextKey],
+			LatestUsageUpdatedPayload: latestUsageUpdatedByRunID[latestRunID],
 		}))
 	}
 
@@ -187,4 +210,55 @@ func (s *Service) RuntimePresentationEvents(ctx context.Context, run store.GetRo
 		Items: items, HasMore: hasMore,
 		PublishedThroughOrdinal: strconv.FormatInt(run.EventOrdinal, 10),
 	}, nil
+}
+
+// TenantUsageSummary aggregates tenant-scoped Agent Local Runs visible to the
+// signed-in Account across the requested lookback window and optional filters.
+func (s *Service) TenantUsageSummary(
+	ctx context.Context,
+	accountID, tenantID string,
+	rangeVal httpapi.TenantUsageSummaryRange,
+	agentActorID, roomID string,
+) (httpapi.TenantUsageSummary, error) {
+	now := time.Now().UTC()
+	days := agentruntimestate.TenantUsageRangeDays(rangeVal)
+	todayStart := agentruntimestate.StartOfUTCDay(now)
+	since := todayStart.AddDate(0, 0, -(days - 1))
+
+	rows, err := s.queries.ListTenantUsageRunsForAccount(ctx, store.ListTenantUsageRunsForAccountParams{
+		AccountID:    accountID,
+		TenantID:     tenantID,
+		Since:        pgtype.Timestamptz{Time: since, Valid: true},
+		AgentActorID: strings.TrimSpace(agentActorID),
+		RoomID:       strings.TrimSpace(roomID),
+	})
+	if err != nil {
+		return httpapi.TenantUsageSummary{}, internal("list Tenant usage runs", err)
+	}
+
+	runRows := make([]agentruntimestate.TenantUsageRunRow, 0, len(rows))
+	for _, row := range rows {
+		runRows = append(runRows, agentruntimestate.TenantUsageRunRow{
+			RunID:            row.RunID,
+			AgentActorID:     row.AgentActorID,
+			AgentDisplayName: row.AgentDisplayName,
+			EffectiveRoomID:  row.EffectiveRoomID,
+			RuntimeType:      row.RuntimeType,
+			RuntimeModel:     row.RuntimeModel,
+			Status:           row.Status,
+			Usage:            row.Usage,
+			Terminal:         row.Terminal,
+			CreatedAt:        row.CreatedAt,
+			StartedAt:        row.StartedAt,
+			FinishedAt:       row.FinishedAt,
+			UpdatedAt:        row.UpdatedAt,
+		})
+	}
+
+	return agentruntimestate.BuildTenantUsageSummary(agentruntimestate.TenantUsageSummaryInput{
+		TenantID: tenantID,
+		Range:    rangeVal,
+		Now:      now,
+		Runs:     runRows,
+	}), nil
 }

@@ -53,6 +53,8 @@ export const liveStudioMessages = defineMessages("liveStudio", {
 
   // Desk states & easter eggs
   deskCardAria: "{name}, {state}",
+  deskContextOccupancyAria: "Context {percent}% full",
+  deskContextOccupancyWithWindowAria: "Context {percent}% of {window} tokens",
   deskIdleHover: "{role} · Standing by",
   deskIdleNoRole: "Standing by",
   needsYouSignLabel: "Needs you",
@@ -134,6 +136,11 @@ export const liveStudioMessages = defineMessages("liveStudio", {
   metricLookAroundSweeps: "{count} sweeps",
   metricLocalSavings: "${amount} local saved",
   metricQuotaWaits: "{count} quota pauses",
+  metricTokensProcessed: "{tokens} tokens processed",
+  summaryActiveDurationLabel: "Active duration",
+  summaryActiveDurationValue: "{hours}h {mins}m",
+  summaryTokensProcessedLabel: "Tokens processed",
+  summaryLocalSavingsLabel: "Local savings",
 
   // Timelapse empty state & sample preview
   timelapseEmptyTitle: "Quiet night in the studio",

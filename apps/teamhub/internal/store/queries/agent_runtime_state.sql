@@ -2113,3 +2113,70 @@ LEFT JOIN room_reminders rr
  AND rr.tenant_id = m.tenant_id
 WHERE m.tenant_id = sqlc.arg(tenant_id)::text
   AND m.id = ANY(sqlc.arg(message_ids)::text[]);
+
+-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs :many
+-- Latest usage.updated presentation event payload per Run ID so context
+-- telemetry surfaces can recover persisted Pi KV diagnostics across reloads.
+SELECT DISTINCT ON (event.local_run_id)
+       event.local_run_id,
+       event.payload
+FROM agent_runtime_status_events event
+WHERE event.local_run_id = ANY(sqlc.arg(run_ids)::text[])
+  AND event.event_type = 'usage.updated'
+ORDER BY event.local_run_id, event.event_ordinal DESC;
+
+-- name: ListTenantUsageRunsForAccount :many
+-- Tenant-scoped Agent Local Runs visible to the signed-in Account within a
+-- lookback window, optionally filtered by Agent actor ID and/or Room ID.
+SELECT run.run_id,
+       context.agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status,
+       run.usage,
+       run.terminal,
+       run.created_at,
+       run.started_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN actors agent_actor
+  ON agent_actor.id = context.agent_actor_id
+ AND agent_actor.tenant_id = context.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.created_at >= sqlc.arg(since)::timestamptz
+  AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+  AND (
+      sqlc.arg(room_id)::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY run.created_at DESC, run.run_id DESC
+LIMIT 5000;

@@ -10,6 +10,8 @@ export const btwSideCabinMessages = defineMessages("btwSideCabin", {
   regionLabel: "/btw Side Cabin",
   title: "/btw Side Cabin",
   stealthLine: "Only visible to you · Not saved to memory · Muted",
+  stealthBadge: "Stealth · No memory",
+  effortOverrideBadge: "Effort · {effort}",
   closeAria: "Close /btw Side Cabin",
   newSessionAction: "Start fresh",
   targetAgentLabel: "Ask Agent",

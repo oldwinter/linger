@@ -25,6 +25,37 @@ func (a *App) getTenantRoomActivity(c *gin.Context) {
 	c.JSON(http.StatusOK, activity)
 }
 
+func (a *App) getTenantUsageSummary(c *gin.Context) {
+	tenantID := c.Param("tenantId")
+	if !a.requireSpace(c, tenantID) {
+		return
+	}
+	params := contractParams[httpapi.GetTenantUsageSummaryParams](c)
+	rangeVal := httpapi.TenantUsageSummaryRange7d
+	if params.Range != nil && strings.TrimSpace(string(*params.Range)) != "" {
+		switch *params.Range {
+		case httpapi.TenantUsageSummaryRange7d, httpapi.TenantUsageSummaryRange30d:
+			rangeVal = *params.Range
+		default:
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "range must be 7d or 30d")
+			return
+		}
+	}
+	summary, err := a.collaboration.TenantUsageSummary(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		tenantID,
+		rangeVal,
+		stringValue(params.AgentActorId),
+		stringValue(params.RoomId),
+	)
+	if a.notFoundOrError(c, "load Tenant usage summary", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, summary)
+}
+
 // listRoomBackgroundTasks lists the background Tasks this Room's Meta
 // delegated that are still running, for the indicator above the composer.
 func (a *App) listRoomBackgroundTasks(c *gin.Context) {

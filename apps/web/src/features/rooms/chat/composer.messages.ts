@@ -245,4 +245,9 @@ export const composerMessages = defineMessages("composer", {
     "Send a message to measure context window occupancy for this session.",
   contextStaleDetail:
     "This session was compacted or reset. Occupancy updates after the next turn.",
+  contextLiveUpdating: "Live · mid-turn",
+  contextKvCacheHit: "KV {percent}%",
+  contextKvWarningEvicted: "Local KV prefix cache evicted",
+  contextKvWarningDegraded: "Local KV prefix cache degraded",
+  contextKvWarningWithHit: "{label} ({percent}% hit)",
 });

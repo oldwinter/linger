@@ -7,6 +7,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  type CSSProperties,
   type FormEvent,
   type KeyboardEvent,
   useEffect,
@@ -21,10 +22,14 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
-import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubAgentReasoningEffort,
+  TeamHubMessage,
+} from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { reasoningEffortLabel } from "../members/use-agent-model-selection";
 import type { MainRunSteerableInfo } from "../room-connectivity";
 import { roomMessagesQueryKey } from "../room-queries";
 import {
@@ -37,6 +42,7 @@ import {
   createRoomSideChat,
   deleteRoomSideChat,
   recapRoomSideChat,
+  roomSideChatsQueryOptions,
 } from "./side-chat-queries";
 
 export interface BtwCabinAgentOption {
@@ -125,6 +131,12 @@ export function BtwSideCabin({
 
   const restored = useMemo(() => readBtwCabinSession(scope), [scope]);
   const [cabinId, setCabinId] = useState<string | null>(restored.cabinId);
+  const [createdEffortOverride, setCreatedEffortOverride] = useState<
+    TeamHubAgentReasoningEffort | undefined
+  >(undefined);
+  const [createdMemoryExcluded, setCreatedMemoryExcluded] = useState<
+    boolean | undefined
+  >(undefined);
   const [draft, setDraft] = useState<string>(() => {
     const trimmedPrompt = initialPrompt?.trim();
     if (trimmedPrompt) return trimmedPrompt;
@@ -164,6 +176,23 @@ export function BtwSideCabin({
       targetAgentActorId: selectedAgentId || null,
     });
   }, [cabinId, draft, scope, selectedAgentId]);
+
+  const btwCabinsQuery = useQuery({
+    ...roomSideChatsQueryOptions(client, tenantId, parentRoomId, false, "btw"),
+    enabled: Boolean(cabinId && typeof client.api?.GET === "function"),
+    retry: false,
+  });
+  const activeCabinSummary = useMemo(
+    () =>
+      cabinId
+        ? btwCabinsQuery.data?.items.find((item) => item.id === cabinId)
+        : undefined,
+    [btwCabinsQuery.data?.items, cabinId],
+  );
+  const memoryExcluded =
+    activeCabinSummary?.memory_excluded ?? createdMemoryExcluded ?? true;
+  const reasoningEffortOverride =
+    activeCabinSummary?.reasoning_effort_override ?? createdEffortOverride;
 
   const messagesQuery = useQuery({
     queryKey: ["teamhub", tenantId, "btw-cabin", cabinId, "messages"] as const,
@@ -237,7 +266,11 @@ export function BtwSideCabin({
             ? { target_agent_actor_id: selectedAgentId }
             : {}),
         });
-        return { createdId: created.id };
+        return {
+          createdId: created.id,
+          memoryExcluded: created.memory_excluded,
+          reasoningEffortOverride: created.reasoning_effort_override,
+        };
       }
       await teamHubData(
         client.api.POST("/v0/rooms/{roomId}/messages", {
@@ -251,12 +284,22 @@ export function BtwSideCabin({
           },
         }),
       );
-      return { createdId: cabinId };
+      return {
+        createdId: cabinId,
+        memoryExcluded: undefined,
+        reasoningEffortOverride: undefined,
+      };
     },
     onSuccess: (result) => {
       if (!result) return;
       if (result.createdId && result.createdId !== cabinId) {
         setCabinId(result.createdId);
+      }
+      if (result.memoryExcluded !== undefined) {
+        setCreatedMemoryExcluded(result.memoryExcluded);
+      }
+      if (result.reasoningEffortOverride !== undefined) {
+        setCreatedEffortOverride(result.reasoningEffortOverride);
       }
       setDraft("");
       setFeedback(null);
@@ -419,6 +462,8 @@ export function BtwSideCabin({
       messagesQuery.isSuccess &&
       messages.length === 0;
     setCabinId(null);
+    setCreatedEffortOverride(undefined);
+    setCreatedMemoryExcluded(undefined);
     setDraft("");
     setRecapReviewOpen(false);
     setRecapSummary("");
@@ -478,6 +523,33 @@ export function BtwSideCabin({
             >
               {t(m.stealthLine)}
             </p>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              {memoryExcluded ? (
+                <span
+                  className="town-badge town-badge-neutral h-5 px-1.5 text-[10px] text-secondary-foreground"
+                  data-testid="btw-stealth-badge"
+                >
+                  <span>{t(m.stealthBadge)}</span>
+                </span>
+              ) : null}
+              {reasoningEffortOverride ? (
+                <span
+                  className="town-badge h-5 px-1.5 text-[10px] text-secondary-foreground"
+                  data-testid="btw-effort-badge"
+                  style={
+                    {
+                      "--town-badge-dot": "var(--telemetry-compute)",
+                    } as CSSProperties
+                  }
+                >
+                  <span>
+                    {t(m.effortOverrideBadge, {
+                      effort: reasoningEffortLabel(reasoningEffortOverride, t),
+                    })}
+                  </span>
+                </span>
+              ) : null}
+            </div>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             {cabinId ? (

@@ -699,3 +699,66 @@ func TestArrayCommandTaskCreationPublishesReceipt(t *testing.T) {
 		t.Fatalf("array command task creation lost its receipt: %v", finished)
 	}
 }
+
+func TestEventProjectionPropagatesPiKVCacheDiagnostics(t *testing.T) {
+	started := time.UnixMilli(10_000)
+	hitRatio := 0.18
+	cumRatio := 0.61
+	response := native.ModelResponse{
+		Model:                "localmodels-lib-omlx-qwen/qwen3-32b",
+		StartedAt:            started,
+		FirstItemAt:          started.Add(250 * time.Millisecond),
+		Granularity:          native.GranularityDelta,
+		Usage:                native.TokenCount{Input: 1640, CacheRead: 360, Output: 120},
+		KVHitRatio:           &hitRatio,
+		CumulativeKVHitRatio: &cumRatio,
+		KVDegradedReason:     "prefix_eviction",
+	}
+
+	// Default projection keeps model.responded wire-compatible and emits a
+	// paired recovery activity for degraded KV prefix cache signals.
+	defaultProj := eventProjection{operationID: "op-kv"}
+	events := defaultProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	if len(events) != 3 {
+		t.Fatalf("default projection events = %v, want 3 (model.responded + recovery start/finish)", events)
+	}
+	wireResp := events[0].(map[string]any)
+	if _, hasKV := wireResp["kv_hit_ratio"]; hasKV {
+		t.Fatalf("legacy model.responded must omit kv_hit_ratio when feature gate is off: %v", wireResp)
+	}
+	startedAct := events[1].(map[string]any)
+	finishedAct := events[2].(map[string]any)
+	if startedAct["type"] != "activity.started" || startedAct["kind"] != "recovery" || startedAct["title"] != "kv_cache_degraded" {
+		t.Fatalf("unexpected KV recovery start = %v", startedAct)
+	}
+	if finishedAct["type"] != "activity.finished" || finishedAct["activity_id"] != startedAct["activity_id"] || finishedAct["outcome"] != "succeeded" {
+		t.Fatalf("unexpected KV recovery finish = %v", finishedAct)
+	}
+	blocks, _ := startedAct["content"].([]map[string]any)
+	if len(blocks) != 1 || blocks[0]["format"] != "json" {
+		t.Fatalf("unexpected KV recovery content = %v", startedAct["content"])
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(blocks[0]["content"].(string)), &payload); err != nil {
+		t.Fatalf("unmarshal KV recovery payload: %v", err)
+	}
+	if payload["kv_degraded_reason"] != "prefix_eviction" || payload["kv_hit_ratio"] != 0.18 || payload["cumulative_kv_hit_ratio"] != 0.61 {
+		t.Fatalf("unexpected KV recovery JSON payload = %v", payload)
+	}
+
+	// With supportsModelResponseKV enabled, model.responded also carries KV fields directly.
+	kvProj := eventProjection{operationID: "op-kv", supportsModelResponseKV: true}
+	kvEvents := kvProj.project(native.Event{
+		Kind:       native.EventModelResponse,
+		ObservedAt: started.Add(time.Second),
+		Response:   &response,
+	})
+	wireKV := kvEvents[0].(map[string]any)
+	if wireKV["kv_hit_ratio"] != 0.18 || wireKV["cumulative_kv_hit_ratio"] != 0.61 || wireKV["kv_degraded_reason"] != "prefix_eviction" {
+		t.Fatalf("model.responded missing KV fields when enabled: %v", wireKV)
+	}
+}

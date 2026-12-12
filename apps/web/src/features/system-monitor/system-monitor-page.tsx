@@ -15,7 +15,13 @@ import { Link, useParams, useSearchParams } from "react-router";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
+import { UsageTelemetryView } from "@/features/usage-telemetry/usage-telemetry-view";
+import { usageTelemetryMessages } from "@/features/usage-telemetry/usage-telemetry.messages";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
 import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
@@ -139,10 +145,41 @@ export function SystemMonitorPage({
   }
 
   const desktopComputerId = desktop?.status?.computerId;
+  const activeSurfaceTab: "hardware" | "usage" =
+    searchParams.get("tab") === "usage" ? "usage" : "hardware";
+  const surfaceTabs: readonly SegmentedTab<"hardware" | "usage">[] = [
+    { id: "hardware", label: t(usageTelemetryMessages.tabHardwareMonitor) },
+    { id: "usage", label: t(usageTelemetryMessages.tabUsageContext) },
+  ];
+
+  function selectSurfaceTab(nextTab: "hardware" | "usage") {
+    setSearchParams(
+      (current) => {
+        const next = new URLSearchParams(current);
+        if (nextTab === "usage") {
+          next.set("tab", "usage");
+        } else {
+          next.delete("tab");
+        }
+        return next;
+      },
+      { replace: true },
+    );
+  }
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-col pb-6">
-      {sharedId ? (
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <SegmentedTabs
+          items={surfaceTabs}
+          label={t(usageTelemetryMessages.surfaceTabsAria)}
+          onChange={selectSurfaceTab}
+          value={activeSurfaceTab}
+        />
+      </div>
+      {activeSurfaceTab === "usage" ? (
+        <UsageTelemetryView tenantId={tenantId} />
+      ) : sharedId ? (
         <ComputerSystemMonitor
           computerId={sharedId}
           eventSourceFactory={eventSourceFactory}

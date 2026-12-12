@@ -6,7 +6,10 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubRoomContextTelemetryList } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { ComposerContextGauge } from "./composer-context-gauge";
+import {
+  ComposerContextGauge,
+  OPEN_COMPOSER_CONTEXT_GAUGE_EVENT,
+} from "./composer-context-gauge";
 
 function renderGauge(
   response: TeamHubRoomContextTelemetryList,
@@ -193,5 +196,84 @@ describe("ComposerContextGauge", () => {
     expect(screen.getByTestId("composer-context-popover")).toHaveTextContent(
       "Compacted · awaiting next turn",
     );
+  });
+
+  it("overlays live mid-turn usage.updated, shows Pi KV warning dot, and opens on ambient bar event", async () => {
+    renderGauge(
+      {
+        room_id: "room-1",
+        items: [
+          {
+            agent_actor_id: "actor-agent-1",
+            agent_display_name: "Builder",
+            runtime_type: "pi",
+            model: "Qwen3-32B",
+            availability: "exact",
+            context_window: 32_768,
+            compaction_count: 0,
+            instruction_tier: "compact",
+            is_local: true,
+            last_usage: {
+              input: 1_000,
+              cache_read: 5_000,
+              cache_write: 0,
+              output: 500,
+              context_used_tokens: 6_500,
+              occupancy_pct: 19.8,
+              cache_hit_pct: 83.3,
+            },
+          },
+        ],
+      },
+      {
+        agentWorking: true,
+        liveUsage: {
+          type: "usage.updated",
+          request_count: 2,
+          tool_count: 1,
+          tool_error_count: 0,
+          tool_total_ms: 420,
+          kv_hit_ratio: 0.16,
+          kv_degraded_reason: "kv_cache_evicted",
+          last_usage: {
+            input: 4_000,
+            cache_read: 18_000,
+            cache_write: 1_000,
+            output: 2_000,
+          },
+          cumulative_usage: {
+            input: 5_000,
+            cache_read: 23_000,
+            cache_write: 1_000,
+            output: 2_500,
+          },
+        },
+      },
+    );
+
+    // Live mid-turn usage elevates occupancy from 20% to 76% immediately.
+    expect(
+      await screen.findByTestId("composer-context-gauge-pct"),
+    ).toHaveTextContent("76%");
+    expect(
+      screen.getByTestId("composer-context-kv-warning-dot"),
+    ).toBeInTheDocument();
+
+    // Opening via the Ambient Status Bar custom event pins the popover open.
+    fireEvent(
+      window,
+      new CustomEvent(OPEN_COMPOSER_CONTEXT_GAUGE_EVENT, {
+        detail: { roomId: "room-1" },
+      }),
+    );
+
+    const popover = await screen.findByTestId("composer-context-popover");
+    expect(screen.getByTestId("composer-context-live-badge")).toHaveTextContent(
+      "Live · mid-turn",
+    );
+    expect(
+      screen.getByTestId("composer-context-kv-diagnostic"),
+    ).toHaveTextContent("Local KV prefix cache evicted (16% hit)");
+    expect(popover).toHaveTextContent("25K / 32.8K tokens · 76%");
   });
 });
