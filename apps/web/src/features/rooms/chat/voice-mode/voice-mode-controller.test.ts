@@ -88,6 +88,53 @@ describe("Voice Mode turn delivery", () => {
     },
   );
 
+  it.each(["mute first", "close first", "late mute rejection"])(
+    "replaces an opening transport during recovery (%s)",
+    async (order) => {
+      vi.useFakeTimers();
+      try {
+        const f = setup();
+        const mute = deferred<undefined>();
+        const drain = deferred<undefined>();
+        f.setMuted.mockReturnValueOnce(mute.promise);
+        f.close.mockReturnValueOnce(drain.promise);
+        await f.controller.setMuted(true);
+        const opening = f.controller.start();
+        await tick();
+        expect(f.setMuted).toHaveBeenCalledOnce();
+        f.fail(new VoiceModeDisconnectedError("lost after open"));
+        expect(f.close).toHaveBeenCalledOnce();
+        const pause = f.controller.pause();
+        const restart = f.controller.start();
+        const duplicate = f.controller.start();
+        if (order === "mute first") {
+          mute.resolve(undefined);
+          await tick();
+          drain.resolve(undefined);
+        } else {
+          drain.resolve(undefined);
+          await vi.advanceTimersByTimeAsync(0);
+          if (order === "late mute rejection")
+            mute.reject(new Error("old mute failed"));
+          else mute.resolve(undefined);
+        }
+        await Promise.all([opening, pause, restart, duplicate]);
+        await vi.advanceTimersByTimeAsync(180);
+        expect(f.controller.getState()).toMatchObject({
+          status: "listening",
+          error: undefined,
+        });
+        expect(f.open).toHaveBeenCalledTimes(2);
+        expect(f.setMuted).toHaveBeenCalledTimes(2);
+        expect(f.close).toHaveBeenCalledOnce();
+        await f.controller.pause();
+        expect(f.close).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("cancels a queued start during recovery without leaking the old connection", async () => {
     vi.useFakeTimers();
     try {

@@ -439,6 +439,12 @@ export class VoiceModeController {
       this.recoveryAttempts < 3
     ) {
       this.recoveryAttempts += 1;
+      // Recovery now owns the connection. Its initial mute may still be
+      // pending after close, so a restart must not join that old opening.
+      if (connection && this.opening) {
+        this.generation++;
+        this.opening = undefined;
+      }
       const operation =
         connection?.close().catch(() => undefined) ?? Promise.resolve();
       this.closing = operation;
