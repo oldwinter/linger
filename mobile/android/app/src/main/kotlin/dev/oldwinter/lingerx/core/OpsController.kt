@@ -81,6 +81,7 @@ data class OpsUiState(
     // Compute & Local Computers
     val computers: List<LocalComputerDto> = emptyList(),
     val selectedComputerId: String = "",
+    val modelGeneration: Long = 0,
     val localModels: LocalModelsViewDto? = null,
     val modelSource: ModelSourceViewDto? = null,
     val systemTelemetry: SystemTelemetryViewDto? = null,
@@ -140,10 +141,20 @@ data class OpsUiState(
                 ?: localModels?.computer?.computerId.orEmpty()
         }
 
+    // Only confirmed snapshots can supply a target for model controls and commands.
+    val modelTargetId: String?
+        get() = selectedComputerId.takeIf { id ->
+            id.isNotBlank() && computeLoaded && !computeLoading && computeError == null &&
+                (localModels != null || modelSource != null || systemTelemetry != null) &&
+                (localModels == null || localModels.computer.computerId == id) &&
+                (modelSource == null || modelSource.computerId == id) &&
+                (systemTelemetry == null || systemTelemetry.computerId == id)
+        }
+
     val activeComputer: LocalComputerDto?
         get() {
             val cid = activeComputerId
-            return computers.firstOrNull { it.computerId == cid } ?: computers.firstOrNull()
+            return computers.firstOrNull { it.computerId == cid }
         }
 }
 
@@ -517,37 +528,55 @@ class OpsController(
 
     // --- Compute & Computers ---
 
+    // Refreshes can overlap, including silent updates for the same selection.
+    private var computeRequest = 0L
+
+    private fun OpsUiState.clearModels(id: String) = copy(
+        selectedComputerId = id,
+        modelGeneration = modelGeneration + 1,
+        localModels = null,
+        modelSource = null,
+        systemTelemetry = null,
+        recheckBusy = false,
+        modelBusyActions = emptyMap(),
+        makeRoomDialog = null,
+        forceLoadDialog = null,
+        removeModelDialog = null,
+        modelSourceBusy = false,
+        modelSourceError = null,
+        savedSubscriptionRuntime = null,
+        byokSheetOpen = false,
+        byokBusy = false,
+        byokTestResult = null,
+        byokError = null,
+        byokProviderModels = emptyList(),
+        byokProviderModelsUrl = "",
+        byokDetectedBackend = null,
+        byokBrowserSheetOpen = false,
+    )
+
     fun refreshCompute(computerId: String? = null, silent: Boolean = false) {
+        val target = computerId?.trim().orEmpty().ifBlank { _state.value.selectedComputerId }
+        val request = ++computeRequest
         if (!gateway.isActive) {
-            _state.update { it.copy(computeLoaded = true, computeLoading = false) }
+            _state.update { it.clearModels(target).copy(computeLoaded = true, computeLoading = false) }
             return
         }
-        val targetComp = computerId?.trim()?.takeIf { it.isNotEmpty() }
-            ?: _state.value.selectedComputerId.takeIf { it.isNotBlank() }
-        if (!silent) {
-            _state.update { it.copy(computeLoading = true, computeError = null) }
+        if (!silent || target != _state.value.selectedComputerId) {
+            _state.update { it.clearModels(target).copy(computeLoading = true, computeError = null) }
         }
-        val payload = targetComp?.let { buildJsonObject { put("computer_id", it) } }
+        val payload = target.takeIf { it.isNotBlank() }?.let { buildJsonObject { put("computer_id", it) } }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch("ops.compute.refresh", payload)
             withContext(mainDispatcher) {
-                if (!resp.ok || resp.data == null) {
-                    _state.update {
-                        it.copy(
-                            computeLoading = false,
-                            computeLoaded = true,
-                            computeError = resp.message ?: it.computeError,
-                        )
-                    }
-                    return@withContext
-                }
-                val dto = decodeOrNull<OpsComputeSnapshotDto>(resp.data)
-                if (dto == null) {
-                    _state.update { it.copy(computeLoading = false, computeLoaded = true) }
+                if (request != computeRequest || target != _state.value.selectedComputerId) return@withContext
+                val dto = if (resp.ok && resp.data != null) decodeOrNull<OpsComputeSnapshotDto>(resp.data) else null
+                if (dto == null || (target.isNotBlank() && dto.selectedComputerId != target)) {
+                    _state.update { it.modelsUnavailable(resp.message) }
                     return@withContext
                 }
                 _state.update { st ->
-                    st.copy(
+                    val next = st.copy(
                         computers = dto.computers,
                         selectedComputerId = dto.selectedComputerId,
                         localModels = dto.localModels,
@@ -559,18 +588,30 @@ class OpsController(
                         rttMs = dto.rttMs,
                         computeLoading = false,
                         computeLoaded = true,
-                        computeError = dto.errors.computers.takeIf { it.isNotBlank() },
+                        computeError = null,
                     )
+                    val error = listOf(dto.errors.localModels, dto.errors.modelSource, dto.errors.computers)
+                        .firstOrNull { it.isNotBlank() }
+                    if (error != null || dto.offline || (next.activeComputerId.isNotBlank() && next.modelTargetId == null)) {
+                        next.modelsUnavailable(error)
+                    } else {
+                        next
+                    }
                 }
             }
         }
     }
 
+    private fun OpsUiState.modelsUnavailable(message: String? = null) = clearModels(selectedComputerId).copy(
+        computeLoading = false,
+        computeLoaded = true,
+        computeError = message?.takeIf { it.isNotBlank() } ?: "Model data unavailable",
+    )
+
     fun selectComputer(computerId: String) {
         val clean = computerId.trim()
         if (clean.isEmpty() || clean == _state.value.selectedComputerId) return
-        _state.update { it.copy(selectedComputerId = clean) }
-        refreshCompute(computerId = clean, silent = false)
+        refreshCompute(computerId = clean)
     }
 
     fun scanComputerSkills(
@@ -636,9 +677,9 @@ class OpsController(
                     } else {
                         st.selectedComputerId
                     }
-                    st.copy(
+                    val next = if (nextSelected == st.selectedComputerId) st else st.clearModels(nextSelected)
+                    next.copy(
                         computers = remaining,
-                        selectedComputerId = nextSelected,
                         removeComputerTarget = null,
                         removeComputerBusy = false,
                     )
@@ -654,9 +695,9 @@ class OpsController(
     fun openPermissionsSheet(computerId: String) {
         val cid = computerId.ifBlank { _state.value.activeComputerId }
         if (cid.isBlank()) return
+        selectComputer(cid)
         _state.update {
             it.copy(
-                selectedComputerId = cid,
                 permissionsComputerId = cid,
                 permissionsLoading = gateway.isActive,
                 permissionsStatus = null,
@@ -755,9 +796,9 @@ class OpsController(
     fun openBrowserSheet(computerId: String) {
         val cid = computerId.ifBlank { _state.value.activeComputerId }
         if (cid.isBlank()) return
+        selectComputer(cid)
         _state.update {
             it.copy(
-                selectedComputerId = cid,
                 browserComputerId = cid,
                 browserLoading = gateway.isActive,
                 browserStatus = null,
@@ -902,7 +943,27 @@ class OpsController(
 
     // --- Local Models ---
 
+    // A command can wait in the IO queue, or finish after a switch back to the
+    // same computer. Invalidate both cases without cancelling same-host dirty updates.
+    private fun dispatchModelCommand(
+        computerId: String,
+        type: String,
+        payload: JsonElement,
+        onResult: (ActionResponseDto) -> Unit,
+    ) {
+        val generation = _state.value.modelGeneration
+        fun isCurrent() = _state.value.let { it.modelGeneration == generation && it.modelTargetId == computerId }
+        scope.launch(ioDispatcher) {
+            if (!isCurrent()) return@launch
+            val resp = gateway.dispatch(type, payload)
+            withContext(mainDispatcher) {
+                if (isCurrent()) onResult(resp)
+            }
+        }
+    }
+
     fun openMakeRoomDialog(dialog: MakeRoomDialogState) {
+        if (dialog.computerId != _state.value.modelTargetId) return
         _state.update { it.copy(makeRoomDialog = dialog) }
     }
 
@@ -911,6 +972,7 @@ class OpsController(
     }
 
     fun openForceLoadDialog(dialog: ForceLoadDialogState) {
+        if (dialog.computerId != _state.value.modelTargetId) return
         _state.update { it.copy(forceLoadDialog = dialog) }
     }
 
@@ -919,6 +981,7 @@ class OpsController(
     }
 
     fun openRemoveModelDialog(dialog: RemoveModelDialogState) {
+        if (dialog.computerId != _state.value.modelTargetId) return
         _state.update { it.copy(removeModelDialog = dialog) }
     }
 
@@ -935,7 +998,8 @@ class OpsController(
         force: Boolean = false,
         acceptedToast: (String) -> String = { it },
     ) {
-        if (!gateway.isActive || computerId.isBlank() || modelId.isBlank()) return
+        if (!gateway.isActive || computerId != _state.value.modelTargetId || modelId.isBlank()) return
+        if (_state.value.localModels?.models?.any { it.model.id == modelId } != true) return
         if (_state.value.modelBusyActions.containsKey(modelId)) return
         val busyKey = when {
             action == "load" && force -> "force_load"
@@ -961,18 +1025,20 @@ class OpsController(
                 put("force", true)
             }
         }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("ops.models.act", payload)
-            withContext(mainDispatcher) {
+        dispatchModelCommand(
+            computerId = computerId,
+            type = "ops.models.act",
+            payload = payload,
+            onResult = { resp ->
                 if (!resp.ok || resp.data == null) {
                     _state.update { it.copy(modelBusyActions = it.modelBusyActions - modelId) }
                     resp.message?.let(onToast)
-                    return@withContext
+                    return@dispatchModelCommand
                 }
                 val dto = decodeOrNull<OpsLocalModelActionResultDto>(resp.data)
-                if (dto == null) {
-                    _state.update { it.copy(modelBusyActions = it.modelBusyActions - modelId) }
-                    return@withContext
+                if (dto?.computerId != computerId || dto.localModels?.computer?.computerId != computerId) {
+                    _state.update { it.modelsUnavailable() }
+                    return@dispatchModelCommand
                 }
                 val conflict = dto.conflict
                 if (!dto.accepted && conflict != null) {
@@ -1001,7 +1067,7 @@ class OpsController(
                             null
                         }
                         st.copy(
-                            localModels = dto.localModels ?: st.localModels,
+                            localModels = dto.localModels,
                             modelBusyActions = st.modelBusyActions - modelId,
                             makeRoomDialog = nextMakeRoom,
                             forceLoadDialog = nextForceLoad,
@@ -1010,31 +1076,35 @@ class OpsController(
                     if (conflict.loadedModelIds.isEmpty() && !conflict.canForce && conflict.message.isNotBlank()) {
                         onToast(conflict.message)
                     }
-                    return@withContext
+                    return@dispatchModelCommand
                 }
 
                 _state.update { st ->
                     st.copy(
-                        localModels = dto.localModels ?: st.localModels,
+                        localModels = dto.localModels,
                         modelBusyActions = st.modelBusyActions - modelId,
                     )
                 }
                 onToast(acceptedToast(modelName.ifBlank { modelId }))
-            }
-        }
+            },
+        )
     }
 
     fun recheckLocalModels(computerId: String, doneToast: String = "") {
-        val cid = computerId.ifBlank { _state.value.activeComputerId }
-        if (!gateway.isActive || cid.isBlank() || _state.value.recheckBusy) return
+        val cid = _state.value.modelTargetId?.takeIf { it == computerId } ?: return
+        if (!gateway.isActive || _state.value.localModels == null || _state.value.recheckBusy) return
         _state.update { it.copy(recheckBusy = true) }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch(
-                "ops.models.recheck",
-                buildJsonObject { put("computer_id", cid) },
-            )
-            withContext(mainDispatcher) {
+        val payload = buildJsonObject { put("computer_id", cid) }
+        dispatchModelCommand(
+            computerId = cid,
+            type = "ops.models.recheck",
+            payload = payload,
+            onResult = { resp ->
                 val dto = if (resp.ok && resp.data != null) decodeOrNull<OpsLocalModelsRecheckDto>(resp.data) else null
+                if (resp.ok && (dto?.computerId != cid || dto.localModels?.computer?.computerId != cid)) {
+                    _state.update { it.modelsUnavailable() }
+                    return@dispatchModelCommand
+                }
                 _state.update { st ->
                     st.copy(
                         recheckBusy = false,
@@ -1046,8 +1116,8 @@ class OpsController(
                 } else {
                     resp.message?.let(onToast)
                 }
-            }
-        }
+            },
+        )
     }
 
     // --- Model Source & BYOK ---
@@ -1060,8 +1130,8 @@ class OpsController(
         closeByokOnSuccess: Boolean = false,
         successToast: String = "",
     ) {
-        val cid = computerId.ifBlank { _state.value.activeComputerId }
-        if (!gateway.isActive || cid.isBlank()) return
+        val cid = _state.value.modelTargetId?.takeIf { it == computerId } ?: return
+        if (!gateway.isActive) return
         _state.update {
             it.copy(
                 modelSourceBusy = true,
@@ -1081,9 +1151,11 @@ class OpsController(
             runtime?.takeIf { it.isNotBlank() }?.let { put("runtime", it) }
             byok?.let { put("byok", CoreBridgeJson.encodeToJsonElement(it)) }
         }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("ops.modelSource.switch", payload)
-            withContext(mainDispatcher) {
+        dispatchModelCommand(
+            computerId = cid,
+            type = "ops.modelSource.switch",
+            payload = payload,
+            onResult = { resp ->
                 if (!resp.ok || resp.data == null) {
                     val msg = resp.message ?: "Failed to switch model source"
                     _state.update {
@@ -1094,14 +1166,18 @@ class OpsController(
                             byokError = if (closeByokOnSuccess) msg else it.byokError,
                         )
                     }
-                    return@withContext
+                    return@dispatchModelCommand
                 }
                 val dto = decodeOrNull<OpsModelSourceDto>(resp.data)
+                if (dto?.computerId != cid || dto.modelSource.computerId != cid) {
+                    _state.update { it.modelsUnavailable() }
+                    return@dispatchModelCommand
+                }
                 _state.update { st ->
                     st.copy(
                         modelSourceBusy = false,
                         modelSourceError = null,
-                        modelSource = dto?.modelSource ?: st.modelSource,
+                        modelSource = dto.modelSource,
                         byokBusy = false,
                         byokError = null,
                         byokSheetOpen = if (closeByokOnSuccess) false else st.byokSheetOpen,
@@ -1109,11 +1185,12 @@ class OpsController(
                     )
                 }
                 if (successToast.isNotBlank()) onToast(successToast)
-            }
-        }
+            },
+        )
     }
 
-    fun openByokSheet() {
+    fun openByokSheet(computerId: String = _state.value.selectedComputerId) {
+        if (computerId != _state.value.modelTargetId) return
         _state.update {
             it.copy(
                 byokSheetOpen = true,
@@ -1142,16 +1219,18 @@ class OpsController(
     }
 
     fun testByokConnection(computerId: String, draft: ByokFormDraft) {
-        val cid = computerId.ifBlank { _state.value.activeComputerId }
-        if (!gateway.isActive || cid.isBlank() || !draft.canTestOrApply) return
+        val cid = _state.value.modelTargetId?.takeIf { it == computerId } ?: return
+        if (!gateway.isActive || !draft.canTestOrApply) return
         _state.update { it.copy(byokBusy = true, byokError = null, byokTestResult = null) }
         val payload = buildJsonObject {
             put("computer_id", cid)
             put("byok", CoreBridgeJson.encodeToJsonElement(draft.toByokInput()))
         }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("ops.modelSource.test", payload)
-            withContext(mainDispatcher) {
+        dispatchModelCommand(
+            computerId = cid,
+            type = "ops.modelSource.test",
+            payload = payload,
+            onResult = { resp ->
                 if (!resp.ok || resp.data == null) {
                     _state.update {
                         it.copy(
@@ -1160,32 +1239,38 @@ class OpsController(
                             byokTestResult = null,
                         )
                     }
-                    return@withContext
+                    return@dispatchModelCommand
                 }
                 val dto = decodeOrNull<OpsByokTestDto>(resp.data)
+                if (dto?.computerId != cid) {
+                    _state.update { it.modelsUnavailable() }
+                    return@dispatchModelCommand
+                }
                 _state.update {
                     it.copy(
                         byokBusy = false,
-                        byokTestResult = dto?.result,
-                        byokDetectedBackend = dto?.result?.detectedBackend ?: it.byokDetectedBackend,
+                        byokTestResult = dto.result,
+                        byokDetectedBackend = dto.result.detectedBackend ?: it.byokDetectedBackend,
                         byokError = null,
                     )
                 }
-            }
-        }
+            },
+        )
     }
 
     fun fetchByokProviderModels(computerId: String, draft: ByokFormDraft) {
-        val cid = computerId.ifBlank { _state.value.activeComputerId }
-        if (!gateway.isActive || cid.isBlank() || !draft.canBrowseModels) return
+        val cid = _state.value.modelTargetId?.takeIf { it == computerId } ?: return
+        if (!gateway.isActive || !draft.canBrowseModels) return
         _state.update { it.copy(byokBusy = true, byokError = null) }
         val payload = buildJsonObject {
             put("computer_id", cid)
             put("byok", CoreBridgeJson.encodeToJsonElement(draft.toByokInput()))
         }
-        scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("ops.modelSource.byokModels", payload)
-            withContext(mainDispatcher) {
+        dispatchModelCommand(
+            computerId = cid,
+            type = "ops.modelSource.byokModels",
+            payload = payload,
+            onResult = { resp ->
                 if (!resp.ok || resp.data == null) {
                     _state.update {
                         it.copy(
@@ -1193,21 +1278,25 @@ class OpsController(
                             byokError = resp.message ?: "Failed to load provider models",
                         )
                     }
-                    return@withContext
+                    return@dispatchModelCommand
                 }
                 val dto = decodeOrNull<OpsByokModelsDto>(resp.data)
+                if (dto?.computerId != cid) {
+                    _state.update { it.modelsUnavailable() }
+                    return@dispatchModelCommand
+                }
                 _state.update {
                     it.copy(
                         byokBusy = false,
-                        byokProviderModels = dto?.models ?: emptyList(),
-                        byokProviderModelsUrl = dto?.url.orEmpty(),
-                        byokDetectedBackend = dto?.detectedBackend ?: it.byokDetectedBackend,
+                        byokProviderModels = dto.models,
+                        byokProviderModelsUrl = dto.url,
+                        byokDetectedBackend = dto.detectedBackend ?: it.byokDetectedBackend,
                         byokBrowserSheetOpen = true,
                         byokError = null,
                     )
                 }
-            }
-        }
+            },
+        )
     }
 
     private inline fun <reified T> decodeOrNull(element: JsonElement): T? =
