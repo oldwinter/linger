@@ -119,6 +119,7 @@ import {
 import { createProxiedFetch } from "./system-proxy.js";
 import { TrayModule } from "./tray.js";
 import { updateNotice } from "./tray-menu.js";
+import { observeDesktop } from "./network-activity.js";
 import { createUpdateTransportFetch } from "./update-fetch.js";
 import type {
   BundleModuleId,
@@ -300,8 +301,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   });
   // BundleUpdater performs hop-by-hop redirect validation and must not use
   // Electron's net.fetch with redirect:"manual" (which rejects/cancels 3xx).
-  // Route V2 bundle checks and downloads through Node's updateFetch transport
-  // with full OS PAC/system + login-shell/env proxy and SSRF/downgrade guards.
+  // Keep Node updateFetch proxy resolution and redirect guards on each hop.
   const bundleUpdateFetch = createUpdateTransportFetch({
     env: process.env,
     loginShellEnv: loginShell,
@@ -484,7 +484,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     install: updateInstall,
     downloadDirectory: path.join(userData, "updates"),
     logDirectory: path.join(userData, "logs"),
-    fetch: outboundFetch,
+    fetch: observeDesktop(outboundFetch),
     prepareUpdate: (stagedPath, signal) =>
       localServer.prepareUpdateTool(stagedPath, signal),
     announce: (state) => {
@@ -676,7 +676,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     target: bundleTarget,
     enabled: app.isPackaged || process.env.LINGER_ENABLE_BUNDLE_UPDATER === "1",
     isLocalMode: isLocalServerMode,
-    fetch: bundleUpdateFetch,
+    fetch: observeDesktop(bundleUpdateFetch),
     ...(bundlePublicKey ? { publicKey: bundlePublicKey } : {}),
     ...(bundleCheckDelayMs !== undefined
       ? { checkDelayMs: bundleCheckDelayMs }
@@ -1048,7 +1048,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       ? new IMessageModule({
           runtime: new IMsgRuntime({
             root: path.join(userData, "imessage", "imsg"),
-            fetch: outboundFetch,
+            fetch: observeDesktop(outboundFetch, "download"),
           }),
           permissions: new IMessagePermissions({
             home: app.getPath("home"),
@@ -1082,7 +1082,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
                 serverUrl: () => config.get().serverUrl,
                 tenantId: () => config.get().tenantId,
                 cookie: webSessionCookie,
-                fetch: outboundFetch,
+                fetch: observeDesktop(outboundFetch, "sync"),
               }),
               store: new IMessageStateStore(imessageStateFile),
               handles,
@@ -1246,7 +1246,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
           typeof __BUNDLED_CHANGELOG__ !== "undefined"
             ? __BUNDLED_CHANGELOG__
             : null,
-        fetch: bundleUpdateFetch,
+        fetch: observeDesktop(bundleUpdateFetch, "update"),
         log,
       }),
       aboutHost: {

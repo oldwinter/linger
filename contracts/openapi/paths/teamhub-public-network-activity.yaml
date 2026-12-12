@@ -1,0 +1,35 @@
+activity:
+  get:
+    tags: [System]
+    operationId: getLocalNetworkActivity
+    summary: Read volatile request metadata for this account from a loopback-only TeamHub.
+    responses:
+      "200":
+        description: Sanitized application byte deltas and single-request confirmations.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/network-activity.yaml#/components/schemas/NetworkActivitySnapshot"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+  post:
+    tags: [System]
+    operationId: controlLocalNetworkActivity
+    summary: Clear this account's records, opt into search confirmation or decide a single pending request.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/network-activity.yaml#/components/schemas/NetworkActivityControl"
+    responses:
+      "204":
+        description: Applied locally.
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"

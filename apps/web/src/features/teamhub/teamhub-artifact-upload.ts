@@ -2,6 +2,8 @@ import { inferDocumentMediaType } from "@linger/document-files/media-type";
 import { translate } from "@/i18n/language";
 import { type TeamHubAuthenticationReason } from "./teamhub-authentication";
 import { readTeamHubError } from "./teamhub-error";
+import { resolveTeamHubBaseUrl } from "./teamhub-base-url";
+import { observeBrowser } from "./network-observation";
 import { fileTransferMessages } from "./teamhub-file-transfer.messages";
 
 interface TeamHubUploadResponse {
@@ -108,6 +110,12 @@ function sendTeamHubMultipartUpload({
 }): Promise<TeamHubUploadResponse> {
   return new Promise((resolve, reject) => {
     const request = xhrFactory();
+    const record = observeBrowser(
+      new URL(url, resolveTeamHubBaseUrl()),
+      "attachment",
+      "attachment",
+    );
+    let sent = 0;
     let settled = false;
 
     const cleanup = () => signal?.removeEventListener("abort", abortRequest);
@@ -115,6 +123,11 @@ function sendTeamHubMultipartUpload({
       if (!settled) {
         settled = true;
         cleanup();
+        record(
+          response.status >= 400 ? "failed" : "complete",
+          0,
+          new TextEncoder().encode(response.body).byteLength,
+        );
         resolve(response);
       }
     };
@@ -122,6 +135,7 @@ function sendTeamHubMultipartUpload({
       if (!settled) {
         settled = true;
         cleanup();
+        record(signal?.aborted ? "cancelled" : "failed");
         reject(error);
       }
     };
@@ -133,6 +147,10 @@ function sendTeamHubMultipartUpload({
     request.setRequestHeader("Accept", "application/json");
     request.setRequestHeader("Idempotency-Key", idempotencyKey);
     request.upload.onprogress = (event) => {
+      if (!settled && event.loaded > sent) {
+        record("sent", event.loaded - sent);
+        sent = event.loaded;
+      }
       if (event.lengthComputable && event.total > 0) {
         if (!settled) {
           onProgress?.(Math.min(event.loaded / event.total, 1));

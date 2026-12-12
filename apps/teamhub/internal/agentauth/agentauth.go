@@ -436,7 +436,7 @@ func authorizeAgentPrincipalWithLookup(
 			return Authorization{}, err
 		}
 	}
-	if connectedAppAction(action) || policy.Tier != ActionTierLegacy {
+	if action == "web_search" || connectedAppAction(action) || policy.Tier != ActionTierLegacy {
 		i.SponsorAccountID, err = resolveSponsorAccountID(ctx, store.New(tx), p.TenantID, p.SponsorActorID)
 		if err != nil {
 			return Authorization{}, err

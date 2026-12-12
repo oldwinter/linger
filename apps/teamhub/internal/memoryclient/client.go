@@ -16,6 +16,7 @@ import (
 
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -66,7 +67,7 @@ func New(baseURL, token string) (*Client, error) {
 	api, err := nodeservicesinternal.NewClientWithResponses(
 		strings.TrimRight(baseURL, "/"),
 		// The service token never follows a redirect.
-		nodeservicesinternal.WithHTTPClient(&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		nodeservicesinternal.WithHTTPClient(&http.Client{Transport: networkactivity.ServerTransport(nil, "memory", "unknown"), CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}}),
 		nodeservicesinternal.WithRequestEditorFn(func(_ context.Context, request *http.Request) error {

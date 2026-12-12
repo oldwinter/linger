@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // maxReplayResultBytes bounds the replayed search results a key card hands
@@ -84,6 +85,8 @@ func (a *App) saveWebSearchKey(c *gin.Context) {
 		view, err = a.webSearch.SaveKey(ctx, backend, request.ApiKey)
 	}
 	switch {
+	case errors.Is(err, networkactivity.ErrDenied):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Search was declined or expired")
 	case errors.Is(err, websearch.ErrInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search API key is invalid")
 	case errors.Is(err, websearch.ErrKeyRejected):

@@ -863,6 +863,20 @@ operations:
     status: exempt
     exemption_reason: human_auth_or_credentials
     notes: Human authentication, session, or account credential lifecycle.
+  - method: GET
+    path: /v0/local/network-activity
+    operation_id: getLocalNetworkActivity
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local-only observations for the signed-in Human on this device.
+  - method: POST
+    path: /v0/local/network-activity
+    operation_id: controlLocalNetworkActivity
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Only a Human can approve sending a pending search or change the local confirmation preference.
   - method: POST
     path: /v0/local/session
     operation_id: createLocalSession

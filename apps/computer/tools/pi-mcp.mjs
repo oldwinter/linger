@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, lstatSync } from "node:fs";
 import { isAbsolute, win32 } from "node:path";
+import { registerNetworkObservation } from "./pi-network-activity.mjs";
 import {
   buildUiObservationMaskStub,
   extractUiExecObservationMeta,
@@ -1564,9 +1565,7 @@ export function extractRequestMaxTokens(payload) {
  * distinguish context-clamped length stops from output caps.
  */
 export function registerProviderRequestTelemetry(pi) {
-  if (typeof pi?.on !== "function") {
-    return false;
-  }
+  if (typeof pi?.on !== "function") return false;
   pi.on("before_provider_request", (event, ctx) => {
     const requestMaxTokens = extractRequestMaxTokens(event?.payload);
     const modelMaxTokens = positiveInt(ctx?.model?.maxTokens);
@@ -4059,6 +4058,7 @@ export default async function managedExtension(pi) {
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
   const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
   registerProviderRequestTelemetry(pi);
+  registerNetworkObservation(pi);
   registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
   registerCompactionGuard(pi);
   if (strataPinConfig) {

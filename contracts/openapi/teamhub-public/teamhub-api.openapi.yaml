@@ -4891,6 +4891,8 @@ paths:
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/url-preview/framing:
     $ref: '../paths/teamhub-public-url-preview.yaml#/framing'
+  /v0/local/network-activity:
+    $ref: '../paths/teamhub-public-network-activity.yaml#/activity'
   /v0/web-search/backends:
     $ref: '../paths/teamhub-public-web-search.yaml#/backends'
   /v0/web-search/backends/{backend}/key:

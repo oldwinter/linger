@@ -1,0 +1,384 @@
+// Package networkactivity records only bounded, process-local application traffic.
+// It never stores a request, URL, header, error string, payload, or credential.
+package networkactivity
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const MaxEvents = 2000
+const Retention = 15 * time.Minute
+
+type Scope struct {
+	Owner string
+	Room  string
+	Turn  string
+}
+
+type Event struct {
+	ID        string `json:"id"`
+	At        int64  `json:"at"`
+	Source    string `json:"source"`
+	Kind      string `json:"kind"`
+	Target    string `json:"target"`
+	Boundary  string `json:"boundary"`
+	Sent      int64  `json:"sent"`
+	Received  int64  `json:"received"`
+	Estimated bool   `json:"estimated"`
+	State     string `json:"state"`
+	Room      string `json:"room,omitempty"`
+	Turn      string `json:"turn,omitempty"`
+	owner     string
+}
+
+type Ledger struct {
+	mu     sync.Mutex
+	events []Event
+}
+
+type key struct{}
+type observation struct {
+	ledger *Ledger
+	scope  Scope
+	before func(context.Context, Event) bool
+}
+
+// WithScope binds the authenticated caller before any request is constructed.
+func (l *Ledger) WithScope(ctx context.Context, scope Scope, before func(context.Context, Event) bool) context.Context {
+	return context.WithValue(ctx, key{}, observation{l, scope, before})
+}
+
+// Device is read only over the owner-only daemon bridge. Multi-user servers
+// use an App-owned Ledger and never collect unscoped traffic.
+var Device Ledger
+
+func (l *Ledger) prune(now int64) {
+	cut := now - Retention.Milliseconds()
+	for len(l.events) > 0 && l.events[0].At < cut {
+		l.events[0] = Event{}
+		l.events = l.events[1:]
+	}
+}
+
+func (l *Ledger) Snapshot(owner string) []Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.prune(time.Now().UnixMilli())
+	out := make([]Event, 0)
+	for _, e := range l.events {
+		if e.owner == owner {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (l *Ledger) Clear(owner string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := l.events[:0]
+	for _, e := range l.events {
+		if e.owner != owner {
+			kept = append(kept, e)
+		}
+	}
+	clear(l.events[len(kept):])
+	l.events = kept
+}
+
+func (l *Ledger) record(e Event) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e.At = time.Now().UnixMilli()
+	l.prune(e.At)
+	// Coalesce stream fragments without losing the direction or time of bytes.
+	for i := len(l.events) - 1; i >= 0 && l.events[i].At/250 == e.At/250; i-- {
+		last := l.events[i]
+		if last.ID == e.ID && last.State == e.State && last.Boundary == e.Boundary && (last.Sent > 0) == (e.Sent > 0) {
+			e.Sent += last.Sent
+			e.Received += last.Received
+			l.events[i] = e
+			return
+		}
+	}
+	if len(l.events) >= MaxEvents {
+		l.events[0] = Event{}
+		l.events = l.events[1:]
+	}
+	l.events = append(l.events, e)
+}
+
+func boundary(peer net.Addr, opaque bool) string {
+	if peer == nil {
+		return "unknown"
+	}
+	addr, _, err := net.SplitHostPort(peer.String())
+	if err != nil {
+		return "unknown"
+	}
+	ip := net.ParseIP(addr)
+	switch {
+	case ip == nil || ip.IsUnspecified() || ip.IsMulticast():
+		return "unknown"
+	case ip.IsLoopback():
+		if opaque {
+			return "proxy"
+		}
+		return "local"
+	case ip.IsPrivate() || ip.IsLinkLocalUnicast():
+		return "lan"
+	case ip.IsGlobalUnicast():
+		return "internet"
+	default:
+		return "unknown"
+	}
+}
+
+// Only fixed service domains and IP addresses are displayable. Arbitrary
+// subdomains may contain tenant identifiers, filenames or opaque secrets.
+func target(host string) string {
+	host = strings.ToLower(host)
+	switch host {
+	case "localhost", "api.tavily.com", "api.search.brave.com", "api.firecrawl.dev", "api.you.com", "ydc-index.io", "html.duckduckgo.com", "api.exa.ai", "api.openai.com", "api.anthropic.com", "github.com", "huggingface.co":
+		return host
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return "…"
+}
+
+var ErrDenied = errors.New("network request declined")
+
+type transport struct {
+	base           http.RoundTripper
+	source, kind   string
+	device, opaque bool
+}
+
+func ServerTransport(base http.RoundTripper, source, kind string) http.RoundTripper {
+	return transport{base, source, kind, false, false}
+}
+
+func DeviceTransport(base http.RoundTripper, source, kind string, opaque bool) http.RoundTripper {
+	return transport{base, source, kind, true, opaque}
+}
+
+func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	o, _ := req.Context().Value(key{}).(observation)
+	if t.device && o.ledger == nil {
+		o.ledger = &Device
+	}
+	if o.ledger == nil {
+		return base.RoundTrip(req)
+	}
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	e := Event{ID: hex.EncodeToString(nonce[:]), Source: t.source, Kind: t.kind, Target: target(req.URL.Hostname()), Boundary: "unknown", Room: o.scope.Room, Turn: o.scope.Turn, owner: o.scope.Owner}
+	// A GET's encoded query is application data too. Only its length survives.
+	queryBytes := int64(len(req.URL.RawQuery))
+	if o.before != nil && t.source == "search" {
+		preview := e
+		if port := req.URL.Port(); port != "" && e.Target != "…" {
+			preview.Target = net.JoinHostPort(e.Target, port)
+		}
+		preview.Sent = max(0, req.ContentLength) + queryBytes
+		preview.Estimated = req.ContentLength < 0
+		if !o.before(req.Context(), preview) || req.Context().Err() != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			e.State = "blocked"
+			e.Boundary = "blocked"
+			o.ledger.record(e)
+			return nil, ErrDenied
+		}
+	}
+	var mu sync.Mutex
+	var consumed atomic.Int64
+	var wrote bool
+	log := func(state string, up, down int64, estimated bool) {
+		item := e
+		item.State = state
+		item.Sent = up
+		item.Received = down
+		item.Estimated = estimated
+		o.ledger.record(item)
+	}
+	trace := &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			e.Boundary = boundary(info.Conn.RemoteAddr(), t.opaque || t.source == "gateway")
+			if e.Boundary == "local" && e.Target != "localhost" && !net.ParseIP(e.Target).IsLoopback() {
+				e.Boundary = "proxy"
+			}
+			log("active", 0, 0, false)
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			n := consumed.Swap(0)
+			if info.Err == nil {
+				if req.ContentLength > 0 {
+					n = req.ContentLength
+				}
+				n += queryBytes
+			}
+			log("sent", n, 0, info.Err != nil)
+			wrote = true
+		},
+	}
+	out := req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	if req.Body != nil && req.Body != http.NoBody {
+		out.Body = &reader{ReadCloser: req.Body, observe: func(n int, _ error) { consumed.Add(int64(n)) }}
+	}
+	resp, err := base.RoundTrip(out)
+	mu.Lock()
+	defer mu.Unlock()
+	if !wrote {
+		log("sent", consumed.Load(), 0, true)
+	}
+	if err != nil {
+		log(result(req.Context(), err), 0, 0, false)
+		return resp, err
+	}
+	status := resp.StatusCode
+	if resp.Body == nil || resp.Body == http.NoBody {
+		log(completion(status), 0, 0, false)
+		return resp, nil
+	}
+	var done bool
+	finish := func(n int, readErr error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		state := "receiving"
+		if readErr != nil {
+			done = true
+			if readErr == io.EOF {
+				state = completion(status)
+			} else {
+				state = result(req.Context(), readErr)
+			}
+		}
+		if n > 0 || done {
+			log(state, 0, int64(n), false)
+		}
+	}
+	resp.Body = &reader{ReadCloser: resp.Body, observe: finish, closed: func() { finish(0, io.ErrUnexpectedEOF) }}
+	return resp, nil
+}
+
+func completion(status int) string {
+	if status >= 400 {
+		return "failed"
+	}
+	if status >= 300 && status < 400 {
+		return "redirect"
+	}
+	return "complete"
+}
+
+func result(ctx context.Context, err error) string {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return "cancelled"
+	}
+	if err == io.ErrUnexpectedEOF {
+		return "partial"
+	}
+	return "failed"
+}
+
+type reader struct {
+	io.ReadCloser
+	observe func(int, error)
+	closed  func()
+}
+
+func (r *reader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.observe(n, err)
+	return n, err
+}
+
+func (r *reader) Close() error {
+	err := r.ReadCloser.Close()
+	if r.closed != nil {
+		r.closed()
+	}
+	return err
+}
+
+// Socket counts complete application frames, excluding transport framing.
+type Socket struct{ event Event }
+
+func NewSocket(peer net.Addr, host string) Socket {
+	var id [12]byte
+	rand.Read(id[:])
+	e := Event{ID: hex.EncodeToString(id[:]), Source: "sync", Kind: "unknown", Target: target(host), Boundary: boundary(peer, false)}
+	if e.Boundary == "local" && e.Target != "localhost" && !net.ParseIP(host).IsLoopback() {
+		e.Boundary = "proxy"
+	}
+	return Socket{event: e}
+}
+
+func (s Socket) Frame(sent, received int) {
+	if s.event.ID == "" {
+		return
+	}
+	e := s.event
+	e.Sent = int64(sent)
+	e.Received = int64(received)
+	e.State = "receiving"
+	if sent > 0 {
+		e.State = "sent"
+	}
+	Device.record(e)
+}
+
+// ModelChunk accepts only fixed-format application metadata from the managed
+// runtime. A loopback socket with no verified engine reveals only a first hop.
+func ModelChunk(scope Scope, engine bool, id, address, state string, sent, received int64) {
+	ip := net.ParseIP(address)
+	if ip == nil || len(id) != 36 || sent < 0 || received < 0 || sent > 1<<40 || received > 1<<40 {
+		return
+	}
+	if raw, err := hex.DecodeString(strings.ReplaceAll(id, "-", "")); err != nil || len(raw) != 16 {
+		return
+	}
+	switch state {
+	case "active", "sent", "complete", "redirect", "failed":
+	case "received":
+		state = "receiving"
+	default:
+		return
+	}
+	Device.record(Event{ID: id, Source: "model", Kind: "prompt", Target: ip.String(), Boundary: boundary(&net.TCPAddr{IP: ip}, !engine), Sent: sent, Received: received, Room: scope.Room, Turn: scope.Turn, State: state})
+}
+
+func RoomScope(key, agent, run string) Scope {
+	var parts []string
+	if json.Unmarshal([]byte(key), &parts) == nil && len(parts) == 4 && parts[0] == "meta" && parts[1] == agent && parts[2] == "room" && len(parts[3]) <= 128 && len(run) <= 128 {
+		return Scope{Room: parts[3], Turn: run}
+	}
+	return Scope{}
+}

@@ -67,6 +67,9 @@ const DirectAgentModelSwitch = lazy(async () => ({
   default: (await import("./direct-agent-model-switch")).DirectAgentModelSwitch,
 }));
 
+const ComposerNetwork = lazy(
+  () => import("@/features/system-monitor/composer-network"),
+);
 const ComposerContextGauge = lazy(async () => ({
   default: (await import("./composer-context-gauge")).ComposerContextGauge,
 }));
@@ -907,6 +910,18 @@ export function RoomChatComposerSection({
                   liveUsage={liveContextUsage}
                   roomId={roomId}
                   tenantId={tenantId}
+                />
+              </Suspense>
+              <Suspense fallback={null}>
+                <ComposerNetwork
+                  model={directAgentRegistration?.runtime?.model ?? undefined}
+                  client={client}
+                  room={roomId}
+                  tenantId={tenantId}
+                  turn={
+                    (activeSteerableRun ?? agentStreaming.runStatuses.at(-1))
+                      ?.run_id
+                  }
                 />
               </Suspense>
               {directAgentRegistration ? (

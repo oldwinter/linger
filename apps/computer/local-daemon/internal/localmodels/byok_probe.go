@@ -329,7 +329,7 @@ func fetchLlamaPropsDoc(ctx context.Context, client *http.Client, baseURL, apiKe
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doObserved(httpClient, req, "probe", "metadata")
 	if err != nil {
 		return nil, false
 	}
@@ -463,7 +463,7 @@ func probeByokNativeJSONSchema(ctx context.Context, client *http.Client, endpoin
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doObserved(httpClient, req, "probe", "metadata")
 	if err != nil {
 		return ""
 	}
@@ -986,7 +986,7 @@ func callByokJSON(ctx context.Context, client *http.Client, method, targetURL, p
 	if client == nil {
 		defer httpClient.CloseIdleConnections()
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := doObserved(httpClient, req, "probe", "metadata")
 	if err != nil {
 		var sourceErr *ModelSourceError
 		if errors.As(err, &sourceErr) {

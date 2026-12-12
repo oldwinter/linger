@@ -1432,3 +1432,13 @@ func decisionHandoff(
 		CardContextMessageID: cardMessageID, HumanWaiting: true,
 	}, agent, text)
 }
+
+// DecideOnce validates a transient permission with the same rules as a runtime
+// card, without persisting local network metadata in a Room message.
+func DecideOnce(command DecisionAnswerCommand) (bool, error) {
+	if command.Decision == "approve" && command.ApprovalScope != "once" {
+		return false, ErrInvalid
+	}
+	_, status, err := normalizeDecisionAnswer(DecisionKindRuntimePermission, nil, command)
+	return status == "approved", err
+}

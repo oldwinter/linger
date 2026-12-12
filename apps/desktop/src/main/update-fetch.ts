@@ -10,6 +10,7 @@ import {
   parseProxyUrl,
 } from "@linger/local-installation/service-proxy";
 
+import { withUpdatePeer } from "./network-activity.js";
 import { isRestrictedNetworkHost } from "./update-manifest.js";
 
 // The same limit as fetch.
@@ -1070,6 +1071,7 @@ async function getOverRoute(
   return requestOverTunnelSocket(url, tunnel, headers, idleTimeoutMs, signal);
 }
 
+const directPeers = new WeakMap<http.IncomingMessage, string>();
 async function getWithProxyFallback(
   url: URL,
   headers: Readonly<Record<string, string>>,
@@ -1084,7 +1086,7 @@ async function getWithProxyFallback(
     if (signal?.aborted) throw abortReason(signal);
     const route = routes[i]!;
     try {
-      return await getOverRoute(
+      const incoming = await getOverRoute(
         url,
         route,
         headers,
@@ -1092,6 +1094,9 @@ async function getWithProxyFallback(
         allowLocalUpdateUrl,
         signal,
       );
+      if (route.kind === "direct" && incoming.socket?.remoteAddress)
+        directPeers.set(incoming, incoming.socket.remoteAddress);
+      return incoming;
     } catch (error) {
       if (signal?.aborted) throw abortReason(signal);
       const canFallback =
@@ -1179,16 +1184,19 @@ export async function updateFetch(
     });
     const hasBody = status < 300 && status !== 204 && status !== 205;
     if (!hasBody) response.destroy();
-    return new Response(
-      hasBody ? (Readable.toWeb(response) as ReadableStream) : null,
-      {
-        status,
-        statusText: response.statusMessage,
-        headers: copySafeHeaders(
-          response.headers,
-          options.redirect === "manual" && REDIRECTS.has(status),
-        ),
-      },
+    return withUpdatePeer(
+      new Response(
+        hasBody ? (Readable.toWeb(response) as ReadableStream) : null,
+        {
+          status,
+          statusText: response.statusMessage,
+          headers: copySafeHeaders(
+            response.headers,
+            options.redirect === "manual" && REDIRECTS.has(status),
+          ),
+        },
+      ),
+      directPeers.get(response),
     );
   }
 }

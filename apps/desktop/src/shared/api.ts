@@ -712,6 +712,9 @@ export interface LingerDesktopApi {
   };
   // Whether the window is pointed at this app's own local installation,
   // independent of startup/resume readiness.
+  readonly networkActivity?: (
+    clear: boolean,
+  ) => Promise<{ updates: unknown[]; daemon: unknown[] | null } | null>;
   readonly localServer: {
     owned(): Promise<boolean>;
   };
@@ -1088,6 +1091,7 @@ export const IPC = {
   localAccountSyncEmail: "local-account.sync-email",
   localAccountSyncPassword: "local-account.sync-password",
   localServerOwned: "local-server.owned",
+  networkActivity: "network.activity",
   updateState: "update.state",
   updateStateEvent: "update.state.event",
   updateInstall: "update.install",

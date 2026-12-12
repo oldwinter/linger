@@ -78,6 +78,7 @@ type Profile struct {
 	ToolVersion         string
 	ComputerVersion     string
 	TaskID              string
+	ExecutionRunRef     string
 	RuntimeID           string
 	ContextKey          string
 	AgentID             string

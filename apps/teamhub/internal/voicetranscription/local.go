@@ -17,6 +17,7 @@ import (
 	"time"
 
 	agentapi "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -228,7 +229,7 @@ func (t *LocalTranscriber) transcribeDirect(ctx context.Context, wav []byte, tot
 		return nil, ErrProviderFailure
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := t.httpClient.Do(req)
+	resp, err := transcribeRequest(t.httpClient, req)
 	if err != nil {
 		return nil, mapProviderTransportError(ctx, err)
 	}
@@ -430,4 +431,10 @@ func clampInt64(value, low, high int64) int64 {
 		return high
 	}
 	return value
+}
+
+func transcribeRequest(client *http.Client, request *http.Request) (*http.Response, error) {
+	clone := *client
+	clone.Transport = networkactivity.ServerTransport(client.Transport, "media", "audio")
+	return clone.Do(request)
 }

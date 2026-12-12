@@ -41,6 +41,7 @@ import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types"
 import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { MagpieCockpit } from "./magpie-cockpit";
+import { networkMessages as network } from "./network-activity.messages";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
 import {
   systemTelemetryQueryOptions,
@@ -50,6 +51,7 @@ import {
 
 type InventoryComputer = TeamHubLocalComputerPage["items"][number];
 
+const NetworkActivityPanel = lazy(() => import("./network-activity-panel"));
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
     default: module.HerdrCoreComputerDialog,
@@ -145,19 +147,25 @@ export function SystemMonitorPage({
   }
 
   const desktopComputerId = desktop?.status?.computerId;
-  const activeSurfaceTab: "hardware" | "usage" =
-    searchParams.get("tab") === "usage" ? "usage" : "hardware";
-  const surfaceTabs: readonly SegmentedTab<"hardware" | "usage">[] = [
-    { id: "hardware", label: t(usageTelemetryMessages.tabHardwareMonitor) },
-    { id: "usage", label: t(usageTelemetryMessages.tabUsageContext) },
-  ];
+  const activeSurfaceTab: "hardware" | "usage" | "network" =
+    searchParams.get("tab") === "network"
+      ? "network"
+      : searchParams.get("tab") === "usage"
+        ? "usage"
+        : "hardware";
+  const surfaceTabs: readonly SegmentedTab<"hardware" | "usage" | "network">[] =
+    [
+      { id: "hardware", label: t(usageTelemetryMessages.tabHardwareMonitor) },
+      { id: "network", label: t(network.title) },
+      { id: "usage", label: t(usageTelemetryMessages.tabUsageContext) },
+    ];
 
-  function selectSurfaceTab(nextTab: "hardware" | "usage") {
+  function selectSurfaceTab(nextTab: "hardware" | "usage" | "network") {
     setSearchParams(
       (current) => {
         const next = new URLSearchParams(current);
-        if (nextTab === "usage") {
-          next.set("tab", "usage");
+        if (nextTab !== "hardware") {
+          next.set("tab", nextTab);
         } else {
           next.delete("tab");
         }
@@ -177,7 +185,11 @@ export function SystemMonitorPage({
           value={activeSurfaceTab}
         />
       </div>
-      {activeSurfaceTab === "usage" ? (
+      {activeSurfaceTab === "network" ? (
+        <Suspense fallback={<Skeleton className="h-48 w-full" />}>
+          <NetworkActivityPanel client={client} tenantId={tenantId} />
+        </Suspense>
+      ) : activeSurfaceTab === "usage" ? (
         <UsageTelemetryView tenantId={tenantId} />
       ) : sharedId ? (
         <ComputerSystemMonitor

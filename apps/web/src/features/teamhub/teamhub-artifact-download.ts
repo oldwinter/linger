@@ -2,6 +2,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
 import { translate } from "@/i18n/language";
+import { observeBrowser } from "./network-observation";
 import { type TeamHubAuthenticationReason } from "./teamhub-authentication";
 import { readTeamHubError } from "./teamhub-error";
 import { fileTransferMessages } from "./teamhub-file-transfer.messages";
@@ -16,6 +17,24 @@ const maximumArtifactDownloadMebibytes = 100;
 export const MAXIMUM_ARTIFACT_DOWNLOAD_BYTES =
   maximumArtifactDownloadMebibytes * 1024 * 1024;
 const defaultDownloadTimeoutMs = 2 * 60 * 1_000;
+
+async function fetchAttachment(
+  fetchRequest: typeof fetch,
+  url: URL,
+  init: RequestInit,
+) {
+  const record = observeBrowser(url, "attachment", "attachment");
+  record("active");
+  try {
+    const response = await fetchRequest(url, init);
+    if (!response.ok) record("failed");
+    else if (response.redirected) record("redirect");
+    return { response, record };
+  } catch (error) {
+    record(init.signal?.aborted ? "cancelled" : "failed");
+    throw error;
+  }
+}
 
 export function downloadTeamHubArtifactContent({
   fetchRequest,
@@ -34,13 +53,15 @@ export function downloadTeamHubArtifactContent({
 }) {
   return runBoundedArtifactDownload(options, async (signal) => {
     let response: Response;
+    let record: ReturnType<typeof observeBrowser>;
     while (true) {
-      response = await fetchRequest(url, {
+      ({ response, record } = await fetchAttachment(fetchRequest, url, {
         credentials: "include",
         method: "GET",
         signal,
-      });
+      }));
       if (!retryAccepted || response.status !== 202) break;
+      record("complete");
       await response.body?.cancel().catch(() => undefined);
       options?.onProgress?.({
         loadedBytes: 0,
@@ -59,10 +80,15 @@ export function downloadTeamHubArtifactContent({
     }
 
     const content = await readBoundedArtifactContent(response, {
+      onChunk: (size) => record("receiving", 0, size),
       expectedSizeBytes: options?.expectedSizeBytes,
       onProgress: options?.onProgress,
       signal,
+    }).catch((error) => {
+      record(signal.aborted ? "cancelled" : "failed");
+      throw error;
     });
+    record("complete");
     // ETags are cache validators and may be removed by compression proxies.
     // Prefer the source-byte digest; retain ETag compatibility for older servers.
     const sourceDigest = response.headers.get("x-content-sha256");
@@ -113,7 +139,7 @@ export function downloadTeamHubArtifactRange({
 
   return runBoundedArtifactDownload(options, async (signal) => {
     const expectedEtag = `"${options.expectedSha256}"`;
-    const response = await fetchRequest(url, {
+    const { response, record } = await fetchAttachment(fetchRequest, url, {
       credentials: "include",
       headers: {
         "If-Range": expectedEtag,
@@ -147,14 +173,20 @@ export function downloadTeamHubArtifactRange({
         throw new Error(translate(fileTransferMessages.unexpectedRange));
       }
     } catch (error) {
+      record("failed");
       await response.body?.cancel(error).catch(() => undefined);
       throw error;
     }
     const content = await readBoundedArtifactContent(response, {
+      onChunk: (size) => record("receiving", 0, size),
       expectedSizeBytes: expectedLength,
       onProgress: options.onProgress,
       signal,
+    }).catch((error) => {
+      record(signal.aborted ? "cancelled" : "failed");
+      throw error;
     });
+    record("complete");
     return {
       blob: content.blob,
       endInclusive: range.endInclusive,
@@ -214,6 +246,7 @@ export async function readBoundedArtifactContent(
   response: Response,
   {
     expectedSizeBytes,
+    onChunk,
     onProgress,
     signal,
   }: Pick<
@@ -221,6 +254,7 @@ export async function readBoundedArtifactContent(
     "expectedSizeBytes" | "onProgress"
   > & {
     signal: AbortSignal;
+    onChunk?: (size: number) => void;
   },
 ): Promise<TeamHubArtifactContent> {
   let totalBytes = expectedSizeBytes;
@@ -286,6 +320,7 @@ export async function readBoundedArtifactContent(
       }
 
       receivedBytes += chunk.value.byteLength;
+      onChunk?.(chunk.value.byteLength);
       if (receivedBytes > MAXIMUM_ARTIFACT_DOWNLOAD_BYTES) {
         await reader.cancel();
         throw new Error(

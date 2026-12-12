@@ -1,3 +1,4 @@
+import { observeBrowser } from "./network-observation";
 import type { TeamHubAuthenticationReason } from "./teamhub-authentication";
 
 // One EventSource lifecycle for the TeamHub streams: connection generations,
@@ -194,12 +195,21 @@ export function openEventStream(
       return;
     }
     source = next;
+    const record = observeBrowser(url, "stream");
     next.addEventListener("open", () => {
       if (active.isCurrent()) handlers.onOpen?.(active);
     });
     for (const [type, handle] of Object.entries(handlers.events)) {
       next.addEventListener(type, (event) => {
-        if (active.isCurrent()) handle(event.data as string, active);
+        if (active.isCurrent()) {
+          if (typeof event.data === "string")
+            record(
+              "receiving",
+              0,
+              new TextEncoder().encode(event.data).byteLength,
+            );
+          handle(event.data as string, active);
+        }
       });
     }
     next.addEventListener("session.expired", () => {

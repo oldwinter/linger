@@ -28,6 +28,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -769,7 +770,9 @@ func (a *MFluxAdapter) invokeSidecar(
 		return nil, "", err
 	}
 
-	resp, err := a.client.Do(httpReq)
+	client := *a.client
+	client.Transport = networkactivity.DeviceTransport(client.Transport, "media", "unknown", false)
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, err)
 	}

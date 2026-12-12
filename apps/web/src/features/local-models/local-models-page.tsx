@@ -23,6 +23,7 @@ import {
 } from "react";
 import { Link, useBlocker, useParams, useSearchParams } from "react-router";
 
+import { networkMessages } from "@/features/system-monitor/network-activity.messages";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { AutoHeight } from "@/components/ui/auto-height";
@@ -2291,6 +2292,12 @@ function Library({
               view={view}
             />
           ) : null}
+          <Link
+            className="mt-2 inline-flex items-center text-xs font-medium text-muted-foreground hover:underline"
+            to={`/t/${encodeURIComponent(tenantId)}/settings/system?tab=network`}
+          >
+            {t(networkMessages.title)} →
+          </Link>
           <div className="mt-6">
             <ComputeMeshSection
               computerId={computerId}

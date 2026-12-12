@@ -1,0 +1,72 @@
+components:
+  schemas:
+    NetworkActivitySnapshot:
+      type: object
+      additionalProperties: false
+      required: [events, pending, confirm]
+      properties:
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkActivityEvent"
+        pending:
+          type: array
+          items:
+            $ref: "#/components/schemas/NetworkActivityEvent"
+        confirm:
+          type: boolean
+    NetworkActivityEvent:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          at,
+          source,
+          kind,
+          target,
+          boundary,
+          sent,
+          received,
+          estimated,
+          state,
+        ]
+      properties:
+        id:
+          type: string
+        at:
+          type: integer
+          format: int64
+        source:
+          type: string
+        kind:
+          type: string
+        target:
+          type: string
+        boundary:
+          type: string
+        sent:
+          type: integer
+          format: int64
+        received:
+          type: integer
+          format: int64
+        estimated:
+          type: boolean
+        state:
+          type: string
+        room:
+          type: string
+        turn:
+          type: string
+    NetworkActivityControl:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [clear, enable, disable, approve, deny]
+        id:
+          type: string
+          maxLength: 64

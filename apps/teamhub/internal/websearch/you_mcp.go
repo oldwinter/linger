@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // mcpProtocolVersion is the MCP revision TeamHub speaks to You.com's keyless
@@ -31,7 +33,7 @@ func (p *providers) runKeyless(ctx context.Context, request Request) (Outcome, e
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	session, err := p.mcpInitialize(ctx)
+	session, err := p.mcpInitialize(context.WithValue(ctx, categoryKey{}, "metadata"))
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -156,6 +158,9 @@ func (p *providers) mcpPost(ctx context.Context, session string, message any, id
 		request.Header.Set("Mcp-Session-Id", session)
 	}
 	response, err := p.client.Do(request)
+	if errors.Is(err, networkactivity.ErrDenied) {
+		return "", nil, networkactivity.ErrDenied
+	}
 	if err != nil {
 		return "", nil, &Failure{Code: CodeProviderUnavailable, Backend: You}
 	}

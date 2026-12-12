@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -92,6 +93,7 @@ type ExternalGatewayProxyOptions struct {
 // ExternalGatewayOperationSpec configures one per-Operation capability lease on
 // ExternalGatewayProxy.
 type ExternalGatewayOperationSpec struct {
+	Activity networkactivity.Scope
 	// ShortAgentID must match ^[a-z0-9-]{1,48}$ (use NormalizeShortAgentID when
 	// converting raw actor IDs). Required.
 	ShortAgentID string
@@ -102,6 +104,7 @@ type ExternalGatewayOperationSpec struct {
 }
 
 type externalGatewayLeaseRecord struct {
+	activity        networkactivity.Scope
 	token           string
 	vaultSessionID  string
 	magpieSessionID string
@@ -333,7 +336,7 @@ func StartExternalGatewayProxy(opts ExternalGatewayProxyOptions) (*ExternalGatew
 	p.upstreamPort.Store(int32(port))
 
 	rt := &dynamicExternalGatewayTransport{
-		base:    baseTransport,
+		base:    networkactivity.DeviceTransport(baseTransport, "gateway", "unknown", true),
 		airlock: opts.Airlock,
 	}
 
@@ -483,6 +486,7 @@ func (p *ExternalGatewayProxy) RegisterOperation(spec ExternalGatewayOperationSp
 		return nil, err
 	}
 	rec := &externalGatewayLeaseRecord{
+		activity:        spec.Activity,
 		token:           opToken,
 		vaultSessionID:  "extgw-op-" + vaultHex,
 		magpieSessionID: magpieSess,
@@ -761,7 +765,7 @@ func (p *ExternalGatewayProxy) serveHTTP(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	reqCtx := r.Context()
+	reqCtx := networkactivity.Device.WithScope(r.Context(), lease.activity, nil)
 	reqCtx = context.WithValue(reqCtx, extgwCtxKeyLease, lease)
 	reqCtx = context.WithValue(reqCtx, extgwCtxKeyProtocolFamily, family)
 	reqCtx = privacy.WithAuditEndpoint(reqCtx, strippedPath)

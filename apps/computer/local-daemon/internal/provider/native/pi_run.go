@@ -12,6 +12,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/runtimehistory"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const piEventBuffer = 256
@@ -20,6 +21,7 @@ const piEventBuffer = 256
 // steering belong to this turn only, never to a later turn of the same
 // reused process.
 type piTurn struct {
+	activity    networkactivity.Scope
 	proc        *piProcess
 	id          string
 	operationID string

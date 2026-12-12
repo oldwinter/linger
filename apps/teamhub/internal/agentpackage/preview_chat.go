@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const (
@@ -547,7 +548,9 @@ func (c *LoopbackCompleter) Complete(ctx context.Context, req PreviewCompletionR
 		if apiKey != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 		}
-		resp, doErr := c.client.Do(httpReq)
+		client := *c.client
+		client.Transport = networkactivity.ServerTransport(client.Transport, "model", "prompt")
+		resp, doErr := client.Do(httpReq)
 		if doErr != nil {
 			return nil, fmt.Errorf("%w: %w", ErrPreviewModelUnavailable, doErr)
 		}

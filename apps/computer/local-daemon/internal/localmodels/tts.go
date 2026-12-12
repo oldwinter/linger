@@ -2148,7 +2148,7 @@ func (t *TtsLibrary) postSynthesis(
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := t.httpClient.Do(httpReq)
+	resp, err := doObserved(t.httpClient, httpReq, "media", "text")
 	if err != nil {
 		return TtsSynthesizeResult{}, err
 	}
@@ -2400,7 +2400,7 @@ func (t *TtsLibrary) postSynthesisStream(
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := t.streamingHTTPClient().Do(httpReq)
+	resp, err := doObserved(t.streamingHTTPClient(), httpReq, "media", "text")
 	if err != nil {
 		return TtsStreamResult{}, err
 	}

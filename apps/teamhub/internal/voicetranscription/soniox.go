@@ -226,7 +226,7 @@ func (t *SonioxTranscriber) doJSON(ctx context.Context, method, endpoint, conten
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
-	response, err := t.httpClient.Do(request)
+	response, err := transcribeRequest(t.httpClient, request)
 	if err != nil {
 		return mapProviderTransportError(ctx, err)
 	}

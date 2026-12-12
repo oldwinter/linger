@@ -3,12 +3,14 @@ package websearch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 	"golang.org/x/net/html"
 )
 
@@ -41,6 +43,9 @@ func (p *providers) duckDuckGoSearch(ctx context.Context, request Request) (Outc
 	call.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	call.Header.Set("Accept", "text/html")
 	response, err := p.client.Do(call)
+	if errors.Is(err, networkactivity.ErrDenied) {
+		return Outcome{}, networkactivity.ErrDenied
+	}
 	if err != nil {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}

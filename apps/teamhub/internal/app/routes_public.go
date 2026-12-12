@@ -11,6 +11,8 @@ func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
 	return []contractRoute{
+		route(http.MethodGet, "/v0/local/network-activity", nil, session, a.networkActivity),
+		route(http.MethodPost, "/v0/local/network-activity", nil, session, a.networkActivity),
 		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
 		route(http.MethodPost, "/channels/v1/:provider/:relayRouteId", nil, a.receiveExternalChannelCallback),
 		route(http.MethodPost, "/v0/account/email", nil, session, a.changeEmail),

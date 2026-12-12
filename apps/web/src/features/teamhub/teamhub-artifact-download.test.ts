@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { browserRecords } from "./network-observation";
 import { createHttpTeamHubClient } from "./teamhub-client";
 import {
+  downloadTeamHubArtifactContent,
   downloadTeamHubArtifactRange,
   MAXIMUM_ARTIFACT_DOWNLOAD_BYTES,
   readBoundedArtifactContent,
@@ -589,4 +591,25 @@ describe("TeamHub Artifact download", () => {
     expect(cancel).toHaveBeenCalledOnce();
     expect(response.body?.locked).toBe(false);
   });
+});
+
+it("counts only delivered attachment bytes across a preparation retry", async () => {
+  browserRecords(true);
+  const fetchRequest = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      new Response(null, { status: 202, headers: { "Retry-After": "0" } }),
+    )
+    .mockResolvedValueOnce(new Response("secret file body"));
+  await downloadTeamHubArtifactContent({
+    fetchRequest,
+    url: new URL("http://127.0.0.1/private.txt?token=canary"),
+    onAuthenticationRequired: vi.fn(),
+    retryAccepted: true,
+  });
+  const events = browserRecords();
+  browserRecords(true);
+  expect(new Set(events.map((e) => e.id)).size).toBe(2);
+  expect(events.reduce((n, e) => n + e.received, 0)).toBe(16);
+  expect(JSON.stringify(events)).not.toMatch(/canary|private|secret|token|txt/);
 });

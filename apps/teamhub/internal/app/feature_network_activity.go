@@ -1,0 +1,196 @@
+package app
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	api "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
+)
+
+type localActivity struct {
+	ledger  networkactivity.Ledger
+	mu      sync.Mutex
+	confirm map[string]bool
+	waiting map[string]pendingSend
+}
+
+type pendingSend struct {
+	owner  string
+	event  networkactivity.Event
+	answer chan bool
+}
+
+// Both the TCP peer and every forwarded hop must be loopback. This permits
+// the same-machine Web proxy, but excludes Companion and remote displays.
+func localDisplay(r *http.Request) bool {
+	host := func(h string) bool { return h == "localhost" || net.ParseIP(h).IsLoopback() }
+	if !isLoopbackRemoteAddr(r.RemoteAddr) || !host((&url.URL{Host: r.Host}).Hostname()) {
+		return false
+	}
+	for _, name := range []string{"X-Forwarded-For", "X-Real-IP", "X-Forwarded-Host"} {
+		for _, value := range r.Header.Values(name) {
+			for _, part := range strings.Split(value, ",") {
+				h := strings.TrimSpace(part)
+				if !host(h) && !host((&url.URL{Host: h}).Hostname()) {
+					return false
+				}
+			}
+		}
+	}
+	for _, name := range []string{"Forwarded", "X-Linger-Companion-Device-Id", "X-Linger-Companion-Platform"} {
+		if r.Header.Get(name) != "" {
+			return false
+		}
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !host(u.Hostname()) {
+			return false
+		}
+	}
+	return r.Header.Get("Sec-Fetch-Site") != "cross-site"
+}
+
+func (s *localActivity) context(ctx context.Context, scope networkactivity.Scope) context.Context {
+	return s.ledger.WithScope(ctx, scope, func(ctx context.Context, e networkactivity.Event) bool {
+		s.mu.Lock()
+		if !s.confirm[scope.Owner] {
+			s.mu.Unlock()
+			return true
+		}
+		if len(s.waiting) >= 32 || e.Target == "…" {
+			s.mu.Unlock()
+			return false
+		}
+		if s.waiting == nil {
+			s.waiting = make(map[string]pendingSend)
+		}
+		e.State = "pending"
+		e.At = time.Now().UnixMilli()
+		p := pendingSend{scope.Owner, e, make(chan bool, 1)}
+		s.waiting[e.ID] = p
+		s.mu.Unlock()
+		defer func() { s.mu.Lock(); delete(s.waiting, e.ID); s.mu.Unlock() }()
+		select {
+		case ok := <-p.answer:
+			return ok && ctx.Err() == nil
+		case <-ctx.Done():
+			return false
+		case <-time.After(45 * time.Second):
+			return false
+		}
+	})
+}
+
+func (s *localActivity) snapshot(owner string) ([]networkactivity.Event, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pending := []networkactivity.Event{}
+	for _, p := range s.waiting {
+		if p.owner == owner {
+			pending = append(pending, p.event)
+		}
+	}
+	return pending, s.confirm[owner]
+}
+
+func (s *localActivity) control(owner string, input api.NetworkActivityControl, visible func(string) bool) bool {
+	action := string(input.Action)
+	s.mu.Lock()
+	switch action {
+	case "enable", "disable":
+		defer s.mu.Unlock()
+		if action == "disable" {
+			delete(s.confirm, owner)
+			return true
+		}
+		if s.confirm == nil {
+			s.confirm = make(map[string]bool)
+		}
+		if len(s.confirm) >= 1024 && !s.confirm[owner] {
+			return false
+		}
+		s.confirm[owner] = true
+		return true
+	case "clear":
+		for id, p := range s.waiting {
+			if p.owner == owner {
+				delete(s.waiting, id)
+				p.answer <- false
+			}
+		}
+		s.mu.Unlock()
+		s.ledger.Clear(owner)
+		return true
+	}
+	if input.Id == nil {
+		s.mu.Unlock()
+		return false
+	}
+	p, ok := s.waiting[*input.Id]
+	s.mu.Unlock()
+	if !ok || p.owner != owner || !visible(p.event.Room) {
+		return false
+	}
+	command := typedcard.DecisionAnswerCommand{Decision: action}
+	if action == "approve" {
+		command.ApprovalScope = "once"
+	}
+	allow, err := typedcard.DecideOnce(command)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiting[*input.Id].answer != p.answer {
+		return false
+	}
+	delete(s.waiting, *input.Id)
+	p.answer <- allow
+	return true
+}
+
+func (a *App) networkActivity(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if !localDisplay(c.Request) {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Network activity is available on this computer only")
+		return
+	}
+	owner := currentPrincipal(c).Session.AccountID
+	rooms := map[string]bool{"": true}
+	visible := func(room string) bool {
+		if ok, found := rooms[room]; found {
+			return ok
+		}
+		rooms[room] = a.collaboration.CanParticipateInRoom(c.Request.Context(), owner, room)
+		return rooms[room]
+	}
+	if c.Request.Method == http.MethodPost {
+		var input api.NetworkActivityControl
+		if decodeJSON(c, &input) != nil || !a.activity.control(owner, input, visible) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid or expired network decision")
+			return
+		}
+		c.Status(http.StatusNoContent)
+		return
+	}
+	filter := func(events []networkactivity.Event) []networkactivity.Event {
+		kept := events[:0]
+		for _, e := range events {
+			if visible(e.Room) {
+				kept = append(kept, e)
+			}
+		}
+		return kept
+	}
+	pending, confirm := a.activity.snapshot(owner)
+	c.JSON(http.StatusOK, gin.H{"events": filter(a.activity.ledger.Snapshot(owner)), "pending": filter(pending), "confirm": confirm})
+}

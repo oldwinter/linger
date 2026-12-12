@@ -22,6 +22,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 const principalKey = "teamhub.principal"
@@ -187,6 +188,7 @@ func (a *App) requireSession() gin.HandlerFunc {
 			return
 		}
 		c.Set(principalKey, resolved)
+		c.Request = c.Request.WithContext(a.activity.context(c.Request.Context(), networkactivity.Scope{Owner: resolved.Session.AccountID}))
 		c.Next()
 	}
 }

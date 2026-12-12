@@ -607,7 +607,7 @@ func (s *Service) SaveReplayed(ctx context.Context, b Backend, key string, reque
 			return Replay{}, normErr
 		}
 	}
-	outcome, observed, err := s.providers.run(ctx, b, key, request)
+	outcome, observed, err := s.providers.run(providerContext(ctx, request.Command), b, key, request)
 	var failure *Failure
 	state := "verified"
 	if err != nil {
@@ -793,6 +793,7 @@ func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
 	}
 	var outcome Outcome
 	var observed *Quota
+	ctx = providerContext(ctx, request.Command)
 	switch {
 	case b == DuckDuckGo:
 		outcome, err = s.providers.duckDuckGoSearch(ctx, request)
