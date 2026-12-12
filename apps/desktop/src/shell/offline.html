@@ -1630,22 +1630,9 @@
         params.has(mode),
       );
 
-      const isLoopbackServer = (rawUrl) => {
-        if (!rawUrl) return false;
-        try {
-          const { hostname } = new URL(rawUrl);
-          return (
-            hostname === "127.0.0.1" ||
-            hostname === "localhost" ||
-            hostname === "::1" ||
-            hostname === "[::1]"
-          );
-        } catch {
-          return false;
-        }
-      };
       const localUnreachable =
-        !local && Boolean(server) && isLoopbackServer(server);
+        !local && Boolean(server) && params.get("managed") === "1";
+      const RETRY_TIMEOUT_MS = 45_000;
 
       let shellProgressTimer;
       let reconnectTimer;
@@ -1899,6 +1886,8 @@
       const triggerRetry = () => {
         if (retrying) return;
         stopReconnectCountdown();
+        // A successful action navigates away. A dropped one must not lock the page.
+        setTimeout(() => setRetryingUi(false), RETRY_TIMEOUT_MS);
         if (local === "failed" || localUnreachable) {
           if (local === "failed") setDisclosureOpen(false);
           setRetryingUi(true);

@@ -377,7 +377,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Start resolving the active local home in parallel with module construction
   // so cold-start daemon lookup avoids an extra serial disk wait.
   const activeLocalHomePromise = localServer.activeHome();
-  // Until this computer is connected, the setup window comes first.
   const needsSetup = !config.get().computerId;
   // The tray tooltip names the badge count the SPA sends over IPC.
   let requestQuit = (): Promise<void> => Promise.resolve();
@@ -387,6 +386,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     preload: path.join(here, "../preload/index.cjs"),
     shellPreload: path.join(here, "../preload/shell.cjs"),
     background: background || needsSetup,
+    localServerManaged: (url) => localServer.ownsWindow(url),
     localServerResumable: async (url) =>
       Boolean(config.get().computerId) && (await localServer.isStarting(url)),
     hideOnClose: () =>
