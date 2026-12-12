@@ -64,6 +64,7 @@ LingerX prevents all three structurally:
 | Dogfood Telemetry    | `evolution/telemetry/dogfood-metrics.mjs`                      | Read-only TeamHub SQL (`SET TRANSACTION READ ONLY`) or JSON export of dogfooding North-Star metrics.                                                                                            |
 | UX Blind A/B Harness | `evolution/ux/journeys.json`, `evolution/ux/blind-judge.mjs`   | 8 locked core journeys, usability proxies, seeded Pairwise Blind A/B judge, Cohen's kappa tracker.                                                                                              |
 | Canary Self-Upgrade  | `evolution/canary/self-upgrade.mjs`                            | Semver + SHA-256 staged upgrade, health probes, automatic rollback to `last_known_good` + P0 filing.                                                                                            |
+| Runtime Rolling Loop | `evolution/runtime/rolling-upgrade.mjs`, `launchd-setup.mjs`   | Read-only `main` worktree guard, change-tier rolling upgrades (`web_only`/`node_services`/`teamhub`/`daemon`/`full`), Daemon drain fence, macOS LaunchAgents, and auto-rollback P0 filing.      |
 | Harness2 RSI Loop    | `evolution/rsi/` ([guide](../evolution/rsi/README.md))         | Redacted raw trajectory export (TeamHub PG + Antigravity/Pi/Codex + daemon logs), failure clustering, and Google Harness2 dual-level RSI (`Propose-Probe-Compose` + Domain Experience Library). |
 | CI Automation        | `.github/workflows/evolution-ratchet.yml`                      | Runs `evaluator-guard`, `evolution/**/*.test.mjs`, and daily scheduled scorecard summary + artifact.                                                                                            |
 | Quota Watchdog       | `apps/teamhub/internal/taskexecution/quota_watchdog.go`        | Recovers stalled quota-waiting Tasks automatically with bounded `MaxAutoQuotaResumes` dead-lettering.                                                                                           |
@@ -245,6 +246,62 @@ daemon `gateway_state !== "connected"`, crash count `> 0`, or startup latency
 budget), `self-upgrade.mjs` automatically restores `last_known_good` and emits a
 `p0` `canary-rollback` Finding JSON that `coordinator` ingests immediately via
 `evolution/intake/ingest-findings.mjs`.
+
+### Local Read-Only `main` Runtime Worktree & External Rolling Self-Upgrade
+
+For continuous local dogfooding and rapid self-evolution without rebuilding
+signed desktop installers on every commit, run LingerX from a **dedicated,
+read-only `main` runtime worktree** supervised by external macOS LaunchAgents
+(`evolution/runtime/`). Specialist agents always edit isolated worker worktrees
+and merge into `origin/main`; only the external upgrader fast-forwards the
+runtime worktree:
+
+```bash
+# 1. Initialize dedicated read-only main worktree and ~/.lingerx/runtime
+node evolution/runtime/launchd-setup.mjs init-worktree \
+  --repo "$PWD" --worktree "$HOME/linger-runtime" \
+  --runtime-dir "$HOME/.lingerx/runtime"
+
+# 2. Preview (or install) secret-free LaunchAgents: teamhub, node-services, web, upgrader
+node evolution/runtime/launchd-setup.mjs render \
+  --worktree "$HOME/linger-runtime" --runtime-dir "$HOME/.lingerx/runtime" \
+  --interval 180 --keep-awake --ingest-repo oldwinter/linger
+# Install live LaunchAgents when ready:
+# node evolution/runtime/launchd-setup.mjs install \
+#   --worktree "$HOME/linger-runtime" --runtime-dir "$HOME/.lingerx/runtime" \
+#   --interval 180 --keep-awake --ingest-repo oldwinter/linger
+
+# 3. Run the Local Computer Daemon independently via OS supervision
+linger-computer service install --keep-awake
+
+# 4. Inspect or rehearse a change-aware rolling upgrade manually
+node evolution/runtime/rolling-upgrade.mjs plan --worktree "$HOME/linger-runtime"
+node evolution/runtime/rolling-upgrade.mjs upgrade \
+  --worktree "$HOME/linger-runtime" --runtime-dir "$HOME/.lingerx/runtime" --dry-run
+```
+
+`rolling-upgrade.mjs` inspects `git diff --name-only` and applies the minimal
+disruption tier after offline prebuilds succeed:
+
+- **`none`** (docs/tests/evolution scripts only): fast-forwards git with zero
+  builds or restarts.
+- **`web_only`**: builds Web and hot-swaps `apps/web/static-host.mjs` via
+  authenticated `POST /__internal/reload-static` with zero backend interruption.
+- **`node_services`**: restarts `node-services` via `SIGTERM` while TeamHub
+  stays up so in-flight Runs requeue cleanly within 5 seconds.
+- **`teamhub`**: backs up PostgreSQL (`pg_dump`) before migrations, stops
+  `node-services` first so active Runs requeue while TeamHub is still alive,
+  runs migrations, swaps and restarts TeamHub, waits for `/healthz`, then starts
+  `node-services`.
+- **`daemon` / `full`**: engages the Local Computer Daemon's reversible update
+  drain fence (`linger-computer daemon drain --enter --reason update_install`),
+  pausing new Run claims in Runner Gateway while active work finishes, then
+  atomically swaps and restarts the Daemon.
+
+Any prebuild failure or post-cutover health probe failure automatically resets
+the runtime worktree and symlinks to `last_known_good_sha`, records the failing
+SHA in `failed_shas` (crash-loop guard), and emits a canonical `p0`
+`canary-rollback` Finding JSON for `evolution/intake/ingest-findings.mjs`.
 
 ## 6. Human Operator Ritual (<= 5 Minutes/Day + Weekly Calibration)
 
