@@ -9,6 +9,7 @@ import { useMemo, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { Select, SelectItem } from "@/components/ui/select";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTranslation } from "@/i18n/use-translation";
@@ -326,22 +327,20 @@ export function BenchmarkLeaderboardPanel({
 
         <div className="flex flex-wrap items-center gap-2">
           {loadedModels.length > 0 ? (
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <span className="sr-only">{t(m.benchmarkModelLabel)}</span>
-              <select
-                aria-label={t(m.benchmarkModelLabel)}
-                className="h-7 rounded-md border border-border bg-card px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                disabled={isRunning}
-                onChange={(e) => setSelectedModelId(e.target.value)}
-                value={effectiveModelId}
-              >
-                {loadedModels.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.name} ({model.quant || model.engine})
-                  </option>
-                ))}
-              </select>
-            </label>
+            <Select
+              aria-label={t(m.benchmarkModelLabel)}
+              className="min-w-[160px]"
+              disabled={isRunning}
+              onValueChange={setSelectedModelId}
+              value={effectiveModelId}
+              variant="pill"
+            >
+              {loadedModels.map((model) => (
+                <SelectItem key={model.id} value={model.id}>
+                  {model.name} ({model.quant || model.engine})
+                </SelectItem>
+              ))}
+            </Select>
           ) : null}
 
           {isRunning ? (
@@ -627,6 +626,7 @@ export function BenchmarkLeaderboardPanel({
                 </span>
               ) : (
                 <Button
+                  data-voice-risk="confirm"
                   loading={submitMutation.isPending}
                   onClick={() => submitMutation.mutate()}
                   size="compact"
