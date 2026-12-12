@@ -2370,6 +2370,7 @@ components:
         - meeting_notes
         - memory
         - agent_memory
+        - triage
         - wiki
         - profile
         - insight
@@ -2380,6 +2381,7 @@ components:
         - ModelCallKindMeetingNotes
         - ModelCallKindMemory
         - ModelCallKindAgentMemory
+        - ModelCallKindTriage
         - ModelCallKindWiki
         - ModelCallKindProfile
         - ModelCallKindInsight

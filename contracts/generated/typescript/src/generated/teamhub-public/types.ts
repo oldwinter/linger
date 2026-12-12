@@ -17413,6 +17413,7 @@ export interface components {
       can_authorize: boolean;
       executed: boolean;
       triggered_by_owner: boolean;
+      unmuted?: boolean;
     };
     /** @enum {string} */
     ExternalAskerStatus: "active" | "revoked";

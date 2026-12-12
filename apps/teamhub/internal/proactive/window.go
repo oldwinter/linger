@@ -166,6 +166,37 @@ func (s *Service) QueueWake(ctx context.Context, agentManagementID, roomID, body
 	return tx.Commit(ctx)
 }
 
+// WindowTrackInput holds one lightweight tracking item emitted by Stage-1
+// conversation-window triage without waking AnotherMe's Direct Room session.
+type WindowTrackInput struct {
+	Title     string
+	Kind      string
+	SourceKey string
+	SourceRef string
+	DueAt     *time.Time
+}
+
+// RecordWindowTrack records a lightweight tracking item for the AnotherMe direct
+// Room's owner directly in memory_index.tracking_items without waking AnotherMe.
+func (s *Service) RecordWindowTrack(ctx context.Context, agentManagementID, roomID string, input WindowTrackInput) (string, error) {
+	title := sanitizeTriageText(input.Title, maxTriageTitleRunes)
+	sourceKey := strings.TrimSpace(input.SourceKey)
+	if title == "" || sourceKey == "" || len(sourceKey) > 200 || !utf8.ValidString(title) {
+		return "", ErrInvalidEvent
+	}
+	queries := store.New(s.pool)
+	room, err := s.anotherMeRoom(ctx, queries, agentManagementID, roomID)
+	if err != nil {
+		return "", err
+	}
+	sourceRef := strings.TrimSpace(input.SourceRef)
+	if sourceRef == "" {
+		sourceRef = "room:" + roomID
+	}
+	owner := Owner{TenantID: room.TenantID, ActorID: room.HumanActorID}
+	return s.recordTriagedTrackingItem(ctx, owner, input.Kind, title, sourceKey, sourceRef, input.DueAt, s.clockNow())
+}
+
 // QueuePlanWake asks the Human's AnotherMe to plan Routines for the given open
 // Tracking Items. Items that are gone or done are skipped; with none left, or
 // without an AnotherMe Room, nothing is queued.

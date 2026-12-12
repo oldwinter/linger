@@ -48,3 +48,16 @@ WHERE message.room_id=sqlc.arg(room_id)::text AND message.author_actor_id=sqlc.a
   AND message.message_kind='conversation'
 ORDER BY message.created_at DESC,message.id DESC
 LIMIT 1;
+
+-- name: NotifyAgentTaskProgress :exec
+-- Tells the coordinating Meta Context via the Agent wake stream that one of
+-- its delegated Tasks entered an actionable state (such as waiting_for_approval).
+-- Delivered on commit to every TeamHub process.
+SELECT pg_notify('teamhub_realtime', json_build_object(
+  'topic','agent-inbox:all',
+  'kind','task.progress',
+  'resource_id',sqlc.arg(coordinator_context_key)::text,
+  'sequence',0,
+  'revision',0
+)::text)
+WHERE sqlc.arg(coordinator_context_key)::text <> '';

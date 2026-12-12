@@ -2399,6 +2399,27 @@ func (e ProactiveMandateStrength) Valid() bool {
 	}
 }
 
+// Defines values for ProactiveTrackRequestKind.
+const (
+	ProactiveTrackRequestKindMeeting  ProactiveTrackRequestKind = "meeting"
+	ProactiveTrackRequestKindQuestion ProactiveTrackRequestKind = "question"
+	ProactiveTrackRequestKindTodo     ProactiveTrackRequestKind = "todo"
+)
+
+// Valid indicates whether the value is a known member of the ProactiveTrackRequestKind enum.
+func (e ProactiveTrackRequestKind) Valid() bool {
+	switch e {
+	case ProactiveTrackRequestKindMeeting:
+		return true
+	case ProactiveTrackRequestKindQuestion:
+		return true
+	case ProactiveTrackRequestKindTodo:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveWindowMessageAuthor.
 const (
 	ProactiveWindowMessageAuthorAgent ProactiveWindowMessageAuthor = "agent"
@@ -3097,19 +3118,19 @@ func (e TrackingItemFieldsKind) Valid() bool {
 
 // Defines values for TrackingItemUpdateKind.
 const (
-	TrackingItemUpdateKindMeeting  TrackingItemUpdateKind = "meeting"
-	TrackingItemUpdateKindQuestion TrackingItemUpdateKind = "question"
-	TrackingItemUpdateKindTodo     TrackingItemUpdateKind = "todo"
+	Meeting  TrackingItemUpdateKind = "meeting"
+	Question TrackingItemUpdateKind = "question"
+	Todo     TrackingItemUpdateKind = "todo"
 )
 
 // Valid indicates whether the value is a known member of the TrackingItemUpdateKind enum.
 func (e TrackingItemUpdateKind) Valid() bool {
 	switch e {
-	case TrackingItemUpdateKindMeeting:
+	case Meeting:
 		return true
-	case TrackingItemUpdateKindQuestion:
+	case Question:
 		return true
-	case TrackingItemUpdateKindTodo:
+	case Todo:
 		return true
 	default:
 		return false
@@ -6025,6 +6046,32 @@ type ProactiveShadowRule struct {
 	Text string          `json:"text"`
 }
 
+// ProactiveTrackRequest defines model for ProactiveTrackRequest.
+type ProactiveTrackRequest struct {
+	// DueAt Optional RFC3339 due time for the tracked item.
+	DueAt *time.Time `json:"due_at,omitempty"`
+
+	// Kind Tracking item kind; defaults to todo when omitted.
+	Kind *ProactiveTrackRequestKind `json:"kind,omitempty"`
+
+	// SourceKey Deterministic idempotency key scoping the tracked item to one proactive source window or event.
+	SourceKey string `json:"source_key"`
+
+	// SourceRef Source reference (e.g. room window or external event coordinate).
+	SourceRef *string `json:"source_ref,omitempty"`
+
+	// Title Short tracking item content recorded directly without waking AnotherMe's Direct Room session.
+	Title string `json:"title"`
+}
+
+// ProactiveTrackRequestKind Tracking item kind; defaults to todo when omitted.
+type ProactiveTrackRequestKind string
+
+// ProactiveTrackResponse defines model for ProactiveTrackResponse.
+type ProactiveTrackResponse struct {
+	TrackingItemId string `json:"tracking_item_id"`
+}
+
 // ProactiveWakeRequest defines model for ProactiveWakeRequest.
 type ProactiveWakeRequest struct {
 	// Body Hidden wake text after the @AnotherMe reference. It goes out once the Room is quiet for three minutes.
@@ -7468,6 +7515,9 @@ type TransitionAgentWorkItemJSONRequestBody = WorkItemTransitionRequest
 
 // RequestMemoryWikiRefreshJSONRequestBody defines body for RequestMemoryWikiRefresh for application/json ContentType.
 type RequestMemoryWikiRefreshJSONRequestBody = MemoryWikiRefreshRequest
+
+// RecordProactiveTrackJSONRequestBody defines body for RecordProactiveTrack for application/json ContentType.
+type RecordProactiveTrackJSONRequestBody = ProactiveTrackRequest
 
 // QueueProactiveWakeJSONRequestBody defines body for QueueProactiveWake for application/json ContentType.
 type QueueProactiveWakeJSONRequestBody = ProactiveWakeRequest

@@ -245,6 +245,43 @@ components:
           minLength: 1
           maxLength: 20000
           description: Hidden wake text after the @AnotherMe reference. It goes out once the Room is quiet for three minutes.
+    ProactiveTrackRequest:
+      type: object
+      additionalProperties: false
+      required: [title, source_key]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Short tracking item content recorded directly without waking AnotherMe's Direct Room session.
+        kind:
+          type: string
+          enum: [todo, question, meeting]
+          description: Tracking item kind; defaults to todo when omitted.
+        source_key:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Deterministic idempotency key scoping the tracked item to one proactive source window or event.
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: Source reference (e.g. room window or external event coordinate).
+        due_at:
+          type: string
+          format: date-time
+          description: Optional RFC3339 due time for the tracked item.
+    ProactiveTrackResponse:
+      type: object
+      additionalProperties: false
+      required: [tracking_item_id]
+      properties:
+        tracking_item_id:
+          type: string
+          minLength: 1
+          maxLength: 128
     ProactiveRuleMandateRequest:
       type: object
       additionalProperties: false

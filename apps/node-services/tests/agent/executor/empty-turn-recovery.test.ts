@@ -1,0 +1,374 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  EMPTY_TURN_RECOVERY_META_PROMPT,
+  EMPTY_TURN_RECOVERY_TEXT_PROMPT,
+  isStructuredNoReply,
+  isToolActivityEvent,
+} from "../../../src/agent/executor/empty-turn-recovery.js";
+import type {
+  AgentInput,
+  AgentProvider,
+  AgentRun,
+  ExecutionSpec,
+  ProviderSteerAck,
+  RunEvent,
+  RunResult,
+  RuntimeSession,
+} from "../../../src/agent/executor/provider.js";
+import { RunLoop } from "../../../src/agent/executor/run-loop.js";
+import type { Message } from "../../../src/agent/executor/types.js";
+import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
+import { TestContextRuntimeState } from "../test-support/context-runtime-state.js";
+
+const META_REF = {
+  kind: "meta",
+  agentId: "agent-1",
+  roomId: "room-1",
+} as const;
+
+const TASK_REF = {
+  kind: "alter_ego",
+  agentId: "agent-1",
+  taskId: "task-1",
+} as const;
+
+function makeMessage(
+  id: string,
+  text: string,
+  queued?: {
+    readonly mentioned: boolean;
+    readonly authorType: "user" | "agent";
+    readonly messageKind: string;
+  },
+): Message {
+  return {
+    messageId: id,
+    rawMessage: text,
+    segments: [{ type: "text", content: text }],
+    ...(queued
+      ? {
+          acceptedNotification: {
+            inboxId: "room:room-1",
+            messages: [queued],
+          },
+        }
+      : {}),
+  } as unknown as Message;
+}
+
+class SequenceFakeProvider implements AgentProvider {
+  readonly starts: Array<{ input: AgentInput; spec: ExecutionSpec }> = [];
+  readonly #turns: Array<{
+    readonly events: readonly RunEvent[];
+    readonly finalResponse: string;
+  }>;
+
+  constructor(
+    turns: ReadonlyArray<{
+      readonly events: readonly RunEvent[];
+      readonly finalResponse: string;
+    }>,
+  ) {
+    this.#turns = [...turns];
+  }
+
+  async createSession(): Promise<RuntimeSession> {
+    return { threadId: "thread-1" };
+  }
+
+  async resumeSession(session: RuntimeSession): Promise<RuntimeSession> {
+    return session;
+  }
+
+  async startRun(
+    _session: RuntimeSession,
+    input: AgentInput,
+    spec: ExecutionSpec,
+  ): Promise<AgentRun> {
+    this.starts.push({ input, spec });
+    const next = this.#turns.shift() ?? { events: [], finalResponse: "" };
+    return {
+      steerTarget: { turnId: `turn-${this.starts.length}` },
+      events: (async function* (): AsyncIterable<RunEvent> {
+        yield { type: "run.started" };
+        for (const event of next.events) yield event;
+      })(),
+      wait: async (): Promise<RunResult> => ({
+        finalResponse: next.finalResponse,
+      }),
+      cancel: () => undefined,
+    };
+  }
+
+  async steer(): Promise<ProviderSteerAck> {
+    return { turnId: "turn-1" };
+  }
+
+  async close(): Promise<void> {
+    return undefined;
+  }
+}
+
+function createSilentLogger(): {
+  logger: AgentLogger;
+  entries: Array<{ level: string; event: string; fields?: unknown }>;
+} {
+  const entries: Array<{ level: string; event: string; fields?: unknown }> = [];
+  const logger: AgentLogger = {
+    log: (level, event, fields) => {
+      entries.push({ level, event, fields });
+    },
+    child: () => logger,
+  };
+  return { logger, entries };
+}
+
+const TOOL_CALL_EVENT: RunEvent = {
+  type: "tool.called",
+  callId: "call-1",
+  toolName: "read_file",
+  input: { path: "README.md" },
+};
+
+describe("empty-turn-recovery helpers", () => {
+  it("recognizes structured silence tokens without matching prose", () => {
+    expect(isStructuredNoReply("NO_REPLY")).toBe(true);
+    expect(isStructuredNoReply('{"action":"NO_REPLY"}')).toBe(true);
+    expect(isStructuredNoReply('{"no_reply": true}')).toBe(true);
+    expect(isStructuredNoReply("I will not reply to this.")).toBe(false);
+    expect(isStructuredNoReply('{"action":"wake"}')).toBe(false);
+    expect(isStructuredNoReply("")).toBe(false);
+  });
+
+  it("classifies non-reply tool activities accurately", () => {
+    expect(isToolActivityEvent(TOOL_CALL_EVENT)).toBe(true);
+    expect(
+      isToolActivityEvent({
+        type: "activity.started",
+        activityId: "a1",
+        kind: "read",
+        title: "Read file",
+      }),
+    ).toBe(true);
+    expect(
+      isToolActivityEvent({
+        type: "activity.started",
+        activityId: "m1",
+        kind: "message",
+        title: "Send message",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("RunLoop zero-tool empty-turn continuation recovery", () => {
+  it("recovers an alter_ego Task that stopped with empty text after calling tools (max 1 zero-tool retry)", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: TASK_REF,
+    });
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+      { events: [], finalResponse: "Summary: all 4 tests pass." },
+    ]);
+    const { logger, entries } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: TASK_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([makeMessage("m1", "Run tests")]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(2);
+    expect(provider.starts[1]!.spec.toolFreeContinuation).toBe(true);
+    expect(provider.starts[1]!.input.text).toBe(
+      EMPTY_TURN_RECOVERY_TEXT_PROMPT,
+    );
+    expect(state.getLocalRun(runId)?.terminal).toEqual({
+      type: "succeeded",
+      finalResponse: "Summary: all 4 tests pass.",
+    });
+    expect(
+      entries.some(
+        (e) => e.event === "local_run.empty_turn_recovery_succeeded",
+      ),
+    ).toBe(true);
+  });
+
+  it("bounds empty-turn recovery to at most 1 retry per Run when continuation is still empty", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: TASK_REF,
+    });
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+      { events: [], finalResponse: "" },
+    ]);
+    const { logger, entries } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: TASK_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([makeMessage("m1", "Run tests")]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(2);
+    expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+    expect(
+      entries.some(
+        (e) => e.event === "local_run.empty_turn_recovery_exhausted",
+      ),
+    ).toBe(true);
+  });
+
+  it("recovers a Meta Room turn when human waits and continuation emits a Room reply or structured NO_REPLY", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: META_REF,
+    });
+    vi.spyOn(state, "hasLocalRunReplied").mockReturnValue(false);
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+      { events: [], finalResponse: '{"action":"NO_REPLY"}' },
+    ]);
+    const { logger, entries } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: META_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m1", "@Bot check status", {
+        mentioned: true,
+        authorType: "user",
+        messageKind: "conversation",
+      }),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(2);
+    expect(provider.starts[1]!.input.text).toBe(
+      EMPTY_TURN_RECOVERY_META_PROMPT,
+    );
+    expect(provider.starts[1]!.spec.toolFreeContinuation).toBe(true);
+    expect(state.getLocalRun(runId)?.terminal).toEqual({
+      type: "succeeded",
+      finalResponse: "",
+    });
+    expect(
+      entries.some((e) => e.event === "local_run.empty_turn_recovery_silent"),
+    ).toBe(true);
+  });
+
+  it("never triggers when a Room reply was already sent via teamhub message send", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: META_REF,
+    });
+    const provider = new SequenceFakeProvider([
+      {
+        events: [
+          TOOL_CALL_EVENT,
+          {
+            type: "activity.started",
+            activityId: "msg-1",
+            kind: "message",
+            title: "Send message",
+          },
+          {
+            type: "activity.finished",
+            activityId: "msg-1",
+            outcome: "succeeded",
+          },
+        ],
+        finalResponse: "",
+      },
+    ]);
+    const { logger } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: META_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m1", "@Bot check status", {
+        mentioned: true,
+        authorType: "user",
+        messageKind: "conversation",
+      }),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(1);
+    expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+  });
+
+  it("never triggers on silent background turns (proactive/routine) or explicit NO_REPLY", async () => {
+    const state = new TestContextRuntimeState({
+      databasePath: ":memory:",
+      ref: META_REF,
+    });
+    const provider = new SequenceFakeProvider([
+      { events: [TOOL_CALL_EVENT], finalResponse: "" },
+    ]);
+    const { logger } = createSilentLogger();
+    const loop = new RunLoop({
+      logger,
+      executionContextRef: META_REF,
+      provider,
+      runtimeName: "pi",
+      runtimeSession: { threadId: "thread-1" },
+      state,
+      prepareInput: (m) => m,
+      onRunEvent: () => [],
+    });
+
+    const runId = state.enqueueTrustedTurn([
+      makeMessage("m1", "[Proactive event]", {
+        mentioned: false,
+        authorType: "user",
+        messageKind: "agent_runtime",
+      }),
+    ]);
+    loop.start();
+    await loop.drain({ cancelActive: false });
+    state.close();
+
+    expect(provider.starts).toHaveLength(1);
+    expect(state.getLocalRun(runId)?.status).toBe("succeeded");
+  });
+});

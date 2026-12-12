@@ -1348,6 +1348,7 @@ export interface components {
       | "meeting_notes"
       | "memory"
       | "agent_memory"
+      | "triage"
       | "wiki"
       | "profile"
       | "insight";

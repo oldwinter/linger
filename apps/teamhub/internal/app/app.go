@@ -280,10 +280,11 @@ type Deps struct {
 	VoiceKeyChecker voicekey.Checker
 	// WebSearch points web search at fake providers; zero fields use the
 	// providers' APIs.
-	WebSearch           websearch.Endpoints
-	PersonalProfile     personalprofile.Generator
-	PersonalInsight     personalinsight.Generator
-	ProactiveEventJudge proactive.EventJudge
+	WebSearch            websearch.Endpoints
+	PersonalProfile      personalprofile.Generator
+	PersonalInsight      personalinsight.Generator
+	ProactiveEventJudge  proactive.EventJudge
+	ProactiveEventTriage proactive.EventTriage
 	// ProactiveClock overrides time.Now inside proactive.Service for
 	// deterministic quiet-hours and calendar-day tests; nil uses time.Now.
 	ProactiveClock  func() time.Time
@@ -656,7 +657,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerAntigravityAccounts(cfg, deps)
 	a.registerLocalMedia(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
-	if err := a.registerProactive(cfg, deps); err != nil {
+	if err := a.registerProactive(cfg, deps, core.models); err != nil {
 		return err
 	}
 	if err := a.registerWebhooks(cfg); err != nil {
@@ -756,7 +757,7 @@ func (a *App) registerPersonalData(cfg config.Config, deps Deps, models *roomage
 	})
 }
 
-func (a *App) registerProactive(cfg config.Config, deps Deps) error {
+func (a *App) registerProactive(cfg config.Config, deps Deps, models *roomagent.ModelCallClient) error {
 	eventJudge := deps.ProactiveEventJudge
 	if eventJudge == nil && cfg.NodeServicesURL != "" {
 		gateway, err := roomagent.NewHTTPGateway(cfg.NodeServicesURL, cfg.NodeServicesInternalToken, nil)
@@ -766,6 +767,12 @@ func (a *App) registerProactive(cfg config.Config, deps Deps) error {
 		eventJudge = proactive.AgentEventJudge(gateway.JudgeProactiveEvent)
 	}
 	a.proactive = proactive.New(a.pool, eventJudge, nil)
+	a.proactive.SetLogger(a.logger)
+	if deps.ProactiveEventTriage != nil {
+		a.proactive.SetEventTriage(deps.ProactiveEventTriage)
+	} else if deps.ProactiveEventJudge == nil && models != nil {
+		a.proactive.SetEventTriage(proactive.NewModelEventTriage(models, a.logger))
+	}
 	if deps.ProactiveClock != nil {
 		a.proactive.SetClock(deps.ProactiveClock)
 	}

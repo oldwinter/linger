@@ -72,11 +72,11 @@ func TestDecodeNotification(t *testing.T) {
 			t.Fatalf("Context prepare=%+v err=%v", notification, err)
 		}
 	})
-	t.Run("accepts body-free run hints", func(t *testing.T) {
-		for _, kind := range []string{RunQueuedKind, RunSteeredKind} {
+	t.Run("accepts body-free run and task progress hints", func(t *testing.T) {
+		for _, kind := range []string{RunQueuedKind, RunSteeredKind, TaskProgressKind} {
 			notification, err := DecodeNotification([]byte(`{"topic":"agent-inbox:all","kind":"` + kind + `","resource_id":"context-1","sequence":0,"revision":0}`))
 			if err != nil || notification.Event().ContextKey != "context-1" || notification.Event().Kind != kind {
-				t.Fatalf("run hint=%+v err=%v", notification, err)
+				t.Fatalf("hint=%+v err=%v", notification, err)
 			}
 		}
 	})

@@ -35,6 +35,8 @@ export function createTeamHubAgentWakeStream(options: {
   ) => void | Promise<void>;
   /** Best-effort presence hint; must only enqueue work, never wait for it. */
   readonly onContextPrepare?: (contextKey: string) => void;
+  /** A delegated Task coordinated by this Meta Context entered an actionable state. */
+  readonly onTaskProgress?: (contextKey: string) => void;
   /** A commit may have made a Task claimable; must never wait. */
   readonly onTaskClaimable?: () => void;
   readonly onReconcile: () => void | Promise<void>;
@@ -193,6 +195,24 @@ export function createTeamHubAgentWakeStream(options: {
         // only failure boundary: a closed manager or malformed key drops it.
         try {
           options.onContextPrepare?.(contextKey);
+        } catch (error) {
+          logger.log("warn", "agent_wake_stream.hint_failed", {
+            event,
+            contextKey,
+            error,
+          });
+        }
+        return true;
+      }
+      if (event === "task.progress") {
+        let contextKey: string;
+        try {
+          contextKey = parseContextHint(data);
+        } catch {
+          return false;
+        }
+        try {
+          options.onTaskProgress?.(contextKey);
         } catch (error) {
           logger.log("warn", "agent_wake_stream.hint_failed", {
             event,

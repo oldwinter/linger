@@ -348,6 +348,31 @@ RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
           external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
           created_at, updated_at;
 
+-- name: UnmuteExternalConversationLink :one
+UPDATE external_conversation_links
+SET muted_at = NULL,
+    muted_by_actor_id = NULL,
+    updated_at = now()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
+          channel_id, thread_id, room_id, thread_root_message_id, task_id,
+          trigger_external_user_id, trigger_display_name, triggered_by_owner,
+          external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
+          created_at, updated_at;
+
+-- name: IsExternalThreadMutedForTenant :one
+SELECT EXISTS (
+  SELECT 1
+  FROM external_conversation_links
+  WHERE tenant_id = sqlc.arg(tenant_id)::text
+    AND provider = sqlc.arg(provider)::text
+    AND channel_id = sqlc.arg(channel_id)::text
+    AND thread_id = sqlc.arg(thread_id)::text
+    AND muted_at IS NOT NULL
+)::boolean;
+
 -- name: TouchExternalConversationLinkOutbound :exec
 UPDATE external_conversation_links
 SET last_outbound_at = now(),

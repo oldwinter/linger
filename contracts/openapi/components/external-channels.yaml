@@ -537,3 +537,5 @@ components:
           type: boolean
         triggered_by_owner:
           type: boolean
+        unmuted:
+          type: boolean

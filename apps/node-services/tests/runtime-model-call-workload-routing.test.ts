@@ -204,4 +204,76 @@ describe("runtime-model-call expanded workload routing", () => {
       reasoningEffort: "low",
     });
   });
+
+  it("routes triage calls through system_model_routes['triage']", async () => {
+    expect(workloadKindForModelCall("triage")).toBe("triage");
+
+    const aliceWithTriageOverride: ModelPlacement = {
+      ...alice,
+      workloadOverrides: {
+        triage: {
+          computerId: "computer_triage",
+          runtimeType: "pi",
+          model: "local/qwen3-4b-triage",
+          reasoningEffort: "low",
+        },
+      },
+    };
+    const invokeModel = vi.fn<RuntimeModelGateway["invokeModel"]>(async () => ({
+      outcome: "completed",
+      text: '{"action":"NO_REPLY","reason":"routine chatter"}',
+      duration_ms: 8,
+    }));
+    const modelCall = createRuntimeModelCall({
+      gateway: {
+        invokeModel,
+        supportsModelInvoke: vi.fn(() => true),
+        runtimeModels: vi.fn((computerId: string, runtimeType: string) =>
+          computerId === "computer_triage" && runtimeType === "pi"
+            ? [
+                {
+                  id: "local/qwen3-4b-triage",
+                  runtimeModel: "local/qwen3-4b-triage",
+                  isDefault: true,
+                  contextWindow: 32_768,
+                },
+              ]
+            : undefined,
+        ),
+        acquireModelCall: vi.fn(async () => ({
+          release: () => {},
+          borrow: () => ({ release: () => {} }),
+          suspend: () => {},
+          resume: async () => {},
+        })),
+      },
+      placements: vi.fn(async () => [aliceWithTriageOverride]),
+      logger: { log: vi.fn() },
+    });
+
+    await modelCall.call({
+      kind: "triage",
+      key: "proactive-triage:room_1",
+      owner: { tenantId: alice.tenantId, ownerActorId: alice.ownerActorId },
+      input: "{}",
+      schemaName: "proactive_triage",
+      outputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "reason"],
+        properties: {
+          action: { type: "string" },
+          reason: { type: "string" },
+        },
+      },
+    });
+
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+    expect(invokeModel.mock.calls[0]![0]).toBe("computer_triage");
+    expect(invokeModel.mock.calls[0]![1]).toMatchObject({
+      runtimeType: "pi",
+      model: "local/qwen3-4b-triage",
+      reasoningEffort: "low",
+    });
+  });
 });

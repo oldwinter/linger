@@ -25,6 +25,7 @@ type ParsedEvent struct {
 	Body              string
 	ExternalURL       string
 	DirectTrigger     bool
+	ExplicitMention   bool
 	Ignore            bool
 	IgnoreReason      string
 	SlackChallenge    string
@@ -140,7 +141,8 @@ func parseSlackEvent(defaultWorkspaceID, botID string, rawBody []byte) (ParsedEv
 		return ParsedEvent{}, ErrInvalid
 	}
 	isDM := ev.ChannelType == "im" || strings.HasPrefix(channelID, "D")
-	directTrigger := ev.Type == "app_mention" || isDM || (botID != "" && strings.Contains(ev.Text, "<@"+botID+">"))
+	explicitMention := ev.Type == "app_mention" || (botID != "" && strings.Contains(ev.Text, "<@"+botID+">"))
+	directTrigger := explicitMention || isDM
 	displayName := strings.TrimSpace(ev.UserName)
 	if displayName == "" {
 		displayName = userID
@@ -155,6 +157,7 @@ func parseSlackEvent(defaultWorkspaceID, botID string, rawBody []byte) (ParsedEv
 		ExternalMessageID: strings.TrimSpace(ev.TS),
 		Body:              strings.TrimSpace(ev.Text),
 		DirectTrigger:     directTrigger,
+		ExplicitMention:   explicitMention,
 	}, nil
 }
 
@@ -235,7 +238,7 @@ func parseGitHubEvent(defaultWorkspaceID, botHandle string, headers http.Header,
 	if displayName == "" {
 		displayName = userID
 	}
-	directTrigger := matchesMentionHandle(body, botHandle)
+	explicitMention := matchesMentionHandle(body, botHandle)
 	return ParsedEvent{
 		Provider:          ProviderGitHub,
 		WorkspaceID:       repo,
@@ -246,7 +249,8 @@ func parseGitHubEvent(defaultWorkspaceID, botHandle string, headers http.Header,
 		ExternalMessageID: msgID,
 		Body:              body,
 		ExternalURL:       extURL,
-		DirectTrigger:     directTrigger,
+		DirectTrigger:     explicitMention,
+		ExplicitMention:   explicitMention,
 	}, nil
 }
 
@@ -356,7 +360,8 @@ func parseLinearEvent(defaultWorkspaceID, botID, botHandle string, rawBody []byt
 			break
 		}
 	}
-	directTrigger := hasBotLabel || matchesMentionHandle(body, botHandle)
+	explicitMention := matchesMentionHandle(body, botHandle)
+	directTrigger := hasBotLabel || explicitMention
 	return ParsedEvent{
 		Provider:          ProviderLinear,
 		WorkspaceID:       workspaceID,
@@ -368,6 +373,7 @@ func parseLinearEvent(defaultWorkspaceID, botID, botHandle string, rawBody []byt
 		Body:              body,
 		ExternalURL:       extURL,
 		DirectTrigger:     directTrigger,
+		ExplicitMention:   explicitMention,
 	}, nil
 }
 

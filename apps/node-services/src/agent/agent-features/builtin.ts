@@ -80,10 +80,10 @@ export interface BuiltinFeatureServices {
     readonly client: Flashback;
     readonly settings?: FlashbackSettings;
   };
-  /** AnotherMe proactive review: TeamHub client; absent disables it. */
-  readonly proactive?: Pick<ProactiveFeatureDeps, "client">;
-  /** Meta Task progress reminders: TeamHub client; absent disables them. */
-  readonly taskProgress?: Pick<TaskProgressFeatureDeps, "client">;
+  /** AnotherMe proactive review: TeamHub client and optional Stage-1 triage; absent disables it. */
+  readonly proactive?: Pick<ProactiveFeatureDeps, "client" | "triage">;
+  /** Meta Task progress reminders: TeamHub client and optional event-driven wake hub; absent disables them. */
+  readonly taskProgress?: Pick<TaskProgressFeatureDeps, "client" | "wakes">;
   /**
    * `AgentMemoryServices.featureDeps` from agent-memory/services.ts: its
    * wake closure binds the late Coordinator at `services.start(host)`, so a

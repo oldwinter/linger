@@ -102,7 +102,7 @@ func DecodeNotification(payload []byte) (Notification, error) {
 	default:
 		return Notification{}, errors.New("realtime notification topic prefix is invalid")
 	}
-	if notification.Kind == ContextPrepareKind || notification.Kind == RunQueuedKind || notification.Kind == RunSteeredKind {
+	if notification.Kind == ContextPrepareKind || notification.Kind == RunQueuedKind || notification.Kind == RunSteeredKind || notification.Kind == TaskProgressKind {
 		if notification.Sequence != 0 || notification.Revision != 0 || strings.ContainsAny(notification.ResourceID, "\r\n") {
 			return Notification{}, errors.New("realtime Context hint cursor is invalid")
 		}
@@ -151,11 +151,14 @@ func NotifyContextPrepare(ctx context.Context, db interface {
 }
 
 // RunQueuedKind says a Message transaction queued or extended a Local Run of
-// the Context; RunSteeredKind says it added a steer for the running Run. Both
-// carry only the Context key and commit nothing beyond the hint.
+// the Context; RunSteeredKind says it added a steer for the running Run;
+// TaskProgressKind says a delegated Task coordinated by the Context entered an
+// actionable state (such as waiting_for_approval). All carry only the Context
+// key and commit nothing beyond the hint.
 const (
-	RunQueuedKind  = "run.queued"
-	RunSteeredKind = "run.steered"
+	RunQueuedKind    = "run.queued"
+	RunSteeredKind   = "run.steered"
+	TaskProgressKind = "task.progress"
 )
 
 // TaskClaimableKind says a commit may have made some Task claimable by the
@@ -178,7 +181,7 @@ const (
 
 func isContextHintKind(kind string) bool {
 	switch kind {
-	case "context.changed", ContextPrepareKind, RunQueuedKind, RunSteeredKind:
+	case "context.changed", ContextPrepareKind, RunQueuedKind, RunSteeredKind, TaskProgressKind:
 		return true
 	default:
 		return false

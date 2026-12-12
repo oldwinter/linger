@@ -57,6 +57,9 @@ type Event struct {
 	// distinguish verified human follow-ups from bot, CI, automated, or system
 	// events before deciding whether to resume an ended Task.
 	Actor *EventActor `json:"actor,omitempty"`
+	// FollowUps holds secondary burst events coalesced from the same external
+	// thread/conversation key so one combined triage/wake replaces N separate wakes.
+	FollowUps []CoalescedFollowUp `json:"follow_ups,omitempty"`
 }
 
 const (
@@ -90,7 +93,7 @@ func (e Event) validate() error {
 	if utf8.RuneCountInString(e.Summary) > maxEventSummaryRunes || e.authorityCount() > 1 {
 		return ErrInvalidEvent
 	}
-	return nil
+	return validateFollowUps(e.FollowUps)
 }
 
 // authorize returns reminder.ErrGrantRevoked, reminder.ErrComputerRemoved, or
@@ -125,7 +128,9 @@ func (EventArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: eventMaxAttempts, UniqueOpts: jobs.UniqueUnfinished}
 }
 
-// EnqueueEventTx queues an event in the caller's transaction.
+// EnqueueEventTx queues an event in the caller's transaction. Non-urgent
+// external connector/webhook events receive a brief burst-coalesce debounce so
+// rapid multi-message bursts on the same thread collapse into one triage/wake.
 func EnqueueEventTx(ctx context.Context, tx pgx.Tx, event Event) error {
 	if err := event.validate(); err != nil {
 		return err
@@ -133,7 +138,18 @@ func EnqueueEventTx(ctx context.Context, tx pgx.Tx, event Event) error {
 	if event.authorityCount() != 1 {
 		return reminder.ErrGrantRevoked
 	}
-	return jobs.InsertTx(ctx, tx, EventArgs{Event: event}, nil)
+	merged, err := mergeIntoPendingProactiveEventJobTx(ctx, tx, event)
+	if err != nil {
+		return err
+	}
+	if merged {
+		return nil
+	}
+	var opts *river.InsertOpts
+	if !event.Urgent && event.Herdr == nil && event.HerdrCore == nil && EventBurstDebounce > 0 {
+		opts = &river.InsertOpts{ScheduledAt: time.Now().UTC().Add(EventBurstDebounce)}
+	}
+	return jobs.InsertTx(ctx, tx, EventArgs{Event: event}, opts)
 }
 
 // AddEventWorker registers the event worker.
@@ -158,15 +174,30 @@ func (w *eventWorker) NextRetry(job *river.Job[EventArgs]) time.Time {
 }
 
 func (w *eventWorker) Work(ctx context.Context, job *river.Job[EventArgs]) error {
-	outcome, err := w.service.HandleEvent(ctx, job.Args.Event)
+	event := job.Args.Event
+	absorbed := 0
+	if w.service != nil && w.service.pool != nil && job != nil && job.ID > 0 {
+		merged, count, coalesceErr := claimAndCoalesceSiblingEventJobs(ctx, w.service.pool, job.ID, event)
+		if coalesceErr != nil {
+			if w.logger != nil {
+				w.logger.WarnContext(ctx, "proactive event burst coalesce failed", "job_id", job.ID, "error", coalesceErr)
+			}
+		} else {
+			event = merged
+			absorbed = count
+		}
+	}
+	outcome, err := w.service.HandleEvent(ctx, event)
 	if err != nil {
 		return err
 	}
 	if w.logger != nil {
 		w.logger.InfoContext(ctx, "proactive event handled",
-			"job_id", job.ID, "attempt", job.Attempt, "event_id", job.Args.Event.ExternalID,
-			"tenant_id", job.Args.Event.TenantID, "owner_actor_id", job.Args.Event.OwnerActorID,
-			"source", job.Args.Event.Source, "kind", job.Args.Event.Kind, "skipped", outcome.Skipped)
+			"job_id", job.ID, "attempt", job.Attempt, "event_id", event.ExternalID,
+			"tenant_id", event.TenantID, "owner_actor_id", event.OwnerActorID,
+			"source", event.Source, "kind", event.Kind, "skipped", outcome.Skipped,
+			"triage_action", outcome.TriageAction, "coalesced_siblings", absorbed,
+			"coalesced_count", outcome.CoalescedCount)
 	}
 	return nil
 }
@@ -233,11 +264,24 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 	return outcome, nil
 }
 
-// HandleEvent wakes the Human's AnotherMe with one new event and the rules it
-// judges it by: remind them, record or update a Tracking Item without
-// replying, or stay silent. An event queued while an earlier event's wake still
-// waits out reminder.EventSettle shares its Run. Quiet hours leave a
-// non-urgent event only tracking.
+// HandleEventBatch coalesces a burst of events sharing the same thread key and
+// handles each coalesced batch once.
+func (s *Service) HandleEventBatch(ctx context.Context, events []Event) ([]Outcome, error) {
+	coalesced := CoalesceEvents(events)
+	outcomes := make([]Outcome, 0, len(coalesced))
+	for _, ev := range coalesced {
+		outcome, err := s.HandleEvent(ctx, ev)
+		if err != nil {
+			return outcomes, err
+		}
+		outcomes = append(outcomes, outcome)
+	}
+	return outcomes, nil
+}
+
+// HandleEvent runs fast subscription/once_wait routing, deterministic muted
+// thread filtering, and Stage-1 cheap structured JSON triage before waking the
+// Human's AnotherMe Direct Room session.
 func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error) {
 	if err := event.validate(); err != nil {
 		return Outcome{}, err
@@ -308,7 +352,28 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if routed.skippedNonHumanEnded > 0 {
 		return Outcome{Candidate: candidate, Skipped: "subscription_skipped_non_human_ended", RoutedTasks: routed.outcomes}, nil
 	}
-	if s.judge == nil {
+	// Deterministic 0-token external thread mute swallow: if the thread was
+	// muted via --leave-thread and this is not an explicit human @mention,
+	// swallow before waking Stage-1 triage or AnotherMe.
+	if provider, channelID, threadID, hasCoords := externalThreadMuteCoords(event); hasCoords && !isExplicitHumanMentionEvent(event) {
+		muted, muteErr := queries.IsExternalThreadMutedForTenant(ctx, store.IsExternalThreadMutedForTenantParams{
+			TenantID:  owner.TenantID,
+			Provider:  provider,
+			ChannelID: channelID,
+			ThreadID:  threadID,
+		})
+		if muteErr != nil {
+			return Outcome{}, muteErr
+		}
+		if muted {
+			s.log().InfoContext(ctx, "proactive event swallowed for muted external thread",
+				"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+				"provider", provider, "channel_id", channelID, "thread_id", threadID)
+			return Outcome{Candidate: candidate, Skipped: "thread_muted", CoalescedCount: 1 + len(event.FollowUps)}, nil
+		}
+	}
+	triageFn := s.eventTriage()
+	if s.judge == nil && triageFn == nil {
 		return Outcome{}, ErrNoJudge
 	}
 	seen, err := queries.HasProactiveSignalForSource(ctx, store.HasProactiveSignalForSourceParams{
@@ -339,11 +404,80 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 		}
 		request.OpenItems = append(request.OpenItems, open)
 	}
-	instructions, err := s.judge(ctx, request)
-	if err != nil {
-		return Outcome{}, err
+	outcome := Outcome{Candidate: candidate, CoalescedCount: 1 + len(event.FollowUps)}
+	var triageSummaryFence string
+	if triageFn != nil {
+		decision, triageErr := triageFn(ctx, EventTriageRequest{
+			Owner:        owner,
+			Event:        event,
+			AccountLabel: accountLabel,
+			Rules:        request.Rules,
+			OpenItems:    request.OpenItems,
+			ReceivedAt:   now,
+		})
+		if triageErr != nil {
+			outcome.TriageFallback = true
+			s.log().WarnContext(ctx, "proactive event stage-1 triage failed; falling back to main session wake",
+				"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+				"source", event.Source, "external_id", event.ExternalID, "error", triageErr)
+		} else {
+			outcome.TriageAction = decision.Action
+			outcome.TriageReason = decision.Reason
+			switch decision.Action {
+			case TriageActionNoReply:
+				if err := record(ctx, queries, owner, candidate, false); err != nil {
+					return Outcome{}, err
+				}
+				outcome.Skipped = "triaged_no_reply"
+				s.log().InfoContext(ctx, "proactive event triaged",
+					"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+					"source", event.Source, "external_id", event.ExternalID,
+					"action", decision.Action, "reason", decision.Reason,
+					"model", decision.Model, "main_session_woken", false,
+					"coalesced_count", outcome.CoalescedCount)
+				return outcome, nil
+			case TriageActionTrack:
+				title := decision.TrackingTitle
+				if title == "" {
+					title = candidate.Content
+				}
+				sourceRef := event.Source + ":" + event.ExternalID
+				idempotencyKey := "proactive:triage:" + SourceKey("track", eventMatter(event.Source, event.ExternalID, event.State), Day(now))
+				trackedID, trackErr := s.recordTriagedTrackingItem(ctx, owner, "todo", title, idempotencyKey, sourceRef, event.OccursAt, now)
+				if trackErr != nil {
+					return Outcome{}, trackErr
+				}
+				if err := record(ctx, queries, owner, candidate, false); err != nil {
+					return Outcome{}, err
+				}
+				outcome.TrackedItemID = trackedID
+				outcome.Skipped = "triaged_track"
+				s.log().InfoContext(ctx, "proactive event triaged",
+					"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+					"source", event.Source, "external_id", event.ExternalID,
+					"action", decision.Action, "reason", decision.Reason,
+					"tracking_item_id", trackedID, "model", decision.Model,
+					"main_session_woken", false, "coalesced_count", outcome.CoalescedCount)
+				return outcome, nil
+			case TriageActionWake:
+				triageSummaryFence = formatTriageSummaryFence(decision.Summary)
+				s.log().InfoContext(ctx, "proactive event triaged",
+					"tenant_id", owner.TenantID, "owner_actor_id", owner.ActorID,
+					"source", event.Source, "external_id", event.ExternalID,
+					"action", decision.Action, "reason", decision.Reason,
+					"model", decision.Model, "main_session_woken", true,
+					"coalesced_count", outcome.CoalescedCount)
+			}
+		}
 	}
-	outcome := Outcome{Candidate: candidate}
+	instructions := "[Proactive event]"
+	if s.judge != nil {
+		rendered, err := s.judge(ctx, request)
+		if err != nil {
+			return Outcome{}, err
+		}
+		instructions = rendered
+	}
 	deliverAt, urgent, gated := eventQuietGate(event, now)
 	// Quiet hours leave a non-urgent event only tracking and defer its wake
 	// until morning so overnight non-urgent events batch into one Run, while
@@ -351,6 +485,9 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 	if gated {
 		outcome.Skipped = "gated_to_tracking"
 		instructions += "\n" + reminder.Prompt(reminder.EventTrackOnly, nil)
+	}
+	if triageSummaryFence != "" {
+		instructions += "\n" + triageSummaryFence
 	}
 	wokenEvent := event
 	wokenEvent.Urgent = urgent
@@ -464,7 +601,7 @@ const eventTimeLayout = "2006-01-02 15:04 -07:00"
 // The wake then waits until the Room has been quiet for three minutes, longer
 // while the Human is talking with AnotherMe, so the Agent reads it that much
 // later than Received.
-func eventText(label string, event Event, accountLabel string, receivedAt time.Time) string {
+func formatEventBodyLines(event Event, accountLabel string, receivedAt time.Time) string {
 	lines := []string{"App: " + appName(event.Source)}
 	if event.Grant != nil {
 		account := event.Grant.ConnectionID
@@ -488,7 +625,28 @@ func eventText(label string, event Event, accountLabel string, receivedAt time.T
 		lines = append(lines, "Priority: urgent")
 	}
 	lines = append(lines, strings.TrimSpace(event.Summary))
-	inner := fence.NeutralizeTags(strings.Join(lines, "\n"))
+	return strings.Join(lines, "\n")
+}
+
+func formatEventInner(event Event, accountLabel string, receivedAt time.Time) string {
+	inner := fence.NeutralizeTags(formatEventBodyLines(event, accountLabel, receivedAt))
+	if len(event.FollowUps) == 0 {
+		return inner
+	}
+	var followUpBlock strings.Builder
+	followUpBlock.WriteString(inner)
+	for i, fu := range event.FollowUps {
+		followUpBlock.WriteString("\n<follow_up_event index=\"")
+		followUpBlock.WriteString(strconv.Itoa(i + 1))
+		followUpBlock.WriteString("\">\n")
+		followUpBlock.WriteString(fence.NeutralizeTags(strings.TrimSpace(fu.Summary)))
+		followUpBlock.WriteString("\n</follow_up_event>")
+	}
+	return followUpBlock.String()
+}
+
+func eventText(label string, event Event, accountLabel string, receivedAt time.Time) string {
+	inner := formatEventInner(event, accountLabel, receivedAt)
 	text := label + "\n<event>\n" + inner + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
 		if paneID, ok := validHerdrTargetToken(event.Herdr.PaneID); ok {

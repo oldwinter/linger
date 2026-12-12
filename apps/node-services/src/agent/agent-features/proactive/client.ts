@@ -1,6 +1,10 @@
 import type { components } from "@linger/wire-contracts/teamhub-internal/types";
 
 export type ProactiveWindow = components["schemas"]["ProactiveWindow"];
+export type ProactiveTrackRequest =
+  components["schemas"]["ProactiveTrackRequest"];
+export type ProactiveTrackResponse =
+  components["schemas"]["ProactiveTrackResponse"];
 
 /** The Room is not the Agent's AnotherMe direct Room; it never will be. */
 export class NotAnotherMeRoomError extends Error {}
@@ -19,6 +23,17 @@ export interface ProactiveClient {
     judgedCount: number,
   ): Promise<boolean>;
   queueWake(roomId: string, agentId: string, body: string): Promise<void>;
+  /**
+   * Records a lightweight tracking item from Stage-1 triage without waking
+   * AnotherMe. Returns undefined when an older TeamHub does not expose the
+   * track endpoint (404), allowing the caller to fall back safely.
+   */
+  recordTrack?(
+    roomId: string,
+    agentId: string,
+    request: ProactiveTrackRequest,
+    signal?: AbortSignal,
+  ): Promise<ProactiveTrackResponse | undefined>;
 }
 
 export const createTeamHubProactiveClient = (options: {
@@ -77,6 +92,13 @@ export const createTeamHubProactiveClient = (options: {
       const response = await post(roomId, agentId, "/wakes", { body });
       if (!response.ok)
         throw new Error(`TeamHub proactive wake failed: ${response.status}`);
+    },
+    async recordTrack(roomId, agentId, request, signal) {
+      const response = await post(roomId, agentId, "/track", request, signal);
+      if (response.status === 404) return undefined;
+      if (!response.ok)
+        throw new Error(`TeamHub proactive track failed: ${response.status}`);
+      return (await response.json()) as ProactiveTrackResponse;
     },
   };
 };

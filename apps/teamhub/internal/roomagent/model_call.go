@@ -70,6 +70,7 @@ const (
 	KindApproval     = agentapi.ModelCallKindApproval
 	KindVoiceAsk     = agentapi.ModelCallKindVoiceAsk
 	KindMeetingNotes = agentapi.ModelCallKindMeetingNotes
+	KindTriage       = agentapi.ModelCallKindTriage
 	KindProfile      = agentapi.ModelCallKindProfile
 	KindInsight      = agentapi.ModelCallKindInsight
 )

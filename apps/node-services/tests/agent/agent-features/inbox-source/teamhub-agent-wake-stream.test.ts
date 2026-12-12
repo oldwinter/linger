@@ -166,6 +166,49 @@ describe("TeamHub Agent wake stream", () => {
     }
   });
 
+  it("hands task.progress straight to the Task progress callback", async () => {
+    const encoder = new TextEncoder();
+    const onTaskProgress = vi.fn();
+    const onContextChanged = vi.fn();
+    const onReconcile = vi.fn();
+    const fetch = vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  [
+                    'event: task.progress\ndata: {"context_key":"meta-context-1"}\n\n',
+                    'event: task.progress\ndata: {"context_key":""}\n\n',
+                    "event: reconcile\ndata: {}\n\n",
+                  ].join(""),
+                ),
+              );
+            },
+          }),
+        ),
+    );
+    const handle = createTeamHubAgentWakeStream({
+      baseUrl: "http://teamhub.test",
+      serviceToken: "service-token",
+      fetch,
+      logger: { log: vi.fn(), child: vi.fn() },
+      onRunWake: vi.fn(),
+      onContextChanged,
+      onTaskProgress,
+      onReconcile,
+    });
+    try {
+      handle.start();
+      await vi.waitFor(() => expect(onReconcile).toHaveBeenCalledOnce());
+      expect(onTaskProgress.mock.calls).toEqual([["meta-context-1"]]);
+      expect(onContextChanged).not.toHaveBeenCalled();
+    } finally {
+      await handle.close();
+    }
+  });
+
   it("reports each connection transition once and not for failed reconnects", async () => {
     const onConnectionChanged = vi.fn();
     const fetch = vi
