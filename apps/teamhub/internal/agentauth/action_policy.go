@@ -653,6 +653,14 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:    true,
 		ExternalChannelWrite:    true,
 	},
+	"bind_external_thread": {
+		Tier:                    ActionTierLegacy,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     true,
+		Stage1SensitiveWrite:    true,
+		ExternalChannelWrite:    true,
+	},
 	"prepare_external_reply": {
 		Tier:                    ActionTierLegacy,
 		TaskContextAllowed:      true,

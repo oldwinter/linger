@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
 func TestDeriveDispatchTaskTitle(t *testing.T) {
@@ -41,23 +43,32 @@ func TestResolveTargetAgentID(t *testing.T) {
 }
 
 func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
-	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""))
+	noWorktree := taskexecution.TaskWorktreeSpec{}
+	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""), noWorktree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"))
+	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"), noWorktree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord")
+	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a")
+	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a", noWorktree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b")
+	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b", noWorktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWorktree, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWorktreeBase, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true, BaseBranch: "main"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +80,12 @@ func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
 	}
 	if bytes.Equal(specA, specB) {
 		t.Fatal("distinct specialist targets must hash differently")
+	}
+	if bytes.Equal(selfEmpty, withWorktree) {
+		t.Fatal("worktree-isolated and non-worktree requests must hash differently")
+	}
+	if bytes.Equal(withWorktree, withWorktreeBase) {
+		t.Fatal("worktree requests with different base branches must hash differently")
 	}
 }
 

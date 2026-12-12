@@ -1777,6 +1777,17 @@ operations:
       - threads
       - leave
     server_action: leave_external_thread
+  - method: POST
+    path: /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/bind-work-item
+    operation_id: bindAgentExternalThreadWorkItem
+    domain: channel
+    status: mapped
+    tier: B
+    mapped_cli:
+      - channel
+      - threads
+      - bind
+    server_action: bind_external_thread
   - method: GET
     path: /v0/tenants/{tenantId}/agents/{agentId}/look-around
     operation_id: getAgentLookAroundConfig

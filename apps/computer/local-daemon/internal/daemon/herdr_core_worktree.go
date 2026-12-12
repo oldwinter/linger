@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -33,27 +32,6 @@ type herdrCoreWorktreeReq struct {
 type worktreeInfoResult struct {
 	info   worktree.Info
 	labels map[string]string
-}
-
-func resolveWorktreeManager(override *worktree.Manager, stateDirectory string) *worktree.Manager {
-	if override != nil {
-		return override
-	}
-	trimmed := strings.TrimSpace(stateDirectory)
-	if trimmed == "" {
-		return nil
-	}
-	return worktree.NewManager(filepath.Join(trimmed, "worktrees"))
-}
-
-func (d *Daemon) worktreeManager() (*worktree.Manager, map[string]any) {
-	if d.worktrees != nil {
-		return d.worktrees, nil
-	}
-	return nil, map[string]any{
-		"status": "unavailable",
-		"detail": "Worktree manager is not configured on this Computer",
-	}
 }
 
 func (d *Daemon) createWorktreeForLaunch(

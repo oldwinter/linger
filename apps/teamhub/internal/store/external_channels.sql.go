@@ -117,6 +117,67 @@ func (q *Queries) AuthorizeExternalChannelWrite(ctx context.Context, arg Authori
 	return i, err
 }
 
+const bindExternalConversationLinkWorkItem = `-- name: BindExternalConversationLinkWorkItem :one
+UPDATE external_conversation_links
+SET task_id = $1::text,
+    room_id = CASE
+        WHEN $2::text <> '' THEN $2::text
+        ELSE room_id
+    END,
+    updated_at = now()
+WHERE id = $3::text
+  AND tenant_id = $4::text
+  AND agent_actor_id = $5::text
+RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
+          channel_id, thread_id, room_id, thread_root_message_id, task_id,
+          trigger_external_user_id, trigger_display_name, triggered_by_owner,
+          external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
+          created_at, updated_at
+`
+
+type BindExternalConversationLinkWorkItemParams struct {
+	WorkItemID     string `json:"work_item_id"`
+	ResolvedRoomID string `json:"resolved_room_id"`
+	ID             string `json:"id"`
+	TenantID       string `json:"tenant_id"`
+	AgentActorID   string `json:"agent_actor_id"`
+}
+
+func (q *Queries) BindExternalConversationLinkWorkItem(ctx context.Context, arg BindExternalConversationLinkWorkItemParams) (ExternalConversationLink, error) {
+	row := q.db.QueryRow(ctx, bindExternalConversationLinkWorkItem,
+		arg.WorkItemID,
+		arg.ResolvedRoomID,
+		arg.ID,
+		arg.TenantID,
+		arg.AgentActorID,
+	)
+	var i ExternalConversationLink
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.BindingID,
+		&i.AgentActorID,
+		&i.Provider,
+		&i.WorkspaceID,
+		&i.ChannelID,
+		&i.ThreadID,
+		&i.RoomID,
+		&i.ThreadRootMessageID,
+		&i.TaskID,
+		&i.TriggerExternalUserID,
+		&i.TriggerDisplayName,
+		&i.TriggeredByOwner,
+		&i.ExternalUrl,
+		&i.MutedAt,
+		&i.MutedByActorID,
+		&i.LastInboundAt,
+		&i.LastOutboundAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const claimExternalChannelInboundDedupe = `-- name: ClaimExternalChannelInboundDedupe :execrows
 INSERT INTO external_channel_inbound_dedupes (binding_id, dedupe_key, received_at)
 VALUES (
@@ -914,14 +975,16 @@ FROM external_conversation_links
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
   AND ($3::boolean OR muted_at IS NULL)
+  AND ($4::text = '' OR task_id = $4::text)
 ORDER BY updated_at DESC, id DESC
-LIMIT $4::int
+LIMIT $5::int
 `
 
 type ListExternalConversationLinksForAgentParams struct {
 	TenantID     string `json:"tenant_id"`
 	AgentActorID string `json:"agent_actor_id"`
 	IncludeMuted bool   `json:"include_muted"`
+	WorkItemID   string `json:"work_item_id"`
 	PageLimit    int32  `json:"page_limit"`
 }
 
@@ -930,6 +993,7 @@ func (q *Queries) ListExternalConversationLinksForAgent(ctx context.Context, arg
 		arg.TenantID,
 		arg.AgentActorID,
 		arg.IncludeMuted,
+		arg.WorkItemID,
 		arg.PageLimit,
 	)
 	if err != nil {
@@ -1386,6 +1450,7 @@ VALUES (
 ON CONFLICT (tenant_id, agent_actor_id, provider, workspace_id, channel_id, thread_id)
 DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
+    room_id = EXCLUDED.room_id,
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
     trigger_external_user_id = EXCLUDED.trigger_external_user_id,

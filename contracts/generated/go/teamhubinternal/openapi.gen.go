@@ -3585,6 +3585,9 @@ type AgentExecutionContext struct {
 	// TaskThinkingEffort Highest thinking effort declared by the AlterEgo's selected Skills.
 	TaskThinkingEffort *TaskSkillThinkingEffort `json:"task_thinking_effort,omitempty"`
 
+	// TaskWorktree Isolated Git worktree specification frozen on an AlterEgo's Task generation.
+	TaskWorktree *AgentRuntimeTaskWorktree `json:"task_worktree,omitempty"`
+
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId       Id                                   `json:"tenant_id"`
 	TerminalReason *AgentExecutionContextTerminalReason `json:"terminal_reason,omitempty"`
@@ -4199,6 +4202,12 @@ type AgentRuntimeTaskSkill struct {
 	Description    string                   `json:"description"`
 	Name           string                   `json:"name"`
 	ThinkingEffort *TaskSkillThinkingEffort `json:"thinking_effort,omitempty"`
+}
+
+// AgentRuntimeTaskWorktree Isolated Git worktree specification frozen on an AlterEgo's Task generation.
+type AgentRuntimeTaskWorktree struct {
+	BaseBranch *string `json:"base_branch,omitempty"`
+	Enabled    bool    `json:"enabled"`
 }
 
 // AgentRuntimeTurnMetricsGranularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
@@ -6634,8 +6643,9 @@ type TaskRunSpecV1 struct {
 	AttemptPolicy TaskAttemptPolicyV1 `json:"attempt_policy"`
 
 	// ResultAgentActorId The Actor of the Agent whose AlterEgo runs the Task.
-	ResultAgentActorId Id  `json:"result_agent_actor_id"`
-	SchemaVersion      int `json:"schema_version"`
+	ResultAgentActorId Id                  `json:"result_agent_actor_id"`
+	SchemaVersion      int                 `json:"schema_version"`
+	Worktree           *TaskWorktreeSpecV1 `json:"worktree,omitempty"`
 }
 
 // TaskSkillThinkingEffort defines model for TaskSkillThinkingEffort.
@@ -6686,6 +6696,12 @@ type TaskWorkerTransitionRequest struct {
 
 // TaskWorkerTransitionRequestTransition defines model for TaskWorkerTransitionRequest.Transition.
 type TaskWorkerTransitionRequestTransition string
+
+// TaskWorktreeSpecV1 defines model for TaskWorktreeSpecV1.
+type TaskWorktreeSpecV1 struct {
+	BaseBranch *string `json:"base_branch,omitempty"`
+	Enabled    bool    `json:"enabled"`
+}
 
 // Timestamp UTC timestamp in RFC 3339 format with an explicit offset.
 type Timestamp = time.Time

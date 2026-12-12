@@ -3,10 +3,13 @@ import type { AgentLogger } from "../observability/agent-log.js";
 import { localComputerRunFailure } from "../runner-gateway/local-computer-management.js";
 import {
   formatRuntimeFailureDetail,
+  mergeRunWorktreeSummary,
   type PreviousRuntimeSession,
   type PreStartStatus,
   type RunEvent,
+  type RunWorktreeSummary,
   RuntimeExecutionError,
+  succeededRunResult,
   type AgentInput,
   type AgentProvider,
   type AgentRun,
@@ -250,6 +253,7 @@ interface LocalRunExecution {
   readonly observedMessages: Message[];
   readonly stopHook: { replyConfirmed: boolean; blocked: boolean };
   readonly emptyTurn: EmptyTurnState;
+  worktreeSummary?: RunWorktreeSummary;
 }
 
 export class RunLoop {
@@ -1395,6 +1399,7 @@ export class RunLoop {
     active.acceptingSteers = false;
     await this.#settleProviderSteers(active);
     controller.signal.throwIfAborted();
+    execution.worktreeSummary = result.worktreeSummary;
     const finalTurn = await attemptEmptyTurnRecovery({
       runId,
       contextRef: this.#executionContextRef,
@@ -1430,7 +1435,12 @@ export class RunLoop {
           undefined,
         );
         void execution.runtimeStatusEvents.catch(() => undefined);
-        return (await recoveryRun.wait()).finalResponse;
+        const r = await recoveryRun.wait();
+        execution.worktreeSummary = mergeRunWorktreeSummary(
+          execution.worktreeSummary,
+          r.worktreeSummary,
+        );
+        return r.finalResponse;
       },
       logger: this.#logger,
     });
@@ -1834,11 +1844,9 @@ export class RunLoop {
     await this.#settleRuntimeStatusEvents(execution);
     const runtimeStatusDrainMs = performance.now() - statusDrainStartedAt;
     const terminal = await this.#completedTerminal(
-      runId,
+      execution,
       finalResponse,
       replyDelivery,
-      execution.stopHook,
-      execution.emptyTurn.intentionalSilence,
     );
     this.#logger.log("info", "local_run.finish_started", {
       runId,
@@ -2471,15 +2479,14 @@ export class RunLoop {
    * Runs report through their final response and keep it.
    */
   async #completedTerminal(
-    runId: string,
+    execution: LocalRunExecution,
     finalResponse: string,
     replyDelivery: ReplyDelivery,
-    stopHook: { readonly replyConfirmed: boolean; readonly blocked: boolean },
-    intentionalSilence = false,
   ): Promise<LocalRunTerminal> {
+    const { runId, stopHook, worktreeSummary } = execution;
     const roomRun = requiresMetaReplyDeliveryCheck(
       this.#executionContextRef,
-      intentionalSilence,
+      execution.emptyTurn.intentionalSilence,
     );
     const suspectedUndelivered =
       roomRun && !stopHook.replyConfirmed && replyDelivery.replyUndelivered;
@@ -2549,7 +2556,7 @@ export class RunLoop {
         failure: runFailure("reply_not_sent", this.#runtimeType),
       };
     }
-    return { type: "succeeded", finalResponse };
+    return succeededRunResult(finalResponse, worktreeSummary);
   }
 
   #reportTerminal(runId: string, terminal: LocalTurnTerminal): void {

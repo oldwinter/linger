@@ -193,8 +193,27 @@ export const createTaskInputSchema = z
       .max(10)
       .describe("Effective Skill names the Task must follow, in order.")
       .optional(),
+    worktree: z
+      .boolean()
+      .describe(
+        "When true, provision an isolated Git worktree for this Task on the assigned Local Computer.",
+      )
+      .optional(),
+    base_branch: codePointString({
+      description:
+        "Optional Git base branch or ref used when worktree is true (defaults to repository HEAD).",
+      max: 128,
+      nonBlank: true,
+    }).optional(),
   })
   .strict()
+  .refine(
+    (value) => value.base_branch === undefined || value.worktree === true,
+    {
+      message: "base_branch requires worktree to be true",
+      path: ["base_branch"],
+    },
+  )
   .describe(
     "Arguments accepted by create_task. The Task starts at once for your own AlterEgo or a Sponsor-owned specialist Agent; no approval is requested.",
   );

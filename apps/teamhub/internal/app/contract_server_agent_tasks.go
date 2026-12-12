@@ -36,6 +36,12 @@ func (a *App) createAgentTask(c *gin.Context) {
 	if request.Skills != nil {
 		input.Skills = *request.Skills
 	}
+	if request.Worktree != nil {
+		input.Worktree = *request.Worktree
+	}
+	if request.BaseBranch != nil {
+		input.BaseBranch = *request.BaseBranch
+	}
 	result, err := a.taskDelegation.Create(c.Request.Context(), token, input)
 	if a.writeAgentTaskError(c, err) {
 		return
@@ -130,6 +136,22 @@ func agentTaskDetail(task taskdelegation.TaskDetail) *teamhubagentapi.AgentTaskD
 	}
 	if task.LastReport != nil {
 		detail.LastReport = &teamhubagentapi.AgentTaskReport{At: task.LastReport.At, Body: task.LastReport.Body}
+	}
+	if task.WorktreeSummary != nil {
+		wt := &teamhubagentapi.AgentTaskWorktreeSummary{
+			Branch:            task.WorktreeSummary.Branch,
+			HeadSha:           task.WorktreeSummary.HeadSHA,
+			ChangedFilesCount: task.WorktreeSummary.ChangedFilesCount,
+		}
+		if task.WorktreeSummary.DiffStat != "" {
+			diffStat := task.WorktreeSummary.DiffStat
+			wt.DiffStat = &diffStat
+		}
+		if task.WorktreeSummary.Dirty {
+			dirty := true
+			wt.Dirty = &dirty
+		}
+		detail.WorktreeSummary = wt
 	}
 	return detail
 }

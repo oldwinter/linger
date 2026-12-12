@@ -364,6 +364,18 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	appendEvent(protocol.EventOperationInputRejected, map[string]any{"expected_turn_id": "turn-1", "effect": "definitely_not_applied", "reason": "rejected", "message": "Fixture rejection"})
 	appendEvent(protocol.EventOperationInputClosed, map[string]any{"expected_turn_id": "turn-1", "effect": "definitely_not_applied"})
 	appendEvent(protocol.EventOperationCompleted, map[string]any{"type": "run", "final_response": "done", "session": map[string]any{"threadId": "thread-1"}})
+	appendEvent(protocol.EventOperationCompleted, map[string]any{
+		"type":           "run",
+		"final_response": "done in worktree",
+		"session":        map[string]any{"threadId": "thread-wt-1"},
+		"worktree_summary": map[string]any{
+			"branch":              "linger/wt1-task",
+			"head_sha":            "abcdef12",
+			"changed_files_count": 2,
+			"diff_stat":           "README.md | 2 +-\n1 file changed, 1 insertion(+), 1 deletion(-)",
+			"dirty":               false,
+		},
+	})
 	appendEvent(protocol.EventOperationFailed, failure)
 	appendEvent(protocol.EventOperationCancelled, map[string]any{"reason": "Fixture cancellation"})
 	appendEvent(protocol.EventProviderPrepared, map[string]any{"type": "prepared", "target": "provider", "command_id": "command-1", "runner_id": "computer-1", "prepare_id": "prepare-1", "execution_context_key": "context-1", "outcome": "ready", "duration_ms": 1})

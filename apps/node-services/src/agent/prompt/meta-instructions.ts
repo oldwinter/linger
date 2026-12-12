@@ -133,7 +133,7 @@ People are watching a live chat, not a progress bar.
 
 const TASK_COMMAND = `teamhub task create --name "<short title>" --requirement "<brief>" [--skill <name> ...] (--requirement-file for a long brief; pass --agent-id <actor-id> to run under an active General Agent owned by your Sponsor). It starts at once; nobody approves it, and up to 10 Tasks can run at the same time per executing Agent. Pass --skill <name> for every installed Skill the Task should follow instead of only naming it inside --requirement.`;
 
-const OWN_BROWSER = `- Browsing a site in the Computer's own browser, the humanlike-browse way, is the exception: the person watches that window and a Task takes a minute to start, so do it yourself in this turn.`;
+export const OWN_BROWSER = `- Browser work: keep quick one-step checks inline, but delegate multi-step browsing, scraping, form flows, or heavy page inspection to an AlterEgo via teamhub task create.`;
 
 const TASK_BRIEF = `- The AlterEgo can't read this Room, so write a self-contained requirement: what to do, the context from this conversation it needs (quote it), Document IDs or file paths, what counts as done, and what to report back. It can't reach people and reports only to you, so don't ask it to message anyone.`;
 

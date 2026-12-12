@@ -59,6 +59,8 @@ type CreateInput struct {
 	Requirement  string
 	AgentID      string
 	Skills       []string
+	Worktree     bool
+	BaseBranch   string
 }
 
 // UnavailableSkillsError describes requested names outside the Agent's effective Skill set.
@@ -118,6 +120,13 @@ func (s *Service) Create(
 	if input.Skills, err = normalizeSkillNames(input.Skills); err != nil {
 		return CreateResult{}, err
 	}
+	worktreeSpec, err := taskexecution.NormalizeWorktreeSpec(taskexecution.TaskWorktreeSpec{
+		Enabled:    input.Worktree,
+		BaseBranch: input.BaseBranch,
+	})
+	if err != nil {
+		return CreateResult{}, ErrInvalid
+	}
 	if s == nil || s.pool == nil || s.contexts == nil {
 		return CreateResult{}, ErrUnavailable
 	}
@@ -129,7 +138,7 @@ func (s *Service) Create(
 		return CreateResult{}, ErrForbidden
 	}
 	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
-	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, input.Skills...)
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, input.Skills...)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -185,8 +194,8 @@ func (s *Service) Create(
 		}
 		return CreateResult{TaskID: stored.TaskID, AssigneeAgentID: storedAssignee, Replay: true}, nil
 	}
-	taskID, err := startForAgentWithSkillsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
-		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills)
+	taskID, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
+		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -221,15 +230,16 @@ func StartForAgentInTx(
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
 ) (string, error) {
-	return startForAgentWithSkillsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil)
+	return startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{})
 }
 
-func startForAgentWithSkillsInTx(
+func startForAgentWithOptionsInTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
 	skills []string,
+	worktreeSpec taskexecution.TaskWorktreeSpec,
 ) (string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
@@ -352,6 +362,14 @@ func startForAgentWithSkillsInTx(
 	}
 	if err != nil {
 		return "", err
+	}
+	if worktreeSpec.Enabled {
+		if wtErr := taskexecution.AttachWorktreeSpecInTx(ctx, queries, created.TaskID, authorization.TenantID, 1, worktreeSpec); wtErr != nil {
+			if errors.Is(wtErr, taskexecution.ErrInvalid) {
+				return "", ErrInvalid
+			}
+			return "", wtErr
+		}
 	}
 	if inheritedTaint.Tainted {
 		taintJSON, marshalErr := json.Marshal(inheritedTaint)
@@ -500,8 +518,8 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, skills ...string) ([]byte, error) {
-	// Requests without cross-Agent assignment or Skills keep the same receipt hash across upgrades.
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, skills ...string) ([]byte, error) {
+	// Requests without cross-Agent assignment, Skills, or worktree isolation keep the same receipt hash across upgrades.
 	parts := []string{name, requirement}
 	crossAgent := assigneeActorID != "" && assigneeActorID != callerActorID
 	if crossAgent {
@@ -512,6 +530,9 @@ func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string,
 			parts = append(parts, "\x00skills")
 		}
 		parts = append(parts, skills...)
+	}
+	if worktreeSpec.Enabled {
+		parts = append(parts, "\x00worktree", worktreeSpec.BaseBranch)
 	}
 	encoded, err := json.Marshal(parts)
 	if err != nil {

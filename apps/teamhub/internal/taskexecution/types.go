@@ -18,11 +18,28 @@ var (
 // RunSpecV1 is a Task generation's immutable execution contract. Its result
 // Agent is the Agent whose AlterEgo runs the Task.
 type RunSpecV1 struct {
-	SchemaVersion      int             `json:"schema_version"`
-	ResultAgentActorID string          `json:"result_agent_actor_id"`
-	AttemptPolicy      AttemptPolicyV1 `json:"attempt_policy"`
-	SelectedSkills     []TaskSkillSpec `json:"selected_skills,omitempty"`
-	ThinkingEffort     string          `json:"thinking_effort,omitempty"`
+	SchemaVersion      int               `json:"schema_version"`
+	ResultAgentActorID string            `json:"result_agent_actor_id"`
+	AttemptPolicy      AttemptPolicyV1   `json:"attempt_policy"`
+	SelectedSkills     []TaskSkillSpec   `json:"selected_skills,omitempty"`
+	ThinkingEffort     string            `json:"thinking_effort,omitempty"`
+	Worktree           *TaskWorktreeSpec `json:"worktree,omitempty"`
+}
+
+// TaskWorktreeSpec records isolated Git worktree preferences frozen on a Task generation.
+type TaskWorktreeSpec struct {
+	Enabled    bool   `json:"enabled"`
+	BaseBranch string `json:"base_branch,omitempty"`
+}
+
+// TaskWorktreeSummary is the compact Git summary reported back from a Task's
+// isolated worktree on completion.
+type TaskWorktreeSummary struct {
+	Branch            string `json:"branch"`
+	HeadSHA           string `json:"head_sha"`
+	ChangedFilesCount int    `json:"changed_files_count"`
+	DiffStat          string `json:"diff_stat,omitempty"`
+	Dirty             bool   `json:"dirty,omitempty"`
 }
 
 // TaskSkillSpec records the Skill manifest selected when a Task was delegated.

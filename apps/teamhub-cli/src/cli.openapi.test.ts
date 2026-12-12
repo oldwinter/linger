@@ -508,7 +508,7 @@ async function respond(request: Request): Promise<Response> {
     if (endpoint.endsWith("/threads/query")) {
       return Response.json({ items: [link] });
     }
-    if (endpoint.endsWith("/threads/leave")) {
+    if (/\/threads\/(leave|bind-work-item)$/.test(endpoint)) {
       return Response.json(link);
     }
     if (endpoint.endsWith("/replies/prepare")) {

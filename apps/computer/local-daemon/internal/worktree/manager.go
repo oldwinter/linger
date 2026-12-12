@@ -105,21 +105,13 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Info, error) 
 		return Info{}, newError(CodeOutsideWorktree, ErrOutsideWorktree, "computed worktree destination escaped managed root")
 	}
 
-	_, stderr, err := runGit(ctx, repoReal, "worktree", "add", "-b", branch, "--", destPath, baseRef)
+	destReal, fullHeadSHA, err := addBranchWorktree(ctx, repoReal, destPath, branch, baseRef)
 	if err != nil {
-		if strings.Contains(strings.ToLower(stderr), "already exists") {
-			return Info{}, newError(CodeConflict, ErrConflict, "branch %q already exists: %s", branch, stderr)
-		}
-		return Info{}, newError(CodeGitFailed, ErrGitFailed, "git worktree add failed: %s", stderr)
+		return Info{}, err
 	}
-
-	destReal := tryEvalPath(destPath)
-	headSHA := ""
-	if out, _, revErr := runGit(ctx, destReal, "rev-parse", "HEAD"); revErr == nil {
-		headSHA = strings.TrimSpace(out)
-		if len(headSHA) > 8 {
-			headSHA = headSHA[:8]
-		}
+	headSHA := fullHeadSHA
+	if len(headSHA) > 8 {
+		headSHA = headSHA[:8]
 	}
 
 	info := Info{
@@ -141,13 +133,33 @@ func (m *Manager) Create(ctx context.Context, opts CreateOptions) (Info, error) 
 	}
 
 	if err := m.upsertLedgerEntry(info); err != nil {
-		_, _, _ = runGit(ctx, repoReal, "worktree", "remove", "--force", "--", destReal)
-		if strings.HasPrefix(branch, DefaultBranchPrefix) {
-			_, _, _ = runGit(ctx, repoReal, "branch", "-D", "--", branch)
-		}
+		rollbackBranchWorktree(ctx, repoReal, destReal, branch)
 		return Info{}, err
 	}
 	return info, nil
+}
+
+func addBranchWorktree(ctx context.Context, repoReal, destPath, branch, baseRef string) (string, string, error) {
+	_, stderr, err := runGit(ctx, repoReal, "worktree", "add", "-b", branch, "--", destPath, baseRef)
+	if err != nil {
+		if strings.Contains(strings.ToLower(stderr), "already exists") {
+			return "", "", newError(CodeConflict, ErrConflict, "branch %q already exists: %s", branch, stderr)
+		}
+		return "", "", newError(CodeGitFailed, ErrGitFailed, "git worktree add failed: %s", stderr)
+	}
+	destReal := tryEvalPath(destPath)
+	fullHeadSHA := ""
+	if out, _, revErr := runGit(ctx, destReal, "rev-parse", "HEAD"); revErr == nil {
+		fullHeadSHA = strings.TrimSpace(out)
+	}
+	return destReal, fullHeadSHA, nil
+}
+
+func rollbackBranchWorktree(ctx context.Context, repoReal, destReal, branch string) {
+	_, _, _ = runGit(ctx, repoReal, "worktree", "remove", "--force", "--", destReal)
+	if strings.HasPrefix(branch, DefaultBranchPrefix) {
+		_, _, _ = runGit(ctx, repoReal, "branch", "-D", "--", branch)
+	}
 }
 
 // List enumerates worktrees for repoPath (combining live git worktree list with

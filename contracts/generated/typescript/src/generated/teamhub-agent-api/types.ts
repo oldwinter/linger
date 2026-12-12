@@ -1899,6 +1899,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/external-channels/threads/bind-work-item": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Bind a linked external thread to a Work Item so follow-up external messages route to the Work Item's dedicated Room or Side Chat. */
+    post: operations["bindAgentCliExternalThreadWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/external-channels/replies/prepare": {
     parameters: {
       query?: never;
@@ -3781,6 +3798,10 @@ export interface components {
       agent_id?: components["schemas"]["Id"];
       /** @description Effective Skill names the Task must follow. Duplicates are removed in first-seen order. */
       skills?: string[];
+      /** @description When true, provision an isolated Git worktree on the assigned Local Computer for this Task so concurrent Tasks never collide on disk. */
+      worktree?: boolean;
+      /** @description Optional Git base branch or ref used when worktree is true. Defaults to the repository HEAD. */
+      base_branch?: string;
     };
     /** @description The created and started delegated Task. */
     AgentCreateTaskResponse: {
@@ -3862,6 +3883,13 @@ export interface components {
       /** @description Optional single-line status summary. */
       summary?: string;
     };
+    AgentTaskWorktreeSummary: {
+      branch: string;
+      head_sha: string;
+      changed_files_count: number;
+      diff_stat?: string;
+      dirty?: boolean;
+    };
     AgentTaskDetail: {
       task_id: components["schemas"]["AgentTaskId"];
       name: string;
@@ -3893,6 +3921,7 @@ export interface components {
       /** Format: date-time */
       snoozed_until?: string;
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      worktree_summary?: components["schemas"]["AgentTaskWorktreeSummary"];
     };
     AgentTaskSummary: {
       task_id: components["schemas"]["AgentTaskId"];
@@ -5242,6 +5271,8 @@ export interface components {
     AgentExternalConversationLinkListRequest: {
       include_muted?: boolean;
       limit?: number;
+      /** @description Optional Work Item ID filter returning only external threads bound to that Work Item. */
+      work_item_id?: components["schemas"]["Id"];
     };
     ExternalChannelDeepLink: {
       label: string;
@@ -5276,6 +5307,10 @@ export interface components {
     };
     AgentExternalThreadLeaveRequest: {
       link_id: components["schemas"]["Id"];
+    };
+    AgentExternalThreadBindWorkItemRequest: {
+      link_id: components["schemas"]["Id"];
+      work_item_id: components["schemas"]["Id"];
     };
     ExternalReplyPrepareRequest: {
       link_id: components["schemas"]["Id"];
@@ -9743,6 +9778,35 @@ export interface operations {
     };
     responses: {
       /** @description Muted external conversation link. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLink"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  bindAgentCliExternalThreadWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalThreadBindWorkItemRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated external conversation link bound to the Work Item. */
       200: {
         headers: {
           [name: string]: unknown;

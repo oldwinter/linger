@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +19,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/worktree"
 )
 
 type ProviderInstallation struct {
@@ -226,7 +228,10 @@ type ExecutionResolver struct {
 	// CLICredentials finds the Agent-level TeamHub CLI credential the Daemon
 	// stored. Nil leaves every Operation without a TeamHub CLI profile.
 	CLICredentials CLICredentialLookup
-	Views          interface {
+	// Worktrees provisions isolated Git worktrees for native Agent Tasks
+	// requesting worktree_isolation.
+	Worktrees *worktree.Manager
+	Views     interface {
 		ValidatedView(context.Context, string, json.RawMessage) (ViewRecord, error)
 	}
 	// goos overrides runtime.GOOS in tests.
@@ -293,9 +298,37 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 		return provider.OperationSpec{}, err
 	}
 	workingDirectory := view.WorkspacePath
+	var worktreeBinding *provider.WorktreeBinding
 	var request semanticRequest
 	if err := json.Unmarshal(encoded, &request); err != nil {
 		return provider.OperationSpec{}, fmt.Errorf("decode semantic Operation request: %w", err)
+	}
+	if wtReq := request.RunContext.WorktreeIsolation; wtReq != nil && wtReq.Enabled {
+		if r.Worktrees == nil {
+			slog.Warn("runner.worktree.manager_unavailable", "task_id", wtReq.TaskID, "grant_path", grant.Path)
+		} else {
+			wtInfo, wtErr := r.Worktrees.ProvisionForAgentTask(ctx, worktree.AgentTaskWorktreeOptions{
+				RepoPath:   grant.Path,
+				TaskID:     wtReq.TaskID,
+				BaseBranch: wtReq.BaseBranch,
+			})
+			if wtErr != nil {
+				if errors.Is(wtErr, worktree.ErrNotGitRepo) {
+					slog.Warn("runner.worktree.non_git_fallback", "task_id", wtReq.TaskID, "grant_path", grant.Path)
+				} else {
+					return provider.OperationSpec{}, fmt.Errorf("provision agent task worktree: %w", wtErr)
+				}
+			} else {
+				workingDirectory = wtInfo.Path
+				worktreeBinding = &provider.WorktreeBinding{
+					TaskID:   wtInfo.TaskID,
+					RepoPath: wtInfo.RepoPath,
+					Path:     wtInfo.Path,
+					Branch:   wtInfo.Branch,
+					BaseRef:  wtInfo.BaseRef,
+				}
+			}
+		}
 	}
 	if request.Runtime.Type != command.RuntimeType {
 		return provider.OperationSpec{}, errors.New("semantic Runtime does not match Operation identity")
@@ -352,7 +385,9 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	spec := provider.OperationSpec{
 		OperationKind: request.Kind, Provider: command.RuntimeType,
 		ExecutablePath: installation.ExecutablePath, WorkingDirectory: workingDirectory,
-		Model: request.Runtime.Model, DefaultModel: installation.DefaultModel,
+		CLIWorkspaceDirectory: view.WorkspacePath,
+		WorktreeIsolation:     worktreeBinding,
+		Model:                 request.Runtime.Model, DefaultModel: installation.DefaultModel,
 		OfferedModels:     offeredModels,
 		Prompt:            request.Input.Text,
 		ExecutionRunRef:   strings.TrimSpace(request.RunContext.ExecutionRunRef),
@@ -408,12 +443,20 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	}
 	// The profile path is stable and depends only on the Agent-level credential,
 	// so a Run's first and later provider starts see the same environment.
-	configuration := filepath.Join(workingDirectory, ".teamhub", "cli", "config.json")
+	if worktreeBinding != nil {
+		if spec.Environment == nil {
+			spec.Environment = make(map[string]string)
+		}
+		spec.Environment["LINGER_WORKTREE_PATH"] = worktreeBinding.Path
+		spec.Environment["LINGER_WORKTREE_BRANCH"] = worktreeBinding.Branch
+		spec.Environment["LINGER_CONTEXT_WORKSPACE"] = view.WorkspacePath
+	}
+	configuration := filepath.Join(view.WorkspacePath, ".teamhub", "cli", "config.json")
 	if info, err := os.Lstat(configuration); err == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration or installation is unavailable; upgrade Local Computer")
 		}
-		checked, err := openContextFile(workingDirectory, ".teamhub/cli/config.json")
+		checked, err := openContextFile(view.WorkspacePath, ".teamhub/cli/config.json")
 		if err != nil {
 			return provider.OperationSpec{}, errors.New("TeamHub CLI configuration path is invalid")
 		}
@@ -623,6 +666,11 @@ type semanticRequest struct {
 		PermissionReview  bool   `json:"permission_review,omitempty"`
 		StopHook          bool   `json:"stop_hook,omitempty"`
 		PolicyMode        string `json:"policy_mode,omitempty"`
+		WorktreeIsolation *struct {
+			Enabled    bool   `json:"enabled"`
+			TaskID     string `json:"task_id"`
+			BaseBranch string `json:"base_branch,omitempty"`
+		} `json:"worktree_isolation,omitempty"`
 	} `json:"run_context,omitempty"`
 }
 

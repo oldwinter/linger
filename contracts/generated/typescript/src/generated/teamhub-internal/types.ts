@@ -2408,6 +2408,11 @@ export interface components {
       description: string;
       thinking_effort?: components["schemas"]["TaskSkillThinkingEffort"];
     };
+    /** @description Isolated Git worktree specification frozen on an AlterEgo's Task generation. */
+    AgentRuntimeTaskWorktree: {
+      enabled: boolean;
+      base_branch?: string;
+    };
     AgentRuntimeInt64: string;
     /** @description Trusted identity of the shared Task directory this Context reads or writes. Present for a Room-bound Meta Context (role meta, no task_id) and for an alter_ego Context whose current Task generation is coordinated by a Room-bound Meta Context of the same Agent (role alter_ego, task_id required). The origin Room is that frozen coordinator's Room, never the Task Room. */
     AgentRuntimeSharedTaskScope: {
@@ -2448,6 +2453,7 @@ export interface components {
       task_skills?: components["schemas"]["AgentRuntimeTaskSkill"][];
       /** @description Highest thinking effort declared by the AlterEgo's selected Skills. */
       task_thinking_effort?: components["schemas"]["TaskSkillThinkingEffort"];
+      task_worktree?: components["schemas"]["AgentRuntimeTaskWorktree"];
       /** @description Optional per-Side-Chat reasoning effort override applied to Meta Runs in this Room while preserving the Agent's primary model and harness. */
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
       /** @enum {string} */
@@ -4490,12 +4496,17 @@ export interface components {
       retry_on_agent_failure: boolean;
       retry_on_timeout: boolean;
     };
+    TaskWorktreeSpecV1: {
+      enabled: boolean;
+      base_branch?: string;
+    };
     TaskRunSpecV1: {
       /** @constant */
       schema_version: 1;
       /** @description The Actor of the Agent whose AlterEgo runs the Task. */
       result_agent_actor_id: components["schemas"]["Id"];
       attempt_policy: components["schemas"]["TaskAttemptPolicyV1"];
+      worktree?: components["schemas"]["TaskWorktreeSpecV1"];
     };
     TaskExecutionParticipant: {
       actor_id: components["schemas"]["Id"];

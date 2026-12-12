@@ -786,8 +786,9 @@ type taskContextMetadata struct {
 	coordinatorContextKey string
 	coordinatorAgentID    string
 	sameSponsor           bool
-	SelectedSkills        []TaskSkill `json:"selected_skills"`
-	ThinkingEffort        string      `json:"thinking_effort"`
+	SelectedSkills        []TaskSkill   `json:"selected_skills"`
+	ThinkingEffort        string        `json:"thinking_effort"`
+	Worktree              *TaskWorktree `json:"worktree,omitempty"`
 }
 
 // readTaskContextMetadata batches the frozen facts of each AlterEgo's current Task generation.
@@ -878,6 +879,10 @@ func contextFromRowWithTaskMetadata(row contextRecord, taskMetadata map[taskCont
 	if ref.Kind == "alter_ego" {
 		result.TaskSkills = task.SelectedSkills
 		result.TaskThinkingEffort = task.ThinkingEffort
+		if task.Worktree != nil && task.Worktree.Enabled {
+			wt := *task.Worktree
+			result.TaskWorktree = &wt
+		}
 	}
 	if ref.Kind == "meta" && ref.RoomID != "" {
 		if !row.RoomKind.Valid || (row.RoomKind.String != "direct" && row.RoomKind.String != "collaboration") {

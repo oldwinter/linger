@@ -22,8 +22,20 @@ export type LocalTurnStatus =
   | "failed"
   | "canceled";
 
+export interface WorktreeSummary {
+  readonly branch: string;
+  readonly head_sha: string;
+  readonly changed_files_count: number;
+  readonly diff_stat?: string;
+  readonly dirty?: boolean;
+}
+
 export type LocalTurnTerminal =
-  | { readonly type: "succeeded"; readonly finalResponse?: string }
+  | {
+      readonly type: "succeeded";
+      readonly finalResponse?: string;
+      readonly worktreeSummary?: WorktreeSummary;
+    }
   | {
       readonly type: "failed";
       readonly error: string;

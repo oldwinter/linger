@@ -115,6 +115,39 @@ describe("delegated Task creation CLI", () => {
     expect(f.stdout.join("")).toContain("task_1");
   });
 
+  it("supports --worktree and --base-branch flags and rejects --base-branch without --worktree", async () => {
+    const f = await fixture();
+    const code = await f.run([
+      "--name",
+      "Isolated refactor",
+      "--requirement",
+      "Refactor module inside an isolated git worktree.",
+      "--worktree",
+      "--base-branch",
+      "main",
+      "--json",
+    ]);
+    expect(code).toBe(0);
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0]!.body).toMatchObject({
+      name: "Isolated refactor",
+      worktree: true,
+      base_branch: "main",
+    });
+
+    const fBad = await fixture();
+    const badCode = await fBad.run([
+      "--name",
+      "Invalid base branch",
+      "--requirement",
+      "Missing --worktree flag.",
+      "--base-branch",
+      "main",
+    ]);
+    expect(badCode).not.toBe(0);
+    expect(fBad.fetcher).not.toHaveBeenCalled();
+  });
+
   it("requires exactly one requirement source before any request", async () => {
     const f = await fixture();
     expect(await f.run(["--name", "No brief"])).not.toBe(0);

@@ -55,6 +55,7 @@ const (
 	ActionDeleteExternalBinding = "delete_external_channel_binding"
 	ActionListExternalLinks     = "list_external_conversation_links"
 	ActionLeaveExternalThread   = "leave_external_thread"
+	ActionBindExternalThread    = "bind_external_thread"
 	ActionPrepareExternalReply  = "prepare_external_reply"
 )
 

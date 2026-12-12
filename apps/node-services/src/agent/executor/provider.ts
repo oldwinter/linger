@@ -345,9 +345,36 @@ export type RunEvent =
   | { type: "run.completed" }
   | { type: "run.failed"; message: string };
 
+export interface RunWorktreeSummary {
+  readonly branch: string;
+  readonly head_sha: string;
+  readonly changed_files_count: number;
+  readonly diff_stat?: string;
+  readonly dirty?: boolean;
+}
+
 export interface RunResult {
   finalResponse: string;
+  worktreeSummary?: RunWorktreeSummary;
 }
+
+export const mergeRunWorktreeSummary = (
+  current: RunWorktreeSummary | undefined,
+  next: RunWorktreeSummary | undefined,
+): RunWorktreeSummary | undefined => next ?? current;
+
+export const succeededRunResult = (
+  finalResponse: string,
+  worktreeSummary?: RunWorktreeSummary,
+): {
+  readonly type: "succeeded";
+  readonly finalResponse: string;
+  readonly worktreeSummary?: RunWorktreeSummary;
+} => ({
+  type: "succeeded",
+  finalResponse,
+  ...(worktreeSummary ? { worktreeSummary } : {}),
+});
 
 /** A delegated Task's native Operation stopped and its session can continue. */
 export class ProviderRunYieldedError extends Error {
