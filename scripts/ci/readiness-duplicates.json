@@ -89,6 +89,10 @@
       "apps/web/src/features/herdr-core/worktree-diff-view.tsx",
       "apps/web/src/features/rooms/chat/room-realtime-sync.tsx"
     ],
+    "? \"border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)]/45\"": [
+      "apps/web/src/features/local-models/hardware-budget-bar.tsx",
+      "apps/web/src/features/local-models/local-model-details.tsx"
+    ],
     "? `- Connected apps: when this Run started, ${connectedAppsAtRunStart(input.connectedAppKeys)}.${mailCanvasRule(input.connectedAppKeys)}${connectableAppsRule(input.connectableAppKeys)}`": [
       "apps/node-services/src/agent/prompt/compact-meta-instructions.ts",
       "apps/node-services/src/agent/prompt/meta-instructions.ts"
@@ -96,6 +100,10 @@
     "? `/t/${encodeURIComponent(tenantId)}/documents/${encodeURIComponent(nextDocumentId)}`": [
       "apps/web/src/features/library/use-my-documents-document-actions.ts",
       "apps/web/src/features/rooms/documents/use-unified-document-actions.ts"
+    ],
+    "? `${model.quant} · ${t(m.quantBpw, { bpw: model.bits_per_weight.toFixed(2) })}`": [
+      "apps/web/src/features/local-models/local-model-details.tsx",
+      "apps/web/src/features/local-models/local-model-row.tsx"
     ],
     "? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : \"\"}`": [
       "apps/node-services/src/agent/prompt/compact-meta-instructions.ts",
@@ -144,6 +152,10 @@
     ],
     "\"/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze\",": [
       "apps/web/src/features/look-around/agent-look-around-section.tsx",
+      "apps/web/src/test/teamhub-test-runtime.ts"
+    ],
+    "\"/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content\",": [
+      "apps/web/src/features/skills/skills-queries.ts",
       "apps/web/src/test/teamhub-test-runtime.ts"
     ],
     "\"%w: %q is a 14B-class/heavy video model that triggers Metal OOM on 24 GB Macs; use %s instead\",": [
@@ -373,6 +385,7 @@
       "apps/computer/local-daemon/internal/daemon/operations.go",
       "apps/computer/local-daemon/internal/daemon/prefix_warmup.go",
       "apps/computer/local-daemon/internal/daemon/provider_prepare.go",
+      "apps/computer/local-daemon/internal/daemon/system_telemetry.go",
       "apps/computer/local-daemon/internal/localmodels/benchmark/benchmark.go",
       "apps/computer/local-daemon/internal/localmodels/multimodal/arbiter.go",
       "apps/computer/local-daemon/internal/runtimesetup/install.go",
@@ -645,7 +658,8 @@
     "\"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace\"": [
       "apps/computer/local-daemon/internal/linger/context/shared_task.go",
       "apps/computer/local-daemon/internal/linger/context/workspace_links.go",
-      "apps/computer/local-daemon/internal/linger/localskills/catalog.go"
+      "apps/computer/local-daemon/internal/linger/localskills/catalog.go",
+      "apps/computer/local-daemon/internal/linger/localskills/inspect.go"
     ],
     "\"group -ml-0.5 inline-flex max-w-full cursor-pointer items-center gap-[7px] rounded-[6px] py-[3px] pr-1.5 pl-0.5 text-left text-[13.5px] leading-[21px] transition-[background-color,color] duration-150 hover:bg-app-activity-hover focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus\",": [
       "apps/web/src/features/rooms/task-sidebar/adapters/runtime-history-view.tsx",
@@ -980,6 +994,10 @@
       "apps/web/src/features/rooms/members/agent-info-content.tsx",
       "apps/web/src/features/rooms/room-settings-panel.tsx"
     ],
+    "<h3 className=\"text-xs font-semibold uppercase tracking-wide text-muted-foreground\">": [
+      "apps/web/src/features/skills/agent-skills-manager.tsx",
+      "apps/web/src/features/skills/skills-settings-page.tsx"
+    ],
     "<header className=\"flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between\">": [
       "apps/web/src/features/personal-pulse/goals-page.tsx",
       "apps/web/src/features/personal-pulse/ideas-page.tsx"
@@ -1046,9 +1064,17 @@
       "apps/web/src/features/local-computer/computer-row.tsx",
       "apps/web/src/features/settings/settings-ui.tsx"
     ],
+    "<span className=\"grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted\">": [
+      "apps/web/src/features/rooms/chat/composer-slash-menu.tsx",
+      "apps/web/src/features/rooms/chat/message-composer.tsx"
+    ],
     "<span className=\"inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)\">": [
       "apps/web/src/features/local-jury/jury-verdict-card.tsx",
       "apps/web/src/features/rooms/collaboration/live-topology-view.tsx"
+    ],
+    "<span className=\"inline-flex items-center gap-1.5 text-xs font-medium text-foreground\">": [
+      "apps/web/src/features/local-models/local-model-details.tsx",
+      "apps/web/src/features/local-models/viz/storage-footprint-bar.tsx"
     ],
     "<span className=\"min-w-[56px] text-center text-xs font-semibold text-foreground tabular-nums\">": [
       "apps/web/src/features/memory/meetings-panel.tsx",
@@ -1074,6 +1100,14 @@
     "<span className=\"rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground\">": [
       "apps/web/src/features/local-computer/computer-can-do-page.tsx",
       "apps/web/src/features/local-models/antigravity-accounts-card.tsx"
+    ],
+    "<span className=\"rounded-full bg-muted/60 px-2 py-0 text-[10px] text-muted-foreground\">": [
+      "apps/web/src/features/skills/local-skills-panel.tsx",
+      "apps/web/src/features/skills/skills-settings-page.tsx"
+    ],
+    "<span className=\"shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground\">": [
+      "apps/web/src/features/local-models/hardware-budget-bar.tsx",
+      "apps/web/src/features/local-models/viz/storage-footprint-bar.tsx"
     ],
     "<span className=\"shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground\">": [
       "apps/web/src/features/herdr-core/launch-terminal-dialog.tsx",
@@ -1560,6 +1594,11 @@
       "apps/teamhub/internal/voicemedia/epoch_recovery.go",
       "apps/teamhub/internal/voicemedia/failed_epoch_recovery.go"
     ],
+    "case \"codex\", \"claude\", \"pi\", \"antigravity\", \"gemini\", \"cursor\", \"opencode\", \"hermes\":": [
+      "apps/computer/local-daemon/internal/linger/localskills/catalog.go",
+      "apps/computer/local-daemon/internal/workspace/runtime_home.go",
+      "apps/teamhub/internal/app/handlers_local_skill_scan.go"
+    ],
     "case \"item/commandExecution/requestApproval\", \"execCommandApproval\", \"item/fileChange/requestApproval\", \"applyPatchApproval\":": [
       "apps/computer/local-daemon/internal/provider/native/codex_events.go",
       "apps/computer/local-daemon/internal/provider/native/codex_model_session.go"
@@ -1698,6 +1737,10 @@
       "apps/web/src/features/personal-pulse/ideas-page.tsx",
       "apps/web/src/features/personal-pulse/moments-page.tsx"
     ],
+    "className=\"flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0\"": [
+      "apps/web/src/features/local-models/hardware-budget-bar.tsx",
+      "apps/web/src/features/local-models/viz/storage-footprint-bar.tsx"
+    ],
     "className=\"flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-2.5 py-1.5 text-xs text-[var(--app-status-success-text)]\"": [
       "apps/web/src/features/herdr-core/lazy-xterm-view.tsx",
       "apps/web/src/features/herdr-core/terminal-light-view.tsx"
@@ -1779,6 +1822,12 @@
       "apps/web/src/features/herdr-core/launch-terminal-dialog.tsx",
       "apps/web/src/features/webhooks/webhook-form-dialog.tsx"
     ],
+    "className=\"h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none\"": [
+      "apps/web/src/features/local-models/antigravity-accounts-card.tsx",
+      "apps/web/src/features/local-models/local-model-details.tsx",
+      "apps/web/src/features/local-models/viz/comparison-bar.tsx",
+      "apps/web/src/features/privacy-router/savings-cockpit-card.tsx"
+    ],
     "className=\"hidden size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus sm:inline-flex\"": [
       "apps/web/src/features/library/library-sidebar.tsx",
       "apps/web/src/features/wiki/wiki-directory.tsx"
@@ -1794,6 +1843,10 @@
     "className=\"inline-flex items-center gap-1 rounded font-medium underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring\"": [
       "apps/web/src/features/personal-pulse/goals-page.tsx",
       "apps/web/src/features/personal-pulse/ideas-page.tsx"
+    ],
+    "className=\"inline-flex items-center gap-1.5 rounded-[4px] bg-muted px-2 py-0.5 text-[11px] font-medium text-secondary-foreground tabular-nums\"": [
+      "apps/web/src/features/rooms/task-sidebar/adapters/runtime-history-view.tsx",
+      "apps/web/src/features/rooms/task-sidebar/adapters/runtime-trajectory-view.tsx"
     ],
     "className=\"inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring\"": [
       "apps/web/src/features/rooms/room-add-document-page.tsx",
@@ -1854,6 +1907,11 @@
       "apps/web/src/features/herdr-core/terminal-sidebar-list.tsx",
       "apps/web/src/features/rooms/agent-template-gallery.tsx"
     ],
+    "className=\"pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground\"": [
+      "apps/web/src/features/memory/meetings-panel.tsx",
+      "apps/web/src/features/skills/local-skills-panel.tsx",
+      "apps/web/src/features/skills/skills-settings-page.tsx"
+    ],
     "className=\"rounded-lg border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] px-3 py-2 text-xs text-[var(--app-status-danger-text)]\"": [
       "apps/web/src/features/herdr-core/launch-terminal-dialog.tsx",
       "apps/web/src/features/webhooks/webhook-form-dialog.tsx",
@@ -1906,6 +1964,10 @@
     "className=\"ui-field-control w-full text-xs text-foreground placeholder:text-app-placeholder\"": [
       "apps/web/src/features/personal-pulse/goals-page.tsx",
       "apps/web/src/features/personal-pulse/ideas-page.tsx"
+    ],
+    "className=\"w-full rounded-lg border border-border bg-background py-1.5 pr-3 pl-8 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring\"": [
+      "apps/web/src/features/skills/local-skills-panel.tsx",
+      "apps/web/src/features/skills/skills-settings-page.tsx"
     ],
     "className=\"whitespace-nowrap font-medium text-foreground underline underline-offset-2\"": [
       "apps/web/src/features/rooms/members/edit-agent-runtime-dialog.tsx",
@@ -3758,12 +3820,14 @@
       "apps/web/src/features/personal-pulse/edition-audio-strip.tsx",
       "apps/web/src/features/rooms/chat/direct-agent-model-switch.tsx",
       "apps/web/src/features/rooms/chat/room-chat-composer-section.tsx",
+      "apps/web/src/features/rooms/chat/thread-panel.tsx",
       "apps/web/src/features/rooms/members/room-members-section.tsx",
       "apps/web/src/features/rooms/members/use-agent-model-selection.ts",
       "apps/web/src/features/rooms/primary-navigation/ambient-status-bar.tsx",
       "apps/web/src/features/rooms/room-secondary-navigation.tsx",
       "apps/web/src/features/rooms/voice-control/voice-key-dialog.tsx",
       "apps/web/src/features/settings/system-models-page.tsx",
+      "apps/web/src/features/skills/local-skills-panel.tsx",
       "apps/web/src/features/system-monitor/system-monitor-page.tsx",
       "apps/web/src/features/voice-settings/voice-settings-page.tsx"
     ],
@@ -4247,7 +4311,8 @@
       "apps/web/src/features/local-computer/local-runtime-update-guidance.tsx",
       "apps/web/src/features/local-computer/runtime-logo.tsx",
       "apps/web/src/features/local-models/magpie-gateway-card.tsx",
-      "apps/web/src/features/rooms/chat/another-me-background-failure-banner.tsx"
+      "apps/web/src/features/rooms/chat/another-me-background-failure-banner.tsx",
+      "apps/web/src/features/skills/skill-frontmatter.ts"
     ],
     "import type { TeamHubMessageActivityRecord } from \"@/features/teamhub/teamhub-types\";": [
       "apps/web/src/features/rooms/task-sidebar/adapters/native-activity-records.ts",
@@ -5270,9 +5335,21 @@
       "apps/teamhub/internal/taskexecution/interrupt_resume.go",
       "apps/teamhub/internal/taskexecution/quota_wait.go"
     ],
+    "softTrigger = min(piLocalSoftCompaction32KTrigger, max(contextWindow/2, contextWindow-piMinCompactionReserveTokens))": [
+      "apps/computer/local-daemon/internal/provider/native/pi_compaction_settings.go",
+      "apps/teamhub/internal/agentruntimestate/context_telemetry.go"
+    ],
+    "softTrigger = piLocalSoftCompaction32KTrigger + ((contextWindow-piLocalSoftCompaction32KWindow)*triggerDelta)/span": [
+      "apps/computer/local-daemon/internal/provider/native/pi_compaction_settings.go",
+      "apps/teamhub/internal/agentruntimestate/context_telemetry.go"
+    ],
     "sort.Slice(ordered, func(i, j int) bool { return ordered[i].Path < ordered[j].Path })": [
       "apps/teamhub/internal/agentregistry/skill_package.go",
       "apps/teamhub/internal/skill/manifest_files.go"
+    ],
+    "sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })": [
+      "apps/computer/local-daemon/internal/workspace/claude_skills.go",
+      "apps/computer/local-daemon/internal/workspace/harness_skills.go"
     ],
     "spec.ContextWindow = d.resolveLocalModelContextWindow(spec.Provider, spec.Model, spec.ContextWindow)": [
       "apps/computer/local-daemon/internal/daemon/operation_start_prepare.go",
