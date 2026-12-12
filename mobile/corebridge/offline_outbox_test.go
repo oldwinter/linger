@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -94,7 +95,12 @@ func TestOfflineOutboxColdStart(t *testing.T) {
 		t.Fatalf("cold tenant=%q note=%+v queue=%+v", rt.store.Snapshot().TenantID, got, queue)
 	}
 	offline.Store(false)
-	rt.store.SetOnline(true)
+	// Multiple reachability callbacks may arrive together on reconnect.
+	var reconnect sync.WaitGroup
+	for range 6 {
+		reconnect.Go(func() { rt.store.SetOnline(true) })
+	}
+	reconnect.Wait()
 	// Poll only the local database until reconnect has drained both queues.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -209,6 +215,34 @@ func TestPocketMidnightKeepsPreviousDraft(t *testing.T) {
 		}
 	}
 	t.Fatal("previous day's draft is not recoverable")
+}
+
+func TestPocketReplayRejectsDifferentDayReceipt(t *testing.T) {
+	rt, srv := startConnectedWorkFakeRuntime(t)
+	srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/me/pocket-notes"):
+			_, _ = w.Write([]byte(`{"today":"2026-11-24","items":[]}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/me/pocket-notes/today"):
+			// Both days were empty. The absence precondition alone cannot detect midnight.
+			_, _ = w.Write([]byte(`{"date":"2026-11-25","text":"late draft","updated_at":"2026-11-25T00:00:00Z"}`))
+		default:
+			return false
+		}
+		return true
+	})
+	dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
+	rt.store.SetOnline(false)
+	dispatchWorkTestAction[WorkPocketSaveResultDTO](t, rt, "work.pocket.save", map[string]string{"text": "late draft"})
+	rt.store.SetOnline(true)
+	got := dispatchWorkTestAction[WorkPocketListResultDTO](t, rt, "work.pocket.list", nil)
+	if got.SaveState != "error" || got.Error == "" || got.OutboxPending != 1 || got.TodayText != "late draft" {
+		t.Fatalf("acknowledged a different day's note: %+v", got)
+	}
+	drafts, err := loadPocketDrafts(t.Context(), rt.store.OutboxSession())
+	if err != nil || len(drafts) != 1 || drafts[0].Date != "2026-11-24" || drafts[0].Text != "late draft" {
+		t.Fatalf("missing original draft: %+v %v", drafts, err)
+	}
 }
 
 func TestOfflineOutboxSkipsOtherTenants(t *testing.T) {

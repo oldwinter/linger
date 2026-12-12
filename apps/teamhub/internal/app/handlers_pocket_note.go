@@ -47,6 +47,13 @@ func (a *App) listPocketNotes(c *gin.Context) {
 // putTodayPocketNote replaces today's page. Clearing it deletes the row so the
 // page list only ever holds days the Human actually wrote on.
 func (a *App) putTodayPocketNote(c *gin.Context) {
+	params := contractParams[httpapi.PutTodayPocketNoteParams](c)
+	if params.ExpectedDate != nil {
+		if _, err := time.Parse(voice.PocketNoteDateLayout, *params.ExpectedDate); err != nil {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "expected_date must be a valid calendar day")
+			return
+		}
+	}
 	var request httpapi.PocketNoteUpdateRequest
 	if decodeJSON(c, &request) != nil || utf8.RuneCountInString(request.Text) > voice.PocketNoteMaxRunes {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "text must be a string of at most 20000 characters")
@@ -62,7 +69,7 @@ func (a *App) putTodayPocketNote(c *gin.Context) {
 	if !ok {
 		return
 	}
-	note, err := a.voice.PutTodayPocketNote(ctx, tenantID, ownerID, request.Text, expected)
+	note, err := a.voice.PutTodayPocketNote(ctx, tenantID, ownerID, request.Text, params.ExpectedDate, expected)
 	if err != nil {
 		if errors.Is(err, voice.ErrPocketNoteConflict) {
 			a.writeError(c, http.StatusConflict, "POCKET_NOTE_CONFLICT", "Today's Pocket Note changed on the server; refresh before saving")

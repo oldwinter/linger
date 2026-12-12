@@ -6677,6 +6677,13 @@ paths:
       tags: [Pocket Notes]
       operationId: putTodayPocketNote
       summary: Replace the authenticated Human's Pocket Note page for the current calendar day in the TeamHub process time zone (TZ).
+      parameters:
+        - name: expected_date
+          in: query
+          required: false
+          description: Only write if this is still the TeamHub calendar day. A mismatch returns 409 POCKET_NOTE_CONFLICT without changing any page.
+          schema:
+            $ref: '../components/pocket-notes.yaml#/components/schemas/PocketNoteDate'
       requestBody:
         required: true
         content:

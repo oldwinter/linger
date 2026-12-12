@@ -1609,7 +1609,7 @@ func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMess
 					// Even an explicit overwrite should only replace the version we just read.
 					revision = expected
 				}
-				saved, putErr = session.Client.PutTodayPocketNoteWithExpected(ctx, session.TenantID, draft.Text, revision)
+				saved, putErr = session.Client.PutTodayPocketNoteWithExpected(ctx, session.TenantID, draft.Text, draft.Date, revision)
 				if putErr == nil {
 					page.Items = mergePocketRecord(page.Items, saved)
 					out.TodayText, out.ExpectedUpdatedAt = findTodayPocketMeta(page.Items, today)
@@ -1755,7 +1755,7 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 	}
 	var saved api.PocketNoteRecord
 	if session.Online && client != nil {
-		saved, err = client.PutTodayPocketNoteWithExpected(ctx, tenantID, finalText, expected)
+		saved, err = client.PutTodayPocketNoteWithExpected(ctx, tenantID, finalText, ws.pocketToday, expected)
 	}
 	if !session.Online || client == nil || err != nil {
 		if session.Cache == nil {

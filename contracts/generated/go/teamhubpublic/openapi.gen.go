@@ -24621,6 +24621,12 @@ type ListPocketNotesParams struct {
 	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// PutTodayPocketNoteParams defines parameters for PutTodayPocketNote.
+type PutTodayPocketNoteParams struct {
+	// ExpectedDate Only write if this is still the TeamHub calendar day. A mismatch returns 409 POCKET_NOTE_CONFLICT without changing any page.
+	ExpectedDate *PocketNoteDate `form:"expected_date,omitempty" json:"expected_date,omitempty"`
+}
+
 // ListPersonalMemoryEntriesParams defines parameters for ListPersonalMemoryEntries.
 type ListPersonalMemoryEntriesParams struct {
 	Cursor *Cursor          `form:"cursor,omitempty" json:"cursor,omitempty"`

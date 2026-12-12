@@ -13,8 +13,7 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-// ErrPocketNoteConflict reports that today's Pocket Note changed on the server
-// since the caller's observed updated_at precondition.
+// ErrPocketNoteConflict reports a mismatch with the caller's calendar day or revision.
 var ErrPocketNoteConflict = errors.New("pocket note conflict")
 
 // PocketNoteExpectedUpdatedAt carries an optional optimistic-concurrency
@@ -97,8 +96,13 @@ func (s *Service) ListPocketNotes(ctx context.Context, tenantID, ownerID string,
 // the page list only ever holds days the Human actually wrote on. When
 // expected is non-nil, the write fails with ErrPocketNoteConflict if today's
 // stored row no longer matches the caller's observed state.
-func (s *Service) PutTodayPocketNote(ctx context.Context, tenantID, ownerID, text string, expected *PocketNoteExpectedUpdatedAt) (httpapi.PocketNote, error) {
+func (s *Service) PutTodayPocketNote(ctx context.Context, tenantID, ownerID, text string, expectedDate *string, expected *PocketNoteExpectedUpdatedAt) (httpapi.PocketNote, error) {
+	// Use one calendar day for the precondition and every write, including
+	// an empty-page insert or clear that has no timestamp to compare.
 	day := pgtype.Date{Time: PocketNoteDay(time.Now()), Valid: true}
+	if expectedDate != nil && *expectedDate != day.Time.Format(PocketNoteDateLayout) {
+		return httpapi.PocketNote{}, ErrPocketNoteConflict
+	}
 	if text == "" {
 		err := s.writeTodayPocketNote(ctx, tenantID, ownerID, day, func(queries *store.Queries) error {
 			if expected == nil {
