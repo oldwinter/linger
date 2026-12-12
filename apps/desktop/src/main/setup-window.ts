@@ -30,7 +30,7 @@ import scenePng from "../../resources/welcome-scene.png";
 // OpenAI, shown only to name the product.
 import codexPng from "../../resources/brand/codex.png";
 // The SPA's typeface, so the setup page reads like the app it opens.
-import geistWoff2 from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2";
+import { shellGeistFontResponse } from "./shell-font.js";
 import { localizePage } from "../i18n/page.js";
 import messagesHtml from "../shell/messages.html";
 import { offlineMessages } from "../shell/offline.messages.js";
@@ -943,10 +943,7 @@ export class SetupWindowModule implements Module {
       return new Response(Buffer.from(codexPng), {
         headers: { "content-type": "image/png" },
       });
-    if (url.pathname === "/geist.woff2")
-      return new Response(Buffer.from(geistWoff2), {
-        headers: { "content-type": "font/woff2" },
-      });
+    if (url.pathname === "/geist.woff2") return shellGeistFontResponse();
     const harnessSvg = HARNESS_ICONS[url.pathname];
     if (harnessSvg)
       return new Response(Buffer.from(harnessSvg), {

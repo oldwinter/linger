@@ -4,689 +4,1462 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'none'; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
     />
     <title data-t="pageTitle"></title>
     <style>
+      @font-face {
+        font-family: "Geist Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 100 900;
+        src: url("/geist.woff2") format("woff2");
+      }
+
       :root {
-        --canvas: #ffffff;
-        --surface: #ffffff;
-        --surface-soft: #f5f5f3;
-        --surface-elevated: #fafaf8;
-        --ink: #202020;
-        --body: #404040;
-        --muted: #595954;
-        --border: #d4d4d4;
-        --border-soft: #e6e5e0;
-        --focus: #202020;
-        --focus-ring: rgba(32, 32, 32, 0.14);
-        --action: #202020;
-        --action-hover: #333333;
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+        --panel-inset: 0px;
+        --panel-radius: 14px;
+
+        /* Town Light — warm architectural porcelain */
+        --panel-bg: rgba(253, 253, 250, 0.86);
+        --panel-bg-solid: #fdfdfc;
+        --panel-border: rgba(26, 26, 22, 0.12);
+        --panel-border-strong: rgba(26, 26, 22, 0.18);
+        --panel-sheen: rgba(255, 255, 255, 0.78);
+        --panel-shadow:
+          0 0 0 1px rgba(26, 26, 22, 0.08), 0 20px 54px rgba(26, 26, 22, 0.18),
+          0 4px 14px rgba(26, 26, 22, 0.08);
+
+        --divider: rgba(26, 26, 22, 0.08);
+        --footer-bg: rgba(244, 244, 239, 0.62);
+        --track-bg: rgba(26, 26, 22, 0.055);
+        --thumb-bg: rgba(255, 255, 255, 0.94);
+        --thumb-shadow:
+          0 1px 2px rgba(26, 26, 22, 0.09), 0 0 0 1px rgba(26, 26, 22, 0.05);
+
+        --row-hover: rgba(26, 26, 22, 0.045);
+        --row-selected: rgba(26, 26, 22, 0.075);
+        --row-selected-sheen: rgba(255, 255, 255, 0.6);
+
+        --popover-bg: rgba(255, 255, 253, 0.96);
+        --popover-shadow:
+          0 0 0 1px rgba(26, 26, 22, 0.09), 0 16px 40px rgba(26, 26, 22, 0.16),
+          0 4px 12px rgba(26, 26, 22, 0.08);
+
+        --bubble-human: rgba(26, 26, 22, 0.055);
+        --code-bg: #f3f3ee;
+        --code-border: rgba(26, 26, 22, 0.09);
+        --badge-bg: rgba(26, 26, 22, 0.055);
+
+        --kbd-bg: rgba(255, 255, 255, 0.86);
+        --kbd-border: rgba(26, 26, 22, 0.14);
+        --kbd-shadow: rgba(26, 26, 22, 0.08);
+        --kbd-ink: #57564d;
+        --kbd-on-action-bg: rgba(255, 255, 255, 0.18);
+        --kbd-on-action-border: rgba(255, 255, 255, 0.24);
+        --kbd-on-action-ink: #ffffff;
+
+        /* Strictly 3 text roles on Town warm neutral ramp */
+        --ink: #1a1a16;
+        --secondary: #4a4941;
+        --muted: #76756b;
+        --placeholder: #8a897e;
+
+        --action: #1a1a16;
+        --action-hover: #2d2d28;
         --action-ink: #ffffff;
-        --ok: #2f9e44;
-        --error: #b5320a;
-        --code-bg: #f1f0ec;
+
+        /* Semantic dots & text (WCAG AA on Light) */
+        --ok: #3a6622;
+        --ok-dot: #437128;
+        --warn: #8f5400;
+        --warn-dot: #c77b00;
+        --error: #b8320a;
+        --error-bg: rgba(198, 55, 12, 0.08);
+
+        --font-sans:
+          "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI",
+          system-ui, sans-serif;
+        --font-mono:
+          "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+          Consolas, monospace;
+
         color-scheme: light dark;
       }
+
       @media (prefers-color-scheme: dark) {
         :root {
-          --canvas: #161614;
-          --surface: #1f1f1c;
-          --surface-soft: #262622;
-          --surface-elevated: #23231f;
-          --ink: #f2f1ed;
-          --body: #d4d3cd;
-          --muted: #a3a197;
-          --border: #35352f;
-          --border-soft: #2c2c27;
-          --focus: #f2f1ed;
-          --focus-ring: rgba(242, 241, 237, 0.22);
-          --action: #f2f1ed;
-          --action-hover: #ffffff;
+          /* Town Dark — warm matte obsidian */
+          --panel-bg: rgba(24, 24, 21, 0.8);
+          --panel-bg-solid: #191917;
+          --panel-border: rgba(232, 231, 226, 0.13);
+          --panel-border-strong: rgba(232, 231, 226, 0.2);
+          --panel-sheen: rgba(255, 255, 255, 0.08);
+          --panel-shadow:
+            0 0 0 1px rgba(255, 255, 255, 0.09),
+            0 28px 72px rgba(0, 0, 0, 0.62), 0 6px 20px rgba(0, 0, 0, 0.42);
+
+          --divider: rgba(232, 231, 226, 0.085);
+          --footer-bg: rgba(18, 18, 16, 0.56);
+          --track-bg: rgba(232, 231, 226, 0.065);
+          --thumb-bg: rgba(232, 231, 226, 0.13);
+          --thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+
+          --row-hover: rgba(232, 231, 226, 0.055);
+          --row-selected: rgba(232, 231, 226, 0.105);
+          --row-selected-sheen: rgba(255, 255, 255, 0.07);
+
+          --popover-bg: rgba(29, 29, 26, 0.96);
+          --popover-shadow:
+            0 0 0 1px rgba(232, 231, 226, 0.14),
+            0 20px 48px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.4);
+
+          --bubble-human: rgba(232, 231, 226, 0.07);
+          --code-bg: #121210;
+          --code-border: rgba(232, 231, 226, 0.09);
+          --badge-bg: rgba(232, 231, 226, 0.075);
+
+          --kbd-bg: rgba(232, 231, 226, 0.08);
+          --kbd-border: rgba(232, 231, 226, 0.13);
+          --kbd-shadow: rgba(0, 0, 0, 0.35);
+          --kbd-ink: #b8b7ae;
+          --kbd-on-action-bg: rgba(22, 22, 20, 0.14);
+          --kbd-on-action-border: rgba(22, 22, 20, 0.18);
+          --kbd-on-action-ink: #161614;
+
+          --ink: #eae9e4;
+          --secondary: #b8b7ae;
+          --muted: #84837a;
+          --placeholder: #73726a;
+
+          --action: #eae9e4;
+          --action-hover: #f7f6f2;
           --action-ink: #161614;
-          --ok: #6ee787;
-          --error: #ff855f;
-          --code-bg: #181815;
+
+          --ok: #7bc45a;
+          --ok-dot: #7bc45a;
+          --warn: #fab22e;
+          --warn-dot: #fab22e;
+          --error: #f47453;
+          --error-bg: rgba(240, 101, 66, 0.14);
         }
       }
+
+      :root[data-surface="solid"] {
+        --panel-bg: var(--panel-bg-solid);
+        --panel-radius: 12px;
+      }
+
+      :root[data-surface="translucent"] {
+        --panel-radius: 16px;
+      }
+
+      :root[data-surface="vibrant"] {
+        --panel-radius: 14px;
+      }
+
       * {
         box-sizing: border-box;
       }
+
       [hidden] {
         display: none !important;
       }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
       html,
       body {
         margin: 0;
+        width: 100%;
         height: 100%;
+        background: transparent;
+        overflow: hidden;
       }
+
       body {
-        padding: 14px 16px;
-        background: var(--canvas);
-        color: var(--body);
-        font:
-          14px/1.5 -apple-system,
-          BlinkMacSystemFont,
-          "Segoe UI",
-          "PingFang SC",
-          "Microsoft YaHei",
-          "Noto Sans CJK SC",
-          system-ui,
-          sans-serif;
+        padding: var(--panel-inset);
+        color: var(--ink);
+        font-family: var(--font-sans);
+        font-size: 14px;
+        line-height: 1.5;
+        font-synthesis-weight: none;
         -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
       }
-      main {
+
+      html[lang^="zh"] body {
+        line-break: strict;
+      }
+
+      main.panel {
+        position: relative;
         display: flex;
         flex-direction: column;
+        width: 100%;
         height: 100%;
-        gap: 10px;
+        border-radius: var(--panel-radius);
+        background: var(--panel-bg);
+        border: 1px solid var(--panel-border);
+        box-shadow: inset 0 1px 0 var(--panel-sheen);
+        overflow: hidden;
+        transform-origin: center top;
       }
-      .topbar {
+
+      :root[data-surface="translucent"] main.panel {
+        box-shadow:
+          inset 0 1px 0 var(--panel-sheen),
+          var(--panel-shadow);
+      }
+
+      main.panel.panel-enter {
+        animation: panel-in 140ms var(--ease) both;
+      }
+
+      @keyframes panel-in {
+        from {
+          opacity: 0;
+          transform: scale(0.985) translateY(-4px);
+        }
+        to {
+          opacity: 1;
+          transform: scale(1) translateY(0);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        main.panel.panel-enter,
+        .actions-popover {
+          animation: none !important;
+        }
+        .status-dot[data-running="true"] {
+          animation: none !important;
+        }
+      }
+
+      /* ── Top Command / Search Row ── */
+      .command-header {
+        display: flex;
+        align-items: flex-start;
+        gap: 14px;
+        padding: 12px 16px;
+        border-bottom: 1px solid var(--divider);
+        flex: none;
+        -webkit-app-region: drag;
+      }
+
+      .leading-slot {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 10px;
+        justify-content: center;
+        width: 24px;
+        height: 28px;
         flex: none;
+        color: var(--muted);
       }
+
+      .leading-back {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--secondary);
+        cursor: pointer;
+        -webkit-app-region: no-drag;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .leading-back:hover {
+        background: var(--row-hover);
+        color: var(--ink);
+      }
+
+      .leading-back:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: 1px;
+      }
+
+      .composer-wrap {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-width: 0;
+        -webkit-app-region: no-drag;
+      }
+
+      textarea#note {
+        width: 100%;
+        min-height: 28px;
+        max-height: 112px;
+        padding: 2px 0;
+        margin: 0;
+        border: 0;
+        outline: none;
+        resize: none;
+        background: transparent;
+        color: var(--ink);
+        caret-color: var(--ink);
+        font-family: var(--font-sans);
+        font-size: 16px;
+        line-height: 24px;
+        font-weight: 400;
+        overflow-y: auto;
+      }
+
+      .panel[data-mode="dispatch"] textarea#note {
+        min-height: 72px;
+        max-height: 168px;
+        font-size: 15px;
+        line-height: 23px;
+      }
+
+      .panel[data-mode="note"] textarea#note {
+        min-height: 116px;
+        max-height: 248px;
+        font-size: 14.5px;
+        line-height: 22px;
+      }
+
+      .composer-wrap.compact textarea#note {
+        min-height: 28px;
+        max-height: 84px;
+        font-size: 15px;
+        line-height: 24px;
+      }
+
+      textarea#note::placeholder {
+        color: var(--placeholder);
+      }
+
+      .header-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+        height: 28px;
+        -webkit-app-region: no-drag;
+      }
+
       .mode-tabs {
         display: inline-flex;
         align-items: center;
+        height: 28px;
         padding: 2px;
         border-radius: 8px;
-        background: var(--surface-soft);
-        border: 1px solid var(--border-soft);
+        background: var(--track-bg);
         gap: 2px;
       }
+
       .mode-tab {
-        padding: 3px 10px;
+        height: 24px;
+        padding: 0 9px;
         border: 0;
         border-radius: 6px;
         background: transparent;
         color: var(--muted);
-        font: inherit;
+        font-family: var(--font-sans);
         font-size: 12px;
+        line-height: 1;
         font-weight: 500;
+        white-space: nowrap;
         cursor: pointer;
         transition:
-          background-color 120ms ease,
-          color 120ms ease;
+          background-color 120ms var(--ease),
+          color 120ms var(--ease);
       }
+
       .mode-tab:hover:not(:disabled) {
-        background: transparent;
         color: var(--ink);
       }
+
       .mode-tab[aria-selected="true"] {
-        background: var(--surface);
+        background: var(--thumb-bg);
         color: var(--ink);
-        box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+        box-shadow: var(--thumb-shadow);
       }
-      .topbar-right {
+
+      .mode-tab:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: 1px;
+      }
+
+      /* ── Middle Body Region ── */
+      .panel-body {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+        overflow: hidden;
+      }
+
+      /* Command & Recent Quick Asks List (Raycast rhythm) */
+      .list-wrap {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .list-section {
+        padding: 8px 8px 4px;
+        font-size: 12px;
+        line-height: 16px;
+        font-weight: 500;
+        color: var(--muted);
+        user-select: none;
+      }
+
+      .list-section:first-child {
+        padding-top: 2px;
+      }
+
+      .list-row {
         display: flex;
         align-items: center;
+        gap: 10px;
+        width: 100%;
+        height: 36px;
+        min-height: 36px;
+        padding: 0 10px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--ink);
+        font-family: var(--font-sans);
+        text-align: left;
+        cursor: pointer;
+        transition:
+          background-color 90ms var(--ease),
+          color 90ms var(--ease);
+      }
+
+      .list-row:hover {
+        background: var(--row-hover);
+      }
+
+      .list-row[data-selected="true"] {
+        background: var(--row-selected);
+        box-shadow: inset 0 1px 0 var(--row-selected-sheen);
+      }
+
+      .list-row:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: -1px;
+      }
+
+      .row-icon {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        flex: none;
+        color: var(--muted);
+      }
+
+      .list-row[data-selected="true"] .row-icon {
+        color: var(--ink);
+      }
+
+      .list-row[data-selected="true"] .row-subtitle {
+        color: var(--secondary);
+      }
+
+      .row-main {
+        display: flex;
+        align-items: baseline;
         gap: 8px;
+        flex: 1;
         min-width: 0;
       }
-      .effort-control {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        font-size: 11px;
-        color: var(--muted);
-      }
-      .effort-control select {
-        padding: 2px 6px;
-        border-radius: 6px;
-        border: 1px solid var(--border);
-        background: var(--surface);
+
+      .row-title {
+        font-size: 13.5px;
+        line-height: 18px;
+        font-weight: 470;
         color: var(--ink);
-        font: inherit;
-        font-size: 11px;
-        font-weight: 500;
-        cursor: pointer;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 1;
+        min-width: 0;
       }
-      .effort-control select:focus {
-        outline: none;
-        border-color: var(--focus);
-        box-shadow: 0 0 0 2px var(--focus-ring);
-      }
-      .model-badge {
-        display: inline-flex;
-        align-items: center;
-        padding: 2px 8px;
-        border-radius: 999px;
-        background: var(--surface-soft);
-        border: 1px solid var(--border-soft);
+
+      .row-subtitle {
+        font-size: 12px;
+        line-height: 16px;
+        font-weight: 400;
         color: var(--muted);
-        font-size: 11px;
-        max-width: 220px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex-shrink: 2;
+        min-width: 0;
+      }
+
+      .row-accessory {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+        font-size: 12px;
+        line-height: 16px;
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .row-tag {
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: var(--badge-bg);
+        color: var(--secondary);
+        font-size: 11.5px;
+        line-height: 15px;
+        font-weight: 470;
+      }
+
+      .row-enter-hint {
+        opacity: 0;
+        transition: opacity 90ms var(--ease);
+      }
+
+      .list-row[data-selected="true"] .row-enter-hint {
+        opacity: 1;
+      }
+
+      /* Inline context / draft strip for Dispatch & Note modes */
+      .meta-strip {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        min-height: 36px;
+        padding: 6px 16px;
+        flex: none;
+      }
+
+      .meta-strip label {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 16px;
+        font-weight: 450;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .header {
+
+      .meta-right {
         display: flex;
         align-items: center;
-        justify-content: space-between;
         gap: 8px;
-        min-height: 20px;
         flex: none;
       }
-      label {
-        color: var(--muted);
-        font-size: 12px;
-        font-weight: 500;
-      }
-      .header-meta {
-        display: flex;
+
+      .model-badge {
+        display: inline-flex;
         align-items: center;
-        gap: 8px;
-        min-width: 0;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 6px;
+        background: var(--badge-bg);
+        color: var(--secondary);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 1;
+        max-width: 240px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
+
       .draft-pill {
         display: inline-flex;
         align-items: center;
         gap: 6px;
-        padding: 1px 8px;
-        border-radius: 999px;
-        background: var(--surface-soft);
-        border: 1px solid var(--border);
-        color: var(--muted);
-        font-size: 11px;
-        line-height: 18px;
+        height: 22px;
+        padding: 0 8px;
+        border-radius: 6px;
+        background: var(--badge-bg);
+        color: var(--secondary);
+        font-size: 11.5px;
+        line-height: 1;
         white-space: nowrap;
       }
+
       .draft-clear {
         padding: 0;
         border: 0;
         background: transparent;
         color: var(--ink);
-        font: inherit;
-        font-size: 11px;
+        font-family: var(--font-sans);
+        font-size: 11.5px;
         font-weight: 500;
         text-decoration: underline;
+        text-underline-offset: 2px;
         cursor: pointer;
       }
+
       .draft-clear:hover {
-        background: transparent;
-        opacity: 0.8;
+        opacity: 0.78;
       }
+
       .char-count {
         color: var(--muted);
+        font-family: var(--font-mono);
         font-size: 11px;
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
+
       .char-count[data-tone="error"] {
         color: var(--error);
         font-weight: 500;
       }
-      .recent-strip {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex-wrap: nowrap;
-        overflow-x: auto;
-        padding-bottom: 2px;
-        flex: none;
-      }
-      .recent-label {
-        font-size: 11px;
-        color: var(--muted);
-        white-space: nowrap;
-        flex: none;
-      }
-      .recent-chip {
-        padding: 3px 8px;
-        border-radius: 999px;
-        border: 1px solid var(--border);
-        background: var(--surface-soft);
-        color: var(--ink);
-        font-size: 11px;
-        font-weight: 400;
-        max-width: 170px;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        cursor: pointer;
-      }
-      .recent-chip:hover:not(:disabled) {
-        background: var(--surface-elevated);
-        border-color: var(--focus);
-      }
+
+      /* ── Ask Response Preview Pane ── */
       .preview-pane {
         display: flex;
         flex-direction: column;
         flex: 1;
         min-height: 0;
-        border: 1px solid var(--border);
-        border-radius: 10px;
-        background: var(--surface-elevated);
         overflow: hidden;
       }
+
       .preview-toolbar {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 8px;
-        padding: 7px 10px;
-        border-bottom: 1px solid var(--border-soft);
-        background: var(--surface-soft);
+        gap: 12px;
+        height: 36px;
+        padding: 0 16px;
+        border-bottom: 1px solid var(--divider);
         flex: none;
       }
+
       .preview-status {
         display: inline-flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         font-size: 12px;
-        color: var(--muted);
+        line-height: 16px;
+        color: var(--secondary);
+        min-width: 0;
+        flex: 1;
+      }
+
+      #preview-status-text {
         min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
+
       .status-dot {
-        width: 7px;
-        height: 7px;
+        width: 6px;
+        height: 6px;
         border-radius: 999px;
-        background: var(--ok);
+        background: var(--ok-dot);
         flex: none;
       }
+
       .status-dot[data-running="true"] {
-        animation: pulse 1.2s ease-in-out infinite;
+        background: var(--warn-dot);
+        animation: dot-pulse 1.3s ease-in-out infinite;
       }
+
       .status-dot[data-error="true"] {
         background: var(--error);
         animation: none;
       }
-      @keyframes pulse {
+
+      @keyframes dot-pulse {
         0%,
         100% {
-          opacity: 0.35;
+          opacity: 0.38;
         }
         50% {
           opacity: 1;
         }
       }
+
+      .preview-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+      }
+
+      .toolbar-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 24px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--secondary);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 470;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .toolbar-btn:hover:not(:disabled) {
+        background: var(--row-hover);
+        color: var(--ink);
+      }
+
+      .toolbar-btn.emphasis {
+        background: var(--badge-bg);
+        color: var(--ink);
+        font-weight: 500;
+      }
+
+      .toolbar-btn.emphasis:hover:not(:disabled) {
+        background: var(--row-selected);
+      }
+
+      .toolbar-btn:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: 1px;
+      }
+
+      .toolbar-btn:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
       .preview-messages {
         flex: 1;
         min-height: 0;
         overflow-y: auto;
-        padding: 10px 12px;
+        padding: 14px 16px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 14px;
       }
+
       .msg {
         display: flex;
         flex-direction: column;
-        gap: 3px;
+        gap: 4px;
       }
+
       .msg-author {
-        font-size: 11px;
-        font-weight: 600;
+        font-size: 11.5px;
+        line-height: 16px;
+        font-weight: 500;
         color: var(--muted);
       }
+
       .msg-human .msg-body {
-        padding: 7px 10px;
-        border-radius: 8px;
-        background: var(--surface-soft);
+        padding: 8px 12px;
+        border-radius: 10px;
+        background: var(--bubble-human);
         color: var(--ink);
+        font-size: 13.5px;
+        line-height: 1.5;
         white-space: pre-wrap;
         word-break: break-word;
       }
+
       .msg-agent .msg-body {
         color: var(--ink);
-        line-height: 1.55;
+        font-size: 13.5px;
+        line-height: 1.58;
         word-break: break-word;
       }
+
       .msg-agent .msg-body p {
-        margin: 0 0 6px;
+        margin: 0 0 8px;
       }
+
       .msg-agent .msg-body p:last-child {
         margin-bottom: 0;
       }
+
       .msg-agent .msg-body h1,
       .msg-agent .msg-body h2,
       .msg-agent .msg-body h3 {
-        margin: 8px 0 4px;
-        font-size: 13px;
-        font-weight: 600;
+        margin: 10px 0 4px;
+        font-size: 13.5px;
+        line-height: 1.35;
+        font-weight: 580;
         color: var(--ink);
       }
+
+      .msg-agent .msg-body h1:first-child,
+      .msg-agent .msg-body h2:first-child,
+      .msg-agent .msg-body h3:first-child {
+        margin-top: 0;
+      }
+
       .msg-agent .msg-body ul {
-        margin: 4px 0 6px 18px;
+        margin: 4px 0 8px 18px;
         padding: 0;
       }
+
       .msg-agent .msg-body li {
-        margin: 2px 0;
+        margin: 3px 0;
       }
+
+      .msg-agent .msg-body strong {
+        font-weight: 580;
+      }
+
       .msg-agent .msg-body blockquote {
-        margin: 4px 0;
-        padding: 2px 0 2px 10px;
-        border-left: 2px solid var(--border);
-        color: var(--muted);
-      }
-      .msg-agent .msg-body pre {
         margin: 6px 0;
-        padding: 8px 10px;
-        border-radius: 7px;
-        background: var(--code-bg);
-        border: 1px solid var(--border-soft);
-        overflow-x: auto;
-        font:
-          12px/1.45 ui-monospace,
-          SFMono-Regular,
-          Menlo,
-          Consolas,
-          monospace;
+        padding: 2px 0 2px 12px;
+        border-left: 2px solid var(--panel-border-strong);
+        color: var(--secondary);
       }
+
+      .msg-agent .msg-body pre {
+        margin: 8px 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--code-bg);
+        border: 1px solid var(--code-border);
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
       .msg-agent .msg-body code {
-        padding: 1px 4px;
+        padding: 1px 5px;
         border-radius: 4px;
         background: var(--code-bg);
-        font:
-          12px/1.4 ui-monospace,
-          SFMono-Regular,
-          Menlo,
-          Consolas,
-          monospace;
+        border: 1px solid var(--code-border);
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.4;
       }
+
       .msg-agent .msg-body pre code {
         padding: 0;
+        border: 0;
         background: transparent;
       }
-      .preview-actions {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        flex: none;
-      }
-      .composer-wrap {
-        display: flex;
-        flex-direction: column;
-        flex: 1;
-        min-height: 0;
-      }
-      .composer-wrap.compact {
-        flex: 0 0 auto;
-      }
-      textarea {
-        flex: 1;
-        min-height: 0;
-        padding: 10px 12px;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        outline: none;
-        resize: none;
-        background: var(--surface);
-        color: var(--ink);
-        font: inherit;
-      }
-      .composer-wrap.compact textarea {
-        min-height: 56px;
-        max-height: 92px;
-      }
-      textarea::placeholder {
-        color: var(--muted);
-      }
-      textarea:focus {
-        border-color: var(--focus);
-        box-shadow: 0 0 0 3px var(--focus-ring);
-      }
+
+      /* ── Raycast Bottom Action Bar ── */
       .footer {
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 10px;
-        min-height: 30px;
+        gap: 12px;
+        height: 40px;
+        min-height: 40px;
+        padding: 0 10px 0 14px;
+        border-top: 1px solid var(--divider);
+        background: var(--footer-bg);
         flex: none;
       }
+
       .footer-info {
         display: flex;
         align-items: center;
+        gap: 8px;
         flex: 1;
         min-width: 0;
       }
+
+      .brand-mark {
+        width: 16px;
+        height: 16px;
+        flex: none;
+        display: block;
+      }
+
       #status {
         flex: 1;
         min-width: 0;
         margin: 0;
         font-size: 12px;
+        line-height: 16px;
         overflow-wrap: anywhere;
       }
+
       #status:empty {
         flex: 0 0 auto;
+        display: none;
       }
+
       #status:not(:empty) + .hint {
         display: none;
       }
+
       #status[data-tone="ok"] {
         color: var(--ok);
       }
+
       #status[data-tone="error"] {
         color: var(--error);
       }
+
       #status[data-tone="muted"] {
         color: var(--muted);
       }
+
       .hint {
         color: var(--muted);
         font-size: 12px;
+        line-height: 16px;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
+        min-width: 0;
       }
+
+      .footer-effort-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 22px;
+        padding: 0 7px;
+        border: 0;
+        border-radius: 5px;
+        background: var(--badge-bg);
+        color: var(--secondary);
+        font-family: var(--font-sans);
+        font-size: 11.5px;
+        line-height: 1;
+        font-weight: 470;
+        white-space: nowrap;
+        flex: none;
+        cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .footer-effort-btn:hover {
+        background: var(--row-selected);
+        color: var(--ink);
+      }
+
       .actions {
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 4px;
         flex: none;
       }
-      button {
+
+      .footer-sep {
+        width: 1px;
+        height: 14px;
+        margin: 0 2px;
+        background: var(--divider);
         flex: none;
-        padding: 6px 14px;
+      }
+
+      .btn-ghost {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 26px;
+        padding: 0 8px;
         border: 0;
-        border-radius: 7px;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--muted);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 470;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        background: var(--row-hover);
+        color: var(--ink);
+      }
+
+      .btn-ghost:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: 1px;
+      }
+
+      .btn-ghost:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .btn-primary {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 26px;
+        padding: 0 8px 0 10px;
+        border: 0;
+        border-radius: 6px;
         background: var(--action);
         color: var(--action-ink);
-        font: inherit;
-        font-size: 13px;
+        font-family: var(--font-sans);
+        font-size: 12px;
         font-weight: 500;
         white-space: nowrap;
         cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          transform 100ms var(--ease),
+          opacity 110ms var(--ease);
       }
-      button.small {
-        padding: 4px 9px;
-        font-size: 12px;
-        border-radius: 6px;
-      }
-      button.ghost {
-        padding: 6px 8px;
-        border: 1px solid transparent;
-        background: transparent;
-        color: var(--muted);
-      }
-      button.ghost.small {
-        padding: 4px 7px;
-      }
-      button.ghost:hover:not(:disabled) {
-        background: var(--surface-soft);
-        color: var(--ink);
-      }
-      button.secondary {
-        padding: 6px 10px;
-        border: 1px solid var(--border);
-        background: transparent;
-        color: var(--ink);
-      }
-      button.secondary.small {
-        padding: 4px 9px;
-      }
-      button.secondary:hover:not(:disabled) {
-        background: var(--surface-soft);
-      }
-      button:hover:not(:disabled) {
+
+      .btn-primary:hover:not(:disabled) {
         background: var(--action-hover);
       }
-      button:focus-visible {
-        outline: 2px solid var(--focus);
+
+      .btn-primary:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+
+      .btn-primary:focus-visible {
+        outline: 1.5px solid var(--ink);
         outline-offset: 2px;
       }
-      button:disabled {
-        opacity: 0.5;
+
+      .btn-primary:disabled {
+        opacity: 0.42;
         cursor: default;
+      }
+
+      .btn-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 26px;
+        padding: 0 7px 0 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--secondary);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 470;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
+      }
+
+      .btn-actions:hover,
+      .btn-actions[aria-expanded="true"] {
+        background: var(--row-selected);
+        color: var(--ink);
+      }
+
+      .btn-actions:focus-visible {
+        outline: 1.5px solid var(--ink);
+        outline-offset: 1px;
+      }
+
+      /* ── Crisp Raycast Keycaps ── */
+      .kbd-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+      }
+
+      kbd.kbd {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 19px;
+        height: 19px;
+        padding: 0 5px;
+        border-radius: 5px;
+        border: 1px solid var(--kbd-border);
+        background: var(--kbd-bg);
+        box-shadow: 0 1px 0 var(--kbd-shadow);
+        color: var(--kbd-ink);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        line-height: 1;
+        font-weight: 500;
+        user-select: none;
+      }
+
+      kbd.kbd.on-action {
+        min-width: 18px;
+        height: 18px;
+        padding: 0 4px;
+        border-color: var(--kbd-on-action-border);
+        background: var(--kbd-on-action-bg);
+        box-shadow: none;
+        color: var(--kbd-on-action-ink);
+      }
+
+      /* ── Raycast ⌘K Actions Popover ── */
+      .actions-popover {
+        position: absolute;
+        right: 10px;
+        bottom: 48px;
+        z-index: 30;
+        width: 280px;
+        max-height: 338px;
+        overflow-y: auto;
+        padding: 5px;
+        border-radius: 12px;
+        background: var(--popover-bg);
+        border: 1px solid var(--panel-border-strong);
+        box-shadow: var(--popover-shadow);
+        backdrop-filter: blur(22px);
+        -webkit-backdrop-filter: blur(22px);
+        transform-origin: bottom right;
+        animation: popover-in 130ms var(--ease) both;
+      }
+
+      @keyframes popover-in {
+        from {
+          opacity: 0;
+          transform: translateY(4px) scale(0.98);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0) scale(1);
+        }
+      }
+
+      .popover-section {
+        padding: 4px 8px 3px;
+        font-size: 11px;
+        line-height: 15px;
+        font-weight: 500;
+        color: var(--muted);
+        user-select: none;
+      }
+
+      .popover-sep {
+        height: 1px;
+        margin: 4px 4px;
+        background: var(--divider);
+      }
+
+      .popover-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        height: 27px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--ink);
+        font-family: var(--font-sans);
+        font-size: 12.5px;
+        font-weight: 450;
+        text-align: left;
+        cursor: pointer;
+        transition: background-color 80ms var(--ease);
+      }
+
+      .popover-item:hover,
+      .popover-item[data-selected="true"] {
+        background: var(--row-selected);
+      }
+
+      .popover-item-left {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        flex: 1;
+      }
+
+      .popover-item-label {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .popover-icon {
+        width: 16px;
+        height: 16px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--muted);
+        flex: none;
+      }
+
+      .popover-item[data-selected="true"] .popover-icon,
+      .popover-item[data-active="true"] .popover-icon {
+        color: var(--ink);
+      }
+
+      /* Quiet custom scrollbars */
+      ::-webkit-scrollbar {
+        width: 6px;
+        height: 6px;
+      }
+      ::-webkit-scrollbar-track {
+        background: transparent;
+      }
+      ::-webkit-scrollbar-thumb {
+        background: var(--divider);
+        border-radius: 999px;
+      }
+      ::-webkit-scrollbar-thumb:hover {
+        background: var(--panel-border-strong);
       }
     </style>
   </head>
   <body>
-    <main>
-      <div class="topbar">
-        <div class="mode-tabs" role="tablist">
-          <button
-            class="mode-tab"
-            id="tab-ask"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            data-t="modeAsk"
-          ></button>
-          <button
-            class="mode-tab"
-            id="tab-dispatch"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            data-t="modeDispatch"
-          ></button>
-          <button
-            class="mode-tab"
-            id="tab-note"
-            type="button"
-            role="tab"
-            aria-selected="true"
-            data-t="modeNote"
-          ></button>
+    <main class="panel" id="panel" data-mode="note">
+      <header class="command-header">
+        <div class="leading-slot" id="leading-slot" aria-hidden="true"></div>
+        <div class="composer-wrap" id="composer-wrap">
+          <textarea
+            id="note"
+            rows="1"
+            autofocus
+            spellcheck="true"
+            data-t-placeholder="placeholder"
+          ></textarea>
         </div>
-        <div class="topbar-right">
-          <div class="effort-control" id="effort-wrap" hidden>
-            <span data-t="effortLabel"></span>
-            <select id="effort-select" aria-label="Thinking effort"></select>
+        <div class="header-right">
+          <div class="mode-tabs" role="tablist">
+            <button
+              class="mode-tab"
+              id="tab-ask"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-t="modeAsk"
+            ></button>
+            <button
+              class="mode-tab"
+              id="tab-dispatch"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-t="modeDispatch"
+            ></button>
+            <button
+              class="mode-tab"
+              id="tab-note"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-t="modeNote"
+            ></button>
           </div>
-          <span class="model-badge" id="model-badge" hidden></span>
         </div>
-      </div>
+      </header>
 
-      <div class="header">
-        <label for="note" id="mode-label" data-t="label"></label>
-        <div class="header-meta">
-          <span class="draft-pill" id="draft-pill" hidden>
-            <span data-t="draftRestored"></span>
+      <div class="panel-body">
+        <div class="meta-strip" id="meta-strip">
+          <label for="note" id="mode-label" data-t="label"></label>
+          <div class="meta-right">
+            <span class="model-badge" id="model-badge" hidden></span>
             <button
-              class="draft-clear"
-              id="clear-draft"
-              type="button"
-              data-t="clearDraft"
-            ></button>
-          </span>
-          <span
-            class="char-count"
-            id="char-count"
-            aria-live="polite"
-            hidden
-          ></span>
-        </div>
-      </div>
-
-      <div class="recent-strip" id="recent-strip" hidden>
-        <span class="recent-label" data-t="recentHeading"></span>
-        <div id="recent-list" style="display: flex; gap: 6px"></div>
-      </div>
-
-      <section class="preview-pane" id="preview-pane" hidden>
-        <div class="preview-toolbar">
-          <div class="preview-status">
-            <span class="status-dot" id="preview-dot"></span>
-            <span id="preview-status-text"></span>
-          </div>
-          <div class="preview-actions">
-            <button
-              class="ghost small"
-              id="btn-new-ask"
-              type="button"
-              data-t="newAsk"
-            ></button>
-            <button
-              class="secondary small"
-              id="btn-copy-reply"
-              type="button"
-              data-t="copyReply"
-              hidden
-            ></button>
-            <button
-              class="small"
-              id="btn-open-side-chat"
+              class="toolbar-btn emphasis"
+              id="open-dispatched"
               type="button"
               data-t="openInSideChat"
+              hidden
             ></button>
+            <span class="draft-pill" id="draft-pill" hidden>
+              <span data-t="draftRestored"></span>
+              <button
+                class="draft-clear"
+                id="clear-draft"
+                type="button"
+                data-t="clearDraft"
+              ></button>
+            </span>
+            <span
+              class="char-count"
+              id="char-count"
+              aria-live="polite"
+              hidden
+            ></span>
           </div>
         </div>
-        <div class="preview-messages" id="preview-messages"></div>
-      </section>
 
-      <div class="composer-wrap" id="composer-wrap">
-        <textarea
-          id="note"
-          autofocus
-          spellcheck="true"
-          data-t-placeholder="placeholder"
-        ></textarea>
+        <div class="list-wrap" id="command-list" role="listbox" hidden></div>
+
+        <section class="preview-pane" id="preview-pane" hidden>
+          <div class="preview-toolbar">
+            <div class="preview-status">
+              <span class="status-dot" id="preview-dot"></span>
+              <span id="preview-status-text"></span>
+            </div>
+            <div class="preview-actions">
+              <button
+                class="toolbar-btn"
+                id="btn-new-ask"
+                type="button"
+                data-t="newAsk"
+              ></button>
+              <button
+                class="toolbar-btn"
+                id="btn-copy-reply"
+                type="button"
+                data-t="copyReply"
+                hidden
+              ></button>
+              <button
+                class="toolbar-btn emphasis"
+                id="btn-open-side-chat"
+                type="button"
+                data-t="openInSideChat"
+              ></button>
+            </div>
+          </div>
+          <div class="preview-messages" id="preview-messages"></div>
+        </section>
       </div>
 
-      <div class="footer">
+      <footer class="footer">
         <div class="footer-info">
+          <svg
+            class="brand-mark"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient
+                id="linger-brand-bg"
+                x1="0"
+                y1="0"
+                x2="24"
+                y2="24"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stop-color="#163E7A" />
+                <stop offset="100%" stop-color="#0B1F42" />
+              </linearGradient>
+            </defs>
+            <rect width="24" height="24" rx="6" fill="url(#linger-brand-bg)" />
+            <path
+              d="M7.75 6.5V14.25C7.75 15.9 9.1 17.25 10.75 17.25H16.25"
+              stroke="#F5F8FF"
+              stroke-width="2.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="15.75" cy="9.25" r="2.1" fill="#38BDF8" />
+          </svg>
           <p id="status" role="status" aria-live="polite"></p>
           <span class="hint" id="shortcut-hint" data-t="shortcutHint"></span>
-        </div>
-        <div class="actions">
           <button
-            class="secondary"
-            id="open-dispatched"
+            class="footer-effort-btn"
+            id="effort-trigger"
             type="button"
-            data-t="openInSideChat"
             hidden
           ></button>
+        </div>
+
+        <div class="actions">
           <button
-            class="ghost"
+            class="btn-ghost"
             id="clear"
             type="button"
             data-t="clearDraft"
             hidden
           ></button>
           <button
-            class="secondary"
+            class="btn-ghost"
             id="cancel"
             type="button"
             data-t="cancel"
           ></button>
-          <button id="save" type="button" data-t="save"></button>
+          <button class="btn-primary" id="save" type="button">
+            <span id="save-label" data-t="save"></span>
+            <kbd class="kbd on-action" id="save-kbd">⌘↵</kbd>
+          </button>
+          <span class="footer-sep" aria-hidden="true"></span>
+          <button
+            class="btn-actions"
+            id="btn-actions"
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="actions-popover"
+          >
+            <span data-t="actionsButton"></span>
+            <span class="kbd-group">
+              <kbd class="kbd" id="actions-mod-kbd">⌘</kbd>
+              <kbd class="kbd">K</kbd>
+            </span>
+          </button>
         </div>
-      </div>
+      </footer>
+
+      <div
+        class="actions-popover"
+        id="actions-popover"
+        role="menu"
+        hidden
+      ></div>
+
+      <select
+        id="effort-select"
+        class="sr-only"
+        tabindex="-1"
+        aria-hidden="true"
+      ></select>
     </main>
+
     <script>
       const DRAFT_KEY = "linger.quick-note.draft:v1";
       const MAXIMUM_NOTE_LENGTH = 20_000;
       const MAXIMUM_PROMPT_LENGTH = 50_000;
       const COUNTER_SHOW_THRESHOLD = 16_000;
-      const COMPACT_HEIGHT = 296;
-      const PREVIEW_HEIGHT = 536;
+      const MIN_HEIGHT = 128;
+      const MAX_HEIGHT = 560;
+      const PREVIEW_HEIGHT = 540;
       const FALLBACK_EFFORTS = ["none", "minimal", "low", "medium", "high"];
+      const SVG_NS = "http://www.w3.org/2000/svg";
 
       const mainEl = document.querySelector("main");
+      const panelEl = document.getElementById("panel");
+      const leadingSlot = document.getElementById("leading-slot");
       const note = document.getElementById("note");
+      const metaStrip = document.getElementById("meta-strip");
       const modeLabel = document.getElementById("mode-label");
       const status = document.getElementById("status");
       const hint = document.getElementById("shortcut-hint");
       const save = document.getElementById("save");
+      const saveLabel = document.getElementById("save-label");
+      const saveKbd = document.getElementById("save-kbd");
       const cancel = document.getElementById("cancel");
       const clearBtn = document.getElementById("clear");
       const draftPill = document.getElementById("draft-pill");
@@ -697,11 +1470,10 @@
       const tabAsk = document.getElementById("tab-ask");
       const tabDispatch = document.getElementById("tab-dispatch");
       const tabNote = document.getElementById("tab-note");
-      const effortWrap = document.getElementById("effort-wrap");
+      const effortTrigger = document.getElementById("effort-trigger");
       const effortSelect = document.getElementById("effort-select");
       const modelBadge = document.getElementById("model-badge");
-      const recentStrip = document.getElementById("recent-strip");
-      const recentList = document.getElementById("recent-list");
+      const commandList = document.getElementById("command-list");
       const previewPane = document.getElementById("preview-pane");
       const previewDot = document.getElementById("preview-dot");
       const previewStatusText = document.getElementById("preview-status-text");
@@ -710,6 +1482,9 @@
       const btnCopyReply = document.getElementById("btn-copy-reply");
       const btnOpenSideChat = document.getElementById("btn-open-side-chat");
       const composerWrap = document.getElementById("composer-wrap");
+      const btnActions = document.getElementById("btn-actions");
+      const actionsModKbd = document.getElementById("actions-mod-kbd");
+      const actionsPopover = document.getElementById("actions-popover");
 
       let mode = "note";
       let busy = false;
@@ -719,9 +1494,149 @@
       let askSnapshot = null;
       let dispatchedRoomId = null;
 
+      let listItems = [];
+      let selectedListIndex = 0;
+      let actionsOpen = false;
+      let actionItems = [];
+      let selectedActionIndex = 0;
+      let lastResizedHeight = 0;
+      let resizeRaf = 0;
+
       const isMac = () =>
         window.lingerQuickNote?.platform === "darwin" ||
-        /Mac/i.test(navigator.platform || navigator.userAgent);
+        (!window.lingerQuickNote?.platform &&
+          /Mac/i.test(navigator.platform || navigator.userAgent));
+
+      // Configure platform surface mode & shadow inset once on startup
+      (() => {
+        const api = window.lingerQuickNote;
+        const surface =
+          api?.surface ||
+          (api?.platform === "darwin"
+            ? "vibrant"
+            : api?.platform === "win32"
+              ? "translucent"
+              : "solid");
+        const inset =
+          typeof api?.shadowInset === "number"
+            ? api.shadowInset
+            : api?.platform === "win32"
+              ? 16
+              : 0;
+        document.documentElement.dataset.surface = surface;
+        document.documentElement.style.setProperty(
+          "--panel-inset",
+          `${inset}px`,
+        );
+      })();
+
+      // Crisp inline SVG icon builder (optical stroke matching Hugeicons 24x24 grid)
+      const ICON_PATHS = {
+        search: [
+          ["circle", { cx: "11", cy: "11", r: "6.5" }],
+          ["path", { d: "M16 16L20 20" }],
+        ],
+        dispatch: [
+          ["path", { d: "M5 12H19" }],
+          ["path", { d: "M13 6L19 12L13 18" }],
+        ],
+        note: [
+          ["path", { d: "M12 20H20" }],
+          [
+            "path",
+            {
+              d: "M16.5 4.5C17.3 3.7 18.7 3.7 19.5 4.5C20.3 5.3 20.3 6.7 19.5 7.5L8.5 18.5L4.5 19.5L5.5 15.5L16.5 4.5Z",
+            },
+          ],
+        ],
+        chat: [
+          [
+            "path",
+            {
+              d: "M5 6.5C5 5.4 5.9 4.5 7 4.5H17C18.1 4.5 19 5.4 19 6.5V14C19 15.1 18.1 16 17 16H10.5L6.5 19.2V16H7C5.9 16 5 15.1 5 14V6.5Z",
+            },
+          ],
+        ],
+        back: [["path", { d: "M15 6L9 12L15 18" }]],
+        sliders: [
+          ["path", { d: "M4 8H10" }],
+          ["path", { d: "M14 8H20" }],
+          ["circle", { cx: "12", cy: "8", r: "2" }],
+          ["path", { d: "M4 16H14" }],
+          ["path", { d: "M18 16H20" }],
+          ["circle", { cx: "16", cy: "16", r: "2" }],
+        ],
+        check: [["path", { d: "M5.5 12.5L10 17L18.5 7.5" }]],
+        external: [
+          ["path", { d: "M14 5H19V10" }],
+          ["path", { d: "M19 5L11 13" }],
+          [
+            "path",
+            {
+              d: "M18 14V17.5C18 18.3 17.3 19 16.5 19H6.5C5.7 19 5 18.3 5 17.5V7.5C5 6.7 5.7 6 6.5 6H10",
+            },
+          ],
+        ],
+        copy: [
+          ["rect", { x: "9", y: "9", width: "10", height: "10", rx: "2" }],
+          [
+            "path",
+            {
+              d: "M15 9V6.5C15 5.7 14.3 5 13.5 5H6.5C5.7 5 5 5.7 5 6.5V13.5C5 14.3 5.7 15 6.5 15H9",
+            },
+          ],
+        ],
+        plus: [
+          ["path", { d: "M12 5V19" }],
+          ["path", { d: "M5 12H19" }],
+        ],
+        trash: [
+          ["path", { d: "M5 7H19" }],
+          [
+            "path",
+            { d: "M9 7V5.5C9 4.9 9.4 4.5 10 4.5H14C14.6 4.5 15 4.9 15 5.5V7" },
+          ],
+          [
+            "path",
+            {
+              d: "M7 7L7.8 18.2C7.9 19 8.5 19.5 9.3 19.5H14.7C15.5 19.5 16.1 19 16.2 18.2L17 7",
+            },
+          ],
+        ],
+      };
+
+      const createIcon = (name, size = 16) => {
+        const svg = document.createElementNS(SVG_NS, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("width", String(size));
+        svg.setAttribute("height", String(size));
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", size >= 18 ? "1.65" : "1.8");
+        svg.setAttribute("stroke-linecap", "round");
+        svg.setAttribute("stroke-linejoin", "round");
+        svg.setAttribute("aria-hidden", "true");
+        for (const [tag, attrs] of ICON_PATHS[name] || ICON_PATHS.search) {
+          const el = document.createElementNS(SVG_NS, tag);
+          for (const [k, v] of Object.entries(attrs)) {
+            el.setAttribute(k, v);
+          }
+          svg.appendChild(el);
+        }
+        return svg;
+      };
+
+      const createKbd = (keys) => {
+        const wrap = document.createElement("span");
+        wrap.className = "kbd-group";
+        for (const key of keys) {
+          const kbd = document.createElement("kbd");
+          kbd.className = "kbd";
+          kbd.textContent = key;
+          wrap.appendChild(kbd);
+        }
+        return wrap;
+      };
 
       const effortDisplayLabel = (token) => {
         switch (token) {
@@ -746,14 +1661,148 @@
         }
       };
 
+      const allowedEffortList = () => {
+        const allowed =
+          panelContext &&
+          Array.isArray(panelContext.allowedReasoningEfforts) &&
+          panelContext.allowedReasoningEfforts.length > 0
+            ? panelContext.allowedReasoningEfforts
+            : FALLBACK_EFFORTS;
+        const selected = panelContext?.askReasoningEffort || "low";
+        const values = ["default"];
+        for (const item of allowed) {
+          if (!values.includes(item)) values.push(item);
+        }
+        if (selected && !values.includes(selected)) {
+          values.push(selected);
+        }
+        return values;
+      };
+
       const maxInputLength = () =>
         mode === "note" ? MAXIMUM_NOTE_LENGTH : MAXIMUM_PROMPT_LENGTH;
 
+      const formatRelativeTime = (iso) => {
+        if (!iso) return "";
+        const ts = Date.parse(iso);
+        if (!Number.isFinite(ts)) return "";
+        const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+        if (diffSec < 60) return "now";
+        const diffMin = Math.floor(diffSec / 60);
+        if (diffMin < 60) return `${diffMin}m`;
+        const diffHr = Math.floor(diffMin / 60);
+        if (diffHr < 24) return `${diffHr}h`;
+        const diffDay = Math.floor(diffHr / 24);
+        return `${diffDay}d`;
+      };
+
+      const triggerEnterMotion = () => {
+        panelEl.classList.remove("panel-enter");
+        void panelEl.offsetWidth;
+        panelEl.classList.add("panel-enter");
+      };
+
+      const syncTextareaHeight = () => {
+        note.style.height = "auto";
+        const baseMin = mode === "note" ? 116 : mode === "dispatch" ? 72 : 28;
+        const maxH =
+          mode === "note"
+            ? 248
+            : mode === "dispatch"
+              ? 168
+              : askSnapshot
+                ? 84
+                : 112;
+        const next = Math.min(
+          maxH,
+          Math.max(baseMin, note.scrollHeight || baseMin),
+        );
+        note.style.height = `${next}px`;
+      };
+
+      const computeDesiredHeight = () => {
+        if (mode === "ask" && askSnapshot) {
+          return PREVIEW_HEIGHT;
+        }
+        const inputHeight = Math.max(28, note.scrollHeight || 28);
+        const headerHeight =
+          24 +
+          Math.min(
+            mode === "note" ? 248 : mode === "dispatch" ? 168 : 112,
+            inputHeight,
+          ) +
+          1;
+        const footerHeight = 40;
+        if (mode === "ask") {
+          const sectionCount =
+            commandList.querySelectorAll(".list-section").length;
+          const rowCount = listItems.length;
+          const listHeight = 16 + sectionCount * 28 + rowCount * 38;
+          const minForActions = actionsOpen ? 444 : 240;
+          return Math.min(
+            MAX_HEIGHT,
+            Math.max(
+              minForActions,
+              headerHeight + listHeight + footerHeight + 4,
+            ),
+          );
+        }
+        const metaHeight = 36;
+        const minForActions = actionsOpen ? 444 : mode === "note" ? 236 : 196;
+        return Math.min(
+          MAX_HEIGHT,
+          Math.max(minForActions, headerHeight + metaHeight + footerHeight + 6),
+        );
+      };
+
+      const scheduleResize = () => {
+        if (!window.lingerQuickNote?.resize) return;
+        const apply = () => {
+          resizeRaf = 0;
+          const target = Math.min(
+            MAX_HEIGHT,
+            Math.max(MIN_HEIGHT, Math.round(computeDesiredHeight())),
+          );
+          if (Math.abs(target - lastResizedHeight) >= 2) {
+            lastResizedHeight = target;
+            window.lingerQuickNote?.resize?.(target);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          if (resizeRaf) cancelAnimationFrame(resizeRaf);
+          resizeRaf = requestAnimationFrame(apply);
+        } else {
+          apply();
+        }
+      };
+
+      const updateLeadingIcon = () => {
+        leadingSlot.textContent = "";
+        if (mode === "ask" && askSnapshot) {
+          const backBtn = document.createElement("button");
+          backBtn.type = "button";
+          backBtn.className = "leading-back";
+          backBtn.title = t("backToList");
+          backBtn.setAttribute("aria-label", t("backToList"));
+          backBtn.appendChild(createIcon("back", 18));
+          backBtn.addEventListener("click", () => resetAskPreview());
+          leadingSlot.appendChild(backBtn);
+          leadingSlot.removeAttribute("aria-hidden");
+          return;
+        }
+        leadingSlot.setAttribute("aria-hidden", "true");
+        const iconName =
+          mode === "ask" ? "search" : mode === "dispatch" ? "dispatch" : "note";
+        leadingSlot.appendChild(createIcon(iconName, 18));
+      };
+
       const updateShortcutHint = () => {
+        actionsModKbd.textContent = isMac() ? "⌘" : "Ctrl";
         if (mode === "note") {
           hint.textContent = t(
             isMac() ? "shortcutHintMac" : "shortcutHintOther",
           );
+          saveKbd.textContent = isMac() ? "⌘↵" : "Ctrl↵";
           return;
         }
         if (mode === "ask") {
@@ -761,12 +1810,17 @@
             hint.textContent = t(
               isMac() ? "askPreviewHintMac" : "askPreviewHintOther",
             );
+            saveKbd.textContent = "↵";
           } else {
-            hint.textContent = t(isMac() ? "askHintMac" : "askHintOther");
+            hint.textContent = panelContext?.model
+              ? `${panelContext.anotherMeName || "Another Me"} · ${panelContext.model}`
+              : t(isMac() ? "askHintMac" : "askHintOther");
+            saveKbd.textContent = "↵";
           }
           return;
         }
         hint.textContent = t(isMac() ? "dispatchHintMac" : "dispatchHintOther");
+        saveKbd.textContent = isMac() ? "⌘↵" : "Ctrl↵";
       };
 
       const readDraft = () => {
@@ -821,21 +1875,57 @@
         btnNewAsk.disabled = value;
       };
 
+      const applyEffortChange = async (nextEffort) => {
+        if (!nextEffort) return;
+        effortSelect.value = nextEffort;
+        if (panelContext) {
+          panelContext = {
+            ...panelContext,
+            askReasoningEffort: nextEffort,
+          };
+        }
+        updateEffortTrigger();
+        renderCommandList();
+        if (actionsOpen) renderActionsMenu();
+        if (!window.lingerQuickNote?.setAskEffort) return;
+        try {
+          const updated = await window.lingerQuickNote.setAskEffort(nextEffort);
+          if (panelContext) {
+            panelContext = {
+              ...panelContext,
+              askReasoningEffort: updated.askReasoningEffort,
+            };
+          }
+          effortSelect.value = updated.askReasoningEffort;
+          updateEffortTrigger();
+          renderCommandList();
+          if (actionsOpen) renderActionsMenu();
+        } catch {
+          // Keep UI functional even if persistence fails.
+        }
+      };
+
+      const cycleEffort = () => {
+        const values = allowedEffortList();
+        const current =
+          effortSelect.value || panelContext?.askReasoningEffort || "low";
+        const idx = values.indexOf(current);
+        const next = values[(idx + 1) % values.length];
+        void applyEffortChange(next);
+      };
+
+      const updateEffortTrigger = () => {
+        const showEffort = mode === "ask" && !askSnapshot;
+        effortTrigger.hidden = !showEffort;
+        if (!showEffort) return;
+        const current =
+          effortSelect.value || panelContext?.askReasoningEffort || "low";
+        effortTrigger.textContent = `${t("effortLabel")}: ${effortDisplayLabel(current)}`;
+      };
+
       const renderEffortOptions = () => {
-        const allowed =
-          panelContext &&
-          Array.isArray(panelContext.allowedReasoningEfforts) &&
-          panelContext.allowedReasoningEfforts.length > 0
-            ? panelContext.allowedReasoningEfforts
-            : FALLBACK_EFFORTS;
+        const values = allowedEffortList();
         const selected = panelContext?.askReasoningEffort || "low";
-        const values = ["default"];
-        for (const item of allowed) {
-          if (!values.includes(item)) values.push(item);
-        }
-        if (selected && !values.includes(selected)) {
-          values.push(selected);
-        }
         effortSelect.textContent = "";
         for (const value of values) {
           const opt = document.createElement("option");
@@ -844,24 +1934,473 @@
           effortSelect.appendChild(opt);
         }
         effortSelect.value = selected;
+        updateEffortTrigger();
       };
 
-      const renderRecentQuickAsks = () => {
-        const items = panelContext?.recentQuickAsks ?? [];
-        const shouldShow = mode === "ask" && !askSnapshot && items.length > 0;
-        recentStrip.hidden = !shouldShow;
-        recentList.textContent = "";
-        if (!shouldShow) return;
-        for (const item of items) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "recent-chip";
-          btn.textContent = item.title;
-          btn.title = item.preview || item.title;
-          btn.addEventListener("click", () => {
-            void openRecentQuickAsk(item.id);
+      const buildAskCommandListModel = () => {
+        const query = note.value.trim();
+        const lowerQuery = query.toLowerCase();
+        const recent = panelContext?.recentQuickAsks ?? [];
+        const currentEffort =
+          effortSelect.value || panelContext?.askReasoningEffort || "low";
+        const effortMeta = `${t("effortLabel")}: ${effortDisplayLabel(currentEffort)}`;
+        const askMeta = panelContext?.model
+          ? `${panelContext.model} · ${effortMeta}`
+          : t("askSubtitle");
+        const mod = isMac() ? "⌘" : "Ctrl";
+        const sections = [];
+
+        if (query.length > 0) {
+          sections.push({
+            heading: null,
+            items: [
+              {
+                id: "cmd-ask",
+                icon: "search",
+                title: t("actionAskNow"),
+                subtitle: askMeta,
+                keys: ["↵"],
+                alwaysShowKeys: true,
+                run: () => void submit(false),
+              },
+              {
+                id: "cmd-dispatch",
+                icon: "dispatch",
+                title: t("actionDispatchNow"),
+                subtitle: t("dispatchSubtitle"),
+                keys: [mod, "↵"],
+                alwaysShowKeys: true,
+                run: () => void submit(true),
+              },
+              {
+                id: "cmd-save-note",
+                icon: "note",
+                title: t("actionSaveNoteNow"),
+                subtitle: t("noteSubtitle"),
+                tag: t("modeNote"),
+                run: () => {
+                  const captured = note.value.trim();
+                  mode = "note";
+                  note.value = captured;
+                  applyModeUi();
+                  void submitNote(captured);
+                },
+              },
+            ],
           });
-          recentList.appendChild(btn);
+
+          const matchingRecent = recent.filter(
+            (item) =>
+              item.title.toLowerCase().includes(lowerQuery) ||
+              (item.preview && item.preview.toLowerCase().includes(lowerQuery)),
+          );
+          if (matchingRecent.length > 0) {
+            sections.push({
+              heading: t("recentHeading"),
+              items: matchingRecent.map((item) => ({
+                id: `recent-${item.id}`,
+                icon: "chat",
+                running: item.runState === "running",
+                title: item.title,
+                meta:
+                  item.runState === "running"
+                    ? t("recentRunning")
+                    : formatRelativeTime(item.updatedAt),
+                keys: ["↵"],
+                run: () => void openRecentQuickAsk(item.id),
+              })),
+            });
+          }
+          return sections;
+        }
+
+        if (recent.length > 0) {
+          sections.push({
+            heading: t("recentHeading"),
+            items: recent.map((item) => ({
+              id: `recent-${item.id}`,
+              icon: "chat",
+              running: item.runState === "running",
+              title: item.title,
+              meta:
+                item.runState === "running"
+                  ? t("recentRunning")
+                  : formatRelativeTime(item.updatedAt),
+              keys: ["↵"],
+              run: () => void openRecentQuickAsk(item.id),
+            })),
+          });
+        }
+
+        sections.push({
+          heading: t("commandsHeading"),
+          items: [
+            {
+              id: "cmd-switch-dispatch",
+              icon: "dispatch",
+              title: t("actionSwitchDispatch"),
+              subtitle: t("dispatchSubtitle"),
+              keys: [mod, "2"],
+              alwaysShowKeys: true,
+              run: () => switchMode("dispatch"),
+            },
+            {
+              id: "cmd-switch-note",
+              icon: "note",
+              title: t("actionSwitchNote"),
+              subtitle: t("noteSubtitle"),
+              keys: [mod, "3"],
+              alwaysShowKeys: true,
+              run: () => switchMode("note"),
+            },
+            {
+              id: "cmd-cycle-effort",
+              icon: "sliders",
+              title: t("effortHeading"),
+              tag: effortDisplayLabel(currentEffort),
+              run: () => cycleEffort(),
+            },
+          ],
+        });
+        return sections;
+      };
+
+      const syncSelectedRowHighlight = () => {
+        const rows = commandList.querySelectorAll('[data-role="list-item"]');
+        rows.forEach((row, idx) => {
+          const isSelected = idx === selectedListIndex;
+          row.dataset.selected = isSelected ? "true" : "false";
+          row.setAttribute("aria-selected", isSelected ? "true" : "false");
+          if (isSelected) {
+            row.scrollIntoView?.({ block: "nearest" });
+          }
+        });
+      };
+
+      const renderCommandList = () => {
+        const showList = mode === "ask" && !askSnapshot;
+        commandList.hidden = !showList;
+        if (!showList) {
+          listItems = [];
+          return;
+        }
+        const sections = buildAskCommandListModel();
+        commandList.textContent = "";
+        listItems = [];
+
+        for (const section of sections) {
+          if (section.heading) {
+            const heading = document.createElement("div");
+            heading.className = "list-section";
+            heading.textContent = section.heading;
+            commandList.appendChild(heading);
+          }
+          for (const item of section.items) {
+            const idx = listItems.length;
+            listItems.push(item);
+
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "list-row";
+            row.dataset.role = "list-item";
+            row.setAttribute("role", "option");
+
+            const iconBox = document.createElement("span");
+            iconBox.className = "row-icon";
+            if (item.running) {
+              const dot = document.createElement("span");
+              dot.className = "status-dot";
+              dot.dataset.running = "true";
+              iconBox.appendChild(dot);
+            } else {
+              iconBox.appendChild(createIcon(item.icon, 16));
+            }
+            row.appendChild(iconBox);
+
+            const mainCol = document.createElement("span");
+            mainCol.className = "row-main";
+            const titleEl = document.createElement("span");
+            titleEl.className = "row-title";
+            titleEl.textContent = item.title;
+            mainCol.appendChild(titleEl);
+            if (item.subtitle) {
+              const subEl = document.createElement("span");
+              subEl.className = "row-subtitle";
+              subEl.textContent = item.subtitle;
+              mainCol.appendChild(subEl);
+            }
+            row.appendChild(mainCol);
+
+            const acc = document.createElement("span");
+            acc.className = "row-accessory";
+            if (item.meta) {
+              const metaEl = document.createElement("span");
+              metaEl.textContent = item.meta;
+              acc.appendChild(metaEl);
+            }
+            if (item.tag) {
+              const tagEl = document.createElement("span");
+              tagEl.className = "row-tag";
+              tagEl.textContent = item.tag;
+              acc.appendChild(tagEl);
+            }
+            if (item.keys) {
+              const kbdWrap = createKbd(item.keys);
+              if (!item.alwaysShowKeys) {
+                kbdWrap.classList.add("row-enter-hint");
+              }
+              acc.appendChild(kbdWrap);
+            }
+            row.appendChild(acc);
+
+            row.addEventListener("mouseenter", () => {
+              if (selectedListIndex !== idx) {
+                selectedListIndex = idx;
+                syncSelectedRowHighlight();
+              }
+            });
+            row.addEventListener("click", () => {
+              selectedListIndex = idx;
+              item.run();
+            });
+            commandList.appendChild(row);
+          }
+        }
+
+        if (selectedListIndex >= listItems.length) {
+          selectedListIndex = Math.max(0, listItems.length - 1);
+        }
+        syncSelectedRowHighlight();
+        scheduleResize();
+      };
+
+      const buildActionsMenuModel = () => {
+        const mod = isMac() ? "⌘" : "Ctrl";
+        const sections = [];
+        const primaryActions = [];
+
+        if (mode === "ask") {
+          if (askSnapshot) {
+            primaryActions.push({
+              icon: "external",
+              label: t("openInSideChat"),
+              keys: [mod, "O"],
+              run: () => void promoteCurrentAsk(),
+            });
+            if (latestAgentReplyText()) {
+              primaryActions.push({
+                icon: "copy",
+                label: t("copyReply"),
+                keys: [mod, "⇧", "C"],
+                run: () => void copyLatestReply(),
+              });
+            }
+            primaryActions.push({
+              icon: "plus",
+              label: t("newAsk"),
+              keys: [mod, "N"],
+              run: () => resetAskPreview(),
+            });
+          } else {
+            primaryActions.push({
+              icon: "search",
+              label: t("actionAskNow"),
+              keys: ["↵"],
+              run: () => void submit(false),
+            });
+            primaryActions.push({
+              icon: "dispatch",
+              label: t("actionDispatchNow"),
+              keys: [mod, "↵"],
+              run: () => void submit(true),
+            });
+          }
+          primaryActions.push({
+            icon: "dispatch",
+            label: t("actionSwitchDispatch"),
+            keys: [mod, "2"],
+            run: () => switchMode("dispatch"),
+          });
+          primaryActions.push({
+            icon: "note",
+            label: t("actionSwitchNote"),
+            keys: [mod, "3"],
+            run: () => switchMode("note"),
+          });
+        } else if (mode === "dispatch") {
+          primaryActions.push({
+            icon: "dispatch",
+            label: t("dispatchSubmit"),
+            keys: [mod, "↵"],
+            run: () => void submit(false),
+          });
+          if (dispatchedRoomId) {
+            primaryActions.push({
+              icon: "external",
+              label: t("openInSideChat"),
+              keys: [mod, "O"],
+              run: () => window.lingerQuickNote?.openRoom?.(dispatchedRoomId),
+            });
+          }
+          primaryActions.push({
+            icon: "search",
+            label: t("actionSwitchAsk"),
+            keys: [mod, "1"],
+            run: () => switchMode("ask"),
+          });
+          primaryActions.push({
+            icon: "note",
+            label: t("actionSwitchNote"),
+            keys: [mod, "3"],
+            run: () => switchMode("note"),
+          });
+        } else {
+          primaryActions.push({
+            icon: "note",
+            label: t("actionSaveNoteNow"),
+            keys: [mod, "↵"],
+            run: () => void submit(false),
+          });
+          if (note.value.length > 0) {
+            primaryActions.push({
+              icon: "trash",
+              label: t("clearDraft"),
+              run: () => clearNoteDraft(),
+            });
+          }
+          primaryActions.push({
+            icon: "search",
+            label: t("actionSwitchAsk"),
+            keys: [mod, "1"],
+            run: () => switchMode("ask"),
+          });
+          primaryActions.push({
+            icon: "dispatch",
+            label: t("actionSwitchDispatch"),
+            keys: [mod, "2"],
+            run: () => switchMode("dispatch"),
+          });
+        }
+
+        sections.push({ heading: t("actionsHeading"), items: primaryActions });
+
+        if (mode === "ask") {
+          const current =
+            effortSelect.value || panelContext?.askReasoningEffort || "low";
+          sections.push({
+            heading: t("effortHeading"),
+            items: allowedEffortList().map((val) => ({
+              icon: val === current ? "check" : null,
+              active: val === current,
+              label: effortDisplayLabel(val),
+              run: () => void applyEffortChange(val),
+            })),
+          });
+        }
+
+        return sections;
+      };
+
+      const syncActionHighlight = () => {
+        const rows = actionsPopover.querySelectorAll(
+          '[data-role="action-item"]',
+        );
+        rows.forEach((row, idx) => {
+          const selected = idx === selectedActionIndex;
+          row.dataset.selected = selected ? "true" : "false";
+          if (selected) row.scrollIntoView?.({ block: "nearest" });
+        });
+      };
+
+      const renderActionsMenu = () => {
+        const sections = buildActionsMenuModel();
+        actionsPopover.textContent = "";
+        actionItems = [];
+
+        sections.forEach((section, sIdx) => {
+          if (sIdx > 0) {
+            const sep = document.createElement("div");
+            sep.className = "popover-sep";
+            actionsPopover.appendChild(sep);
+          }
+          if (section.heading) {
+            const title = document.createElement("div");
+            title.className = "popover-section";
+            title.textContent = section.heading;
+            actionsPopover.appendChild(title);
+          }
+          for (const item of section.items) {
+            const idx = actionItems.length;
+            actionItems.push(item);
+
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "popover-item";
+            btn.dataset.role = "action-item";
+            btn.setAttribute("role", "menuitem");
+            if (item.active) btn.dataset.active = "true";
+
+            const left = document.createElement("span");
+            left.className = "popover-item-left";
+            const iconWrap = document.createElement("span");
+            iconWrap.className = "popover-icon";
+            if (item.icon) {
+              iconWrap.appendChild(createIcon(item.icon, 15));
+            }
+            left.appendChild(iconWrap);
+            const label = document.createElement("span");
+            label.className = "popover-item-label";
+            label.textContent = item.label;
+            left.appendChild(label);
+            btn.appendChild(left);
+
+            if (item.keys) {
+              btn.appendChild(createKbd(item.keys));
+            }
+
+            btn.addEventListener("mouseenter", () => {
+              selectedActionIndex = idx;
+              syncActionHighlight();
+            });
+            btn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              closeActionsMenu();
+              item.run();
+            });
+            actionsPopover.appendChild(btn);
+          }
+        });
+
+        selectedActionIndex = Math.min(
+          selectedActionIndex,
+          Math.max(0, actionItems.length - 1),
+        );
+        syncActionHighlight();
+      };
+
+      const openActionsMenu = () => {
+        actionsOpen = true;
+        selectedActionIndex = 0;
+        btnActions.setAttribute("aria-expanded", "true");
+        actionsPopover.hidden = false;
+        renderActionsMenu();
+        scheduleResize();
+      };
+
+      const closeActionsMenu = () => {
+        if (!actionsOpen) return;
+        actionsOpen = false;
+        btnActions.setAttribute("aria-expanded", "false");
+        actionsPopover.hidden = true;
+        scheduleResize();
+      };
+
+      const toggleActionsMenu = () => {
+        if (actionsOpen) {
+          closeActionsMenu();
+          note.focus();
+        } else {
+          openActionsMenu();
         }
       };
 
@@ -885,9 +2424,10 @@
             strong.textContent = token.slice(2, -2);
             parent.appendChild(strong);
           } else if (token.startsWith("*") && token.endsWith("*")) {
-            const em = document.createElement("em");
-            em.textContent = token.slice(1, -1);
-            parent.appendChild(em);
+            const span = document.createElement("span");
+            span.style.fontWeight = "500";
+            span.textContent = token.slice(1, -1);
+            parent.appendChild(span);
           } else {
             parent.appendChild(document.createTextNode(token));
           }
@@ -983,17 +2523,39 @@
         return "";
       };
 
+      const copyLatestReply = async () => {
+        const reply = latestAgentReplyText();
+        if (!reply) return;
+        try {
+          await navigator.clipboard?.writeText(reply);
+          show(t("copiedReply"), "ok");
+        } catch {
+          // Ignore clipboard write restrictions.
+        }
+      };
+
+      const resetAskPreview = () => {
+        window.lingerQuickNote?.askStopPolling?.();
+        askSnapshot = null;
+        selectedListIndex = 0;
+        show("", "muted");
+        applyModeUi();
+        void refreshContext();
+        note.focus();
+      };
+
       const renderAskPreview = () => {
         const showPreview = mode === "ask" && Boolean(askSnapshot);
         previewPane.hidden = !showPreview;
         composerWrap.classList.toggle("compact", showPreview);
+        updateLeadingIcon();
         if (!showPreview) {
-          window.lingerQuickNote?.resize?.(COMPACT_HEIGHT);
+          renderCommandList();
           updateShortcutHint();
-          renderRecentQuickAsks();
+          scheduleResize();
           return;
         }
-        window.lingerQuickNote?.resize?.(PREVIEW_HEIGHT);
+        commandList.hidden = true;
         const snap = askSnapshot;
         const isRunning =
           snap.runStatus === "queued" ||
@@ -1042,11 +2604,13 @@
           previewMessages.appendChild(item);
         }
         previewMessages.scrollTop = previewMessages.scrollHeight;
+        updateEffortTrigger();
         updateShortcutHint();
-        renderRecentQuickAsks();
+        scheduleResize();
       };
 
       const applyModeUi = () => {
+        panelEl.dataset.mode = mode;
         tabAsk.setAttribute("aria-selected", mode === "ask" ? "true" : "false");
         tabDispatch.setAttribute(
           "aria-selected",
@@ -1057,15 +2621,13 @@
           mode === "note" ? "true" : "false",
         );
 
-        effortWrap.hidden = mode !== "ask";
+        metaStrip.hidden = mode === "ask";
+
         if (mode === "dispatch") {
           modelBadge.hidden = false;
           modelBadge.textContent = panelContext?.model
             ? t("primaryConfigBadge", { model: panelContext.model })
             : t("primaryConfigDefault");
-        } else if (mode === "ask" && panelContext?.model) {
-          modelBadge.hidden = false;
-          modelBadge.textContent = panelContext.model;
         } else {
           modelBadge.hidden = true;
         }
@@ -1075,7 +2637,7 @@
           document.title = t("pageTitle");
           modeLabel.textContent = t("label");
           note.placeholder = t("placeholder");
-          save.textContent = t("save");
+          saveLabel.textContent = t("save");
           cancel.textContent = t("cancel");
         } else if (mode === "ask") {
           document.title = t("panelTitleAsk");
@@ -1083,22 +2645,25 @@
           note.placeholder = askSnapshot
             ? t("askFollowUpPlaceholder")
             : t("askPlaceholder");
-          save.textContent = t("askSubmit");
+          saveLabel.textContent = t("askSubmit");
           cancel.textContent = t("close");
           draftPill.hidden = true;
         } else {
           document.title = t("panelTitleDispatch");
           modeLabel.textContent = t("dispatchLabel");
           note.placeholder = t("dispatchPlaceholder");
-          save.textContent = t("dispatchSubmit");
+          saveLabel.textContent = t("dispatchSubmit");
           cancel.textContent = t("close");
           draftPill.hidden = true;
         }
 
         renderEffortOptions();
+        syncTextareaHeight();
         renderAskPreview();
         updateCounter();
         updateShortcutHint();
+        if (actionsOpen) renderActionsMenu();
+        scheduleResize();
       };
 
       const refreshContext = async () => {
@@ -1118,6 +2683,7 @@
 
       const switchMode = (nextMode) => {
         if (busy) return;
+        closeActionsMenu();
         if (mode === "note" && nextMode !== "note") {
           writeDraft(note.value);
           note.value = "";
@@ -1126,6 +2692,7 @@
           window.lingerQuickNote?.askStopPolling?.();
         }
         mode = nextMode;
+        selectedListIndex = 0;
         dispatchedRoomId = null;
         show("", "muted");
         if (mode === "note") {
@@ -1144,8 +2711,10 @@
         note.value = "";
         writeDraft("");
         draftPill.hidden = true;
+        syncTextareaHeight();
         updateCounter();
         show("", "muted");
+        scheduleResize();
         note.focus();
       };
 
@@ -1156,6 +2725,7 @@
       };
 
       const closeWindow = () => {
+        closeActionsMenu();
         if (mode === "note") {
           writeDraft(note.value);
         }
@@ -1165,6 +2735,7 @@
 
       const openRecentQuickAsk = async (sideChatId) => {
         if (busy || !window.lingerQuickNote?.askOpenRecent) return;
+        closeActionsMenu();
         setBusy(true);
         show(t("asking"), "muted");
         try {
@@ -1186,6 +2757,7 @@
 
       const promoteCurrentAsk = async () => {
         if (busy || !askSnapshot || !window.lingerQuickNote?.askPromote) return;
+        closeActionsMenu();
         setBusy(true);
         show(t("openingInApp"), "muted");
         try {
@@ -1214,8 +2786,10 @@
             writeDraft("");
             draftPill.hidden = true;
             savedRecently = true;
+            syncTextareaHeight();
             updateCounter();
             show(t("saved"), "ok");
+            scheduleResize();
             return;
           }
           show(result.message, "error");
@@ -1285,6 +2859,7 @@
 
       const submit = async (forceDispatch = false) => {
         if (busy) return;
+        closeActionsMenu();
         const text = note.value.trim();
         if (!text) {
           show(t("empty"), "error");
@@ -1315,57 +2890,44 @@
       tabDispatch.addEventListener("click", () => switchMode("dispatch"));
       tabNote.addEventListener("click", () => switchMode("note"));
 
-      effortSelect.addEventListener("change", async () => {
-        const nextEffort = effortSelect.value;
-        if (!nextEffort || !window.lingerQuickNote?.setAskEffort) return;
-        try {
-          const updated = await window.lingerQuickNote.setAskEffort(nextEffort);
-          if (panelContext) {
-            panelContext = {
-              ...panelContext,
-              askReasoningEffort: updated.askReasoningEffort,
-            };
-          }
-        } catch {
-          // Keep UI functional even if persistence fails.
-        }
+      effortTrigger.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleActionsMenu();
       });
 
-      btnNewAsk.addEventListener("click", () => {
-        window.lingerQuickNote?.askStopPolling?.();
-        askSnapshot = null;
-        show("", "muted");
-        applyModeUi();
-        void refreshContext();
-        note.focus();
+      effortSelect.addEventListener("change", () => {
+        void applyEffortChange(effortSelect.value);
       });
 
-      btnCopyReply.addEventListener("click", async () => {
-        const reply = latestAgentReplyText();
-        if (!reply) return;
-        try {
-          await navigator.clipboard?.writeText(reply);
-          show(t("copiedReply"), "ok");
-        } catch {
-          // Ignore clipboard write restrictions.
-        }
+      btnActions.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleActionsMenu();
       });
 
-      btnOpenSideChat.addEventListener("click", () => {
-        void promoteCurrentAsk();
-      });
+      btnNewAsk.addEventListener("click", () => resetAskPreview());
+      btnCopyReply.addEventListener("click", () => void copyLatestReply());
+      btnOpenSideChat.addEventListener("click", () => void promoteCurrentAsk());
 
       openDispatchedBtn.addEventListener("click", () => {
         if (!dispatchedRoomId) return;
         window.lingerQuickNote?.openRoom?.(dispatchedRoomId);
       });
 
-      save.addEventListener("click", () => {
-        void submit(false);
-      });
+      save.addEventListener("click", () => void submit(false));
       cancel.addEventListener("click", closeWindow);
       clearBtn.addEventListener("click", clearNoteDraft);
       clearDraftBtn.addEventListener("click", clearNoteDraft);
+
+      document.addEventListener("click", (ev) => {
+        if (
+          actionsOpen &&
+          !actionsPopover.contains(ev.target) &&
+          !btnActions.contains(ev.target) &&
+          !effortTrigger.contains(ev.target)
+        ) {
+          closeActionsMenu();
+        }
+      });
 
       note.addEventListener("input", () => {
         if (savedRecently) {
@@ -1378,30 +2940,179 @@
         if (mode === "note") {
           writeDraft(note.value);
           if (!note.value) draftPill.hidden = true;
+        } else if (mode === "ask" && !askSnapshot) {
+          selectedListIndex = 0;
+          renderCommandList();
         }
+        syncTextareaHeight();
         updateCounter();
+        scheduleResize();
+      });
+
+      window.addEventListener("blur", () => {
+        if (mode === "note") {
+          writeDraft(note.value);
+        }
+      });
+
+      window.addEventListener("pagehide", () => {
+        if (mode === "note") {
+          writeDraft(note.value);
+        }
       });
 
       mainEl.addEventListener("mouseenter", () => setHoverPaused(true));
       mainEl.addEventListener("mouseleave", () => setHoverPaused(false));
 
+      const isSingleLineOrAtEdge = (direction) => {
+        const value = note.value;
+        if (!value.includes("\n")) return true;
+        const pos = note.selectionStart ?? 0;
+        if (direction === "up") return !value.slice(0, pos).includes("\n");
+        return !value.slice(pos).includes("\n");
+      };
+
       document.addEventListener("keydown", (event) => {
+        if (event.isComposing) return;
+
+        // Escape: close Actions menu first, otherwise dismiss window
         if (event.key === "Escape") {
           event.preventDefault();
-          closeWindow();
+          if (actionsOpen) {
+            closeActionsMenu();
+            note.focus();
+          } else {
+            closeWindow();
+          }
           return;
         }
+
+        const mod = event.metaKey || event.ctrlKey;
+        const lowerKey = event.key.toLowerCase();
+
+        // ⌘K / Ctrl+K toggles Raycast Actions popover
+        if (mod && lowerKey === "k") {
+          event.preventDefault();
+          toggleActionsMenu();
+          return;
+        }
+
+        // Actions popover keyboard navigation
+        if (actionsOpen) {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            if (actionItems.length > 0) {
+              selectedActionIndex =
+                (selectedActionIndex + 1) % actionItems.length;
+              syncActionHighlight();
+            }
+            return;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            if (actionItems.length > 0) {
+              selectedActionIndex =
+                (selectedActionIndex - 1 + actionItems.length) %
+                actionItems.length;
+              syncActionHighlight();
+            }
+            return;
+          }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            const chosen = actionItems[selectedActionIndex];
+            closeActionsMenu();
+            chosen?.run();
+            return;
+          }
+        }
+
+        // Mode jump shortcuts: ⌘1 / ⌘2 / ⌘3
+        if (mod && !event.shiftKey && !event.altKey) {
+          if (event.key === "1") {
+            event.preventDefault();
+            switchMode("ask");
+            return;
+          }
+          if (event.key === "2") {
+            event.preventDefault();
+            switchMode("dispatch");
+            return;
+          }
+          if (event.key === "3") {
+            event.preventDefault();
+            switchMode("note");
+            return;
+          }
+          if (lowerKey === "n" && mode === "ask" && askSnapshot) {
+            event.preventDefault();
+            resetAskPreview();
+            return;
+          }
+          if (lowerKey === "o" && mode === "ask" && askSnapshot) {
+            event.preventDefault();
+            void promoteCurrentAsk();
+            return;
+          }
+          if (lowerKey === "o" && mode === "dispatch" && dispatchedRoomId) {
+            event.preventDefault();
+            window.lingerQuickNote?.openRoom?.(dispatchedRoomId);
+            return;
+          }
+        }
+
+        // ⌘⇧C copies latest reply in Ask preview
         if (
-          event.key.toLowerCase() === "o" &&
-          (event.metaKey || event.ctrlKey) &&
+          mod &&
+          event.shiftKey &&
+          lowerKey === "c" &&
           mode === "ask" &&
-          askSnapshot
+          askSnapshot &&
+          latestAgentReplyText()
         ) {
           event.preventDefault();
-          void promoteCurrentAsk();
+          void copyLatestReply();
           return;
         }
-        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+
+        // Tab on empty input cycles modes cleanly
+        if (
+          event.key === "Tab" &&
+          !mod &&
+          !event.altKey &&
+          document.activeElement === note &&
+          note.value.length === 0 &&
+          !askSnapshot
+        ) {
+          event.preventDefault();
+          const order = ["ask", "dispatch", "note"];
+          const currentIdx = order.indexOf(mode);
+          const step = event.shiftKey ? -1 : 1;
+          switchMode(order[(currentIdx + step + order.length) % order.length]);
+          return;
+        }
+
+        // ↑ / ↓ list navigation in Ask command list
+        if (
+          mode === "ask" &&
+          !askSnapshot &&
+          listItems.length > 0 &&
+          (event.key === "ArrowDown" || event.key === "ArrowUp")
+        ) {
+          const dir = event.key === "ArrowDown" ? "down" : "up";
+          if (isSingleLineOrAtEdge(dir)) {
+            event.preventDefault();
+            selectedListIndex =
+              dir === "down"
+                ? (selectedListIndex + 1) % listItems.length
+                : (selectedListIndex - 1 + listItems.length) % listItems.length;
+            syncSelectedRowHighlight();
+            return;
+          }
+        }
+
+        // ⌘↵ / Ctrl+Enter primary submit (or force-dispatch from Ask)
+        if (event.key === "Enter" && mod) {
           event.preventDefault();
           if (mode === "ask" && !askSnapshot) {
             void submit(true);
@@ -1410,14 +3121,26 @@
           }
           return;
         }
+
+        // Plain Enter in Ask mode runs highlighted command/recent row or submits
         if (
           event.key === "Enter" &&
           !event.shiftKey &&
-          !event.isComposing &&
           mode === "ask" &&
           document.activeElement === note
         ) {
           event.preventDefault();
+          if (!askSnapshot && listItems.length > 0) {
+            const hasTypedQuery = note.value.trim().length > 0;
+            const listMatchesTypedQuery = listItems[0]?.id === "cmd-ask";
+            if (!hasTypedQuery || listMatchesTypedQuery) {
+              const chosen = listItems[selectedListIndex];
+              if (chosen) {
+                chosen.run();
+                return;
+              }
+            }
+          }
           void submit(false);
         }
       });
@@ -1429,11 +3152,13 @@
           nextMode !== "note"
         )
           return;
+        closeActionsMenu();
         if (mode === "note" && nextMode !== "note") {
           writeDraft(note.value);
           note.value = "";
         }
         mode = nextMode;
+        selectedListIndex = 0;
         dispatchedRoomId = null;
         if (mode === "ask") {
           askSnapshot = null;
@@ -1448,6 +3173,7 @@
         }
         show("", "muted");
         applyModeUi();
+        triggerEnterMotion();
         note.focus();
       });
 
@@ -1494,6 +3220,7 @@
         draftPill.hidden = false;
       }
       applyModeUi();
+      triggerEnterMotion();
     </script>
   </body>
 </html>
