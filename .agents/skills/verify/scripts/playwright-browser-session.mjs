@@ -873,6 +873,17 @@ async function cmdExec(stateFile, logFile, passthrough) {
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
+  if (
+    !command ||
+    command === "--help" ||
+    command === "-h" ||
+    command === "help"
+  ) {
+    process.stdout.write(
+      "Usage: playwright-browser-session.mjs (serve|exec) --state-file <path> [--log-file <path>] [-- <args...>]\n",
+    );
+    return;
+  }
   const dashIndex = rest.indexOf("--");
   const head = dashIndex === -1 ? rest : rest.slice(0, dashIndex);
   const passthrough = dashIndex === -1 ? [] : rest.slice(dashIndex + 1);

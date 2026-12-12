@@ -342,6 +342,16 @@ describe("local plan", () => {
     ]);
   });
 
+  it("runs check-scripts-fast for verify harness script changes", () => {
+    const file = ".agents/skills/verify/scripts/verify-linger.mjs";
+    expect(local([file])).toEqual([
+      "check-repository",
+      "check-docs",
+      "check-scripts-fast",
+    ]);
+    expect(Object.values(ci([file]))).toEqual(CI_KEYS.map(() => "false"));
+  });
+
   it("runs check-scripts-fast for verify-linger script changes", () => {
     const file =
       ".agents/skills/verify-linger/scripts/verify-network-faults.mjs";

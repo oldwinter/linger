@@ -143,6 +143,7 @@ export const TARGETS = [
     paths: [
       "scripts/",
       ".agents/skills/linger-release/scripts/",
+      ".agents/skills/verify/scripts/",
       ".agents/skills/verify-linger/scripts/",
       "contracts/",
       ".dockerignore",
