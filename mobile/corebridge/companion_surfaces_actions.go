@@ -748,7 +748,6 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 	}
 
 	session := r.store.OutboxSession()
-	client, tenantID := session.Client, session.TenantID
 	req := api.TenantQuickAskRequest{
 		IdempotencyKey: newWorkOutboxKey(),
 		Utterance:      utterance,
@@ -770,11 +769,11 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	if client == nil || tenantID == "" || !session.Online {
+	if session.Client == nil || session.TenantID == "" || !session.Online {
 		return queueOffline()
 	}
 
-	resp, err := client.SubmitQuickAsk(ctx, tenantID, req)
+	resp, err := session.Client.SubmitQuickAsk(ctx, session.TenantID, req)
 	if err != nil {
 		if api.IsHostUnreachableError(err) {
 			return queueOffline()
