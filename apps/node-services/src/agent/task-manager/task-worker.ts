@@ -26,6 +26,10 @@ import type {
 
 const DEFAULT_LEASE_SECONDS = 15;
 const DEFAULT_POLL_INTERVAL_MS = 500;
+// Give fast cancellations a few polls, then let TeamHub reclaim the effect
+// on lease expiry so this worker can drive other Tasks.
+const CLEANUP_WAIT_MS = 2_000;
+const MAX_IN_FLIGHT_CLEANUPS = 4;
 const MAX_FAILURE_BACKOFF_MS = 30_000;
 // TeamHub wakes the Worker through the Agent wake stream when a commit may
 // make a Task claimable, and reports when a pending Task becomes due; this
@@ -149,6 +153,11 @@ export const createTaskWorker = (options: TaskWorkerOptions): TaskWorker => {
   const logger =
     options.logger ?? createAgentLogger({ component: "task-worker", workerId });
   const closeController = new AbortController();
+  const driver = {
+    client: options.client,
+    agentManager: options.agentManager,
+    inFlightCleanups: new Set<string>(),
+  };
   let loop: Promise<void> | null = null;
   let closePromise: Promise<void> | null = null;
   let wakeController = new AbortController();
@@ -180,7 +189,7 @@ export const createTaskWorker = (options: TaskWorkerOptions): TaskWorker => {
       leaseSeconds,
       operationSignal,
       (currentLease, driveSignal) =>
-        driveClaim(options, currentLease, claimed.execution, driveSignal),
+        driveClaim(driver, currentLease, claimed.execution, driveSignal),
     );
     return 0;
   };
@@ -238,8 +247,14 @@ export const createTaskWorker = (options: TaskWorkerOptions): TaskWorker => {
   });
 };
 
+interface TaskDriver {
+  readonly agentManager: TaskAgentManager;
+  readonly client: TeamHubTaskWorkerClient;
+  readonly inFlightCleanups: Set<string>;
+}
+
 const driveClaim = async (
-  options: Pick<TaskWorkerOptions, "agentManager" | "client">,
+  options: TaskDriver,
   lease: TaskWorkerLease,
   initialExecution: TaskExecution,
   signal: AbortSignal,
@@ -280,7 +295,7 @@ const driveClaim = async (
         cleanup,
         signal,
       );
-      if (!completed.lease) return;
+      if (!completed?.lease) return;
       execution = completed.execution;
       continue;
     }
@@ -467,12 +482,45 @@ const classifiedContextActivationFailure = (
 };
 
 const dispatchRuntimeCleanup = async (
-  options: Pick<TaskWorkerOptions, "agentManager" | "client">,
+  options: TaskDriver,
   lease: TaskWorkerLease,
   execution: TaskExecution,
   effect: TaskEffect,
   signal: AbortSignal,
-): Promise<TaskWorkerExecution> => {
+): Promise<TaskWorkerExecution | null> => {
+  // AgentManager calls cannot be aborted. Keep their slots until they settle,
+  // even across lease expiry, and never give a late observation a write path.
+  const inFlight = options.inFlightCleanups;
+  if (inFlight.has(effect.id) || inFlight.size >= MAX_IN_FLIGHT_CLEANUPS)
+    return null;
+  inFlight.add(effect.id);
+  const controller = new AbortController();
+  const cleanupSignal = combineSignals(signal, controller.signal);
+  const observation = await Promise.race([
+    observeRuntimeCleanup(options, execution, effect, cleanupSignal).finally(
+      () => inFlight.delete(effect.id),
+    ),
+    waitForWake(CLEANUP_WAIT_MS, cleanupSignal).then(() => null),
+  ]).finally(() => controller.abort());
+  signal.throwIfAborted();
+  if (!observation) return null;
+  return options.client.transition({
+    lease,
+    execution,
+    transition: "complete_runtime_cleanup",
+    expectedControlRevision: execution.control_revision,
+    operationId: effect.root_operation_id,
+    payload: observation,
+    signal,
+  });
+};
+
+const observeRuntimeCleanup = async (
+  options: Pick<TaskWorkerOptions, "agentManager">,
+  execution: TaskExecution,
+  effect: TaskEffect,
+  signal: AbortSignal,
+): Promise<Readonly<Record<string, unknown>>> => {
   const payload = parseRuntimeCleanupPayload(effect.payload, execution.task_id);
   const participant = execution.participants.find(
     ({ actor_id }) => actor_id === payload.actorId,
@@ -485,7 +533,7 @@ const dispatchRuntimeCleanup = async (
   signal.throwIfAborted();
   const recovered = payload.agentRunRef
     ? null
-    : await reconcileSubmittedLocalRun(options, execution, payload, signal);
+    : await reconcileSubmittedLocalRun(options, payload, signal);
   const agentRunRef =
     payload.agentRunRef ??
     requiredString(recovered?.agentRunRef, "Recovered cleanup Local Run ID");
@@ -521,25 +569,16 @@ const dispatchRuntimeCleanup = async (
       await waitForWake(DEFAULT_POLL_INTERVAL_MS, signal);
     }
   }
-  return options.client.transition({
-    lease,
-    execution,
-    transition: "complete_runtime_cleanup",
-    expectedControlRevision: execution.control_revision,
-    operationId: effect.root_operation_id,
-    payload: {
-      effect_id: effect.id,
-      agent_run_ref: agentRunRef,
-      cancel_status: cancelStatus,
-      ...(runStatus === undefined ? {} : { run_status: runStatus }),
-    },
-    signal,
-  });
+  return {
+    effect_id: effect.id,
+    agent_run_ref: agentRunRef,
+    cancel_status: cancelStatus,
+    ...(runStatus === undefined ? {} : { run_status: runStatus }),
+  };
 };
 
 const reconcileSubmittedLocalRun = async (
   options: Pick<TaskWorkerOptions, "agentManager">,
-  execution: TaskExecution,
   payload: RuntimeCleanupPayload,
   signal: AbortSignal,
 ): Promise<{
