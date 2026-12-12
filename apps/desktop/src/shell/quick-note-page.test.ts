@@ -112,6 +112,14 @@ function createMemoryStorage(): Storage {
 }
 
 let storage: Storage;
+const registeredListeners: {
+  target: EventTarget;
+  type: string;
+  listener: EventListenerOrEventListenerObject;
+  options?: boolean | AddEventListenerOptions;
+}[] = [];
+const origDocAdd = document.addEventListener.bind(document);
+const origWinAdd = window.addEventListener.bind(window);
 
 beforeEach(() => {
   storage = createMemoryStorage();
@@ -124,9 +132,24 @@ beforeEach(() => {
     value: storage,
   });
   document.body.innerHTML = "";
+  vi.spyOn(document, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: document, type, listener, options });
+      origDocAdd(type, listener, options);
+    },
+  );
+  vi.spyOn(window, "addEventListener").mockImplementation(
+    (type, listener, options) => {
+      registeredListeners.push({ target: window, type, listener, options });
+      origWinAdd(type, listener, options);
+    },
+  );
 });
 
 afterEach(() => {
+  for (const item of registeredListeners.splice(0)) {
+    item.target.removeEventListener(item.type, item.listener, item.options);
+  }
   storage.clear();
   vi.restoreAllMocks();
 });
@@ -367,5 +390,131 @@ describe("quick-note.html draft safety, UX controls, and live language update", 
     await Promise.resolve();
     expect(askPromote).toHaveBeenCalledWith("sc-preview-1");
     expect(modeListener).toBeUndefined();
+  });
+
+  it("supports Raycast keyboard flow: arrow selection in recent asks, Cmd+K actions popover with Esc back-step, effort selection, and Cmd+1/2/3 mode jump", async () => {
+    const askOpenRecent = vi.fn(async (sideChatId: string) => ({
+      ok: true as const,
+      snapshot: {
+        sideChatId,
+        title: "Explain vibrancy",
+        runStatus: "idle" as const,
+        messages: [
+          {
+            id: "m1",
+            authorKind: "agent" as const,
+            authorName: "Another Me",
+            body: "Use `under-window`.",
+            createdAt: "2026-12-12T10:00:00Z",
+          },
+        ],
+      },
+    }));
+    const setAskEffort = vi.fn(async (effort: string) => ({
+      askReasoningEffort: effort,
+    }));
+    const getContext = vi.fn(async () => ({
+      connected: true,
+      signedIn: true,
+      anotherMeAvailable: true,
+      anotherMeName: "Another Me",
+      anotherMeRoomId: "room-am",
+      model: "claude-opus-4-6",
+      allowedReasoningEfforts: ["low", "medium", "high"],
+      askReasoningEffort: "low",
+      recentQuickAsks: [
+        {
+          id: "sc-r1",
+          title: "First recent ask",
+          updatedAt: "2026-12-12T10:00:00Z",
+          runState: "idle" as const,
+        },
+        {
+          id: "sc-r2",
+          title: "Explain vibrancy",
+          updatedAt: "2026-12-12T09:00:00Z",
+          runState: "idle" as const,
+        },
+      ],
+    }));
+
+    const mounted = mountQuickNote({ platform: "darwin" });
+    Object.assign(
+      (
+        window as unknown as {
+          lingerQuickNote: Record<string, unknown>;
+        }
+      ).lingerQuickNote,
+      {
+        getContext,
+        askOpenRecent,
+        setAskEffort,
+        askStopPolling: vi.fn(),
+        resize: vi.fn(),
+      },
+    );
+
+    // Cmd+1 jumps straight to Ask mode.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "1", metaKey: true, bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(
+      document.getElementById("tab-ask")?.getAttribute("aria-selected"),
+    ).toBe("true");
+
+    // ArrowDown moves selection to second recent quick ask, Enter opens it.
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.focus();
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    const rows = document.querySelectorAll('[data-role="list-item"]');
+    expect(rows[1]?.getAttribute("aria-selected")).toBe("true");
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(askOpenRecent).toHaveBeenCalledWith("sc-r2");
+    expect(document.getElementById("preview-pane")?.hidden).toBe(false);
+
+    // Cmd+K opens Actions popover; first Escape closes popover without dismissing window.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    const popover = document.getElementById("actions-popover")!;
+    expect(popover.hidden).toBe(false);
+
+    // Selecting "High" effort inside the Actions popover persists via setAskEffort.
+    const highBtn = [
+      ...popover.querySelectorAll('[data-role="action-item"]'),
+    ].find((el) => el.textContent?.includes("High")) as
+      | HTMLButtonElement
+      | undefined;
+    expect(highBtn).toBeDefined();
+    highBtn!.click();
+    await Promise.resolve();
+    expect(setAskEffort).toHaveBeenCalledWith("high");
+    expect(popover.hidden).toBe(true);
+
+    // Reopen Cmd+K, press Escape -> closes popover only (cancel NOT called yet).
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    expect(popover.hidden).toBe(false);
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(popover.hidden).toBe(true);
+    expect(mounted.cancel).not.toHaveBeenCalled();
+
+    // Second Escape dismisses the window cleanly.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(mounted.cancel).toHaveBeenCalledOnce();
   });
 });

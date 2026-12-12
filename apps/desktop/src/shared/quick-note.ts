@@ -90,8 +90,12 @@ export interface QuickPanelAskFollowUpInput {
   readonly prompt: string;
 }
 
+export type QuickPanelSurface = "vibrant" | "translucent" | "solid";
+
 export interface LingerQuickNoteApi {
   readonly platform: "darwin" | "win32" | "linux";
+  readonly surface?: QuickPanelSurface;
+  readonly shadowInset?: number;
   submit(text: string): Promise<QuickNoteResult>;
   cancel(): void;
   cancelAutoClose(): void;
