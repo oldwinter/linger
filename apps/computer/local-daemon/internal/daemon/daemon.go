@@ -362,6 +362,9 @@ type Daemon struct {
 	// browserPairing holds whether the current Agent Service declared
 	// serviceFeatureBrowserPairing in its welcome.
 	browserPairing atomic.Bool
+	// runnerDraining holds whether the current Agent Service declared
+	// serviceFeatureRunnerDraining in its welcome.
+	runnerDraining atomic.Bool
 	// authorityRevision counts, under admissionMu, the commands that can change
 	// what an accepted Operation may start with: Registration snapshots, Agent
 	// Runner commands and Context commands. A start whose revision is unchanged
@@ -435,6 +438,7 @@ type Daemon struct {
 	airlockReconcileCancel   context.CancelFunc
 	airlockReconcileWG       sync.WaitGroup
 	heartbeat                connectionHeartbeat
+	heartbeatNotify          chan struct{}
 	draining                 bool
 	closing                  bool
 	selfUpdate               SelfUpdater
@@ -606,6 +610,7 @@ func New(options Options) (*Daemon, error) {
 		gatewayOrigin:            gatewayHTTPOrigin(options.ControlPlane),
 		worktrees:                resolveWorktreeManager(options.Worktrees, options.StateDirectory),
 		herdrCoreStreams:         make(map[string]*herdrCoreAttachBridge),
+		heartbeatNotify:          make(chan struct{}, 1),
 		modelInvokeUnready:       options.ModelInvokeUnready,
 	}
 	if d.cliCredentials != nil && d.gatewayOrigin != "" {
@@ -944,6 +949,7 @@ func (d *Daemon) DrainIfIdle() int {
 		return active
 	}
 	d.draining = true
+	d.notifyHeartbeat()
 	return 0
 }
 
@@ -952,13 +958,77 @@ func (d *Daemon) SetSelfUpdater(updater SelfUpdater) {
 	d.selfUpdate = updater
 }
 
+// IsDraining reports whether new admissions are currently paused.
+func (d *Daemon) IsDraining() bool {
+	d.admissionMu.Lock()
+	defer d.admissionMu.Unlock()
+	return d.draining
+}
+
+// DrainingState reports whether new admissions are currently paused and the
+// structured reason when set.
+func (d *Daemon) DrainingState() (bool, string) {
+	d.admissionMu.Lock()
+	defer d.admissionMu.Unlock()
+	return d.draining, d.shutdownReason
+}
+
+// BeginUpdateDrain engages a reversible admission drain fence without closing
+// the Daemon or cancelling in-flight Operations. New operation starts are
+// rejected with retryable EXECUTION_NOT_ADMITTED and an immediate heartbeat
+// notifies the Runner Gateway so queued Runs pause cleanly until the fence
+// clears or the Daemon restarts.
+func (d *Daemon) BeginUpdateDrain(reason string) bool {
+	if reason == "" {
+		reason = UpdateInstallShutdownReason
+	}
+	d.admissionMu.Lock()
+	if d.closing {
+		d.admissionMu.Unlock()
+		return false
+	}
+	changed := !d.draining || d.shutdownReason != reason
+	d.draining = true
+	d.shutdownReason = reason
+	d.admissionMu.Unlock()
+	if changed {
+		d.notifyHeartbeat()
+	}
+	return true
+}
+
+// EndUpdateDrain lifts a reversible update drain fence so the Daemon and
+// Runner Gateway resume admitting queued Runs immediately. It does nothing
+// once shutdown has started.
+func (d *Daemon) EndUpdateDrain() bool {
+	d.admissionMu.Lock()
+	if d.closing {
+		d.admissionMu.Unlock()
+		return false
+	}
+	wasDraining := d.draining
+	d.draining = false
+	d.shutdownReason = ""
+	d.admissionMu.Unlock()
+	if wasDraining {
+		d.notifyHeartbeat()
+	}
+	return wasDraining
+}
+
 // ResumeAdmission reopens admissions closed by DrainIfIdle after an abandoned
 // upgrade. It does nothing once shutdown has started.
 func (d *Daemon) ResumeAdmission() {
-	d.admissionMu.Lock()
-	defer d.admissionMu.Unlock()
-	if !d.closing {
-		d.draining = false
+	d.EndUpdateDrain()
+}
+
+func (d *Daemon) notifyHeartbeat() {
+	if d.heartbeatNotify == nil {
+		return
+	}
+	select {
+	case d.heartbeatNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -1012,6 +1082,57 @@ func (d *Daemon) DrainWithReason(reason string) {
 	d.activeMu.Unlock()
 	d.admissionMu.Unlock()
 	d.closeHerdrCoreStreams("daemon_draining")
+	d.notifyHeartbeat()
+}
+
+// InterruptForUpdate engages the update drain fence and interrupts active
+// in-flight Operations and model invokes with a structured update reason
+// without terminating the Daemon process or closing its Runner Gateway stream.
+// It waits until active work finishes and unacknowledged terminal events flush
+// or ctx expires.
+func (d *Daemon) InterruptForUpdate(ctx context.Context, reason string) {
+	if reason == "" {
+		reason = UpdateInstallShutdownReason
+	}
+	d.admissionMu.Lock()
+	if d.closing {
+		d.admissionMu.Unlock()
+		return
+	}
+	d.draining = true
+	d.shutdownReason = reason
+	d.cancelPreparedOperations("")
+	d.cancelProviderPrepares(providerPrepareAll, "drain")
+	d.cancelSessionCompacts(sessionCompactAll, "drain")
+	d.cancelModelInvokes("drain")
+	d.cancelAllTtsStreams()
+	d.activeMu.Lock()
+	for _, active := range d.activeOperations {
+		if active.reason == "" {
+			active.reason = reason
+		}
+		active.cancel()
+	}
+	d.activeMu.Unlock()
+	d.admissionMu.Unlock()
+	d.closeHerdrCoreStreams("daemon_draining")
+	d.notifyHeartbeat()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		activeOps := d.ActiveOperationCount()
+		activeModels := d.ActiveModelInvokeCount()
+		unacked := d.ledger.Unacknowledged()
+		if activeOps == 0 && activeModels == 0 && (unacked == 0 || d.GatewayState() != "connected") {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // DrainAndWait stops admissions, cancels in-flight Operations with reason, and

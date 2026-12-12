@@ -2821,6 +2821,13 @@ const HOST_RESTART_REASON = "host_restart";
 interface StopTasksErrorCause {
   readonly code?: unknown;
   readonly message?: unknown;
+  readonly retryable?: unknown;
+}
+
+function isRetryableAdmissionNotAdmittedError(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false;
+  const { code, retryable } = cause as StopTasksErrorCause;
+  return code === "EXECUTION_NOT_ADMITTED" && retryable === true;
 }
 
 function isDesktopQuitStopTasksError(error: unknown): boolean {
@@ -2964,6 +2971,16 @@ const classifiedRunFailure = (
     return runFailure(
       "computer_unavailable",
       runtimeType,
+      formatRuntimeFailureDetail(error.message),
+    );
+  }
+  if (
+    error instanceof ProviderRunStartError &&
+    isRetryableAdmissionNotAdmittedError(error.cause)
+  ) {
+    return runFailure(
+      "computer_unavailable",
+      undefined,
       formatRuntimeFailureDetail(error.message),
     );
   }

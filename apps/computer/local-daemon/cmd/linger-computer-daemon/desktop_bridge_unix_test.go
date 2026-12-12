@@ -512,6 +512,73 @@ func TestDesktopBridgePrepareShutdownPreservesReasonUntilShutdown(t *testing.T) 
 	}
 }
 
+func TestDesktopBridgeUpdateDrainAndDisconnectRelease(t *testing.T) {
+	dir := shortTempSocketDir(t)
+	socketPath := filepath.Join(dir, "desktop-bridge.sock")
+
+	source := &fakeStatusSource{state: "connected", active: 1}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	enterReasons := make(chan string, 2)
+	exits := make(chan struct{}, 4)
+	interruptReasons := make(chan string, 2)
+	bridge := newDesktopBridge(desktopBridgeOptions{
+		SocketPath:     socketPath,
+		StatusInterval: 10 * time.Millisecond,
+		OrphanTimeout:  time.Minute,
+	})
+	bridge.SetUpdateDrainHandlers(
+		func(reason string) { enterReasons <- reason },
+		func() { exits <- struct{}{} },
+		func(reason string) { interruptReasons <- reason },
+	)
+	if err := bridge.Start(ctx, source, func(string) { cancel() }); err != nil {
+		t.Fatalf("bridge.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = bridge.Close() })
+
+	client := dialBridgeClient(t, socketPath)
+	_ = client.nextStatus(t, 2*time.Second)
+
+	client.send(t, `{"type":"drain_enter","reason":"update_install"}`)
+	select {
+	case reason := <-enterReasons:
+		if reason != "update_install" {
+			t.Fatalf("enter reason = %q, want update_install", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain_enter handler did not fire")
+	}
+
+	client.send(t, `{"type":"interrupt_for_update","reason":"update_install"}`)
+	select {
+	case reason := <-interruptReasons:
+		if reason != "update_install" {
+			t.Fatalf("interrupt reason = %q, want update_install", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("interrupt_for_update handler did not fire")
+	}
+
+	client.send(t, `{"type":"drain_exit"}`)
+	select {
+	case <-exits:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain_exit handler did not fire")
+	}
+
+	// Re-enter and drop client abruptly: disconnect must release the drain fence.
+	client.send(t, `{"type":"drain_enter","reason":"update_install"}`)
+	<-enterReasons
+	_ = client.conn.Close()
+	select {
+	case <-exits:
+	case <-time.After(2 * time.Second):
+		t.Fatal("disconnect did not release update drain fence")
+	}
+}
+
 func TestDesktopBridgeTokenHandshakeRejectsUnauthorizedWithoutEvictingActiveClient(t *testing.T) {
 	dir := shortTempSocketDir(t)
 	socketPath := filepath.Join(dir, "desktop-bridge.sock")

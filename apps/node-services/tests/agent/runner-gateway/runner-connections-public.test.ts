@@ -2016,4 +2016,88 @@ describe("RunnerGateway local Computer reconnect wait", () => {
       gateway.close();
     }
   });
+
+  it("pauses new Operation capacity and model_invoke admissions while runner.heartbeat reports draining=true", async () => {
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      createId: sequenceIds(),
+    });
+    try {
+      const peer = new RecordingPeer();
+      const connection = await acceptReadyConnection(gateway, peer, {
+        ...hello(),
+        runtime_diagnostics: runtimeDiagnostics({ link: "api" }),
+      });
+      const welcome = peer.sent.find(
+        (frame) => frame.type === "runner.welcome",
+      );
+      expect(welcome?.service_features).toContain("runner_draining");
+
+      // Engage the update drain fence via runner.heartbeat.
+      await connection.receive({
+        type: "runner.heartbeat",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-12T06:00:00.000Z",
+        active_operation_ids: [],
+        draining: true,
+      });
+
+      // Model invocations short-circuit cleanly without sending to the Daemon.
+      const sentBefore = peer.sent.length;
+      const invokeOutcome = await gateway.invokeModel("runner-local", {
+        tenantId: "tenant-acme",
+        ownerActorId: "human-alice",
+        agentId: "agent-another-me",
+        runtimeType: "codex",
+        mode: "structured",
+        reasoningEffort: "low",
+        input: "Notes",
+        timeoutMs: 60_000,
+        queue: { priority: 2, kind: "memory", key: "memory:drain-test" },
+        signal: new AbortController().signal,
+      });
+      expect(invokeOutcome).toEqual({
+        outcome: "unavailable",
+        duration_ms: 0,
+        reason: "Local Computer Daemon is draining",
+      });
+      expect(peer.sent).toHaveLength(sentBefore);
+
+      // New Operation capacity waits cleanly instead of claiming or failing.
+      const queueWaits: number[] = [];
+      let acquired = false;
+      const permitPromise = gateway
+        .acquireOperationCapacity(
+          runTarget(),
+          new AbortController().signal,
+          (ahead) => queueWaits.push(ahead),
+        )
+        .then((permit) => {
+          acquired = true;
+          return permit;
+        });
+
+      await vi.waitFor(() => expect(queueWaits).toEqual([1]));
+      expect(acquired).toBe(false);
+
+      // Clearing draining=false wakes waiting capacity immediately.
+      await connection.receive({
+        type: "runner.heartbeat",
+        protocol_version: "2",
+        runner_id: "runner-local",
+        sent_at: "2026-12-12T06:00:01.000Z",
+        active_operation_ids: [],
+        draining: false,
+      });
+
+      const permit = await permitPromise;
+      expect(acquired).toBe(true);
+      expect(queueWaits).toEqual([1, 0]);
+      permit.release();
+      connection.disconnect();
+    } finally {
+      gateway.close();
+    }
+  });
 });

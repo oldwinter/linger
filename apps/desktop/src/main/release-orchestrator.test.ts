@@ -3245,4 +3245,93 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("arms the update drain fence for busy backend updates after drainFenceAfterMs and releases on cancelWait or commit", async () => {
+    const home = await makeTempDir("linger-orch-drain-fence-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"), {
+      autoInstallUpdatesWhenIdle: true,
+    });
+    const bus = new EventBus();
+
+    let activeOps = 1;
+    const enterDrain = vi.fn();
+    const exitDrain = vi.fn();
+    const committed: string[] = [];
+    bus.on("release.committed", (version) => committed.push(version));
+
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => activeOps,
+      idleDebounceMs: 25,
+      drainFenceAfterMs: 40,
+      enterUpdateDrain: enterDrain,
+      exitUpdateDrain: exitDrain,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "healthz", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 100,
+      healthGateIntervalMs: 15,
+    });
+
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.4.0"));
+      await store.beginPending({
+        appVersion: "0.4.0",
+        releaseFile: "releases/0.4.0/release.json",
+        updatedAt: new Date(Date.now() - 20 * 60_000).toISOString(),
+      });
+      await store.commitPending();
+
+      // Web-only release must never engage the backend drain fence.
+      await store.writeReleaseDescriptor(makeRelease("0.4.1", { web: "2" }));
+      await orch.onBundleStaged("0.4.1");
+      await vi.waitFor(() => expect(committed).toEqual(["0.4.1"]));
+      expect(enterDrain).not.toHaveBeenCalled();
+
+      // Backend release waiting while busy arms the drain fence after drainFenceAfterMs.
+      await store.writeReleaseDescriptor(
+        makeRelease("0.4.2", { web: "2", backend: "2" }),
+      );
+      await orch.onBundleStaged("0.4.2");
+      expect(orch.state().kind).toBe("waiting");
+      await vi.waitFor(() =>
+        expect(enterDrain).toHaveBeenCalledWith("update_install"),
+      );
+
+      // cancelWait lifts the fence immediately.
+      orch.cancelWait();
+      expect(orch.state().kind).toBe("ready");
+      expect(exitDrain).toHaveBeenCalledTimes(1);
+
+      // Manual non-forced apply while busy engages the fence immediately, then
+      // commits and releases the fence once operations finish.
+      expect(await orch.applyStaged({ userInitiated: true })).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+      expect(enterDrain).toHaveBeenCalledTimes(2);
+
+      activeOps = 0;
+      bus.emit("runtime.activity", 0);
+      await vi.waitFor(() => expect(committed).toEqual(["0.4.1", "0.4.2"]));
+      expect(exitDrain).toHaveBeenCalledTimes(2);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

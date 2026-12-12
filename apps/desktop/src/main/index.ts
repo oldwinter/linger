@@ -505,19 +505,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     quit: async () => {
       lifecycle.requestUpdateQuit();
     },
+    enterUpdateDrain: (reason) => {
+      daemon.enterUpdateDrain(reason);
+    },
+    exitUpdateDrain: () => {
+      daemon.exitUpdateDrain();
+    },
     stopTasksBeforeUpdate: async () => {
-      const current = config.get();
-      const [roomStop] = await Promise.allSettled([
-        stopActiveRoomRunsBeforeQuit({
-          serverUrl: current.serverUrl,
-          tenantId: current.tenantId,
-          sessionCookie: webSessionCookie,
-          log,
-          reason: "update_install",
-        }),
-        daemon.stopTasksAndTerminate(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON),
-      ]);
-      return roomStop.status === "fulfilled" ? roomStop.value : undefined;
+      // Stop active Daemon operations with structured `update_install` rather
+      // than HTTP Room Run cancel (which sets `runs.canceled` and blocks
+      // TeamHub's InterruptedTaskWatchdog from auto-resuming delegated Tasks).
+      await daemon.stopTasksAndTerminate(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON);
+      return undefined;
     },
     isVoiceIdle: () => !windows.hasVoiceWindow(),
     openExternal: (url) => shell.openExternal(url),
@@ -752,6 +751,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               : {}),
           },
           whenIdle: false,
+          shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
         });
       } else {
         const daemonDir = path.join(
@@ -796,6 +796,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
                 : {}),
             },
             whenIdle: false,
+            shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
           });
         }
       }
@@ -819,15 +820,19 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         ? 1
         : 0),
     isVoiceIdle: () => !windows.hasVoiceWindow(),
+    enterUpdateDrain: (reason) => {
+      daemon.enterUpdateDrain(reason);
+    },
+    exitUpdateDrain: () => {
+      daemon.exitUpdateDrain();
+    },
     stopActiveOperations: async () => {
-      const current = config.get();
-      await stopActiveRoomRunsBeforeQuit({
-        serverUrl: current.serverUrl,
-        tenantId: current.tenantId,
-        sessionCookie: webSessionCookie,
-        log,
-        reason: "update_install",
-      });
+      // Interrupt active Daemon work with structured `update_install` while
+      // keeping the Daemon process alive and fenced so delegated Tasks enter
+      // TeamHub interrupt recovery and rollback can cleanly release the fence.
+      await daemon.interruptActiveForUpdate(
+        DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+      );
     },
     ...(healthGateTimeoutMs !== undefined &&
     Number.isFinite(healthGateTimeoutMs)
@@ -924,6 +929,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
               : {}),
           },
           whenIdle: false,
+          shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
         });
       }
       log.info("release_orchestrator.baseline_services_restored", {

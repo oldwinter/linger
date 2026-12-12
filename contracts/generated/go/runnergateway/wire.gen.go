@@ -3762,6 +3762,7 @@ type RunnerHeartbeat struct {
 	SentAt             string           `json:"sent_at"`
 	ActiveOperationIDs []string         `json:"active_operation_ids"`
 	ManagedServices    []ManagedService `json:"managed_services,omitempty"`
+	Draining           *bool            `json:"draining,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a RunnerHeartbeat.

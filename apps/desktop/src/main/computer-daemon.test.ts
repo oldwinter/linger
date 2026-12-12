@@ -892,6 +892,52 @@ describe("ComputerDaemonModule", () => {
     expect(second.children[0]!.stopped).toBe(true);
   });
 
+  it("sends drain_enter, drain_exit, interrupt_for_update, and propagates shutdownReason on reloadBinary", async () => {
+    const { daemon, ctx, children } = setup();
+    await daemon.start(ctx);
+    const child = children[0]!;
+    child.status("connected", 1);
+
+    daemon.enterUpdateDrain(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON);
+    expect(child.written).toContainEqual({
+      type: "drain_enter",
+      reason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    });
+
+    daemon.exitUpdateDrain();
+    expect(child.written).toContainEqual({ type: "drain_exit" });
+
+    // interruptActiveForUpdate waits for active work to reach 0.
+    let interruptResolved = false;
+    const interruptPromise = daemon
+      .interruptActiveForUpdate(DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON, 2_000)
+      .then(() => {
+        interruptResolved = true;
+      });
+    expect(child.written).toContainEqual({
+      type: "interrupt_for_update",
+      reason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    });
+    expect(interruptResolved).toBe(false);
+    child.status("connected", 0);
+    await interruptPromise;
+    expect(interruptResolved).toBe(true);
+
+    // reloadBinary forwards explicit shutdownReason to the terminating daemon.
+    const nextSpawn = vi.fn(() => child);
+    daemon.reloadBinary({
+      spawn: nextSpawn,
+      whenIdle: false,
+      shutdownReason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(child.written).toContainEqual({
+      type: "shutdown",
+      reason: DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    });
+    await daemon.stop();
+  });
+
   it("recovers from a hung daemon whose onExit never fires after SIGKILL via the hard kill fallback timeout and keeps #restart() unblocked", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     try {

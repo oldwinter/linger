@@ -384,6 +384,7 @@ export const runnerGatewayEnvelopeSchema = {
         "local_gateway_v1",
         "model_invoke_delta",
         "antigravity_model_source",
+        "runner_draining",
       ],
     },
     ReasoningEffort: {
@@ -7787,6 +7788,11 @@ export const runnerGatewayEnvelopeSchema = {
         },
         managed_services: {
           $ref: "#/$defs/ManagedServices",
+        },
+        draining: {
+          description:
+            "Whether the Computer is temporarily holding new Run and model_invoke admissions (for example during an update drain fence). Sent only when runner.welcome service_features names runner_draining.",
+          type: "boolean",
         },
       },
     },

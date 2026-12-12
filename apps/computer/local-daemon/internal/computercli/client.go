@@ -28,6 +28,10 @@ type controlClient interface {
 	ShutdownIfIdleWithOptions(context.Context, control.ShutdownOptions) (object, error)
 }
 
+type drainControlClient interface {
+	SetDraining(context.Context, control.DrainRequest) (object, error)
+}
+
 // controlError is an error envelope the Daemon returned.
 type controlError struct {
 	Code    string
@@ -114,6 +118,14 @@ func (c daemonClient) ShutdownIfIdleWithOptions(ctx context.Context, opts contro
 		return nil, err
 	}
 	return c.object(ctx, http.MethodPost, "/shutdown-if-idle", body)
+}
+
+func (c daemonClient) SetDraining(ctx context.Context, req control.DrainRequest) (object, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	return c.object(ctx, http.MethodPost, "/drain", body)
 }
 
 func (c daemonClient) object(ctx context.Context, method, path string, body []byte) (object, error) {

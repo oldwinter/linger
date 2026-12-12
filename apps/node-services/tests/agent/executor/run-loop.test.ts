@@ -4182,6 +4182,39 @@ describe("RunLoop", () => {
     },
   );
 
+  it("classifies exhausted retryable EXECUTION_NOT_ADMITTED starts as recoverable computer_unavailable", async () => {
+    const harness = createHarness();
+    const startError = new ProviderRunStartError(
+      "definitely_not_started",
+      "Local Computer is restarting (update_install)",
+      {
+        cause: new RunnerOperationError(
+          "EXECUTION_NOT_ADMITTED",
+          "Local Computer is restarting (update_install)",
+          true,
+        ),
+      },
+    );
+    harness.provider.startErrors.push(startError, startError);
+    const runId = enqueue(harness.state, message("queued during drain"));
+    harness.execution.start();
+
+    await vi.waitFor(() =>
+      expect(harness.state.getLocalRun(runId)?.status).toBe("failed"),
+    );
+    expect(harness.provider.starts).toHaveLength(2);
+    expect(harness.state.getLocalRun(runId)?.terminal).toEqual({
+      type: "failed",
+      error: "Local Computer is restarting (update_install)",
+      failure: {
+        code: "computer_unavailable",
+        detail: "Local Computer is restarting (update_install)",
+      },
+    });
+    await harness.execution.drain({ cancelActive: false });
+    harness.state.close();
+  });
+
   it("waits for provider start and applies steer to the same Local Run", async () => {
     const activeContexts: Array<ToolRunContext | null> = [];
     const harness = createHarness(activeContexts);

@@ -105,6 +105,9 @@ type desktopChannel struct {
 	pending              map[string]chan desktopLine
 	onStopComputerUseApp func(bundleID string, pid int)
 	onStopAllComputerUse func()
+	onDrainEnter         func(reason string)
+	onDrainExit          func()
+	onInterruptForUpdate func(reason string)
 }
 
 func newDesktopChannel(stdout io.Writer) *desktopChannel {
@@ -184,6 +187,26 @@ func (c *desktopChannel) receive(line desktopLine) {
 		c.mu.Unlock()
 		if cb != nil {
 			go cb()
+		}
+	case "drain_enter":
+		cb := c.onDrainEnter
+		reason := line.Reason
+		c.mu.Unlock()
+		if cb != nil {
+			cb(reason)
+		}
+	case "drain_exit":
+		cb := c.onDrainExit
+		c.mu.Unlock()
+		if cb != nil {
+			cb()
+		}
+	case "interrupt_for_update":
+		cb := c.onInterruptForUpdate
+		reason := line.Reason
+		c.mu.Unlock()
+		if cb != nil {
+			go cb(reason)
 		}
 	default:
 		c.mu.Unlock()

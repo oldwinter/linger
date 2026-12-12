@@ -996,6 +996,7 @@ export class ComputerDaemonModule implements Module {
   #retry: NodeJS.Timeout | undefined;
   #stopping = false;
   #pendingShutdownReason: string | undefined;
+  #pendingReloadShutdownReason: string | undefined;
   #restartPending = false;
   #cancelIdleRestart?: () => void;
   #restarting: Promise<void> = Promise.resolve();
@@ -1113,6 +1114,57 @@ export class ComputerDaemonModule implements Module {
     this.#send(child, { type: "computer_use.stop_all" });
   }
 
+  // Engages a reversible admission drain fence on the live Daemon so active
+  // work finishes while new Runs pause cleanly until the update installs.
+  enterUpdateDrain(
+    reason: string = DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+  ): void {
+    const child = this.#child;
+    if (!child) return;
+    this.#send(child, { type: "drain_enter", reason });
+  }
+
+  // Lifts a reversible admission drain fence on the live Daemon.
+  exitUpdateDrain(): void {
+    const child = this.#child;
+    if (!child) return;
+    this.#send(child, { type: "drain_exit" });
+  }
+
+  // Engages the update drain fence and interrupts active Daemon work with a
+  // structured update_install reason without terminating the Daemon process,
+  // allowing InterruptedTaskWatchdog to auto-resume delegated Tasks and
+  // keeping the Daemon reusable if pre-switch backup/rollback aborts.
+  async interruptActiveForUpdate(
+    reason: string = DAEMON_UPDATE_INSTALL_SHUTDOWN_REASON,
+    waitTimeoutMs = 3_000,
+  ): Promise<void> {
+    const child = this.#child;
+    if (!child) return;
+    this.#send(child, { type: "interrupt_for_update", reason });
+    if (this.#running + this.#modelInvokes === 0 || !this.#ctx) return;
+    const bus = this.#ctx.bus;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        offActivity();
+        offModel();
+        resolve();
+      };
+      const check = (): void => {
+        if (this.#running + this.#modelInvokes === 0) finish();
+      };
+      const offActivity = bus.on("runtime.activity", check);
+      const offModel = bus.on("runtime.model_activity", check);
+      const timer = setTimeout(finish, Math.max(0, waitTimeoutMs));
+      timer.unref?.();
+      check();
+    });
+  }
+
   // online, connecting, auth_failed, upgrade_required, or disconnected
   // while no daemon runs.
   connection(): string {
@@ -1134,6 +1186,7 @@ export class ComputerDaemonModule implements Module {
     readonly teamhubCliDirectory?: string;
     readonly extraEnv?: Readonly<Record<string, string>>;
     readonly whenIdle?: boolean;
+    readonly shutdownReason?: string;
     readonly executablePath?: string;
     readonly appVersion?: string;
     readonly binarySha256?: string;
@@ -1156,6 +1209,7 @@ export class ComputerDaemonModule implements Module {
       this.#expectedBinarySha256Override = options.binarySha256;
     }
     this.#pendingBinaryRotation = false;
+    this.#pendingReloadShutdownReason = options.shutdownReason;
     this.#requestRestart(options.whenIdle ?? true);
   }
 
@@ -1259,6 +1313,7 @@ export class ComputerDaemonModule implements Module {
     this.#launchGeneration += 1;
     this.#pendingBinaryRotation = false;
     this.#pendingShutdownReason = undefined;
+    this.#pendingReloadShutdownReason = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
     if (this.#cancelIdleRestart) {
@@ -1317,6 +1372,7 @@ export class ComputerDaemonModule implements Module {
       this.#pendingShutdownReason ??
       (reason === "update" ? DAEMON_HOST_RESTART_SHUTDOWN_REASON : undefined);
     this.#pendingShutdownReason = undefined;
+    this.#pendingReloadShutdownReason = undefined;
     await this.#terminate(shutdownReason);
     this.#setState("stopped");
   }
@@ -1336,6 +1392,7 @@ export class ComputerDaemonModule implements Module {
       this.#restartPending = false;
     }
     this.#pendingShutdownReason = undefined;
+    this.#pendingReloadShutdownReason = undefined;
     await this.#terminate(reason);
     this.#setState("stopped");
   }
@@ -1379,8 +1436,9 @@ export class ComputerDaemonModule implements Module {
         clearTimeout(this.#retry);
         const shutdownReason = this.#pendingBinaryRotation
           ? DAEMON_BINARY_ROTATION_SHUTDOWN_REASON
-          : undefined;
+          : this.#pendingReloadShutdownReason;
         this.#pendingBinaryRotation = false;
+        this.#pendingReloadShutdownReason = undefined;
         await this.#terminate(shutdownReason);
         await this.#launch({ allowAttach: false });
       })

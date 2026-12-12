@@ -242,3 +242,125 @@ func TestDrainWithUpdateInstallRejectsNewStartsAsRetryableNotAdmitted(t *testing
 		t.Fatalf("unexpected admission rejection payload: %+v", rejectedPayload)
 	}
 }
+
+func TestBeginEndUpdateDrainPublishesImmediateHeartbeatAndPreservesActiveOps(t *testing.T) {
+	device, err := transport.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeStart := daemonOperationStart("operation-soft-drain-active", "agent-1")
+	lateStart := daemonOperationStart("operation-soft-drain-late", "agent-1")
+	lateStart.ExecutionContextKey = "context-other"
+	stream := &ackingDrainStream{
+		start:  activeStart,
+		recvCh: make(chan protocol.Command, 8),
+	}
+	stream.recvCh <- protocol.Command{
+		Type:                protocol.CommandRunnerWelcome,
+		ConnectionEpoch:     1,
+		HeartbeatIntervalMs: 60_000,
+		ServiceFeatures:     []string{serviceFeatureRunnerDraining},
+	}
+	stream.recvCh <- activeStart
+	started := make(chan struct{})
+
+	d, err := newTestDaemon(t, Options{
+		ComputerID:        "computer-1",
+		ControlPlane:      drainTestControlPlane{stream: stream},
+		IdentityStore:     fakeStore{value: device},
+		OperationResolver: fakeOperationResolver{},
+		Executor: provider.Executor{NewBackend: func(string, native.Profile) (native.Runtime, error) {
+			return cancellableDrainBackend{started: started}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- d.runConnection(runCtx, device)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Operation did not start its Provider")
+	}
+	awaitOperationStarted(t, d)
+
+	if !d.BeginUpdateDrain(UpdateInstallShutdownReason) {
+		t.Fatal("BeginUpdateDrain returned false while daemon was open")
+	}
+	// Active operations must remain running under a soft drain fence.
+	if got := d.ActiveOperationCount(); got != 1 {
+		t.Fatalf("ActiveOperationCount during soft drain = %d, want 1", got)
+	}
+
+	// New starts during soft drain are rejected as retryable EXECUTION_NOT_ADMITTED.
+	if err := d.handleOperationStart(t.Context(), stream, lateStart); err != nil {
+		t.Fatalf("handleOperationStart during soft drain returned error: %v", err)
+	}
+
+	// Immediate heartbeat notifies Gateway of draining=true without waiting 60s.
+	awaitHeartbeatDraining := func(want bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, event := range stream.snapshotEvents() {
+				if event.Type != protocol.EventRunnerHeartbeat {
+					continue
+				}
+				var payload struct {
+					Draining *bool `json:"draining"`
+				}
+				if err := json.Unmarshal(event.Payload, &payload); err == nil && payload.Draining != nil && *payload.Draining == want {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for runner.heartbeat with draining=%v", want)
+	}
+	awaitHeartbeatDraining(true)
+
+	// Lifting the drain fence reopens admissions and pushes draining=false.
+	if !d.EndUpdateDrain() {
+		t.Fatal("EndUpdateDrain returned false while draining")
+	}
+	awaitHeartbeatDraining(false)
+
+	// InterruptForUpdate cancels active operations with update_install without closing the Daemon.
+	intCtx, cancelInt := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelInt()
+	d.InterruptForUpdate(intCtx, UpdateInstallShutdownReason)
+	if got := d.ActiveOperationCount(); got != 0 {
+		t.Fatalf("ActiveOperationCount after InterruptForUpdate = %d, want 0", got)
+	}
+	if !d.IsDraining() {
+		t.Fatal("expected daemon to remain draining after InterruptForUpdate")
+	}
+	// Because InterruptForUpdate does not mark the Daemon closing, EndUpdateDrain can still reopen it (e.g. on rollback).
+	if !d.EndUpdateDrain() {
+		t.Fatal("EndUpdateDrain after InterruptForUpdate returned false; daemon should remain reusable on rollback")
+	}
+
+	cancelRun()
+	<-runDone
+
+	var sawUpdateCancel bool
+	for _, event := range stream.snapshotEvents() {
+		if event.OperationID == activeStart.OperationID && event.Type == protocol.EventOperationCancelled {
+			var payload struct {
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err == nil && payload.Reason == UpdateInstallShutdownReason {
+				sawUpdateCancel = true
+			}
+		}
+	}
+	if !sawUpdateCancel {
+		t.Fatalf("expected operation.cancelled with reason=%q after InterruptForUpdate", UpdateInstallShutdownReason)
+	}
+}
