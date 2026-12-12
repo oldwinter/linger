@@ -1,13 +1,17 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import type {
+  HudActiveAgentItem,
   HudDecisionRiskTier,
   HudDropTarget,
   HudNeedsYouItem,
   HudRiskTier,
 } from "../shared/hud-island.js";
 import type { HerdrCoreBridgeModule } from "./herdr-core/module.js";
-import type { HerdrCoreActivitySummary } from "./herdr-core/types.js";
+import type {
+  HerdrCoreActivitySummary,
+  HerdrCoreActivityTerminal,
+} from "./herdr-core/types.js";
 import type { Module, ModuleContext } from "./modules.js";
 import type { StatusModule } from "./status.js";
 
@@ -46,6 +50,9 @@ export interface PocketHandoffSnapshot {
   readonly summary: LiveActivitySummary;
   readonly needsYouItems: readonly HudNeedsYouItem[];
   readonly dropTargets: readonly HudDropTarget[];
+  readonly activeAgents?: readonly HudActiveAgentItem[];
+  readonly waitingWorkItemsCount?: number;
+  readonly blockedTerminalsCount?: number;
   readonly herdrWorkingCount: number;
   readonly herdrBlockedCount: number;
   readonly lastInboxSyncAt?: number;
@@ -507,7 +514,9 @@ export class PocketHandoffModule implements Module {
   #herdrWorkingCount = 0;
   #herdrBlockedCount = 0;
   #herdrPrimaryLabel: string | undefined;
+  #herdrTerminals: readonly HerdrCoreActivityTerminal[] = [];
   #needsYouItems: HudNeedsYouItem[] = [];
+  #inboxBlockedTerminals: HudActiveAgentItem[] = [];
   #waitingWorkItemsCount = 0;
   #inboxBlockedTerminalsCount = 0;
   #dropTargets: HudDropTarget[] = [];
@@ -622,6 +631,10 @@ export class PocketHandoffModule implements Module {
   }
 
   snapshot(): PocketHandoffSnapshot {
+    const blockedTerminalsCount = Math.max(
+      this.#inboxBlockedTerminalsCount,
+      this.#herdrBlockedCount,
+    );
     return {
       locked: this.#screenLocked,
       lockedHandoffActive: this.#lockedHandoffActive,
@@ -630,12 +643,71 @@ export class PocketHandoffModule implements Module {
       summary: this.buildSummary(),
       needsYouItems: [...this.#needsYouItems],
       dropTargets: [...this.#dropTargets],
+      activeAgents: this.#buildActiveAgents(),
+      waitingWorkItemsCount: this.#waitingWorkItemsCount,
+      blockedTerminalsCount,
       herdrWorkingCount: this.#herdrWorkingCount,
       herdrBlockedCount: this.#herdrBlockedCount,
       ...(this.#lastInboxSyncAt !== undefined
         ? { lastInboxSyncAt: this.#lastInboxSyncAt }
         : {}),
     };
+  }
+
+  #buildActiveAgents(): readonly HudActiveAgentItem[] {
+    const merged: HudActiveAgentItem[] = [];
+    const seenKeys = new Set<string>();
+    const inboxByAddress = new Map<string, HudActiveAgentItem>();
+    for (const item of this.#inboxBlockedTerminals) {
+      inboxByAddress.set(item.id, item);
+      const slashIdx = item.id.indexOf("/");
+      if (slashIdx !== -1) {
+        inboxByAddress.set(item.id.slice(slashIdx + 1), item);
+      }
+    }
+
+    for (const term of this.#herdrTerminals) {
+      const enriched = inboxByAddress.get(term.address);
+      const label = sanitizeLiveActivityLabel(
+        term.label || enriched?.label,
+        DEFAULT_AGENT_LABEL,
+      );
+      const detail =
+        sanitizeTextLine(term.detail || enriched?.detail, 96) || undefined;
+      const machine = term.machine
+        ? sanitizeLiveActivityLabel(term.machine, "")
+        : enriched?.machine;
+      const key = enriched?.id ?? term.address;
+      seenKeys.add(key);
+      seenKeys.add(term.address);
+      merged.push({
+        id: key,
+        label,
+        status: term.status,
+        ...(detail ? { detail } : {}),
+        ...(machine ? { machine } : {}),
+        isRemote: term.isRemote || Boolean(enriched?.isRemote),
+        ...(term.progress !== undefined
+          ? { progressPercent: term.progress }
+          : {}),
+        ...(enriched?.roomId ? { roomId: enriched.roomId } : {}),
+      });
+    }
+
+    for (const item of this.#inboxBlockedTerminals) {
+      if (seenKeys.has(item.id)) continue;
+      const slashIdx = item.id.indexOf("/");
+      const addrPart = slashIdx !== -1 ? item.id.slice(slashIdx + 1) : item.id;
+      if (seenKeys.has(addrPart)) continue;
+      seenKeys.add(item.id);
+      merged.push(item);
+    }
+
+    merged.sort((a, b) => {
+      if (a.status === b.status) return 0;
+      return a.status === "blocked" ? -1 : 1;
+    });
+    return merged.slice(0, 6);
   }
 
   buildSummary(): LiveActivitySummary {
@@ -863,6 +935,7 @@ export class PocketHandoffModule implements Module {
     this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
     this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
     this.#herdrPrimaryLabel = herdr.primaryLabel;
+    this.#herdrTerminals = herdr.terminals ?? [];
     this.#updateBurstProgress();
 
     if (!this.#canQueryServer()) {
@@ -934,9 +1007,42 @@ export class PocketHandoffModule implements Module {
       const waitingItems = Array.isArray(body.waiting_work_items)
         ? body.waiting_work_items.filter((item) => !item.snoozed).length
         : (body.counts?.waiting ?? 0);
-      const blockedHerdr = Array.isArray(body.herdr_terminals)
-        ? body.herdr_terminals.filter((item) => !item.snoozed).length
-        : 0;
+      const localComputerId = ctx.config.get().computerId;
+      const unsnoozedTerminals = Array.isArray(body.herdr_terminals)
+        ? body.herdr_terminals.filter((item) => !item.snoozed)
+        : [];
+      const blockedHerdr = unsnoozedTerminals.length;
+      this.#inboxBlockedTerminals = unsnoozedTerminals
+        .slice(0, 6)
+        .map((item): HudActiveAgentItem => {
+          const label = sanitizeLiveActivityLabel(
+            item.app || item.name || item.title,
+            DEFAULT_AGENT_LABEL,
+          );
+          const detail =
+            sanitizeTextLine(
+              item.block_reason || item.tail || item.title,
+              96,
+            ) || undefined;
+          const machine =
+            sanitizeLiveActivityLabel(item.machine || item.computer_name, "") ||
+            undefined;
+          const isRemote = Boolean(
+            (item.computer_id &&
+              localComputerId &&
+              item.computer_id !== localComputerId) ||
+            (item.machine && item.machine !== "local"),
+          );
+          return {
+            id: item.id,
+            label,
+            status: "blocked",
+            ...(detail ? { detail } : {}),
+            ...(machine ? { machine } : {}),
+            isRemote,
+            ...(item.room_id ? { roomId: item.room_id } : {}),
+          };
+        });
 
       this.#needsYouItems = decisions;
       this.#waitingWorkItemsCount = Math.max(0, waitingItems);
@@ -1070,6 +1176,7 @@ export class PocketHandoffModule implements Module {
         this.#herdrWorkingCount = Math.max(0, herdr.workingCount);
         this.#herdrBlockedCount = Math.max(0, herdr.blockedCount);
         this.#herdrPrimaryLabel = herdr.primaryLabel;
+        this.#herdrTerminals = herdr.terminals ?? [];
       }
 
       if (this.#stopped || !this.#screenLocked) return;
@@ -1213,8 +1320,11 @@ export class PocketHandoffModule implements Module {
       summary: this.buildSummary(),
       needsYouItems: this.#needsYouItems,
       dropTargets: this.#dropTargets,
+      activeAgents: this.#buildActiveAgents(),
+      waitingWorkItemsCount: this.#waitingWorkItemsCount,
       herdrWorkingCount: this.#herdrWorkingCount,
       herdrBlockedCount: this.#herdrBlockedCount,
+      inboxBlockedTerminalsCount: this.#inboxBlockedTerminalsCount,
     });
   }
 

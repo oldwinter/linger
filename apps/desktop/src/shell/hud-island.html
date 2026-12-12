@@ -4,113 +4,208 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+      content="default-src 'none'; font-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
     />
     <title data-t="pageTitle"></title>
     <style>
+      @font-face {
+        font-family: "Geist Variable";
+        font-style: normal;
+        font-display: swap;
+        font-weight: 100 900;
+        src: url("/geist.woff2") format("woff2");
+      }
+
       :root {
         --app-ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
         --hud-inset: 16px;
-        --hud-bg: rgba(255, 255, 255, 0.92);
-        --hud-bg-elevated: rgba(246, 246, 242, 0.94);
-        --hud-border: rgba(26, 25, 24, 0.12);
-        --hud-border-strong: rgba(26, 25, 24, 0.22);
+
+        /* Town Light — warm architectural porcelain (aligned with Quick Panel) */
+        --hud-bg: rgba(253, 253, 250, 0.92);
+        --hud-bg-elevated: rgba(244, 244, 239, 0.88);
+        --hud-footer-bg: rgba(244, 244, 239, 0.72);
+        --hud-code-bg: #f3f3ee;
+        --hud-border: rgba(26, 26, 22, 0.11);
+        --hud-border-strong: rgba(26, 26, 22, 0.18);
+        --hud-divider: rgba(26, 26, 22, 0.08);
+        --hud-sheen: rgba(255, 255, 255, 0.82);
         --hud-shadow:
-          0 0 0 1px rgba(26, 25, 24, 0.08), 0 6px 20px rgba(0, 0, 0, 0.12),
-          0 2px 5px rgba(0, 0, 0, 0.06);
-        --hud-ink: #181816;
-        --hud-body: #32322d;
-        --hud-muted: #57564f;
-        --hud-control: rgba(24, 24, 22, 0.06);
-        --hud-control-hover: rgba(24, 24, 22, 0.12);
-        --hud-action: #181816;
-        --hud-action-hover: #2d2d29;
+          0 0 0 1px rgba(26, 26, 22, 0.08), 0 14px 36px rgba(26, 26, 22, 0.14),
+          0 3px 10px rgba(26, 26, 22, 0.07);
+
+        /* Strictly 3 text roles */
+        --hud-ink: #1a1a16;
+        --hud-body: #4a4941;
+        --hud-muted: #76756b;
+
+        --hud-control: rgba(26, 26, 22, 0.055);
+        --hud-control-hover: rgba(26, 26, 22, 0.1);
+        --hud-row-hover: rgba(26, 26, 22, 0.045);
+        --hud-row-selected: rgba(26, 26, 22, 0.075);
+        --hud-row-selected-sheen: rgba(255, 255, 255, 0.65);
+
+        --hud-action: #1a1a16;
+        --hud-action-hover: #2d2d28;
         --hud-action-ink: #ffffff;
-        --hud-focus: #181816;
+        --hud-focus: #1a1a16;
+        --hud-accent: #1a1a16;
+
+        --hud-kbd-bg: rgba(255, 255, 255, 0.88);
+        --hud-kbd-border: rgba(26, 26, 22, 0.14);
+        --hud-kbd-shadow: rgba(26, 26, 22, 0.08);
+        --hud-kbd-ink: #57564d;
+        --hud-kbd-on-action-bg: rgba(255, 255, 255, 0.18);
+        --hud-kbd-on-action-border: rgba(255, 255, 255, 0.24);
+        --hud-kbd-on-action-ink: #ffffff;
+
+        /* Semantic tones (WCAG AA on Light) */
         --hud-dot-online: #2b8a3e;
         --hud-dot-busy: #b86a00;
-        --hud-dot-offline: #737269;
+        --hud-dot-offline: #76756b;
         --hud-dot-drop: #1c6dd0;
+        --hud-drop-bg: rgba(28, 109, 208, 0.08);
+        --hud-drop-border: rgba(28, 109, 208, 0.34);
+
         --hud-risk-low-strip: #2b8a3e;
-        --hud-risk-low-bg: rgba(43, 138, 62, 0.12);
+        --hud-risk-low-bg: rgba(43, 138, 62, 0.11);
         --hud-risk-low-ink: #1f6c2f;
-        --hud-risk-medium-strip: #c77d00;
-        --hud-risk-medium-bg: rgba(199, 125, 0, 0.14);
+        --hud-risk-medium-strip: #b86a00;
+        --hud-risk-medium-bg: rgba(184, 106, 0, 0.12);
         --hud-risk-medium-ink: #804d00;
         --hud-risk-high-strip: #c92a2a;
-        --hud-risk-high-bg: rgba(201, 42, 42, 0.12);
+        --hud-risk-high-bg: rgba(201, 42, 42, 0.1);
         --hud-risk-high-ink: #a61e1e;
+        --hud-risk-high-border: rgba(201, 42, 42, 0.26);
         --hud-danger-ink: #ffffff;
+
+        --font-sans:
+          "Geist Variable", -apple-system, BlinkMacSystemFont, "PingFang SC",
+          "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI",
+          system-ui, sans-serif;
+        --font-mono:
+          "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo,
+          Consolas, monospace;
+
         color-scheme: light;
       }
 
       @media (prefers-color-scheme: dark) {
         :root:not([data-theme="light"]) {
-          --hud-bg: rgba(28, 28, 25, 0.92);
-          --hud-bg-elevated: rgba(38, 38, 34, 0.94);
-          --hud-border: rgba(242, 241, 237, 0.13);
-          --hud-border-strong: rgba(242, 241, 237, 0.24);
+          /* Raycast Matte Graphite Dark — local surface tokens */
+          --hud-bg: rgba(18, 19, 22, 0.92);
+          --hud-bg-elevated: rgba(30, 32, 38, 0.88);
+          --hud-footer-bg: rgba(12, 13, 16, 0.78);
+          --hud-code-bg: #0b0c0f;
+          --hud-border: rgba(245, 245, 247, 0.11);
+          --hud-border-strong: rgba(245, 245, 247, 0.19);
+          --hud-divider: rgba(245, 245, 247, 0.075);
+          --hud-sheen: rgba(255, 255, 255, 0.08);
           --hud-shadow:
             0 0 0 1px rgba(255, 255, 255, 0.09),
-            0 10px 26px rgba(0, 0, 0, 0.52), 0 2px 6px rgba(0, 0, 0, 0.36);
-          --hud-ink: #f2f1ed;
-          --hud-body: #d7d6cf;
-          --hud-muted: #a6a49b;
-          --hud-control: rgba(242, 241, 237, 0.09);
-          --hud-control-hover: rgba(242, 241, 237, 0.16);
-          --hud-action: #f2f1ed;
+            0 18px 46px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.36);
+
+          --hud-ink: #f5f5f7;
+          --hud-body: #c7cad1;
+          --hud-muted: #8e929b;
+
+          --hud-control: rgba(245, 245, 247, 0.075);
+          --hud-control-hover: rgba(245, 245, 247, 0.14);
+          --hud-row-hover: rgba(245, 245, 247, 0.055);
+          --hud-row-selected: rgba(245, 245, 247, 0.095);
+          --hud-row-selected-sheen: rgba(255, 255, 255, 0.07);
+
+          --hud-action: #f5f5f7;
           --hud-action-hover: #ffffff;
-          --hud-action-ink: #161614;
-          --hud-focus: #f2f1ed;
-          --hud-dot-online: #69db7c;
-          --hud-dot-busy: #fcc419;
-          --hud-dot-offline: #8c8a80;
-          --hud-dot-drop: #74c0fc;
-          --hud-risk-low-strip: #69db7c;
-          --hud-risk-low-bg: rgba(105, 219, 124, 0.16);
+          --hud-action-ink: #07080a;
+          --hud-focus: #ff6363;
+          --hud-accent: #ff6363;
+
+          --hud-kbd-bg: rgba(245, 245, 247, 0.08);
+          --hud-kbd-border: rgba(245, 245, 247, 0.13);
+          --hud-kbd-shadow: rgba(0, 0, 0, 0.38);
+          --hud-kbd-ink: #c7cad1;
+          --hud-kbd-on-action-bg: rgba(7, 8, 10, 0.14);
+          --hud-kbd-on-action-border: rgba(7, 8, 10, 0.2);
+          --hud-kbd-on-action-ink: #07080a;
+
+          --hud-dot-online: #5ed9ac;
+          --hud-dot-busy: #f5bd66;
+          --hud-dot-offline: #8e929b;
+          --hud-dot-drop: #86baff;
+          --hud-drop-bg: rgba(134, 186, 255, 0.1);
+          --hud-drop-border: rgba(134, 186, 255, 0.36);
+
+          --hud-risk-low-strip: #5ed9ac;
+          --hud-risk-low-bg: rgba(94, 217, 172, 0.14);
           --hud-risk-low-ink: #8ce99a;
-          --hud-risk-medium-strip: #fcc419;
-          --hud-risk-medium-bg: rgba(252, 196, 25, 0.16);
+          --hud-risk-medium-strip: #f5bd66;
+          --hud-risk-medium-bg: rgba(245, 189, 102, 0.14);
           --hud-risk-medium-ink: #ffd43b;
-          --hud-risk-high-strip: #ff7a66;
-          --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
-          --hud-risk-high-ink: #ffa899;
-          --hud-danger-ink: #161614;
+          --hud-risk-high-strip: #ff8585;
+          --hud-risk-high-bg: rgba(255, 133, 133, 0.14);
+          --hud-risk-high-ink: #ffb3b3;
+          --hud-risk-high-border: rgba(255, 133, 133, 0.28);
+          --hud-danger-ink: #07080a;
           color-scheme: dark;
         }
       }
 
       :root[data-theme="dark"] {
-        --hud-bg: rgba(28, 28, 25, 0.92);
-        --hud-bg-elevated: rgba(38, 38, 34, 0.94);
-        --hud-border: rgba(242, 241, 237, 0.13);
-        --hud-border-strong: rgba(242, 241, 237, 0.24);
+        --hud-bg: rgba(18, 19, 22, 0.92);
+        --hud-bg-elevated: rgba(30, 32, 38, 0.88);
+        --hud-footer-bg: rgba(12, 13, 16, 0.78);
+        --hud-code-bg: #0b0c0f;
+        --hud-border: rgba(245, 245, 247, 0.11);
+        --hud-border-strong: rgba(245, 245, 247, 0.19);
+        --hud-divider: rgba(245, 245, 247, 0.075);
+        --hud-sheen: rgba(255, 255, 255, 0.08);
         --hud-shadow:
-          0 0 0 1px rgba(255, 255, 255, 0.09), 0 10px 26px rgba(0, 0, 0, 0.52),
-          0 2px 6px rgba(0, 0, 0, 0.36);
-        --hud-ink: #f2f1ed;
-        --hud-body: #d7d6cf;
-        --hud-muted: #a6a49b;
-        --hud-control: rgba(242, 241, 237, 0.09);
-        --hud-control-hover: rgba(242, 241, 237, 0.16);
-        --hud-action: #f2f1ed;
+          0 0 0 1px rgba(255, 255, 255, 0.09), 0 18px 46px rgba(0, 0, 0, 0.58),
+          0 4px 12px rgba(0, 0, 0, 0.36);
+
+        --hud-ink: #f5f5f7;
+        --hud-body: #c7cad1;
+        --hud-muted: #8e929b;
+
+        --hud-control: rgba(245, 245, 247, 0.075);
+        --hud-control-hover: rgba(245, 245, 247, 0.14);
+        --hud-row-hover: rgba(245, 245, 247, 0.055);
+        --hud-row-selected: rgba(245, 245, 247, 0.095);
+        --hud-row-selected-sheen: rgba(255, 255, 255, 0.07);
+
+        --hud-action: #f5f5f7;
         --hud-action-hover: #ffffff;
-        --hud-action-ink: #161614;
-        --hud-focus: #f2f1ed;
-        --hud-dot-online: #69db7c;
-        --hud-dot-busy: #fcc419;
-        --hud-dot-offline: #8c8a80;
-        --hud-dot-drop: #74c0fc;
-        --hud-risk-low-strip: #69db7c;
-        --hud-risk-low-bg: rgba(105, 219, 124, 0.16);
+        --hud-action-ink: #07080a;
+        --hud-focus: #ff6363;
+        --hud-accent: #ff6363;
+
+        --hud-kbd-bg: rgba(245, 245, 247, 0.08);
+        --hud-kbd-border: rgba(245, 245, 247, 0.13);
+        --hud-kbd-shadow: rgba(0, 0, 0, 0.38);
+        --hud-kbd-ink: #c7cad1;
+        --hud-kbd-on-action-bg: rgba(7, 8, 10, 0.14);
+        --hud-kbd-on-action-border: rgba(7, 8, 10, 0.2);
+        --hud-kbd-on-action-ink: #07080a;
+
+        --hud-dot-online: #5ed9ac;
+        --hud-dot-busy: #f5bd66;
+        --hud-dot-offline: #8e929b;
+        --hud-dot-drop: #86baff;
+        --hud-drop-bg: rgba(134, 186, 255, 0.1);
+        --hud-drop-border: rgba(134, 186, 255, 0.36);
+
+        --hud-risk-low-strip: #5ed9ac;
+        --hud-risk-low-bg: rgba(94, 217, 172, 0.14);
         --hud-risk-low-ink: #8ce99a;
-        --hud-risk-medium-strip: #fcc419;
-        --hud-risk-medium-bg: rgba(252, 196, 25, 0.16);
+        --hud-risk-medium-strip: #f5bd66;
+        --hud-risk-medium-bg: rgba(245, 189, 102, 0.14);
         --hud-risk-medium-ink: #ffd43b;
-        --hud-risk-high-strip: #ff7a66;
-        --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
-        --hud-risk-high-ink: #ffa899;
-        --hud-danger-ink: #161614;
+        --hud-risk-high-strip: #ff8585;
+        --hud-risk-high-bg: rgba(255, 133, 133, 0.14);
+        --hud-risk-high-ink: #ffb3b3;
+        --hud-risk-high-border: rgba(255, 133, 133, 0.28);
+        --hud-danger-ink: #07080a;
         color-scheme: dark;
       }
 
@@ -136,59 +231,63 @@
       body {
         padding: var(--hud-inset);
         color: var(--hud-ink);
-        font:
-          12.5px/1.4 -apple-system,
-          BlinkMacSystemFont,
-          "Segoe UI",
-          "PingFang SC",
-          "Microsoft YaHei",
-          "Noto Sans CJK SC",
-          system-ui,
-          sans-serif;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.42;
+        font-synthesis-weight: none;
         -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
       }
 
+      html[lang^="zh"] body {
+        line-break: strict;
+      }
+
+      /* ── Island Shell ── */
       .island {
         position: relative;
         display: flex;
         flex-direction: column;
         width: 100%;
         height: 100%;
-        border-radius: 24px;
+        border-radius: 22px;
         background: var(--hud-bg);
-        backdrop-filter: blur(22px) saturate(1.25);
-        -webkit-backdrop-filter: blur(22px) saturate(1.25);
-        box-shadow: var(--hud-shadow);
+        border: 1px solid var(--hud-border);
+        backdrop-filter: blur(26px) saturate(1.35);
+        -webkit-backdrop-filter: blur(26px) saturate(1.35);
+        box-shadow:
+          inset 0 1px 0 var(--hud-sheen),
+          var(--hud-shadow);
         overflow: hidden;
+        transform-origin: center top;
         transition:
-          transform 150ms var(--app-ease-spring),
-          opacity 150ms var(--app-ease-spring),
-          border-radius 150ms var(--app-ease-spring),
-          box-shadow 150ms var(--app-ease-spring);
+          transform 180ms var(--app-ease-spring),
+          opacity 180ms var(--app-ease-spring),
+          border-radius 180ms var(--app-ease-spring),
+          border-color 150ms var(--ease);
       }
 
       .island[data-expanded="true"] {
-        border-radius: 20px;
+        border-radius: 16px;
       }
 
       .island[data-state="drop_hungry"] {
-        box-shadow:
-          0 0 0 1.5px var(--hud-dot-drop),
-          var(--hud-shadow);
+        border-color: var(--hud-drop-border);
       }
 
       .island[data-state="handoff_ghost"] {
         opacity: 0;
-        transform: scale(0.92) translateY(-6px);
+        transform: scale(0.94) translateY(-6px);
       }
 
+      /* ── Top Capsule / Header Bar (44px) ── */
       .pill-row {
         display: flex;
         align-items: center;
         gap: 8px;
-        height: 48px;
-        min-height: 48px;
-        padding: 0 10px 0 14px;
+        height: 44px;
+        min-height: 44px;
+        padding: 0 8px 0 12px;
         -webkit-app-region: drag;
       }
 
@@ -204,21 +303,26 @@
         min-width: 0;
       }
 
-      .status-dot {
+      .leading-indicator {
+        position: relative;
         flex: none;
-        width: 8px;
-        height: 8px;
-        border-radius: 999px;
-        background: var(--hud-dot-online);
+        width: 20px;
+        height: 20px;
+        display: grid;
+        place-items: center;
       }
 
-      .island[data-state="ambient"] .status-dot[data-tone="online"] {
-        animation: hud-breathe 3.4s ease-in-out infinite;
+      .status-dot {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--hud-dot-online);
+        transition: background-color 140ms var(--ease);
       }
 
       .status-dot[data-tone="busy"] {
         background: var(--hud-dot-busy);
-        animation: hud-pulse 1.6s ease-in-out infinite;
       }
 
       .status-dot[data-tone="offline"],
@@ -246,19 +350,65 @@
         background: var(--hud-risk-high-strip);
       }
 
+      /* SVG Progress Ring for Live Pulse */
+      .progress-ring {
+        width: 18px;
+        height: 18px;
+        display: block;
+      }
+
+      .progress-ring-track {
+        fill: none;
+        stroke: var(--hud-border-strong);
+        stroke-width: 1.75;
+      }
+
+      .progress-ring-arc {
+        fill: none;
+        stroke: var(--hud-dot-busy);
+        stroke-width: 1.75;
+        stroke-linecap: round;
+        transform: rotate(-90deg);
+        transform-origin: 9px 9px;
+        transition:
+          stroke-dashoffset 260ms var(--app-ease-spring),
+          stroke 160ms var(--ease);
+      }
+
+      .progress-ring[data-indeterminate="true"] .progress-ring-arc {
+        animation: hud-ring-spin 1.15s linear infinite;
+      }
+
+      .progress-ring[data-complete="true"] .progress-ring-arc {
+        stroke: var(--hud-dot-online);
+      }
+
+      .progress-ring-check {
+        fill: none;
+        stroke: var(--hud-dot-online);
+        stroke-width: 1.8;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        stroke-dasharray: 12;
+        stroke-dashoffset: 0;
+        animation: hud-check-draw 260ms var(--app-ease-spring) both;
+      }
+
+      /* Compact Monogram Tile (6px radius, not bulky circle) */
       .agent-badge {
         flex: none;
         display: grid;
         place-items: center;
-        width: 22px;
-        height: 22px;
-        border-radius: 999px;
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
         background: var(--hud-control);
         border: 1px solid var(--hud-border);
         color: var(--hud-ink);
+        font-family: var(--font-sans);
         font-size: 10.5px;
-        font-weight: 600;
-        letter-spacing: 0.02em;
+        font-weight: 560;
+        line-height: 1;
       }
 
       .pill-text {
@@ -281,6 +431,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+        font-size: 13px;
         font-weight: 500;
         color: var(--hud-ink);
       }
@@ -288,45 +439,74 @@
       .pill-secondary {
         flex: none;
         color: var(--hud-muted);
-        font-size: 11.5px;
+        font-family: var(--font-mono);
+        font-size: 11px;
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
       }
 
       .count-pill {
         flex: none;
-        padding: 1px 6px;
-        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 5px;
         background: var(--hud-control);
         border: 1px solid var(--hud-border);
-        color: var(--hud-ink);
-        font-size: 11px;
-        font-weight: 600;
+        color: var(--hud-body);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1;
         font-variant-numeric: tabular-nums;
       }
 
+      .pill-meta-dot {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 5px;
+        background: var(--hud-risk-medium-bg);
+        color: var(--hud-risk-medium-ink);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 500;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pill-meta-dot[data-tone="blocked"] {
+        background: var(--hud-risk-high-bg);
+        color: var(--hud-risk-high-ink);
+      }
+
+      /* ── Right Pill Controls ── */
       .pill-controls {
         flex: none;
         display: flex;
         align-items: center;
-        gap: 4px;
+        gap: 2px;
         -webkit-app-region: no-drag;
       }
 
       .icon-btn {
         display: grid;
         place-items: center;
-        width: 26px;
-        height: 26px;
+        width: 24px;
+        height: 24px;
         padding: 0;
         border: 0;
-        border-radius: 999px;
+        border-radius: 6px;
         background: transparent;
         color: var(--hud-muted);
         cursor: pointer;
         transition:
-          background-color 120ms ease,
-          color 120ms ease;
+          background-color 110ms var(--ease),
+          color 110ms var(--ease);
       }
 
       .icon-btn:hover:not(:disabled) {
@@ -334,31 +514,338 @@
         color: var(--hud-ink);
       }
 
+      .icon-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+
+      .icon-btn svg {
+        transition: transform 180ms var(--app-ease-spring);
+      }
+
+      .island[data-expanded="true"] #toggle-expand-btn svg {
+        transform: rotate(180deg);
+      }
+
       .icon-btn:focus-visible,
       .btn:focus-visible,
-      .drop-target-pill:focus-visible {
-        outline: 2px solid var(--hud-focus);
+      .drop-target-pill:focus-visible,
+      .hub-row:focus-visible {
+        outline: 1.5px solid var(--hud-focus);
         outline-offset: 1px;
       }
 
+      /* ── Tactile Raycast Keycap ── */
+      kbd.keycap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 4px;
+        background: var(--hud-kbd-bg);
+        border: 1px solid var(--hud-kbd-border);
+        box-shadow: 0 1px 0 var(--hud-kbd-shadow);
+        color: var(--hud-kbd-ink);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 1;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .btn-primary kbd.keycap {
+        background: var(--hud-kbd-on-action-bg);
+        border-color: var(--hud-kbd-on-action-border);
+        box-shadow: none;
+        color: var(--hud-kbd-on-action-ink);
+      }
+
+      .btn-danger kbd.keycap {
+        background: rgba(0, 0, 0, 0.14);
+        border-color: rgba(0, 0, 0, 0.18);
+        box-shadow: none;
+        color: var(--hud-danger-ink);
+      }
+
+      /* ── Shared Drawer Container ── */
       .drawer {
         flex: 1;
         min-height: 0;
         display: flex;
         flex-direction: column;
-        border-top: 1px solid var(--hud-border);
+        border-top: 1px solid var(--hud-divider);
         -webkit-app-region: no-drag;
-        animation: hud-drawer-in 150ms var(--app-ease-spring);
+        animation: hud-drawer-in 170ms var(--app-ease-spring) both;
       }
 
-      /* Drop-hungry panel */
+      /* ── Raycast Grounded Footer Bar (34px) ── */
+      .hud-footer {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        height: 34px;
+        min-height: 34px;
+        padding: 0 12px;
+        border-top: 1px solid var(--hud-divider);
+        background: var(--hud-footer-bg);
+      }
+
+      .hud-footer-left {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex: 1;
+        min-width: 0;
+      }
+
+      .brand-mark {
+        flex: none;
+        width: 14px;
+        height: 14px;
+        color: var(--hud-muted);
+        display: block;
+      }
+
+      .hud-footer-meta {
+        color: var(--hud-muted);
+        font-size: 11.5px;
+        line-height: 16px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .hud-footer-right {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .footer-hint-pair {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        color: var(--hud-muted);
+        font-size: 11px;
+        line-height: 1;
+        white-space: nowrap;
+      }
+
+      .footer-sep {
+        width: 1px;
+        height: 12px;
+        background: var(--hud-divider);
+      }
+
+      /* ── View 1: Activity & Quick Command Hub ── */
+      .hub-panel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .hub-scroll {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 6px 8px 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .hub-section-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 5px 8px 3px;
+        font-size: 11px;
+        line-height: 14px;
+        font-weight: 500;
+        color: var(--hud-muted);
+      }
+
+      .hub-section-header:first-child {
+        padding-top: 2px;
+      }
+
+      .hub-section-count {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--hud-muted);
+      }
+
+      .hub-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        width: 100%;
+        height: 32px;
+        min-height: 32px;
+        padding: 0 8px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--hud-ink);
+        font-family: var(--font-sans);
+        text-align: left;
+        cursor: pointer;
+        transition:
+          background-color 90ms var(--ease),
+          color 90ms var(--ease);
+      }
+
+      .hub-row:hover {
+        background: var(--hud-row-hover);
+      }
+
+      .hub-row[data-selected="true"] {
+        background: var(--hud-row-selected);
+        box-shadow: inset 0 1px 0 var(--hud-row-selected-sheen);
+      }
+
+      .hub-row-icon {
+        flex: none;
+        width: 18px;
+        height: 18px;
+        display: grid;
+        place-items: center;
+        color: var(--hud-muted);
+      }
+
+      .hub-row[data-selected="true"] .hub-row-icon {
+        color: var(--hud-ink);
+      }
+
+      .hub-agent-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--hud-dot-busy);
+      }
+
+      .hub-agent-dot[data-status="blocked"] {
+        background: var(--hud-risk-high-strip);
+      }
+
+      .hub-agent-dot[data-status="computer_use"] {
+        background: var(--hud-dot-drop);
+      }
+
+      .hub-row-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+      }
+
+      .hub-row-title {
+        flex: 0 0 auto;
+        max-width: 124px;
+        font-size: 13px;
+        line-height: 18px;
+        font-weight: 480;
+        color: var(--hud-ink);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .hub-row-detail {
+        flex: 1 1 0;
+        min-width: 0;
+        font-size: 11.5px;
+        line-height: 16px;
+        color: var(--hud-muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .hub-row-accessory {
+        flex: none;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .machine-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 5px;
+        background: var(--hud-control);
+        border: 1px solid var(--hud-divider);
+        color: var(--hud-body);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        line-height: 1;
+        max-width: 92px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .machine-chip[data-remote="true"] {
+        border-color: var(--hud-border-strong);
+      }
+
+      .status-tag {
+        display: inline-flex;
+        align-items: center;
+        height: 18px;
+        padding: 0 6px;
+        border-radius: 5px;
+        background: var(--hud-risk-medium-bg);
+        color: var(--hud-risk-medium-ink);
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .status-tag[data-tone="blocked"] {
+        background: var(--hud-risk-high-bg);
+        color: var(--hud-risk-high-ink);
+      }
+
+      kbd.keycap.hub-enter-keycap {
+        display: none;
+      }
+
+      .hub-row[data-selected="true"] kbd.keycap.hub-enter-keycap {
+        display: inline-flex;
+      }
+
+      /* ── View 2: Drop-Hungry File Handoff Panel ── */
       .drop-panel {
         flex: 1;
         min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 7px;
-        padding: 9px 14px 11px;
+      }
+
+      .drop-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 10px 12px 12px;
       }
 
       .drop-header {
@@ -371,14 +858,9 @@
 
       .drop-target-label {
         color: var(--hud-muted);
-        font-size: 11.5px;
+        font-size: 11px;
         font-weight: 500;
-        line-height: 1.4;
-      }
-
-      .drop-close-btn {
-        width: 22px;
-        height: 22px;
+        line-height: 14px;
       }
 
       .drop-targets {
@@ -392,60 +874,59 @@
         flex: none;
         display: inline-flex;
         align-items: center;
-        gap: 5px;
-        max-width: 158px;
-        padding: 4px 9px 4px 6px;
-        border: 1px solid var(--hud-border-strong);
-        border-radius: 999px;
+        gap: 6px;
+        max-width: 176px;
+        height: 28px;
+        padding: 0 9px 0 5px;
+        border: 1px solid var(--hud-border);
+        border-radius: 8px;
         background: var(--hud-bg-elevated);
-        color: var(--hud-ink);
-        font: inherit;
-        font-size: 11.5px;
-        font-weight: 500;
-        line-height: 1.3;
+        color: var(--hud-body);
+        font-family: var(--font-sans);
+        font-size: 12px;
+        font-weight: 480;
+        line-height: 1;
         cursor: pointer;
         transition:
-          background-color 120ms ease,
-          border-color 120ms ease,
-          box-shadow 120ms ease,
-          transform 120ms ease;
+          background-color 110ms var(--ease),
+          border-color 110ms var(--ease),
+          color 110ms var(--ease);
       }
 
       .drop-target-pill:hover {
         background: var(--hud-control-hover);
+        color: var(--hud-ink);
       }
 
       .drop-target-pill[data-selected="true"] {
-        border-color: var(--hud-dot-drop);
-        background: rgba(28, 109, 208, 0.12);
-      }
-
-      :root[data-theme="dark"] .drop-target-pill[data-selected="true"] {
-        background: rgba(116, 192, 252, 0.16);
+        border-color: var(--hud-border-strong);
+        background: var(--hud-row-selected);
+        color: var(--hud-ink);
+        box-shadow: inset 0 1px 0 var(--hud-row-selected-sheen);
       }
 
       .drop-target-pill[data-drag-hover="true"] {
         border-color: var(--hud-dot-drop);
-        background: rgba(28, 109, 208, 0.22);
-        box-shadow: 0 0 0 2px rgba(28, 109, 208, 0.25);
-        transform: scale(1.03);
-      }
-
-      :root[data-theme="dark"] .drop-target-pill[data-drag-hover="true"] {
-        background: rgba(116, 192, 252, 0.26);
-        box-shadow: 0 0 0 2px rgba(116, 192, 252, 0.3);
+        background: var(--hud-drop-bg);
+        color: var(--hud-ink);
       }
 
       .drop-target-pill-avatar {
         flex: none;
         display: grid;
         place-items: center;
-        width: 16px;
-        height: 16px;
-        border-radius: 999px;
+        width: 18px;
+        height: 18px;
+        border-radius: 5px;
         background: var(--hud-control);
-        font-size: 9.5px;
-        font-weight: 600;
+        color: var(--hud-ink);
+        font-size: 10px;
+        font-weight: 560;
+      }
+
+      .drop-target-pill[data-selected="true"] .drop-target-pill-avatar {
+        background: var(--hud-action);
+        color: var(--hud-action-ink);
       }
 
       .drop-target-pill-name {
@@ -456,40 +937,56 @@
 
       .drop-zone {
         flex: 1;
-        min-height: 58px;
+        min-height: 76px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 3px;
-        padding: 8px 10px;
-        border: 1.5px dashed var(--hud-dot-drop);
-        border-radius: 12px;
-        background: var(--hud-bg-elevated);
+        gap: 4px;
+        padding: 12px 14px;
+        border: 1px dashed var(--hud-border-strong);
+        border-radius: 10px;
+        background: var(--hud-code-bg);
         text-align: center;
+        transition:
+          border-color 120ms var(--ease),
+          background-color 120ms var(--ease);
       }
 
-      .drop-zone-title {
-        flex: none;
-        font-weight: 600;
-        color: var(--hud-ink);
-        font-size: 13px;
-        line-height: 1.4;
+      .drop-zone[data-active="true"] {
+        border-color: var(--hud-dot-drop);
+        background: var(--hud-drop-bg);
+      }
+
+      .drop-zone-icon {
+        width: 18px;
+        height: 18px;
+        color: var(--hud-muted);
+        margin-bottom: 2px;
       }
 
       .drop-zone-sub {
         flex: none;
-        color: var(--hud-muted);
-        font-size: 11.5px;
+        color: var(--hud-body);
+        font-size: 12px;
+        font-weight: 480;
         line-height: 1.4;
+      }
+
+      .drop-zone-limits {
+        flex: none;
+        color: var(--hud-muted);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        line-height: 1.35;
+        font-variant-numeric: tabular-nums;
       }
 
       .inline-feedback {
         flex: none;
-        min-height: 17px;
         margin: 0;
         font-size: 11.5px;
-        line-height: 1.4;
+        line-height: 16px;
         color: var(--hud-muted);
         overflow: hidden;
         text-overflow: ellipsis;
@@ -506,14 +1003,15 @@
         font-weight: 500;
       }
 
-      /* Decision confirmation hold panel */
+      /* ── View 3: Decision Confirmation Hold Panel ── */
       .decision-confirm-panel {
+        position: relative;
         flex: 1;
         min-height: 0;
         display: flex;
         align-items: center;
-        gap: 10px;
-        padding: 14px 16px;
+        gap: 12px;
+        padding: 12px 14px 14px;
       }
 
       .confirm-icon {
@@ -522,11 +1020,11 @@
         place-items: center;
         width: 28px;
         height: 28px;
-        border-radius: 999px;
+        border-radius: 8px;
         background: var(--hud-risk-low-bg);
         color: var(--hud-risk-low-ink);
-        font-size: 14px;
-        font-weight: 700;
+        font-size: 13px;
+        font-weight: 600;
       }
 
       .decision-confirm-panel[data-decision="deny"] .confirm-icon {
@@ -546,57 +1044,59 @@
         flex: none;
         margin: 0;
         font-size: 13px;
-        line-height: 1.4;
-        font-weight: 600;
-        color: var(--hud-risk-low-ink);
-      }
-
-      .decision-confirm-panel[data-decision="deny"] .confirm-title {
-        color: var(--hud-risk-high-ink);
+        line-height: 18px;
+        font-weight: 560;
+        color: var(--hud-ink);
       }
 
       .confirm-subtitle {
         flex: none;
         margin: 0;
-        font-size: 11.5px;
-        line-height: 1.4;
+        font-size: 12px;
+        line-height: 16px;
         color: var(--hud-muted);
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
 
-      /* Needs You panel */
+      .confirm-timer-bar {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 2px;
+        background: var(--hud-divider);
+        overflow: hidden;
+      }
+
+      .confirm-timer-fill {
+        width: 100%;
+        height: 100%;
+        background: var(--hud-risk-low-strip);
+        transform-origin: left center;
+        animation: hud-drain 1200ms linear forwards;
+      }
+
+      .decision-confirm-panel[data-decision="deny"] .confirm-timer-fill {
+        background: var(--hud-risk-high-strip);
+      }
+
+      /* ── View 4: Needs You Approval Panel ── */
       .needs-you-panel {
-        position: relative;
         flex: 1;
         min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 9px 14px 11px 18px;
       }
 
-      .risk-strip {
-        position: absolute;
-        top: 8px;
-        bottom: 8px;
-        left: 6px;
-        width: 4px;
-        border-radius: 999px;
-        background: var(--hud-risk-medium-strip);
-      }
-
-      .needs-you-panel[data-risk="low"] .risk-strip {
-        background: var(--hud-risk-low-strip);
-      }
-
-      .needs-you-panel[data-risk="medium"] .risk-strip {
-        background: var(--hud-risk-medium-strip);
-      }
-
-      .needs-you-panel[data-risk="high"] .risk-strip {
-        background: var(--hud-risk-high-strip);
+      .ny-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px 14px 10px;
       }
 
       .ny-header {
@@ -604,26 +1104,39 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 6px;
+        gap: 8px;
       }
 
       .ny-meta {
         flex: none;
         display: flex;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         min-width: 0;
         max-width: 100%;
       }
 
       .risk-badge {
         flex: none;
-        padding: 1px 7px;
-        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 20px;
+        padding: 0 7px;
+        border-radius: 5px;
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 540;
+        line-height: 1;
         background: var(--hud-risk-medium-bg);
         color: var(--hud-risk-medium-ink);
+      }
+
+      .risk-badge::before {
+        content: "";
+        width: 5px;
+        height: 5px;
+        border-radius: 999px;
+        background: var(--hud-risk-medium-strip);
       }
 
       .needs-you-panel[data-risk="low"] .risk-badge {
@@ -631,9 +1144,17 @@
         color: var(--hud-risk-low-ink);
       }
 
+      .needs-you-panel[data-risk="low"] .risk-badge::before {
+        background: var(--hud-risk-low-strip);
+      }
+
       .needs-you-panel[data-risk="high"] .risk-badge {
         background: var(--hud-risk-high-bg);
         color: var(--hud-risk-high-ink);
+      }
+
+      .needs-you-panel[data-risk="high"] .risk-badge::before {
+        background: var(--hud-risk-high-strip);
       }
 
       .ny-requester {
@@ -641,29 +1162,40 @@
         text-overflow: ellipsis;
         white-space: nowrap;
         color: var(--hud-muted);
-        font-size: 11.5px;
+        font-size: 12px;
       }
 
       .pager {
         flex: none;
-        display: flex;
+        display: inline-flex;
         align-items: center;
         gap: 2px;
+        padding: 1px;
+        border-radius: 6px;
+        background: var(--hud-control);
+        border: 1px solid var(--hud-divider);
+      }
+
+      .pager .icon-btn {
+        width: 20px;
+        height: 20px;
+        border-radius: 4px;
       }
 
       .pager-count {
-        color: var(--hud-muted);
-        font-size: 11px;
+        color: var(--hud-body);
+        font-family: var(--font-mono);
+        font-size: 10.5px;
         font-variant-numeric: tabular-nums;
-        padding: 0 3px;
+        padding: 0 4px;
       }
 
       .ny-title {
         flex: none;
         margin: 0;
-        font-size: 13px;
-        line-height: 1.4;
-        font-weight: 600;
+        font-size: 13.5px;
+        line-height: 1.42;
+        font-weight: 540;
         color: var(--hud-ink);
         display: -webkit-box;
         -webkit-box-orient: vertical;
@@ -675,13 +1207,14 @@
       .ny-summary {
         flex: none;
         margin: 0;
-        padding: 5px 8px;
+        padding: 7px 10px;
         border-radius: 8px;
-        background: var(--hud-bg-elevated);
-        border: 1px solid var(--hud-border);
+        background: var(--hud-code-bg);
+        border: 1px solid var(--hud-divider);
         color: var(--hud-body);
+        font-family: var(--font-mono);
         font-size: 11.5px;
-        line-height: 1.38;
+        line-height: 1.45;
         display: -webkit-box;
         -webkit-box-orient: vertical;
         -webkit-line-clamp: 2;
@@ -696,21 +1229,29 @@
       .high-risk-banner {
         flex: none;
         display: flex;
-        flex-direction: column;
-        gap: 4px;
-        padding: 6px 9px;
-        border-radius: 9px;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
         background: var(--hud-risk-high-bg);
-        border: 1px solid var(--hud-risk-high-strip);
+        border: 1px solid var(--hud-risk-high-border);
+      }
+
+      .high-risk-icon {
+        flex: none;
+        width: 14px;
+        height: 14px;
+        margin-top: 2px;
+        color: var(--hud-risk-high-strip);
       }
 
       .high-risk-text {
-        flex: none;
+        flex: 1;
         margin: 0;
         font-size: 11.5px;
-        line-height: 1.38;
+        line-height: 1.42;
         color: var(--hud-risk-high-ink);
-        font-weight: 500;
+        font-weight: 480;
       }
 
       .ny-actions {
@@ -718,26 +1259,37 @@
         display: flex;
         align-items: center;
         gap: 6px;
-        margin-top: auto;
+        padding-top: 4px;
       }
 
       .btn {
-        padding: 5px 11px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 10px;
         border: 1px solid transparent;
-        border-radius: 8px;
-        font: inherit;
+        border-radius: 7px;
+        font-family: var(--font-sans);
         font-size: 12px;
         font-weight: 500;
+        line-height: 1;
         cursor: pointer;
         white-space: nowrap;
         transition:
-          background-color 120ms ease,
-          border-color 120ms ease,
-          opacity 120ms ease;
+          background-color 110ms var(--ease),
+          border-color 110ms var(--ease),
+          transform 90ms var(--ease),
+          opacity 110ms var(--ease);
+      }
+
+      .btn:active:not(:disabled) {
+        transform: scale(0.98);
       }
 
       .btn:disabled {
-        opacity: 0.48;
+        opacity: 0.45;
         cursor: default;
       }
 
@@ -756,7 +1308,7 @@
       }
 
       .btn-danger:hover:not(:disabled) {
-        filter: brightness(0.92);
+        filter: brightness(0.94);
       }
 
       .btn-secondary {
@@ -771,19 +1323,20 @@
 
       .btn-link {
         margin-left: auto;
-        padding: 5px 8px;
+        padding: 0 8px;
         background: transparent;
         color: var(--hud-muted);
       }
 
       .btn-link:hover:not(:disabled) {
-        background: var(--hud-control);
+        background: var(--hud-row-hover);
         color: var(--hud-ink);
       }
 
       .shortcut-hint {
         flex: none;
         color: var(--hud-muted);
+        font-family: var(--font-mono);
         font-size: 10.5px;
         line-height: 1.4;
         overflow: hidden;
@@ -791,27 +1344,30 @@
         white-space: nowrap;
       }
 
-      @keyframes hud-breathe {
-        0%,
-        100% {
-          opacity: 0.55;
-          transform: scale(0.95);
+      @keyframes hud-ring-spin {
+        from {
+          transform: rotate(-90deg);
         }
-        50% {
-          opacity: 1;
-          transform: scale(1.08);
+        to {
+          transform: rotate(270deg);
         }
       }
 
-      @keyframes hud-pulse {
-        0%,
-        100% {
-          opacity: 0.65;
-          transform: scale(0.92);
+      @keyframes hud-check-draw {
+        from {
+          stroke-dashoffset: 12;
         }
-        50% {
-          opacity: 1;
-          transform: scale(1.18);
+        to {
+          stroke-dashoffset: 0;
+        }
+      }
+
+      @keyframes hud-drain {
+        from {
+          transform: scaleX(1);
+        }
+        to {
+          transform: scaleX(0);
         }
       }
 
@@ -830,9 +1386,14 @@
         .island,
         .drawer,
         .icon-btn,
+        .icon-btn svg,
         .btn,
         .drop-target-pill,
-        .status-dot {
+        .hub-row,
+        .status-dot,
+        .progress-ring-arc,
+        .progress-ring-check,
+        .confirm-timer-fill {
           animation: none !important;
           transition: none !important;
         }
@@ -850,8 +1411,34 @@
     >
       <header class="pill-row" id="pill-row">
         <div class="pill-leading">
-          <span class="status-dot" id="status-dot" data-tone="online"></span>
-          <span class="agent-badge" id="agent-badge" hidden>A</span>
+          <div class="leading-indicator" id="leading-indicator">
+            <span class="status-dot" id="status-dot" data-tone="online"></span>
+            <svg
+              class="progress-ring"
+              id="progress-ring"
+              viewBox="0 0 18 18"
+              aria-hidden="true"
+              hidden
+            >
+              <circle class="progress-ring-track" cx="9" cy="9" r="7" />
+              <circle
+                class="progress-ring-arc"
+                id="progress-ring-arc"
+                cx="9"
+                cy="9"
+                r="7"
+                stroke-dasharray="43.98"
+                stroke-dashoffset="30"
+              />
+              <path
+                class="progress-ring-check"
+                id="progress-ring-check"
+                d="M6.2 9.2L8.2 11.2L12 7.2"
+                hidden
+              />
+            </svg>
+            <span class="agent-badge" id="agent-badge" hidden>A</span>
+          </div>
           <div class="pill-text">
             <span
               class="pill-primary"
@@ -860,6 +1447,7 @@
             ></span>
             <span class="pill-secondary" id="pill-secondary" hidden></span>
             <span class="count-pill" id="count-pill" hidden></span>
+            <span class="pill-meta-dot" id="pill-meta-dot" hidden></span>
           </div>
         </div>
         <div class="pill-controls">
@@ -867,7 +1455,6 @@
             class="icon-btn"
             id="toggle-expand-btn"
             type="button"
-            hidden
             data-t-title="expandHud"
             data-t-aria-label="expandHud"
           >
@@ -879,7 +1466,7 @@
               aria-hidden="true"
             >
               <path
-                d="M4 6.5L8 10.5L12 6.5"
+                d="M4.5 6.5L8 10L11.5 6.5"
                 stroke="currentColor"
                 stroke-width="1.6"
                 stroke-linecap="round"
@@ -936,6 +1523,29 @@
           </button>
           <button
             class="icon-btn"
+            id="drop-close-btn"
+            type="button"
+            hidden
+            data-t-title="closeDropPanel"
+            data-t-aria-label="closeDropPanel"
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
             id="hide-btn"
             type="button"
             data-t-title="hideHud"
@@ -960,58 +1570,101 @@
       </header>
 
       <div class="drawer" id="drawer" hidden>
-        <div class="drop-panel" id="drop-panel" hidden>
-          <div class="drop-header">
-            <span class="drop-target-label" data-t="dropTargetLabel"></span>
-            <button
-              class="icon-btn drop-close-btn"
-              id="drop-close-btn"
-              type="button"
-              data-t-title="closeDropPanel"
-              data-t-aria-label="closeDropPanel"
-            >
+        <!-- View 1: Activity & Quick Command Hub -->
+        <div class="hub-panel" id="hub-panel" hidden>
+          <div class="hub-scroll" id="hub-list" role="listbox"></div>
+          <footer class="hud-footer">
+            <div class="hud-footer-left">
               <svg
-                width="11"
-                height="11"
+                class="brand-mark"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="2"
+                  y="2"
+                  width="12"
+                  height="12"
+                  rx="3.5"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                />
+                <circle cx="8" cy="8" r="2.2" fill="currentColor" />
+              </svg>
+              <span class="hud-footer-meta" id="hub-footer-meta"></span>
+            </div>
+            <div class="hud-footer-right">
+              <span class="footer-hint-pair">
+                <span data-t="footerSelectHint"></span>
+                <kbd class="keycap">↵</kbd>
+              </span>
+              <span class="footer-sep" aria-hidden="true"></span>
+              <span class="footer-hint-pair">
+                <kbd class="keycap">Esc</kbd>
+              </span>
+            </div>
+          </footer>
+        </div>
+
+        <!-- View 2: Drop-Hungry File Handoff -->
+        <div class="drop-panel" id="drop-panel" hidden>
+          <div class="drop-body">
+            <div class="drop-header">
+              <span class="drop-target-label" data-t="dropTargetLabel"></span>
+            </div>
+            <div
+              class="drop-targets"
+              id="drop-targets"
+              role="group"
+              data-t-aria-label="dropTargetLabel"
+            ></div>
+            <div class="drop-zone" id="drop-zone">
+              <svg
+                class="drop-zone-icon"
                 viewBox="0 0 16 16"
                 fill="none"
                 aria-hidden="true"
               >
                 <path
-                  d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                  d="M8 10.5V3M8 3L5.25 5.75M8 3L10.75 5.75M3 12.5H13"
                   stroke="currentColor"
-                  stroke-width="1.6"
+                  stroke-width="1.5"
                   stroke-linecap="round"
+                  stroke-linejoin="round"
                 />
               </svg>
-            </button>
+              <div
+                class="drop-zone-sub"
+                id="drop-zone-sub"
+                data-t="dropSubtitle"
+              ></div>
+              <div
+                class="drop-zone-limits"
+                id="drop-zone-limits"
+                data-t="dropLimitsHint"
+              ></div>
+            </div>
           </div>
-          <div
-            class="drop-targets"
-            id="drop-targets"
-            role="group"
-            data-t-aria-label="dropTargetLabel"
-          ></div>
-          <div class="drop-zone" id="drop-zone">
-            <div
-              class="drop-zone-title"
-              id="drop-zone-title"
-              data-t="dropTitle"
-            ></div>
-            <div
-              class="drop-zone-sub"
-              id="drop-zone-sub"
-              data-t="dropSubtitle"
-            ></div>
-          </div>
-          <p
-            class="inline-feedback"
-            id="drop-status"
-            role="status"
-            aria-live="polite"
-          ></p>
+          <footer class="hud-footer">
+            <div class="hud-footer-left">
+              <p
+                class="inline-feedback"
+                id="drop-status"
+                role="status"
+                aria-live="polite"
+              ></p>
+            </div>
+            <div class="hud-footer-right">
+              <span class="footer-hint-pair">
+                <span data-t="footerCloseHint"></span>
+                <kbd class="keycap">Esc</kbd>
+              </span>
+            </div>
+          </footer>
         </div>
 
+        <!-- View 3: Decision Confirmation Hold -->
         <div
           class="decision-confirm-panel"
           id="decision-confirm-panel"
@@ -1025,114 +1678,159 @@
             <p class="confirm-title" id="confirm-title"></p>
             <p class="confirm-subtitle" id="confirm-subtitle" hidden></p>
           </div>
+          <div class="confirm-timer-bar" aria-hidden="true">
+            <div class="confirm-timer-fill" id="confirm-timer-fill"></div>
+          </div>
         </div>
 
+        <!-- View 4: Needs You Approval Drawer -->
         <div
           class="needs-you-panel"
           id="needs-you-panel"
           data-risk="medium"
           hidden
         >
-          <div class="risk-strip" aria-hidden="true"></div>
-          <div class="ny-header">
-            <div class="ny-meta">
-              <span class="risk-badge" id="ny-risk-badge"></span>
-              <span class="ny-requester" id="ny-requester"></span>
-            </div>
-            <div class="pager" id="ny-pager" hidden>
-              <button
-                class="icon-btn"
-                id="ny-prev"
-                type="button"
-                data-t-title="prevItem"
-                data-t-aria-label="prevItem"
-              >
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
+          <div class="ny-body">
+            <div class="ny-header">
+              <div class="ny-meta">
+                <span class="risk-badge" id="ny-risk-badge"></span>
+                <span class="ny-requester" id="ny-requester"></span>
+              </div>
+              <div class="pager" id="ny-pager" hidden>
+                <button
+                  class="icon-btn"
+                  id="ny-prev"
+                  type="button"
+                  data-t-title="prevItem"
+                  data-t-aria-label="prevItem"
                 >
-                  <path
-                    d="M10 4L6 8L10 12"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
-              <span class="pager-count" id="ny-pager-count"></span>
-              <button
-                class="icon-btn"
-                id="ny-next"
-                type="button"
-                data-t-title="nextItem"
-                data-t-aria-label="nextItem"
-              >
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M10 4L6 8L10 12"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+                <span class="pager-count" id="ny-pager-count"></span>
+                <button
+                  class="icon-btn"
+                  id="ny-next"
+                  type="button"
+                  data-t-title="nextItem"
+                  data-t-aria-label="nextItem"
                 >
-                  <path
-                    d="M6 4L10 8L6 12"
-                    stroke="currentColor"
-                    stroke-width="1.6"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M6 4L10 8L6 12"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
+              </div>
             </div>
-          </div>
 
-          <p class="ny-title" id="ny-title"></p>
-          <p class="ny-summary" id="ny-action-summary" hidden></p>
+            <p class="ny-title" id="ny-title"></p>
+            <p class="ny-summary" id="ny-action-summary" hidden></p>
 
-          <div class="high-risk-banner" id="ny-high-risk-banner" hidden>
-            <p class="high-risk-text" data-t="highRiskNotice"></p>
-          </div>
+            <div class="high-risk-banner" id="ny-high-risk-banner" hidden>
+              <svg
+                class="high-risk-icon"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M8 2.2L14.2 13H1.8L8 2.2Z"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M8 6.2V9.2M8 11.1H8.01"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                />
+              </svg>
+              <p class="high-risk-text" data-t="highRiskNotice"></p>
+            </div>
 
-          <div class="ny-actions" id="ny-primary-actions">
-            <button
-              class="btn btn-primary"
-              id="ny-approve-btn"
-              type="button"
-              data-t="approve"
-            ></button>
-            <button
-              class="btn btn-primary"
-              id="ny-high-open-btn"
-              type="button"
+            <div class="ny-actions" id="ny-primary-actions">
+              <button class="btn btn-primary" id="ny-approve-btn" type="button">
+                <span id="ny-approve-label" data-t="approve"></span>
+                <kbd class="keycap" id="ny-approve-kbd">⌘↵</kbd>
+              </button>
+              <button
+                class="btn btn-primary"
+                id="ny-high-open-btn"
+                type="button"
+                hidden
+                data-t="openInLinger"
+              ></button>
+              <button
+                class="btn btn-secondary"
+                id="ny-decline-btn"
+                type="button"
+              >
+                <span id="ny-decline-label" data-t="decline"></span>
+                <kbd class="keycap" id="ny-decline-kbd">⌘⌫</kbd>
+              </button>
+              <button
+                class="btn btn-link"
+                id="ny-open-btn"
+                type="button"
+                data-t="openInLinger"
+              ></button>
+            </div>
+
+            <p
+              class="inline-feedback"
+              id="ny-status"
+              role="status"
+              aria-live="polite"
               hidden
-              data-t="openInLinger"
-            ></button>
-            <button
-              class="btn btn-secondary"
-              id="ny-decline-btn"
-              type="button"
-              data-t="decline"
-            ></button>
-            <button
-              class="btn btn-link"
-              id="ny-open-btn"
-              type="button"
-              data-t="openInLinger"
-            ></button>
+            ></p>
           </div>
-
-          <p
-            class="inline-feedback"
-            id="ny-status"
-            role="status"
-            aria-live="polite"
-            hidden
-          ></p>
-          <div class="shortcut-hint" id="shortcut-hint"></div>
+          <footer class="hud-footer">
+            <div class="hud-footer-left">
+              <svg
+                class="brand-mark"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="2"
+                  y="2"
+                  width="12"
+                  height="12"
+                  rx="3.5"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                />
+                <circle cx="8" cy="8" r="2.2" fill="currentColor" />
+              </svg>
+              <div class="shortcut-hint" id="shortcut-hint"></div>
+            </div>
+          </footer>
         </div>
       </div>
     </section>
@@ -1143,22 +1841,31 @@
       const DECISION_CONFIRM_MS = 1_200;
       const MAX_DROP_TARGET_PILLS = 5;
       const PILL_CLICK_MAX_DELTA_PX = 4;
+      const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
 
       const island = document.getElementById("island");
       const pillRow = document.getElementById("pill-row");
       const pillText = pillRow.querySelector(".pill-text");
       const statusDot = document.getElementById("status-dot");
+      const progressRing = document.getElementById("progress-ring");
+      const progressRingArc = document.getElementById("progress-ring-arc");
+      const progressRingCheck = document.getElementById("progress-ring-check");
       const agentBadge = document.getElementById("agent-badge");
       const pillPrimary = document.getElementById("pill-primary");
       const pillSecondary = document.getElementById("pill-secondary");
       const countPill = document.getElementById("count-pill");
+      const pillMetaDot = document.getElementById("pill-meta-dot");
       const toggleExpandBtn = document.getElementById("toggle-expand-btn");
       const openDropBtn = document.getElementById("open-drop-btn");
       const resetPosBtn = document.getElementById("reset-pos-btn");
+      const dropCloseBtn = document.getElementById("drop-close-btn");
       const hideBtn = document.getElementById("hide-btn");
       const drawer = document.getElementById("drawer");
+      const hubPanel = document.getElementById("hub-panel");
+      const hubList = document.getElementById("hub-list");
+      const hubFooterMeta = document.getElementById("hub-footer-meta");
       const dropPanel = document.getElementById("drop-panel");
-      const dropCloseBtn = document.getElementById("drop-close-btn");
+      const dropZone = document.getElementById("drop-zone");
       const dropTargetsEl = document.getElementById("drop-targets");
       const dropStatus = document.getElementById("drop-status");
       const decisionConfirmPanel = document.getElementById(
@@ -1167,6 +1874,7 @@
       const confirmIcon = document.getElementById("confirm-icon");
       const confirmTitle = document.getElementById("confirm-title");
       const confirmSubtitle = document.getElementById("confirm-subtitle");
+      const confirmTimerFill = document.getElementById("confirm-timer-fill");
       const needsYouPanel = document.getElementById("needs-you-panel");
       const nyRiskBadge = document.getElementById("ny-risk-badge");
       const nyRequester = document.getElementById("ny-requester");
@@ -1179,7 +1887,11 @@
       const nyHighRiskBanner = document.getElementById("ny-high-risk-banner");
       const nyHighOpenBtn = document.getElementById("ny-high-open-btn");
       const nyApproveBtn = document.getElementById("ny-approve-btn");
+      const nyApproveLabel = document.getElementById("ny-approve-label");
+      const nyApproveKbd = document.getElementById("ny-approve-kbd");
       const nyDeclineBtn = document.getElementById("ny-decline-btn");
+      const nyDeclineLabel = document.getElementById("ny-decline-label");
+      const nyDeclineKbd = document.getElementById("ny-decline-kbd");
       const nyOpenBtn = document.getElementById("ny-open-btn");
       const nyStatus = document.getElementById("ny-status");
       const shortcutHint = document.getElementById("shortcut-hint");
@@ -1204,6 +1916,13 @@
       let dropErrorTimer = null;
       let decisionFeedbackTimer = null;
       let lastExpandedIpcKey = "";
+      let userCollapsedNeedsYou = false;
+      let collapsedNeedsYouIds = new Set();
+      let userExpandedHub = false;
+      let hubSelectedIndex = 0;
+      let hubItems = [];
+      let selectedTargetRoomId = "";
+      let lastConfirmDecisionId = "";
 
       const syncExpandedIpc = (expanded, height, options) => {
         const collapsedSig =
@@ -1225,9 +1944,6 @@
           window.lingerHudIsland?.setExpanded(expanded);
         }
       };
-      let userCollapsedNeedsYou = false;
-      let collapsedNeedsYouIds = new Set();
-      let selectedTargetRoomId = "";
 
       const isMac = () =>
         window.lingerHudIsland?.platform === "darwin" ||
@@ -1289,6 +2005,24 @@
         else delete nyStatus.dataset.tone;
       };
 
+      const makeSvgIcon = (pathD, size = 14) => {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("width", String(size));
+        svg.setAttribute("height", String(size));
+        svg.setAttribute("viewBox", "0 0 16 16");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("aria-hidden", "true");
+        const p = document.createElementNS(ns, "path");
+        p.setAttribute("d", pathD);
+        p.setAttribute("stroke", "currentColor");
+        p.setAttribute("stroke-width", "1.5");
+        p.setAttribute("stroke-linecap", "round");
+        p.setAttribute("stroke-linejoin", "round");
+        svg.appendChild(p);
+        return svg;
+      };
+
       const updateSelectedDropPill = () => {
         for (const pill of dropTargetsEl.querySelectorAll(
           ".drop-target-pill",
@@ -1306,6 +2040,7 @@
         )) {
           delete pill.dataset.dragHover;
         }
+        if (dropZone) delete dropZone.dataset.active;
       };
 
       const dismissDropPanel = () => {
@@ -1412,36 +2147,347 @@
         updateSelectedDropPill();
       };
 
+      const cycleDropTarget = (delta) => {
+        const pills = [...dropTargetsEl.querySelectorAll(".drop-target-pill")];
+        if (pills.length <= 1) return;
+        const idx = pills.findIndex(
+          (p) => (p.dataset.roomId || "") === (selectedTargetRoomId || ""),
+        );
+        const nextIdx =
+          ((idx === -1 ? 0 : idx) + delta + pills.length) % pills.length;
+        selectedTargetRoomId = pills[nextIdx]?.dataset.roomId || "";
+        updateSelectedDropPill();
+      };
+
+      const updateHubSelectionDom = () => {
+        const rows = hubList.querySelectorAll(".hub-row");
+        rows.forEach((row, index) => {
+          const selected = index === hubSelectedIndex;
+          row.dataset.selected = selected ? "true" : "false";
+          row.setAttribute("aria-selected", selected ? "true" : "false");
+        });
+      };
+
+      const executeHubItem = (entry) => {
+        if (!entry) return;
+        userExpandedHub = false;
+        if (entry.kind === "agent") {
+          window.lingerHudIsland?.openInLinger?.(
+            entry.roomId ? { roomId: entry.roomId } : { view: "running" },
+          );
+        } else if (entry.kind === "ask") {
+          window.lingerHudIsland?.openQuickPanel?.("ask");
+        } else if (entry.kind === "note") {
+          window.lingerHudIsland?.openQuickPanel?.("note");
+        } else if (entry.kind === "drop") {
+          clearDropTimers();
+          setDropFeedback("", "");
+          window.lingerHudIsland?.setDropActive?.(true);
+          return;
+        } else if (entry.kind === "action-center") {
+          window.lingerHudIsland?.openInLinger?.({ view: "action-center" });
+        }
+        render();
+      };
+
+      const renderHub = () => {
+        const agents = (snapshot.activeAgents || []).slice(0, 4);
+        const waiting = snapshot.waitingWorkItemsCount || 0;
+        const blocked = snapshot.blockedTerminalsCount || 0;
+        const shortcut = snapshot.quickPanelShortcut || "";
+
+        const nextItems = [];
+        hubList.innerHTML = "";
+
+        if (agents.length > 0) {
+          const header = document.createElement("div");
+          header.className = "hub-section-header";
+          const titleSpan = document.createElement("span");
+          titleSpan.textContent = t("activeAgentsSection");
+          const countSpan = document.createElement("span");
+          countSpan.className = "hub-section-count";
+          countSpan.textContent = String(agents.length);
+          header.append(titleSpan, countSpan);
+          hubList.appendChild(header);
+
+          for (const agent of agents) {
+            const idx = nextItems.length;
+            const entry = {
+              kind: "agent",
+              id: agent.id,
+              roomId: agent.roomId,
+            };
+            nextItems.push(entry);
+
+            const row = document.createElement("button");
+            row.type = "button";
+            row.className = "hub-row";
+            row.setAttribute("role", "option");
+            row.dataset.index = String(idx);
+
+            const iconWrap = document.createElement("span");
+            iconWrap.className = "hub-row-icon";
+            const dot = document.createElement("span");
+            dot.className = "hub-agent-dot";
+            dot.dataset.status = agent.status || "working";
+            iconWrap.appendChild(dot);
+
+            const main = document.createElement("span");
+            main.className = "hub-row-main";
+            const labelEl = document.createElement("span");
+            labelEl.className = "hub-row-title";
+            labelEl.textContent = agent.label || "Agent";
+            main.appendChild(labelEl);
+
+            const detailText =
+              agent.detail ||
+              (agent.status === "blocked"
+                ? t("agentStatusBlocked")
+                : agent.status === "computer_use"
+                  ? t("agentStatusComputerUse")
+                  : t("agentStatusWorking"));
+            const detailEl = document.createElement("span");
+            detailEl.className = "hub-row-detail";
+            detailEl.textContent = detailText;
+            main.appendChild(detailEl);
+
+            const accessory = document.createElement("span");
+            accessory.className = "hub-row-accessory";
+            if (agent.machine) {
+              const chip = document.createElement("span");
+              chip.className = "machine-chip";
+              chip.dataset.remote = agent.isRemote ? "true" : "false";
+              chip.textContent = agent.machine;
+              accessory.appendChild(chip);
+            }
+            if (
+              typeof agent.progressPercent === "number" &&
+              Number.isFinite(agent.progressPercent)
+            ) {
+              const pct = document.createElement("span");
+              pct.className = "pill-secondary";
+              pct.textContent = `${Math.max(0, Math.min(100, Math.round(agent.progressPercent)))}%`;
+              accessory.appendChild(pct);
+            } else if (agent.status === "blocked" && !agent.machine) {
+              const tag = document.createElement("span");
+              tag.className = "status-tag";
+              tag.dataset.tone = "blocked";
+              tag.textContent = t("agentStatusBlocked");
+              accessory.appendChild(tag);
+            }
+            const enterKbd = document.createElement("kbd");
+            enterKbd.className = "keycap hub-enter-keycap";
+            enterKbd.textContent = "↵";
+            accessory.appendChild(enterKbd);
+
+            row.append(iconWrap, main, accessory);
+            row.addEventListener("mouseenter", () => {
+              hubSelectedIndex = idx;
+              updateHubSelectionDom();
+            });
+            row.addEventListener("click", () => executeHubItem(entry));
+            hubList.appendChild(row);
+          }
+        }
+
+        const cmdHeader = document.createElement("div");
+        cmdHeader.className = "hub-section-header";
+        const cmdTitle = document.createElement("span");
+        cmdTitle.textContent = t("quickActionsSection");
+        cmdHeader.appendChild(cmdTitle);
+        hubList.appendChild(cmdHeader);
+
+        const commands = [
+          {
+            kind: "ask",
+            title: t("actionAskAnotherMe"),
+            iconPath:
+              "M3.5 4.5H12.5A1.5 1.5 0 0 1 14 6V10.5A1.5 1.5 0 0 1 12.5 12H7L4 14V12H3.5A1.5 1.5 0 0 1 2 10.5V6A1.5 1.5 0 0 1 3.5 4.5Z",
+            shortcut,
+          },
+          {
+            kind: "note",
+            title: t("actionQuickNote"),
+            iconPath: "M4 2.5H10.5L13 5V13.5H4V2.5ZM6 7.5H11M6 10.5H9.5",
+          },
+          {
+            kind: "drop",
+            title: t("actionDropFiles"),
+            iconPath: "M8 10.5V3M8 3L5.25 5.75M8 3L10.75 5.75M3 12.5H13",
+          },
+          {
+            kind: "action-center",
+            title: t("actionActionCenter"),
+            iconPath:
+              "M2.5 9.5L4.2 3.5H11.8L13.5 9.5V12.5H2.5V9.5ZM2.5 9.5H5.8L6.8 11H9.2L10.2 9.5H13.5",
+            badge:
+              blocked > 0
+                ? {
+                    text: t("blockedBadge", { count: blocked }),
+                    tone: "blocked",
+                  }
+                : waiting > 0
+                  ? {
+                      text: t("waitingBadge", { count: waiting }),
+                      tone: "waiting",
+                    }
+                  : null,
+          },
+        ];
+
+        for (const cmd of commands) {
+          const idx = nextItems.length;
+          const entry = { kind: cmd.kind };
+          nextItems.push(entry);
+
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "hub-row";
+          row.setAttribute("role", "option");
+          row.dataset.index = String(idx);
+          row.dataset.command = cmd.kind;
+
+          const iconWrap = document.createElement("span");
+          iconWrap.className = "hub-row-icon";
+          iconWrap.appendChild(makeSvgIcon(cmd.iconPath, 14));
+
+          const main = document.createElement("span");
+          main.className = "hub-row-main";
+          const labelEl = document.createElement("span");
+          labelEl.className = "hub-row-title";
+          labelEl.textContent = cmd.title;
+          main.appendChild(labelEl);
+
+          const accessory = document.createElement("span");
+          accessory.className = "hub-row-accessory";
+          if (cmd.badge) {
+            const tag = document.createElement("span");
+            tag.className = "status-tag";
+            if (cmd.badge.tone === "blocked") tag.dataset.tone = "blocked";
+            tag.textContent = cmd.badge.text;
+            accessory.appendChild(tag);
+          }
+          if (cmd.shortcut) {
+            const kbd = document.createElement("kbd");
+            kbd.className = "keycap";
+            kbd.textContent = cmd.shortcut;
+            accessory.appendChild(kbd);
+          } else {
+            const enterKbd = document.createElement("kbd");
+            enterKbd.className = "keycap hub-enter-keycap";
+            enterKbd.textContent = "↵";
+            accessory.appendChild(enterKbd);
+          }
+
+          row.append(iconWrap, main, accessory);
+          row.addEventListener("mouseenter", () => {
+            hubSelectedIndex = idx;
+            updateHubSelectionDom();
+          });
+          row.addEventListener("click", () => executeHubItem(entry));
+          hubList.appendChild(row);
+        }
+
+        hubItems = nextItems;
+        if (hubSelectedIndex >= hubItems.length) hubSelectedIndex = 0;
+        if (hubSelectedIndex < 0) hubSelectedIndex = 0;
+        updateHubSelectionDom();
+
+        const metaParts = [
+          snapshot.statusLabel ||
+            t(snapshot.online ? "ambientIdle" : "ambientOffline"),
+        ];
+        if (waiting > 0) metaParts.push(t("waitingBadge", { count: waiting }));
+        hubFooterMeta.textContent = metaParts.join(" · ");
+      };
+
+      const computeHubHeight = () => {
+        const agentsCount = Math.min(4, (snapshot.activeAgents || []).length);
+        const agentsHeight = agentsCount > 0 ? 22 + agentsCount * 34 + 6 : 0;
+        const commandsHeight = 22 + 4 * 34;
+        // 44 header + 16 scroll pad + sections + 34 footer
+        return Math.min(
+          396,
+          Math.max(228, 44 + 16 + agentsHeight + commandsHeight + 34),
+        );
+      };
+
       const computeNeedsYouHeight = (item) => {
         const hasSummary = Boolean(
           typeof item.actionSummary === "string" && item.actionSummary.trim(),
         );
         const hasStatus = !nyStatus.hidden && Boolean(nyStatus.textContent);
         const longTitle =
-          typeof item.title === "string" && item.title.trim().length > 36;
+          typeof item.title === "string" && item.title.trim().length > 54;
         const titleExtra = longTitle ? 18 : 0;
         if (isHighRiskItem(item)) {
           const base = hasSummary
             ? hasStatus
-              ? 296
-              : 288
+              ? 324
+              : 302
             : hasStatus
-              ? 276
-              : 260;
-          return Math.min(296, base + titleExtra);
+              ? 272
+              : 254;
+          return Math.min(396, base + titleExtra);
         }
         if (hasSummary) {
           const base =
             item.riskTier === "low"
               ? hasStatus
-                ? 256
-                : 238
+                ? 244
+                : 224
               : hasStatus
-                ? 276
-                : 256;
-          return Math.min(296, base + titleExtra);
+                ? 262
+                : 242;
+          return Math.min(396, base + titleExtra);
         }
-        return Math.min(296, (hasStatus ? 236 : 216) + titleExtra);
+        return Math.min(396, (hasStatus ? 216 : 198) + titleExtra);
+      };
+
+      const setSvgHidden = (el, isHidden) => {
+        if (!el) return;
+        if (isHidden) el.setAttribute("hidden", "");
+        else el.removeAttribute("hidden");
+      };
+
+      const updateProgressRing = (pulse) => {
+        setSvgHidden(progressRing, false);
+        if (pulse.completedRecently) {
+          progressRing.dataset.complete = "true";
+          delete progressRing.dataset.indeterminate;
+          progressRingArc.setAttribute(
+            "stroke-dasharray",
+            `${RING_CIRCUMFERENCE.toFixed(2)}`,
+          );
+          progressRingArc.setAttribute("stroke-dashoffset", "0");
+          setSvgHidden(progressRingCheck, false);
+          return;
+        }
+        delete progressRing.dataset.complete;
+        setSvgHidden(progressRingCheck, true);
+        const hasRatio =
+          typeof pulse.progressCurrent === "number" &&
+          typeof pulse.progressTotal === "number" &&
+          pulse.progressTotal > 0;
+        if (hasRatio) {
+          delete progressRing.dataset.indeterminate;
+          const fraction = Math.max(
+            0.12,
+            Math.min(1, pulse.progressCurrent / pulse.progressTotal),
+          );
+          progressRingArc.setAttribute(
+            "stroke-dasharray",
+            `${RING_CIRCUMFERENCE.toFixed(2)}`,
+          );
+          progressRingArc.setAttribute(
+            "stroke-dashoffset",
+            `${(RING_CIRCUMFERENCE * (1 - fraction)).toFixed(2)}`,
+          );
+        } else {
+          progressRing.dataset.indeterminate = "true";
+          progressRingArc.setAttribute("stroke-dasharray", "15 29");
+          progressRingArc.setAttribute("stroke-dashoffset", "0");
+        }
       };
 
       const render = () => {
@@ -1461,23 +2507,42 @@
           state === "needs_you" && item !== null && !userCollapsedNeedsYou;
         const showDecisionConfirm = decisionFeedback !== null;
         const showDropDrawer = state === "drop_hungry";
+        const canExpandHub = state === "ambient" || state === "live_pulse";
+        const showHubDrawer = canExpandHub && userExpandedHub;
         const expanded =
-          showDropDrawer || showNeedsYouDrawer || showDecisionConfirm;
+          showDropDrawer ||
+          showNeedsYouDrawer ||
+          showDecisionConfirm ||
+          showHubDrawer;
 
         island.dataset.state = state;
         island.dataset.expanded = expanded ? "true" : "false";
         drawer.hidden = !expanded;
+        hubPanel.hidden = !showHubDrawer;
         dropPanel.hidden = !showDropDrawer;
         decisionConfirmPanel.hidden = !showDecisionConfirm;
         needsYouPanel.hidden = !showNeedsYouDrawer;
 
         delete statusDot.dataset.risk;
+        statusDot.hidden = false;
+        setSvgHidden(progressRing, true);
         agentBadge.hidden = true;
         pillSecondary.hidden = true;
         countPill.hidden = true;
-        toggleExpandBtn.hidden = state !== "needs_you" || !item;
-        openDropBtn.hidden = state !== "ambient" && state !== "live_pulse";
+        pillMetaDot.hidden = true;
+
+        const showExpandToggle =
+          canExpandHub || (state === "needs_you" && item !== null);
+        toggleExpandBtn.hidden = !showExpandToggle;
+        openDropBtn.hidden = !canExpandHub || showHubDrawer;
         resetPosBtn.hidden = !snapshot.hasCustomPosition;
+        dropCloseBtn.hidden = !showDropDrawer;
+        hideBtn.hidden = showDropDrawer;
+
+        const expandLabel = t(expanded ? "collapseHud" : "expandHud");
+        toggleExpandBtn.setAttribute("title", expandLabel);
+        toggleExpandBtn.setAttribute("aria-label", expandLabel);
+
         if (pillText) {
           if (state === "ambient" || state === "live_pulse") {
             pillText.setAttribute("title", t("openInLinger"));
@@ -1495,39 +2560,39 @@
           dropCloseBtn.disabled = uploading;
           syncDropTargets();
         } else if (state === "needs_you" && item) {
-          statusDot.dataset.tone = "busy";
-          statusDot.dataset.risk = item.riskTier;
+          statusDot.hidden = true;
           agentBadge.hidden = false;
           agentBadge.textContent = initialsFor(item.requesterName);
           pillPrimary.textContent = `${item.requesterName} · ${t("needsYouBadge")}`;
           const total = snapshot.needsYouItems.length;
-          if (total > 1) {
+          if (total > 1 && !showNeedsYouDrawer) {
             countPill.hidden = false;
             countPill.textContent = `${activeIndex + 1}/${total}`;
           }
-          const expandLabel = t(
-            showNeedsYouDrawer ? "collapseHud" : "expandHud",
-          );
-          toggleExpandBtn.setAttribute("title", expandLabel);
-          toggleExpandBtn.setAttribute("aria-label", expandLabel);
           renderNeedsYou(item);
         } else if (showDecisionConfirm) {
           const approved = decisionFeedback.decision === "approve";
           const label = t(approved ? "approvedDone" : "declinedDone");
           statusDot.dataset.tone = approved ? "online" : "error";
-          agentBadge.hidden = false;
-          agentBadge.textContent = initialsFor(decisionFeedback.requesterName);
-          pillPrimary.textContent = label;
+          pillPrimary.textContent =
+            decisionFeedback.requesterName || t("pageTitle");
           decisionConfirmPanel.dataset.decision = decisionFeedback.decision;
           confirmIcon.textContent = approved ? "✓" : "✕";
           confirmTitle.textContent = label;
           confirmSubtitle.textContent = decisionFeedback.title || "";
           confirmSubtitle.hidden = !decisionFeedback.title;
+          if (lastConfirmDecisionId !== decisionFeedback.decisionId) {
+            lastConfirmDecisionId = decisionFeedback.decisionId;
+            if (confirmTimerFill) {
+              confirmTimerFill.style.animation = "none";
+              void confirmTimerFill.offsetWidth;
+              confirmTimerFill.style.animation = "";
+            }
+          }
         } else if (state === "live_pulse" && snapshot.livePulse) {
           const pulse = snapshot.livePulse;
-          statusDot.dataset.tone = pulse.completedRecently ? "online" : "busy";
-          agentBadge.hidden = false;
-          agentBadge.textContent = initialsFor(pulse.primaryAgentLabel);
+          statusDot.hidden = true;
+          updateProgressRing(pulse);
           const actionText = pulse.completedRecently
             ? t("completedAction")
             : pulse.actionLabel || t("runningAction");
@@ -1535,12 +2600,12 @@
             pulse.progressCurrent !== undefined &&
             pulse.progressTotal !== undefined &&
             pulse.progressTotal > 0
-              ? ` ${pulse.progressCurrent}/${pulse.progressTotal}`
+              ? `${pulse.progressCurrent}/${pulse.progressTotal}`
               : "";
           pillPrimary.textContent = `${pulse.primaryAgentLabel} · ${actionText}`;
           if (progressText) {
             pillSecondary.hidden = false;
-            pillSecondary.textContent = progressText.trim();
+            pillSecondary.textContent = progressText;
           }
           if (pulse.extraCount > 0) {
             countPill.hidden = false;
@@ -1548,6 +2613,7 @@
               count: pulse.extraCount,
             });
           }
+          if (showHubDrawer) renderHub();
         } else {
           const tone =
             snapshot.statusTone || (snapshot.online ? "online" : "offline");
@@ -1561,6 +2627,18 @@
                   ? "ambientIdle"
                   : "ambientOffline",
             );
+          const blocked = snapshot.blockedTerminalsCount || 0;
+          const waiting = snapshot.waitingWorkItemsCount || 0;
+          if (!showHubDrawer && blocked > 0) {
+            pillMetaDot.hidden = false;
+            pillMetaDot.dataset.tone = "blocked";
+            pillMetaDot.textContent = t("blockedBadge", { count: blocked });
+          } else if (!showHubDrawer && waiting > 0) {
+            pillMetaDot.hidden = false;
+            delete pillMetaDot.dataset.tone;
+            pillMetaDot.textContent = t("waitingBadge", { count: waiting });
+          }
+          if (showHubDrawer) renderHub();
         }
 
         if (state === "needs_you" && item) {
@@ -1575,14 +2653,16 @@
             },
           );
         } else if (showDecisionConfirm) {
-          syncExpandedIpc(true, 136);
+          syncExpandedIpc(true, 118);
         } else if (state === "drop_hungry") {
           const targetsCount = Math.min(
             MAX_DROP_TARGET_PILLS,
             (snapshot.dropTargets || []).length,
           );
-          const dropHeight = targetsCount > 2 ? 292 : 248;
+          const dropHeight = targetsCount > 2 ? 280 : 244;
           syncExpandedIpc(true, dropHeight);
+        } else if (showHubDrawer) {
+          syncExpandedIpc(true, computeHubHeight());
         } else {
           syncExpandedIpc(false);
         }
@@ -1598,9 +2678,7 @@
               ? "riskLow"
               : "riskMedium";
         nyRiskBadge.textContent = t(riskKey);
-        nyRequester.textContent = item.roomName
-          ? `${item.requesterName} · ${item.roomName}`
-          : item.requesterName;
+        nyRequester.textContent = item.roomName || item.requesterName;
 
         const total = snapshot.needsYouItems.length;
         nyPager.hidden = total <= 1;
@@ -1617,6 +2695,12 @@
 
         nyHighRiskBanner.hidden = !highRisk;
 
+        const mac = isMac();
+        nyApproveKbd.textContent = mac ? "⌘↵" : "Ctrl↵";
+        nyDeclineKbd.textContent = mac ? "⌘⌫" : "Ctrl⌫";
+        nyApproveLabel.textContent = t("approve");
+        nyDeclineLabel.textContent = t("decline");
+
         if (highRisk) {
           nyApproveBtn.hidden = true;
           nyHighOpenBtn.hidden = false;
@@ -1625,7 +2709,6 @@
           nyOpenBtn.hidden = true;
         } else {
           nyApproveBtn.hidden = !item.canInlineApprove;
-          nyApproveBtn.textContent = t("approve");
           nyHighOpenBtn.hidden = item.canInlineApprove;
           nyDeclineBtn.hidden = !item.canInlineApprove;
           nyDeclineBtn.className = "btn btn-secondary";
@@ -1637,7 +2720,6 @@
         nyHighOpenBtn.disabled = deciding;
         nyOpenBtn.disabled = deciding;
 
-        const mac = isMac();
         shortcutHint.textContent = highRisk
           ? t(mac ? "shortcutHintHighMac" : "shortcutHintHighOther")
           : t(mac ? "shortcutHintMac" : "shortcutHintOther");
@@ -1739,6 +2821,12 @@
         render();
       };
 
+      const toggleHubDrawer = () => {
+        userExpandedHub = !userExpandedHub;
+        if (userExpandedHub) hubSelectedIndex = 0;
+        render();
+      };
+
       const cycleItem = (delta) => {
         const items = snapshot.needsYouItems || [];
         if (items.length <= 1) return;
@@ -1814,11 +2902,19 @@
       });
 
       toggleExpandBtn.addEventListener("click", () => {
-        if (userCollapsedNeedsYou) expandNeedsYou();
-        else collapseNeedsYou();
+        if (snapshot.state === "needs_you" && currentItem()) {
+          if (userCollapsedNeedsYou) expandNeedsYou();
+          else collapseNeedsYou();
+        } else if (
+          snapshot.state === "ambient" ||
+          snapshot.state === "live_pulse"
+        ) {
+          toggleHubDrawer();
+        }
       });
 
       openDropBtn.addEventListener("click", () => {
+        userExpandedHub = false;
         clearDropTimers();
         setDropFeedback("", "");
         window.lingerHudIsland?.setDropActive?.(true);
@@ -1832,6 +2928,7 @@
 
       hideBtn.addEventListener("click", () => {
         clearTimers();
+        userExpandedHub = false;
         window.lingerHudIsland?.hide?.();
       });
 
@@ -1863,15 +2960,18 @@
         event.preventDefault();
         dragDepth += 1;
         if (dragDepth === 1) {
+          userExpandedHub = false;
           clearDropTimers();
           setDropFeedback("", "");
           window.lingerHudIsland?.setDropActive?.(true);
         }
+        if (dropZone) dropZone.dataset.active = "true";
       });
 
       document.addEventListener("dragover", (event) => {
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+        if (dropZone) dropZone.dataset.active = "true";
       });
 
       document.addEventListener("dragleave", (event) => {
@@ -1904,7 +3004,7 @@
         void handleDropFiles(event.dataTransfer?.files, explicitRoomId);
       });
 
-      // Keyboard controls when focused.
+      // Keyboard-first Raycast controls when focused.
       document.addEventListener("keydown", (event) => {
         if (event.isComposing || event.keyCode === 229) return;
         const item = currentItem();
@@ -1922,9 +3022,62 @@
             collapseNeedsYou();
             return;
           }
+          if (userExpandedHub) {
+            userExpandedHub = false;
+            render();
+            return;
+          }
           syncExpandedIpc(false);
           return;
         }
+
+        if (snapshot.state === "drop_hungry") {
+          if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            cycleDropTarget(-1);
+          } else if (event.key === "ArrowRight") {
+            event.preventDefault();
+            cycleDropTarget(1);
+          }
+          return;
+        }
+
+        if (snapshot.state === "ambient" || snapshot.state === "live_pulse") {
+          if (
+            !userExpandedHub &&
+            (event.key === "ArrowDown" ||
+              (event.key.toLowerCase() === "k" &&
+                (event.metaKey || event.ctrlKey)))
+          ) {
+            event.preventDefault();
+            userExpandedHub = true;
+            hubSelectedIndex = 0;
+            render();
+            return;
+          }
+          if (userExpandedHub && hubItems.length > 0) {
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              hubSelectedIndex = (hubSelectedIndex + 1) % hubItems.length;
+              updateHubSelectionDom();
+              return;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              hubSelectedIndex =
+                (hubSelectedIndex - 1 + hubItems.length) % hubItems.length;
+              updateHubSelectionDom();
+              return;
+            }
+            if (event.key === "Enter") {
+              event.preventDefault();
+              executeHubItem(hubItems[hubSelectedIndex]);
+              return;
+            }
+          }
+          return;
+        }
+
         if (snapshot.state !== "needs_you" || !item || userCollapsedNeedsYou) {
           return;
         }
@@ -1974,6 +3127,9 @@
           clearDropTimers();
           dragDepth = 0;
           clearDropPillHover();
+        }
+        if (next.state !== "ambient" && next.state !== "live_pulse") {
+          userExpandedHub = false;
         }
         snapshot = next;
         render();
