@@ -3,8 +3,13 @@ package agentruntimestate
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
+	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -20,6 +25,12 @@ const (
 	maxAgentMemoryBytes        = 200000
 	maxAgentMemorySummaryBytes = 8000
 	maxAgentMemoryNoteRunes    = 500
+	retiredEntryTTL            = 14 * 24 * time.Hour
+)
+
+var (
+	monthKeyPattern    = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}$`)
+	fingerprintPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 )
 
 type storedMemoryTextFields struct {
@@ -27,9 +38,30 @@ type storedMemoryTextFields struct {
 	Memory  string `json:"memory"`
 }
 
+type memoryDocumentCommitSideEffects struct {
+	SalvagedJournals []memorySalvageJournalInput `json:"salvaged_journals"`
+	RetiredEntries   []memoryRetiredEntryPayload `json:"retired_entries"`
+	RevisionSource   string                      `json:"revision_source"`
+}
+
+type memorySalvageJournalInput struct {
+	MonthKey   string     `json:"month_key"`
+	EntryLine  string     `json:"entry_line"`
+	OccurredAt *time.Time `json:"occurred_at,omitempty"`
+}
+
+type memoryRetiredEntryPayload struct {
+	NormalizedText string    `json:"normalized_text"`
+	Fingerprint    string    `json:"fingerprint"`
+	Reason         string    `json:"reason"`
+	RetiredAt      time.Time `json:"retired_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+}
+
 // Memory is derived data. Contexts, accepted inputs and Local Runs remain the
 // sole execution authority; this document only records extraction/publication
-// progress alongside projected deterministic monthly work journals.
+// progress alongside projected deterministic monthly work journals and active
+// 14-day retired-line anti-resurrection fingerprints.
 func (s *Service) ReadMemory(ctx context.Context, agentID string) (json.RawMessage, error) {
 	var data []byte
 	// The revision column is the CAS authority; document.revision may lag it.
@@ -42,29 +74,44 @@ func (s *Service) ReadMemory(ctx context.Context, agentID string) (json.RawMessa
 	if err != nil {
 		return nil, err
 	}
-	entries, err := store.New(s.pool).ListAgentMemoryJournalEntries(ctx, agentID)
+	queries := store.New(s.pool)
+	entries, err := queries.ListAgentMemoryJournalEntries(ctx, agentID)
 	if err != nil {
 		return nil, err
 	}
-	if len(entries) == 0 {
-		return data, nil
+	retiredRows, err := queries.ListActiveAgentMemoryRetiredEntries(ctx, agentID)
+	if err != nil {
+		return nil, err
 	}
-	_, journalMap := RenderMonthlyJournals(entries)
-	if len(journalMap) == 0 {
-		return data, nil
+	var journalMap map[string]string
+	if len(entries) > 0 {
+		_, journalMap = RenderMonthlyJournals(entries)
 	}
-	return attachJournalsToMemoryDocument(data, journalMap)
+	return attachMemoryProjections(data, journalMap, projectRetiredEntries(retiredRows))
 }
 
 // CommitMemory performs an optimistic compare-and-swap update of one Agent's
 // working memory document. Whenever summary or memory text changes, it records
-// a 90-day revision snapshot for audit and conflict-aware Undo.
+// a 90-day revision snapshot for audit and conflict-aware Undo, and atomically
+// persists any Stage-0 salvaged status-line journal entries and 14-day retired
+// anti-resurrection fingerprints.
 func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int64, document json.RawMessage) (json.RawMessage, error) {
 	if revision < 0 || revision >= maxMemoryRevisionNumber {
 		return nil, ErrInvalid
 	}
 	if err := validateMemoryDocument(document); err != nil {
 		return nil, err
+	}
+	var sideEffects memoryDocumentCommitSideEffects
+	_ = json.Unmarshal(document, &sideEffects)
+	revisionSource := "runtime_consolidation"
+	switch strings.TrimSpace(sideEffects.RevisionSource) {
+	case "", "runtime_consolidation":
+		revisionSource = "runtime_consolidation"
+	case "salvage", "forget":
+		revisionSource = strings.TrimSpace(sideEffects.RevisionSource)
+	default:
+		return nil, ErrInvalid
 	}
 	return executeTx(ctx, s, func(ctx context.Context, tx pgx.Tx, queries *store.Queries) (json.RawMessage, error) {
 		var beforeDoc []byte
@@ -86,12 +133,12 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 		var err error
 		if revision == 0 {
 			err = tx.QueryRow(ctx, `INSERT INTO agent_memories(agent_id,revision,document)
-              SELECT agent_management_id,1,jsonb_set($2::jsonb - 'journals','{revision}','1'::jsonb)
+              SELECT agent_management_id,1,jsonb_set($2::jsonb - 'journals' - 'salvaged_journals' - 'retired_entries' - 'revision_source','{revision}','1'::jsonb)
               FROM agent_registrations WHERE agent_management_id=$1 AND status='active'
               ON CONFLICT (agent_id) DO NOTHING RETURNING revision, document`, agentID, document).Scan(&newRevision, &result)
 		} else {
 			err = tx.QueryRow(ctx, `UPDATE agent_memories m SET revision=m.revision+1,
-                document=jsonb_set($3::jsonb - 'journals','{revision}',to_jsonb(m.revision+1))
+                document=jsonb_set($3::jsonb - 'journals' - 'salvaged_journals' - 'retired_entries' - 'revision_source','{revision}',to_jsonb(m.revision+1))
                 FROM agent_registrations a WHERE m.agent_id=$1 AND m.revision=$2
                 AND a.agent_management_id=m.agent_id AND a.status='active' RETURNING m.revision, m.document`, agentID, revision, document).Scan(&newRevision, &result)
 		}
@@ -101,6 +148,73 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 		if err != nil {
 			return nil, err
 		}
+
+		now := time.Now().UTC()
+		for _, salvaged := range sideEffects.SalvagedJournals {
+			monthKey := strings.TrimSpace(salvaged.MonthKey)
+			entryLine := strings.TrimSpace(salvaged.EntryLine)
+			if !monthKeyPattern.MatchString(monthKey) || entryLine == "" || len(entryLine) > 1000 {
+				return nil, ErrInvalid
+			}
+			occurredAt := now
+			if salvaged.OccurredAt != nil && !salvaged.OccurredAt.IsZero() {
+				occurredAt = salvaged.OccurredAt.UTC()
+			}
+			fp := sha256HexString(normalizeMemoryLineKey(entryLine))
+			if _, err := queries.InsertAgentMemorySalvageJournalEntry(ctx, store.InsertAgentMemorySalvageJournalEntryParams{
+				ID:               idgen.New("amj"),
+				AgentID:          agentID,
+				MonthKey:         monthKey,
+				EntryLine:        entryLine,
+				EntryFingerprint: fp,
+				OccurredAt:       pgtype.Timestamptz{Time: occurredAt, Valid: true},
+			}); err != nil {
+				return nil, err
+			}
+		}
+
+		if len(sideEffects.RetiredEntries) > 0 {
+			for _, retired := range sideEffects.RetiredEntries {
+				text := strings.TrimSpace(retired.NormalizedText)
+				fp := strings.TrimSpace(retired.Fingerprint)
+				reason := strings.TrimSpace(retired.Reason)
+				if text == "" || len(text) > 2000 || !fingerprintPattern.MatchString(fp) {
+					return nil, ErrInvalid
+				}
+				if reason == "" {
+					reason = "retired"
+				}
+				if reason != "retired" && reason != "forgotten" && reason != "salvaged" {
+					return nil, ErrInvalid
+				}
+				retiredAt := retired.RetiredAt.UTC()
+				if retiredAt.IsZero() {
+					retiredAt = now
+				}
+				expiresAt := retired.ExpiresAt.UTC()
+				if expiresAt.IsZero() {
+					expiresAt = retiredAt.Add(retiredEntryTTL)
+				}
+				if !expiresAt.After(now) {
+					continue
+				}
+				if err := queries.UpsertAgentMemoryRetiredEntry(ctx, store.UpsertAgentMemoryRetiredEntryParams{
+					ID:             idgen.New("amret"),
+					AgentID:        agentID,
+					NormalizedText: text,
+					Fingerprint:    fp,
+					Reason:         reason,
+					RetiredAt:      pgtype.Timestamptz{Time: retiredAt, Valid: true},
+					ExpiresAt:      pgtype.Timestamptz{Time: expiresAt, Valid: true},
+				}); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := queries.DeleteExpiredAgentMemoryRetiredEntriesForAgent(ctx, agentID); err != nil {
+				return nil, err
+			}
+		}
+
 		before := extractStoredMemoryFields(beforeDoc)
 		after := extractStoredMemoryFields(result)
 		if before.Memory != after.Memory || before.Summary != after.Summary {
@@ -108,7 +222,7 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 				ID:            idgen.New("amrev"),
 				AgentID:       agentID,
 				Revision:      newRevision,
-				Source:        "runtime_consolidation",
+				Source:        revisionSource,
 				ActorID:       pgtype.Text{},
 				Note:          "",
 				BeforeSummary: before.Summary,
@@ -126,14 +240,15 @@ func (s *Service) CommitMemory(ctx context.Context, agentID string, revision int
 		if err != nil {
 			return nil, err
 		}
-		if len(entries) == 0 {
-			return result, nil
+		retiredRows, err := queries.ListActiveAgentMemoryRetiredEntries(ctx, agentID)
+		if err != nil {
+			return nil, err
 		}
-		_, journalMap := RenderMonthlyJournals(entries)
-		if len(journalMap) == 0 {
-			return result, nil
+		var journalMap map[string]string
+		if len(entries) > 0 {
+			_, journalMap = RenderMonthlyJournals(entries)
 		}
-		return attachJournalsToMemoryDocument(result, journalMap)
+		return attachMemoryProjections(result, journalMap, projectRetiredEntries(retiredRows))
 	})
 }
 
@@ -189,19 +304,57 @@ func validateMemoryStringField(raw json.RawMessage, maxBytes int) error {
 	return nil
 }
 
-func attachJournalsToMemoryDocument(raw []byte, journals map[string]string) (json.RawMessage, error) {
+func projectRetiredEntries(rows []store.AgentMemoryRetiredEntry) []memoryRetiredEntryPayload {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]memoryRetiredEntryPayload, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, memoryRetiredEntryPayload{
+			NormalizedText: row.NormalizedText,
+			Fingerprint:    row.Fingerprint,
+			Reason:         row.Reason,
+			RetiredAt:      row.RetiredAt.Time.UTC(),
+			ExpiresAt:      row.ExpiresAt.Time.UTC(),
+		})
+	}
+	return out
+}
+
+func attachMemoryProjections(
+	raw []byte,
+	journals map[string]string,
+	retired []memoryRetiredEntryPayload,
+) (json.RawMessage, error) {
+	if len(journals) == 0 && len(retired) == 0 {
+		return raw, nil
+	}
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, err
 	}
-	encodedJournals, err := json.Marshal(journals)
-	if err != nil {
-		return nil, err
+	if len(journals) > 0 {
+		encodedJournals, err := json.Marshal(journals)
+		if err != nil {
+			return nil, err
+		}
+		envelope["journals"] = encodedJournals
 	}
-	envelope["journals"] = encodedJournals
+	if len(retired) > 0 {
+		encodedRetired, err := json.Marshal(retired)
+		if err != nil {
+			return nil, err
+		}
+		envelope["retired_entries"] = encodedRetired
+	}
 	out, err := json.Marshal(envelope)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func sha256HexString(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }

@@ -40,11 +40,46 @@ func (a *App) commitAgentMemory(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", data)
 }
 
-var memoryKey = regexp.MustCompile(`^[a-f0-9]{64}$`)
+var (
+	memoryKey      = regexp.MustCompile(`^[a-f0-9]{64}$`)
+	memoryMonthKey = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}$`)
+)
 
 func validAgentMemory(input teamhubinternal.AgentMemoryDocument) bool {
 	if input.Sessions == nil || input.Cursors == nil || len(input.Summary) > 8000 || len(input.Memory) > 200000 || len(input.Sessions) > 30 || input.Revision < 0 {
 		return false
+	}
+	if input.RevisionSource != nil {
+		switch *input.RevisionSource {
+		case teamhubinternal.RuntimeConsolidation, teamhubinternal.Salvage, teamhubinternal.Forget:
+		default:
+			return false
+		}
+	}
+	if input.SalvagedJournals != nil {
+		if len(*input.SalvagedJournals) > 1000 {
+			return false
+		}
+		for _, item := range *input.SalvagedJournals {
+			if !memoryMonthKey.MatchString(item.MonthKey) || strings.TrimSpace(item.EntryLine) == "" || len(item.EntryLine) > 1000 {
+				return false
+			}
+		}
+	}
+	if input.RetiredEntries != nil {
+		if len(*input.RetiredEntries) > 500 {
+			return false
+		}
+		for _, item := range *input.RetiredEntries {
+			if strings.TrimSpace(item.NormalizedText) == "" || len(item.NormalizedText) > 2000 || !memoryKey.MatchString(item.Fingerprint) {
+				return false
+			}
+			switch item.Reason {
+			case teamhubinternal.Retired, teamhubinternal.Forgotten, teamhubinternal.Salvaged:
+			default:
+				return false
+			}
+		}
 	}
 	for key, session := range input.Sessions {
 		if !memoryKey.MatchString(key) || session.ContextKey == "" || session.ThreadId == "" || session.Through < 0 || session.UpdatedRevision < 1 || session.UpdatedRevision > input.Revision+1 || len(session.Summary) > 32000 || len(session.RawMemory) > 96000 {

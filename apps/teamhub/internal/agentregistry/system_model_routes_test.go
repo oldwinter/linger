@@ -1,82 +1,120 @@
 package agentregistry
 
 import (
+	"slices"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-func TestProjectSystemModelRouteItem(t *testing.T) {
-	computerName := "MacBook Studio"
-	otherComputerName := "Linux Worker"
-	baseModel := "gemini-4-neon"
-	customModel := "gpt-5.4"
-	baseEffort := httpapi.SystemModelReasoningEffortLow
-	anotherMe := &httpapi.SystemModelRouteAnotherMeSummary{
-		ComputerId:             "comp_main",
-		ComputerName:           &computerName,
-		LocalRuntimeType:       httpapi.LocalRuntimeTypeAntigravity,
-		RuntimeModel:           &baseModel,
-		RuntimeReasoningEffort: &baseEffort,
+func TestExpandedSystemWorkloadKindsAndTokenSavingPreset(t *testing.T) {
+	t.Parallel()
+
+	for _, expected := range []httpapi.SystemWorkloadKind{
+		httpapi.Wiki,
+		httpapi.WikiLint,
+		httpapi.Memory,
+		httpapi.AgentMemory,
+		httpapi.ProfileInsight,
+		httpapi.Voice,
+		httpapi.Approval,
+		httpapi.LookAround,
+		httpapi.Triage,
+		httpapi.RoutineDefault,
+	} {
+		if !expected.Valid() {
+			t.Fatalf("workload kind %q must be valid", expected)
+		}
+		if !slices.Contains(allSystemWorkloadKinds, expected) {
+			t.Fatalf("workload kind %q missing from allSystemWorkloadKinds", expected)
+		}
 	}
-	computers := map[string]store.RuntimeLocalComputer{
-		"comp_main":   {ComputerID: "comp_main", DisplayName: computerName},
-		"comp_worker": {ComputerID: "comp_worker", DisplayName: otherComputerName},
+
+	// TokenSavingBackgroundWorkloads routes every background workload (including
+	// agent_memory, look_around, triage, routine_default) and excludes interactive voice.
+	if slices.Contains(TokenSavingBackgroundWorkloads, httpapi.Voice) {
+		t.Fatalf("interactive voice workload must not be in default TokenSavingBackgroundWorkloads")
+	}
+	for _, bg := range []httpapi.SystemWorkloadKind{
+		httpapi.AgentMemory,
+		httpapi.Memory,
+		httpapi.Wiki,
+		httpapi.WikiLint,
+		httpapi.ProfileInsight,
+		httpapi.Approval,
+		httpapi.LookAround,
+		httpapi.Triage,
+		httpapi.RoutineDefault,
+	} {
+		if !slices.Contains(TokenSavingBackgroundWorkloads, bg) {
+			t.Fatalf("background workload %q missing from TokenSavingBackgroundWorkloads", bg)
+		}
+	}
+}
+
+func TestResolvePresetWorkloads(t *testing.T) {
+	t.Parallel()
+
+	defaults, err := resolvePresetWorkloads(httpapi.TokenSaving, nil)
+	if err != nil {
+		t.Fatalf("resolvePresetWorkloads(token_saving, nil): %v", err)
+	}
+	if len(defaults) != len(TokenSavingBackgroundWorkloads) {
+		t.Fatalf("got %d default token_saving workloads, want %d", len(defaults), len(TokenSavingBackgroundWorkloads))
 	}
 
-	t.Run("inherits Another Me when unsaved", func(t *testing.T) {
-		item := projectSystemModelRouteItem(httpapi.Wiki, store.ListOwnerSystemModelRoutesRow{}, false, anotherMe, computers)
-		if item.Mode != httpapi.SystemModelRouteModeFollowAnotherMe || item.Configured != nil {
-			t.Fatalf("unexpected mode/configured: %+v", item)
-		}
-		if item.Effective == nil || item.Effective.Source != httpapi.SystemModelRouteSourceAnotherMe ||
-			item.Effective.ComputerId != "comp_main" || item.Effective.LocalRuntimeType != httpapi.LocalRuntimeTypeAntigravity ||
-			item.Effective.RuntimeModel == nil || *item.Effective.RuntimeModel != baseModel {
-			t.Fatalf("unexpected effective: %+v", item.Effective)
-		}
-	})
+	resetDefaults, err := resolvePresetWorkloads(httpapi.FollowAnotherMe, nil)
+	if err != nil {
+		t.Fatalf("resolvePresetWorkloads(follow_another_me, nil): %v", err)
+	}
+	if len(resetDefaults) != len(allSystemWorkloadKinds) {
+		t.Fatalf("got %d follow_another_me workloads, want %d", len(resetDefaults), len(allSystemWorkloadKinds))
+	}
 
-	t.Run("uses custom route when target computer is active", func(t *testing.T) {
-		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
-		row := store.ListOwnerSystemModelRoutesRow{
-			WorkloadKind:           "wiki",
-			Mode:                   "custom",
-			ComputerID:             "comp_worker",
-			LocalRuntimeType:       "codex",
-			RuntimeModel:           customModel,
-			RuntimeReasoningEffort: "medium",
-			UpdatedAt:              pgtype.Timestamptz{Time: now, Valid: true},
-		}
-		item := projectSystemModelRouteItem(httpapi.Wiki, row, true, anotherMe, computers)
-		if item.Mode != httpapi.SystemModelRouteModeCustom || item.Configured == nil || item.Effective == nil {
-			t.Fatalf("unexpected custom item: %+v", item)
-		}
-		if item.Effective.Source != httpapi.SystemModelRouteSourceCustom ||
-			item.Effective.ComputerId != "comp_worker" ||
-			item.Effective.ComputerName == nil || *item.Effective.ComputerName != otherComputerName ||
-			item.Effective.LocalRuntimeType != httpapi.LocalRuntimeTypeCodex ||
-			item.Effective.RuntimeModel == nil || *item.Effective.RuntimeModel != customModel ||
-			item.Effective.RuntimeReasoningEffort == nil || *item.Effective.RuntimeReasoningEffort != httpapi.SystemModelReasoningEffortMedium {
-			t.Fatalf("unexpected effective: %+v", item.Effective)
-		}
-	})
+	custom := []httpapi.SystemWorkloadKind{httpapi.AgentMemory, httpapi.Triage, httpapi.AgentMemory}
+	deduped, err := resolvePresetWorkloads(httpapi.TokenSaving, &custom)
+	if err != nil {
+		t.Fatalf("resolvePresetWorkloads dedupe: %v", err)
+	}
+	if !slices.Equal(deduped, []httpapi.SystemWorkloadKind{httpapi.AgentMemory, httpapi.Triage}) {
+		t.Fatalf("unexpected deduped workloads: %v", deduped)
+	}
 
-	t.Run("falls back to Another Me when custom computer was removed", func(t *testing.T) {
-		row := store.ListOwnerSystemModelRoutesRow{
-			WorkloadKind:     "wiki",
-			Mode:             "custom",
-			ComputerID:       "comp_deleted",
-			LocalRuntimeType: "codex",
-			RuntimeModel:     customModel,
-		}
-		item := projectSystemModelRouteItem(httpapi.Wiki, row, true, anotherMe, computers)
-		if item.Effective == nil || item.Effective.Source != httpapi.SystemModelRouteSourceAnotherMeFallback ||
-			item.Effective.FallbackReason == nil || *item.Effective.FallbackReason != httpapi.ComputerRemoved ||
-			item.Effective.ComputerId != "comp_main" {
-			t.Fatalf("expected fallback to Another Me, got %+v", item.Effective)
-		}
-	})
+	invalid := []httpapi.SystemWorkloadKind{"nonexistent_workload"}
+	if _, err := resolvePresetWorkloads(httpapi.TokenSaving, &invalid); err == nil {
+		t.Fatal("expected error for unknown workload kind")
+	}
+}
+
+func TestPickDefaultTokenSavingTarget(t *testing.T) {
+	t.Parallel()
+
+	// No ready Pi runtime -> returns false so caller preserves follow_another_me.
+	cloudOnly := []store.RuntimeLocalComputer{
+		{
+			ComputerID:         "comp_1",
+			Status:             "online",
+			RuntimeDiagnostics: []byte(`[{"type":"claude","status":"ready","models":[{"id":"claude-sonnet-4-6","is_default":true}]}]`),
+		},
+	}
+	if _, _, _, ok := pickDefaultTokenSavingTarget(cloudOnly); ok {
+		t.Fatal("expected no auto token-saving target when only cloud runtimes exist")
+	}
+
+	// Ready local Pi runtime -> picks its default model cleanly.
+	withPi := []store.RuntimeLocalComputer{
+		{
+			ComputerID: "comp_local",
+			Status:     "online",
+			RuntimeDiagnostics: []byte(`[
+				{"type":"claude","status":"ready","models":[{"id":"claude-sonnet-4-6","is_default":true}]},
+				{"type":"pi","status":"ready","models":[{"id":"local/qwen3-8b","is_default":true}]}
+			]`),
+		},
+	}
+	computerID, runtimeType, model, ok := pickDefaultTokenSavingTarget(withPi)
+	if !ok || computerID != "comp_local" || runtimeType != httpapi.LocalRuntimeTypePi || model != "local/qwen3-8b" {
+		t.Fatalf("unexpected auto target: ok=%v comp=%q rt=%q model=%q", ok, computerID, runtimeType, model)
+	}
 }

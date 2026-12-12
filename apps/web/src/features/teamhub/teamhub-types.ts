@@ -45,6 +45,12 @@ export type TeamHubSystemModelRouteList =
   components["schemas"]["SystemModelRouteList"];
 export type TeamHubUpdateSystemModelRouteRequest =
   components["schemas"]["UpdateSystemModelRouteRequest"];
+export type TeamHubSystemModelRoutePresetKind =
+  components["schemas"]["SystemModelRoutePresetKind"];
+export type TeamHubApplySystemModelRoutePresetRequest =
+  components["schemas"]["ApplySystemModelRoutePresetRequest"];
+export type TeamHubApplySystemModelRoutePresetResponse =
+  components["schemas"]["ApplySystemModelRoutePresetResponse"];
 export type TeamHubPocketNote = components["schemas"]["PocketNote"];
 export type TeamHubPocketNotePage = components["schemas"]["PocketNotePage"];
 export type TeamHubProactiveRuleBook =

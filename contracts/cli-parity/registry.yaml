@@ -2704,6 +2704,16 @@ operations:
     wave: wave-2
     tier: A
     planned_cli: wiki memory list
+  - method: POST
+    path: /v0/tenants/{tenantId}/memory/forget
+    operation_id: forgetTenantMemory
+    domain: wiki
+    status: mapped
+    tier: B
+    mapped_cli:
+      - memory
+      - forget
+    server_action: forget_memory
   - method: GET
     path: /v0/tenants/{tenantId}/memory/{entryId}
     operation_id: getPersonalMemoryEntry
@@ -3182,6 +3192,13 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human Settings UI for viewing per-workload system and background model routing.
+  - method: POST
+    path: /v0/tenants/{tenantId}/system-model-routes/preset
+    operation_id: applySystemModelRoutePreset
+    domain: agent
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Settings UI for applying token-saving or default routing presets across background workloads.
   - method: PUT
     path: /v0/tenants/{tenantId}/system-model-routes/{workloadKind}
     operation_id: putSystemModelRoute

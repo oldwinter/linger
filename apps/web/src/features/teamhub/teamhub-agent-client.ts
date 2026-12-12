@@ -1,5 +1,7 @@
 import { teamHubData, type TeamHubApi } from "./teamhub-api";
 import type {
+  TeamHubApplySystemModelRoutePresetRequest,
+  TeamHubApplySystemModelRoutePresetResponse,
   TeamHubLocalComputerPage,
   TeamHubSystemModelRouteItem,
   TeamHubSystemModelRouteList,
@@ -15,6 +17,10 @@ export interface TeamHubAgentClient {
     workloadKind: TeamHubSystemWorkloadKind,
     input: TeamHubUpdateSystemModelRouteRequest,
   ): Promise<TeamHubSystemModelRouteItem>;
+  applySystemModelRoutePreset(
+    tenantId: string,
+    input: TeamHubApplySystemModelRoutePresetRequest,
+  ): Promise<TeamHubApplySystemModelRoutePresetResponse>;
 }
 
 export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
@@ -63,6 +69,13 @@ export function createTeamHubAgentClient(api: TeamHubApi): TeamHubAgentClient {
         api.PUT("/v0/tenants/{tenantId}/system-model-routes/{workloadKind}", {
           body: input,
           params: { path: { tenantId, workloadKind } },
+        }),
+      ),
+    applySystemModelRoutePreset: async (tenantId, input) =>
+      teamHubData(
+        api.POST("/v0/tenants/{tenantId}/system-model-routes/preset", {
+          body: input,
+          params: { path: { tenantId } },
         }),
       ),
   };

@@ -613,6 +613,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-system-model-routes.yaml#/collection'
+  /v0/tenants/{tenantId}/system-model-routes/preset:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-system-model-routes.yaml#/preset'
   /v0/tenants/{tenantId}/system-model-routes/{workloadKind}:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -3922,6 +3926,42 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/memory/forget:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      tags: [Personal Wiki]
+      operationId: forgetTenantMemory
+      summary: Atomically forget a fact across L1-L4 memory layers for the authenticated Human.
+      description: >-
+        Removes matching entries from L1 User Memory (`user_memory_revisions`),
+        L2 Sponsor-owned Agent working memory (`agent_memories` with explicit
+        forget revisions and 14-day anti-resurrection guards), and L3/L4
+        Personal Knowledge (`session_facts`, `tracking_items`, and Wiki
+        exclusions).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/memory-forget.yaml#/components/schemas/ForgetMemoryRequest'
+      responses:
+        '200':
+          description: Structured summary of forgotten entries across memory layers.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/memory-forget.yaml#/components/schemas/ForgetMemoryResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
   /v0/tenants/{tenantId}/memory/{entryId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'

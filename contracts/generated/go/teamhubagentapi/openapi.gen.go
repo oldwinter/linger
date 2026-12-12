@@ -2240,6 +2240,30 @@ func (e LookAroundSuggestionStatus) Valid() bool {
 	}
 }
 
+// Defines values for MemoryForgetScope.
+const (
+	MemoryForgetScopeAgent     MemoryForgetScope = "agent"
+	MemoryForgetScopeAll       MemoryForgetScope = "all"
+	MemoryForgetScopeKnowledge MemoryForgetScope = "knowledge"
+	MemoryForgetScopeUser      MemoryForgetScope = "user"
+)
+
+// Valid indicates whether the value is a known member of the MemoryForgetScope enum.
+func (e MemoryForgetScope) Valid() bool {
+	switch e {
+	case MemoryForgetScopeAgent:
+		return true
+	case MemoryForgetScopeAll:
+		return true
+	case MemoryForgetScopeKnowledge:
+		return true
+	case MemoryForgetScopeUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalProfileTimelineEntryKind.
 const (
 	Education  PersonalProfileTimelineEntryKind = "education"
@@ -3022,22 +3046,22 @@ func (e WorkItemExternalLinkKind) Valid() bool {
 
 // Defines values for WorkItemState.
 const (
-	InProgress WorkItemState = "in_progress"
-	Open       WorkItemState = "open"
-	Resolved   WorkItemState = "resolved"
-	Waiting    WorkItemState = "waiting"
+	WorkItemStateInProgress WorkItemState = "in_progress"
+	WorkItemStateOpen       WorkItemState = "open"
+	WorkItemStateResolved   WorkItemState = "resolved"
+	WorkItemStateWaiting    WorkItemState = "waiting"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemState enum.
 func (e WorkItemState) Valid() bool {
 	switch e {
-	case InProgress:
+	case WorkItemStateInProgress:
 		return true
-	case Open:
+	case WorkItemStateOpen:
 		return true
-	case Resolved:
+	case WorkItemStateResolved:
 		return true
-	case Waiting:
+	case WorkItemStateWaiting:
 		return true
 	default:
 		return false
@@ -6382,6 +6406,70 @@ type FileSegment struct {
 	Type      string  `json:"type"`
 }
 
+// ForgetAgentMemorySummary defines model for ForgetAgentMemorySummary.
+type ForgetAgentMemorySummary struct {
+	Agents          []ForgottenAgentMemoryItem `json:"agents"`
+	AgentsUpdated   int                        `json:"agents_updated"`
+	RemovedCount    int                        `json:"removed_count"`
+	RetiredRecorded int                        `json:"retired_recorded"`
+}
+
+// ForgetKnowledgeMemorySummary defines model for ForgetKnowledgeMemorySummary.
+type ForgetKnowledgeMemorySummary struct {
+	SessionFactsRemoved  int      `json:"session_facts_removed"`
+	TrackingItemsRemoved int      `json:"tracking_items_removed"`
+	WikiPagesExcluded    []string `json:"wiki_pages_excluded"`
+}
+
+// ForgetMemoryRequest defines model for ForgetMemoryRequest.
+type ForgetMemoryRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id `json:"agent_id,omitempty"`
+
+	// Fact Fact text or phrase to forget across selected memory layers.
+	Fact string `json:"fact"`
+
+	// Reason Optional audit note recorded in memory revision history.
+	Reason *string `json:"reason,omitempty"`
+
+	// Scope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+	Scope *MemoryForgetScope `json:"scope,omitempty"`
+}
+
+// ForgetMemoryResponse defines model for ForgetMemoryResponse.
+type ForgetMemoryResponse struct {
+	AgentMemory ForgetAgentMemorySummary     `json:"agent_memory"`
+	Fact        string                       `json:"fact"`
+	Knowledge   ForgetKnowledgeMemorySummary `json:"knowledge"`
+
+	// Scope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+	Scope         MemoryForgetScope       `json:"scope"`
+	TotalAffected int                     `json:"total_affected"`
+	UserMemory    ForgetUserMemorySummary `json:"user_memory"`
+}
+
+// ForgetUserMemorySummary defines model for ForgetUserMemorySummary.
+type ForgetUserMemorySummary struct {
+	RemovedCount   int                        `json:"removed_count"`
+	RemovedEntries []ForgottenUserMemoryEntry `json:"removed_entries"`
+	Updated        bool                       `json:"updated"`
+	Version        *int                       `json:"version,omitempty"`
+}
+
+// ForgottenAgentMemoryItem defines model for ForgottenAgentMemoryItem.
+type ForgottenAgentMemoryItem struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id       `json:"agent_actor_id"`
+	RemovedLines []string `json:"removed_lines"`
+	Revision     int      `json:"revision"`
+}
+
+// ForgottenUserMemoryEntry defines model for ForgottenUserMemoryEntry.
+type ForgottenUserMemoryEntry struct {
+	Section string `json:"section"`
+	Text    string `json:"text"`
+}
+
 // HerdrCoreAskOption One owner-selectable option on a herdr-core question card.
 type HerdrCoreAskOption struct {
 	// Keys Optional key sequence sent via herdr_core keys when the owner picks this option; when omitted, label is sent as text.
@@ -6554,6 +6642,9 @@ type MeetingNotesSegment struct {
 	Content string `json:"content"`
 	Type    string `json:"type"`
 }
+
+// MemoryForgetScope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+type MemoryForgetScope string
 
 // MessageReactionId Stable emoji ID in the official Reaction library shared by Humans and Agents: the emoji IDs of @emoji-mart/data 1.2.1 set 15 (Unicode Emoji 15). TeamHub rejects IDs outside that library.
 type MessageReactionId = string
@@ -7773,6 +7864,9 @@ type UpdateAgentCliLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdate
 
 // CreateAgentCliLookAroundSuggestionJSONRequestBody defines body for CreateAgentCliLookAroundSuggestion for application/json ContentType.
 type CreateAgentCliLookAroundSuggestionJSONRequestBody = AgentLookAroundSuggestionCreateRequest
+
+// ForgetAgentMemoryJSONRequestBody defines body for ForgetAgentMemory for application/json ContentType.
+type ForgetAgentMemoryJSONRequestBody = ForgetMemoryRequest
 
 // CommitAgentMessageMultipartRequestBody defines body for CommitAgentMessage for multipart/form-data ContentType.
 type CommitAgentMessageMultipartRequestBody = AgentMessageCommitMultipart

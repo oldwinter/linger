@@ -580,11 +580,33 @@ export interface paths {
     };
     /**
      * List system and background workload model routes for the current Human.
-     * @description Returns every built-in system and background workload (Wiki generation, nightly Wiki lint, Personal Memory, Profile and Insights, Voice and Meetings, and Tool Permission Review), its configured mode (follow Another Me or custom override), and its currently effective Local Computer Runtime and model.
+     * @description Returns every built-in system and background workload (Wiki generation, nightly Wiki lint, Personal Memory, Agent Memory, Profile and Insights, Voice and Meetings, Tool Permission Review, Look Around, Triage, and Routine Default), its configured mode (follow Another Me or custom override), and its currently effective Local Computer Runtime and model.
      */
     get: operations["listSystemModelRoutes"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/system-model-routes/preset": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Apply a routing preset across background system workloads.
+     * @description Applies either the `token_saving` preset (routing background workloads such as Agent Memory, Personal Memory, Wiki, Wiki Lint, Profile & Insights, Permission Review, Look Around, Triage, and Routine Default to a lower-cost or local Runtime target) or `follow_another_me` (resetting selected workloads to inherit Another Me).
+     */
+    post: operations["applySystemModelRoutePreset"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3258,6 +3280,28 @@ export interface paths {
     get: operations["listPersonalMemoryEntries"];
     put?: never;
     post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/memory/forget": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Atomically forget a fact across L1-L4 memory layers for the authenticated Human.
+     * @description Removes matching entries from L1 User Memory (`user_memory_revisions`), L2 Sponsor-owned Agent working memory (`agent_memories` with explicit forget revisions and 14-day anti-resurrection guards), and L3/L4 Personal Knowledge (`session_facts`, `tracking_items`, and Wiki exclusions).
+     */
+    post: operations["forgetTenantMemory"];
     delete?: never;
     options?: never;
     head?: never;
@@ -8426,9 +8470,13 @@ export interface components {
       | "wiki"
       | "wiki_lint"
       | "memory"
+      | "agent_memory"
       | "profile_insight"
       | "voice"
-      | "approval";
+      | "approval"
+      | "look_around"
+      | "triage"
+      | "routine_default";
     /** @enum {string} */
     SystemModelRouteMode: "follow_another_me" | "custom";
     SystemModelRouteOverride: {
@@ -8463,6 +8511,24 @@ export interface components {
     SystemModelRouteList: {
       another_me?: components["schemas"]["SystemModelRouteAnotherMeSummary"];
       items: components["schemas"]["SystemModelRouteItem"][];
+    };
+    /**
+     * @description Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
+     * @enum {string}
+     */
+    SystemModelRoutePresetKind: "token_saving" | "follow_another_me";
+    ApplySystemModelRoutePresetRequest: {
+      preset: components["schemas"]["SystemModelRoutePresetKind"];
+      computer_id?: components["schemas"]["Id"];
+      local_runtime_type?: components["schemas"]["LocalRuntimeType"];
+      runtime_model?: string;
+      runtime_reasoning_effort?: components["schemas"]["SystemModelReasoningEffort"];
+      workloads?: components["schemas"]["SystemWorkloadKind"][];
+    };
+    ApplySystemModelRoutePresetResponse: {
+      preset: components["schemas"]["SystemModelRoutePresetKind"];
+      updated_workloads: components["schemas"]["SystemWorkloadKind"][];
+      routes: components["schemas"]["SystemModelRouteList"];
     };
     UpdateSystemModelRouteRequest: {
       mode: components["schemas"]["SystemModelRouteMode"];
@@ -8555,7 +8621,9 @@ export interface components {
       | "human_edit"
       | "undo"
       | "journal"
-      | "import";
+      | "import"
+      | "salvage"
+      | "forget";
     AgentMemoryRevision: {
       id: string;
       revision: number;
@@ -13777,6 +13845,54 @@ export interface components {
     MemoryEntryPage: {
       items: components["schemas"]["MemoryEntryListItem"][];
       next_cursor?: components["schemas"]["Cursor"];
+    };
+    /**
+     * @description Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+     * @enum {string}
+     */
+    MemoryForgetScope: "all" | "user" | "agent" | "knowledge";
+    ForgetMemoryRequest: {
+      /** @description Fact text or phrase to forget across selected memory layers. */
+      fact: string;
+      scope?: components["schemas"]["MemoryForgetScope"];
+      /** @description Optional target Agent actor ID or management ID for L2 working memory. When omitted, targets the calling Agent or all active Sponsor-owned Agents of the owner. */
+      agent_id?: components["schemas"]["Id"];
+      /** @description Optional audit note recorded in memory revision history. */
+      reason?: string;
+    };
+    ForgottenUserMemoryEntry: {
+      section: string;
+      text: string;
+    };
+    ForgetUserMemorySummary: {
+      updated: boolean;
+      version?: number;
+      removed_count: number;
+      removed_entries: components["schemas"]["ForgottenUserMemoryEntry"][];
+    };
+    ForgottenAgentMemoryItem: {
+      agent_actor_id: components["schemas"]["Id"];
+      revision: number;
+      removed_lines: string[];
+    };
+    ForgetAgentMemorySummary: {
+      agents_updated: number;
+      removed_count: number;
+      retired_recorded: number;
+      agents: components["schemas"]["ForgottenAgentMemoryItem"][];
+    };
+    ForgetKnowledgeMemorySummary: {
+      session_facts_removed: number;
+      tracking_items_removed: number;
+      wiki_pages_excluded: string[];
+    };
+    ForgetMemoryResponse: {
+      fact: string;
+      scope: components["schemas"]["MemoryForgetScope"];
+      user_memory: components["schemas"]["ForgetUserMemorySummary"];
+      agent_memory: components["schemas"]["ForgetAgentMemorySummary"];
+      knowledge: components["schemas"]["ForgetKnowledgeMemorySummary"];
+      total_affected: number;
     };
     /** @description Stable catalog key. TeamHub validates app availability and capabilities. */
     ExternalAppKey: string;
@@ -19017,6 +19133,35 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
+  applySystemModelRoutePreset: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ApplySystemModelRoutePresetRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated system workload routes after applying the preset. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ApplySystemModelRoutePresetResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
   putSystemModelRoute: {
     parameters: {
       query?: never;
@@ -23594,6 +23739,37 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  forgetTenantMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ForgetMemoryRequest"];
+      };
+    };
+    responses: {
+      /** @description Structured summary of forgotten entries across memory layers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ForgetMemoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
     };
   };
   getPersonalMemoryEntry: {

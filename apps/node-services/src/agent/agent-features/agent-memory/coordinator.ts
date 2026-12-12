@@ -25,9 +25,22 @@ import {
 import {
   nextFenceState,
   reconcileSilentMemoryDeletions,
+  type ExplicitForgetOptions,
   type MemoryTurnGuard,
+  type ScopedForgottenLine,
   type SilentDeleteReconcileResult,
 } from "./guardrail.js";
+import {
+  activeRetiredEntries,
+  annotateMemoryLines,
+  applyMemoryLineOps,
+  filterResurrectedMemoryLines,
+  makeRetiredMemoryEntry,
+  salvageEphemeralStatusLines,
+  type ApplyMemoryLineOpsResult,
+  type BlockedResurrection,
+  type RetiredMemoryEntry,
+} from "./tidyup.js";
 import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 
@@ -737,7 +750,7 @@ export class AgentMemoryCoordinator {
     const budgetOf = async (): Promise<MemoryBudget> => {
       resolvedWindow ??= {
         value: await this.options.modelCall.contextWindow?.(
-          { placement },
+          { placement, workloadKind: "agent_memory" },
           signal,
         ),
       };
@@ -1000,12 +1013,65 @@ export class AgentMemoryCoordinator {
             relaxAdaptiveCap();
             return settled;
           }
+          // Stage-0 deterministic status-line salvage (0 LLM tokens): strip
+          // ephemeral work-state lines to monthly journals before building the
+          // consolidation prompt so the LLM sees a leaner MEMORY.md.
+          const salvageNowMs = this.#now();
+          const salvageResult = salvageEphemeralStatusLines(document.memory, {
+            nowMs: salvageNowMs,
+          });
+          if (salvageResult.salvaged.length > 0) {
+            const beforeBytes = bytes(document.memory);
+            const afterBytes = bytes(salvageResult.cleanedMemory);
+            const occurredIso = new Date(salvageNowMs).toISOString();
+            const mergedRetired = mergeRetiredEntries(
+              document.retired_entries,
+              salvageResult.salvaged.map((item) =>
+                makeRetiredMemoryEntry(
+                  item.normalizedLine,
+                  "salvaged",
+                  salvageNowMs,
+                ),
+              ),
+              salvageNowMs,
+            );
+            document = await memory.commit(
+              agentId,
+              {
+                ...document,
+                memory: salvageResult.cleanedMemory,
+                salvaged_journals: salvageResult.salvaged.map((item) => ({
+                  month_key: item.monthKey,
+                  entry_line: item.journalLine,
+                  occurred_at: occurredIso,
+                })),
+                retired_entries: mergedRetired,
+                revision_source: "salvage",
+              },
+              signal,
+            );
+            this.options.memoryTurnGuard?.captureBaseline(
+              agentId,
+              document.memory,
+            );
+            this.options.memoryTurnGuard?.captureRetiredEntries(
+              agentId,
+              document.retired_entries ?? mergedRetired,
+            );
+            this.options.logger.log("info", "agent_memory.stage0_salvaged", {
+              agentId,
+              salvagedCount: salvageResult.salvaged.length,
+              bytesSaved: Math.max(0, beforeBytes - afterBytes),
+            });
+          }
           const currentBudget = await budgetOf();
           const memoryLimit = consolidationMemoryLimit(
             currentBudget.memory,
             document.memory,
           );
           const memorySections = memorySectionHeadings(document.memory);
+          const baseRevision = document.revision;
+          const baseMemorySha256 = sha256Hex(document.memory);
           const consolidateOverhead =
             bytes(memoryInstructions("consolidate")) +
             bytes(JSON.stringify(memoryOutputSchema("consolidate")));
@@ -1017,6 +1083,8 @@ export class AgentMemoryCoordinator {
             JSON.stringify({
               previous: { summary: "", memory: "" },
               memory_sections: memorySections,
+              base_revision: baseRevision,
+              base_memory_sha256: baseMemorySha256,
               extractions: [],
               max_memory_bytes: memoryLimit,
             }),
@@ -1035,16 +1103,47 @@ export class AgentMemoryCoordinator {
             { summary: document.summary, memory: document.memory },
             previousBudget,
           );
-          let size =
-            consolidateOverhead +
-            bytes(
+          // Attach compact [L<n>#<hash>] annotations for ops-diff mode when
+          // the full memory fits alongside previousMemory within previousBudget.
+          let annotatedMemory: string | undefined;
+          if (
+            previousMemory.memory === document.memory &&
+            document.memory.trim().length > 0
+          ) {
+            const candidateAnnotated = annotateMemoryLines(
+              document.memory,
+            ).annotatedMarkdown;
+            const withAnnotatedShell = bytes(
               JSON.stringify({
                 previous: previousMemory,
+                annotated_memory: candidateAnnotated,
                 memory_sections: memorySections,
+                base_revision: baseRevision,
+                base_memory_sha256: baseMemorySha256,
                 extractions: [],
                 max_memory_bytes: memoryLimit,
               }),
             );
+            if (
+              consolidateOverhead + withAnnotatedShell <=
+              Math.floor((currentBudget.input * 3) / 4)
+            ) {
+              annotatedMemory = candidateAnnotated;
+            }
+          }
+          const baseConsolidateShell = {
+            previous: previousMemory,
+            ...(annotatedMemory !== undefined
+              ? { annotated_memory: annotatedMemory }
+              : {}),
+            memory_sections: memorySections,
+            base_revision: baseRevision,
+            base_memory_sha256: baseMemorySha256,
+            extractions: [] as ConsolidateExtraction[],
+            max_memory_bytes: memoryLimit,
+          };
+          let size =
+            consolidateOverhead + bytes(JSON.stringify(baseConsolidateShell));
           // Sessions least recently extracted go first. Those that do not fit
           // wait for the next consolidation of this pass. A consolidation
           // always takes at least one session; when a sole extraction exceeds
@@ -1099,10 +1198,8 @@ export class AgentMemoryCoordinator {
             if (clipped) break;
           }
           const prompt = JSON.stringify({
-            previous: previousMemory,
-            memory_sections: memorySections,
+            ...baseConsolidateShell,
             extractions,
-            max_memory_bytes: memoryLimit,
           });
           document = await memory.commit(
             agentId,
@@ -1125,9 +1222,39 @@ export class AgentMemoryCoordinator {
         let output: Record<string, unknown>;
         let consolidated: string;
         let guardedResult: SilentDeleteReconcileResult | undefined;
+        let opsResult: ApplyMemoryLineOpsResult | undefined;
+        let blockedResurrections: readonly BlockedResurrection[];
+        let explicitForgetLines: readonly string[];
         const { stage } = pending;
         const currentBudget = await budgetOf();
         const previous = document.memory;
+        const parsedConsolidatePrompt =
+          stage === "consolidate"
+            ? parseConsolidatePromptMetadata(pending.prompt)
+            : undefined;
+        // Optimistic concurrency guard: if MEMORY.md changed concurrently
+        // (for example via human edit or `memory forget`) after the pending
+        // consolidate checkpoint was built, abort the stale checkpoint and
+        // rebuild against the latest MEMORY.md instead of overwriting edits.
+        if (
+          stage === "consolidate" &&
+          parsedConsolidatePrompt?.baseMemorySha256 !== undefined &&
+          parsedConsolidatePrompt.baseMemorySha256 !== sha256Hex(previous)
+        ) {
+          const { pending: _dropped, ...rest } = document;
+          this.options.logger.log(
+            "info",
+            "agent_memory.consolidate_stale_revision_aborted",
+            {
+              agentId,
+              expectedSha256: parsedConsolidatePrompt.baseMemorySha256,
+              currentRevision: document.revision,
+            },
+          );
+          document = await memory.commit(agentId, rest, signal);
+          rebuildStage = "consolidate";
+          break;
+        }
         const memoryLimit =
           stage === "consolidate"
             ? consolidationMemoryLimit(currentBudget.memory, previous)
@@ -1215,35 +1342,73 @@ export class AgentMemoryCoordinator {
           );
         }
         // Throws what the output schema cannot express; a consolidation
-        // returns the memory its edits produce after restoring any lines
-        // silently removed without an explicit `forget` edit.
+        // applies compact line-hash ops first, then section edits, restores
+        // silently deleted lines without explicit authorization, and filters
+        // out ungrounded resurrections of lines retired in the last 14 days.
+        const freshEvidenceTexts = parsedConsolidatePrompt?.evidenceTexts ?? [];
         const checked = (
           candidate: Record<string, unknown>,
-        ): { markdown: string; guarded?: SilentDeleteReconcileResult } => {
+        ): {
+          markdown: string;
+          guarded?: SilentDeleteReconcileResult;
+          ops?: ApplyMemoryLineOpsResult;
+          blocked?: readonly BlockedResurrection[];
+          forgottenLines?: readonly string[];
+        } => {
           if (stage === "extract") {
             outputText(candidate, "session_summary", 32_000);
             outputText(candidate, "raw_memory", 32_000);
             return { markdown: "" };
           }
           outputText(candidate, "summary", 8_000);
-          const edited = applyMemoryEdits(previous, candidate.edits);
+          const nowMs = this.#now();
+          const appliedOps = applyMemoryLineOps(previous, candidate.ops, {
+            ...(parsedConsolidatePrompt?.baseMemorySha256
+              ? {
+                  expectedMemorySha256:
+                    parsedConsolidatePrompt.baseMemorySha256,
+                }
+              : {}),
+            nowMs,
+          });
+          const edited = applyMemoryEdits(appliedOps.markdown, candidate.edits);
           const explicitForgets = extractExplicitForgetsFromEdits(
             candidate.edits,
+          );
+          const combinedForgets = combineExplicitForgetOptions(
+            explicitForgets,
+            appliedOps.authorizedRemovedSectionLines,
           );
           const guarded = reconcileSilentMemoryDeletions(
             previous,
             edited,
-            explicitForgets,
+            combinedForgets,
           );
-          if (bytes(guarded.markdown) > memoryLimit)
+          const antiRes = filterResurrectedMemoryLines(
+            previous,
+            guarded.markdown,
+            document.retired_entries,
+            freshEvidenceTexts,
+            { nowMs },
+          );
+          if (bytes(antiRes.markdown) > memoryLimit)
             throw new InvalidMemoryOutputError("Memory exceeds its limit");
-          return { markdown: guarded.markdown, guarded };
+          const explicitForgetTexts =
+            collectExplicitForgottenTexts(explicitForgets);
+          return {
+            markdown: antiRes.markdown,
+            guarded,
+            ops: appliedOps,
+            blocked: antiRes.blocked,
+            forgottenLines: explicitForgetTexts,
+          };
         };
         try {
           ({ output } = await this.options.modelCall.call({
             kind: "agent_memory",
             key: `agent-memory:${agentId}:${stage}`,
             placement,
+            workloadKind: "agent_memory",
             instructions,
             input: sendInput,
             schemaName: `memory_${stage}`,
@@ -1266,6 +1431,9 @@ export class AgentMemoryCoordinator {
           const verified = checked(output);
           consolidated = verified.markdown;
           guardedResult = verified.guarded;
+          opsResult = verified.ops;
+          blockedResurrections = verified.blocked ?? [];
+          explicitForgetLines = verified.forgottenLines ?? [];
         } catch (error) {
           if (
             error instanceof ModelCallError &&
@@ -1505,6 +1673,45 @@ export class AgentMemoryCoordinator {
             },
           );
         }
+        if (blockedResurrections.length > 0) {
+          this.options.logger.log(
+            "info",
+            "agent_memory.anti_resurrection_blocked",
+            {
+              agentId,
+              blockedCount: blockedResurrections.length,
+            },
+          );
+        }
+        const commitNowMs = this.#now();
+        const newlyRetired: RetiredMemoryEntry[] = [
+          ...(opsResult?.retiredLines ?? []).map((item) =>
+            makeRetiredMemoryEntry(
+              item.normalizedLine,
+              item.reason,
+              commitNowMs,
+            ),
+          ),
+          ...explicitForgetLines.map((line) =>
+            makeRetiredMemoryEntry(line, "forgotten", commitNowMs),
+          ),
+        ];
+        const nextRetiredEntries =
+          newlyRetired.length > 0
+            ? mergeRetiredEntries(
+                document.retired_entries,
+                newlyRetired,
+                commitNowMs,
+              )
+            : undefined;
+        const demotedJournals =
+          opsResult && opsResult.demotedJournals.length > 0
+            ? opsResult.demotedJournals.map((entry) => ({
+                month_key: entry.monthKey,
+                entry_line: entry.entryLine,
+                occurred_at: new Date(commitNowMs).toISOString(),
+              }))
+            : undefined;
         document = await memory.commit(
           agentId,
           {
@@ -1512,10 +1719,20 @@ export class AgentMemoryCoordinator {
             sessions,
             summary: outputText(output, "summary", 8_000),
             memory: consolidated,
+            ...(nextRetiredEntries
+              ? { retired_entries: nextRetiredEntries }
+              : {}),
+            ...(demotedJournals ? { salvaged_journals: demotedJournals } : {}),
           },
           signal,
         );
         this.options.memoryTurnGuard?.captureBaseline(agentId, document.memory);
+        if (document.retired_entries) {
+          this.options.memoryTurnGuard?.captureRetiredEntries(
+            agentId,
+            document.retired_entries,
+          );
+        }
       }
     }
   }
@@ -1552,4 +1769,108 @@ function outputText(
   if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > limit)
     throw new InvalidMemoryOutputError(`Invalid memory output: ${field}`);
   return text;
+}
+
+function parseConsolidatePromptMetadata(prompt: string): {
+  readonly baseMemorySha256?: string;
+  readonly evidenceTexts: readonly string[];
+} {
+  try {
+    const parsed: unknown = JSON.parse(prompt);
+    if (!isRecord(parsed)) return { evidenceTexts: [] };
+    const baseMemorySha256 =
+      typeof parsed.base_memory_sha256 === "string" &&
+      /^[a-f0-9]{64}$/u.test(parsed.base_memory_sha256)
+        ? parsed.base_memory_sha256
+        : undefined;
+    const evidenceTexts: string[] = [];
+    if (Array.isArray(parsed.extractions)) {
+      for (const item of parsed.extractions) {
+        if (!isRecord(item)) continue;
+        if (typeof item.raw_memory === "string" && item.raw_memory.trim()) {
+          evidenceTexts.push(item.raw_memory);
+        }
+        if (typeof item.summary === "string" && item.summary.trim()) {
+          evidenceTexts.push(item.summary);
+        }
+      }
+    }
+    return {
+      ...(baseMemorySha256 ? { baseMemorySha256 } : {}),
+      evidenceTexts,
+    };
+  } catch {
+    return { evidenceTexts: [] };
+  }
+}
+
+function isScopedLineMap(
+  values:
+    | readonly ScopedForgottenLine[]
+    | ReadonlyMap<string, ReadonlySet<string>>,
+): values is ReadonlyMap<string, ReadonlySet<string>> {
+  return !Array.isArray(values);
+}
+
+function combineExplicitForgetOptions(
+  fromEdits: ExplicitForgetOptions,
+  fromOps: readonly ScopedForgottenLine[],
+): ExplicitForgetOptions {
+  if (fromOps.length === 0) return fromEdits;
+  const existingScoped: ScopedForgottenLine[] = [];
+  if (fromEdits.forgottenSectionLines) {
+    if (isScopedLineMap(fromEdits.forgottenSectionLines)) {
+      for (const [
+        section,
+        lines,
+      ] of fromEdits.forgottenSectionLines.entries()) {
+        for (const line of lines) existingScoped.push({ section, line });
+      }
+    } else {
+      existingScoped.push(...fromEdits.forgottenSectionLines);
+    }
+  }
+  return {
+    ...(fromEdits.forgottenLines
+      ? { forgottenLines: fromEdits.forgottenLines }
+      : {}),
+    ...(fromEdits.forgottenHeadings
+      ? { forgottenHeadings: fromEdits.forgottenHeadings }
+      : {}),
+    forgottenSectionLines: [...existingScoped, ...fromOps],
+  };
+}
+
+function collectExplicitForgottenTexts(
+  forgets: ExplicitForgetOptions,
+): string[] {
+  const out: string[] = [];
+  if (forgets.forgottenLines) {
+    for (const line of forgets.forgottenLines) out.push(line);
+  }
+  if (forgets.forgottenSectionLines) {
+    if (isScopedLineMap(forgets.forgottenSectionLines)) {
+      for (const lines of forgets.forgottenSectionLines.values()) {
+        for (const line of lines) out.push(line);
+      }
+    } else {
+      for (const entry of forgets.forgottenSectionLines) out.push(entry.line);
+    }
+  }
+  return out;
+}
+
+function mergeRetiredEntries(
+  existing: readonly RetiredMemoryEntry[] | undefined,
+  additions: readonly RetiredMemoryEntry[],
+  nowMs: number,
+): RetiredMemoryEntry[] {
+  const byFp = new Map<string, RetiredMemoryEntry>();
+  for (const entry of activeRetiredEntries(existing, nowMs)) {
+    byFp.set(entry.fingerprint, entry);
+  }
+  for (const entry of additions) {
+    byFp.set(entry.fingerprint, entry);
+  }
+  return [...byFp.values()].slice(0, 500);
 }

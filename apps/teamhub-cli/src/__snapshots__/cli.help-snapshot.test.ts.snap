@@ -3107,6 +3107,30 @@ Options:
 {"command":["mcp","list"],"description":"List external MCP servers available to this Agent (metadata and masked secret previews only).","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["inherit_shared_mcps","servers"],"properties":{"inherit_shared_mcps":{"type":"boolean"},"servers":{"type":"array","items":{"type":"object"}}}},"cli":{"usage":["teamhub mcp list"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
+  "memory forget": {
+    "help": "exit 0
+teamhub memory forget --fact <text> [--agent-id <id>] [--scope all|user|agent|knowledge] [--reason <text>] [flags]
+Atomically forget a fact across L1 user memory, L2 agent working memory (with 14-day anti-resurrection guard), and L3/L4 personal knowledge.
+
+Options:
+  --fact <value>  Fact text or phrase to forget across the selected memory layers (1-500 chars).
+  --scope <value>  Memory layers to target: all (default), user (L1), agent (L2), or knowledge (L3/L4).
+  --agent-id <value>  Optional Sponsor-owned Agent actor ID or management ID for L2 working memory.
+  --reason <value>  Optional audit reason recorded in memory revision history (1-240 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Removes matching lines via explicit forget so anti-silent-delete reconciliation will not restore them, and records 14-day anti-resurrection fingerprints.
+Examples:
+teamhub memory forget --fact 'old staging password policy'
+teamhub memory forget --fact 'lives in Austin' --scope user --json
+teamhub memory forget --fact 'deprecated branch' --scope agent --agent-id actor_agent_1
+",
+    "schema": "exit 0
+{"command":["memory","forget"],"description":"Atomically forget a fact across L1 user memory, L2 agent working memory (with 14-day anti-resurrection guard), and L3/L4 personal knowledge.","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["fact"],"properties":{"fact":{"type":"string","minLength":1,"maxLength":500},"scope":{"enum":["all","user","agent","knowledge"]},"agent_id":{"type":"string","minLength":1,"maxLength":128},"reason":{"type":"string","minLength":1,"maxLength":240}}},"output_schema":{"type":"object","additionalProperties":false,"required":["fact","scope","user_memory","agent_memory","knowledge","total_affected"],"properties":{"fact":{"type":"string"},"scope":{"enum":["all","user","agent","knowledge"]},"user_memory":{"type":"object","additionalProperties":false,"required":["updated","removed_count","removed_entries"],"properties":{"updated":{"type":"boolean"},"version":{"type":"integer","minimum":1},"removed_count":{"type":"integer","minimum":0},"removed_entries":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["section","text"],"properties":{"section":{"type":"string"},"text":{"type":"string"}}}}}},"agent_memory":{"type":"object","additionalProperties":false,"required":["agents_updated","removed_count","retired_recorded","agents"],"properties":{"agents_updated":{"type":"integer","minimum":0},"removed_count":{"type":"integer","minimum":0},"retired_recorded":{"type":"integer","minimum":0},"agents":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["agent_actor_id","revision","removed_lines"],"properties":{"agent_actor_id":{"type":"string"},"revision":{"type":"integer","minimum":1},"removed_lines":{"type":"array","items":{"type":"string"}}}}}}},"knowledge":{"type":"object","additionalProperties":false,"required":["session_facts_removed","tracking_items_removed","wiki_pages_excluded"],"properties":{"session_facts_removed":{"type":"integer","minimum":0},"tracking_items_removed":{"type":"integer","minimum":0},"wiki_pages_excluded":{"type":"array","items":{"type":"string"}}}},"total_affected":{"type":"integer","minimum":0}}},"cli":{"usage":["--fact <text> [--agent-id <id>] [--scope all|user|agent|knowledge] [--reason <text>] [flags]"],"arguments":[],"options":{"--fact":{"description":"Fact text or phrase to forget across the selected memory layers (1-500 chars)."},"--scope":{"description":"Memory layers to target: all (default), user (L1), agent (L2), or knowledge (L3/L4)."},"--agent-id":{"description":"Optional Sponsor-owned Agent actor ID or management ID for L2 working memory."},"--reason":{"description":"Optional audit reason recorded in memory revision history (1-240 chars)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Removes matching lines via explicit forget so anti-silent-delete reconciliation will not restore them, and records 14-day anti-resurrection fingerprints."]}}
+",
+  },
   "message ask-user": {
     "help": "exit 0
 teamhub message ask-user [--thread <id>] --title <text> (--questions <JSON> | --questions-file <path|->)
@@ -5997,6 +6021,7 @@ Commands:
   jury
   knowledge
   mcp
+  memory
   message
   models
   notion
@@ -7176,6 +7201,25 @@ Options:
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
+",
+  "memory": "exit 0
+teamhub memory forget --fact <text> [--agent-id <id>] [--scope all|user|agent|knowledge] [--reason <text>] [flags]
+Atomically forget a fact across L1 user memory, L2 agent working memory (with 14-day anti-resurrection guard), and L3/L4 personal knowledge.
+
+Options:
+  --fact <value>  Fact text or phrase to forget across the selected memory layers (1-500 chars).
+  --scope <value>  Memory layers to target: all (default), user (L1), agent (L2), or knowledge (L3/L4).
+  --agent-id <value>  Optional Sponsor-owned Agent actor ID or management ID for L2 working memory.
+  --reason <value>  Optional audit reason recorded in memory revision history (1-240 chars).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Removes matching lines via explicit forget so anti-silent-delete reconciliation will not restore them, and records 14-day anti-resurrection fingerprints.
+Examples:
+teamhub memory forget --fact 'old staging password policy'
+teamhub memory forget --fact 'lives in Austin' --scope user --json
+teamhub memory forget --fact 'deprecated branch' --scope agent --agent-id actor_agent_1
 ",
   "message": "exit 0
 teamhub message read [--thread <id>] [flags]

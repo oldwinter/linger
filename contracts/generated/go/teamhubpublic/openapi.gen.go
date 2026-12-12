@@ -163,16 +163,20 @@ func (e AgentMcpTransport) Valid() bool {
 
 // Defines values for AgentMemoryRevisionSource.
 const (
+	Forget               AgentMemoryRevisionSource = "forget"
 	HumanEdit            AgentMemoryRevisionSource = "human_edit"
 	Import               AgentMemoryRevisionSource = "import"
 	Journal              AgentMemoryRevisionSource = "journal"
 	RuntimeConsolidation AgentMemoryRevisionSource = "runtime_consolidation"
+	Salvage              AgentMemoryRevisionSource = "salvage"
 	Undo                 AgentMemoryRevisionSource = "undo"
 )
 
 // Valid indicates whether the value is a known member of the AgentMemoryRevisionSource enum.
 func (e AgentMemoryRevisionSource) Valid() bool {
 	switch e {
+	case Forget:
+		return true
 	case HumanEdit:
 		return true
 	case Import:
@@ -180,6 +184,8 @@ func (e AgentMemoryRevisionSource) Valid() bool {
 	case Journal:
 		return true
 	case RuntimeConsolidation:
+		return true
+	case Salvage:
 		return true
 	case Undo:
 		return true
@@ -5798,6 +5804,30 @@ func (e MemoryEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for MemoryForgetScope.
+const (
+	MemoryForgetScopeAgent     MemoryForgetScope = "agent"
+	MemoryForgetScopeAll       MemoryForgetScope = "all"
+	MemoryForgetScopeKnowledge MemoryForgetScope = "knowledge"
+	MemoryForgetScopeUser      MemoryForgetScope = "user"
+)
+
+// Valid indicates whether the value is a known member of the MemoryForgetScope enum.
+func (e MemoryForgetScope) Valid() bool {
+	switch e {
+	case MemoryForgetScopeAgent:
+		return true
+	case MemoryForgetScopeAll:
+		return true
+	case MemoryForgetScopeKnowledge:
+		return true
+	case MemoryForgetScopeUser:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MessageCardKind.
 const (
 	MessageCardKindProfile MessageCardKind = "profile"
@@ -8011,16 +8041,16 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 
 // Defines values for SharedWikiGardenAskHistoryRole.
 const (
-	Assistant SharedWikiGardenAskHistoryRole = "assistant"
-	User      SharedWikiGardenAskHistoryRole = "user"
+	SharedWikiGardenAskHistoryRoleAssistant SharedWikiGardenAskHistoryRole = "assistant"
+	SharedWikiGardenAskHistoryRoleUser      SharedWikiGardenAskHistoryRole = "user"
 )
 
 // Valid indicates whether the value is a known member of the SharedWikiGardenAskHistoryRole enum.
 func (e SharedWikiGardenAskHistoryRole) Valid() bool {
 	switch e {
-	case Assistant:
+	case SharedWikiGardenAskHistoryRoleAssistant:
 		return true
-	case User:
+	case SharedWikiGardenAskHistoryRoleUser:
 		return true
 	default:
 		return false
@@ -8312,6 +8342,24 @@ func (e SystemModelRouteMode) Valid() bool {
 	case SystemModelRouteModeCustom:
 		return true
 	case SystemModelRouteModeFollowAnotherMe:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemModelRoutePresetKind.
+const (
+	FollowAnotherMe SystemModelRoutePresetKind = "follow_another_me"
+	TokenSaving     SystemModelRoutePresetKind = "token_saving"
+)
+
+// Valid indicates whether the value is a known member of the SystemModelRoutePresetKind enum.
+func (e SystemModelRoutePresetKind) Valid() bool {
+	switch e {
+	case FollowAnotherMe:
+		return true
+	case TokenSaving:
 		return true
 	default:
 		return false
@@ -8650,9 +8698,13 @@ func (e SystemTelemetryThermalState) Valid() bool {
 
 // Defines values for SystemWorkloadKind.
 const (
+	AgentMemory    SystemWorkloadKind = "agent_memory"
 	Approval       SystemWorkloadKind = "approval"
+	LookAround     SystemWorkloadKind = "look_around"
 	Memory         SystemWorkloadKind = "memory"
 	ProfileInsight SystemWorkloadKind = "profile_insight"
+	RoutineDefault SystemWorkloadKind = "routine_default"
+	Triage         SystemWorkloadKind = "triage"
 	Voice          SystemWorkloadKind = "voice"
 	Wiki           SystemWorkloadKind = "wiki"
 	WikiLint       SystemWorkloadKind = "wiki_lint"
@@ -8661,11 +8713,19 @@ const (
 // Valid indicates whether the value is a known member of the SystemWorkloadKind enum.
 func (e SystemWorkloadKind) Valid() bool {
 	switch e {
+	case AgentMemory:
+		return true
 	case Approval:
+		return true
+	case LookAround:
 		return true
 	case Memory:
 		return true
 	case ProfileInsight:
+		return true
+	case RoutineDefault:
+		return true
+	case Triage:
 		return true
 	case Voice:
 		return true
@@ -11421,6 +11481,27 @@ type AntigravityQuotaWindow string
 // AntigravityStorageMode Antigravity credential backing store detected on the host Computer.
 type AntigravityStorageMode string
 
+// ApplySystemModelRoutePresetRequest defines model for ApplySystemModelRoutePresetRequest.
+type ApplySystemModelRoutePresetRequest struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId       *Id               `json:"computer_id,omitempty"`
+	LocalRuntimeType *LocalRuntimeType `json:"local_runtime_type,omitempty"`
+
+	// Preset Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
+	Preset                 SystemModelRoutePresetKind  `json:"preset"`
+	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
+	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
+	Workloads              *[]SystemWorkloadKind       `json:"workloads,omitempty"`
+}
+
+// ApplySystemModelRoutePresetResponse defines model for ApplySystemModelRoutePresetResponse.
+type ApplySystemModelRoutePresetResponse struct {
+	// Preset Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
+	Preset           SystemModelRoutePresetKind `json:"preset"`
+	Routes           SystemModelRouteList       `json:"routes"`
+	UpdatedWorkloads []SystemWorkloadKind       `json:"updated_workloads"`
+}
+
 // ArtifactTreePreviewItem defines model for ArtifactTreePreviewItem.
 type ArtifactTreePreviewItem struct {
 	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -13654,6 +13735,70 @@ type FileSegment struct {
 	// MediaType Canonical media type of the immutable Version, supplied by TeamHub.
 	MediaType *string `json:"media_type,omitempty"`
 	Type      string  `json:"type"`
+}
+
+// ForgetAgentMemorySummary defines model for ForgetAgentMemorySummary.
+type ForgetAgentMemorySummary struct {
+	Agents          []ForgottenAgentMemoryItem `json:"agents"`
+	AgentsUpdated   int                        `json:"agents_updated"`
+	RemovedCount    int                        `json:"removed_count"`
+	RetiredRecorded int                        `json:"retired_recorded"`
+}
+
+// ForgetKnowledgeMemorySummary defines model for ForgetKnowledgeMemorySummary.
+type ForgetKnowledgeMemorySummary struct {
+	SessionFactsRemoved  int      `json:"session_facts_removed"`
+	TrackingItemsRemoved int      `json:"tracking_items_removed"`
+	WikiPagesExcluded    []string `json:"wiki_pages_excluded"`
+}
+
+// ForgetMemoryRequest defines model for ForgetMemoryRequest.
+type ForgetMemoryRequest struct {
+	// AgentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentId *Id `json:"agent_id,omitempty"`
+
+	// Fact Fact text or phrase to forget across selected memory layers.
+	Fact string `json:"fact"`
+
+	// Reason Optional audit note recorded in memory revision history.
+	Reason *string `json:"reason,omitempty"`
+
+	// Scope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+	Scope *MemoryForgetScope `json:"scope,omitempty"`
+}
+
+// ForgetMemoryResponse defines model for ForgetMemoryResponse.
+type ForgetMemoryResponse struct {
+	AgentMemory ForgetAgentMemorySummary     `json:"agent_memory"`
+	Fact        string                       `json:"fact"`
+	Knowledge   ForgetKnowledgeMemorySummary `json:"knowledge"`
+
+	// Scope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+	Scope         MemoryForgetScope       `json:"scope"`
+	TotalAffected int                     `json:"total_affected"`
+	UserMemory    ForgetUserMemorySummary `json:"user_memory"`
+}
+
+// ForgetUserMemorySummary defines model for ForgetUserMemorySummary.
+type ForgetUserMemorySummary struct {
+	RemovedCount   int                        `json:"removed_count"`
+	RemovedEntries []ForgottenUserMemoryEntry `json:"removed_entries"`
+	Updated        bool                       `json:"updated"`
+	Version        *int                       `json:"version,omitempty"`
+}
+
+// ForgottenAgentMemoryItem defines model for ForgottenAgentMemoryItem.
+type ForgottenAgentMemoryItem struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id       `json:"agent_actor_id"`
+	RemovedLines []string `json:"removed_lines"`
+	Revision     int      `json:"revision"`
+}
+
+// ForgottenUserMemoryEntry defines model for ForgottenUserMemoryEntry.
+type ForgottenUserMemoryEntry struct {
+	Section string `json:"section"`
+	Text    string `json:"text"`
 }
 
 // GenerateLifeTicketRequest defines model for GenerateLifeTicketRequest.
@@ -16663,6 +16808,9 @@ type MemoryEntryPage struct {
 	// NextCursor Opaque pagination cursor. Clients must not parse or modify it.
 	NextCursor *Cursor `json:"next_cursor,omitempty"`
 }
+
+// MemoryForgetScope Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+type MemoryForgetScope string
 
 // Message defines model for Message.
 type Message struct {
@@ -20186,6 +20334,9 @@ type SystemModelRouteOverride struct {
 	RuntimeModel           *string                     `json:"runtime_model,omitempty"`
 	RuntimeReasoningEffort *SystemModelReasoningEffort `json:"runtime_reasoning_effort,omitempty"`
 }
+
+// SystemModelRoutePresetKind Bulk preset applied across background system workloads. `token_saving` routes background workloads onto one lower-cost or local Runtime target; `follow_another_me` resets them to inherit Another Me.
+type SystemModelRoutePresetKind string
 
 // SystemModelRouteSource Where the effective runtime target comes from: Another Me's placement, this workload's custom override, or an automatic fallback to Another Me when the custom target is unavailable.
 type SystemModelRouteSource string
@@ -23874,6 +24025,9 @@ type UpdateMySharedDocumentFolderJSONRequestBody = DocumentPlacementUpdateReques
 // MoveMySharedDocumentJSONRequestBody defines body for MoveMySharedDocument for application/json ContentType.
 type MoveMySharedDocumentJSONRequestBody = SharedDocumentMoveRequest
 
+// ForgetTenantMemoryJSONRequestBody defines body for ForgetTenantMemory for application/json ContentType.
+type ForgetTenantMemoryJSONRequestBody = ForgetMemoryRequest
+
 // CreatePersonalProfileGenerationJSONRequestBody defines body for CreatePersonalProfileGeneration for application/json ContentType.
 type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationCreateRequest
 
@@ -23945,6 +24099,9 @@ type CreateRoomJSONRequestBody = HumanRoomCreateRequest
 
 // PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
 type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
+
+// ApplySystemModelRoutePresetJSONRequestBody defines body for ApplySystemModelRoutePreset for application/json ContentType.
+type ApplySystemModelRoutePresetJSONRequestBody = ApplySystemModelRoutePresetRequest
 
 // PutSystemModelRouteJSONRequestBody defines body for PutSystemModelRoute for application/json ContentType.
 type PutSystemModelRouteJSONRequestBody = UpdateSystemModelRouteRequest

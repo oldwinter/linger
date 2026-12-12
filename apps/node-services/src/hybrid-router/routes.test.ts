@@ -2,9 +2,11 @@ import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
 
 import {
+  buildTokenSavingPresetPayload,
   createHybridRouterApp,
   createHybridRouterRuntimeBridge,
   createSavingsLedger,
+  TOKEN_SAVING_BACKGROUND_WORKLOADS,
 } from "./index.js";
 
 function silentLogger() {
@@ -148,5 +150,40 @@ describe("createHybridRouterApp HTTP security and validation", () => {
       body: JSON.stringify({ activeLocalModelId: "bad\nmodel" }),
     });
     expect(badId.status).toBe(400);
+  });
+
+  it("builds opt-in token-saving routing presets and falls back to follow_another_me when unconfigured", () => {
+    expect(TOKEN_SAVING_BACKGROUND_WORKLOADS).toEqual([
+      "agent_memory",
+      "memory",
+      "wiki",
+      "wiki_lint",
+      "profile_insight",
+      "approval",
+      "look_around",
+      "triage",
+      "routine_default",
+    ]);
+
+    const configured = buildTokenSavingPresetPayload({
+      computerId: "comp_local",
+      localRuntimeType: "pi",
+      runtimeModel: "local/qwen3-8b",
+      runtimeReasoningEffort: "low",
+    });
+    expect(configured).toEqual({
+      preset: "token_saving",
+      computer_id: "comp_local",
+      local_runtime_type: "pi",
+      runtime_model: "local/qwen3-8b",
+      runtime_reasoning_effort: "low",
+      workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+    });
+
+    const fallback = buildTokenSavingPresetPayload(null);
+    expect(fallback).toEqual({
+      preset: "follow_another_me",
+      workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+    });
   });
 });

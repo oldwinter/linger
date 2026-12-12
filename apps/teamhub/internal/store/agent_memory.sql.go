@@ -11,6 +11,20 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteExpiredAgentMemoryRetiredEntriesForAgent = `-- name: DeleteExpiredAgentMemoryRetiredEntriesForAgent :execrows
+DELETE FROM agent_memory_retired_entries
+WHERE agent_id = $1::text
+  AND expires_at <= clock_timestamp()
+`
+
+func (q *Queries) DeleteExpiredAgentMemoryRetiredEntriesForAgent(ctx context.Context, agentID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredAgentMemoryRetiredEntriesForAgent, agentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredAgentMemoryRevisionsForAgent = `-- name: DeleteExpiredAgentMemoryRevisionsForAgent :execrows
 DELETE FROM agent_memory_revisions
 WHERE agent_id = $1::text
@@ -65,6 +79,7 @@ INSERT INTO agent_memory_journal_entries (
     work_item_id,
     month_key,
     entry_line,
+    entry_source,
     occurred_at
 )
 VALUES (
@@ -73,6 +88,7 @@ VALUES (
     $3::text,
     $4::text,
     $5::text,
+    'work_item',
     $6::timestamptz
 )
 ON CONFLICT (agent_id, work_item_id) DO NOTHING
@@ -181,8 +197,93 @@ func (q *Queries) InsertAgentMemoryRevision(ctx context.Context, arg InsertAgent
 	return i, err
 }
 
+const insertAgentMemorySalvageJournalEntry = `-- name: InsertAgentMemorySalvageJournalEntry :execrows
+INSERT INTO agent_memory_journal_entries (
+    id,
+    agent_id,
+    work_item_id,
+    month_key,
+    entry_line,
+    entry_source,
+    entry_fingerprint,
+    occurred_at
+)
+VALUES (
+    $1::text,
+    $2::text,
+    NULL,
+    $3::text,
+    $4::text,
+    'memory_salvage',
+    $5::text,
+    $6::timestamptz
+)
+ON CONFLICT (agent_id, month_key, entry_fingerprint) WHERE entry_fingerprint IS NOT NULL DO NOTHING
+`
+
+type InsertAgentMemorySalvageJournalEntryParams struct {
+	ID               string             `json:"id"`
+	AgentID          string             `json:"agent_id"`
+	MonthKey         string             `json:"month_key"`
+	EntryLine        string             `json:"entry_line"`
+	EntryFingerprint string             `json:"entry_fingerprint"`
+	OccurredAt       pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) InsertAgentMemorySalvageJournalEntry(ctx context.Context, arg InsertAgentMemorySalvageJournalEntryParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertAgentMemorySalvageJournalEntry,
+		arg.ID,
+		arg.AgentID,
+		arg.MonthKey,
+		arg.EntryLine,
+		arg.EntryFingerprint,
+		arg.OccurredAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const listActiveAgentMemoryRetiredEntries = `-- name: ListActiveAgentMemoryRetiredEntries :many
+SELECT id, agent_id, normalized_text, fingerprint, reason, retired_at, expires_at
+FROM agent_memory_retired_entries
+WHERE agent_id = $1::text
+  AND expires_at > clock_timestamp()
+ORDER BY retired_at DESC, id DESC
+LIMIT 500
+`
+
+func (q *Queries) ListActiveAgentMemoryRetiredEntries(ctx context.Context, agentID string) ([]AgentMemoryRetiredEntry, error) {
+	rows, err := q.db.Query(ctx, listActiveAgentMemoryRetiredEntries, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentMemoryRetiredEntry{}
+	for rows.Next() {
+		var i AgentMemoryRetiredEntry
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.NormalizedText,
+			&i.Fingerprint,
+			&i.Reason,
+			&i.RetiredAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgentMemoryJournalEntries = `-- name: ListAgentMemoryJournalEntries :many
-SELECT id, agent_id, work_item_id, month_key, entry_line, occurred_at, created_at
+SELECT id, agent_id, work_item_id, month_key, entry_line, occurred_at, created_at, entry_source, entry_fingerprint
 FROM agent_memory_journal_entries
 WHERE agent_id = $1::text
 ORDER BY month_key DESC, occurred_at ASC, id ASC
@@ -206,6 +307,8 @@ func (q *Queries) ListAgentMemoryJournalEntries(ctx context.Context, agentID str
 			&i.EntryLine,
 			&i.OccurredAt,
 			&i.CreatedAt,
+			&i.EntrySource,
+			&i.EntryFingerprint,
 		); err != nil {
 			return nil, err
 		}
@@ -378,4 +481,53 @@ func (q *Queries) ListWorkItemAssociatedAgentManagementIDs(ctx context.Context, 
 		return nil, err
 	}
 	return items, nil
+}
+
+const upsertAgentMemoryRetiredEntry = `-- name: UpsertAgentMemoryRetiredEntry :exec
+INSERT INTO agent_memory_retired_entries (
+    id,
+    agent_id,
+    normalized_text,
+    fingerprint,
+    reason,
+    retired_at,
+    expires_at
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::timestamptz,
+    $7::timestamptz
+)
+ON CONFLICT (agent_id, fingerprint) DO UPDATE
+SET normalized_text = EXCLUDED.normalized_text,
+    reason = EXCLUDED.reason,
+    retired_at = GREATEST(agent_memory_retired_entries.retired_at, EXCLUDED.retired_at),
+    expires_at = GREATEST(agent_memory_retired_entries.expires_at, EXCLUDED.expires_at)
+`
+
+type UpsertAgentMemoryRetiredEntryParams struct {
+	ID             string             `json:"id"`
+	AgentID        string             `json:"agent_id"`
+	NormalizedText string             `json:"normalized_text"`
+	Fingerprint    string             `json:"fingerprint"`
+	Reason         string             `json:"reason"`
+	RetiredAt      pgtype.Timestamptz `json:"retired_at"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+}
+
+func (q *Queries) UpsertAgentMemoryRetiredEntry(ctx context.Context, arg UpsertAgentMemoryRetiredEntryParams) error {
+	_, err := q.db.Exec(ctx, upsertAgentMemoryRetiredEntry,
+		arg.ID,
+		arg.AgentID,
+		arg.NormalizedText,
+		arg.Fingerprint,
+		arg.Reason,
+		arg.RetiredAt,
+		arg.ExpiresAt,
+	)
+	return err
 }

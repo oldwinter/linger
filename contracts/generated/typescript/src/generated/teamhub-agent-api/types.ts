@@ -129,6 +129,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/memory/forget": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Atomically forget a fact across L1-L4 memory layers and record 14-day anti-resurrection guards.
+     * @description Removes matching entries across L1 User Memory (`user_memory_revisions`), L2 Agent working memory (`agent_memories` with explicit forget revisions and 14-day anti-resurrection fingerprints), and L3/L4 Personal Knowledge (`memory_index.session_facts`, `memory_index.tracking_items`, and `wiki_page_display_states` / `archive_exclude` curation annotations).
+     */
+    post: operations["forgetAgentMemory"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/personal-profile/query": {
     parameters: {
       query?: never;
@@ -3046,6 +3066,54 @@ export interface components {
         /** @description Character offset for continuing a truncated section. */
         offset?: number;
       }[];
+    };
+    /**
+     * @description Which memory layers to forget across: `all` (L1 user memory, L2 agent working memory, and L3/L4 knowledge/tracking/wiki exclusions), `user` (L1), `agent` (L2), or `knowledge` (L3/L4).
+     * @enum {string}
+     */
+    MemoryForgetScope: "all" | "user" | "agent" | "knowledge";
+    ForgetMemoryRequest: {
+      /** @description Fact text or phrase to forget across selected memory layers. */
+      fact: string;
+      scope?: components["schemas"]["MemoryForgetScope"];
+      /** @description Optional target Agent actor ID or management ID for L2 working memory. When omitted, targets the calling Agent or all active Sponsor-owned Agents of the owner. */
+      agent_id?: components["schemas"]["Id"];
+      /** @description Optional audit note recorded in memory revision history. */
+      reason?: string;
+    };
+    ForgottenUserMemoryEntry: {
+      section: string;
+      text: string;
+    };
+    ForgetUserMemorySummary: {
+      updated: boolean;
+      version?: number;
+      removed_count: number;
+      removed_entries: components["schemas"]["ForgottenUserMemoryEntry"][];
+    };
+    ForgottenAgentMemoryItem: {
+      agent_actor_id: components["schemas"]["Id"];
+      revision: number;
+      removed_lines: string[];
+    };
+    ForgetAgentMemorySummary: {
+      agents_updated: number;
+      removed_count: number;
+      retired_recorded: number;
+      agents: components["schemas"]["ForgottenAgentMemoryItem"][];
+    };
+    ForgetKnowledgeMemorySummary: {
+      session_facts_removed: number;
+      tracking_items_removed: number;
+      wiki_pages_excluded: string[];
+    };
+    ForgetMemoryResponse: {
+      fact: string;
+      scope: components["schemas"]["MemoryForgetScope"];
+      user_memory: components["schemas"]["ForgetUserMemorySummary"];
+      agent_memory: components["schemas"]["ForgetAgentMemorySummary"];
+      knowledge: components["schemas"]["ForgetKnowledgeMemorySummary"];
+      total_affected: number;
     };
     /** @description Reads the Personal Profile of the Human who owns this Agent. */
     AgentPersonalProfileQueryRequest: Record<string, never>;
@@ -6443,6 +6511,36 @@ export interface operations {
           "application/json": components["schemas"]["AgentCapabilityResult"];
         };
       };
+      default: components["responses"]["InternalError"];
+    };
+  };
+  forgetAgentMemory: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ForgetMemoryRequest"];
+      };
+    };
+    responses: {
+      /** @description Structured summary of forgotten entries across memory layers. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ForgetMemoryResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       default: components["responses"]["InternalError"];
     };
   };

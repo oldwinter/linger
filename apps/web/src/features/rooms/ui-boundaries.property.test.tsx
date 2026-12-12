@@ -25,10 +25,12 @@ import { RoomRunningTasksBadge } from "./working-now-strip";
 // - 917d3501a (working-now-popover-viewport-clamping)
 
 const KNOWN_SOURCE_LABELS: Record<string, string> = {
+  forget: translate(agentMemoryMessages.sourceForget),
   human_edit: translate(agentMemoryMessages.sourceHuman),
   import: translate(agentMemoryMessages.sourceImport),
   journal: translate(agentMemoryMessages.sourceJournal),
   runtime_consolidation: translate(agentMemoryMessages.sourceRuntime),
+  salvage: translate(agentMemoryMessages.sourceSalvage),
   undo: translate(agentMemoryMessages.sourceUndo),
 };
 

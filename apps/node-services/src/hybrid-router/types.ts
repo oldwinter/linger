@@ -1,7 +1,73 @@
 import { errorMessage } from "@linger/service-kit";
 
 import type { ModelCallKind, RunKind } from "../model-tasks.js";
+import type {
+  LocalRuntimeType,
+  SystemWorkloadKind,
+  WorkloadReasoningEffort,
+} from "../runtime-model-call-teamhub.js";
 import { redactSensitiveText } from "../sensitive-text.js";
+
+/**
+ * Default background workloads redirected onto a cheaper or local Runtime
+ * target when applying the opt-in token-saving routing preset.
+ */
+export const TOKEN_SAVING_BACKGROUND_WORKLOADS: readonly SystemWorkloadKind[] =
+  [
+    "agent_memory",
+    "memory",
+    "wiki",
+    "wiki_lint",
+    "profile_insight",
+    "approval",
+    "look_around",
+    "triage",
+    "routine_default",
+  ] as const;
+
+export interface TokenSavingRouteTarget {
+  readonly computerId: string;
+  readonly localRuntimeType: LocalRuntimeType;
+  readonly runtimeModel?: string;
+  readonly runtimeReasoningEffort?: WorkloadReasoningEffort;
+}
+
+export interface TokenSavingPresetPayload {
+  readonly preset: "token_saving" | "follow_another_me";
+  readonly computer_id?: string;
+  readonly local_runtime_type?: LocalRuntimeType;
+  readonly runtime_model?: string;
+  readonly runtime_reasoning_effort?: WorkloadReasoningEffort;
+  readonly workloads: readonly SystemWorkloadKind[];
+}
+
+/**
+ * Builds an opt-in TeamHub system-model-routes preset payload. When no lower-
+ * cost target is available, returns `follow_another_me` so callers stay
+ * backward-compatible with Another Me as the default target.
+ */
+export function buildTokenSavingPresetPayload(
+  target: TokenSavingRouteTarget | null | undefined,
+  workloads: readonly SystemWorkloadKind[] = TOKEN_SAVING_BACKGROUND_WORKLOADS,
+): TokenSavingPresetPayload {
+  if (!target || !target.computerId.trim()) {
+    return {
+      preset: "follow_another_me",
+      workloads: [...workloads],
+    };
+  }
+  const model = target.runtimeModel?.trim();
+  return {
+    preset: "token_saving",
+    computer_id: target.computerId.trim(),
+    local_runtime_type: target.localRuntimeType,
+    ...(model ? { runtime_model: model } : {}),
+    ...(target.runtimeReasoningEffort
+      ? { runtime_reasoning_effort: target.runtimeReasoningEffort }
+      : {}),
+    workloads: [...workloads],
+  };
+}
 
 /** Linger workload categories tracked by the Savings Cockpit ledger. */
 export const HYBRID_TASK_KINDS = [

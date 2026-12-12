@@ -97,6 +97,8 @@ const SOURCE_LABELS: Record<
   undo: agentMemoryMessages.sourceUndo,
   journal: agentMemoryMessages.sourceJournal,
   import: agentMemoryMessages.sourceImport,
+  salvage: agentMemoryMessages.sourceSalvage,
+  forget: agentMemoryMessages.sourceForget,
 };
 
 function formatRevisionSourceLabel(

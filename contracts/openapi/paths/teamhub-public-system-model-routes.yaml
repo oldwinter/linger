@@ -5,10 +5,10 @@ collection:
     summary: List system and background workload model routes for the current Human.
     description: >-
       Returns every built-in system and background workload (Wiki generation,
-      nightly Wiki lint, Personal Memory, Profile and Insights, Voice and
-      Meetings, and Tool Permission Review), its configured mode (follow
-      Another Me or custom override), and its currently effective Local Computer
-      Runtime and model.
+      nightly Wiki lint, Personal Memory, Agent Memory, Profile and Insights,
+      Voice and Meetings, Tool Permission Review, Look Around, Triage, and
+      Routine Default), its configured mode (follow Another Me or custom
+      override), and its currently effective Local Computer Runtime and model.
     responses:
       "200":
         description: Current system workload routing configuration and effective targets.
@@ -43,6 +43,37 @@ item:
           application/json:
             schema:
               $ref: "../components/system-model-routes.yaml#/components/schemas/SystemModelRouteItem"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+preset:
+  post:
+    tags: [Agents]
+    operationId: applySystemModelRoutePreset
+    summary: Apply a routing preset across background system workloads.
+    description: >-
+      Applies either the `token_saving` preset (routing background workloads
+      such as Agent Memory, Personal Memory, Wiki, Wiki Lint, Profile &
+      Insights, Permission Review, Look Around, Triage, and Routine Default to
+      a lower-cost or local Runtime target) or `follow_another_me` (resetting
+      selected workloads to inherit Another Me).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/system-model-routes.yaml#/components/schemas/ApplySystemModelRoutePresetRequest"
+    responses:
+      "200":
+        description: Updated system workload routes after applying the preset.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/system-model-routes.yaml#/components/schemas/ApplySystemModelRoutePresetResponse"
       "400":
         $ref: "../components/common.yaml#/components/responses/BadRequest"
       "401":

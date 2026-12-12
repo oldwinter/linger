@@ -26,6 +26,9 @@ export const systemModelsMessages = defineMessages("systemModels", {
   workloadMemoryTitle: "Personal Memory",
   workloadMemoryDescription:
     "Runs daily and weekly summaries, fact extraction, tracking updates, and background memory synthesis.",
+  workloadAgentMemoryTitle: "Agent working memory",
+  workloadAgentMemoryDescription:
+    "Extracts session lessons and consolidates Agent working memory (MEMORY.md) in tool-free background passes.",
   workloadProfileInsightTitle: "Profile & insights",
   workloadProfileInsightDescription:
     "Updates your Personal Profile and generates daily insights.",
@@ -35,6 +38,15 @@ export const systemModelsMessages = defineMessages("systemModels", {
   workloadApprovalTitle: "Permission review",
   workloadApprovalDescription:
     "Reviews background tool permission requests before execution.",
+  workloadLookAroundTitle: "Look Around sweeps",
+  workloadLookAroundDescription:
+    "Runs scheduled read-only workspace and channel sweeps to surface actionable suggestions.",
+  workloadTriageTitle: "Event triage",
+  workloadTriageDescription:
+    "Pre-filters incoming external events and conversation windows before waking Another Me.",
+  workloadRoutineDefaultTitle: "Routine default",
+  workloadRoutineDefaultDescription:
+    "Default lower-cost model target for background Routines unless a Routine specifies an override.",
 
   // Status badges and effective target labels.
   badgeCustom: "Custom route",

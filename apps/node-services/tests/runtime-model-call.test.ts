@@ -10,6 +10,7 @@ import {
   ModelCallError,
   ModelBudgetSpentError,
   ModelRunBudget,
+  workloadKindForModelCall,
   type BackgroundCallOutcome,
   type ModelCallUsageReport,
   type ModelPlacement,
@@ -3108,6 +3109,24 @@ describe("runtime-model-call reliability hardening", () => {
                 runtime_model: "gpt-5.4",
                 runtime_reasoning_effort: "medium",
               },
+              agent_memory: {
+                computer_id: "computer_local",
+                local_runtime_type: "pi",
+                runtime_model: "local/qwen3-8b",
+                runtime_reasoning_effort: "low",
+              },
+              look_around: {
+                computer_id: "computer_local",
+                local_runtime_type: "pi",
+              },
+              triage: {
+                computer_id: "computer_local",
+                local_runtime_type: "pi",
+              },
+              routine_default: {
+                computer_id: "computer_local",
+                local_runtime_type: "pi",
+              },
               ignored_unknown: {
                 computer_id: "computer_worker",
                 local_runtime_type: "codex",
@@ -3131,6 +3150,107 @@ describe("runtime-model-call reliability hardening", () => {
         model: "gpt-5.4",
         reasoningEffort: "medium",
       },
+      agent_memory: {
+        computerId: "computer_local",
+        runtimeType: "pi",
+        model: "local/qwen3-8b",
+        reasoningEffort: "low",
+      },
+      look_around: {
+        computerId: "computer_local",
+        runtimeType: "pi",
+      },
+      triage: {
+        computerId: "computer_local",
+        runtimeType: "pi",
+      },
+      routine_default: {
+        computerId: "computer_local",
+        runtimeType: "pi",
+      },
+    });
+  });
+
+  it("routes agent_memory calls and contextWindow lookups through system_model_routes instead of returning undefined", async () => {
+    expect(workloadKindForModelCall("agent_memory")).toBe("agent_memory");
+
+    const aliceWithAgentMemoryOverride: ModelPlacement = {
+      ...alice,
+      workloadOverrides: {
+        agent_memory: {
+          computerId: "computer_cheap",
+          runtimeType: "pi",
+          model: "local/qwen3-8b",
+          reasoningEffort: "low",
+        },
+      },
+    };
+    const runtimeModels = (
+      computerId: string,
+      runtimeType: string,
+    ): readonly RuntimeModelInfo[] | undefined => {
+      if (computerId === "computer_cheap" && runtimeType === "pi") {
+        return [
+          {
+            id: "local/qwen3-8b",
+            runtimeModel: "local/qwen3-8b",
+            isDefault: true,
+            contextWindow: 32_768,
+          },
+        ];
+      }
+      if (computerId === "computer_alice" && runtimeType === "codex") {
+        return [
+          {
+            id: "gpt-5.4",
+            runtimeModel: "gpt-5.4",
+            isDefault: true,
+            contextWindow: 200_000,
+          },
+        ];
+      }
+      return undefined;
+    };
+
+    const { modelCall, invokeModel } = setup({
+      placements: [aliceWithAgentMemoryOverride],
+      runtimeModels,
+      ready: () => true,
+    });
+
+    // Direct Agent placement without pre-attached overrides resolves owner's
+    // agent_memory route override for both contextWindow and call.
+    const directPlacement: ModelPlacement = {
+      tenantId: alice.tenantId,
+      ownerActorId: alice.ownerActorId,
+      agentId: "agent_specialist",
+      computerId: "computer_alice",
+      runtimeType: "codex",
+      model: "gpt-5.4",
+    };
+
+    await expect(
+      modelCall.contextWindow!({
+        placement: directPlacement,
+        workloadKind: "agent_memory",
+      }),
+    ).resolves.toBe(32_768);
+
+    await modelCall.call({
+      kind: "agent_memory",
+      key: "agent-memory:agent_specialist:consolidate",
+      placement: directPlacement,
+      input: "{}",
+      schemaName: "answer",
+      outputSchema: schema,
+    });
+
+    expect(invokeModel).toHaveBeenCalledTimes(1);
+    expect(invokeModel.mock.calls[0]![0]).toBe("computer_cheap");
+    expect(invokeModel.mock.calls[0]![1]).toMatchObject({
+      runtimeType: "pi",
+      model: "local/qwen3-8b",
+      reasoningEffort: "low",
     });
   });
 });
