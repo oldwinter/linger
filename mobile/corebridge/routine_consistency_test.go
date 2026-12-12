@@ -275,3 +275,75 @@ func TestRoutineFilteredReadCannotCrossHosts(t *testing.T) {
 		t.Fatalf("wrong host cache %v: %v", cached, err)
 	}
 }
+
+// An initial /me failure skips connectHost's success path. SSE recovery must
+// persist the tenant before the next launch, without an explicit refresh.
+func TestRoutineRecoveredColdStart(t *testing.T) {
+	ctx := t.Context()
+	dir := os.Getenv("LINGER_TEST_RECOVERY_DIR")
+	writer := dir != ""
+	if !writer {
+		dir = t.TempDir()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRoutineRecoveredColdStart$")
+		cmd.Env = append(os.Environ(), "LINGER_TEST_RECOVERY_DIR="+dir)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("writer: %v %s", err, out)
+		}
+	}
+	cfg, _ := json.Marshal(StartConfig{DataDir: dir})
+	rt, err := Start(cfg, newFakeHostBridge())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writer {
+		srv, err := testutil.NewFakeServer(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		defer rt.Stop()
+		var me atomic.Int32
+		srv.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+			switch r.URL.Path {
+			case "/v0/me":
+				if me.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return true
+				}
+			case "/v0/rooms/room_general/routines":
+				fmt.Fprint(w, `{"items":[{"id":"saved","room_id":"room_general","name":"apricots"}]}`)
+				return true
+			}
+			return false
+		})
+		err = rt.store.ConfigurePreviewHost(ctx, srv.URL, srv.ValidToken, "", true)
+		var initial *api.APIError
+		if !errors.As(err, &initial) || initial.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("expected initial 503, got %v", err)
+		}
+		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			snap := rt.store.Snapshot()
+			if snap.TenantID == srv.TenantID && len(snap.Routines) == 1 && me.Load() >= 2 {
+				return
+			}
+		}
+		t.Fatal("SSE did not recover the authorized routine")
+	}
+	defer rt.Stop()
+	profile, ok := rt.cfgStore.ActiveHost()
+	if !ok {
+		t.Fatal("missing saved host")
+	}
+	if err := rt.cfgStore.SaveSecret(profile.ID, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	rt.store.SetOnline(false)
+	if err := rt.store.ConnectHost(ctx, profile.ID); err == nil {
+		t.Fatal("expected offline launch")
+	}
+	list := dispatchWorkTestAction[WorkRoutineListResultDTO](t, rt, "work.routine.list", nil)
+	hits := dispatchWorkTestAction[SearchResultsDTO](t, rt, "search.query", map[string]string{"query": "apricots"})
+	if profile.TenantID != "ten_1" || !list.Offline || len(list.Items) != 1 || list.Items[0].ID != "saved" || len(hits.Results) != 1 {
+		t.Fatalf("saved tenant=%q, offline=%t routines=%v hits=%d", profile.TenantID, list.Offline, list.Items, len(hits.Results))
+	}
+}

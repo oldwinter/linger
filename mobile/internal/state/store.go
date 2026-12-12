@@ -1042,7 +1042,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	orgCancels := s.resetRoomOrgSyncLocked()
 	s.resetStudioStateLocked()
 	s.resetPinnedWidgetsLocked()
-	s.identityHostID = ""
+	s.identity = nil
+	s.identityHostID = profile.ID
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -1199,9 +1200,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.notifyHTTPClientReady(client.AuthenticatedHTTPClient())
 
 	if asyncAfterPair {
-		profile.LastConnectedAt = time.Now().UTC()
 		profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-		_ = s.cfg.UpsertHost(profile)
+		_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 
 		s.mu.Lock()
 		if s.connGen != myGen {
@@ -1252,16 +1252,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 			if isSuperseded() || bgCtx.Err() != nil {
 				return
 			}
-			prof.LastConnectedAt = time.Now().UTC()
-			prof.LastRTTMs = int(client.LastRTT().Milliseconds())
-			snapAfter := s.Snapshot()
-			if snapAfter.TenantID != "" {
-				prof.TenantID = snapAfter.TenantID
-			}
-			if snapAfter.Identity != nil && strings.TrimSpace(snapAfter.Identity.Account.ID) != "" {
-				prof.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
-			}
-			_ = s.cfg.UpsertHost(prof)
+			_ = s.cfg.RecordHostConnection(prof.ID, int(client.LastRTT().Milliseconds()))
 			s.drainOutboxes(bgCtx)
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
@@ -1317,16 +1308,8 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 		return context.Canceled
 	}
 
-	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	snapAfter := s.Snapshot()
-	if snapAfter.TenantID != "" {
-		profile.TenantID = snapAfter.TenantID
-	}
-	if snapAfter.Identity != nil && strings.TrimSpace(snapAfter.Identity.Account.ID) != "" {
-		profile.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
-	}
-	_ = s.cfg.UpsertHost(profile)
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 
 	s.mu.Lock()
 	if s.connGen != myGen {
@@ -1470,12 +1453,17 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		return err
 	}
 
-	tenants, _ := client.ListTenants(ctx)
+	tenants, tenantErr := client.ListTenants(ctx)
 	tenantID := ""
 	if len(tenants) > 0 {
 		tenantID = tenants[0].ID
 	} else if len(me.Actors) > 0 {
 		tenantID = me.Actors[0].TenantID
+	}
+	if tenantErr != nil && tenantID == "" && !routineAccessLost(tenantErr) {
+		// Without an actor fallback a transient error cannot establish that
+		// the previous tenant is gone.
+		return tenantErr
 	}
 
 	var compStatus *api.CompanionStatus
@@ -1658,12 +1646,18 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 		s.mu.Unlock()
 		return context.Canceled
 	}
-	s.identity = &me
-	if ah, ok := s.cfg.ActiveHost(); ok {
-		s.identityHostID = strings.TrimSpace(ah.ID)
-	} else {
-		s.identityHostID = ""
+	// Pairing may select another profile before it replaces this client.
+	// Only persist the identity for the host bound to this generation.
+	current, err := s.cfg.UpdateActiveHostIdentity(s.identityHostID, me.Account.ID, tenantID)
+	if err != nil {
+		s.mu.Unlock()
+		return err
 	}
+	if !current {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.identity = &me
 	s.tenants = tenants
 	if !roomsLoaded && tenantID == s.tenantID {
 		rooms = append([]api.RoomListItem(nil), s.rooms...)
@@ -1732,12 +1726,6 @@ func (s *AppStore) refreshActiveHost(ctx context.Context, targets routineRooms) 
 	s.transientError = ""
 	cs := s.cacheStore
 	s.mu.Unlock()
-
-	if strings.TrimSpace(me.Account.ID) != "" {
-		if ah, ok := s.cfg.ActiveHost(); ok && ah.AccountID != strings.TrimSpace(me.Account.ID) {
-			_, _ = s.cfg.UpdateHostAccountID(ah.ID, me.Account.ID)
-		}
-	}
 
 	if tenantID != "" {
 		s.triggerRoomOrgCloudSync(client, connGen, tenantID)

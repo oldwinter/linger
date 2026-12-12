@@ -68,6 +68,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.connGen++
 	myGen := s.connGen
 	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identity = nil
 	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
@@ -271,6 +272,13 @@ func (s *AppStore) waitRelayApproval(sessCtx context.Context, myGen uint64, host
 }
 
 func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen uint64, profile config.HostProfile, client *api.Client) error {
+	s.mu.Lock()
+	if s.connGen != myGen || s.client != client {
+		s.mu.Unlock()
+		return context.Canceled
+	}
+	s.identityHostID = profile.ID
+	s.mu.Unlock()
 	if err := s.RefreshActiveHost(reqCtx); err != nil {
 		s.mu.Lock()
 		if s.connGen == myGen {
@@ -283,12 +291,8 @@ func (s *AppStore) finishRelayActivation(reqCtx, sessCtx context.Context, myGen 
 		return err
 	}
 	s.startRealtime(client, myGen)
-	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	if tid := s.Snapshot().TenantID; tid != "" {
-		profile.TenantID = tid
-	}
-	_ = s.cfg.UpsertHost(profile)
+	_ = s.cfg.RecordHostConnection(profile.ID, profile.LastRTTMs)
 
 	s.mu.Lock()
 	if s.connGen == myGen {

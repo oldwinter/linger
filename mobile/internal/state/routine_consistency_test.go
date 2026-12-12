@@ -1,7 +1,9 @@
 package state
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
@@ -345,5 +348,99 @@ func TestRoutineRetryAfterBound(t *testing.T) {
 				t.Fatal("suppressed refresh changed the deadline, sent another GET or lost cached data")
 			}
 		})
+	}
+}
+
+func TestRoutineTenantAuthority(t *testing.T) {
+	var step atomic.Int32
+	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v0/me":
+			_ = json.NewEncoder(w).Encode(api.CurrentIdentity{Account: api.Account{ID: "same"}})
+		case "/v0/tenants":
+			switch step.Load() {
+			case 0:
+				_ = json.NewEncoder(w).Encode(api.TenantList{Items: []api.Tenant{{ID: "ten_1"}}})
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				_ = json.NewEncoder(w).Encode(api.TenantList{})
+			case 3:
+				w.WriteHeader(http.StatusForbidden)
+			}
+		case "/v0/rooms/room_general/routines":
+			_ = json.NewEncoder(w).Encode(api.RoutineList{Items: []api.Routine{{ID: "saved", RoomID: "room_general"}}})
+		default:
+			return false
+		}
+		return true
+	})
+	f.connected(t)
+	step.Store(1)
+	if err := f.store.RefreshActiveHost(t.Context()); err == nil {
+		t.Error("expected a failed tenant lookup without an actor to report an error")
+	}
+	host, _ := f.store.cfg.ActiveHost()
+	if host.TenantID != "ten_1" || len(f.store.Snapshot().Routines) != 1 {
+		t.Error("an unavailable tenant lookup cleared the last verified tenant")
+	}
+	for _, tc := range []struct {
+		step   int32
+		tenant string
+		rows   int
+	}{{2, "", 0}, {0, "ten_1", 1}, {3, "", 0}} {
+		step.Store(tc.step)
+		if err := f.store.RefreshActiveHost(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		host, _ = f.store.cfg.ActiveHost()
+		rows := f.store.Snapshot().Routines
+		if host.TenantID != tc.tenant || len(rows) != tc.rows {
+			t.Fatalf("step %d: tenant %q, rows %d", tc.step, host.TenantID, len(rows))
+		}
+	}
+}
+
+func TestRoutineLateIdentity(t *testing.T) {
+	var hold atomic.Bool
+	started, release := make(chan struct{}), make(chan struct{})
+	f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v0/me" && hold.Swap(false) {
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return true
+			}
+		}
+		return false
+	})
+	f.connected(t)
+	cfg := f.store.cfg
+	other := config.HostProfile{ID: "next", PrimaryURL: "https://next.invalid", AccountID: "other", TenantID: "ten_2"}
+	if err := cfg.UpsertHost(other); err != nil {
+		t.Fatal(err)
+	}
+	hold.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- f.store.RefreshActiveHost(t.Context()) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("missing identity read")
+	}
+	// Pairing selects the new profile before ConnectHost replaces the client.
+	err := cfg.SetActiveHost(other.ID)
+	close(release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("expected stale refresh cancellation, got %v", err)
+	}
+	saved, _ := cfg.ActiveHost()
+	if saved.AccountID != other.AccountID || saved.TenantID != other.TenantID {
+		t.Errorf("late identity changed the new profile to %q / %q", saved.AccountID, saved.TenantID)
 	}
 }
