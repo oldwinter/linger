@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/realtime"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
 
@@ -206,5 +207,143 @@ func TestRoutineTenantIsolationAndRetry(t *testing.T) {
 	}
 	if len(f.store.Snapshot().Routines) != 0 {
 		t.Fatal("revoked tenant data returned on transient failure")
+	}
+}
+
+func TestRoutinePartialDirectory(t *testing.T) {
+	for _, mode := range []string{"reconnect", "hints_lost", "manual"} {
+		t.Run(mode, func(t *testing.T) {
+			var partial atomic.Bool
+			var reads, retained, revoked, unavailable atomic.Int32
+			f := newRoomFeed(t, 5, func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/v0/tenants/ten_1/rooms" && partial.Load() {
+					cursor := "more"
+					_ = json.NewEncoder(w).Encode(api.RoomListPage{Items: []api.RoomListItem{{ID: "room_general", TenantID: "ten_1"}}, Page: api.PageMeta{HasMore: true, NextCursor: &cursor}})
+					return true
+				}
+				if !strings.HasSuffix(r.URL.Path, "/routines") {
+					return false
+				}
+				reads.Add(1)
+				var items []api.Routine
+				switch r.URL.Path {
+				case "/v0/rooms/room_general/routines":
+					items = []api.Routine{{ID: "shared", RoomID: "room_2", Name: "allowed", Revision: 1}}
+				case "/v0/rooms/room_2/routines":
+					if partial.Load() {
+						revoked.Add(1)
+						w.WriteHeader(403)
+						return true
+					}
+					items = []api.Routine{{ID: "private", RoomID: "room_2", Name: "departed"}, {ID: "shared", RoomID: "room_2", Name: "expired", Revision: 2}}
+				case "/v0/rooms/room_3/routines":
+					revision := int64(1)
+					if partial.Load() {
+						retained.Add(1)
+						revision = 2
+					}
+					items = []api.Routine{{ID: "valid", RoomID: "room_3", Revision: revision}}
+				case "/v0/rooms/room_5/routines":
+					if partial.Load() {
+						unavailable.Add(1)
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return true
+					}
+					items = []api.Routine{{ID: "waiting", RoomID: "room_5", Revision: 1}}
+				}
+				_ = json.NewEncoder(w).Encode(api.RoutineList{Items: items})
+				return true
+			})
+			f.connected(t)
+			if len(f.store.Snapshot().Routines) != 4 {
+				t.Fatal("bad initial fixture")
+			}
+			if mode == "reconnect" {
+				f.store.SetOnline(false)
+				awaitRoom(t, "offline", func() bool { return f.store.Snapshot().SSEState == realtime.StatePaused })
+			}
+			partial.Store(true)
+			if mode == "manual" {
+				f.PushSSE(testutil.SSEFrame{Event: "resource.invalidated", Data: `{"resource":"document","id":"doc"}`})
+				f.flush(t)
+			}
+			reads.Store(0)
+			switch mode {
+			case "reconnect":
+				f.store.SetOnline(true)
+				f.connected(t)
+			case "hints_lost":
+				f.PushSSE(testutil.SSEFrame{Event: "stream.resync", Data: `{"reason":"hints_lost"}`})
+				f.flush(t)
+			case "manual":
+				if err := f.store.RefreshRoutines(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snap := f.store.Snapshot()
+			t.Logf("reads=%d revoked=%d retained=%d routines=%v", reads.Load(), revoked.Load(), retained.Load(), routineIDs(snap.Routines))
+			if len(snap.Rooms) != 1 || reads.Load() != 4 || retained.Load() != 1 || revoked.Load() != 1 || unavailable.Load() != 1 {
+				t.Error("expected one GET for the visible Room and each populated off-page source")
+			}
+			if !slices.Equal(routineIDs(snap.Routines), []string{"shared", "valid", "waiting"}) || snap.Routines[0].Name != "allowed" || snap.Routines[1].Revision != 2 {
+				t.Fatal("wrong visible sources after refresh")
+			}
+			if hits, err := f.store.Cache().Search(t.Context(), "departed", 10); err != nil || len(hits) != 0 {
+				t.Fatalf("revoked search results: %v %v", hits, err)
+			}
+		})
+	}
+}
+
+func TestRoutineRetryAfterBound(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header string
+		want   time.Duration
+	}{
+		{"seconds", 429, "4294967295", time.Hour},
+		{"http-date", 503, "Fri, 31 Dec 9999 23:59:59 GMT", time.Hour},
+		{"normal", 429, "60", time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			f := newRoomFeed(t, 1, func(w http.ResponseWriter, r *http.Request) bool {
+				if !strings.HasSuffix(r.URL.Path, "/routines") {
+					return false
+				}
+				if calls.Add(1) == 1 {
+					_ = json.NewEncoder(w).Encode(api.RoutineList{Items: []api.Routine{{ID: "saved", RoomID: "room_general"}}})
+					return true
+				}
+				w.Header().Set("Retry-After", tc.header)
+				w.WriteHeader(tc.status)
+				return true
+			})
+			f.connected(t)
+			pull := func() time.Time {
+				t.Helper()
+				if err := f.store.RefreshRoutines(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				session := f.store.routineSession
+				session.mu.Lock()
+				defer session.mu.Unlock()
+				retry := session.retry["room_general"]
+				if retry == nil {
+					t.Fatal("missing retry deadline")
+				}
+				return retry.RetryAfter
+			}
+			start := time.Now()
+			until := pull()
+			t.Logf("HTTP %d Retry-After %q effective delay %v", tc.status, tc.header, until.Sub(start))
+			if until.Before(start.Add(tc.want)) || until.After(time.Now().Add(tc.want)) {
+				t.Fatalf("expected retry delay %v", tc.want)
+			}
+			if !pull().Equal(until) || calls.Load() != 2 || len(f.store.Snapshot().Routines) != 1 {
+				t.Fatal("suppressed refresh changed the deadline, sent another GET or lost cached data")
+			}
+		})
 	}
 }

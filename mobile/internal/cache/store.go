@@ -268,8 +268,9 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("cache: migrate v3: %w", v3Err)
 		}
 	}
-	// A v3 row has no source metadata beyond its canonical Room. Only
-	// migrate rows for which the cached directory identifies a tenant.
+	// A v3 upsert could replace the payload and indexes but leave room_id
+	// unchanged. Require agreement with the cached directory before inferring
+	// a source. Newer pages carry explicit sources, including shared Rooms.
 	if maxVer < 4 {
 		v4 := []Statement{
 			{SQL: `CREATE TABLE IF NOT EXISTS routine_pages (
@@ -278,10 +279,25 @@ func (s *Store) migrate(ctx context.Context) error {
 				payload_json TEXT NOT NULL,
 				PRIMARY KEY (tenant_id, room_id)
 			)`},
+			{SQL: `DELETE FROM routines WHERE NOT EXISTS (
+				SELECT 1 FROM rooms r WHERE r.room_id=routines.room_id
+				AND trim(r.tenant_id)<>'' AND trim(r.room_id)<>'' AND trim(routines.routine_id)<>''
+				AND CASE WHEN json_valid(r.payload_json) AND json_valid(routines.payload_json) THEN
+					json_extract(r.payload_json, '$.id')=r.room_id
+					AND json_extract(r.payload_json, '$.tenant_id')=r.tenant_id
+					AND json_extract(routines.payload_json, '$.id')=routines.routine_id
+					AND json_extract(routines.payload_json, '$.room_id')=r.room_id
+				END
+			)`},
+			{SQL: `DELETE FROM search_fts WHERE entity_type='routine' AND NOT EXISTS (
+				SELECT 1 FROM routines WHERE routine_id=search_fts.entity_id AND room_id=search_fts.room_id
+			)`},
+			{SQL: `DELETE FROM entity_embeddings WHERE entity_type='routine' AND NOT EXISTS (
+				SELECT 1 FROM routines WHERE routine_id=entity_embeddings.entity_id AND room_id=entity_embeddings.room_id
+			)`},
 			{SQL: `INSERT OR IGNORE INTO routine_pages(tenant_id, room_id, payload_json)
 				SELECT rooms.tenant_id, rooms.room_id, json_group_array(json(routines.payload_json))
 				FROM routines JOIN rooms ON rooms.room_id=routines.room_id
-				WHERE rooms.tenant_id<>'' AND json_valid(routines.payload_json)
 				GROUP BY rooms.tenant_id, rooms.room_id`},
 			{SQL: `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (4, ?)`, Args: []any{time.Now().UTC().Format(time.RFC3339)}},
 		}

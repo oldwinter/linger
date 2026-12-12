@@ -95,3 +95,69 @@ func TestRoutineMigrationAndRollback(t *testing.T) {
 	}
 	check()
 }
+
+// Older clients could update a routine's payload and search entries without
+// updating its room_id column. Never move such a row into either tenant.
+func TestRoutineMigrationRejectsConflictingSources(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "v3.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.UpsertRooms(ctx, []api.RoomListItem{{ID: "a", TenantID: "one"}, {ID: "b", TenantID: "two"}}); err != nil {
+		t.Fatal(err)
+	}
+	store.SetEmbedder("fixture", func(string) []float32 { return []float32{1, 0} })
+	pages := RoutinePages{
+		"a": {{ID: "first", RoomID: "a", Name: "alpha"}},
+		"b": {{ID: "second", RoomID: "b", Name: "bravo"}, {ID: "conflict", RoomID: "b", Name: "otherteam"}},
+	}
+	if err := store.SyncRoutines(ctx, "fixture", pages, pages.Visible()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.Transaction(ctx, []Statement{
+		{SQL: "DELETE FROM schema_migrations WHERE version=4"},
+		{SQL: "DROP TABLE routine_pages"},
+		{SQL: "UPDATE routines SET room_id='a' WHERE routine_id='conflict'"},
+		{SQL: `CREATE TRIGGER reject_v4 BEFORE INSERT ON schema_migrations WHEN NEW.version=4
+			BEGIN SELECT RAISE(ABORT,'reject migration'); END`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(n, conflicting int) {
+		t.Helper()
+		stats, err := store.Stats(ctx)
+		if err != nil || stats.Routines != int64(n) || stats.Embeddings != int64(n) {
+			t.Errorf("expected %d routine rows and embeddings, got %+v, %v", n, stats, err)
+		}
+		hits, err := store.Search(ctx, "otherteam", 10)
+		if err != nil || len(hits) != conflicting {
+			t.Errorf("conflicting index entries=%d err=%v", len(hits), err)
+		}
+	}
+	if err := store.migrate(ctx); err == nil {
+		t.Fatal("expected v4 migration rollback")
+	}
+	check(3, 1)
+	if err := store.db.Execute(ctx, "DROP TRIGGER reject_v4"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 0)
+	for _, term := range []string{"alpha", "bravo"} {
+		hits, err := store.Search(ctx, term, 10)
+		if err != nil || len(hits) != 1 {
+			t.Errorf("valid index missing for %q: %v %v", term, hits, err)
+		}
+	}
+	for tenant, want := range map[string]string{"one": "first", "two": "second"} {
+		saved, err := store.RoutinePages(ctx, tenant)
+		rows := saved.Visible()
+		if err != nil || len(rows) != 1 || rows[0].ID != want {
+			t.Errorf("tenant=%s rows=%v err=%v", tenant, rows, err)
+		}
+	}
+}

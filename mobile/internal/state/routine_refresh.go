@@ -155,16 +155,17 @@ func (s *AppStore) refreshRoutines(ctx context.Context, client *api.Client, tena
 			selected = append(selected, rm.ID)
 		}
 	}
-	// An absent room on a partial page may simply have moved down the
-	// list. Verify an explicit hint for it instead of assuming revocation.
+	// A partial directory cannot prove membership or revocation beyond
+	// its first page. Full refreshes must also revalidate every off-page
+	// source that still contributes data, even if it has no SSE cursor.
 	var removed []string
-	for room := range session.pages {
+	for room, items := range session.pages {
 		if seen[room] {
 			continue
 		}
 		if complete {
 			removed = append(removed, room)
-		} else if targets[room] {
+		} else if targets[room] || (targets == nil && len(items) != 0) {
 			selected = append(selected, room)
 		}
 	}
@@ -274,6 +275,13 @@ func (session *routineSession) apply(r routineResult) {
 	if errors.As(r.err, &e) && (e.StatusCode == http.StatusTooManyRequests || e.StatusCode == http.StatusServiceUnavailable) && !e.RetryAfter.IsZero() {
 		if session.retry == nil {
 			session.retry = make(map[string]*api.APIError)
+		}
+		// Match TeamHub reminder polling's one-hour cap. An extreme delta or
+		// HTTP date must not disable a Room for the rest of this session.
+		if limit := time.Now().Add(time.Hour); e.RetryAfter.After(limit) {
+			bounded := *e
+			bounded.RetryAfter = limit
+			e = &bounded
 		}
 		session.retry[r.room] = e
 	}

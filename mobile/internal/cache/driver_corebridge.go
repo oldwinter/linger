@@ -374,8 +374,11 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		m.workItems[asString(args, 0)] = memPayloadRow{tenantID: asString(args, 1), payload: asString(args, 7), updatedAt: asString(args, 8)}
 		return nil
 
-	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO routine_pages("):
-		// The in-memory database is always created empty.
+	case strings.HasPrefix(norm, "DELETE FROM routines WHERE NOT EXISTS ("),
+		strings.HasPrefix(norm, "DELETE FROM search_fts WHERE entity_type='routine' AND NOT EXISTS ("),
+		strings.HasPrefix(norm, "DELETE FROM entity_embeddings WHERE entity_type='routine' AND NOT EXISTS ("),
+		strings.HasPrefix(norm, "INSERT OR IGNORE INTO routine_pages("):
+		// The in-memory database is always created empty and has no v3 rows.
 		return nil
 	case strings.HasPrefix(norm, "INSERT OR REPLACE INTO routine_pages("):
 		m.rtPages[[2]string{asString(args, 0), asString(args, 1)}] = asString(args, 2)
