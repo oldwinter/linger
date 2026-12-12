@@ -7,8 +7,8 @@ import {
 } from "@/features/rooms/members/agent-avatar";
 
 /**
- * Explicit closed allowlist of the 24 curated animal figure stems served under
- * same-origin `/agent-avatars/<figure>.webp`. Any untrusted or malformed input
+ * Explicit closed allowlist of the curated music character stems served under
+ * same-origin `/agent-avatars/<figure>.svg`. Any untrusted or malformed input
  * (including path-traversal payloads) is rejected and mapped deterministically
  * onto this closed set before constructing an asset URL.
  */
@@ -16,9 +16,9 @@ export const ALLOWED_AVATAR_FIGURES: ReadonlySet<string> = new Set(
   AGENT_FIGURE_NAMES,
 );
 
-const CANONICAL_FIGURE_PATTERN = /^[a-z_]+$/u;
+const CANONICAL_FIGURE_PATTERN = /^[a-z0-9_]+$/u;
 const DEFAULT_PRELOAD_TIMEOUT_MS = 2_500;
-const FALLBACK_FIGURE = AGENT_FIGURE_NAMES[0] ?? "fox";
+const FALLBACK_FIGURE = AGENT_FIGURE_NAMES[0] ?? "note_01";
 
 export interface ResolvedStudioAvatar {
   readonly color: string;
@@ -79,7 +79,7 @@ export function sanitizeAvatarFigure(
 }
 
 /**
- * Constructs a guaranteed same-origin `/agent-avatars/<allowlisted>.webp` URL.
+ * Constructs a guaranteed same-origin `/agent-avatars/<allowlisted>.svg` URL.
  * Rejects path traversal, URL encoding, uppercase, and unknown names.
  */
 export function buildSafeAvatarUrl(
@@ -87,7 +87,7 @@ export function buildSafeAvatarUrl(
   fallbackSeed = "agent",
 ): string {
   const safeFigure = sanitizeAvatarFigure(rawFigure, fallbackSeed);
-  return `/agent-avatars/${safeFigure}.webp`;
+  return `/agent-avatars/${safeFigure}.svg`;
 }
 
 /**
@@ -134,7 +134,7 @@ export function resolveSafeStudioAvatar({
 }
 
 /**
- * Evaluates distinct kinematics for all 9 native `AgentAvatarMotion` families
+ * Evaluates distinct kinematics for all native `AgentAvatarMotion` families
  * from `agent-avatar.ts`, phase-staggered deterministically by `phaseOffset`.
  */
 export function computeAvatarMotionTransform(
@@ -149,16 +149,6 @@ export function computeAvatarMotionTransform(
   }
 
   switch (motion) {
-    case "prowl": {
-      const w = timeSec * 2.1 + phaseOffset;
-      return {
-        dx: Math.sin(w) * 2.4 * k,
-        dy: Math.abs(Math.sin(w)) * -1.4 * k,
-        rotationRad: Math.cos(w) * 0.045 * k,
-        scaleX: 1,
-        scaleY: 1,
-      };
-    }
     case "bob": {
       const w = timeSec * 2.6 + phaseOffset;
       return {
@@ -179,48 +169,6 @@ export function computeAvatarMotionTransform(
         scaleY: 1,
       };
     }
-    case "step": {
-      const w = timeSec * 3.0 + phaseOffset;
-      const stride = Math.sin(w);
-      return {
-        dx: stride * 2.5 * k,
-        dy: -Math.abs(Math.cos(w)) * 1.9 * k,
-        rotationRad: stride * 0.04 * k,
-        scaleX: 1,
-        scaleY: 1,
-      };
-    }
-    case "breathe": {
-      const w = timeSec * 1.7 + phaseOffset;
-      const breath = (Math.sin(w) + 1) * 0.5;
-      return {
-        dx: 0,
-        dy: -breath * 1.2 * k,
-        rotationRad: 0,
-        scaleX: 1 + breath * 0.036 * k,
-        scaleY: 1 + breath * 0.042 * k,
-      };
-    }
-    case "glide": {
-      const w = timeSec * 1.9 + phaseOffset;
-      return {
-        dx: Math.sin(w) * 3.0 * k,
-        dy: Math.sin(w * 2) * -1.4 * k,
-        rotationRad: Math.cos(w) * 0.035 * k,
-        scaleX: 1,
-        scaleY: 1,
-      };
-    }
-    case "float": {
-      const w = timeSec * 2.0 + phaseOffset;
-      return {
-        dx: Math.cos(w * 0.7) * 1.1 * k,
-        dy: Math.sin(w) * -3.2 * k,
-        rotationRad: Math.sin(w * 0.7) * 0.025 * k,
-        scaleX: 1 + Math.sin(w) * 0.018 * k,
-        scaleY: 1 + Math.sin(w) * 0.018 * k,
-      };
-    }
     case "pulse": {
       const w = timeSec * 2.5 + phaseOffset;
       const beat = Math.pow((Math.sin(w) + 1) * 0.5, 2);
@@ -231,32 +179,6 @@ export function computeAvatarMotionTransform(
         scaleX: 1 + beat * 0.052 * k,
         scaleY: 1 + beat * 0.052 * k,
       };
-    }
-    case "hop": {
-      const cycle =
-        (((timeSec * 1.15 + phaseOffset / (Math.PI * 2)) % 1) + 1) % 1;
-      if (cycle < 0.48) {
-        const u = cycle / 0.48;
-        const arc = 4 * u * (1 - u);
-        return {
-          dx: (u - 0.5) * 1.6 * k,
-          dy: -arc * 5.2 * k,
-          rotationRad: (0.5 - u) * 0.05 * k,
-          scaleX: 1 - arc * 0.03 * k,
-          scaleY: 1 + arc * 0.05 * k,
-        };
-      }
-      if (cycle < 0.62) {
-        const squash = Math.sin(((cycle - 0.48) / 0.14) * Math.PI);
-        return {
-          dx: 0,
-          dy: squash * 1.0 * k,
-          rotationRad: 0,
-          scaleX: 1 + squash * 0.055 * k,
-          scaleY: 1 - squash * 0.055 * k,
-        };
-      }
-      return { dx: 0, dy: 0, rotationRad: 0, scaleX: 1, scaleY: 1 };
     }
   }
 }

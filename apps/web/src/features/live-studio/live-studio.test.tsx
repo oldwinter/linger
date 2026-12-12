@@ -68,7 +68,7 @@ function makeSevenStateSnapshot(): LiveStudioSnapshotResponse {
       },
       {
         actor_id: "actor-working",
-        avatar_key: "figure:panther:3B6969",
+        avatar_key: "figure:band_04:698470",
         compacting: true,
         display_name: "Panther",
         error_streak: 0,
@@ -80,7 +80,7 @@ function makeSevenStateSnapshot(): LiveStudioSnapshotResponse {
       },
       {
         actor_id: "actor-look",
-        avatar_key: "figure:fox:356B70",
+        avatar_key: "figure:beat_27:698470",
         compacting: false,
         display_name: "Fox",
         error_streak: 0,
@@ -205,7 +205,7 @@ function makeOvernightTimelapse(redact: boolean): LiveStudioTimelapseResponse {
     events: [
       {
         actor_id: "actor-working",
-        avatar_key: "figure:panther:3B6969",
+        avatar_key: "figure:band_04:698470",
         display_name: "Panther",
         event_kind: "handoff",
         id: "tl-1",
@@ -289,14 +289,14 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(screen.getByTestId("studio-desk-actor-quota")).toBeVisible();
     expect(screen.getByTestId("studio-desk-actor-done")).toBeVisible();
 
-    // 1. Working: native motion ("prowl") active + single "!" visual pop + robot vacuum compacting
+    // 1. Working: native motion ("sway") active + single "!" visual pop + robot vacuum compacting
     const workingDesk = screen.getByTestId("studio-desk-actor-working");
-    expect(workingDesk).toHaveAttribute("data-motion-family", "prowl");
+    expect(workingDesk).toHaveAttribute("data-motion-family", "sway");
     expect(
       workingDesk
         .querySelector(".agent-avatar-tile")
         ?.getAttribute("data-motion"),
-    ).toBe("prowl");
+    ).toBe("sway");
     expect(within(workingDesk).getByTestId("working-cue-pop")).toBeVisible();
     expect(within(workingDesk).getByTestId("robot-vacuum")).toBeVisible();
 

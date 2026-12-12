@@ -1587,6 +1587,24 @@ func TestGatewayApproveDoesNotBlockOnStalledPendingSession(t *testing.T) {
 		t.Fatalf("healthyPhone welcome = %+v, want pending", healthyPhone.hello)
 	}
 
+	// Wait until the healthy session is tracked in g.sessions before calling
+	// Approve, since startSession returns as soon as the pending welcome frame
+	// is written (before g.track(s) runs).
+	trackDeadline := time.Now().Add(2 * time.Second)
+	tracked := false
+	for time.Now().Before(trackDeadline) {
+		g.mu.Lock()
+		tracked = len(g.sessions) == 2
+		g.mu.Unlock()
+		if tracked {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !tracked {
+		t.Fatal("healthy pending session was not tracked before Approve")
+	}
+
 	// 3. Approve must return promptly without blocking behind the stalled session,
 	// close the stalled session, and still approve the healthy session.
 	start := time.Now()

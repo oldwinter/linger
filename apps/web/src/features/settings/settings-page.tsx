@@ -33,7 +33,6 @@ import {
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
-import { teamHubSessionQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -188,13 +187,8 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
-  const session = useQuery({
-    ...teamHubSessionQueryOptions(client),
-    retry: false,
-  });
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
-    enabled: session.data?.mobile_enabled === true,
     retry: false,
   });
 

@@ -1076,6 +1076,13 @@ operations:
     status: exempt
     exemption_reason: human_device_pairing
     notes: Human mobile device pairing, push grant, Live Activity, or relay management.
+  - method: PATCH
+    path: /v0/mobile/relays
+    operation_id: updateMobileRelays
+    domain: mobile
+    status: exempt
+    exemption_reason: human_device_pairing
+    notes: Human mobile device pairing, push grant, Live Activity, or relay management.
   - method: DELETE
     path: /v0/mobile/relays/{relayId}
     operation_id: removeMobileRelayNode

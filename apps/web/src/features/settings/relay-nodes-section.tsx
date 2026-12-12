@@ -1,67 +1,76 @@
-import { Delete02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
-import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusDot } from "@/features/local-computer/computer-row";
-import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import {
-  addRelayNode,
-  type RelayNode,
   relayNodesQueryKey,
   relayNodesQueryOptions,
-  removeRelayNode,
-  setRelayNodeEnabled,
+  setRelaysEnabled,
 } from "./phone-queries";
-import { SettingsSection, settingsCardClassName } from "./settings-ui";
 import { phonesMessages as m } from "./phones-settings.messages";
+import { SettingsSection, settingsCardClassName } from "./settings-ui";
 
 /**
- * The Relay nodes this computer keeps a link to. Phones away from its network
- * reach it through any enabled node and pick the fastest themselves; official
- * nodes can be turned off, custom ones also removed.
+ * Away-from-Wi-Fi routes (Relay and Tailscale) shown as peer single-layer rows.
+ * Relay persists the deployment-wide master switch atomically via
+ * `PATCH /v0/mobile/relays` without exposing individual relay nodes.
  */
-export function RelayNodesSection() {
+export function AwayFromWifiSection() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const nodes = useQuery(relayNodesQueryOptions(client));
-  const [url, setUrl] = useState("");
-  const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: relayNodesQueryKey() });
-  const add = useMutation({
-    mutationFn: () => addRelayNode(client, url.trim()),
-    onSuccess: async () => {
-      setUrl("");
-      await invalidate();
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const toggle = useMutation({
+    mutationFn: (nextEnabled: boolean) => setRelaysEnabled(client, nextEnabled),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(relayNodesQueryKey(), updated);
     },
+    onSettled: () =>
+      queryClient.invalidateQueries({ queryKey: relayNodesQueryKey() }),
   });
-  const addError =
-    add.error instanceof TeamHubError && add.error.code === "INVALID_RELAY_URL"
-      ? t(m.invalidRelayUrl)
-      : add.error instanceof TeamHubError && add.error.code === "RELAY_EXISTS"
-        ? t(m.relayExists)
-        : add.error instanceof TeamHubError &&
-            add.error.code === "TOO_MANY_RELAYS"
-          ? t(m.tooManyRelays)
-          : add.error?.message;
+
+  const relayItems = Array.isArray(nodes.data?.items) ? nodes.data.items : [];
+  const unavailable = Boolean(
+    nodes.data && (nodes.data.links_off || relayItems.length === 0),
+  );
+  const masterEnabled = nodes.data?.enabled ?? true;
+  const enabled = Boolean(
+    nodes.data &&
+    !unavailable &&
+    masterEnabled &&
+    relayItems.some((node) => node.enabled),
+  );
+  const connected = Boolean(
+    nodes.data &&
+    enabled &&
+    relayItems.some((node) => node.enabled && node.connected),
+  );
+  const relayStatus = unavailable
+    ? { tone: "neutral" as const, text: t(m.relayUnavailable) }
+    : !enabled
+      ? { tone: "neutral" as const, text: t(m.relayOff) }
+      : connected
+        ? { tone: "success" as const, text: t(m.relayConnected) }
+        : { tone: "neutral" as const, text: t(m.relayConnecting) };
+
+  const switchDisabled = unavailable || toggle.isPending;
+  const hasTailscaleField = nodes.data?.tailscale_addresses !== undefined;
+  const tailscaleReady = (nodes.data?.tailscale_addresses?.length ?? 0) > 0;
 
   return (
-    <SettingsSection
-      description={t(m.relaysDescription)}
-      title={t(m.relaysTitle)}
-    >
+    <SettingsSection title={t(m.awayFromWifiTitle)}>
       {nodes.isPending ? (
-        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-28 w-full rounded-2xl" />
       ) : nodes.isError ? (
         <div className="flex flex-col items-start gap-3">
           <FormFeedback tone="danger">{nodes.error.message}</FormFeedback>
@@ -71,173 +80,92 @@ export function RelayNodesSection() {
         </div>
       ) : (
         <>
-          {nodes.data.links_off ? (
-            <FormFeedback tone="warning">{t(m.relayLinksOff)}</FormFeedback>
-          ) : null}
-          <ul aria-label={t(m.relaysTitle)} className={settingsCardClassName}>
-            {(Array.isArray(nodes.data?.items) ? nodes.data.items : []).map(
-              (node) => (
-                <RelayNodeRow
-                  key={node.id}
-                  linksOff={Boolean(nodes.data?.links_off)}
-                  node={node}
-                  onChanged={invalidate}
-                />
-              ),
-            )}
-          </ul>
-          <form
-            className="flex flex-col gap-2 sm:flex-row sm:items-start"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (url.trim()) add.mutate();
-            }}
+          <ul
+            aria-label={t(m.awayFromWifiTitle)}
+            className={settingsCardClassName}
           >
-            <Field
-              autoCapitalize="none"
-              autoComplete="off"
-              className="flex-1"
-              error={addError}
-              label={t(m.relayUrlLabel)}
-              onChange={(event) => {
-                setUrl(event.target.value);
-                add.reset();
-              }}
-              onKeyDown={(event) => {
-                if (
-                  event.key === "Enter" &&
-                  (event.nativeEvent.isComposing || event.keyCode === 229)
-                ) {
-                  event.preventDefault();
-                }
-              }}
-              placeholder="ws://203.0.113.7:7787"
-              spellCheck={false}
-              value={url}
-            />
-            <Button
-              className="self-start sm:mt-6"
-              disabled={!url.trim()}
-              loading={add.isPending}
-              type="submit"
-            >
-              {t(m.addRelay)}
-            </Button>
-          </form>
+            <li>
+              <label
+                className={cn(
+                  "flex min-h-14 w-full items-center gap-4 px-4 py-3 transition-colors duration-150 motion-reduce:transition-none",
+                  hasTailscaleField ? "rounded-t-2xl" : "rounded-2xl",
+                  switchDisabled
+                    ? "cursor-default"
+                    : "cursor-pointer hover:bg-muted/45",
+                )}
+              >
+                <span className="min-w-0 flex-1 text-left">
+                  <span className="block text-sm font-medium text-foreground">
+                    {t(m.relayLabel)}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <StatusDot tone={relayStatus.tone} />
+                    {relayStatus.text}
+                  </span>
+                </span>
+                <input
+                  aria-checked={enabled}
+                  aria-label={t(m.relayToggle)}
+                  checked={enabled}
+                  className="agent-connector-switch"
+                  disabled={switchDisabled}
+                  onChange={(event) => {
+                    toggle.reset();
+                    toggle.mutate(event.target.checked);
+                  }}
+                  role="switch"
+                  type="checkbox"
+                />
+              </label>
+            </li>
+
+            {hasTailscaleField ? (
+              <li className="flex flex-col gap-3 px-4 py-3">
+                <div className="flex min-h-8 items-center gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-foreground">
+                      {t(m.tailscaleTitle)}
+                    </p>
+                    <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                      <StatusDot
+                        tone={tailscaleReady ? "success" : "neutral"}
+                      />
+                      {tailscaleReady
+                        ? t(m.tailscaleDetected)
+                        : t(m.tailscaleNotDetected)}
+                    </p>
+                  </div>
+                  {!tailscaleReady ? (
+                    <Button
+                      aria-expanded={guideOpen}
+                      onClick={() => setGuideOpen((open) => !open)}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(
+                        guideOpen
+                          ? m.tailscaleHideGuide
+                          : m.tailscaleSetupGuide,
+                      )}
+                    </Button>
+                  ) : null}
+                </div>
+
+                {!tailscaleReady && guideOpen ? (
+                  <ol className="flex flex-col gap-1.5 rounded-xl bg-muted/50 px-3.5 py-3 text-xs leading-relaxed text-muted-foreground">
+                    <li>{t(m.tailscaleStep1)}</li>
+                    <li>{t(m.tailscaleStep2)}</li>
+                    <li>{t(m.tailscaleStep3)}</li>
+                  </ol>
+                ) : null}
+              </li>
+            ) : null}
+          </ul>
+          {toggle.isError ? (
+            <FormFeedback tone="danger">{toggle.error.message}</FormFeedback>
+          ) : null}
         </>
       )}
     </SettingsSection>
-  );
-}
-
-function RelayNodeRow({
-  linksOff,
-  node,
-  onChanged,
-}: {
-  linksOff: boolean;
-  node: RelayNode;
-  onChanged: () => Promise<unknown>;
-}) {
-  const t = useT();
-  const { client } = useTeamHubRuntime();
-  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
-  const toggle = useMutation({
-    mutationFn: (enabled: boolean) =>
-      setRelayNodeEnabled(client, node.id, enabled),
-    onSettled: onChanged,
-  });
-  const remove = useMutation({
-    mutationFn: () => removeRelayNode(client, node.id),
-    onSuccess: async () => {
-      await onChanged();
-      setConfirmRemoveOpen(false);
-    },
-  });
-  const state =
-    !node.enabled || linksOff
-      ? { tone: "neutral" as const, text: t(m.relayOff) }
-      : node.connected
-        ? { tone: "success" as const, text: t(m.relayConnected) }
-        : { tone: "neutral" as const, text: t(m.relayConnecting) };
-  const rowError = toggle.error ?? (!confirmRemoveOpen ? remove.error : null);
-
-  return (
-    <li className="flex flex-col gap-2 px-4 py-3.5 sm:px-6 sm:py-4">
-      <div className="flex items-center gap-3">
-        <div className="min-w-0 flex-1">
-          <p className="flex items-center gap-2 text-sm text-foreground">
-            <span className="truncate">{node.label}</span>
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {t(node.kind === "official" ? m.relayOfficial : m.relayCustom)}
-            </span>
-          </p>
-          <p className="mt-0.5 flex items-center gap-1.5 text-sm text-muted-foreground">
-            <StatusDot tone={state.tone} />
-            <span className="shrink-0">{state.text}</span>
-            <span aria-hidden>·</span>
-            <span className="min-w-0 truncate font-mono text-xs">
-              {node.url}
-            </span>
-          </p>
-        </div>
-        <div className="flex shrink-0 items-center gap-3">
-          {node.kind === "custom" ? (
-            <Button
-              aria-label={t(m.removeRelay, { name: node.label })}
-              // "never" is the strictest voice-risk level: blocked from voice auto-click and still requires confirmation in live voice mode.
-              data-voice-risk="never"
-              disabled={remove.isPending}
-              onClick={() => {
-                remove.reset();
-                setConfirmRemoveOpen(true);
-              }}
-              size="compactIcon"
-              tone="ghost"
-            >
-              <Icon icon={Delete02Icon} size={16} />
-            </Button>
-          ) : null}
-          <button
-            aria-checked={node.enabled}
-            aria-label={t(m.relayToggle, { name: node.label })}
-            className="group relative -my-2 -mr-1.5 inline-flex h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
-            disabled={toggle.isPending}
-            onClick={() => {
-              toggle.reset();
-              toggle.mutate(!node.enabled);
-            }}
-            role="switch"
-            type="button"
-          >
-            <span
-              aria-hidden="true"
-              className={`relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-background motion-reduce:transition-none ${node.enabled ? "bg-primary" : "bg-input"}`}
-            >
-              <span
-                className={`inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none ${node.enabled ? "translate-x-3.5" : "translate-x-0.5"}`}
-              />
-            </span>
-          </button>
-        </div>
-      </div>
-      {rowError ? (
-        <FormFeedback tone="danger">{rowError.message}</FormFeedback>
-      ) : null}
-      {confirmRemoveOpen ? (
-        <ConfirmDialog
-          confirmLabel={t(commonMessages.remove)}
-          confirmTone="danger"
-          description={t(m.removeRelayDescription, { url: node.url })}
-          error={remove.isError ? remove.error.message : null}
-          onCancel={() => {
-            if (!remove.isPending) setConfirmRemoveOpen(false);
-          }}
-          onConfirm={() => remove.mutate()}
-          pending={remove.isPending}
-          title={t(m.removeRelayTitle, { name: node.label })}
-        />
-      ) : null}
-    </li>
   );
 }

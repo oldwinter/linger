@@ -147,7 +147,9 @@ export function TaskActivityBlock({
               {verb ? t(verb) : String(command.operation)}
             </span>
             {title ? (
-              <span className="min-w-0 truncate text-app-ink">{title}</span>
+              <span className="min-w-0 truncate text-app-activity-muted">
+                {title}
+              </span>
             ) : null}
           </div>
           {subtitle ? (

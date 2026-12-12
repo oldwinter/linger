@@ -82,7 +82,7 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
     const events: LiveStudioTimelapseEvent[] = [
       {
         actor_id: "a1",
-        avatar_key: "figure:fox:356B70",
+        avatar_key: "figure:beat_27:356B70",
         display_name: "Architect",
         event_kind: "handoff",
         id: "e1",
@@ -93,7 +93,7 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
       },
       {
         actor_id: "a2",
-        avatar_key: "figure:pelican:3D618B",
+        avatar_key: "figure:note_03:3D618B",
         display_name: "Mobile Specialist",
         event_kind: "done",
         id: "e2",
@@ -292,7 +292,7 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
   it("P2-2 & P2-3: hides 3-col SVG arcs below lg, deduplicates empty needs_you copy, and localizes sample fixture", () => {
     const needsYouAgent: LiveStudioAgentEntry = {
       actor_id: "actor-ny",
-      avatar_key: "figure:fox:356B70",
+      avatar_key: "figure:beat_27:356B70",
       compacting: false,
       display_name: "Architect",
       error_streak: 0,
@@ -300,7 +300,7 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
     };
     const teammate: LiveStudioAgentEntry = {
       actor_id: "actor-done",
-      avatar_key: "figure:pelican:3D618B",
+      avatar_key: "figure:note_03:3D618B",
       compacting: false,
       display_name: "Reviewer",
       error_streak: 0,

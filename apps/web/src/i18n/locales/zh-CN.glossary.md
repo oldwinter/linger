@@ -27,6 +27,7 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 | Library / Connectors / Space / Workspace | 资料库 / 连接器 / 空间 / 工作区   | Distinct navigation concepts                   |
 | Wake / Watch / Pause / Enable (Routine)  | 唤醒 / 监听 / 暂停 / 启用         | Routine lifecycle verbs                        |
 | Research Analyst / Code Reviewer         | 研究分析员 / 代码审查员           | Starter Agent names                            |
+| New Agent                                | 新 Agent                          | Default name of a blank general Agent          |
 
 ## Style
 

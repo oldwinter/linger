@@ -114,31 +114,31 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     vi.unstubAllGlobals();
   });
 
-  it("enforces closed 24-avatar allowlist and rejects path-traversal inputs", () => {
-    expect(ALLOWED_AVATAR_FIGURES.size).toBe(24);
+  it("enforces closed curated avatar allowlist and rejects path-traversal inputs", () => {
+    expect(ALLOWED_AVATAR_FIGURES.size).toBe(AGENT_FIGURE_NAMES.length);
     for (const fig of AGENT_FIGURE_NAMES) {
-      expect(buildSafeAvatarUrl(fig)).toBe(`/agent-avatars/${fig}.webp`);
+      expect(buildSafeAvatarUrl(fig)).toBe(`/agent-avatars/${fig}.svg`);
     }
 
     const maliciousInputs = [
       "../secrets",
       "../../etc/passwd",
       "%2e%2e/config",
-      "fox/../panther",
-      "FOX",
+      "note_01/../band_04",
+      "NOTE_01",
       "http://evil.example/a",
-      "unknown_animal",
+      "unknown_character",
       "",
     ];
     for (const bad of maliciousInputs) {
       const sanitized = sanitizeAvatarFigure(bad, "seed-a");
       expect(ALLOWED_AVATAR_FIGURES.has(sanitized)).toBe(true);
       const url = buildSafeAvatarUrl(bad, "seed-a");
-      expect(url).toMatch(/^\/agent-avatars\/[a-z_]+\.webp$/u);
+      expect(url).toMatch(/^\/agent-avatars\/[a-z0-9_]+\.svg$/u);
       expect(url).not.toContain("..");
     }
 
-    // image:RRGGBB keys map deterministically to a real animal figure while keeping color
+    // image:RRGGBB keys map deterministically to a real character figure while keeping color
     const customImageAvatar = resolveSafeStudioAvatar({
       actorId: "actor-custom",
       avatarKey: "image:3D618B",
@@ -147,22 +147,12 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     expect(ALLOWED_AVATAR_FIGURES.has(customImageAvatar.figure)).toBe(true);
     expect(customImageAvatar.color).toBe("#3D618B");
     expect(customImageAvatar.url).toBe(
-      `/agent-avatars/${customImageAvatar.figure}.webp`,
+      `/agent-avatars/${customImageAvatar.figure}.svg`,
     );
   });
 
-  it("evaluates all 9 native AgentAvatarMotion kinematics with deterministic stagger", () => {
-    const motions = [
-      "bob",
-      "breathe",
-      "float",
-      "glide",
-      "hop",
-      "prowl",
-      "pulse",
-      "step",
-      "sway",
-    ] as const;
+  it("evaluates all native AgentAvatarMotion kinematics with deterministic stagger", () => {
+    const motions = ["bob", "pulse", "sway"] as const;
     for (const motion of motions) {
       const a = computeAvatarMotionTransform(motion, 1.35, 0.2, 1);
       const b = computeAvatarMotionTransform(motion, 1.35, 2.4, 1);
@@ -176,7 +166,7 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
 
   it("preloads avatar images cleanly via createImage hook and respects AbortSignal", async () => {
     const requestedUrls: string[] = [];
-    const loaded = await preloadStudioAvatars(["fox", "../evil"], {
+    const loaded = await preloadStudioAvatars(["note_01", "../evil"], {
       createImage: () => {
         const fake = {
           complete: false,
@@ -200,7 +190,7 @@ describe("Live Studio 2.0 security, adaptive palette, worker, and Luminous Hando
     });
     expect(loaded.size).toBeGreaterThanOrEqual(1);
     for (const url of requestedUrls) {
-      expect(url).toMatch(/^\/agent-avatars\/[a-z_]+\.webp$/u);
+      expect(url).toMatch(/^\/agent-avatars\/[a-z0-9_]+\.svg$/u);
     }
   });
 

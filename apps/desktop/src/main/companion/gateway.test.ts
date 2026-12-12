@@ -1822,6 +1822,7 @@ describe("CompanionGateway end-to-end", () => {
     const excludedGoRoutes = new Set([
       "GET /v0/mobile/relays",
       "POST /v0/mobile/relays",
+      "DELETE /v0/mobile/relays/:",
     ]);
     let matchedGoRoutes = 0;
     for (const match of goAllowlistSource.matchAll(goRoutePattern)) {
