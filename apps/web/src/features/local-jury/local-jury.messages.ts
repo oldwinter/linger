@@ -120,17 +120,9 @@ export const localJuryMessages = defineMessages("localJury", {
   shieldInlineDecisionFallbackToast:
     "Blocked from cloud — switch to a local model to continue privately.",
   shieldInlineDecisionAbortedToast: "Blocked request cancelled.",
-  shieldInlineDecisionAutoResumePrompt:
-    "Continue the previous response now that privacy masking is approved.",
 
   // Slash command layered menu
-  slashSectionRoomActions: "Room actions",
   slashSectionAgentSkills: "Agent skills",
-  slashJuryCommand: "/jury",
-  slashJuryTitle: "Local Jury",
-  slashJuryDescription:
-    "Run a 1-card traffic-light verdict across perspectives without spamming the room",
-  slashJuryHint: "Tip: type /jury followed by a topic and press Enter",
 
   // Jury Composer Dialog
   juryDialogTitle: "Convene /jury verdict",

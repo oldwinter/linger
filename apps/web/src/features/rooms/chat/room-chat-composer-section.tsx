@@ -18,7 +18,7 @@ import {
 
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 
-import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
+import { localJuryEntryMessages } from "@/features/local-jury/local-jury-entry.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
@@ -493,10 +493,10 @@ export function RoomChatComposerSection({
         : []),
       {
         id: "jury",
-        command: t(localJuryMessages.slashJuryCommand),
-        title: t(localJuryMessages.slashJuryTitle),
-        description: t(localJuryMessages.slashJuryDescription),
-        hint: t(localJuryMessages.slashJuryHint),
+        command: t(localJuryEntryMessages.slashJuryCommand),
+        title: t(localJuryEntryMessages.slashJuryTitle),
+        description: t(localJuryEntryMessages.slashJuryDescription),
+        hint: t(localJuryEntryMessages.slashJuryHint),
         icon: JudgeIcon,
         keywords: ["jury", "debate", "vote", "verdict", "arena"],
         onSelect: (remainder) => openJuryDialog(remainder),
@@ -617,7 +617,7 @@ export function RoomChatComposerSection({
       }
     }
     const basePrompt = translate(
-      localJuryMessages.shieldInlineDecisionAutoResumePrompt,
+      localJuryEntryMessages.shieldInlineDecisionAutoResumePrompt,
     );
     if (room.kind === "direct") {
       await sendMessage({
@@ -870,7 +870,7 @@ export function RoomChatComposerSection({
         }
         commandHints
         slashCommands={slashCommands}
-        slashSectionLabel={t(localJuryMessages.slashSectionRoomActions)}
+        slashSectionLabel={t(localJuryEntryMessages.slashSectionRoomActions)}
         toolbarAddon={
           <Suspense fallback={null}>
             <ComposerPrivacyShield

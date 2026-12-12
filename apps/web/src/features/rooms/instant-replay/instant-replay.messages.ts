@@ -1,7 +1,6 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const replayMessages = defineMessages("instantReplay", {
-  title: "Instant Replay",
   accepted: "Host accepted the message",
   not_sent: "Not accepted. Connection failed before sending. No queue entry.",
   rejected: "Host rejected the send. No queue entry.",
