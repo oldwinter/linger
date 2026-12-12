@@ -33,6 +33,7 @@ export interface UseAgentComputerDirectoryOptions {
   readonly client: TeamHubClient;
   readonly currentActorId?: string;
   readonly enabled?: boolean;
+  readonly includeSingleComputer?: boolean;
   /** Optional periodic refresh interval for local-computers (e.g. sidebar 60s). */
   readonly refetchComputersInterval?: number | false;
   readonly tenantId: string;
@@ -41,6 +42,7 @@ export interface UseAgentComputerDirectoryOptions {
 export interface AgentComputerDirectoryState {
   readonly agentComputerByActorId: ReadonlyMap<string, AgentComputerIdentity>;
   readonly directory: ComputerDirectoryIndex;
+  readonly thisComputerId?: string;
 }
 
 /**
@@ -54,6 +56,7 @@ export function useAgentComputerDirectory({
   client,
   currentActorId,
   enabled = true,
+  includeSingleComputer = false,
   refetchComputersInterval = false,
   tenantId,
 }: UseAgentComputerDirectoryOptions): AgentComputerDirectoryState {
@@ -122,12 +125,18 @@ export function useAgentComputerDirectory({
 
   const agentComputerByActorId = useMemo(
     () =>
-      buildAgentComputerMap(resolvedAgents, directory, resolvedAvailability),
-    [directory, resolvedAgents, resolvedAvailability],
+      buildAgentComputerMap(
+        resolvedAgents,
+        directory,
+        resolvedAvailability,
+        includeSingleComputer,
+      ),
+    [directory, includeSingleComputer, resolvedAgents, resolvedAvailability],
   );
 
   return {
     agentComputerByActorId,
     directory,
+    thisComputerId,
   };
 }

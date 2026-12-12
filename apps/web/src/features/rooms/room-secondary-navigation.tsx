@@ -208,13 +208,9 @@ import {
   AgentHostTag,
   SidebarComputerGroupHeader,
 } from "./agent-computer-badge";
-import {
-  groupDirectRoomsByComputer,
-  readCollapsedSidebarComputers,
-  writeCollapsedSidebarComputers,
-  type AgentComputerIdentity,
-} from "./agent-computer-identity";
-import { useAgentComputerDirectory } from "./use-agent-computer-directory";
+import type { AgentComputerIdentity } from "./agent-computer-identity";
+import { LayoutLauncher } from "./living-ui/launcher";
+import { useAgentLayout } from "./living-ui/use-agent-layout";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
@@ -322,44 +318,14 @@ export function RoomSecondaryNavigation({
       ),
     [anotherMeRoomId, rooms],
   );
-  const { agentComputerByActorId, directory: computerDirectory } =
-    useAgentComputerDirectory({
-      client,
-      currentActorId: actorId,
-      enabled: !inert && hasAgentRooms,
-      refetchComputersInterval: 60_000,
-      tenantId: tenant.id,
-    });
-  const [collapsedComputerState, setCollapsedComputerState] = useState<{
-    readonly collapsed: ReadonlySet<string>;
-    readonly tenantId: string;
-  }>(() => ({
-    collapsed: readCollapsedSidebarComputers(tenant.id),
+  const layout = useAgentLayout({
+    accountId,
+    client,
+    currentActorId: actorId,
+    enabled: !inert && hasAgentRooms,
+    rooms,
     tenantId: tenant.id,
-  }));
-  const collapsedComputers =
-    collapsedComputerState.tenantId === tenant.id
-      ? collapsedComputerState.collapsed
-      : readCollapsedSidebarComputers(tenant.id);
-  const toggleComputerGroup = useCallback(
-    (groupId: string) => {
-      setCollapsedComputerState((current) => {
-        const base =
-          current.tenantId === tenant.id
-            ? current.collapsed
-            : readCollapsedSidebarComputers(tenant.id);
-        const next = new Set(base);
-        if (next.has(groupId)) {
-          next.delete(groupId);
-        } else {
-          next.add(groupId);
-        }
-        writeCollapsedSidebarComputers(tenant.id, next);
-        return { collapsed: next, tenantId: tenant.id };
-      });
-    },
-    [tenant.id],
-  );
+  });
   const tenantSideChatsQuery = useQuery({
     ...tenantSideChatsQueryOptions(client, tenant.id),
     enabled: typeof client.api?.GET === "function",
@@ -1396,11 +1362,9 @@ export function RoomSecondaryNavigation({
           <>
             {visibleAnotherMeRoom
               ? (() => {
-                  const anotherMeComputer = visibleAnotherMeRoom.direct_peer?.id
-                    ? agentComputerByActorId.get(
-                        visibleAnotherMeRoom.direct_peer.id,
-                      )
-                    : undefined;
+                  const anotherMeComputer = layout.badge(
+                    visibleAnotherMeRoom.direct_peer?.id,
+                  );
                   return (
                     <AnotherMeCard
                       accountId={accountId}
@@ -1546,6 +1510,7 @@ export function RoomSecondaryNavigation({
                 onChange={setFilterMode}
                 runningCount={runningChatCount}
               />
+              <LayoutLauncher key={layout.key} {...layout.controls} />
               {manualOrderNoticeVisible &&
               organization.sortMode === "manual" ? (
                 <div
@@ -1598,21 +1563,10 @@ export function RoomSecondaryNavigation({
                       (item) => item.id === section.customSectionId,
                     )
                   : undefined;
-                const isSpecialistAgentSection =
-                  section.kind === "agents" ||
-                  (section.kind === "all" &&
-                    section.rooms.length > 0 &&
-                    section.rooms.every((item) => item.kind === "direct"));
-                const computerGroups =
-                  isSpecialistAgentSection &&
-                  computerDirectory.showMultiComputerUI
-                    ? groupDirectRoomsByComputer({
-                        agentComputerByActorId,
-                        directory: computerDirectory,
-                        latestActivityByRoomId,
-                        rooms: section.rooms,
-                      })
-                    : null;
+                const computerGroups = layout.groups(
+                  section,
+                  latestActivityByRoomId,
+                );
                 const showSectionHeader = section.showHeader;
                 const sectionRooms = section.rooms;
                 const sectionRoomIds = sectionRooms.map((item) => item.id);
@@ -1905,7 +1859,7 @@ export function RoomSecondaryNavigation({
                   const name = peer.display_name;
                   const displayName = actorDisplayName(peer, t);
                   const isWorking = runningRooms.has(room.id);
-                  const agentComputer = agentComputerByActorId.get(peer.id);
+                  const agentComputer = layout.identity(peer.id);
                   if (isRenamingRow && renaming.kind === "agent") {
                     return (
                       <NavRowInlineRename
@@ -2109,6 +2063,7 @@ export function RoomSecondaryNavigation({
                           activityLabel={parentActivityLabel}
                           activityTitle={parentActivityTitle}
                           computerIdentity={agentComputer}
+                          showLocalName={Boolean(layout.variant)}
                           draftName={
                             draftRoomIds.has(room.id) ? name : undefined
                           }
@@ -2122,8 +2077,7 @@ export function RoomSecondaryNavigation({
                           }
                           room={room}
                           showHostTag={
-                            !inComputerGroup &&
-                            computerDirectory.showMultiComputerUI
+                            !inComputerGroup && layout.showHost(peer.id)
                           }
                           tenantId={tenant.id}
                           working={isWorking}
@@ -2226,6 +2180,15 @@ export function RoomSecondaryNavigation({
                     ) : computerGroups ? (
                       <div className="space-y-1">
                         {computerGroups.map((group) => {
+                          if (layout.variant === "B" && !group.computer) {
+                            return group.rooms.map((room) =>
+                              renderSectionRoom(
+                                room,
+                                sectionRoomIndexById.get(room.id) ?? 0,
+                                false,
+                              ),
+                            );
+                          }
                           const containsActive = group.rooms.some(
                             (room) =>
                               room.id === activeRoomId ||
@@ -2234,7 +2197,7 @@ export function RoomSecondaryNavigation({
                           const isCollapsed =
                             filterMode === "all" &&
                             !containsActive &&
-                            collapsedComputers.has(group.id);
+                            layout.collapsed.has(group.id);
                           return (
                             <div
                               className="space-y-0.5"
@@ -2245,7 +2208,7 @@ export function RoomSecondaryNavigation({
                                 collapsed={isCollapsed}
                                 computer={group.computer}
                                 count={group.rooms.length}
-                                onToggle={() => toggleComputerGroup(group.id)}
+                                onToggle={() => layout.toggle(group.id)}
                               />
                               {isCollapsed ? null : (
                                 <div className="space-y-1">
@@ -2954,6 +2917,7 @@ function DirectRoomLink({
   duration,
   failed,
   showHostTag = false,
+  showLocalName,
   working,
   onNavigate,
   room,
@@ -2967,6 +2931,7 @@ function DirectRoomLink({
   duration?: WorkingDuration;
   failed?: boolean;
   showHostTag?: boolean;
+  showLocalName?: boolean;
   working: boolean;
   onNavigate: (event: MouseEvent<HTMLAnchorElement>) => void;
   room: TeamHubRoomListItem;
@@ -2990,6 +2955,9 @@ function DirectRoomLink({
           : displayName
       }
       className={cn(roomNavClass(), isOfflineComputer && "opacity-60")}
+      aria-description={
+        showLocalName ? computerIdentity?.computer.displayName : undefined
+      }
       data-computer-offline={isOfflineComputer ? "true" : undefined}
       draggable={false}
       onClick={onNavigate}
@@ -3021,7 +2989,11 @@ function DirectRoomLink({
             {displayName}
           </RoomRowTitle>
           {showHostTag && !inactive && computerIdentity ? (
-            <AgentHostTag identity={computerIdentity} variant="quiet" />
+            <AgentHostTag
+              identity={computerIdentity}
+              variant="quiet"
+              showLocalName={showLocalName}
+            />
           ) : null}
           {activityLabel ? (
             <span

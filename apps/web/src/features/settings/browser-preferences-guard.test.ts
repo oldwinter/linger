@@ -39,6 +39,8 @@ const excluded: Readonly<Record<string, string>> = {
     "Checked to-dos for one meeting on this computer; clearing them would mark that list undone.",
   "features/rooms/agent-computer-identity.ts":
     "Per-Tenant collapsed Computer Space group state in the sidebar (`linger:sidebar-collapsed-computers:*`), layout state toggled inline on Computer group headers.",
+  "features/rooms/living-ui/preference.ts":
+    "Agent sidebar layout and trial expiry, scoped to the account, tenant and device and restored inline.",
   "features/rooms/another-me-quiet.ts":
     "The time Another Me stays quiet on this computer; clearing it would let reminders through early.",
   "features/rooms/voice-control/speaker-names.ts":
