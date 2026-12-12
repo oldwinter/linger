@@ -32,9 +32,13 @@ export type SystemWorkloadKind =
   | "wiki"
   | "wiki_lint"
   | "memory"
+  | "agent_memory"
   | "profile_insight"
   | "voice"
-  | "approval";
+  | "approval"
+  | "look_around"
+  | "triage"
+  | "routine_default";
 
 export type WorkloadReasoningEffort = "none" | "low" | "medium" | "high";
 
@@ -227,9 +231,13 @@ const SYSTEM_WORKLOAD_KINDS: ReadonlySet<SystemWorkloadKind> = new Set([
   "wiki",
   "wiki_lint",
   "memory",
+  "agent_memory",
   "profile_insight",
   "voice",
   "approval",
+  "look_around",
+  "triage",
+  "routine_default",
 ]);
 
 function isLocalRuntimeType(value: unknown): value is LocalRuntimeType {

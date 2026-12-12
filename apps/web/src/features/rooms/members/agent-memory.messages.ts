@@ -48,6 +48,8 @@ export const agentMemoryMessages = defineMessages("agentMemory", {
   sourceUndo: "Undo",
   sourceJournal: "Work journal",
   sourceImport: "Imported",
+  sourceSalvage: "Status salvage",
+  sourceForget: "Forgotten",
   journalEmpty: "No completed WorkItem journal entries yet.",
   journalHint:
     "Completed WorkItems append a deterministic entry to journal/YYYY-MM.md with zero LLM tokens.",

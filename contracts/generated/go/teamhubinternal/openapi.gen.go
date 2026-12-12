@@ -194,6 +194,48 @@ func (e AgentMemoryDocumentPendingStage) Valid() bool {
 	}
 }
 
+// Defines values for AgentMemoryDocumentRevisionSource.
+const (
+	Forget               AgentMemoryDocumentRevisionSource = "forget"
+	RuntimeConsolidation AgentMemoryDocumentRevisionSource = "runtime_consolidation"
+	Salvage              AgentMemoryDocumentRevisionSource = "salvage"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryDocumentRevisionSource enum.
+func (e AgentMemoryDocumentRevisionSource) Valid() bool {
+	switch e {
+	case Forget:
+		return true
+	case RuntimeConsolidation:
+		return true
+	case Salvage:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMemoryRetiredEntryReason.
+const (
+	Forgotten AgentMemoryRetiredEntryReason = "forgotten"
+	Retired   AgentMemoryRetiredEntryReason = "retired"
+	Salvaged  AgentMemoryRetiredEntryReason = "salvaged"
+)
+
+// Valid indicates whether the value is a known member of the AgentMemoryRetiredEntryReason enum.
+func (e AgentMemoryRetiredEntryReason) Valid() bool {
+	switch e {
+	case Forgotten:
+		return true
+	case Retired:
+		return true
+	case Salvaged:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeAcceptedContextStateTargetResidency.
 const (
 	AgentRuntimeAcceptedContextStateTargetResidencyActive    AgentRuntimeAcceptedContextStateTargetResidency = "active"
@@ -3592,8 +3634,17 @@ type AgentMemoryDocument struct {
 		ThreadId *string `json:"thread_id,omitempty"`
 		Through  *int    `json:"through,omitempty"`
 	} `json:"pending,omitempty"`
-	Revision int `json:"revision"`
-	Sessions map[string]struct {
+
+	// RetiredEntries Active 14-day retired/forgotten/salvaged line fingerprints used by the anti-resurrection guard.
+	RetiredEntries *[]AgentMemoryRetiredEntry `json:"retired_entries,omitempty"`
+	Revision       int                        `json:"revision"`
+
+	// RevisionSource Optional write-only revision source hint recorded in agent_memory_revisions when summary or memory changes.
+	RevisionSource *AgentMemoryDocumentRevisionSource `json:"revision_source,omitempty"`
+
+	// SalvagedJournals Optional write-only Stage-0 salvaged status lines appended atomically into agent_memory_journal_entries on commit.
+	SalvagedJournals *[]AgentMemorySalvageJournalEntry `json:"salvaged_journals,omitempty"`
+	Sessions         map[string]struct {
 		ContextKey string `json:"context_key"`
 
 		// RawMemory Candidates extracted since the last consolidation; empty once consolidated.
@@ -3608,6 +3659,28 @@ type AgentMemoryDocument struct {
 
 // AgentMemoryDocumentPendingStage defines model for AgentMemoryDocument.Pending.Stage.
 type AgentMemoryDocumentPendingStage string
+
+// AgentMemoryDocumentRevisionSource Optional write-only revision source hint recorded in agent_memory_revisions when summary or memory changes.
+type AgentMemoryDocumentRevisionSource string
+
+// AgentMemoryRetiredEntry defines model for AgentMemoryRetiredEntry.
+type AgentMemoryRetiredEntry struct {
+	ExpiresAt      time.Time                     `json:"expires_at"`
+	Fingerprint    string                        `json:"fingerprint"`
+	NormalizedText string                        `json:"normalized_text"`
+	Reason         AgentMemoryRetiredEntryReason `json:"reason"`
+	RetiredAt      time.Time                     `json:"retired_at"`
+}
+
+// AgentMemoryRetiredEntryReason defines model for AgentMemoryRetiredEntry.Reason.
+type AgentMemoryRetiredEntryReason string
+
+// AgentMemorySalvageJournalEntry defines model for AgentMemorySalvageJournalEntry.
+type AgentMemorySalvageJournalEntry struct {
+	EntryLine  string     `json:"entry_line"`
+	MonthKey   string     `json:"month_key"`
+	OccurredAt *time.Time `json:"occurred_at,omitempty"`
+}
 
 // AgentParticipantTaskResolution Managed Task identity derived from the current frozen participant snapshot. It is not a projection of mutable Work Item Assignment or access relations.
 type AgentParticipantTaskResolution struct {

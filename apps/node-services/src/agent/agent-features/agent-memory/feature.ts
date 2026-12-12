@@ -227,6 +227,12 @@ export const createAgentMemoryFeature = (
             if (typeof baseline === "string") {
               deps.memoryTurnGuard.captureBaseline(view.ref.agentId, baseline);
             }
+            if (prepared.retiredEntries) {
+              deps.memoryTurnGuard.captureRetiredEntries(
+                view.ref.agentId,
+                prepared.retiredEntries,
+              );
+            }
           }
           const note = notes.get(encodeExecutionContextRef(view.ref));
           if (note) {

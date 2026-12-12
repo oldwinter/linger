@@ -1632,9 +1632,13 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         "wiki",
         "wiki_lint",
         "memory",
+        "agent_memory",
         "profile_insight",
         "voice",
         "approval",
+        "look_around",
+        "triage",
+        "routine_default",
       ] as const;
       return {
         ...(anotherMe ? { another_me: anotherMe } : {}),
@@ -1672,9 +1676,13 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
           | "wiki"
           | "wiki_lint"
           | "memory"
+          | "agent_memory"
           | "profile_insight"
           | "voice"
-          | "approval";
+          | "approval"
+          | "look_around"
+          | "triage"
+          | "routine_default";
         if (
           input.mode === "custom" &&
           input.computer_id &&

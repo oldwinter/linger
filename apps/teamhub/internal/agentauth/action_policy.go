@@ -996,6 +996,16 @@ var actionPolicyTable = map[string]ActionPolicy{
 		GeneralAgentAllowed:     false,
 		Stage1SensitiveWrite:    true,
 	},
+
+	// Phase 1B: Unified cross-layer L1-L4 memory forget.
+	"forget_memory": {
+		Tier:                    ActionTierB,
+		ReadOnlySweepAllowed:    false,
+		TaskContextAllowed:      false,
+		ExternalNonOwnerAllowed: false,
+		GeneralAgentAllowed:     false,
+		Stage1SensitiveWrite:    true,
+	},
 }
 
 // LookupActionPolicy returns the declared ActionPolicy for action. Any action

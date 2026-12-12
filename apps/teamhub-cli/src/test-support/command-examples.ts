@@ -502,6 +502,14 @@ export const commandExamples: Record<string, string[]> = {
     "--format",
     "html_card",
   ],
+  forget_memory: [
+    "--fact",
+    "old staging password policy",
+    "--scope",
+    "all",
+    "--reason",
+    "Superseded by SSO",
+  ],
 };
 
 export const fileExamples = [

@@ -1484,6 +1484,42 @@ async function respond(request: Request): Promise<Response> {
       active_models_count: 1,
     });
   }
+  if (endpoint === "/api/agent/v1/memory/forget") {
+    const body = (await request.json()) as {
+      fact: string;
+      scope?: "all" | "user" | "agent" | "knowledge";
+    };
+    return Response.json({
+      fact: body.fact,
+      scope: body.scope ?? "all",
+      user_memory: {
+        updated: true,
+        version: 4,
+        removed_count: 1,
+        removed_entries: [
+          { section: "profile", text: "Uses old staging password policy" },
+        ],
+      },
+      agent_memory: {
+        agents_updated: 1,
+        removed_count: 1,
+        retired_recorded: 2,
+        agents: [
+          {
+            agent_actor_id: "actor_agent_1",
+            revision: 7,
+            removed_lines: ["- Old staging password policy"],
+          },
+        ],
+      },
+      knowledge: {
+        session_facts_removed: 1,
+        tracking_items_removed: 1,
+        wiki_pages_excluded: ["ops/staging.md"],
+      },
+      total_affected: 5,
+    });
+  }
   if (endpoint === "/api/agent/v1/local-arena/guard") {
     return Response.json({
       host_total_memory_bytes: 25769803776,

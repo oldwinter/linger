@@ -736,7 +736,7 @@ export function workloadKindForModelCall(
     case "approval":
       return "approval";
     case "agent_memory":
-      return undefined;
+      return "agent_memory";
   }
 }
 
@@ -744,8 +744,10 @@ function applyWorkloadOverride(
   placement: ModelPlacement,
   kind: ModelCallKind | undefined,
   target: ModelTarget,
+  options: { readonly allowPlacementOverride?: boolean } = {},
 ): { readonly placement: ModelPlacement; readonly overridden: boolean } {
-  if (target.placement) return { placement, overridden: false };
+  if (target.placement && !options.allowPlacementOverride)
+    return { placement, overridden: false };
   const workload =
     target.workloadKind ?? (kind ? workloadKindForModelCall(kind) : undefined);
   if (!workload) return { placement, overridden: false };
@@ -768,6 +770,48 @@ function applyWorkloadOverride(
         : {}),
     },
   };
+}
+
+/**
+ * Resolves owner-configured system_model_routes overrides when a caller (such
+ * as AgentMemoryCoordinator) supplies a direct Agent placement without
+ * workloadOverrides already attached. Failures are non-fatal so direct
+ * placement calls still succeed when the owner has no Another Me or placement
+ * lookup is unavailable.
+ */
+async function attachOwnerWorkloadOverrides(
+  state: ModelCallState,
+  placement: ModelPlacement,
+  kind: ModelCallKind | undefined,
+  target: ModelTarget,
+  signal: AbortSignal,
+): Promise<ModelPlacement> {
+  if (placement.workloadOverrides !== undefined) return placement;
+  const workload =
+    target.workloadKind ?? (kind ? workloadKindForModelCall(kind) : undefined);
+  if (!workload || !placement.tenantId || !placement.ownerActorId) {
+    return placement;
+  }
+  try {
+    const { placement: ownerPlacement } = await resolvePlacement(
+      state,
+      {
+        owner: {
+          tenantId: placement.tenantId,
+          ownerActorId: placement.ownerActorId,
+        },
+      },
+      signal,
+    );
+    if (!ownerPlacement.workloadOverrides) return placement;
+    return {
+      ...placement,
+      workloadOverrides: ownerPlacement.workloadOverrides,
+    };
+  } catch {
+    if (signal.aborted) throw signal.reason;
+    return placement;
+  }
 }
 
 function targetOf(request: ModelTarget): ModelTarget {
@@ -954,10 +998,21 @@ export function createRuntimeModelCall(
         });
         return undefined;
       }
+      const enrichedPlacement =
+        target.placement && target.workloadKind
+          ? await attachOwnerWorkloadOverrides(
+              state,
+              basePlacement,
+              undefined,
+              target,
+              lookupSignal,
+            )
+          : basePlacement;
       const { placement, overridden } = applyWorkloadOverride(
-        basePlacement,
+        enrichedPlacement,
         undefined,
         target,
+        { allowPlacementOverride: target.workloadKind !== undefined },
       );
       const { offline, model } = resolveTarget(
         options.gateway,
@@ -1517,15 +1572,32 @@ async function invokeAttempt(
   const signal = entry.controller.signal;
   entry.placement = undefined;
   entry.overridden = undefined;
-  const { placement: basePlacement, key: resolvedKey } = await resolvePlacement(
-    state,
-    call.target,
-    signal,
-  );
+  const { placement: rawBasePlacement, key: resolvedKey } =
+    await resolvePlacement(state, call.target, signal);
+  const allowPlacementOverride = !entry.chain;
+  const shouldLookupOwnerOverrides =
+    call.target.placement !== undefined &&
+    allowPlacementOverride &&
+    (call.target.workloadKind !== undefined || call.kind === "agent_memory");
+  const basePlacement = shouldLookupOwnerOverrides
+    ? await attachOwnerWorkloadOverrides(
+        state,
+        rawBasePlacement,
+        call.kind,
+        call.target,
+        signal,
+      )
+    : rawBasePlacement;
   const { placement, overridden: callOverridden } = applyWorkloadOverride(
     basePlacement,
     call.kind,
     call.target,
+    {
+      allowPlacementOverride:
+        allowPlacementOverride &&
+        (basePlacement.workloadOverrides !== undefined ||
+          shouldLookupOwnerOverrides),
+    },
   );
   const overridden = entry.chain?.overridden ?? callOverridden;
   const key = resolvedKey ?? entry.chain?.placementCacheKey;
@@ -2181,12 +2253,30 @@ async function runModelChain<T>(
   };
   try {
     controller.signal.throwIfAborted();
-    const { placement: basePlacement, key: placementCacheKey } =
+    const { placement: rawBasePlacement, key: placementCacheKey } =
       await resolvePlacement(state, targetOf(spec), controller.signal);
+    const chainTarget = targetOf(spec);
+    const shouldLookupChainOverrides =
+      chainTarget.placement !== undefined &&
+      (chainTarget.workloadKind !== undefined || spec.kind === "agent_memory");
+    const basePlacement = shouldLookupChainOverrides
+      ? await attachOwnerWorkloadOverrides(
+          state,
+          rawBasePlacement,
+          spec.kind,
+          chainTarget,
+          controller.signal,
+        )
+      : rawBasePlacement;
     const { placement, overridden } = applyWorkloadOverride(
       basePlacement,
       spec.kind,
-      targetOf(spec),
+      chainTarget,
+      {
+        allowPlacementOverride:
+          basePlacement.workloadOverrides !== undefined ||
+          shouldLookupChainOverrides,
+      },
     );
     const resolved = resolveTarget(
       state.options.gateway,
