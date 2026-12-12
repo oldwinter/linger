@@ -72,18 +72,25 @@ export interface RoomComposerDocumentContext {
 export type RoomComposerDocumentReference =
   TeamHubMessageDocumentReference & {};
 
-const draftListeners = new Set<() => void>();
+interface DraftChange {
+  scope: RoomDraftScope;
+  key: string;
+  hasText: boolean;
+}
+
+type DraftListener = (change?: DraftChange) => void;
+const draftListeners = new Set<DraftListener>();
 
 /** Calls `listener` after any Room composer draft in this tab changes. */
-export function subscribeRoomComposerDrafts(listener: () => void) {
+export function subscribeRoomComposerDrafts(listener: DraftListener) {
   draftListeners.add(listener);
   return () => {
     draftListeners.delete(listener);
   };
 }
 
-function notifyDraftListeners() {
-  for (const listener of draftListeners) listener();
+function notifyDraftListeners(change?: DraftChange) {
+  for (const listener of draftListeners) listener(change);
 }
 
 export function readRoomComposerDraft(
@@ -101,8 +108,10 @@ export function writeRoomComposerDraft(
   scope: RoomDraftScope,
   draft: RoomComposerDraft,
 ) {
+  let change: DraftChange | undefined;
   try {
     const storage = resolveLocalStorage();
+    const key = roomComposerDraftKey(scope);
     const contextMessages = draft.contextMessages
       ?.filter(isDraftContextMessage)
       .slice(0, draftContextMessagesLimit)
@@ -113,12 +122,12 @@ export function writeRoomComposerDraft(
       !draft.voiceMaterials?.length &&
       !contextMessages?.length
     ) {
-      storage?.removeItem(roomComposerDraftKey(scope));
+      storage?.removeItem(key);
     } else {
       const { contextMessages: _discarded, ...rest } = draft;
       void _discarded;
       storage?.setItem(
-        roomComposerDraftKey(scope),
+        key,
         JSON.stringify({
           ...rest,
           ...(contextMessages?.length ? { contextMessages } : {}),
@@ -126,10 +135,11 @@ export function writeRoomComposerDraft(
         }),
       );
     }
+    if (storage) change = { scope, key, hasText: Boolean(draft.body.trim()) };
   } catch {
     // The composer remains usable in memory when browser storage is unavailable.
   }
-  notifyDraftListeners();
+  if (change) notifyDraftListeners(change);
 }
 
 export function clearRoomDrafts() {
@@ -225,13 +235,13 @@ export function readRoomComposerHistory(
  * this list, whitespace alone is not text, and a key or value this code cannot
  * read simply names no Room.
  */
-export function roomsWithDrafts(
+export function draftKeysByRoom(
   entries: Iterable<readonly [string, string]>,
   accountId: string | undefined,
   tenantId: string,
-): Set<string> {
-  const roomIds = new Set<string>();
-  if (!accountId) return roomIds;
+): Map<string, Set<string>> {
+  const byRoom = new Map<string, Set<string>>();
+  if (!accountId) return byRoom;
   const account = encodeURIComponent(accountId);
   const tenant = encodeURIComponent(tenantId);
   for (const [key, value] of entries) {
@@ -242,13 +252,16 @@ export function roomsWithDrafts(
         .split(":");
       if (storedAccount !== account || storedTenant !== tenant || !storedRoom)
         continue;
-      if (parseComposerDraft(value).body.trim())
-        roomIds.add(decodeURIComponent(storedRoom));
+      if (!parseComposerDraft(value).body.trim()) continue;
+      const roomId = decodeURIComponent(storedRoom);
+      const keys = byRoom.get(roomId) ?? new Set<string>();
+      keys.add(key);
+      byRoom.set(roomId, keys);
     } catch {
       // A malformed key or value names no readable draft.
     }
   }
-  return roomIds;
+  return byRoom;
 }
 
 /**

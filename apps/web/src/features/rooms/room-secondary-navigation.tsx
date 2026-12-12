@@ -91,11 +91,7 @@ import { useRecentlyCompletedTasks } from "./action-center/use-recently-complete
 import { QuietRemindersControl } from "./another-me-quiet-control";
 import { useAnotherMeQuiet } from "./another-me-quiet";
 import { PocketNoteLauncher } from "./pocket-notes/pocket-note-launcher";
-import {
-  draftStorageEntries,
-  roomsWithDrafts,
-  subscribeRoomComposerDrafts,
-} from "./room-drafts";
+import { useDraftRoomIds } from "./use-draft-room-ids";
 import {
   groupRunningTasksByRoom,
   type TenantFailedRoomRun,
@@ -222,27 +218,6 @@ const CustomSectionDialog = lazy(async () => ({
 const LazyRoomDeleteDialog = lazy(async () => ({
   default: (await import("./room-delete-dialog")).RoomDeleteDialog,
 }));
-
-/**
- * Room ids whose saved composer holds text. The composer already announces its
- * own saves and clears, so the hint follows them without a query or a timer,
- * and the subscription only changes when the Account or Tenant does.
- */
-function useDraftRoomIds(
-  accountId: string | undefined,
-  tenantId: string,
-): Set<string> {
-  const [roomIds, setRoomIds] = useState(() =>
-    roomsWithDrafts(draftStorageEntries(), accountId, tenantId),
-  );
-  useEffect(() => {
-    const refresh = () =>
-      setRoomIds(roomsWithDrafts(draftStorageEntries(), accountId, tenantId));
-    refresh();
-    return subscribeRoomComposerDrafts(refresh);
-  }, [accountId, tenantId]);
-  return roomIds;
-}
 
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_SIDE_CHATS: readonly TeamHubSideChatSummary[] = [];
