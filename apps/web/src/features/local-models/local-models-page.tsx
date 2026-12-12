@@ -109,6 +109,7 @@ import {
   UpgradeEngineDialog,
 } from "./local-model-engine-upgrade";
 import { useDesktopDriverUpdate } from "./desktop-driver-update";
+import { useLocalModelHandoff } from "./use-local-model-handoff";
 import { prewarmDesktopPi } from "./desktop-pi-prewarm";
 import {
   actionErrorCopy,
@@ -300,7 +301,7 @@ export function ModelsPage() {
         <ComputerModels
           computerId={sharedId}
           defaultComputerName={defaultComputer?.display_name}
-          key={sharedId}
+          key={`${tenantId}:${sharedId}`}
           onOpenDefaultComputer={
             defaultComputer
               ? () => select(defaultComputer.computer_id)
@@ -320,7 +321,7 @@ export function ModelsPage() {
             desktop?.status?.computerId &&
             desktop.status.computerId === computer.computer_id,
           )}
-          key={computer.computer_id}
+          key={`${tenantId}:${computer.computer_id}`}
           onSelectComputer={select}
           ownedComputers={computers}
           requestedTab={requestedTab}
@@ -645,7 +646,7 @@ function ComputerModels({
     gatewayView?.supported !== false &&
     gatewayView?.status?.probe?.ready,
   );
-  const { feedback, switcher } = useModelSourceSwitch({
+  const { feedback, switcher: sourceSwitcher } = useModelSourceSwitch({
     computerId,
     computerName,
     currentStatus: status,
@@ -654,6 +655,15 @@ function ComputerModels({
     offline,
     tenantId,
   });
+  const handoff = useLocalModelHandoff(
+    tenantId,
+    computerId,
+    view,
+    offline,
+    sourceSwitcher,
+    () => triggerPiPrewarm("local"),
+  );
+  const { switcher } = handoff;
   const switching = switcher.pending !== undefined;
   // Preserve BYOK edits across Local model ↔ Subscription ↔ BYOK tab
   // switches on this Computer, resetting automatically after a successful save
@@ -1038,6 +1048,11 @@ function ComputerModels({
               {t(m.switchingComputer, { computer: computerName })}
             </p>
           ) : null}
+          {handoff.pendingName ? (
+            <Button size="compact" onClick={() => handoff.select(null)}>
+              {t(m.cancelSwitch, { name: handoff.pendingName })}
+            </Button>
+          ) : null}
           {feedback}
           {gatewayRestored ? (
             <div className="mt-4">
@@ -1206,10 +1221,7 @@ function ComputerModels({
                 onLocalModelIntent={() => triggerPiPrewarm("local")}
                 onRefresh={recheckMemory}
                 onSwitchToByok={status ? () => changeTab("byok") : undefined}
-                onUseForAgents={(modelId) => {
-                  triggerPiPrewarm("local");
-                  switcher.request({ local_model_id: modelId, mode: "local" });
-                }}
+                handoff={handoff}
                 rechecking={refresh.isPending}
                 setDialog={setDialog}
                 status={status}
@@ -1308,7 +1320,7 @@ function Library({
   onLocalModelIntent,
   onRefresh,
   onSwitchToByok,
-  onUseForAgents,
+  handoff,
   rechecking,
   setDialog,
   status,
@@ -1326,7 +1338,7 @@ function Library({
   onLocalModelIntent?: () => void;
   onRefresh: () => void;
   onSwitchToByok?: () => void;
-  onUseForAgents: (modelId: string) => void;
+  handoff: ReturnType<typeof useLocalModelHandoff>;
   rechecking: boolean;
   setDialog: (dialog: Dialog | null) => void;
   status: ModelSourceStatus | undefined;
@@ -1367,13 +1379,8 @@ function Library({
   const [pendingSwitch, setPendingSwitch] = useState<{
     agentIds: string[];
     modelId: string;
-    switchSource?: boolean;
   } | null>(null);
   const completedSwitchKeyRef = useRef<string | null>(null);
-  const onUseForAgentsRef = useRef(onUseForAgents);
-  useEffect(() => {
-    onUseForAgentsRef.current = onUseForAgents;
-  }, [onUseForAgents]);
   // An action the Computer accepted, shown on its row until a snapshot moves
   // the model on: a different status, error, or a newer snapshot.
   const [accepted, setAccepted] = useState<
@@ -1517,6 +1524,7 @@ function Library({
             ? parseLocalModelRefusalDetails(error.details)
             : undefined,
       });
+      handoff.cancel(input);
       setPendingSwitch((current) =>
         current?.modelId === input.modelId ? null : current,
       );
@@ -1544,10 +1552,13 @@ function Library({
       })),
     // The Computer answers at once; a fresh read shows what it started even
     // before its next snapshot hint.
-    onSettled: () =>
-      queryClient.invalidateQueries({
-        queryKey: localModelsQueryKey(tenantId, computerId),
-      }),
+    onSettled: async (_result, error, input) => {
+      const queryKey = localModelsQueryKey(tenantId, computerId);
+      const revision =
+        queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+      await queryClient.invalidateQueries({ queryKey });
+      if (!error) handoff.confirm(input, revision);
+    },
   });
   const assignMutation = useMutation({
     mutationFn: ({
@@ -1705,15 +1716,6 @@ function Library({
       return;
     }
     if (target.status !== "loaded") return;
-    if (pendingSwitch.switchSource) {
-      const sourceKey = `source:${pendingSwitch.modelId}:${view.observed_at ?? ""}`;
-      if (completedSwitchKeyRef.current === sourceKey) return;
-      completedSwitchKeyRef.current = sourceKey;
-      const targetModelId = pendingSwitch.modelId;
-      setPendingSwitch(null);
-      onUseForAgentsRef.current(targetModelId);
-      return;
-    }
     if (!target.model.pi_model) return;
     const key = `${pendingSwitch.modelId}:${view.observed_at ?? ""}:${pendingSwitch.agentIds.join(",")}`;
     if (completedSwitchKeyRef.current === key) return;
@@ -1832,15 +1834,38 @@ function Library({
   const blockerCopy =
     view.available && blocker ? hostBlockerCopy(blocker, t) : undefined;
 
+  function confirmLoad(
+    unloadFirst: string[],
+    agentIds: string[],
+    force = false,
+  ) {
+    if (!dialogEntry || dialog?.kind !== "makeRoom") return;
+    const modelId = dialogEntry.model.id;
+    const input: LocalModelActionInput = {
+      action: "load",
+      modelId,
+      unloadFirst,
+      ...(force ? { force } : {}),
+    };
+    completedSwitchKeyRef.current = null;
+    handoff.select(dialog.switchSource ? input : null, dialogEntry.model.name);
+    setPendingSwitch(
+      !dialog.switchSource && canSwitchAgents && agentIds.length
+        ? { agentIds, modelId }
+        : null,
+    );
+    act(input);
+  }
+
   function act(input: LocalModelActionInput) {
     setDialog(null);
     if (
-      (input.action === "cancel" ||
-        input.action === "remove" ||
-        input.action === "unload") &&
-      pendingSwitch?.modelId === input.modelId
+      input.action === "cancel" ||
+      input.action === "remove" ||
+      input.action === "unload"
     ) {
-      setPendingSwitch(null);
+      handoff.cancel(input);
+      if (pendingSwitch?.modelId === input.modelId) setPendingSwitch(null);
     }
     if (input.action === "download" || input.action === "load") {
       onLocalModelIntent?.();
@@ -1864,7 +1889,16 @@ function Library({
       return;
     }
     setPendingSwitch(null);
-    onUseForAgents(entry.model.id);
+    if (entry.status === "idle") {
+      const input: LocalModelActionInput = {
+        action: "load",
+        modelId: entry.model.id,
+      };
+      handoff.select(input, entry.model.name);
+      act(input);
+    } else {
+      handoff.switchToLocal(entry.model.id);
+    }
   }
 
   function unload(entry: ModelEntry) {
@@ -2653,47 +2687,8 @@ function Library({
           disabled={!confirmable(dialogEntry, "load")}
           entry={dialogEntry}
           onClose={() => setDialog(null)}
-          onConfirm={(unloadFirst, switchAgentIds) => {
-            completedSwitchKeyRef.current = null;
-            const switchSource =
-              dialog?.kind === "makeRoom" && Boolean(dialog.switchSource);
-            const nextAgentIds = canSwitchAgents ? switchAgentIds : [];
-            setPendingSwitch(
-              switchSource || nextAgentIds.length
-                ? {
-                    agentIds: nextAgentIds,
-                    modelId: dialogEntry.model.id,
-                    switchSource,
-                  }
-                : null,
-            );
-            act({
-              action: "load",
-              modelId: dialogEntry.model.id,
-              unloadFirst,
-            });
-          }}
-          onForceLoad={(unloadFirst, switchAgentIds) => {
-            completedSwitchKeyRef.current = null;
-            const switchSource =
-              dialog?.kind === "makeRoom" && Boolean(dialog.switchSource);
-            const nextAgentIds = canSwitchAgents ? switchAgentIds : [];
-            setPendingSwitch(
-              switchSource || nextAgentIds.length
-                ? {
-                    agentIds: nextAgentIds,
-                    modelId: dialogEntry.model.id,
-                    switchSource,
-                  }
-                : null,
-            );
-            act({
-              action: "load",
-              force: true,
-              modelId: dialogEntry.model.id,
-              unloadFirst,
-            });
-          }}
+          onConfirm={confirmLoad}
+          onForceLoad={(ids, agents) => confirmLoad(ids, agents, true)}
           switchSource={
             dialog?.kind === "makeRoom" && Boolean(dialog.switchSource)
           }
