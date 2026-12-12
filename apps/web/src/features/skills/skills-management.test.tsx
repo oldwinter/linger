@@ -3,8 +3,14 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { describe, expect, it } from "vitest";
 
+import { MessageMarkdown } from "@/features/rooms/chat/message-markdown";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import {
+  readRecentSkillKeys,
+  recordRecentSkillKey,
+} from "./skill-recent-storage";
 
 import { SkillsSettingsPage } from "./skills-settings-page";
 
@@ -285,5 +291,59 @@ describe("SkillsSettingsPage", () => {
     // Preview SKILL.md excerpt on the scanned Antigravity skill.
     fireEvent.click(screen.getByRole("button", { name: "Preview SKILL.md" }));
     expect(screen.getByText(/name: architect/)).toBeVisible();
+  });
+});
+
+describe("MessageMarkdown skill segment pills", () => {
+  it("renders structured skill segments as styled inline Skill pills", () => {
+    render(
+      <MessageMarkdown
+        authorKind="human"
+        body="/review-changes inspect this PR"
+        segments={[
+          {
+            content: "/review-changes",
+            manifest_version: "1.0.0",
+            skill_id: "skill-review-changes",
+            target: "actor-codex",
+            type: "skill",
+          },
+          {
+            content: " inspect this PR",
+            type: "text",
+          },
+        ]}
+      />,
+    );
+
+    const pill = screen
+      .getByText("/review-changes")
+      .closest("[data-reference-kind='skill']");
+    expect(pill).toBeTruthy();
+    expect(pill).toHaveAttribute("data-skill-id", "skill-review-changes");
+    expect(pill).toHaveAttribute("title", "/review-changes (v1.0.0)");
+  });
+});
+
+describe("skill-recent-storage", () => {
+  it("persists, deduplicates, moves to front, and caps recent skill keys per tenant", () => {
+    window.localStorage.clear();
+    expect(readRecentSkillKeys("tenant-a")).toEqual([]);
+
+    for (let i = 1; i <= 14; i += 1) {
+      recordRecentSkillKey("tenant-a", `skill-${i}\u00001.0.0`);
+    }
+    const afterMany = readRecentSkillKeys("tenant-a");
+    expect(afterMany).toHaveLength(12);
+    expect(afterMany[0]).toBe("skill-14\u00001.0.0");
+
+    // Recording an older key moves it to the front without duplicates.
+    const moved = recordRecentSkillKey("tenant-a", "skill-10\u00001.0.0");
+    expect(moved[0]).toBe("skill-10\u00001.0.0");
+    expect(moved.filter((key) => key === "skill-10\u00001.0.0")).toHaveLength(
+      1,
+    );
+    // Tenant storage is isolated.
+    expect(readRecentSkillKeys("tenant-b")).toEqual([]);
   });
 });

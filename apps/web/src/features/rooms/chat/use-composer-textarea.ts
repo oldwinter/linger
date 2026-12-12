@@ -49,7 +49,7 @@ export function useComposerTextarea({
     visibleBody,
   },
   insertion: { insertMentionAtCursor },
-  picker: { applyMentionQuery, setSkillQuery },
+  picker: { closePicker },
   quoteReply: { stageQuoteReply },
   ref,
   voiceModeEntered,
@@ -61,8 +61,7 @@ export function useComposerTextarea({
       if (body.trim() !== committedBody) return;
       updateBody("");
       setMessageError(null);
-      applyMentionQuery(null);
-      setSkillQuery(null);
+      closePicker();
       selectedMentionsRef.current = [];
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
@@ -74,8 +73,7 @@ export function useComposerTextarea({
       setMessageError(null);
       updateSelectedFiles(() => []);
       attachmentIntentKeyRef.current = undefined;
-      applyMentionQuery(null);
-      setSkillQuery(null);
+      closePicker();
       selectedMentionsRef.current = [];
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
@@ -90,8 +88,7 @@ export function useComposerTextarea({
     insertMentionQuietly: (actor) =>
       insertMentionAtCursor(actor, { focus: false }),
     replaceBody: (nextBody) => {
-      applyMentionQuery(null);
-      setSkillQuery(null);
+      closePicker();
       pendingCaretRef.current = nextBody.length;
       updateBody(nextBody);
       textareaRef.current?.focus();
@@ -112,8 +109,7 @@ export function useComposerTextarea({
           ...restoredMentions.filter((actor) => !existingIds.has(actor.id)),
         ];
       }
-      applyMentionQuery(null);
-      setSkillQuery(null);
+      closePicker();
       pendingCaretRef.current = nextBody.length;
       updateBody(nextBody);
       textareaRef.current?.focus();

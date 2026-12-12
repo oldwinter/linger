@@ -1,5 +1,11 @@
-import { queryOptions, type QueryClient } from "@tanstack/react-query";
+import {
+  queryOptions,
+  useQueries,
+  type QueryClient,
+} from "@tanstack/react-query";
+import { useMemo } from "react";
 
+import type { MessageSkillOption } from "@/features/rooms/chat/message-composer-references";
 import { loadAllManifestPages } from "@/features/rooms/members/manifest-pages";
 import { skillBindingsKey } from "@/features/rooms/members/agent-can-do";
 import { tenantAgentsQueryKey } from "@/features/rooms/room-queries";
@@ -15,8 +21,13 @@ import {
 import type {
   TeamHubAgentSkillBinding,
   TeamHubAgentSkillBindingPutRequest,
+  TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
+  TeamHubRoomMember,
+  TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
+
+import { isLocalSkillRuntime } from "./skill-frontmatter";
 
 export function skillManifestsQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "skill-manifests"] as const;
@@ -220,4 +231,165 @@ export async function invalidateSkillQueries(
     );
   }
   await Promise.all(tasks);
+}
+
+interface RoomLocalSkillTarget {
+  readonly computerId: string;
+  readonly runtimeType: TeamHubLocalRuntimeType;
+}
+
+/**
+ * Discovers inherited local Computer Skills for the online local Agents in a Room
+ * without blocking the message-send critical path.
+ */
+export function useRoomLocalSkillOptions({
+  agents,
+  client,
+  computers,
+  enabled = true,
+  members,
+  tenantId,
+}: {
+  readonly agents: readonly TeamHubTenantAgent[];
+  readonly client: TeamHubClient;
+  readonly computers: readonly TeamHubLocalComputerPage["items"][number][];
+  readonly enabled?: boolean;
+  readonly members: readonly TeamHubRoomMember[];
+  readonly tenantId: string;
+}): MessageSkillOption[] {
+  const onlineComputerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const computer of computers) {
+      if (computer.status === "online") ids.add(computer.computer_id);
+    }
+    return ids;
+  }, [computers]);
+
+  const { roomLocalAgents, scanTargets } = useMemo(() => {
+    const roomAgentIds = new Set<string>();
+    for (const member of members) {
+      if (member.actor.kind === "agent") roomAgentIds.add(member.actor.id);
+    }
+    const targetMap = new Map<string, RoomLocalSkillTarget>();
+    const matchedAgents: Array<{
+      readonly agent: TeamHubTenantAgent;
+      readonly computerId: string;
+      readonly runtimeType: TeamHubLocalRuntimeType;
+    }> = [];
+
+    for (const agent of agents) {
+      if (!agent?.actor?.id || !roomAgentIds.has(agent.actor.id)) continue;
+      const placement = agent.runtime?.placement;
+      if (
+        placement?.type !== "local" ||
+        !placement.computer_id ||
+        !placement.runtime_type ||
+        !isLocalSkillRuntime(placement.runtime_type)
+      ) {
+        continue;
+      }
+      if (!onlineComputerIds.has(placement.computer_id)) continue;
+      const key = `${placement.computer_id}\u0000${placement.runtime_type}`;
+      if (!targetMap.has(key)) {
+        targetMap.set(key, {
+          computerId: placement.computer_id,
+          runtimeType: placement.runtime_type,
+        });
+      }
+      matchedAgents.push({
+        agent,
+        computerId: placement.computer_id,
+        runtimeType: placement.runtime_type,
+      });
+    }
+
+    return {
+      roomLocalAgents: matchedAgents,
+      scanTargets: [...targetMap.values()],
+    };
+  }, [agents, members, onlineComputerIds]);
+
+  const scanResults = useQueries({
+    queries: enabled
+      ? scanTargets.map((target) =>
+          localSkillsScanQueryOptions(
+            client,
+            tenantId,
+            target.computerId,
+            target.runtimeType,
+          ),
+        )
+      : [],
+  });
+
+  // Compute a stable fingerprint of scan data timestamps so memoization stays calm.
+  const scanSignature = scanResults
+    .map(
+      (result) => `${result.dataUpdatedAt}:${result.data?.items.length ?? 0}`,
+    )
+    .join("|");
+
+  return useMemo(() => {
+    if (!enabled || roomLocalAgents.length === 0 || scanTargets.length === 0) {
+      return [];
+    }
+    const itemsByTargetKey = new Map<
+      string,
+      NonNullable<(typeof scanResults)[number]["data"]>["items"]
+    >();
+    scanTargets.forEach((target, index) => {
+      const scan = scanResults[index]?.data;
+      if (scan?.items?.length) {
+        itemsByTargetKey.set(
+          `${target.computerId}\u0000${target.runtimeType}`,
+          scan.items,
+        );
+      }
+    });
+    if (itemsByTargetKey.size === 0) return [];
+
+    const options: MessageSkillOption[] = [];
+    for (const { agent, computerId, runtimeType } of roomLocalAgents) {
+      const candidates = itemsByTargetKey.get(
+        `${computerId}\u0000${runtimeType}`,
+      );
+      if (!candidates) continue;
+      const existingNames = new Set(
+        (agent.skill_bindings ?? []).map((skill) =>
+          skill.name.trim().toLocaleLowerCase(),
+        ),
+      );
+      const seenLocalNames = new Set<string>();
+      for (const candidate of candidates) {
+        if (candidate.native_enabled === false) continue;
+        const normalized = candidate.name.trim().toLocaleLowerCase();
+        if (
+          !normalized ||
+          existingNames.has(normalized) ||
+          seenLocalNames.has(normalized)
+        ) {
+          continue;
+        }
+        seenLocalNames.add(normalized);
+        options.push({
+          agent: agent.actor,
+          description: candidate.description,
+          localOrigin: candidate.native_source ?? "local",
+          localRuntime: runtimeType,
+          manifestVersion: "",
+          name: candidate.name,
+          skillId: `local:${runtimeType}:${candidate.name}`,
+          source: "local",
+          structured: false,
+        });
+      }
+    }
+    options.sort(
+      (left, right) =>
+        left.name.localeCompare(right.name) ||
+        left.agent.display_name.localeCompare(right.agent.display_name),
+    );
+    return options;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scanSignature tracks scanResults data changes
+  }, [enabled, roomLocalAgents, scanSignature, scanTargets]);
 }

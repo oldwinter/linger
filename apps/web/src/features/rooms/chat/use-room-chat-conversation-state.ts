@@ -684,6 +684,8 @@ export function useRoomComposerOptions(
           manifestVersion: skill.manifest_version,
           name: skill.name,
           skillId: skill.skill_id,
+          source: skill.is_default ? "builtin" : "custom",
+          structured: true,
         });
       }
     }

@@ -10,10 +10,15 @@ import {
   findSkillCandidates,
   findSlashCommandCandidates,
   findSlashCommandQuery,
+  skillOptionIdentityKey,
+  skillOptionRecentKey,
   type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
   type MessageSkillQuery,
+  type MessageSkillSource,
+  type SkillSourceFilter,
+  type SlashPickerItem,
 } from "./message-composer-references";
 import {
   findMessageMentionCandidates,
@@ -30,28 +35,35 @@ const EMPTY_AT_PICKER_ITEMS: AtPickerItem[] = [];
 const EMPTY_SKILLS: MessageSkillOption[] = [];
 const EMPTY_TOKEN_MAP: ReadonlyMap<string, string> = new Map();
 export type MentionTab = (typeof mentionTabs)[number];
+export type { SkillSourceFilter, SlashPickerItem };
 
 export type AtPickerItem =
   | { actor: TeamHubActorRef; kind: "actor" }
   | { document: MessageDocumentOption; kind: "document" };
 
 export interface ComposerPickerInput {
+  directAgent?: TeamHubActorRef;
   documentMentionsEnabled: boolean;
   draft: ComposerDraft;
   mentionOptions: TeamHubActorRef[];
   onDocumentQueryChange?: (query: string | null) => void;
+  recentSkillKeys?: readonly string[];
   skillOptions: MessageSkillOption[];
   slashCommands?: readonly ComposerSlashCommand[];
 }
 
 const EMPTY_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [];
+const EMPTY_RECENT_SKILL_KEYS: readonly string[] = [];
+const MAX_RECENT_PICKER_SKILLS = 3;
 
-/** The `@` mention picker, Agent `/` Skill picker, and Room `/` command picker. */
+/** The `@` mention picker and unified `/` Skills & Room commands picker. */
 export function useComposerPicker({
+  directAgent,
   documentMentionsEnabled,
   draft: { documentOptions, selectedMentionsRef },
   mentionOptions,
   onDocumentQueryChange,
+  recentSkillKeys = EMPTY_RECENT_SKILL_KEYS,
   skillOptions,
   slashCommands = EMPTY_SLASH_COMMANDS,
 }: ComposerPickerInput) {
@@ -61,6 +73,8 @@ export function useComposerPicker({
   const [mentionSelection, setMentionSelection] = useState(0);
   const [mentionTab, setMentionTab] = useState<MentionTab>("all");
   const [skillQuery, setSkillQuery] = useState<MessageSkillQuery | null>(null);
+  const [skillSourceFilter, setSkillSourceFilter] =
+    useState<SkillSourceFilter>("all");
   const [slashCommandQuery, setSlashCommandQuery] =
     useState<MessageMentionQuery | null>(null);
   const mentionListId = useId();
@@ -134,34 +148,99 @@ export function useComposerPicker({
         : null,
     [hasNonEmptySkillQuery, skillOptions, skillTokenMap],
   );
+  // Sources available within the active skill scope (before applying source filter).
+  const availableSkillSources = useMemo<readonly SkillSourceFilter[]>(() => {
+    if (!skillQuery) return ["all"];
+    const scoped = skillQuery.agent
+      ? skillOptions.filter((skill) => skill.agent.id === skillQuery.agent!.id)
+      : skillOptions;
+    const sources = new Set<MessageSkillSource>();
+    for (const skill of scoped) {
+      sources.add(skill.source ?? "custom");
+    }
+    if (sources.size <= 1) return ["all"];
+    const ordered: SkillSourceFilter[] = ["all"];
+    if (sources.has("custom")) ordered.push("custom");
+    if (sources.has("local")) ordered.push("local");
+    if (sources.has("builtin")) ordered.push("builtin");
+    return ordered;
+  }, [skillOptions, skillQuery]);
+  const effectiveSkillSourceFilter = availableSkillSources.includes(
+    skillSourceFilter,
+  )
+    ? skillSourceFilter
+    : "all";
   const matchingSkills = useMemo(() => {
     if (!skillQuery) return EMPTY_SKILLS;
     return findSkillCandidates(
       skillQuery,
       skillOptions,
       skillSearchIndex ?? undefined,
+      effectiveSkillSourceFilter,
     );
-  }, [skillOptions, skillQuery, skillSearchIndex]);
+  }, [effectiveSkillSourceFilter, skillOptions, skillQuery, skillSearchIndex]);
   const matchingSlashCommands = useMemo(
     () => findSlashCommandCandidates(slashCommandQuery, slashCommands),
     [slashCommandQuery, slashCommands],
   );
+  const slashPickerItems = useMemo<readonly SlashPickerItem[]>(() => {
+    const items: SlashPickerItem[] = [];
+    const seenRecent = new Set<string>();
+    if (
+      skillQuery &&
+      !skillQuery.query &&
+      effectiveSkillSourceFilter === "all" &&
+      recentSkillKeys.length > 0
+    ) {
+      const rankByKey = new Map(
+        recentSkillKeys.map((key, index) => [key, index] as const),
+      );
+      const recentMatches = matchingSkills
+        .filter((skill) => rankByKey.has(skillOptionRecentKey(skill)))
+        .sort(
+          (left, right) =>
+            (rankByKey.get(skillOptionRecentKey(left)) ?? 999) -
+            (rankByKey.get(skillOptionRecentKey(right)) ?? 999),
+        )
+        .slice(0, MAX_RECENT_PICKER_SKILLS);
+      for (const skill of recentMatches) {
+        seenRecent.add(skillOptionIdentityKey(skill));
+        items.push({ kind: "skill", section: "recent", skill });
+      }
+    }
+    for (const skill of matchingSkills) {
+      if (seenRecent.has(skillOptionIdentityKey(skill))) continue;
+      items.push({ kind: "skill", section: "skills", skill });
+    }
+    if (!skillQuery?.explicitAgent) {
+      for (const command of matchingSlashCommands) {
+        items.push({ kind: "command", command });
+      }
+    }
+    return items;
+  }, [
+    effectiveSkillSourceFilter,
+    matchingSkills,
+    matchingSlashCommands,
+    recentSkillKeys,
+    skillQuery,
+  ]);
+  const slashPickerOpen = Boolean(
+    !mentionQuery &&
+    (slashPickerItems.length > 0 ||
+      (skillQuery &&
+        (skillQuery.explicitAgent || effectiveSkillSourceFilter !== "all"))),
+  );
   const selectablePickerIndices = useMemo(
     () =>
-      hasSkillQuery
-        ? matchingSkills.map((_, index) => index)
-        : slashCommandQuery
-          ? matchingSlashCommands.map((_, index) => index)
-          : atPickerItems.flatMap((item, index) =>
+      slashPickerOpen
+        ? slashPickerItems.map((_, index) => index)
+        : mentionQuery
+          ? atPickerItems.flatMap((item, index) =>
               isAtPickerItemSelectable(item) ? [index] : [],
-            ),
-    [
-      atPickerItems,
-      hasSkillQuery,
-      matchingSkills,
-      matchingSlashCommands,
-      slashCommandQuery,
-    ],
+            )
+          : [],
+    [atPickerItems, mentionQuery, slashPickerItems, slashPickerOpen],
   );
   const activePickerLength = selectablePickerIndices.length;
   const activeMentionIndex =
@@ -191,32 +270,76 @@ export function useComposerPicker({
   function updateMentionQuery(nextBody: string, cursor: number) {
     const nextMentionQuery = findMessageMentionQuery(nextBody, cursor);
     applyMentionQuery(nextMentionQuery);
-    const nextSkillQuery = nextMentionQuery
-      ? null
-      : findMessageSkillQuery(nextBody, cursor, selectedMentionsRef.current);
-    const validSkillQuery =
-      nextSkillQuery &&
-      skillOptions.some((skill) => skill.agent.id === nextSkillQuery.agent.id)
-        ? nextSkillQuery
+
+    const hasAnySkills = skillOptions.length > 0;
+    const rawSkillQuery =
+      !nextMentionQuery && hasAnySkills
+        ? findMessageSkillQuery(nextBody, cursor, selectedMentionsRef.current, {
+            allowUnscoped: true,
+            directAgent,
+          })
         : null;
-    setSkillQuery((current) =>
-      current &&
-      validSkillQuery &&
-      current.start === validSkillQuery.start &&
-      current.end === validSkillQuery.end &&
-      current.query === validSkillQuery.query &&
-      current.agent.id === validSkillQuery.agent.id
-        ? current
-        : validSkillQuery,
-    );
-    const nextSlashQuery =
-      !nextMentionQuery && !validSkillQuery && slashCommands.length > 0
+
+    const scopedHasSkills = rawSkillQuery
+      ? rawSkillQuery.agent
+        ? skillOptions.some(
+            (skill) => skill.agent.id === rawSkillQuery.agent!.id,
+          )
+        : hasAnySkills
+      : false;
+
+    const candidateSlashQuery =
+      !nextMentionQuery &&
+      !rawSkillQuery?.explicitAgent &&
+      slashCommands.length > 0
         ? findSlashCommandQuery(nextBody, cursor)
         : null;
+
+    const matchingCommands = candidateSlashQuery
+      ? findSlashCommandCandidates(candidateSlashQuery, slashCommands)
+      : [];
+
+    let resolvedSkillQuery: MessageSkillQuery | null = null;
+    if (rawSkillQuery && scopedHasSkills) {
+      if (rawSkillQuery.explicitAgent) {
+        resolvedSkillQuery = rawSkillQuery;
+      } else {
+        const anySkillMatches =
+          rawSkillQuery.query.length === 0 ||
+          findSkillCandidates(
+            rawSkillQuery,
+            skillOptions,
+            skillSearchIndex ?? undefined,
+            "all",
+          ).length > 0;
+        // For unscoped or direct-room `/`, open when query is empty or matches at least one skill.
+        if (anySkillMatches) {
+          resolvedSkillQuery = rawSkillQuery;
+        }
+      }
+    }
+
+    const prevSkillStart = skillQuery?.start;
+    setSkillQuery((current) =>
+      current &&
+      resolvedSkillQuery &&
+      current.start === resolvedSkillQuery.start &&
+      current.end === resolvedSkillQuery.end &&
+      current.query === resolvedSkillQuery.query &&
+      current.agent?.id === resolvedSkillQuery.agent?.id &&
+      current.explicitAgent === resolvedSkillQuery.explicitAgent &&
+      current.scopedToAgent === resolvedSkillQuery.scopedToAgent &&
+      current.atLineStart === resolvedSkillQuery.atLineStart
+        ? current
+        : resolvedSkillQuery,
+    );
+    if (resolvedSkillQuery && prevSkillStart !== resolvedSkillQuery.start) {
+      setSkillSourceFilter("all");
+    }
+
     setSlashCommandQuery(
-      nextSlashQuery &&
-        findSlashCommandCandidates(nextSlashQuery, slashCommands).length > 0
-        ? nextSlashQuery
+      candidateSlashQuery && matchingCommands.length > 0
+        ? candidateSlashQuery
         : null,
     );
     setMentionSelection(0);
@@ -231,6 +354,7 @@ export function useComposerPicker({
   function closePicker() {
     applyMentionQuery(null);
     setSkillQuery(null);
+    setSkillSourceFilter("all");
     setSlashCommandQuery(null);
   }
 
@@ -240,7 +364,9 @@ export function useComposerPicker({
     applyMentionQuery,
     atPickerItems,
     availableMentionTabs,
+    availableSkillSources,
     closePicker,
+    effectiveSkillSourceFilter,
     matchingSkills,
     matchingSlashCommands,
     mentionListId,
@@ -250,10 +376,13 @@ export function useComposerPicker({
     setMentionSelection,
     setMentionTab,
     setSkillQuery,
+    setSkillSourceFilter,
     setSlashCommandQuery,
     skillQuery,
     skillTokenMap,
     slashCommandQuery,
+    slashPickerItems,
+    slashPickerOpen,
     updateMentionQuery,
   };
 }

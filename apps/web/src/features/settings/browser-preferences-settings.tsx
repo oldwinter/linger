@@ -13,6 +13,7 @@ import { subscribeRoomUnreadFilter } from "@/features/rooms/room-unread-filter";
 import { subscribePrimaryNavPreferences } from "@/features/rooms/primary-navigation/primary-nav-storage";
 import { subscribeRoomSidebarOrganization } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
 import { subscribeGlobalSearchHistory } from "@/features/search/global-search-recent";
+import { subscribeRecentSkills } from "@/features/skills/skill-recent-storage";
 import { subscribeRecentWikiPages } from "@/features/wiki/recent-wiki-pages";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
@@ -38,6 +39,7 @@ const browserPreferenceLabels: Readonly<Record<string, Message<string>>> = {
   "features/memory/meeting-resume.ts": m.prefMeetingResume,
   "features/memory/meeting-playback-speed.ts": m.prefMeetingPlaybackSpeed,
   "features/wiki/recent-wiki-pages.ts": m.prefRecentWikiPages,
+  "features/skills/skill-recent-storage.ts": m.prefRecentSkills,
 };
 
 /**
@@ -70,6 +72,7 @@ export function BrowserPreferencesSettings() {
       subscribeMeetingResume(refresh),
       subscribeMeetingPlaybackSpeed(refresh),
       subscribeRecentWikiPages(refresh),
+      subscribeRecentSkills(refresh),
     ];
     refresh();
     return () => {

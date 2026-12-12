@@ -783,8 +783,77 @@ describe("Room Chat", () => {
     fireEvent.click(slashHint);
     const btwOption = screen.getByRole("option", { name: /\/btw/i });
     expect(btwOption).toHaveTextContent("Side Cabin");
+    expect(screen.getByRole("option", { name: /\/jury/i })).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/skills/i })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /\/cloud/i }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(btwOption);
     expect(openBtwCabin).toHaveBeenCalledWith({});
+  });
+
+  it("shows bound and local skills alongside /btw, /jury, and /skills in the unified / menu", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const codexAgent = runtime.seed.tenantAgents.find(
+      (agent) => agent.actor.id === "actor-codex",
+    );
+    if (!codexAgent) throw new Error("Seeded actor-codex is missing.");
+    codexAgent.skill_bindings = [
+      {
+        description: "Review diffs in the workspace.",
+        is_default: false,
+        manifest_version: "1.0.0",
+        name: "Review Changes",
+        skill_id: "skill-review-changes",
+      },
+    ];
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/skill-scans",
+      ({ body, params }) => ({
+        computer_id: params.computerId,
+        expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+        items: [
+          {
+            description: "Local workspace skill from Codex.",
+            has_executables: false,
+            has_scripts: false,
+            importable: true,
+            name: "local-audit",
+            native_enabled: true,
+            native_source: "user",
+          },
+        ],
+        runtime_type: ((body as { runtime_type?: string } | undefined)
+          ?.runtime_type ?? "codex") as "codex",
+        scan_id: "scan-dm-codex",
+      }),
+    );
+
+    await renderRoomChat(
+      runtime,
+      testQueryClient(),
+      "/t/tenant-northstar/rooms/room-dm-codex/chat",
+    );
+
+    await screen.findByLabelText("Message Room");
+    expect(
+      screen.queryByTestId("composer-btw-trigger"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("composer-slash-hint"));
+    expect(
+      await screen.findByRole("option", { name: /\/review-changes/i }),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("option", { name: /\/local-audit/i }),
+    ).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/btw/i })).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/jury/i })).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/skills/i })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /\/cloud/i }),
+    ).not.toBeInTheDocument();
   });
 });

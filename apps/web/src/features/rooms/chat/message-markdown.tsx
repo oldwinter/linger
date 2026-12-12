@@ -3,6 +3,7 @@ import {
   ArrowUp01Icon,
   Copy01Icon,
   File01Icon,
+  SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -64,6 +65,7 @@ const HIGHLIGHT_LANGUAGE_PATTERN =
 
 const mentionUrlPrefix = "linger-actor:";
 const documentUrlPrefix = "linger-document:";
+const skillUrlPrefix = "linger-skill:";
 
 // Require GFM double tildes (~~deleted~~) so single-tilde numeric ranges such
 // as 13~23℃ or 1~2 render as literal text instead of strikethrough.
@@ -186,6 +188,12 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
       mention,
     ]),
   );
+  const skillsByUrl = new Map(
+    [...mentionContent.skills.values()].map((skill) => [
+      skillUrl(skill.key),
+      skill,
+    ]),
+  );
   const documentsByUrl = new Map(
     documentReferences.map((document) => [
       documentUrl(document.document_id),
@@ -193,7 +201,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
     ]),
   );
   // Link targets change with the content; a new value only re-renders links.
-  const links = { authorKind, mentionsByUrl, documentsByUrl };
+  const links = { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl };
 
   return (
     <div
@@ -222,6 +230,9 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
                 ]
               : []),
             structuredMentionPlugin(mentionContent.tokens),
+            ...(mentionContent.skills.size
+              ? [structuredSkillPlugin(mentionContent.skills)]
+              : []),
             ...(documentReferences.length
               ? [structuredDocumentPlugin(documentReferences)]
               : []),
@@ -229,7 +240,9 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
           skipHtml
           unwrapDisallowed
           urlTransform={(url) =>
-            mentionsByUrl.has(url) || documentsByUrl.has(url)
+            mentionsByUrl.has(url) ||
+            documentsByUrl.has(url) ||
+            skillsByUrl.has(url)
               ? url
               : defaultUrlTransform(url)
           }
@@ -245,10 +258,12 @@ const MarkdownLinksContext = createContext<{
   authorKind: "agent" | "human";
   mentionsByUrl: ReadonlyMap<string, MentionToken>;
   documentsByUrl: ReadonlyMap<string, TeamHubMessageDocumentSegment>;
+  skillsByUrl: ReadonlyMap<string, SkillToken>;
 }>({
   authorKind: "human",
   mentionsByUrl: new Map(),
   documentsByUrl: new Map(),
+  skillsByUrl: new Map(),
 });
 
 // Renderer identities must stay stable: ReactMarkdown uses them as element
@@ -312,7 +327,7 @@ function MarkdownLink({
   children?: ReactNode;
   href?: string;
 }) {
-  const { authorKind, mentionsByUrl, documentsByUrl } =
+  const { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl } =
     useContext(MarkdownLinksContext);
   const {
     documentTitles = {},
@@ -321,6 +336,25 @@ function MarkdownLink({
     readOnlyReferences,
   } = useContext(MarkdownActionsContext);
   const t = useT();
+
+  const skill = href ? skillsByUrl.get(href) : undefined;
+  if (skill) {
+    return (
+      <span
+        className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--app-mention-surface)] px-1.5 py-0.5 align-baseline font-mono text-[0.92em] font-medium text-[var(--app-mention-text)]"
+        data-reference-kind="skill"
+        data-skill-id={skill.skillId}
+        title={
+          skill.manifestVersion
+            ? `${skill.label} (v${skill.manifestVersion})`
+            : skill.label
+        }
+      >
+        <Icon className="shrink-0 opacity-75" icon={SparklesIcon} size={12} />
+        <span className="truncate">{skill.label}</span>
+      </span>
+    );
+  }
 
   const document = href ? documentsByUrl.get(href) : undefined;
   if (document) {
@@ -558,13 +592,28 @@ interface MentionToken {
   source: string;
 }
 
+interface SkillToken {
+  key: string;
+  label: string;
+  manifestVersion: string;
+  skillId: string;
+  source: string;
+}
+
 function prepareMentionContent(
   body: string,
   segments: TeamHubMessageSegment[] | undefined,
   mentions: TeamHubActorRef[],
 ) {
   const tokens = new Map<string, MentionToken>();
-  if (!segments?.some((segment) => segment.type === "reference")) {
+  const skills = new Map<string, SkillToken>();
+  const safeSegments = Array.isArray(segments) ? segments : undefined;
+  const hasStructuredSegments = Boolean(
+    safeSegments?.some(
+      (segment) => segment.type === "reference" || segment.type === "skill",
+    ),
+  );
+  if (!hasStructuredSegments) {
     for (const actor of mentions) {
       for (const label of teamHubMentionTokenAliases(actor)) {
         tokens.set(label, {
@@ -576,17 +625,35 @@ function prepareMentionContent(
         });
       }
     }
-    return { body, tokens };
+    return { body, skills, tokens };
   }
 
-  // Preserve each reference's position and identity through Markdown parsing.
-  const literalTokens = new Set(body.match(/LINGERMENTION\d+END/g) ?? []);
+  // Preserve each reference and skill position and identity through Markdown parsing.
+  const literalTokens = new Set(
+    body.match(/LINGER(?:MENTION|SKILL)\d+END/g) ?? [],
+  );
   let tokenId = 0;
-  const content = segments
+  let skillTokenId = 0;
+  const content = safeSegments!
     .map((segment, index) => {
+      if (segment.type === "skill") {
+        const rawContent = segment.content ?? "";
+        let token = `LINGERSKILL${skillTokenId++}END`;
+        while (literalTokens.has(token)) {
+          token = `LINGERSKILL${skillTokenId++}END`;
+        }
+        skills.set(token, {
+          key: `${segment.skill_id}:${segment.manifest_version}:${skillTokenId}`,
+          label: rawContent.trim(),
+          manifestVersion: segment.manifest_version,
+          skillId: segment.skill_id,
+          source: rawContent,
+        });
+        return token;
+      }
       if (segment.type !== "reference") return segment.content;
       // CLI senders drop the whitespace-only text between two mentions.
-      const gap = segments[index - 1]?.type === "reference" ? " " : "";
+      const gap = safeSegments![index - 1]?.type === "reference" ? " " : "";
       const label = segment.content.trim();
       // Actor display names are at most 120 Unicode characters. Historical
       // senders could put an entire reply in this field; render that as prose
@@ -610,7 +677,68 @@ function prepareMentionContent(
       return gap + token;
     })
     .join("");
-  return { body: content, tokens };
+  return { body: content, skills, tokens };
+}
+
+function structuredSkillPlugin(skillsByToken: Map<string, SkillToken>) {
+  const tokens = [...skillsByToken.keys()].sort(
+    (first, second) => second.length - first.length,
+  );
+  const tokenPattern = tokens.length
+    ? new RegExp(`(${tokens.map(escapeRegularExpression).join("|")})`, "g")
+    : null;
+
+  return () => (tree: MarkdownNode) => {
+    if (tokenPattern) {
+      replaceSkillText(tree, skillsByToken, tokenPattern);
+    }
+  };
+}
+
+function replaceSkillText(
+  parent: MarkdownNode,
+  skillsByToken: Map<string, SkillToken>,
+  tokenPattern: RegExp,
+  inactive = false,
+) {
+  const literal =
+    inactive ||
+    parent.type === "code" ||
+    parent.type === "inlineCode" ||
+    parent.type === "link" ||
+    parent.type === "linkReference";
+  if (literal && parent.value) {
+    parent.value = parent.value.replace(
+      tokenPattern,
+      (token) => skillsByToken.get(token)?.source ?? token,
+    );
+  }
+  if (parent.url) {
+    parent.url = parent.url.replace(
+      tokenPattern,
+      (token) => skillsByToken.get(token)?.source ?? token,
+    );
+  }
+  if (!parent.children) return;
+  parent.children = parent.children.flatMap<MarkdownNode>((child) => {
+    if (child.type !== "text" || !child.value) {
+      replaceSkillText(child, skillsByToken, tokenPattern, literal);
+      return [child];
+    }
+    return child.value
+      .split(tokenPattern)
+      .filter(Boolean)
+      .map<MarkdownNode>((part) => {
+        const skill = skillsByToken.get(part);
+        return skill && !literal
+          ? {
+              children: [{ type: "text", value: skill.label }],
+              type: "link",
+              url: skillUrl(skill.key),
+            }
+          : { type: "text", value: skill?.source ?? part };
+      });
+  });
 }
 
 function structuredMentionPlugin(mentionsByToken: Map<string, MentionToken>) {
@@ -737,6 +865,10 @@ function mentionUrl(actorId: string) {
 
 function documentUrl(documentId: string) {
   return `${documentUrlPrefix}${encodeURIComponent(documentId)}`;
+}
+
+function skillUrl(skillKey: string) {
+  return `${skillUrlPrefix}${encodeURIComponent(skillKey)}`;
 }
 
 function escapeRegularExpression(value: string) {

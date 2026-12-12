@@ -9,7 +9,7 @@ import {
   type Translation,
 } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { RichMessage, useT, useTranslation } from "@/i18n/use-translation";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import { dateTimeFormat } from "@/lib/date-format";
 import {
   AlertCircleIcon,
@@ -26,7 +26,6 @@ import {
   Image01Icon,
   LinkSquare02Icon,
   Loading03Icon,
-  MagicWand01Icon,
   Pdf02Icon,
   PlusSignIcon,
   Ppt02Icon,
@@ -95,8 +94,10 @@ import {
   useComposerPeek,
   type ComposerPeekAgent,
 } from "./composer-agent-peek";
+import { ComposerSlashMenu } from "./composer-slash-menu";
 import { formatMentionToken } from "./message-mentions";
 import {
+  buildSkillTokenMap,
   lookupSkillToken,
   type ComposerSlashCommand,
   type MessageDocumentOption,
@@ -213,6 +214,8 @@ export interface MessageComposerProps {
   agentWorking?: boolean;
   attachmentEnabled?: boolean;
   autoFocus?: boolean;
+  /** Direct Room Agent peer; lets `/` open Skills and resolve skill references without a typed `@Agent`. */
+  directAgent?: TeamHubActorRef;
   disabled?: boolean;
   documentMentionsEnabled?: boolean;
   documentOptions?: MessageDocumentOption[];
@@ -268,6 +271,12 @@ export interface MessageComposerProps {
   }) => Promise<MessageDocumentOption>;
   selectedContextMessages?: TeamHubMessage[];
   skillOptions?: MessageSkillOption[];
+  /** Recently selected Skill keys surfaced at the top of the `/` palette. */
+  recentSkillKeys?: readonly string[];
+  /** Called when a user selects a Skill from the `/` palette. */
+  onSkillSelected?: (skill: MessageSkillOption) => void;
+  /** Opens the Skills management view from the `/` palette footer. */
+  onManageSkills?: () => void;
   /** Replaces the icon send control with a labelled confirm button. */
   submitLabel?: string;
   /**
@@ -343,6 +352,7 @@ function useMessageComposer(
     attachmentEnabled = false,
     autoFocus = false,
     commandHints = false,
+    directAgent,
     disabled = false,
     documentMentionsEnabled = true,
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
@@ -360,6 +370,8 @@ function useMessageComposer(
     onDocumentQueryChange,
     onDraftStateChange,
     onLoadMoreDocuments,
+    onManageSkills,
+    onSkillSelected,
     onVoiceModePresentation,
     onOpenDocumentContext,
     onCancel,
@@ -367,6 +379,7 @@ function useMessageComposer(
     onSend,
     onStageAttachment,
     placeholder,
+    recentSkillKeys,
     resolveDocumentLink,
     selectedContextMessages = EMPTY_CONTEXT_MESSAGES,
     skillOptions = EMPTY_SKILL_OPTIONS,
@@ -385,6 +398,7 @@ function useMessageComposer(
   const draft = useComposerDraft({
     agentOptionsReady,
     catalogDocumentOptions,
+    directAgent,
     documentOptionsReady,
     initialDocumentContexts,
     initialDocumentReferences,
@@ -407,15 +421,18 @@ function useMessageComposer(
     voiceModeEntered: voice.voiceMode.entered,
   });
   const picker = useComposerPicker({
+    directAgent,
     documentMentionsEnabled,
     draft,
     mentionOptions,
     onDocumentQueryChange,
+    recentSkillKeys,
     skillOptions,
     slashCommands,
   });
   const insertion = useComposerReferenceInsertion({
     draft,
+    onSkillSelected,
     picker,
     resolveDocumentLink,
     skillOptions,
@@ -519,12 +536,14 @@ function useMessageComposer(
     activeMentionIndex: picker.activeMentionIndex,
     activePickerLength: picker.activePickerLength,
     availableMentionTabs: picker.availableMentionTabs,
+    availableSkillSources: picker.availableSkillSources,
     ariaLabel: ariaLabel ?? t(composerMessages.messageRoom),
     // Voice Mode finds the chat composer by this marker, not by its label,
     // which follows the language.
     chatComposer: ariaLabel === undefined,
     attachmentEnabled,
     attachmentError: attachments.attachmentError,
+    directAgent,
     documentContexts: draft.documentContexts,
     atPickerItems: picker.atPickerItems,
     autoFocus,
@@ -537,6 +556,7 @@ function useMessageComposer(
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
     dismissQuoteReply: quoteReply.dismissQuoteReply,
+    effectiveSkillSourceFilter: picker.effectiveSkillSourceFilter,
     fileInputRef: attachments.fileInputRef,
     handleFiles: attachments.handleFiles,
     handleKeyDown,
@@ -557,6 +577,7 @@ function useMessageComposer(
     mentions: currentReferences.mentions,
     messageError: draft.messageError,
     onLoadMoreDocuments,
+    onManageSkills,
     onOpenDocumentContext,
     onCancel,
     onRemoveContextMessage,
@@ -570,6 +591,7 @@ function useMessageComposer(
     setDeliveryMode,
     setMentionSelection: picker.setMentionSelection,
     setMentionTab: picker.setMentionTab,
+    setSkillSourceFilter: picker.setSkillSourceFilter,
     submitLabel,
     setDocumentContexts: (next: RoomComposerDocumentContext[]) => {
       draft.setDocumentContexts(next);
@@ -582,6 +604,8 @@ function useMessageComposer(
     skillTokenMap: picker.skillTokenMap,
     slashCommandQuery: picker.slashCommandQuery,
     slashCommands,
+    slashPickerItems: picker.slashPickerItems,
+    slashPickerOpen: picker.slashPickerOpen,
     stagedQuoteReply: quoteReply.stagedQuoteReply,
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
@@ -765,21 +789,24 @@ function ComposerPickerMenus({
     activeMentionIndex,
     atPickerItems,
     availableMentionTabs,
+    availableSkillSources,
+    effectiveSkillSourceFilter,
     insertAtPickerItem,
     insertSkill,
-    matchingSkills,
-    matchingSlashCommands,
     mentionComputerLabels,
     mentionListId,
     mentionQuery,
     mentionTab,
     onLoadMoreDocuments,
+    onManageSkills,
     selectSlashCommand,
     setMentionSelection,
     setMentionTab,
+    setSkillSourceFilter,
     skillQuery,
     skillTokenMap,
-    slashCommandQuery,
+    slashPickerItems,
+    slashPickerOpen,
   },
   slashSectionLabel,
 }: {
@@ -806,25 +833,21 @@ function ComposerPickerMenus({
           tabs={availableMentionTabs}
         />
       ) : null}
-      {skillQuery ? (
-        <SkillMenu
+      {slashPickerOpen ? (
+        <ComposerSlashMenu
           activeIndex={activeMentionIndex}
-          agent={skillQuery.agent}
-          items={matchingSkills}
+          availableSources={availableSkillSources}
+          items={slashPickerItems}
           listId={mentionListId}
-          onSelect={insertSkill}
+          onManageSkills={onManageSkills}
+          onSelectCommand={selectSlashCommand}
+          onSelectSkill={insertSkill}
           onSelectionChange={setMentionSelection}
-          tokenMap={skillTokenMap}
-        />
-      ) : null}
-      {slashCommandQuery && matchingSlashCommands.length > 0 ? (
-        <SlashCommandMenu
-          activeIndex={activeMentionIndex}
-          items={matchingSlashCommands}
-          listId={mentionListId}
-          onSelect={selectSlashCommand}
-          onSelectionChange={setMentionSelection}
+          onSourceFilterChange={setSkillSourceFilter}
           sectionLabel={slashSectionLabel}
+          skillQuery={skillQuery}
+          sourceFilter={effectiveSkillSourceFilter}
+          tokenMap={skillTokenMap}
         />
       ) : null}
     </>
@@ -842,6 +865,7 @@ function ComposerEditor({
     chatComposer,
     closePicker,
     commandHints,
+    directAgent,
     disabled,
     documentMentionsEnabled,
     documentOptions,
@@ -858,10 +882,9 @@ function ComposerEditor({
     messageError,
     placeholder,
     skillOptions,
-    skillQuery,
     skillReferences,
-    slashCommandQuery,
     slashCommands,
+    slashPickerOpen,
     submitting,
     textareaRef,
     triggerCommandPrefix,
@@ -884,7 +907,9 @@ function ComposerEditor({
   // keyboards do when the caret backs into a word, so the composed range is
   // read from the caret after each input, never from where composition began.
   const composedLength = useRef(0);
-  const showSlashHint = Boolean(commandHints && slashCommands?.length);
+  const showSlashHint = Boolean(
+    commandHints && (slashCommands?.length || skillOptions.length > 0),
+  );
   const showMentionHint = Boolean(
     commandHints && (mentionOptionsCount > 0 || documentMentionsEnabled),
   );
@@ -896,8 +921,7 @@ function ComposerEditor({
     !submitting &&
     !voiceMode.entered &&
     !mentionQuery &&
-    !skillQuery &&
-    !slashCommandQuery;
+    !slashPickerOpen;
   return (
     <div className="message-composer-editor relative">
       <textarea
@@ -916,9 +940,7 @@ function ComposerEditor({
         }
         aria-autocomplete="list"
         aria-controls={
-          mentionQuery || skillQuery || slashCommandQuery
-            ? mentionListId
-            : undefined
+          mentionQuery || slashPickerOpen ? mentionListId : undefined
         }
         data-chat-composer={chatComposer ? "" : undefined}
         data-command-hints={showCommandHints ? "true" : undefined}
@@ -980,6 +1002,7 @@ function ComposerEditor({
       <ComposerHighlight
         body={visibleBody}
         composition={composition}
+        directAgent={directAgent}
         documentOptions={documentOptions}
         documentReferences={documentReferences}
         highlightContentRef={highlightContentRef}
@@ -1267,6 +1290,7 @@ interface ComposerComposition {
 function ComposerHighlight({
   body,
   composition,
+  directAgent,
   documentOptions,
   documentReferences,
   highlightContentRef,
@@ -1276,6 +1300,7 @@ function ComposerHighlight({
 }: {
   body: string;
   composition: ComposerComposition | null;
+  directAgent?: TeamHubActorRef;
   documentOptions: MessageDocumentOption[];
   documentReferences: RoomComposerDocumentReference[];
   highlightContentRef: RefObject<HTMLDivElement | null>;
@@ -1290,6 +1315,7 @@ function ComposerHighlight({
     documentOptions,
     skillReferences,
     skillOptions,
+    directAgent,
   );
   const content = [];
   let cursor = 0;
@@ -1397,11 +1423,16 @@ function findComposerReferenceMatches(
   documentOptions: MessageDocumentOption[],
   skillReferences: TeamHubMessageSkillReference[],
   skillOptions: MessageSkillOption[],
+  directAgent?: TeamHubActorRef,
 ) {
+  const hasLocalSkillOptions = skillOptions.some(
+    (option) => option.structured === false,
+  );
   if (
     mentions.length === 0 &&
     documentReferences.length === 0 &&
-    skillReferences.length === 0
+    skillReferences.length === 0 &&
+    !(directAgent?.kind === "agent" && hasLocalSkillOptions)
   ) {
     return [];
   }
@@ -1415,7 +1446,7 @@ function findComposerReferenceMatches(
     const document = findDocumentOption(reference, documentOptions);
     if (document) documentsByToken.set(reference.token, document);
   }
-  const skillsByTargetAndToken = new Map(
+  const skillsByTargetAndToken = new Map<string, MessageSkillOption>(
     skillReferences.flatMap((reference) => {
       const skill = skillOptions.find(
         (option) =>
@@ -1428,13 +1459,29 @@ function findComposerReferenceMatches(
         : [];
     }),
   );
+  // Also highlight local inherited skill tokens (which have no structured TeamHub skillReference).
+  const localSkillTokens: string[] = [];
+  if (hasLocalSkillOptions) {
+    const tokenMap = buildSkillTokenMap(skillOptions);
+    for (const option of skillOptions) {
+      if (option.structured !== false) continue;
+      const token = lookupSkillToken(tokenMap, option);
+      const key = `${option.agent.id}\u0000${token}`;
+      if (!skillsByTargetAndToken.has(key)) {
+        skillsByTargetAndToken.set(key, option);
+        localSkillTokens.push(token);
+      }
+    }
+  }
 
   const matches: ComposerReferenceMatch[] = [];
-  let activeAgentId: string | null = null;
+  let activeAgentId: string | null =
+    directAgent?.kind === "agent" ? directAgent.id : null;
   const tokens = new Set([
     ...actorsByToken.keys(),
     ...documentsByToken.keys(),
     ...skillReferences.map((reference) => reference.token),
+    ...localSkillTokens,
   ]);
   for (const match of findTeamHubMessageTokenMatches(body, tokens)) {
     const start = match.index ?? 0;
@@ -2613,214 +2660,6 @@ const MentionOption = memo(function MentionOption({
     </button>
   );
 });
-
-function SkillMenu({
-  activeIndex,
-  agent,
-  items,
-  listId,
-  onSelect,
-  onSelectionChange,
-  tokenMap,
-}: {
-  activeIndex: number;
-  agent: TeamHubActorRef;
-  items: MessageSkillOption[];
-  listId: string;
-  onSelect: (skill: MessageSkillOption) => void;
-  onSelectionChange: (index: number) => void;
-  tokenMap: ReadonlyMap<string, string>;
-}) {
-  const t = useT();
-  const listRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    listRef.current
-      ?.querySelector<HTMLElement>('[aria-selected="true"]')
-      ?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex]);
-  const selectedSkill = items[activeIndex];
-  return (
-    <div className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(24rem,calc(100dvh-7rem))] w-[min(42rem,calc(100vw-1.5rem))] flex-col overflow-hidden bg-popover shadow-md [border-radius:var(--app-panel-radius)]">
-      <div className="flex min-h-11 shrink-0 items-center gap-2 px-3">
-        <ActorAvatar
-          actorId={agent.id}
-          kind="agent"
-          name={agent.display_name}
-          size="xs"
-        />
-        <span className="min-w-0 truncate text-xs font-medium text-app-muted">
-          <RichMessage
-            message={composerMessages.skillsForAgent}
-            tags={{
-              agent: (name) => <span className="text-app-ink">{name}</span>,
-            }}
-            values={{ name: agent.display_name }}
-          />
-        </span>
-      </div>
-      <div className="grid min-h-0 flex-1 sm:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
-        <div
-          aria-label={t(composerMessages.skillsFor, {
-            name: agent.display_name,
-          })}
-          className="workspace-scrollbar min-h-14 overflow-y-auto p-1.5 sm:border-r sm:border-app-border"
-          id={listId}
-          ref={listRef}
-          role="listbox"
-        >
-          {items.length ? (
-            items.map((skill, index) => (
-              <button
-                aria-selected={index === activeIndex}
-                className={`flex min-h-12 w-full items-center gap-2 rounded-md px-2 text-left ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
-                id={`${listId}-${index}`}
-                key={`${skill.agent.id}-${skill.skillId}-${skill.manifestVersion}`}
-                onClick={() => onSelect(skill)}
-                onMouseDown={(event) => event.preventDefault()}
-                onMouseEnter={() => onSelectionChange(index)}
-                role="option"
-                tabIndex={-1}
-                type="button"
-              >
-                <span className="grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted">
-                  <Icon icon={MagicWand01Icon} size={16} />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium">
-                    {lookupSkillToken(tokenMap, skill)}
-                  </span>
-                  <span className="block truncate text-[12px] text-app-subtle">
-                    {skill.name}
-                  </span>
-                  <span className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-app-subtle sm:hidden">
-                    {skill.description || t(composerMessages.noDescription)}
-                  </span>
-                </span>
-              </button>
-            ))
-          ) : (
-            <p className="px-3 py-5 text-center text-xs text-app-muted">
-              {t(composerMessages.noMatchingSkills, {
-                name: agent.display_name,
-              })}
-            </p>
-          )}
-        </div>
-        <div
-          aria-label={t(composerMessages.selectedSkillDescription)}
-          className="workspace-scrollbar hidden min-h-0 overflow-y-auto bg-app-surface-soft p-4 sm:block"
-          role="region"
-        >
-          {selectedSkill ? (
-            <>
-              <p className="text-sm font-semibold text-app-ink">
-                {lookupSkillToken(tokenMap, selectedSkill)}
-              </p>
-              <p className="mt-2 whitespace-pre-wrap text-sm leading-5 text-app-body">
-                {selectedSkill.description || t(composerMessages.noDescription)}
-              </p>
-              <p className="mt-3 text-[12px] font-medium text-app-subtle">
-                {t(composerMessages.skill)}
-              </p>
-            </>
-          ) : (
-            <p className="text-sm text-app-muted">
-              {t(composerMessages.selectSkill)}
-            </p>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** Layered floating menu for room-level `/` slash commands (separate from `@Agent /skill`). */
-function SlashCommandMenu({
-  activeIndex,
-  items,
-  listId,
-  onSelect,
-  onSelectionChange,
-  sectionLabel,
-}: {
-  activeIndex: number;
-  items: readonly ComposerSlashCommand[];
-  listId: string;
-  onSelect: (command: ComposerSlashCommand) => void;
-  onSelectionChange: (index: number) => void;
-  sectionLabel?: string;
-}) {
-  const t = useT();
-  const listRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    listRef.current
-      ?.querySelector<HTMLElement>('[aria-selected="true"]')
-      ?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex]);
-  const heading = sectionLabel ?? t(composerMessages.roomActions);
-  const selected = items[activeIndex];
-  return (
-    <div
-      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
-      data-composer-slash-menu="true"
-    >
-      <div className="border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
-        {heading}
-      </div>
-      <div
-        aria-label={heading}
-        className="workspace-scrollbar max-h-60 overflow-y-auto p-1.5"
-        id={listId}
-        ref={listRef}
-        role="listbox"
-      >
-        {items.map((command, index) => (
-          <button
-            aria-selected={index === activeIndex}
-            className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
-            id={`${listId}-${index}`}
-            key={command.id}
-            onClick={() => onSelect(command)}
-            onMouseDown={(event) => event.preventDefault()}
-            onMouseEnter={() => onSelectionChange(index)}
-            role="option"
-            tabIndex={-1}
-            type="button"
-          >
-            <span
-              className={`mt-0.5 grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft ${index === activeIndex ? "text-app-ink" : "text-app-muted"}`}
-            >
-              <Icon icon={command.icon ?? MagicWand01Icon} size={15} />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-2">
-                <span className="font-mono text-[13px] font-semibold text-app-ink">
-                  {command.command}
-                </span>
-                <span className="truncate text-xs font-medium text-app-muted">
-                  {command.title}
-                </span>
-                {command.shortcut ? (
-                  <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
-                    {command.shortcut}
-                  </kbd>
-                ) : null}
-              </span>
-              <span className="mt-0.5 block text-[12px] leading-4 text-app-subtle">
-                {command.description}
-              </span>
-            </span>
-          </button>
-        ))}
-      </div>
-      {selected?.hint ? (
-        <div className="border-t border-border/60 bg-app-surface-soft/80 px-3 py-2 text-[12px] leading-4 text-app-muted">
-          {selected.hint}
-        </div>
-      ) : null}
-    </div>
-  );
-}
 
 /** When a Document in the picker last changed, as one sentence. */
 function documentUpdatedLabel(value: string, { language, t }: Translation) {

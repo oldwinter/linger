@@ -60,6 +60,13 @@ describe("useRoomComposerOptions", () => {
             name: "verify",
             skill_id: "skill-verify",
           },
+          {
+            description: "Platform default",
+            is_default: true,
+            manifest_version: "2.0.0",
+            name: "digest",
+            skill_id: "skill-digest",
+          },
         ],
       },
     ] as unknown as TeamHubTenantAgent[];
@@ -71,10 +78,21 @@ describe("useRoomComposerOptions", () => {
     expect(result.current.skillOptions).toEqual([
       {
         agent: members[1]!.actor,
+        description: "Platform default",
+        manifestVersion: "2.0.0",
+        name: "digest",
+        skillId: "skill-digest",
+        source: "builtin",
+        structured: true,
+      },
+      {
+        agent: members[1]!.actor,
         description: "Run checks",
         manifestVersion: "1.0.0",
         name: "verify",
         skillId: "skill-verify",
+        source: "custom",
+        structured: true,
       },
     ]);
   });

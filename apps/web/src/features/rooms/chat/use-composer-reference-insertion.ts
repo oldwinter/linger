@@ -15,6 +15,7 @@ import type { AtPickerItem, ComposerPicker } from "./use-composer-picker";
 
 export interface ComposerReferenceInsertionInput {
   draft: ComposerDraft;
+  onSkillSelected?: (skill: MessageSkillOption) => void;
   picker: ComposerPicker;
   resolveDocumentLink?: MessageComposerProps["resolveDocumentLink"];
   skillOptions: MessageSkillOption[];
@@ -38,14 +39,8 @@ export function useComposerReferenceInsertion({
     textareaRef,
     updateBody,
   },
-  picker: {
-    applyMentionQuery,
-    closePicker,
-    mentionQuery,
-    setMentionSelection,
-    setSkillQuery,
-    skillQuery,
-  },
+  onSkillSelected,
+  picker: { closePicker, mentionQuery, setMentionSelection, skillQuery },
   resolveDocumentLink,
   skillOptions,
 }: ComposerReferenceInsertionInput) {
@@ -148,28 +143,43 @@ export function useComposerReferenceInsertion({
       },
     ];
     updateBody(next.body);
-    applyMentionQuery(null);
-    setSkillQuery(null);
+    closePicker();
   }
 
   function insertSkill(skill: MessageSkillOption) {
     if (!skillQuery) return;
     const token = formatSkillToken(skill, skillOptions);
-    const next = replaceComposerToken(body, skillQuery, token);
+    const needsAgentPrefix = !skillQuery.scopedToAgent;
+    const insertedText = needsAgentPrefix
+      ? `${formatMentionToken(skill.agent)} ${token}`
+      : token;
+    const next = replaceComposerToken(body, skillQuery, insertedText);
     pendingCaretRef.current = next.cursor;
-    selectedSkillsRef.current = [
-      ...selectedSkillsRef.current.filter(
-        (item) => !(item.target === skill.agent.id && item.token === token),
-      ),
-      {
-        manifestVersion: skill.manifestVersion,
-        skillId: skill.skillId,
-        target: skill.agent.id,
-        token,
-      },
-    ];
+    if (
+      needsAgentPrefix &&
+      !selectedMentionsRef.current.some((item) => item.id === skill.agent.id)
+    ) {
+      selectedMentionsRef.current = [
+        ...selectedMentionsRef.current,
+        skill.agent,
+      ];
+    }
+    if (skill.structured !== false) {
+      selectedSkillsRef.current = [
+        ...selectedSkillsRef.current.filter(
+          (item) => !(item.target === skill.agent.id && item.token === token),
+        ),
+        {
+          manifestVersion: skill.manifestVersion,
+          skillId: skill.skillId,
+          target: skill.agent.id,
+          token,
+        },
+      ];
+    }
+    onSkillSelected?.(skill);
     updateBody(next.body);
-    setSkillQuery(null);
+    closePicker();
   }
 
   function insertMentionAtCursor(
@@ -192,8 +202,7 @@ export function useComposerReferenceInsertion({
       selectedMentionsRef.current = [...selectedMentionsRef.current, actor];
     }
     updateBody(nextBody);
-    applyMentionQuery(null);
-    setSkillQuery(null);
+    closePicker();
   }
 
   return {

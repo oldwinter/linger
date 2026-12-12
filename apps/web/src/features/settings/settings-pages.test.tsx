@@ -593,6 +593,7 @@ describe("Browser preferences", () => {
     "meeting-resume.v1:account-a",
     "meeting-playback-speed.v1:account-a",
     "wiki-recent-pages.v1:account-a.tenant-a",
+    "linger:recent-skills:v1:tenant-a",
   ];
 
   it("lists every registered preference and disables Clear when nothing is stored", async () => {
@@ -621,6 +622,7 @@ describe("Browser preferences", () => {
       "Meeting listening positions",
       "Meeting playback speed",
       "Recently opened Wiki pages",
+      "Recently used Skills",
     ]);
     expect(
       within(section).getByRole("button", { name: "Clear" }),
