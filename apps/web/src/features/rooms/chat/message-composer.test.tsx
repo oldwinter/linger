@@ -2157,7 +2157,7 @@ describe("MessageComposer", () => {
     expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
   });
 
-  it("keeps slash Skills closed without an Agent context", () => {
+  it("opens slash Skills directly without a prior Agent mention and auto-inserts the target Agent", () => {
     const onSend = vi.fn();
     const reviewer = {
       display_name: "Reviewer",
@@ -2172,9 +2172,11 @@ describe("MessageComposer", () => {
         skillOptions={[
           {
             agent: reviewer,
+            description: "Review changes in the workspace.",
             manifestVersion: "1.0.0",
             name: "Review Changes",
             skillId: "skill-review",
+            source: "custom",
           },
         ]}
       />,
@@ -2185,13 +2187,262 @@ describe("MessageComposer", () => {
       target: { selectionStart: 4, value: "/rev" },
     });
 
-    expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("listbox", { name: "Skills and commands" }),
+    ).toBeVisible();
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(editor).toHaveValue("@Reviewer /review-changes ");
+
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith({
-      body: "/rev",
+      body: "@Reviewer /review-changes",
+      files: [],
+      mentions: [reviewer],
+      skillReferences: [
+        {
+          manifestVersion: "1.0.0",
+          skillId: "skill-review",
+          target: "actor-reviewer",
+          token: "/review-changes",
+        },
+      ],
+    });
+  });
+
+  it("opens Skills directly on / in a Direct Room without requiring or inserting @Agent", () => {
+    const onSend = vi.fn();
+    const onManageSkills = vi.fn();
+    const onSelectBtw = vi.fn();
+    const onSelectJury = vi.fn();
+    const onSkillSelected = vi.fn();
+    const reviewer = {
+      display_name: "Reviewer",
+      id: "actor-reviewer",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    render(
+      <MessageComposer
+        commandHints
+        directAgent={reviewer}
+        mentionOptions={[reviewer]}
+        onManageSkills={onManageSkills}
+        onSend={onSend}
+        onSkillSelected={onSkillSelected}
+        skillOptions={[
+          {
+            agent: reviewer,
+            description: "Review diffs in the repository.",
+            manifestVersion: "1.0.0",
+            name: "Review Changes",
+            skillId: "skill-review",
+            source: "custom",
+            structured: true,
+          },
+          {
+            agent: reviewer,
+            description: "Sketch types and architecture before coding.",
+            localOrigin: "antigravity",
+            localRuntime: "antigravity",
+            manifestVersion: "",
+            name: "architect",
+            skillId: "local:antigravity:architect",
+            source: "local",
+            structured: false,
+          },
+          {
+            agent: reviewer,
+            description: "Summarize recent notes and links.",
+            manifestVersion: "2.0.0",
+            name: "Digest",
+            skillId: "skill-digest",
+            source: "builtin",
+            structured: true,
+          },
+        ]}
+        slashCommands={[
+          {
+            id: "btw",
+            command: "/btw",
+            title: "Side Cabin",
+            description: "Ask privately without notifying this Room",
+            shortcut: "⌘⌥B",
+            onSelect: onSelectBtw,
+          },
+          {
+            id: "jury",
+            command: "/jury",
+            title: "Local Jury",
+            description: "Run a multi-model verdict",
+            onSelect: onSelectJury,
+          },
+          {
+            id: "skills",
+            command: "/skills",
+            title: "Manage Skills",
+            description:
+              "Browse, upload, edit, bind, or scan local Computer Skills",
+            onSelect: onManageSkills,
+          },
+        ]}
+      />,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+
+    // Quiet empty-state `/` & `@` hints are preserved and clicking `/` opens the unified palette.
+    expect(screen.getByTestId("composer-slash-hint")).toBeVisible();
+    expect(screen.getByTestId("composer-mention-hint")).toBeVisible();
+    fireEvent.click(screen.getByTestId("composer-slash-hint"));
+
+    expect(
+      screen.getByRole("listbox", { name: "Skills for Reviewer" }),
+    ).toBeVisible();
+    // Both Skills (Custom, Local, Built-in) and Room actions (/btw with shortcut, /jury, /skills) are visible.
+    expect(
+      screen.getByRole("option", { name: /review-changes/i }),
+    ).toBeVisible();
+    expect(screen.getByRole("option", { name: /architect/i })).toBeVisible();
+    expect(screen.getByRole("option", { name: /digest/i })).toBeVisible();
+    const btwOption = screen.getByRole("option", { name: /\/btw/i });
+    expect(btwOption).toHaveTextContent("Side Cabin");
+    expect(btwOption).toHaveTextContent("⌘⌥B");
+    expect(screen.getByRole("option", { name: /\/jury/i })).toBeVisible();
+    expect(screen.getByRole("option", { name: /\/skills/i })).toBeVisible();
+
+    // Filter to Built-in skills, then to Local skills, and select the Antigravity local skill
+    // (emits plain /architect without invalid DB skillReference).
+    fireEvent.click(screen.getByRole("button", { name: "Built-in" }));
+    expect(screen.getByRole("option", { name: /digest/i })).toBeVisible();
+    expect(
+      screen.queryByRole("option", { name: /review-changes/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Local" }));
+    expect(
+      screen.queryByRole("option", { name: /review-changes/i }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: /architect/i }));
+    expect(editor).toHaveValue("/architect ");
+    expect(onSkillSelected).toHaveBeenCalledWith(
+      expect.objectContaining({ skillId: "local:antigravity:architect" }),
+    );
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "/architect",
       files: [],
       mentions: [],
     });
+
+    // Now pick a structured TeamHub skill in Direct Room: inserts /review-changes without @Reviewer and emits structured skillReferences!
+    fireEvent.change(editor, {
+      target: { selectionStart: 4, value: "/rev" },
+    });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(editor).toHaveValue("/review-changes ");
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "/review-changes",
+      files: [],
+      mentions: [],
+      skillReferences: [
+        {
+          manifestVersion: "1.0.0",
+          skillId: "skill-review",
+          target: "actor-reviewer",
+          token: "/review-changes",
+        },
+      ],
+    });
+
+    // Footer Manage Skills shortcut works directly from `/`.
+    fireEvent.change(editor, {
+      target: { selectionStart: 1, value: "/" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Manage Skills" }));
+    expect(onManageSkills).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces recent skills, navigates mixed skills and commands with keyboard, and shows empty category notice", () => {
+    const onSelectBtw = vi.fn();
+    const reviewer = {
+      display_name: "Reviewer",
+      id: "actor-reviewer",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    render(
+      <MessageComposer
+        mentionOptions={[reviewer]}
+        onSend={vi.fn()}
+        recentSkillKeys={["skill-digest\u00001.0.0"]}
+        skillOptions={[
+          {
+            agent: reviewer,
+            description: "Review diffs in the repository.",
+            manifestVersion: "1.0.0",
+            name: "Review Changes",
+            skillId: "skill-review",
+            source: "custom",
+          },
+          {
+            agent: reviewer,
+            description: "Summarize the latest threads.",
+            manifestVersion: "1.0.0",
+            name: "Digest",
+            skillId: "skill-digest",
+            source: "builtin",
+          },
+        ]}
+        slashCommands={[
+          {
+            id: "btw",
+            command: "/btw",
+            title: "Side Cabin",
+            description: "Ask privately without notifying this Room",
+            hint: "Press ⌘⌥B anytime",
+            shortcut: "⌘⌥B",
+            onSelect: onSelectBtw,
+          },
+        ]}
+      />,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+
+    fireEvent.change(editor, { target: { selectionStart: 1, value: "/" } });
+    const options = screen.getAllByRole("option");
+    // Recent skill comes first (deduplicated from All Skills), then remaining skill, then /btw.
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveTextContent("/digest");
+    expect(options[1]).toHaveTextContent("/review-changes");
+    expect(options[2]).toHaveTextContent("/btw");
+
+    // Inspector shows auto-mention hint for unscoped skill.
+    const inspector = screen.getByRole("region", {
+      name: "Selected Skill description",
+    });
+    expect(inspector).toHaveTextContent("Inserts @Reviewer automatically");
+
+    // ArrowDown twice moves selection to /btw and shows command details in inspector.
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    fireEvent.keyDown(editor, { key: "ArrowDown" });
+    expect(options[2]).toHaveAttribute("aria-selected", "true");
+    expect(inspector).toHaveTextContent("Side Cabin");
+    expect(inspector).toHaveTextContent("⌘⌥B");
+    expect(inspector).toHaveTextContent("Press ⌘⌥B anytime");
+
+    // Tab selects the highlighted /btw command.
+    fireEvent.keyDown(editor, { key: "Tab" });
+    expect(onSelectBtw).toHaveBeenCalledWith("");
+    expect(editor).toHaveValue("");
+
+    // Searching while filtered to a category with no match shows the empty category notice.
+    fireEvent.change(editor, {
+      target: { selectionStart: 10, value: "/review-ch" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Built-in" }));
+    expect(
+      screen.getByText("No matching skills in this category"),
+    ).toBeVisible();
   });
 
   it("scopes later slash queries and removes a Skill when its Agent mention is deleted", () => {
@@ -2241,6 +2492,8 @@ describe("MessageComposer", () => {
         value: "/review-changes",
       },
     });
+    // Dismiss the slash picker and send the orphaned `/review-changes` as plain text.
+    fireEvent.keyDown(editor, { key: "Escape" });
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(onSend).toHaveBeenLastCalledWith({
       body: "/review-changes",

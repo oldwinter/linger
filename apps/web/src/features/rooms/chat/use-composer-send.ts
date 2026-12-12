@@ -65,7 +65,7 @@ export function useComposerSend({
   onDidSend,
   onSend,
   onStageAttachment,
-  picker: { applyMentionQuery, setSkillQuery },
+  picker: { closePicker },
   resolveDocumentLink,
   voice: { voiceMaterials, voiceMode },
   voiceModeTarget,
@@ -171,8 +171,7 @@ export function useComposerSend({
       setMessageError(null);
       updateSelectedFiles(() => []);
       attachmentIntentKeyRef.current = undefined;
-      applyMentionQuery(null);
-      setSkillQuery(null);
+      closePicker();
       selectedMentionsRef.current = [];
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];

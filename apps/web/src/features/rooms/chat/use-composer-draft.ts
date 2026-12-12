@@ -27,6 +27,7 @@ export const TEAMHUB_MESSAGE_MAX_LENGTH = 50_000;
 export interface ComposerDraftInput {
   agentOptionsReady?: boolean;
   catalogDocumentOptions: MessageDocumentOption[];
+  directAgent?: TeamHubActorRef;
   documentOptionsReady?: boolean;
   initialDocumentContexts: RoomComposerDocumentContext[];
   initialDocumentReferences: RoomComposerDocumentReference[];
@@ -48,6 +49,7 @@ export interface ComposerDraftInput {
 export function useComposerDraft({
   agentOptionsReady,
   catalogDocumentOptions,
+  directAgent,
   documentOptionsReady,
   initialDocumentContexts,
   initialDocumentReferences,
@@ -98,6 +100,7 @@ export function useComposerDraft({
       initialValue,
       initialSkillReferences,
       selectedMentionsRef.current,
+      directAgent,
     ),
   );
   const highlightContentRef = useRef<HTMLDivElement>(null);
@@ -162,6 +165,7 @@ export function useComposerDraft({
     return resolveAvailableComposerReferences({
       body: nextBody,
       agentOptionsReady,
+      directAgent,
       documentOptions: nextDocumentOptions,
       documentOptionsReady,
       documentReferences: selectedDocumentsRef.current,
@@ -250,6 +254,7 @@ function useLazyRef<T>(initialize: () => T) {
 function resolveAvailableComposerReferences({
   agentOptionsReady,
   body,
+  directAgent,
   documentOptions,
   documentOptionsReady,
   documentReferences,
@@ -260,6 +265,7 @@ function resolveAvailableComposerReferences({
 }: {
   agentOptionsReady?: boolean;
   body: string;
+  directAgent?: TeamHubActorRef;
   documentOptions: MessageDocumentOption[];
   documentOptionsReady?: boolean;
   documentReferences: RoomComposerDocumentReference[];
@@ -295,10 +301,12 @@ function resolveAvailableComposerReferences({
     body,
     skillReferences,
     availableMentions,
+    directAgent,
   );
   const availableSkills = activeSkills.filter((reference) => {
     const current = skillOptions.some(
       (option) =>
+        option.structured !== false &&
         option.agent.id === reference.target &&
         option.manifestVersion === reference.manifestVersion &&
         option.skillId === reference.skillId,

@@ -6,17 +6,28 @@ import {
 import {
   type ComponentProps,
   type PropsWithChildren,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { useNavigate } from "react-router";
 
 import { Search01Icon } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+import {
+  readRecentSkillKeys,
+  recordRecentSkillKey,
+} from "@/features/skills/skill-recent-storage";
+import {
+  skillManifestsQueryOptions,
+  useRoomLocalSkillOptions,
+} from "@/features/skills/skills-queries";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -42,7 +53,12 @@ import {
   type MessageComposerHandle,
   type MessageComposition,
 } from "./message-composer";
+import {
+  skillOptionRecentKey,
+  type MessageSkillOption,
+} from "./message-composer-references";
 import { shouldWarnNoAgentMentionInThread } from "./room-chat-composer-section";
+import { useRoomComposerOptions } from "./use-room-chat-conversation-state";
 import {
   createDirectRoomMessagePresenter,
   withDirectRoomWireBody,
@@ -102,6 +118,7 @@ import { roomMessageSender } from "./room-message-sender";
 const emptyAgentStatuses = new Map();
 const emptyActors: TeamHubActorRef[] = [];
 const emptyMessages: TeamHubMessage[] = [];
+const emptyDocuments: never[] = [];
 const ignoreProfile = () => undefined;
 
 interface ThreadPanelProps {
@@ -135,12 +152,37 @@ function ThreadPanelContent({
   tenantId,
 }: ThreadPanelProps) {
   const t = useT();
+  const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const composition = roomMessageSender(client);
   const parentRoomId = rootMessage.room_id;
   const parentRoom = useQuery(roomQueryOptions(client, tenantId, parentRoomId));
   const directPeer = parentRoom.data?.direct_peer;
+  const directAgentPeer =
+    parentRoom.data?.kind === "direct" && directPeer?.kind === "agent"
+      ? directPeer
+      : undefined;
   const participating = parentRoom.data?.participation !== "left";
+  const [recentSkillsState, setRecentSkillsState] = useState<{
+    readonly keys: string[];
+    readonly tenantId: string;
+  }>(() => ({ keys: readRecentSkillKeys(tenantId), tenantId }));
+  const recentSkillKeys =
+    recentSkillsState.tenantId === tenantId
+      ? recentSkillsState.keys
+      : readRecentSkillKeys(tenantId);
+  const handleSkillSelected = useCallback(
+    (skill: MessageSkillOption) => {
+      setRecentSkillsState({
+        keys: recordRecentSkillKey(tenantId, skillOptionRecentKey(skill)),
+        tenantId,
+      });
+    },
+    [tenantId],
+  );
+  const openManageSkills = useCallback(() => {
+    void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
+  }, [navigate, tenantId]);
   const { retryOpenThread, threadOpenError, threadRoomId } = useThreadRoom(
     rootMessage,
     participating,
@@ -169,6 +211,40 @@ function ThreadPanelContent({
     tenantId,
     parentRoomId,
     mentionOptions,
+  );
+  const skillManifests = useQuery({
+    ...skillManifestsQueryOptions(client, tenantId),
+    enabled: participating,
+    retry: false,
+  });
+  const localComputers = useQuery({
+    ...localComputersQueryOptions(client, tenantId),
+    enabled:
+      participating &&
+      rowContext.members.some((member) => member.actor.kind === "agent"),
+    retry: false,
+  });
+  const { skillOptions: boundSkillOptions } = useRoomComposerOptions(
+    emptyDocuments,
+    rowContext.agents,
+    rowContext.members,
+    skillManifests.data ?? [],
+    tenantId,
+  );
+  const localSkillOptions = useRoomLocalSkillOptions({
+    agents: rowContext.agents,
+    client,
+    computers: localComputers.data?.items ?? [],
+    enabled: participating && !parentRoom.data?.archived_at,
+    members: rowContext.members,
+    tenantId,
+  });
+  const threadSkillOptions = useMemo(
+    () =>
+      localSkillOptions.length > 0
+        ? [...boundSkillOptions, ...localSkillOptions]
+        : boundSkillOptions,
+    [boundSkillOptions, localSkillOptions],
   );
   const navigation = useRoomChatNavigation(client, tenantId, parentRoomId);
   const { filePreviewError, previewMessageFile } = useMessageFilePreview(
@@ -580,6 +656,7 @@ function ThreadPanelContent({
               : undefined
           }
           attachmentEnabled={Boolean(threadRoomId)}
+          directAgent={directAgentPeer}
           disabled={!threadRoomId}
           // Threads skip even Another Me and the root author unless they are
           // mentioned, so a collaboration Thread keeps the warning.
@@ -589,6 +666,7 @@ function ThreadPanelContent({
           })}
           historyScope={draftScope}
           initialMentions={initialDraft.mentions}
+          initialSkillReferences={initialDraft.skillReferences}
           initialValue={initialDraft.body}
           mentionOptions={mentionOptions}
           onCancelAttachment={conversation.delivery.cancelAttachment}
@@ -600,7 +678,9 @@ function ThreadPanelContent({
               voiceMaterials: stored.voiceMaterials,
             });
           }}
+          onManageSkills={openManageSkills}
           onSend={sendReply}
+          onSkillSelected={handleSkillSelected}
           onStageAttachment={conversation.delivery.stageAttachment}
           placeholder={
             threadRoomId
@@ -609,7 +689,9 @@ function ThreadPanelContent({
                 ? t(chatMessages.threadCouldNotBeOpened)
                 : t(chatMessages.openingThread)
           }
+          recentSkillKeys={recentSkillKeys}
           ref={composerRef}
+          skillOptions={threadSkillOptions}
         />
       </ThreadReplyDock>
     </aside>
@@ -858,6 +940,8 @@ function useThreadRowContext(
       actorKinds: Object.fromEntries(
         (actors ?? []).map((actor) => [actor.id, actor.kind]),
       ),
+      agents: agents ?? [],
+      members: members ?? [],
       memberIds: new Set((members ?? []).map((member) => member.actor.id)),
       mentionableIds: new Set(mentionOptions.map((actor) => actor.id)),
       ownerIds: new Set(

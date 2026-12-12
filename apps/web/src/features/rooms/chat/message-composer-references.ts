@@ -23,17 +23,55 @@ export function parseInternalDocumentLink(value: string, origin: string) {
   return parseInternalRoomDocumentLink(value, origin);
 }
 
+export type MessageSkillSource = "builtin" | "custom" | "local";
+export type SkillSourceFilter = "all" | MessageSkillSource;
+
+export type SlashPickerItem =
+  | {
+      kind: "skill";
+      section: "recent" | "skills";
+      skill: MessageSkillOption;
+    }
+  | {
+      kind: "command";
+      command: ComposerSlashCommand;
+    };
+
 export interface MessageSkillOption {
   agent: TeamHubActorRef;
   description?: string;
+  /** Local native harness runtime (e.g. "codex", "claude", "pi", "antigravity"). */
+  localRuntime?: string;
+  /** Local native origin (e.g. "user", "antigravity", plugin name). */
+  localOrigin?: string;
   manifestVersion: string;
   name: string;
   skillId: string;
+  source?: MessageSkillSource;
+  /** True (default) for TeamHub-bound skills that emit structured skill segments; false for local inherited skills. */
+  structured?: boolean;
 }
 
 export type MessageSkillQuery = MessageMentionQuery & {
-  agent: TeamHubActorRef;
+  /** Explicit mentioned Agent before `/`, implicit Direct Room peer, or null when browsing all Room Agents. */
+  agent: TeamHubActorRef | null;
+  /** True when the `/` token starts at the beginning of the draft (can pair with Room actions). */
+  atLineStart?: boolean;
+  /** True when an Agent was explicitly mentioned before `/`. */
+  explicitAgent?: boolean;
+  /** True when the skill target Agent is already in context (explicit mention or Direct Room peer). */
+  scopedToAgent?: boolean;
 };
+
+export function skillOptionIdentityKey(skill: MessageSkillOption): string {
+  return `${skill.agent.id}\u0000${skill.skillId}\u0000${skill.manifestVersion}`;
+}
+
+export function skillOptionRecentKey(skill: MessageSkillOption): string {
+  return skill.structured === false
+    ? skill.skillId
+    : `${skill.skillId}\u0000${skill.manifestVersion}`;
+}
 
 /** Room-level slash action displayed in its own layered section under `/`. */
 export interface ComposerSlashCommand {
@@ -118,8 +156,15 @@ export interface DocumentSearchEntry {
 }
 
 export interface SkillSearchEntry {
+  agentName: string;
+  bareToken: string;
+  description: string;
+  name: string;
+  origin: string;
+  runtime: string;
   searchText: string;
   skill: MessageSkillOption;
+  skillId: string;
 }
 
 export function buildDocumentTokenMap(
@@ -188,11 +233,27 @@ export function buildSkillSearchIndex(
   tokenMap: ReadonlyMap<string, string> = buildSkillTokenMap(options),
 ): SkillSearchEntry[] {
   if (options.length === 0) return [];
-  return options.map((skill) => ({
-    searchText:
-      `${skill.name} ${skill.skillId} ${lookupSkillToken(tokenMap, skill)}`.toLocaleLowerCase(),
-    skill,
-  }));
+  return options.map((skill) => {
+    const token = lookupSkillToken(tokenMap, skill).toLocaleLowerCase();
+    const bareToken = token.replace(/^\/+/, "");
+    const name = skill.name.toLocaleLowerCase();
+    const skillId = skill.skillId.toLocaleLowerCase();
+    const description = (skill.description ?? "").toLocaleLowerCase();
+    const agentName = skill.agent.display_name.toLocaleLowerCase();
+    const runtime = (skill.localRuntime ?? "").toLocaleLowerCase();
+    const origin = (skill.localOrigin ?? "").toLocaleLowerCase();
+    return {
+      agentName,
+      bareToken,
+      description,
+      name,
+      origin,
+      runtime,
+      searchText: `${name} ${skillId} ${token}`,
+      skill,
+      skillId,
+    };
+  });
 }
 
 export function formatDocumentToken(
@@ -232,6 +293,10 @@ export function findMessageSkillQuery(
   body: string,
   cursor: number,
   mentions: TeamHubActorRef[],
+  options?: {
+    allowUnscoped?: boolean;
+    directAgent?: TeamHubActorRef;
+  },
 ): MessageSkillQuery | null {
   const boundedCursor = Math.max(0, Math.min(cursor, body.length));
   const beforeCursor = body.slice(0, boundedCursor);
@@ -241,14 +306,43 @@ export function findMessageSkillQuery(
   if (!match || !startsMentionToken(beforeCursor, match.index!)) return null;
   const query = match[1] ?? "";
   const start = match.index!;
-  const agent = findNearestMentionedAgent(body.slice(0, start), mentions);
-  if (!agent) return null;
-  return {
-    agent,
-    end: boundedCursor,
-    query,
-    start,
-  };
+  const prefix = body.slice(0, start);
+  const atLineStart = /^\s*$/.test(prefix);
+  const mentionedAgent = findNearestMentionedAgent(prefix, mentions);
+  if (mentionedAgent) {
+    return {
+      agent: mentionedAgent,
+      atLineStart: false,
+      end: boundedCursor,
+      explicitAgent: true,
+      query,
+      scopedToAgent: true,
+      start,
+    };
+  }
+  if (options?.directAgent) {
+    return {
+      agent: options.directAgent,
+      atLineStart,
+      end: boundedCursor,
+      explicitAgent: false,
+      query,
+      scopedToAgent: true,
+      start,
+    };
+  }
+  if (options?.allowUnscoped) {
+    return {
+      agent: null,
+      atLineStart,
+      end: boundedCursor,
+      explicitAgent: false,
+      query,
+      scopedToAgent: false,
+      start,
+    };
+  }
+  return null;
 }
 
 export function findDocumentCandidates(
@@ -280,32 +374,60 @@ export function findSkillCandidates(
   query: MessageSkillQuery | null,
   options: readonly MessageSkillOption[],
   searchIndex?: readonly SkillSearchEntry[],
+  sourceFilter: SkillSourceFilter = "all",
 ) {
   if (!query || options.length === 0) return [];
   const normalized = query.query.toLocaleLowerCase();
-  if (searchIndex) {
-    const matched: MessageSkillOption[] = [];
-    for (const entry of searchIndex) {
-      if (
-        entry.skill.agent.id === query.agent.id &&
-        (!normalized || entry.searchText.includes(normalized))
-      ) {
-        matched.push(entry.skill);
-      }
+  const matchesScope = (skill: MessageSkillOption) => {
+    if (query.agent && skill.agent.id !== query.agent.id) return false;
+    if (sourceFilter !== "all") {
+      const effectiveSource: MessageSkillSource = skill.source ?? "custom";
+      if (effectiveSource !== sourceFilter) return false;
     }
-    return matched;
+    return true;
+  };
+  if (!normalized) {
+    return options.filter(matchesScope);
   }
-  const agentSkills = options.filter(
-    (skill) => skill.agent.id === query.agent.id,
+
+  const entries = searchIndex ?? buildSkillSearchIndex(options);
+  const scored: Array<{ rank: number; skill: MessageSkillOption }> = [];
+  for (const entry of entries) {
+    if (!matchesScope(entry.skill)) continue;
+
+    let rank = -1;
+    if (
+      entry.bareToken.startsWith(normalized) ||
+      entry.name.startsWith(normalized)
+    ) {
+      rank = 0;
+    } else if (
+      entry.bareToken.includes(normalized) ||
+      entry.name.includes(normalized) ||
+      entry.skillId.includes(normalized)
+    ) {
+      rank = 1;
+    } else if (
+      entry.description.includes(normalized) ||
+      entry.agentName.includes(normalized) ||
+      entry.runtime.includes(normalized) ||
+      entry.origin.includes(normalized)
+    ) {
+      rank = 2;
+    }
+    if (rank >= 0) {
+      scored.push({ rank, skill: entry.skill });
+    }
+  }
+  scored.sort(
+    (left, right) =>
+      left.rank - right.rank ||
+      left.skill.name.localeCompare(right.skill.name) ||
+      left.skill.agent.display_name.localeCompare(
+        right.skill.agent.display_name,
+      ),
   );
-  if (agentSkills.length === 0) return [];
-  if (!normalized) return agentSkills;
-  const tokenMap = buildSkillTokenMap(agentSkills);
-  return agentSkills.filter((skill) =>
-    `${skill.name} ${skill.skillId} ${lookupSkillToken(tokenMap, skill)}`
-      .toLocaleLowerCase()
-      .includes(normalized),
-  );
+  return scored.map((entry) => entry.skill);
 }
 
 export function replaceComposerToken(
@@ -332,8 +454,14 @@ export function activeSkillReferences(
   body: string,
   references: TeamHubMessageSkillReference[],
   mentions: TeamHubActorRef[],
+  defaultAgent?: TeamHubActorRef,
 ) {
-  if (references.length === 0 || mentions.length === 0) return [];
+  if (
+    references.length === 0 ||
+    (mentions.length === 0 && defaultAgent?.kind !== "agent")
+  ) {
+    return [];
+  }
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
       teamHubMentionTokenAliases(actor).map((token) => [token, actor] as const),
@@ -347,7 +475,8 @@ export function activeSkillReferences(
   );
   const activeReferences: TeamHubMessageSkillReference[] = [];
   const seen = new Set<string>();
-  let activeAgentId: string | null = null;
+  let activeAgentId: string | null =
+    defaultAgent?.kind === "agent" ? defaultAgent.id : null;
   const tokens = new Set([
     ...actorsByToken.keys(),
     ...references.map((reference) => reference.token),

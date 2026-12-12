@@ -1692,6 +1692,53 @@ describe("ThreadPanel", () => {
       else scope.Highlight = previousHighlight;
     }
   });
+
+  it("opens the / Skill picker inside the Thread reply composer and inserts bound Skills", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMessages(runtime);
+    const codexAgent = runtime.seed.tenantAgents.find(
+      (agent) => agent.actor.id === "actor-codex",
+    );
+    if (!codexAgent) throw new Error("Seeded actor-codex is missing.");
+    codexAgent.skill_bindings = [
+      {
+        description: "Review diffs in the workspace.",
+        is_default: false,
+        manifest_version: "1.0.0",
+        name: "Review Changes",
+        skill_id: "skill-review-changes",
+      },
+    ];
+    const root = await fixtureRoot(runtime);
+    render(
+      wrap(
+        runtime,
+        <ThreadPanel
+          accountId="account-jenny"
+          mentionOptions={[codex]}
+          rootMessage={root}
+          tenantId="tenant-northstar"
+        />,
+      ),
+    );
+
+    const composer =
+      await screen.findByLabelText<HTMLTextAreaElement>("Reply in Thread");
+    await waitFor(() => expect(composer).toBeEnabled());
+
+    // Wait for agent directory + skill bindings to load, then type `/rev`.
+    await waitFor(() => {
+      fireEvent.change(composer, {
+        target: { selectionStart: 4, value: "/rev" },
+      });
+      expect(
+        screen.getByRole("option", { name: /\/review-changes/i }),
+      ).toBeVisible();
+    });
+
+    fireEvent.click(screen.getByRole("option", { name: /\/review-changes/i }));
+    expect(composer).toHaveValue("@Codex /review-changes ");
+  });
 });
 
 const codex: TeamHubActorRef = {

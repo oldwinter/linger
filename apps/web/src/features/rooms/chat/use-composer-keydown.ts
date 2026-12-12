@@ -40,20 +40,16 @@ export function useComposerKeyDown({
   picker: {
     activeMentionIndex,
     activePickerLength,
-    applyMentionQuery,
     atPickerItems,
     availableMentionTabs,
-    matchingSkills,
-    matchingSlashCommands,
+    closePicker,
     mentionQuery,
     mentionTab,
     selectablePickerIndices,
     setMentionSelection,
     setMentionTab,
-    setSkillQuery,
-    setSlashCommandQuery,
-    skillQuery,
-    slashCommandQuery,
+    slashPickerItems,
+    slashPickerOpen,
   },
   quoteReply: { dismissQuoteReply, stagedQuoteReply },
   sending: { send },
@@ -65,7 +61,7 @@ export function useComposerKeyDown({
       return;
     }
 
-    const pickerOpen = Boolean(mentionQuery || skillQuery || slashCommandQuery);
+    const pickerOpen = Boolean(mentionQuery || slashPickerOpen);
 
     if (pickerOpen && activePickerLength) {
       if (event.key === "ArrowDown") {
@@ -95,11 +91,13 @@ export function useComposerKeyDown({
         (event.key === "Tab" && !event.shiftKey)
       ) {
         event.preventDefault();
-        if (skillQuery) {
-          insertSkill(matchingSkills[activeMentionIndex]!);
-        } else if (slashCommandQuery) {
-          const selected = matchingSlashCommands[activeMentionIndex];
-          if (selected) onSelectSlashCommand?.(selected);
+        if (slashPickerOpen) {
+          const selected = slashPickerItems[activeMentionIndex];
+          if (selected?.kind === "skill") {
+            insertSkill(selected.skill);
+          } else if (selected?.kind === "command") {
+            onSelectSlashCommand?.(selected.command);
+          }
         } else {
           insertAtPickerItem(atPickerItems[activeMentionIndex]!);
         }
@@ -132,21 +130,17 @@ export function useComposerKeyDown({
       pickerOpen &&
       (event.key === "Home" ||
         event.key === "End" ||
-        (Boolean(skillQuery || slashCommandQuery) &&
+        (slashPickerOpen &&
           (event.key === "ArrowLeft" || event.key === "ArrowRight")))
     ) {
-      applyMentionQuery(null);
-      setSkillQuery(null);
-      setSlashCommandQuery(null);
+      closePicker();
       return;
     }
 
     if (event.key === "Escape" && pickerOpen) {
       event.preventDefault();
       event.stopPropagation();
-      applyMentionQuery(null);
-      setSkillQuery(null);
-      setSlashCommandQuery(null);
+      closePicker();
       return;
     }
 
@@ -168,9 +162,7 @@ export function useComposerKeyDown({
 
     if (
       (event.key === "ArrowUp" || event.key === "ArrowDown") &&
-      !mentionQuery &&
-      !skillQuery &&
-      !slashCommandQuery &&
+      !pickerOpen &&
       !event.altKey &&
       !event.ctrlKey &&
       !event.metaKey &&

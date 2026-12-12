@@ -29,7 +29,9 @@ export function messageBodyBlocks(
       blocks.push({
         body,
         kind: "text",
-        ...(textSegments.some((segment) => segment.type === "reference")
+        ...(textSegments.some(
+          (segment) => segment.type === "reference" || segment.type === "skill",
+        )
           ? { segments: textSegments }
           : {}),
       });

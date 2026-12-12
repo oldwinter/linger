@@ -1,4 +1,8 @@
-import { BubbleChatLockIcon, JudgeIcon } from "@hugeicons/core-free-icons";
+import {
+  BubbleChatLockIcon,
+  JudgeIcon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
@@ -18,6 +22,11 @@ import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
 import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
+import {
+  readRecentSkillKeys,
+  recordRecentSkillKey,
+} from "@/features/skills/skill-recent-storage";
+import { useRoomLocalSkillOptions } from "@/features/skills/skills-queries";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -35,8 +44,10 @@ import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
 import { MessageComposer, type MessageComposition } from "./message-composer";
 import {
   parseSlashCommandSubmission,
+  skillOptionRecentKey,
   type ComposerSlashCommand,
   type MessageDocumentOption,
+  type MessageSkillOption,
 } from "./message-composer-references";
 import { MidFlightSteerBar } from "./mid-flight-steer-bar";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
@@ -130,6 +141,7 @@ export function RoomChatComposerSection({
     client,
     documentsPending,
     members,
+    navigate,
     navigation,
     onDocumentQueryChange,
     onLoadMoreDocuments,
@@ -398,6 +410,45 @@ export function RoomChatComposerSection({
     setJuryDialogState({ open: true, seedTopic: seedTopic ?? "" });
   }, []);
 
+  const openManageSkills = useCallback(() => {
+    void navigate(`/t/${encodeURIComponent(tenantId)}/settings/skills`);
+  }, [navigate, tenantId]);
+
+  const [recentSkillsState, setRecentSkillsState] = useState<{
+    readonly keys: string[];
+    readonly tenantId: string;
+  }>(() => ({ keys: readRecentSkillKeys(tenantId), tenantId }));
+  const recentSkillKeys =
+    recentSkillsState.tenantId === tenantId
+      ? recentSkillsState.keys
+      : readRecentSkillKeys(tenantId);
+  const handleSkillSelected = useCallback(
+    (skill: MessageSkillOption) => {
+      setRecentSkillsState({
+        keys: recordRecentSkillKey(tenantId, skillOptionRecentKey(skill)),
+        tenantId,
+      });
+    },
+    [tenantId],
+  );
+
+  const localSkillOptions = useRoomLocalSkillOptions({
+    agents: agentDirectory.data?.items ?? [],
+    client,
+    computers: localComputers.data?.items ?? [],
+    enabled: room.participation !== "left" && !room.archived_at,
+    members: members.items,
+    tenantId,
+  });
+
+  const combinedSkillOptions = useMemo(
+    () =>
+      localSkillOptions.length > 0
+        ? [...skillOptions, ...localSkillOptions]
+        : skillOptions,
+    [localSkillOptions, skillOptions],
+  );
+
   const btwShortcut = btwCabinShortcutLabel();
   const slashCommands = useMemo<readonly ComposerSlashCommand[]>(
     () => [
@@ -441,8 +492,25 @@ export function RoomChatComposerSection({
         keywords: ["jury", "debate", "vote", "verdict", "arena"],
         onSelect: (remainder) => openJuryDialog(remainder),
       },
+      {
+        id: "skills",
+        command: t(composerMessages.slashSkillsCommand),
+        title: t(composerMessages.slashSkillsTitle),
+        description: t(composerMessages.slashSkillsDescription),
+        hint: t(composerMessages.slashSkillsHint),
+        icon: SparklesIcon,
+        keywords: ["skills", "skill", "manage", "upload", "library", "install"],
+        onSelect: () => openManageSkills(),
+      },
     ],
-    [activeSteerableAgentId, btwShortcut, openBtwCabin, openJuryDialog, t],
+    [
+      activeSteerableAgentId,
+      btwShortcut,
+      openBtwCabin,
+      openJuryDialog,
+      openManageSkills,
+      t,
+    ],
   );
 
   const commitSend = useCallback(
@@ -740,6 +808,7 @@ export function RoomChatComposerSection({
         attachmentEnabled
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
         autoFocus={focusComposerOnEntry}
+        directAgent={directAgentPeer}
         documentOptions={boundDocumentOptions}
         documentOptionsReady={roomDocuments.isSuccess && !documentsPending}
         hasAgentMembers={hasAgentMembers}
@@ -836,16 +905,19 @@ export function RoomChatComposerSection({
         // Every Room's main composer offers Voice Mode and sends turns as
         // ordinary Messages; only an Agent direct Room has a recipient.
         voiceModeTarget={voiceModeTarget}
+        onManageSkills={openManageSkills}
+        onSkillSelected={handleSkillSelected}
         onStageAttachment={delivery.stageAttachment}
         placeholder={
           room.kind === "direct" && directPeerName
             ? t(composerMessages.messagePeer, { name: directPeerName })
             : t(composerMessages.messageThisRoom)
         }
+        recentSkillKeys={recentSkillKeys}
         ref={interactions.composerRef}
         resolveDocumentLink={(link) => resolveRoomDocumentLink(data, link)}
         selectedContextMessages={interactions.selectedContextMessages}
-        skillOptions={skillOptions}
+        skillOptions={combinedSkillOptions}
       />
       {juryDialogState.open ? (
         <Suspense fallback={null}>

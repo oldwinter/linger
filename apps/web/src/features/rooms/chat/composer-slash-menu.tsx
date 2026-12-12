@@ -1,0 +1,515 @@
+import {
+  LaptopIcon,
+  MagicWand01Icon,
+  Settings01Icon,
+  SparklesIcon,
+} from "@hugeicons/core-free-icons";
+import { useLayoutEffect, useRef } from "react";
+
+import { Icon } from "@/components/ui/icon";
+import { formatLocalSkillRuntimeLabel } from "@/features/skills/skill-frontmatter";
+import { RichMessage, useT } from "@/i18n/use-translation";
+
+import { ActorAvatar } from "../members/actor-avatar";
+import { composerMessages } from "./composer.messages";
+import {
+  lookupSkillToken,
+  skillOptionIdentityKey,
+  type ComposerSlashCommand,
+  type MessageSkillOption,
+  type MessageSkillQuery,
+  type MessageSkillSource,
+  type SkillSourceFilter,
+  type SlashPickerItem,
+} from "./message-composer-references";
+
+function skillSourceBadgeLabel(
+  skill: MessageSkillOption,
+  t: ReturnType<typeof useT>,
+): string {
+  const source: MessageSkillSource = skill.source ?? "custom";
+  if (source === "builtin") return t(composerMessages.skillSourceBuiltin);
+  if (source === "local") {
+    return skill.localRuntime
+      ? t(composerMessages.skillSourceLocalWithRuntime, {
+          runtime: formatLocalSkillRuntimeLabel(skill.localRuntime),
+        })
+      : t(composerMessages.skillSourceLocal);
+  }
+  return t(composerMessages.skillSourceCustom);
+}
+
+function skillFilterLabel(
+  filter: SkillSourceFilter,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (filter) {
+    case "all":
+      return t(composerMessages.skillFilterAll);
+    case "custom":
+      return t(composerMessages.skillFilterCustom);
+    case "builtin":
+      return t(composerMessages.skillFilterBuiltin);
+    case "local":
+      return t(composerMessages.skillFilterLocal);
+  }
+}
+
+function skillRowIcon(source: MessageSkillSource | undefined) {
+  if (source === "local") return LaptopIcon;
+  if (source === "builtin") return MagicWand01Icon;
+  return SparklesIcon;
+}
+
+/**
+ * Unified `/` floating palette supporting:
+ * - Compact Room actions menu when only slash commands match (e.g. `/btw`, `/jury`, `/skills`)
+ * - Two-pane Skills & Room actions command palette with category filters,
+ *   recent skills, local harness badges, command shortcuts, and a right-hand detail inspector.
+ */
+export function ComposerSlashMenu({
+  activeIndex,
+  availableSources,
+  items,
+  listId,
+  onManageSkills,
+  onSelectCommand,
+  onSelectSkill,
+  onSelectionChange,
+  onSourceFilterChange,
+  sectionLabel,
+  skillQuery,
+  sourceFilter,
+  tokenMap,
+}: {
+  activeIndex: number;
+  availableSources: readonly SkillSourceFilter[];
+  items: readonly SlashPickerItem[];
+  listId: string;
+  onManageSkills?: () => void;
+  onSelectCommand: (command: ComposerSlashCommand) => void;
+  onSelectSkill: (skill: MessageSkillOption) => void;
+  onSelectionChange: (index: number) => void;
+  onSourceFilterChange: (filter: SkillSourceFilter) => void;
+  sectionLabel?: string;
+  skillQuery: MessageSkillQuery | null;
+  sourceFilter: SkillSourceFilter;
+  tokenMap: ReadonlyMap<string, string>;
+}) {
+  const t = useT();
+  const listRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex]);
+
+  const onlyCommands =
+    !skillQuery &&
+    items.length > 0 &&
+    items.every((item) => item.kind === "command");
+
+  if (onlyCommands) {
+    const heading = sectionLabel ?? t(composerMessages.roomActions);
+    const selectedCommand =
+      items[activeIndex]?.kind === "command"
+        ? items[activeIndex].command
+        : undefined;
+    return (
+      <div
+        className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex w-[min(28rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+        data-composer-slash-menu="true"
+      >
+        <div className="border-b border-border/60 px-3 py-2 text-xs font-medium text-app-muted">
+          {heading}
+        </div>
+        <div
+          aria-label={heading}
+          className="workspace-scrollbar max-h-60 overflow-y-auto p-1.5"
+          id={listId}
+          ref={listRef}
+          role="listbox"
+        >
+          {items.map((entry, index) => {
+            if (entry.kind !== "command") return null;
+            const { command } = entry;
+            return (
+              <button
+                aria-selected={index === activeIndex}
+                className={`flex min-h-11 w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                id={`${listId}-${index}`}
+                key={command.id}
+                onClick={() => onSelectCommand(command)}
+                onMouseDown={(event) => event.preventDefault()}
+                onMouseEnter={() => onSelectionChange(index)}
+                role="option"
+                tabIndex={-1}
+                type="button"
+              >
+                <span
+                  className={`mt-0.5 grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft ${index === activeIndex ? "text-app-ink" : "text-app-muted"}`}
+                >
+                  <Icon icon={command.icon ?? MagicWand01Icon} size={15} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2">
+                    <span className="font-mono text-[13px] font-semibold text-app-ink">
+                      {command.command}
+                    </span>
+                    <span className="truncate text-xs font-medium text-app-muted">
+                      {command.title}
+                    </span>
+                    {command.shortcut ? (
+                      <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
+                        {command.shortcut}
+                      </kbd>
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 block text-[12px] leading-4 text-app-subtle">
+                    {command.description}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {selectedCommand?.hint ? (
+          <div className="border-t border-border/60 bg-app-surface-soft/80 px-3 py-2 text-[12px] leading-4 text-app-muted">
+            {selectedCommand.hint}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  const scopedAgent = skillQuery?.agent ?? null;
+  const selectedItem = items[activeIndex];
+  const listboxLabel = scopedAgent
+    ? t(composerMessages.skillsFor, { name: scopedAgent.display_name })
+    : t(composerMessages.skillsAndCommandsLabel);
+  const actionsHeading = sectionLabel ?? t(composerMessages.roomActions);
+  const hasMultipleSections =
+    items.some((item) => item.kind === "skill" && item.section === "recent") ||
+    items.some((item) => item.kind === "command");
+
+  let lastSectionKey: string | null = null;
+
+  return (
+    <div
+      className="app-floating-enter absolute bottom-[calc(100%+8px)] left-0 z-30 flex max-h-[min(26rem,calc(100dvh-7rem))] w-[min(44rem,calc(100vw-1.5rem))] flex-col overflow-hidden border border-border/80 bg-popover shadow-md [border-radius:var(--app-panel-radius)]"
+      data-composer-slash-menu="true"
+    >
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-2">
+          {scopedAgent ? (
+            <>
+              <ActorAvatar
+                actorId={scopedAgent.id}
+                kind="agent"
+                name={scopedAgent.display_name}
+                size="xs"
+              />
+              <span className="min-w-0 truncate text-xs font-medium text-app-muted">
+                <RichMessage
+                  message={composerMessages.skillsForAgent}
+                  tags={{
+                    agent: (name) => (
+                      <span className="text-app-ink">{name}</span>
+                    ),
+                  }}
+                  values={{ name: scopedAgent.display_name }}
+                />
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="grid size-5 shrink-0 place-items-center rounded bg-app-surface-soft text-app-ink">
+                <Icon icon={SparklesIcon} size={13} />
+              </span>
+              <span className="min-w-0 truncate text-xs font-medium text-app-ink">
+                {t(composerMessages.skillsAndCommands)}
+              </span>
+            </>
+          )}
+        </div>
+        {availableSources.length > 1 ? (
+          <div
+            aria-label={t(composerMessages.allSkillsHeading)}
+            className="flex items-center gap-1"
+            role="group"
+          >
+            {availableSources.map((filter) => (
+              <button
+                aria-pressed={sourceFilter === filter}
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors duration-150 motion-reduce:transition-none ${
+                  sourceFilter === filter
+                    ? "bg-app-selected text-app-ink"
+                    : "text-app-muted hover:bg-app-hover hover:text-app-ink"
+                }`}
+                key={filter}
+                onClick={() => {
+                  onSourceFilterChange(filter);
+                  onSelectionChange(0);
+                }}
+                onMouseDown={(event) => event.preventDefault()}
+                type="button"
+              >
+                {skillFilterLabel(filter, t)}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="grid min-h-0 flex-1 sm:grid-cols-[minmax(0,17rem)_minmax(0,1fr)]">
+        <div
+          aria-label={listboxLabel}
+          className="workspace-scrollbar min-h-14 overflow-y-auto p-1.5 sm:border-r sm:border-app-border"
+          id={listId}
+          ref={listRef}
+          role="listbox"
+        >
+          {items.length > 0 ? (
+            items.map((entry, index) => {
+              const sectionKey =
+                entry.kind === "command" ? "command" : entry.section;
+              const showSectionHeader =
+                hasMultipleSections && sectionKey !== lastSectionKey;
+              lastSectionKey = sectionKey;
+
+              const sectionTitle =
+                sectionKey === "recent"
+                  ? t(composerMessages.recentSkills)
+                  : sectionKey === "command"
+                    ? actionsHeading
+                    : t(composerMessages.allSkillsHeading);
+
+              if (entry.kind === "command") {
+                const { command } = entry;
+                return (
+                  <div key={`cmd-${command.id}`}>
+                    {showSectionHeader ? (
+                      <div
+                        className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2"}`}
+                        role="presentation"
+                      >
+                        {sectionTitle}
+                      </div>
+                    ) : null}
+                    <button
+                      aria-selected={index === activeIndex}
+                      className={`flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                      id={`${listId}-${index}`}
+                      onClick={() => onSelectCommand(command)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseEnter={() => onSelectionChange(index)}
+                      role="option"
+                      tabIndex={-1}
+                      type="button"
+                    >
+                      <span
+                        className={`grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft ${index === activeIndex ? "text-app-ink" : "text-app-muted"}`}
+                      >
+                        <Icon
+                          icon={command.icon ?? MagicWand01Icon}
+                          size={15}
+                        />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate font-mono text-xs font-semibold text-app-ink">
+                            {command.command}
+                          </span>
+                          {command.shortcut ? (
+                            <kbd className="ml-auto shrink-0 rounded-[5px] border border-app-border/80 bg-app-surface-soft px-1.5 py-0.5 font-mono text-[10px] font-normal leading-none text-app-muted">
+                              {command.shortcut}
+                            </kbd>
+                          ) : null}
+                        </span>
+                        <span className="block truncate text-[12px] text-app-subtle">
+                          {command.title}
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                );
+              }
+
+              const { skill } = entry;
+              const token = lookupSkillToken(tokenMap, skill);
+              const badge = skillSourceBadgeLabel(skill, t);
+              const showAgentChip = !scopedAgent;
+              return (
+                <div key={`${entry.section}-${skillOptionIdentityKey(skill)}`}>
+                  {showSectionHeader ? (
+                    <div
+                      className={`px-2 pb-1 text-[11px] font-medium text-app-muted ${index === 0 ? "pt-0.5" : "pt-2"}`}
+                      role="presentation"
+                    >
+                      {sectionTitle}
+                    </div>
+                  ) : null}
+                  <button
+                    aria-selected={index === activeIndex}
+                    className={`flex min-h-12 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none ${index === activeIndex ? "bg-app-selected" : "hover:bg-app-hover"}`}
+                    id={`${listId}-${index}`}
+                    onClick={() => onSelectSkill(skill)}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => onSelectionChange(index)}
+                    role="option"
+                    tabIndex={-1}
+                    type="button"
+                  >
+                    <span className="grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted">
+                      <Icon icon={skillRowIcon(skill.source)} size={15} />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5">
+                        <span className="truncate font-mono text-xs font-semibold text-app-ink">
+                          {token}
+                        </span>
+                        <span className="shrink-0 rounded-full border border-border/70 bg-app-surface-soft px-1.5 py-0 text-[10px] font-medium text-app-muted">
+                          {badge}
+                        </span>
+                      </span>
+                      <span className="mt-0.5 flex items-center gap-1.5 text-[12px] text-app-subtle">
+                        <span className="truncate">{skill.name}</span>
+                        {showAgentChip ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-app-surface-soft px-1 py-0 text-[10px] text-app-muted">
+                            @{skill.agent.display_name}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="mt-0.5 line-clamp-2 text-[12px] leading-4 text-app-subtle sm:hidden">
+                        {skill.description || t(composerMessages.noDescription)}
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              );
+            })
+          ) : (
+            <p className="px-3 py-5 text-center text-xs text-app-muted">
+              {sourceFilter !== "all"
+                ? t(composerMessages.noMatchingSkillsInCategory)
+                : scopedAgent
+                  ? t(composerMessages.noMatchingSkills, {
+                      name: scopedAgent.display_name,
+                    })
+                  : t(composerMessages.noMatchingResults)}
+            </p>
+          )}
+        </div>
+
+        <div
+          aria-label={t(composerMessages.selectedSkillDescription)}
+          className="workspace-scrollbar hidden min-h-0 flex-col justify-between overflow-y-auto bg-app-surface-soft p-4 sm:flex"
+          role="region"
+        >
+          {selectedItem?.kind === "skill" ? (
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-mono text-sm font-semibold text-app-ink">
+                  {lookupSkillToken(tokenMap, selectedItem.skill)}
+                </p>
+                <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-app-muted">
+                  {skillSourceBadgeLabel(selectedItem.skill, t)}
+                </span>
+                {selectedItem.skill.manifestVersion ? (
+                  <span className="font-mono text-[11px] text-app-subtle">
+                    v{selectedItem.skill.manifestVersion}
+                  </span>
+                ) : null}
+              </div>
+              <div className="mt-2 flex items-center gap-1.5 text-xs text-app-muted">
+                <ActorAvatar
+                  actorId={selectedItem.skill.agent.id}
+                  kind="agent"
+                  name={selectedItem.skill.agent.display_name}
+                  size="xs"
+                />
+                <span className="truncate">
+                  {t(composerMessages.skillTargetAgent, {
+                    name: selectedItem.skill.agent.display_name,
+                  })}
+                </span>
+              </div>
+              <p className="mt-3 whitespace-pre-wrap text-sm leading-5 text-app-body">
+                {selectedItem.skill.description ||
+                  t(composerMessages.noDescription)}
+              </p>
+              <div className="mt-4 flex flex-col gap-1 text-[11px] text-app-subtle">
+                {!skillQuery?.scopedToAgent ? (
+                  <p>
+                    {t(composerMessages.skillAutoMentionHint, {
+                      name: selectedItem.skill.agent.display_name,
+                    })}
+                  </p>
+                ) : null}
+                {selectedItem.skill.source === "local" &&
+                selectedItem.skill.localRuntime ? (
+                  <p>
+                    {t(composerMessages.skillLocalInvokeHint, {
+                      origin: selectedItem.skill.localOrigin ?? "local",
+                      runtime: formatLocalSkillRuntimeLabel(
+                        selectedItem.skill.localRuntime,
+                      ),
+                    })}
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          ) : selectedItem?.kind === "command" ? (
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="font-mono text-sm font-semibold text-app-ink">
+                  {selectedItem.command.command}
+                </p>
+                <span className="rounded-full border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-app-muted">
+                  {actionsHeading}
+                </span>
+                {selectedItem.command.shortcut ? (
+                  <kbd className="ml-auto rounded-[5px] border border-app-border/80 bg-card px-1.5 py-0.5 font-mono text-[11px] font-normal leading-none text-app-muted">
+                    {selectedItem.command.shortcut}
+                  </kbd>
+                ) : null}
+              </div>
+              <p className="mt-1 text-xs font-medium text-app-muted">
+                {selectedItem.command.title}
+              </p>
+              <p className="mt-2.5 whitespace-pre-wrap text-sm leading-5 text-app-body">
+                {selectedItem.command.description}
+              </p>
+              {selectedItem.command.hint ? (
+                <p className="mt-3 text-xs text-app-subtle">
+                  {selectedItem.command.hint}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <p className="text-sm text-app-muted">
+              {t(composerMessages.selectSkill)}
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-app-surface-soft/70 px-3 py-1.5 text-[11px] text-app-muted">
+        <span className="truncate">
+          {t(composerMessages.slashPickerKeyboardHint)}
+        </span>
+        {onManageSkills ? (
+          <button
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-medium text-app-ink transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover"
+            onClick={onManageSkills}
+            onMouseDown={(event) => event.preventDefault()}
+            type="button"
+          >
+            <Icon icon={Settings01Icon} size={12} />
+            <span>{t(composerMessages.manageSkillsAction)}</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
