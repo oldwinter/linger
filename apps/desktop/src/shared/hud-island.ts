@@ -50,6 +50,23 @@ export interface HudLivePulse {
   readonly completedRecently: boolean;
 }
 
+export type HudActiveAgentStatus = "working" | "blocked" | "computer_use";
+
+export interface HudActiveAgentItem {
+  readonly id: string;
+  readonly label: string;
+  readonly status: HudActiveAgentStatus;
+  readonly detail?: string;
+  readonly machine?: string;
+  readonly isRemote?: boolean;
+  readonly progressPercent?: number;
+  readonly roomId?: string;
+}
+
+export type HudQuickPanelMode = "ask" | "dispatch" | "note";
+
+export type HudOpenView = "main" | "action-center" | "running";
+
 export interface HudDecisionFeedback {
   readonly decisionId: string;
   readonly decision: "approve" | "deny";
@@ -67,6 +84,10 @@ export interface HudSnapshot {
   readonly statusTone: string;
   readonly statusLabel: string;
   readonly livePulse?: HudLivePulse;
+  readonly activeAgents?: readonly HudActiveAgentItem[];
+  readonly waitingWorkItemsCount?: number;
+  readonly blockedTerminalsCount?: number;
+  readonly quickPanelShortcut?: string;
   readonly needsYouItems: readonly HudNeedsYouItem[];
   readonly decisionFeedback?: HudDecisionFeedback;
   readonly dropTargets: readonly HudDropTarget[];
@@ -113,6 +134,7 @@ export interface HudLocalePayload {
 export interface HudOpenTarget {
   readonly roomId?: string;
   readonly decisionId?: string;
+  readonly view?: HudOpenView;
 }
 
 export interface LingerHudIslandApi {
@@ -130,6 +152,7 @@ export interface LingerHudIslandApi {
   hide(): void;
   resetPosition(): void;
   openInLinger(target?: HudOpenTarget): void;
+  openQuickPanel(mode?: HudQuickPanelMode): void;
   decide(request: HudDecisionRequest): Promise<HudDecisionResult>;
   handoffFiles(request: HudDropHandoffRequest): Promise<HudDropHandoffResult>;
   resolveFilePaths(files: readonly File[]): readonly string[];
@@ -145,6 +168,7 @@ export const HUD_ISLAND_IPC = {
   hide: "hud-island.hide",
   resetPosition: "hud-island.reset-position",
   openInLinger: "hud-island.open-in-linger",
+  openQuickPanel: "hud-island.open-quick-panel",
   decide: "hud-island.decide",
   handoffFiles: "hud-island.handoff-files",
 } as const;

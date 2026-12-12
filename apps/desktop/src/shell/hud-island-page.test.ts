@@ -71,6 +71,7 @@ function mountHudIsland(options: MountOptions = {}) {
   const hide = vi.fn();
   const resetPosition = vi.fn();
   const openInLinger = vi.fn();
+  const openQuickPanel = vi.fn();
   const decide = vi.fn(
     async (_req: HudDecisionRequest): Promise<HudDecisionResult> =>
       options.decideResult ?? { ok: true },
@@ -110,6 +111,7 @@ function mountHudIsland(options: MountOptions = {}) {
       hide,
       resetPosition,
       openInLinger,
+      openQuickPanel,
       decide,
       handoffFiles,
       resolveFilePaths,
@@ -151,6 +153,7 @@ function mountHudIsland(options: MountOptions = {}) {
     hide,
     resetPosition,
     openInLinger,
+    openQuickPanel,
     decide,
     handoffFiles,
     resolveFilePaths,
@@ -194,6 +197,8 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(rawPage).toContain(
       "--app-ease-spring: cubic-bezier(0.16, 1, 0.3, 1)",
     );
+    expect(rawPage).toContain('font-family: "Geist Variable"');
+    expect(rawPage).toContain("font-src 'self'");
     expect(rawPage).toContain("@media (prefers-reduced-motion: reduce)");
     expect(rawPage).toContain(':root[data-theme="dark"]');
 
@@ -724,5 +729,144 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     const summaryEl = document.getElementById("ny-action-summary")!;
     expect(summaryEl.hidden).toBe(false);
     expect(summaryEl.textContent).toBe("pnpm --filter @linger/desktop test");
+  });
+
+  it("expands the Raycast Activity & Quick Command Hub via toggle or Cmd+K, supports keyboard navigation, and renders cross-machine agents & progress ring", async () => {
+    const hud = mountHudIsland({
+      platform: "darwin",
+      initialSnapshot: defaultSnapshot({
+        state: "live_pulse",
+        theme: "dark",
+        livePulse: {
+          activeCount: 3,
+          primaryAgentLabel: "Builder",
+          actionLabel: "Running",
+          progressCurrent: 2,
+          progressTotal: 4,
+          extraCount: 2,
+          completedRecently: false,
+        },
+        activeAgents: [
+          {
+            id: "local/builder",
+            label: "Builder",
+            status: "working",
+            detail: "Running desktop vitest suite",
+            isRemote: false,
+            progressPercent: 50,
+            roomId: "room-build",
+          },
+          {
+            id: "mac-mini/reviewer",
+            label: "Reviewer",
+            status: "blocked",
+            detail: "Waiting on approval",
+            machine: "Mac mini M4",
+            isRemote: true,
+            roomId: "room-rev",
+          },
+        ],
+        waitingWorkItemsCount: 2,
+        blockedTerminalsCount: 1,
+        quickPanelShortcut: "⌘⌥Space",
+      }),
+    });
+    await Promise.resolve();
+
+    // Progress ring renders in live_pulse with fractional arc and hidden checkmark.
+    const ring = document.getElementById("progress-ring")!;
+    const check = document.getElementById("progress-ring-check")!;
+    expect(ring.hasAttribute("hidden")).toBe(false);
+    expect(check.hasAttribute("hidden")).toBe(true);
+    expect(ring.dataset.complete).toBeUndefined();
+
+    // Open Hub via Cmd+K keyboard shortcut.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    expect(document.getElementById("drawer")?.hidden).toBe(false);
+    expect(document.getElementById("hub-panel")?.hidden).toBe(false);
+
+    const rows = [
+      ...document.querySelectorAll<HTMLButtonElement>("#hub-list .hub-row"),
+    ];
+    // 2 active agents + 4 quick commands.
+    expect(rows.length).toBe(6);
+    expect(rows[0]?.dataset.selected).toBe("true");
+    // Remote machine chip is displayed for cross-machine agent.
+    const machineChips = [
+      ...document.querySelectorAll<HTMLElement>(".machine-chip"),
+    ];
+    expect(machineChips.map((el) => el.textContent)).toContain("Mac mini M4");
+    expect(machineChips[0]?.dataset.remote).toBe("true");
+    // Quick Panel shortcut keycap is displayed.
+    expect(document.getElementById("hub-list")?.textContent).toContain(
+      "⌘⌥Space",
+    );
+
+    // ArrowDown moves selection to Reviewer (index 1) and Enter jumps to its Room.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    expect(rows[1]?.dataset.selected).toBe("true");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(hud.openInLinger).toHaveBeenCalledWith({ roomId: "room-rev" });
+    expect(document.getElementById("hub-panel")?.hidden).toBe(true);
+
+    // Re-open via toggle button and click Ask Another Me command -> openQuickPanel("ask").
+    document.getElementById("toggle-expand-btn")!.click();
+    expect(document.getElementById("hub-panel")?.hidden).toBe(false);
+    const askRow = document.querySelector<HTMLButtonElement>(
+      '#hub-list .hub-row[data-command="ask"]',
+    )!;
+    askRow.click();
+    expect(hud.openQuickPanel).toHaveBeenCalledWith("ask");
+
+    // Completed live_pulse turns progress ring complete with checkmark visible.
+    hud.pushState(
+      defaultSnapshot({
+        state: "live_pulse",
+        livePulse: {
+          activeCount: 0,
+          primaryAgentLabel: "Builder",
+          actionLabel: "Completed",
+          progressCurrent: 4,
+          progressTotal: 4,
+          extraCount: 0,
+          completedRecently: true,
+        },
+      }),
+    );
+    expect(ring.dataset.complete).toBe("true");
+    expect(check.hasAttribute("hidden")).toBe(false);
+  });
+
+  it("hides HUD close icon during drop_hungry (single close control), cycles drop targets with arrows, and shows waiting counter in ambient pill", async () => {
+    const hud = mountHudIsland({
+      initialSnapshot: defaultSnapshot({
+        state: "ambient",
+        waitingWorkItemsCount: 2,
+      }),
+    });
+    await Promise.resolve();
+
+    const metaDot = document.getElementById("pill-meta-dot")!;
+    expect(metaDot.hidden).toBe(false);
+    expect(metaDot.textContent).toBe("2 waiting");
+
+    hud.pushState(defaultSnapshot({ state: "drop_hungry" }));
+    expect(document.getElementById("drop-close-btn")?.hidden).toBe(false);
+    expect(document.getElementById("hide-btn")?.hidden).toBe(true);
+
+    const pills = [
+      ...document.querySelectorAll<HTMLButtonElement>(".drop-target-pill"),
+    ];
+    expect(pills[0]?.dataset.selected).toBe("true");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    expect(pills[1]?.dataset.selected).toBe("true");
   });
 });

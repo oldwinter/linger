@@ -1,8 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants, lstatSync, realpathSync } from "node:fs";
-import { open } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 
 import {
   BrowserWindow,
@@ -19,13 +15,11 @@ import { z } from "zod";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { localizePage, resolvePageMessages } from "../i18n/page.js";
-import {
-  framelessVoiceIslandInset,
-  supportsFramelessVoiceIsland,
-} from "../shared/api.js";
+import { supportsFramelessVoiceIsland } from "../shared/api.js";
 import {
   HUD_ISLAND_IPC,
   needsYouSignature,
+  type HudActiveAgentItem,
   type HudAnchorPreset,
   type HudDecisionFeedback,
   type HudDecisionResult,
@@ -34,27 +28,77 @@ import {
   type HudLivePulse,
   type HudNeedsYouItem,
   type HudOpenTarget,
+  type HudQuickPanelMode,
   type HudSnapshot,
   type HudThemeMode,
 } from "../shared/hud-island.js";
 import hudIslandHtml from "../shell/hud-island.html";
 import { hudIslandMessages } from "../shell/hud-island.messages.js";
 import messagesHtml from "../shell/messages.html";
+import type { GlobalShortcutModule } from "./global-shortcut.js";
 import { headlessDisplay } from "./headless.js";
+import {
+  inferDropMediaType,
+  MAX_DROP_FILE_BYTES,
+  MAX_DROP_FILES,
+  MAX_DROP_TOTAL_BYTES,
+  readValidatedDropFile,
+  validateDropFilePath,
+  type DropFileValidationResult,
+} from "./hud-island-drop.js";
+import {
+  buildHudWindowOptions,
+  formatAcceleratorCompact,
+  HUD_CONFIRM_HEIGHT,
+  HUD_EXPANDED_HEIGHT,
+  HUD_EXPANDED_MAX_HEIGHT,
+  HUD_EXPANDED_WIDTH,
+  HUD_PILL_HEIGHT,
+  HUD_PILL_WIDTH,
+  hudClampBounds,
+  hudDefaultPosition,
+  hudIslandInset,
+  hudResizeCenteredBounds,
+} from "./hud-island-window.js";
 import type { LanguageModule } from "./language.js";
-import type { Module, ModuleContext } from "./modules.js";
+import type { ComputerUseApp, Module, ModuleContext } from "./modules.js";
 import type { PocketHandoffModule } from "./pocket-handoff.js";
+import type { QuickNoteModule } from "./quick-note.js";
+import { shellGeistFontResponse } from "./shell-font.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 import type { StatusModule } from "./status.js";
-import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
+import {
+  ACTION_CENTER_NAVIGATE_PATH,
+  ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+} from "./tray-menu.js";
 import {
   voiceWindowLevel,
-  voiceWindowPosition,
   type VoiceWindowArea,
   type VoiceWindowPlatform,
   type VoiceWindowSize,
 } from "./voice-window.js";
 import type { WindowManagerModule } from "./window-manager.js";
+
+export {
+  formatAcceleratorCompact,
+  HUD_CONFIRM_HEIGHT,
+  HUD_EXPANDED_HEIGHT,
+  HUD_EXPANDED_MAX_HEIGHT,
+  HUD_EXPANDED_WIDTH,
+  HUD_PILL_HEIGHT,
+  HUD_PILL_WIDTH,
+  hudClampBounds,
+  hudDefaultPosition,
+  hudIslandInset,
+  hudResizeCenteredBounds,
+  inferDropMediaType,
+  MAX_DROP_FILE_BYTES,
+  MAX_DROP_FILES,
+  MAX_DROP_TOTAL_BYTES,
+  readValidatedDropFile,
+  validateDropFilePath,
+  type DropFileValidationResult,
+};
 
 type Schemas = components["schemas"];
 type DecisionRequest = Schemas["DecisionRequest"];
@@ -64,117 +108,10 @@ type MessageCreateRequest = Schemas["MessageCreateRequest"];
 export const HUD_ISLAND_URL = "app://hud-island/";
 const PARTITION = "linger-hud-island";
 
-export const HUD_PILL_WIDTH = 360;
-export const HUD_PILL_HEIGHT = 48;
-export const HUD_CONFIRM_HEIGHT = 136;
-export const HUD_EXPANDED_WIDTH = 360;
-export const HUD_EXPANDED_HEIGHT = 220;
-export const HUD_EXPANDED_MAX_HEIGHT = 296;
-const HUD_TOP_MARGIN = 8;
-
 export const LIVE_PULSE_COMPLETION_HOLD_MS = 4_000;
 export const DECISION_CONFIRM_HOLD_MS = 1_200;
 export const HANDOFF_GHOST_HIDE_MS = 180;
-export const MAX_DROP_FILE_BYTES = 20 * 1024 * 1024;
-export const MAX_DROP_TOTAL_BYTES = 50 * 1024 * 1024;
-export const MAX_DROP_FILES = 5;
-const DROP_READ_CHUNK_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-
-const BLOCKED_DROP_BASENAMES = new Set<string>([
-  ".",
-  "..",
-  "credential.json",
-  "credentials.json",
-  ".env",
-  ".envrc",
-  ".netrc",
-  ".npmrc",
-  ".pypirc",
-  ".git-credentials",
-  "id_rsa",
-  "id_ed25519",
-  "id_ecdsa",
-  "id_dsa",
-  "shadow",
-  "master.passwd",
-]);
-
-const BLOCKED_DROP_EXTENSIONS = new Set<string>([
-  ".pem",
-  ".key",
-  ".p8",
-  ".p12",
-  ".pfx",
-  ".kdbx",
-  ".keychain",
-  ".keychain-db",
-]);
-
-function isSensitiveDropFilename(filename: string): boolean {
-  const lower = filename.toLowerCase();
-  if (!lower || BLOCKED_DROP_BASENAMES.has(lower)) return true;
-  if (lower.startsWith(".env.")) return true;
-  const ext = path.extname(lower);
-  if (ext && BLOCKED_DROP_EXTENSIONS.has(ext)) return true;
-  return false;
-}
-
-type ReadValidatedDropResult =
-  | { readonly ok: true; readonly bytes: Buffer }
-  | {
-      readonly ok: false;
-      readonly reason: "unsafe_path" | "too_large" | "unreadable";
-    };
-
-export async function readValidatedDropFile(
-  resolvedPath: string,
-  maxBytes: number,
-): Promise<ReadValidatedDropResult> {
-  const flags =
-    fsConstants.O_RDONLY |
-    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
-  let handle: Awaited<ReturnType<typeof open>>;
-  try {
-    handle = await open(resolvedPath, flags);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | null)?.code;
-    if (code === "ELOOP") {
-      return { ok: false, reason: "unsafe_path" };
-    }
-    return { ok: false, reason: "unreadable" };
-  }
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
-      return { ok: false, reason: "unsafe_path" };
-    }
-    if (stat.size > maxBytes) {
-      return { ok: false, reason: "too_large" };
-    }
-    const chunkSize = Math.min(
-      DROP_READ_CHUNK_BYTES,
-      Math.max(1, maxBytes + 1),
-    );
-    const buf = Buffer.allocUnsafe(chunkSize);
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > maxBytes) {
-        return { ok: false, reason: "too_large" };
-      }
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
-    }
-    return { ok: true, bytes: Buffer.concat(chunks, total) };
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-}
 
 const setExpandedInput = z.object({
   expanded: z.boolean(),
@@ -204,283 +141,21 @@ const openTargetInput = z
   .object({
     roomId: z.string().min(1).max(128).optional(),
     decisionId: z.string().min(1).max(128).optional(),
+    view: z.enum(["main", "action-center", "running"]).optional(),
   })
   .optional();
 
-const MEDIA_TYPES: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".pdf": "application/pdf",
-  ".txt": "text/plain",
-  ".md": "text/markdown",
-  ".json": "application/json",
-  ".csv": "text/csv",
-  ".yaml": "application/yaml",
-  ".yml": "application/yaml",
-  ".ts": "text/plain",
-  ".tsx": "text/plain",
-  ".js": "text/javascript",
-  ".mjs": "text/javascript",
-  ".py": "text/x-python",
-  ".go": "text/plain",
-  ".rs": "text/plain",
-  ".html": "text/html",
-  ".css": "text/css",
-  ".zip": "application/zip",
-  ".tar": "application/x-tar",
-  ".gz": "application/gzip",
-  ".docx":
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ".pptx":
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".mp3": "audio/mpeg",
-  ".wav": "audio/wav",
-  ".mp4": "video/mp4",
-};
-
-export function inferDropMediaType(filename: string): string {
-  const ext = path.extname(filename).toLowerCase();
-  return MEDIA_TYPES[ext] ?? "application/octet-stream";
-}
-
-export function hudIslandInset(platform: VoiceWindowPlatform): number {
-  return framelessVoiceIslandInset(platform);
-}
-
-/**
- * Default anchor for the Dynamic Island HUD. On macOS (and top-center preset),
- * subtracts the transparent shadow inset from the top margin (mirroring
- * `voiceWindowPosition`) so the visible capsule sits right below the menu bar
- * and notch instead of floating too low.
- */
-export function hudDefaultPosition(
-  windowSize: VoiceWindowSize,
-  workArea: VoiceWindowArea,
-  anchor: HudAnchorPreset = "top-center",
-  inset = 0,
-): { readonly x: number; readonly y: number } {
-  if (anchor === "bottom-right") {
-    return voiceWindowPosition(windowSize, workArea, inset);
-  }
-  const topMargin = Math.max(0, HUD_TOP_MARGIN - Math.max(0, inset));
-  const maxX = workArea.x + Math.max(0, workArea.width - windowSize.width);
-  const maxY = workArea.y + Math.max(0, workArea.height - windowSize.height);
-  return {
-    x: Math.min(
-      maxX,
-      Math.max(
-        workArea.x,
-        workArea.x + Math.round((workArea.width - windowSize.width) / 2),
-      ),
-    ),
-    y: Math.min(maxY, Math.max(workArea.y, workArea.y + topMargin)),
-  };
-}
-
-/**
- * Clamps HUD window bounds cleanly inside the active display's workArea so
- * expanding near an edge or disconnecting a monitor never clips the capsule.
- */
-export function hudClampBounds(
-  current: { readonly x: number; readonly y: number },
-  targetSize: VoiceWindowSize,
-  workArea: VoiceWindowArea,
-): VoiceWindowArea {
-  const width = Math.min(
-    workArea.width,
-    Math.max(1, Math.round(targetSize.width)),
-  );
-  const height = Math.min(
-    workArea.height,
-    Math.max(1, Math.round(targetSize.height)),
-  );
-  const maxX = workArea.x + Math.max(0, workArea.width - width);
-  const maxY = workArea.y + Math.max(0, workArea.height - height);
-  return {
-    x: Math.min(maxX, Math.max(workArea.x, Math.round(current.x))),
-    y: Math.min(maxY, Math.max(workArea.y, Math.round(current.y))),
-    width,
-    height,
-  };
-}
+const openQuickPanelInput = z.enum(["ask", "dispatch", "note"]).optional();
 
 export function hudWindowOptions(
   platform: VoiceWindowPlatform,
   workArea?: VoiceWindowArea,
 ) {
-  const framelessTransparent = supportsFramelessVoiceIsland(platform);
-  const inset = hudIslandInset(platform);
-  const pad = inset * 2;
-  const rawWidth = HUD_PILL_WIDTH + pad;
-  const rawHeight = HUD_PILL_HEIGHT + pad;
-  const width = workArea ? Math.min(workArea.width, rawWidth) : rawWidth;
-  const height = workArea ? Math.min(workArea.height, rawHeight) : rawHeight;
-  return {
-    width,
-    height,
-    useContentSize: true,
-    frame: false,
-    transparent: framelessTransparent,
-    backgroundColor: framelessTransparent
-      ? "#00000000"
-      : currentShellColors().content,
-    hasShadow: false,
-    roundedCorners: false,
-    ...(framelessTransparent && platform === "win32"
-      ? { thickFrame: false }
-      : {}),
-    resizable: false,
-    movable: true,
-    minimizable: false,
-    maximizable: false,
-    fullscreenable: false,
-    alwaysOnTop: true,
-    skipTaskbar: true,
-    autoHideMenuBar: true,
-    show: false,
-  } as const;
-}
-
-export type DropFileValidationResult =
-  | {
-      readonly ok: true;
-      readonly resolvedPath: string;
-      readonly filename: string;
-      readonly size: number;
-      readonly mediaType: string;
-    }
-  | {
-      readonly ok: false;
-      readonly reason: "unsafe_path" | "too_large" | "unreadable";
-    };
-
-function normalizePathForCompare(
-  filePath: string,
-  platform: NodeJS.Platform,
-): string {
-  const normalized = path.resolve(filePath);
-  return platform === "darwin" || platform === "win32"
-    ? normalized.toLowerCase()
-    : normalized;
-}
-
-function isInsideOrEqual(
-  candidate: string,
-  blockedRoot: string,
-  platform: NodeJS.Platform,
-): boolean {
-  const normCandidate = normalizePathForCompare(candidate, platform);
-  const normRoot = normalizePathForCompare(blockedRoot, platform);
-  if (normCandidate === normRoot) return true;
-  const prefix = normRoot.endsWith(path.sep)
-    ? normRoot
-    : `${normRoot}${path.sep}`;
-  return normCandidate.startsWith(prefix);
-}
-
-/**
- * Validates a dropped local file before reading or uploading: rejects symlinks,
- * directories, files larger than 20 MB, and sensitive credential/app locations.
- */
-export function validateDropFilePath(
-  filePath: string,
-  options: {
-    readonly homeDir?: string;
-    readonly userDataDir?: string;
-    readonly maxBytes?: number;
-    readonly platform?: NodeJS.Platform;
-  } = {},
-): DropFileValidationResult {
-  const platform = options.platform ?? process.platform;
-  const maxBytes = options.maxBytes ?? MAX_DROP_FILE_BYTES;
-  const homeDir = options.homeDir ?? os.homedir();
-
-  if (
-    typeof filePath !== "string" ||
-    filePath.length === 0 ||
-    filePath.includes("\0") ||
-    !path.isAbsolute(filePath)
-  ) {
-    return { ok: false, reason: "unsafe_path" };
-  }
-
-  let lstat: ReturnType<typeof lstatSync>;
-  try {
-    lstat = lstatSync(filePath);
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  }
-
-  if (lstat.isSymbolicLink() || !lstat.isFile()) {
-    return { ok: false, reason: "unsafe_path" };
-  }
-  if (lstat.size > maxBytes) {
-    return { ok: false, reason: "too_large" };
-  }
-
-  let resolvedPath: string;
-  try {
-    resolvedPath = realpathSync(filePath);
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  }
-
-  const blockedRoots: string[] = [
-    path.join(homeDir, ".lingerx"),
-    path.join(homeDir, ".orca"),
-    path.join(homeDir, "Library", "Application Support", "LingerX"),
-    path.join(homeDir, "Library", "Keychains"),
-    path.join(homeDir, ".ssh"),
-    path.join(homeDir, ".aws"),
-    path.join(homeDir, ".gnupg"),
-    path.join(homeDir, ".kube"),
-    path.join(homeDir, ".docker"),
-    path.join(homeDir, ".config", "gcloud"),
-    path.join(homeDir, ".netrc"),
-    path.join(homeDir, ".npmrc"),
-    path.join(homeDir, ".pypirc"),
-    path.join(homeDir, ".git-credentials"),
-    "/Applications/LingerX.app",
-    "/etc/shadow",
-    "/etc/master.passwd",
-  ];
-  if (options.userDataDir) {
-    blockedRoots.push(options.userDataDir);
-  }
-
-  for (const root of blockedRoots) {
-    let realRoot: string;
-    try {
-      realRoot = realpathSync(root);
-    } catch {
-      realRoot = root;
-    }
-    if (
-      isInsideOrEqual(filePath, root, platform) ||
-      isInsideOrEqual(resolvedPath, root, platform) ||
-      isInsideOrEqual(resolvedPath, realRoot, platform)
-    ) {
-      return { ok: false, reason: "unsafe_path" };
-    }
-  }
-
-  const filename = path.basename(resolvedPath);
-  if (isSensitiveDropFilename(filename)) {
-    return { ok: false, reason: "unsafe_path" };
-  }
-
-  return {
-    ok: true,
-    resolvedPath,
-    filename,
-    size: lstat.size,
-    mediaType: inferDropMediaType(filename),
-  };
+  return buildHudWindowOptions(
+    platform,
+    currentShellColors().content,
+    workArea,
+  );
 }
 
 export interface HudIslandOptions {
@@ -492,6 +167,7 @@ export interface HudIslandOptions {
   readonly fetcher?: typeof fetch;
   readonly now?: () => number;
   readonly openInMainWindow?: (target?: HudOpenTarget) => void;
+  readonly openQuickPanel?: (mode?: HudQuickPanelMode) => void;
   readonly maxDropFileBytes?: number;
   readonly maxDropTotalBytes?: number;
 }
@@ -517,7 +193,9 @@ export class HudIslandModule implements Module {
   #programmaticMove = false;
   #dropActive = false;
   #expanded = false;
+  #userExpandedHub = false;
   #expandedHeight = HUD_EXPANDED_HEIGHT;
+  #computerUseApps: readonly ComputerUseApp[] = [];
   #collapsedNeedsYouSignature: string | undefined;
   #collapsedNeedsYouIds = new Set<string>();
   #decisionFeedback: HudDecisionFeedback | undefined;
@@ -584,6 +262,10 @@ export class HudIslandModule implements Module {
         return;
       }
       this.#expanded = parsed.data.expanded;
+      const snapState = this.snapshot().state;
+      if (snapState === "ambient" || snapState === "live_pulse") {
+        this.#userExpandedHub = parsed.data.expanded;
+      }
       if (parsed.data.height !== undefined) {
         this.#expandedHeight = parsed.data.height;
       }
@@ -621,6 +303,11 @@ export class HudIslandModule implements Module {
       const parsed = openTargetInput.safeParse(rawTarget);
       this.#openInMainWindow(parsed.success ? parsed.data : undefined);
     };
+    const onOpenQuickPanel = (event: IpcMainEvent, rawMode: unknown): void => {
+      if (!fromHud(event)) return;
+      const parsed = openQuickPanelInput.safeParse(rawMode);
+      this.#openQuickPanel(parsed.success ? parsed.data : "ask");
+    };
 
     ipcMain.on(HUD_ISLAND_IPC.setExpanded, onSetExpanded);
     ipcMain.on(HUD_ISLAND_IPC.setDropActive, onSetDropActive);
@@ -628,6 +315,7 @@ export class HudIslandModule implements Module {
     ipcMain.on(HUD_ISLAND_IPC.hide, onHide);
     ipcMain.on(HUD_ISLAND_IPC.resetPosition, onResetPosition);
     ipcMain.on(HUD_ISLAND_IPC.openInLinger, onOpenInLinger);
+    ipcMain.on(HUD_ISLAND_IPC.openQuickPanel, onOpenQuickPanel);
 
     const onDisplayChanged = (): void => {
       if (
@@ -658,6 +346,8 @@ export class HudIslandModule implements Module {
       () =>
         ipcMain.removeListener(HUD_ISLAND_IPC.resetPosition, onResetPosition),
       () => ipcMain.removeListener(HUD_ISLAND_IPC.openInLinger, onOpenInLinger),
+      () =>
+        ipcMain.removeListener(HUD_ISLAND_IPC.openQuickPanel, onOpenQuickPanel),
       () => pages.protocol.unhandle("app"),
       () => {
         screen?.off?.("display-metrics-changed", onDisplayChanged);
@@ -687,6 +377,11 @@ export class HudIslandModule implements Module {
       }),
       ctx.bus.on("status.changed", () => this.#onLiveStateUpdated()),
       ctx.bus.on("pocket-handoff.updated", () => this.#onLiveStateUpdated()),
+      ctx.bus.on("computer_use.changed", (apps) => {
+        this.#computerUseApps = [...apps];
+        this.#pushSnapshot();
+      }),
+      ctx.bus.on("shortcuts.changed", () => this.#pushSnapshot()),
       ctx.bus.on("pocket-handoff.lock-changed", ({ locked }) =>
         this.#onLockChanged(locked),
       ),
@@ -731,6 +426,7 @@ export class HudIslandModule implements Module {
     if (!this.#ctx || this.#stopping) return;
     this.#dropActive = false;
     this.#expanded = false;
+    this.#userExpandedHub = false;
     this.#collapsedNeedsYouSignature = undefined;
     this.#collapsedNeedsYouIds.clear();
     this.#clearDecisionFeedback();
@@ -860,6 +556,17 @@ export class HudIslandModule implements Module {
       ? "dark"
       : "light";
 
+    const activeAgents = this.#buildActiveAgents(
+      handoff.activeAgents ?? [],
+      status.running,
+      status.label,
+      handoff.summary.primary_agent_label,
+    );
+    const quickPanelShortcut = this.#resolveQuickPanelShortcut();
+    const waitingWorkItemsCount = handoff.waitingWorkItemsCount ?? 0;
+    const blockedTerminalsCount =
+      handoff.blockedTerminalsCount ?? handoff.herdrBlockedCount ?? 0;
+
     return {
       state,
       theme,
@@ -870,6 +577,10 @@ export class HudIslandModule implements Module {
       statusTone: status.tone,
       statusLabel: status.label,
       ...(livePulse ? { livePulse } : {}),
+      ...(activeAgents.length > 0 ? { activeAgents } : {}),
+      ...(waitingWorkItemsCount > 0 ? { waitingWorkItemsCount } : {}),
+      ...(blockedTerminalsCount > 0 ? { blockedTerminalsCount } : {}),
+      ...(quickPanelShortcut ? { quickPanelShortcut } : {}),
       needsYouItems: handoff.needsYouItems,
       ...(decisionFeedbackActive && this.#decisionFeedback
         ? { decisionFeedback: this.#decisionFeedback }
@@ -879,6 +590,52 @@ export class HudIslandModule implements Module {
         ? { selectedDropTargetId: handoff.dropTargets[0].roomId }
         : {}),
     };
+  }
+
+  #buildActiveAgents(
+    handoffAgents: readonly HudActiveAgentItem[],
+    runningTasks: number,
+    statusLabel: string,
+    primaryLabel: string,
+  ): readonly HudActiveAgentItem[] {
+    const items: HudActiveAgentItem[] = [];
+    for (const app of this.#computerUseApps) {
+      items.push({
+        id: `cua:${app.bundleId}:${app.pid}`,
+        label: app.appName,
+        status: "computer_use",
+        detail: this.#t(hudIslandMessages.agentStatusComputerUse),
+        isRemote: false,
+      });
+    }
+    for (const agent of handoffAgents) {
+      items.push(agent);
+    }
+    const hasWorkingEntry = handoffAgents.some(
+      (agent) => agent.status === "working",
+    );
+    if (runningTasks > 0 && !hasWorkingEntry) {
+      items.push({
+        id: "local-tasks",
+        label: primaryLabel || "Another Me",
+        status: "working",
+        detail: statusLabel,
+        isRemote: false,
+      });
+    }
+    return items.slice(0, 6);
+  }
+
+  #resolveQuickPanelShortcut(): string | undefined {
+    if (!this.#ctx) return undefined;
+    try {
+      const shortcuts = this.#ctx.get<GlobalShortcutModule>("GlobalShortcut");
+      const slot = shortcuts.state().quickPanel;
+      if (!slot?.enabled || !slot.accelerator) return undefined;
+      return formatAcceleratorCompact(slot.accelerator, this.#platform);
+    } catch {
+      return undefined;
+    }
   }
 
   #computeVisualState(
@@ -926,6 +683,7 @@ export class HudIslandModule implements Module {
     if (locked) {
       this.#dropActive = false;
       this.#expanded = false;
+      this.#userExpandedHub = false;
       this.#clearDecisionFeedback();
       this.#pushSnapshot();
       this.#clearGhostHideTimer();
@@ -975,10 +733,12 @@ export class HudIslandModule implements Module {
     this.#ensureWindow(false);
     const snap = this.snapshot();
     if (snap.state === "drop_hungry") {
+      this.#userExpandedHub = false;
       this.#expanded = true;
-      const defaultDropHeight = snap.dropTargets.length > 2 ? 292 : 248;
+      const defaultDropHeight = snap.dropTargets.length > 2 ? 280 : 244;
       this.#expandedHeight = Math.max(this.#expandedHeight, defaultDropHeight);
     } else if (snap.state === "needs_you") {
+      this.#userExpandedHub = false;
       if (snap.needsYouItems.length === 0 && snap.decisionFeedback) {
         this.#expanded = true;
         this.#expandedHeight = HUD_CONFIRM_HEIGHT;
@@ -991,16 +751,19 @@ export class HudIslandModule implements Module {
         const minHeight =
           first?.riskTier === "high"
             ? first.actionSummary
-              ? 284
-              : 252
+              ? 288
+              : 256
             : first?.actionSummary
-              ? 240
+              ? 236
               : HUD_EXPANDED_HEIGHT;
         if (!wasExpanded || this.#expandedHeight < minHeight) {
           this.#expandedHeight = minHeight;
         }
       }
+    } else if (snap.state === "ambient" || snap.state === "live_pulse") {
+      this.#expanded = this.#userExpandedHub;
     } else {
+      this.#userExpandedHub = false;
       this.#expanded = false;
     }
 
@@ -1147,7 +910,7 @@ export class HudIslandModule implements Module {
       height: 900,
     };
     const nextSize = this.#currentOuterSize();
-    const next = hudClampBounds(current, nextSize, workArea);
+    const next = hudResizeCenteredBounds(current, nextSize, workArea);
     if (
       next.x === current.x &&
       next.y === current.y &&
@@ -1527,8 +1290,26 @@ export class HudIslandModule implements Module {
       );
       return;
     }
-    if (target?.decisionId) {
+    if (target?.decisionId || target?.view === "action-center") {
       windows?.navigate(ACTION_CENTER_NAVIGATE_PATH);
+      return;
+    }
+    if (target?.view === "running") {
+      windows?.navigate(ACTION_CENTER_RUNNING_NAVIGATE_PATH);
+    }
+  }
+
+  #openQuickPanel(mode: HudQuickPanelMode = "ask"): void {
+    if (this.#options.openQuickPanel) {
+      this.#options.openQuickPanel(mode);
+      return;
+    }
+    const ctx = this.#ctx;
+    if (!ctx) return;
+    try {
+      ctx.get<QuickNoteModule>("QuickNote").show(mode);
+    } catch {
+      // QuickNote module may be absent in isolated test harnesses.
     }
   }
 
@@ -1666,7 +1447,14 @@ export class HudIslandModule implements Module {
   }
 
   #serve(request: Request): Response {
-    if (new URL(request.url).host !== "hud-island") {
+    const url = new URL(request.url);
+    if (url.host !== "hud-island") {
+      return new Response(null, { status: 404 });
+    }
+    if (url.pathname === "/geist.woff2") {
+      return shellGeistFontResponse();
+    }
+    if (url.pathname !== "/" && url.pathname !== "") {
       return new Response(null, { status: 404 });
     }
     const page = localizePage(

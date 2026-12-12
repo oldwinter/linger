@@ -113,11 +113,22 @@ export interface HerdrCoreStatusPayload {
   readonly binary_path: string | null;
 }
 
+export interface HerdrCoreActivityTerminal {
+  readonly address: string;
+  readonly label: string;
+  readonly status: "working" | "blocked";
+  readonly detail?: string;
+  readonly machine?: string;
+  readonly isRemote: boolean;
+  readonly progress?: number;
+}
+
 export interface HerdrCoreActivitySummary {
   readonly available: boolean;
   readonly workingCount: number;
   readonly blockedCount: number;
   readonly primaryLabel?: string;
+  readonly terminals?: readonly HerdrCoreActivityTerminal[];
 }
 
 /** Maximum raw byte payload allowed for `terminal.put` (16 MiB). */

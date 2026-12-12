@@ -93,6 +93,15 @@ interface FixtureOptions {
     workingCount: number;
     blockedCount: number;
     primaryLabel?: string;
+    terminals?: readonly {
+      readonly address: string;
+      readonly label: string;
+      readonly status: "working" | "blocked";
+      readonly detail?: string;
+      readonly machine?: string;
+      readonly isRemote: boolean;
+      readonly progress?: number;
+    }[];
   }>;
   fetcher?: typeof fetch;
   pollIntervalMs?: number;
@@ -881,6 +890,117 @@ describe("PocketHandoffModule", () => {
       { roomId: "room-am", label: "Another Me", isDefault: true },
       { roomId: "room-eng", label: "Code Reviewer" },
     ]);
+    await f.host.stop("quit");
+  });
+
+  it("merges sanitized local/remote herdr-core terminals and inbox blocked terminals into snapshot activeAgents", async () => {
+    const inbox: NeedsYouInboxResponse = {
+      generated_at: "2026-12-05T10:00:00Z",
+      counts: { needs_you: 1, waiting: 2, snoozed: 0 },
+      decisions: [],
+      waiting_work_items: [
+        {
+          work_item: {
+            id: "wi-1",
+            kind: "task",
+            title: "Verify build",
+            priority: "medium",
+            state: "waiting",
+            created_at: "2026-12-05T10:00:00Z",
+            updated_at: "2026-12-05T10:00:00Z",
+          } as never,
+          needs_approval: false,
+          pending_decision_ids: [],
+          snoozed: false,
+        },
+        {
+          work_item: {
+            id: "wi-2",
+            kind: "task",
+            title: "Publish changelog",
+            priority: "low",
+            state: "waiting",
+            created_at: "2026-12-05T10:00:00Z",
+            updated_at: "2026-12-05T10:00:00Z",
+          } as never,
+          needs_approval: false,
+          pending_decision_ids: [],
+          snoozed: false,
+        },
+      ],
+      herdr_terminals: [
+        {
+          id: "comp-remote/deploy-1",
+          computer_id: "comp-remote",
+          computer_name: "Mac mini M4",
+          computer_online: true,
+          address: "deploy-1",
+          turn: 3,
+          status_ms: 1_000,
+          app: "Release Ops",
+          room_id: "room-ops",
+          block_reason:
+            "Waiting for confirmation sk-secret12345678 /Users/alice/.ssh/id_rsa",
+          updated_at: "2026-12-05T10:00:00Z",
+          snoozed: false,
+        },
+      ],
+    };
+
+    const f = await createFixture({
+      hudIslandEnabled: true,
+      readHerdrActivity: async () => ({
+        available: true,
+        workingCount: 1,
+        blockedCount: 0,
+        primaryLabel: "Builder",
+        terminals: [
+          {
+            address: "builder-1",
+            label: "Builder",
+            status: "working",
+            detail: "Running tests in /Users/alice/repo",
+            isRemote: false,
+            progress: 65,
+          },
+        ],
+      }),
+      fetcher: async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.includes("/inbox/needs-you")) return jsonResponse(inbox);
+        return jsonResponse({});
+      },
+    });
+    await f.module.refreshNow();
+
+    const snap = f.module.snapshot();
+    expect(snap.waitingWorkItemsCount).toBe(2);
+    expect(snap.blockedTerminalsCount).toBe(1);
+    expect(snap.activeAgents).toEqual([
+      {
+        id: "comp-remote/deploy-1",
+        label: "Release Ops",
+        status: "blocked",
+        detail: "Waiting for confirmation",
+        machine: "Mac mini M4",
+        isRemote: true,
+        roomId: "room-ops",
+      },
+      {
+        id: "builder-1",
+        label: "Builder",
+        status: "working",
+        detail: "Running tests in",
+        isRemote: false,
+        progressPercent: 65,
+      },
+    ]);
+
     await f.host.stop("quit");
   });
 });
