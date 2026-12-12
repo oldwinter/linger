@@ -1,6 +1,7 @@
 import type { IconSvgElement } from "@/components/ui/icon";
 import { startsMentionToken } from "@/features/teamhub/mention-boundary";
 import {
+  documentReferenceKey,
   findTeamHubMessageTokenMatches,
   teamHubActorMentionTokens,
   type TeamHubMessageDocumentReference,
@@ -452,7 +453,99 @@ export function replaceComposerToken(
 export function activeDocumentReferences<
   T extends TeamHubMessageDocumentReference,
 >(body: string, references: T[]) {
-  return activeTokenReferences(body, references);
+  const byKey = new Map(
+    references.map((ref) => [documentReferenceKey(ref), ref]),
+  );
+  return findTeamHubMessageTokenMatches(
+    body,
+    references.map((ref) => ref.token),
+  ).flatMap((match) => byKey.get(documentReferenceKey(match)) ?? []);
+}
+
+/** Keep a pick attached to its occurrence when identical literal text is
+ * inserted or deleted on either side. A deleted pick never moves to a copy. */
+export function editDocumentReferences(
+  before: string,
+  after: string,
+  caret: number,
+  references: TeamHubMessageDocumentReference[],
+  picked?: { start: number; documentId: string; token: string },
+) {
+  if (!references.length && !picked) return [];
+  const tokens = references.map((ref) => ref.token);
+  if (picked) tokens.push(picked.token);
+  const previous = findTeamHubMessageTokenMatches(before, tokens);
+  const next = findTeamHubMessageTokenMatches(after, tokens);
+  // A single unambiguous token also survives replacement of surrounding
+  // prose in one edit (e.g. composition or a whole-value change).
+  if (
+    !picked &&
+    previous.length === 1 &&
+    next.length === 1 &&
+    previous[0]!.token === next[0]!.token
+  )
+    return references;
+  const selected = new Map(
+    references.map((ref) => [documentReferenceKey(ref), ref]),
+  );
+  const delta = after.length - before.length;
+  const previousCaret = caret - delta;
+  const positions = new Map<number, TeamHubMessageDocumentReference>();
+  for (const match of previous) {
+    const ref = selected.get(documentReferenceKey(match));
+    if (!ref) continue;
+    if (match.index >= previousCaret) positions.set(match.index + delta, ref);
+    else if (match.index + match.token.length <= caret)
+      positions.set(match.index, ref);
+  }
+  if (picked) positions.set(picked.start, picked);
+  return next.flatMap(({ index, token, occurrence }) => {
+    const ref = positions.get(index);
+    return ref?.token === token
+      ? [
+          {
+            documentId: ref.documentId,
+            token,
+            ...(occurrence ? { occurrence } : {}),
+          },
+        ]
+      : [];
+  });
+}
+
+export function composerSkillHighlights(
+  skillReferences: TeamHubMessageSkillReference[],
+  skillOptions: MessageSkillOption[],
+) {
+  const skillsByTargetAndToken = new Map<string, MessageSkillOption>(
+    skillReferences.flatMap((reference) => {
+      const skill = skillOptions.find(
+        (option) =>
+          option.agent.id === reference.target &&
+          option.manifestVersion === reference.manifestVersion &&
+          option.skillId === reference.skillId,
+      );
+      return skill
+        ? [[`${reference.target}\u0000${reference.token}`, skill] as const]
+        : [];
+    }),
+  );
+  // Also highlight local inherited skill tokens (which have no structured TeamHub skillReference).
+  const localSkillTokens: string[] = [];
+  if (skillOptions.some((option) => option.structured === false)) {
+    const tokenMap = buildSkillTokenMap(skillOptions);
+    for (const option of skillOptions) {
+      if (option.structured !== false) continue;
+      const token = lookupSkillToken(tokenMap, option);
+      const key = `${option.agent.id}\u0000${token}`;
+      if (!skillsByTargetAndToken.has(key)) {
+        skillsByTargetAndToken.set(key, option);
+        localSkillTokens.push(token);
+      }
+    }
+  }
+
+  return { skillsByTargetAndToken, localSkillTokens };
 }
 
 export function activeSkillReferences(
@@ -506,25 +599,6 @@ export function activeSkillReferences(
   return activeReferences;
 }
 
-function activeTokenReferences<T extends { token: string }>(
-  body: string,
-  references: T[],
-) {
-  if (references.length === 0) return [];
-  const byToken = new Map(
-    references.map((reference) => [reference.token, reference]),
-  );
-  const ordered: T[] = [];
-  for (const match of body.matchAll(/\S+/gu)) {
-    const token = trimTokenPunctuation(match[0]);
-    const reference = byToken.get(token);
-    if (!reference) continue;
-    ordered.push(reference);
-    byToken.delete(token);
-  }
-  return ordered;
-}
-
 function findNearestMentionedAgent(
   body: string,
   mentions: TeamHubActorRef[],
@@ -550,10 +624,6 @@ function findNearestMentionedAgent(
 
 function skillReferenceKey(target: string, token: string) {
   return `${target}\u0000${token}`;
-}
-
-function trimTokenPunctuation(token: string) {
-  return token.replace(/[.,!?;:()[\]{}]+$/, "");
 }
 
 function normalizeTokenLabel(

@@ -28,6 +28,8 @@ describe("Composer Document catalog", () => {
     const { result } = renderHook(
       () =>
         useComposerDocumentOptions({
+          accountId: "account",
+          roomId: "room",
           client: runtime.client,
           draftDocumentIds: [],
           roomDocuments: [],
@@ -36,7 +38,7 @@ describe("Composer Document catalog", () => {
       { wrapper },
     );
     expect(listLibraryDocuments).not.toHaveBeenCalled();
-    expect(result.current.documentsPending).toBe(false);
+    expect(result.current.draftDocumentIssues.size).toBe(0);
     act(() => result.current.onDocumentQueryChange(""));
     await waitFor(() => expect(listLibraryDocuments).toHaveBeenCalledTimes(1));
     await waitFor(() =>
@@ -68,6 +70,8 @@ describe("Composer Document catalog", () => {
     const { result } = renderHook(
       () =>
         useComposerDocumentOptions({
+          accountId: "account",
+          roomId: "room",
           client: runtime.client,
           draftDocumentIds: [],
           roomDocuments: [],
@@ -93,6 +97,45 @@ describe("Composer Document catalog", () => {
     ).toHaveLength(2);
   });
 
+  it("isolates late draft lookups by Room and Account even for the same ID", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let resolve!: (value: unknown) => void;
+    const stale = new Promise((done) => {
+      resolve = done;
+    });
+    const doc = { id: "doc", tenant_id: "tenant" };
+    const lookup = vi
+      .fn()
+      .mockReturnValueOnce(stale)
+      .mockReturnValueOnce({ ...doc, title: "Room B" })
+      .mockReturnValueOnce({ ...doc, title: "Account B" });
+    runtime.server.on("GET", "/v0/documents/{documentId}", lookup);
+    const { result, rerender } = renderHook(
+      (scope) =>
+        useComposerDocumentOptions({
+          ...scope,
+          client: runtime.client,
+          draftDocumentIds: ["doc", "doc"],
+          roomDocuments: [],
+          tenantId: "tenant",
+        }),
+      { wrapper, initialProps: { accountId: "a", roomId: "a" } },
+    );
+    await waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    expect(result.current.draftDocumentIssues.get("doc")?.kind).toBe("loading");
+    rerender({ accountId: "a", roomId: "b" });
+    await waitFor(() =>
+      expect(result.current.documents[0]?.title).toBe("Room B"),
+    );
+    rerender({ accountId: "b", roomId: "b" });
+    await waitFor(() =>
+      expect(result.current.documents[0]?.title).toBe("Account B"),
+    );
+    await act(async () => resolve({ ...doc, title: "Room A" }));
+    expect(result.current.documents[0]?.title).toBe("Account B");
+    expect(lookup).toHaveBeenCalledTimes(3);
+  });
+
   it("resolves references from a restored draft even before the picker opens", async () => {
     let resolve!: (value: unknown) => void;
     const getDocument = vi.fn(
@@ -106,6 +149,8 @@ describe("Composer Document catalog", () => {
     const { result } = renderHook(
       () =>
         useComposerDocumentOptions({
+          accountId: "account",
+          roomId: "room",
           client: runtime.client,
           draftDocumentIds: ["doc"],
           roomDocuments: [],
@@ -113,12 +158,14 @@ describe("Composer Document catalog", () => {
         }),
       { wrapper },
     );
-    expect(result.current.documentsPending).toBe(true);
+    expect(result.current.draftDocumentIssues.get("doc")?.kind).toBe("loading");
     await waitFor(() => expect(getDocument).toHaveBeenCalledOnce());
     await act(async () =>
       resolve({ id: "doc", tenant_id: "tenant", title: "Restored" }),
     );
-    await waitFor(() => expect(result.current.documentsPending).toBe(false));
+    await waitFor(() =>
+      expect(result.current.draftDocumentIssues.size).toBe(0),
+    );
     expect(result.current.documents).toEqual([
       expect.objectContaining({ id: "doc" }),
     ]);

@@ -4,7 +4,7 @@ import {
   useSuspenseInfiniteQuery,
   useSuspenseQuery,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 
 import { loadAllManifestPages } from "../members/manifest-pages";
@@ -107,20 +107,24 @@ export function useRoomChatData() {
     ...roomDocumentsQueryOptions(client, tenantId, roomId),
     retry: false,
   });
-  const [draftDocumentIds] = useState(() =>
-    readRoomComposerDraft({
-      accountId: identity.account.id,
-      roomId,
-      tenantId,
-    }).documentReferences.map((reference) => reference.documentId),
+  const draftDocumentIds = useMemo(
+    () =>
+      readRoomComposerDraft({
+        accountId: identity.account.id,
+        roomId,
+        tenantId,
+      }).documentReferences.map((reference) => reference.documentId),
+    [identity.account.id, roomId, tenantId],
   );
   const {
     documents: composerDocuments,
-    documentsPending,
+    draftDocumentIssues,
     onDocumentQueryChange,
     onLoadMoreDocuments,
     shareableDocuments,
   } = useComposerDocumentOptions({
+    accountId: identity.account.id,
+    roomId,
     client,
     draftDocumentIds,
     roomDocuments: roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
@@ -148,7 +152,7 @@ export function useRoomChatData() {
     composerDocuments,
     composition,
     createIssueMessage,
-    documentsPending,
+    draftDocumentIssues,
     forwardMessage,
     identity,
     lastAppliedRoomSeq,

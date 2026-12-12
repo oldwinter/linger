@@ -30,7 +30,10 @@ export function messageBodyBlocks(
         body,
         kind: "text",
         ...(textSegments.some(
-          (segment) => segment.type === "reference" || segment.type === "skill",
+          (segment) =>
+            segment.type === "reference" ||
+            segment.type === "skill" ||
+            segment.type === "document",
         )
           ? { segments: textSegments }
           : {}),

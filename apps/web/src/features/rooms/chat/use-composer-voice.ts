@@ -242,6 +242,7 @@ export function useComposerVoiceTurn({
     updateVoiceMode,
     prepareVoiceTurn,
     voiceModeEmpty:
+      !currentReferences.unresolvedDocuments.length &&
       isReferenceOnlyDraft(body, [
         ...currentReferences.documentReferences.map((ref) => ref.token),
         ...currentReferences.mentions.map((actor) =>

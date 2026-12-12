@@ -204,12 +204,29 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
       skill,
     ]),
   );
+  const documents = mentionContent.documents.size
+    ? mentionContent.documents
+    : new Map(documentReferences.map((doc) => [doc.content, doc]));
   const documentsByUrl = new Map(
-    documentReferences.map((document) => [
+    [...documents.values()].map((document) => [
       documentUrl(document.document_id),
       document,
     ]),
   );
+  const inlineLinks = new Map<string, InlineLink>();
+  for (const [token, mention] of mentionContent.tokens) {
+    inlineLinks.set(token, { ...mention, url: mentionUrl(mention.actorId) });
+  }
+  for (const [token, skill] of mentionContent.skills) {
+    inlineLinks.set(token, { ...skill, url: skillUrl(skill.key) });
+  }
+  for (const [token, doc] of documents) {
+    inlineLinks.set(token, {
+      label: doc.content,
+      source: doc.content,
+      url: documentUrl(doc.document_id),
+    });
+  }
   // Link targets change with the content; a new value only re-renders links.
   const links = { authorKind, mentionsByUrl, documentsByUrl, skillsByUrl };
 
@@ -239,13 +256,7 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
                   ),
                 ]
               : []),
-            structuredMentionPlugin(mentionContent.tokens),
-            ...(mentionContent.skills.size
-              ? [structuredSkillPlugin(mentionContent.skills)]
-              : []),
-            ...(documentReferences.length
-              ? [structuredDocumentPlugin(documentReferences)]
-              : []),
+            structuredReferencePlugin(inlineLinks),
           ]}
           skipHtml
           unwrapDisallowed
@@ -618,10 +629,14 @@ function prepareMentionContent(
 ) {
   const tokens = new Map<string, MentionToken>();
   const skills = new Map<string, SkillToken>();
+  const documents = new Map<string, TeamHubMessageDocumentSegment>();
   const safeSegments = Array.isArray(segments) ? segments : undefined;
   const hasStructuredSegments = Boolean(
     safeSegments?.some(
-      (segment) => segment.type === "reference" || segment.type === "skill",
+      (segment) =>
+        segment.type === "reference" ||
+        segment.type === "skill" ||
+        segment.type === "document",
     ),
   );
   if (!hasStructuredSegments) {
@@ -636,17 +651,25 @@ function prepareMentionContent(
         });
       }
     }
-    return { body, skills, tokens };
+    return { body, documents, skills, tokens };
   }
 
-  // Preserve each reference and skill position and identity through Markdown parsing.
+  // Preserve each structured segment's position and identity through Markdown parsing.
   const literalTokens = new Set(
-    body.match(/LINGER(?:MENTION|SKILL)\d+END/g) ?? [],
+    body.match(/LINGER(?:MENTION|SKILL|DOCUMENT)\d+END/g) ?? [],
   );
   let tokenId = 0;
   let skillTokenId = 0;
+  let documentTokenId = 0;
   const content = safeSegments!
     .map((segment, index) => {
+      if (segment.type === "document") {
+        let token = `LINGERDOCUMENT${documentTokenId++}END`;
+        while (literalTokens.has(token))
+          token = `LINGERDOCUMENT${documentTokenId++}END`;
+        documents.set(token, segment);
+        return token;
+      }
       if (segment.type === "skill") {
         const rawContent = segment.content ?? "";
         let token = `LINGERSKILL${skillTokenId++}END`;
@@ -688,11 +711,17 @@ function prepareMentionContent(
       return gap + token;
     })
     .join("");
-  return { body: content, skills, tokens };
+  return { body: content, documents, skills, tokens };
 }
 
-function structuredSkillPlugin(skillsByToken: Map<string, SkillToken>) {
-  const tokens = [...skillsByToken.keys()].sort(
+interface InlineLink {
+  label: string;
+  source: string;
+  url: string;
+}
+
+function structuredReferencePlugin(linksByToken: Map<string, InlineLink>) {
+  const tokens = [...linksByToken.keys()].sort(
     (first, second) => second.length - first.length,
   );
   const tokenPattern = tokens.length
@@ -701,14 +730,14 @@ function structuredSkillPlugin(skillsByToken: Map<string, SkillToken>) {
 
   return () => (tree: MarkdownNode) => {
     if (tokenPattern) {
-      replaceSkillText(tree, skillsByToken, tokenPattern);
+      replaceReferenceText(tree, linksByToken, tokenPattern);
     }
   };
 }
 
-function replaceSkillText(
+function replaceReferenceText(
   parent: MarkdownNode,
-  skillsByToken: Map<string, SkillToken>,
+  linksByToken: Map<string, InlineLink>,
   tokenPattern: RegExp,
   inactive = false,
 ) {
@@ -721,136 +750,20 @@ function replaceSkillText(
   if (literal && parent.value) {
     parent.value = parent.value.replace(
       tokenPattern,
-      (token) => skillsByToken.get(token)?.source ?? token,
+      (token) => linksByToken.get(token)?.source ?? token,
     );
   }
   if (parent.url) {
     parent.url = parent.url.replace(
       tokenPattern,
-      (token) => skillsByToken.get(token)?.source ?? token,
-    );
-  }
-  if (!parent.children) return;
-  parent.children = parent.children.flatMap<MarkdownNode>((child) => {
-    if (child.type !== "text" || !child.value) {
-      replaceSkillText(child, skillsByToken, tokenPattern, literal);
-      return [child];
-    }
-    return child.value
-      .split(tokenPattern)
-      .filter(Boolean)
-      .map<MarkdownNode>((part) => {
-        const skill = skillsByToken.get(part);
-        return skill && !literal
-          ? {
-              children: [{ type: "text", value: skill.label }],
-              type: "link",
-              url: skillUrl(skill.key),
-            }
-          : { type: "text", value: skill?.source ?? part };
-      });
-  });
-}
-
-function structuredMentionPlugin(mentionsByToken: Map<string, MentionToken>) {
-  const tokens = [...mentionsByToken.keys()].sort(
-    (first, second) => second.length - first.length,
-  );
-  const tokenPattern = tokens.length
-    ? new RegExp(`(${tokens.map(escapeRegularExpression).join("|")})`, "g")
-    : null;
-
-  return () => (tree: MarkdownNode) => {
-    if (tokenPattern) {
-      replaceMentionText(tree, mentionsByToken, tokenPattern);
-    }
-  };
-}
-
-function structuredDocumentPlugin(documents: TeamHubMessageDocumentSegment[]) {
-  const documentsByToken = new Map(
-    documents.map((document) => [document.content, document]),
-  );
-  const tokens = [...documentsByToken.keys()].sort(
-    (first, second) => second.length - first.length,
-  );
-  const tokenPattern = tokens.length
-    ? new RegExp(`(${tokens.map(escapeRegularExpression).join("|")})`, "g")
-    : null;
-
-  return () => (tree: MarkdownNode) => {
-    if (tokenPattern) {
-      replaceDocumentText(tree, documentsByToken, tokenPattern);
-    }
-  };
-}
-
-function replaceDocumentText(
-  parent: MarkdownNode,
-  documentsByToken: Map<string, TeamHubMessageDocumentSegment>,
-  tokenPattern: RegExp,
-) {
-  if (
-    !parent.children ||
-    parent.type === "code" ||
-    parent.type === "inlineCode" ||
-    parent.type === "link" ||
-    parent.type === "linkReference"
-  ) {
-    return;
-  }
-
-  parent.children = parent.children.flatMap<MarkdownNode>((child) => {
-    if (child.type !== "text" || !child.value) {
-      replaceDocumentText(child, documentsByToken, tokenPattern);
-      return [child];
-    }
-
-    return child.value
-      .split(tokenPattern)
-      .filter(Boolean)
-      .map<MarkdownNode>((part) => {
-        const document = documentsByToken.get(part);
-        return document
-          ? {
-              children: [{ type: "text", value: part }],
-              type: "link",
-              url: documentUrl(document.document_id),
-            }
-          : { type: "text", value: part };
-      });
-  });
-}
-
-function replaceMentionText(
-  parent: MarkdownNode,
-  mentionsByToken: Map<string, MentionToken>,
-  tokenPattern: RegExp,
-  inactive = false,
-) {
-  const literal =
-    inactive ||
-    parent.type === "code" ||
-    parent.type === "inlineCode" ||
-    parent.type === "link" ||
-    parent.type === "linkReference";
-  if (literal && parent.value) {
-    parent.value = parent.value.replace(
-      tokenPattern,
-      (token) => mentionsByToken.get(token)?.source ?? token,
-    );
-  }
-  if (parent.url) {
-    parent.url = parent.url.replace(
-      tokenPattern,
-      (token) => mentionsByToken.get(token)?.source ?? token,
+      (token) => linksByToken.get(token)?.source ?? token,
     );
   }
   if (!parent.children) return;
 
   parent.children = parent.children.flatMap<MarkdownNode>((child) => {
     if (child.type !== "text" || !child.value) {
-      replaceMentionText(child, mentionsByToken, tokenPattern, literal);
+      replaceReferenceText(child, linksByToken, tokenPattern, literal);
       return [child];
     }
 
@@ -858,14 +771,14 @@ function replaceMentionText(
       .split(tokenPattern)
       .filter(Boolean)
       .map<MarkdownNode>((part) => {
-        const mention = mentionsByToken.get(part);
-        return mention && !literal
+        const link = linksByToken.get(part);
+        return link && !literal
           ? {
-              children: [{ type: "text", value: mention.label }],
+              children: [{ type: "text", value: link.label }],
               type: "link",
-              url: mentionUrl(mention.actorId),
+              url: link.url,
             }
-          : { type: "text", value: mention?.source ?? part };
+          : { type: "text", value: link?.source ?? part };
       });
   });
 }

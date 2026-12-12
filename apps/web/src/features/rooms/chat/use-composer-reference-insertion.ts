@@ -4,6 +4,7 @@ import { composerMessages } from "./composer.messages";
 import type { MessageComposerProps } from "./message-composer";
 import {
   formatDocumentToken,
+  editDocumentReferences,
   formatSkillToken,
   type MessageDocumentOption,
   type MessageSkillOption,
@@ -125,12 +126,13 @@ export function useComposerReferenceInsertion({
             ),
             resolved,
           ]);
-          selectedDocumentsRef.current = [
-            ...selectedDocumentsRef.current.filter(
-              (item) => item.documentId !== resolved.documentId,
-            ),
-            { documentId: resolved.documentId, token },
-          ];
+          selectedDocumentsRef.current = editDocumentReferences(
+            initialBody,
+            next.body,
+            next.cursor,
+            selectedDocumentsRef.current,
+            { start: selection.start, token, documentId: resolved.documentId },
+          );
           updateBody(next.body, documentContexts, [
             ...documentOptions.filter(
               (item) => item.documentId !== resolved.documentId,
@@ -162,13 +164,13 @@ export function useComposerReferenceInsertion({
       (actor) =>
         lookupMentionToken(actor, selectedMentionTokensRef.current) !== token,
     );
-    selectedDocumentsRef.current = [
-      ...selectedDocumentsRef.current.filter((item) => item.token !== token),
-      {
-        documentId: document.documentId,
-        token,
-      },
-    ];
+    selectedDocumentsRef.current = editDocumentReferences(
+      body,
+      next.body,
+      next.cursor,
+      selectedDocumentsRef.current,
+      { start: mentionQuery.start, token, documentId: document.documentId },
+    );
     updateBody(next.body);
     closePicker();
   }

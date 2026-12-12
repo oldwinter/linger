@@ -669,7 +669,6 @@ function ConversationMessageRow({
         authorKind={message.author.kind}
         body={block.body}
         segments={block.segments}
-        documentReferences={documentSegments}
         documentTitles={documentTitles}
         mentions={presentationMentions}
         onOpenActor={onOpenProfile}

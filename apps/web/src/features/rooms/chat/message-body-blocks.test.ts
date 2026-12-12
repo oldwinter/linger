@@ -56,7 +56,20 @@ describe("messageBodyBlocks", () => {
         card,
       ]),
     ).toEqual([
-      { body: "Review @Plan", kind: "text" },
+      {
+        body: "Review @Plan",
+        kind: "text",
+        segments: [
+          { content: "Review ", type: "text" },
+          {
+            content: "@Plan",
+            document_id: "document-plan",
+            presentation: "inline",
+            type: "document",
+          },
+          { content: "\n", type: "text" },
+        ],
+      },
       { kind: "document_card", segment: card },
     ]);
   });

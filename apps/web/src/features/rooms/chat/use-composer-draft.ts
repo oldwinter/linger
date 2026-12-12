@@ -1,6 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 
-import type { TeamHubMessageSkillReference } from "@/features/teamhub/teamhub-message-content";
+import {
+  findTeamHubMessageTokenMatches,
+  type TeamHubMessageSkillReference,
+} from "@/features/teamhub/teamhub-message-content";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import type {
@@ -11,6 +14,7 @@ import { composerMessages } from "./composer.messages";
 import type { MessageComposerDraft } from "./message-composer";
 import {
   activeDocumentReferences,
+  editDocumentReferences,
   activeSkillReferences,
   type MessageDocumentOption,
   type MessageSkillOption,
@@ -21,6 +25,7 @@ import {
   lookupMentionToken,
   omitDepartedMentions,
 } from "./message-mentions";
+import type { DraftDocumentIssue } from "./use-composer-document-options";
 import type { ComposerVoiceState } from "./use-composer-voice";
 
 export const TEAMHUB_MESSAGE_MAX_LENGTH = 50_000;
@@ -31,6 +36,7 @@ export interface ComposerDraftInput {
   catalogDocumentOptions: MessageDocumentOption[];
   directAgent?: TeamHubActorRef;
   documentOptionsReady?: boolean;
+  draftDocumentIssues?: ReadonlyMap<string, DraftDocumentIssue>;
   initialDocumentContexts: RoomComposerDocumentContext[];
   initialDocumentReferences: RoomComposerDocumentReference[];
   initialMentions: TeamHubActorRef[];
@@ -55,6 +61,7 @@ export function useComposerDraft({
   catalogDocumentOptions,
   directAgent,
   documentOptionsReady,
+  draftDocumentIssues,
   initialDocumentContexts,
   initialDocumentReferences,
   initialMentions,
@@ -150,11 +157,41 @@ export function useComposerDraft({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- membership is the trigger
   }, [memberKey]);
 
+  const undoDocuments = useRef<{
+    body: string;
+    references: RoomComposerDocumentReference[];
+  } | null>(null);
+  function editBody(value: string, caret: number, inputType?: string) {
+    const previous = selectedDocumentsRef.current;
+    const undo = undoDocuments.current;
+    const next =
+      inputType === "historyUndo" && undo?.body === value
+        ? undo.references
+        : editDocumentReferences(body, value, caret, previous);
+    selectedDocumentsRef.current = next;
+    updateBody(value);
+    if (next.length < previous.length)
+      undoDocuments.current = { body, references: previous };
+  }
+
+  function removeDocumentReference(reference: RoomComposerDocumentReference) {
+    const start = findTeamHubMessageTokenMatches(body, [reference.token])[
+      reference.occurrence ?? 0
+    ]?.index;
+    if (start === undefined) return;
+    pendingCaretRef.current = start;
+    editBody(
+      body.slice(0, start) + body.slice(start + reference.token.length),
+      start,
+    );
+  }
+
   function updateBody(
     nextBody: string,
     nextDocumentContexts = documentContexts,
     nextDocumentOptions = documentOptions,
   ) {
+    undoDocuments.current = null;
     bodyRef.current = nextBody;
     setBody(nextBody);
     setMessageError(
@@ -199,6 +236,7 @@ export function useComposerDraft({
       directAgent,
       documentOptions: nextDocumentOptions,
       documentOptionsReady,
+      draftDocumentIssues,
       documentReferences: selectedDocumentsRef.current,
       mentionOptions,
       mentions: selectedMentionsRef.current,
@@ -214,6 +252,8 @@ export function useComposerDraft({
     currentReferences,
     documentContexts,
     documentOptions,
+    editBody,
+    removeDocumentReference,
     highlightContentRef,
     isComposing,
     lengthStatusId,
@@ -291,6 +331,7 @@ function resolveAvailableComposerReferences({
   directAgent,
   documentOptions,
   documentOptionsReady,
+  draftDocumentIssues,
   documentReferences,
   mentionOptions,
   mentions,
@@ -303,6 +344,7 @@ function resolveAvailableComposerReferences({
   directAgent?: TeamHubActorRef;
   documentOptions: MessageDocumentOption[];
   documentOptionsReady?: boolean;
+  draftDocumentIssues?: ReadonlyMap<string, DraftDocumentIssue>;
   documentReferences: RoomComposerDocumentReference[];
   mentionOptions: TeamHubActorRef[];
   mentions: TeamHubActorRef[];
@@ -335,11 +377,25 @@ function resolveAvailableComposerReferences({
   );
 
   const activeDocuments = activeDocumentReferences(body, documentReferences);
-  const availableDocuments = activeDocuments.filter((reference) => {
-    if (findDocumentOption(reference, documentOptions)) return true;
-    if (documentOptionsReady === false) pendingAvailability = true;
-    return documentOptionsReady !== true;
-  });
+  const unresolvedDocuments: {
+    reference: RoomComposerDocumentReference;
+    issue: DraftDocumentIssue;
+  }[] = [];
+  for (const reference of activeDocuments) {
+    const issue = draftDocumentIssues?.get(reference.documentId);
+    if (issue) {
+      unresolvedDocuments.push({ reference, issue });
+    } else if (
+      !findDocumentOption(reference, documentOptions) &&
+      documentOptionsReady !== undefined
+    ) {
+      unresolvedDocuments.push({
+        reference,
+        issue: { kind: documentOptionsReady ? "unavailable" : "loading" },
+      });
+    }
+  }
+  if (unresolvedDocuments.length) pendingAvailability = true;
 
   const activeSkills = activeSkillReferences(
     body,
@@ -362,7 +418,8 @@ function resolveAvailableComposerReferences({
   });
 
   return {
-    documentReferences: availableDocuments,
+    documentReferences: activeDocuments,
+    unresolvedDocuments,
     mentions: availableMentions,
     mentionTokens: availableMentionTokens,
     pendingAvailability,

@@ -49,6 +49,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { cn } from "@/lib/cn";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import {
+  documentReferenceKey,
   findTeamHubMessageTokenMatches,
   teamHubActorMentionTokens,
 } from "@/features/teamhub/teamhub-message-content";
@@ -94,14 +95,14 @@ import {
 import { ComposerSlashMenu } from "./composer-slash-menu";
 import { buildMentionTokenMap } from "./message-mentions";
 import {
-  buildSkillTokenMap,
-  lookupSkillToken,
+  composerSkillHighlights,
   type ComposerSlashCommand,
   type MessageDocumentOption,
   type MessageSkillOption,
 } from "./message-composer-references";
 import { useAgentMentionStyle } from "./agent-mention-style";
 import { useComposerAttachments } from "./use-composer-attachments";
+import type { DraftDocumentIssue } from "./use-composer-document-options";
 import { useComposerDocumentPaste } from "./use-composer-document-paste";
 import {
   findDocumentOption,
@@ -214,6 +215,7 @@ export interface MessageComposerProps {
   documentMentionsEnabled?: boolean;
   documentOptions?: MessageDocumentOption[];
   documentOptionsReady?: boolean;
+  draftDocumentIssues?: ReadonlyMap<string, DraftDocumentIssue>;
   /** Where sent messages are kept for ArrowUp and ArrowDown to bring back. */
   historyScope?: RoomDraftScope;
   /** A collaboration Room with Agents; warns before sending without one. */
@@ -355,6 +357,7 @@ function useMessageComposer(
     documentMentionsEnabled = true,
     documentOptions: catalogDocumentOptions = EMPTY_CATALOG_DOCUMENT_OPTIONS,
     documentOptionsReady,
+    draftDocumentIssues,
     historyScope,
     initialDocumentReferences = EMPTY_DOCUMENT_REFERENCES,
     initialDocumentContexts = EMPTY_DOCUMENT_CONTEXTS,
@@ -430,6 +433,7 @@ function useMessageComposer(
     catalogDocumentOptions,
     directAgent,
     documentOptionsReady,
+    draftDocumentIssues,
     initialDocumentContexts,
     initialDocumentReferences,
     initialMentions,
@@ -590,6 +594,8 @@ function useMessageComposer(
     documentMentionsEnabled,
     documentOptions: draft.documentOptions,
     documentReferences: currentReferences.documentReferences,
+    unresolvedDocuments: currentReferences.unresolvedDocuments,
+    removeDocumentReference: draft.removeDocumentReference,
     dismissQuoteReply: quoteReply.dismissQuoteReply,
     effectiveSkillSourceFilter: picker.effectiveSkillSourceFilter,
     fileInputRef: attachments.fileInputRef,
@@ -649,7 +655,7 @@ function useMessageComposer(
     submitting: draft.submitting,
     textareaRef: draft.textareaRef,
     triggerCommandPrefix,
-    updateBody,
+    editBody: draft.editBody,
     updateMentionQuery: picker.updateMentionQuery,
     voiceMode: voice.voiceMode,
     visibleBody: draft.visibleBody,
@@ -719,6 +725,7 @@ function MessageComposerView({
     : [];
   const compact =
     documentContexts.length === 0 &&
+    controller.unresolvedDocuments.length === 0 &&
     selectedContextMessages.length === 0 &&
     selectedFiles.length === 0 &&
     !attachmentError &&
@@ -750,6 +757,42 @@ function MessageComposerView({
         data-compact={compact || undefined}
       >
         {voiceModeTarget ? <VoiceMaterialsPreview /> : null}
+        {controller.unresolvedDocuments.map(({ reference, issue }) => (
+          <div
+            className="flex flex-wrap items-center gap-1 px-2 py-1 text-xs text-app-muted"
+            key={documentReferenceKey(reference)}
+            role={issue.kind === "loading" ? "status" : "alert"}
+          >
+            <span className="max-w-full truncate font-medium text-app-ink">
+              {reference.token}
+            </span>
+            <span className="flex-1">
+              {t(
+                issue.kind === "loading"
+                  ? composerMessages.referencesLoadingRetry
+                  : issue.kind === "failed"
+                    ? composerMessages.documentsOutsideRoomFailed
+                    : composerMessages.documentReferencesUnavailable,
+              )}
+            </span>
+            {issue.kind === "failed" ? (
+              <Button size="compact" onClick={issue.retry}>
+                {t(commonMessages.retry)}
+              </Button>
+            ) : null}
+            <Button
+              size="compact"
+              tone="ghost"
+              data-voice-risk="never"
+              aria-label={t(composerMessages.removeFile, {
+                name: reference.token,
+              })}
+              onClick={() => controller.removeDocumentReference(reference)}
+            >
+              {t(commonMessages.remove)}
+            </Button>
+          </div>
+        ))}
         <DocumentContextChips
           contexts={documentContexts}
           onOpen={onOpenDocumentContext}
@@ -934,7 +977,7 @@ function ComposerEditor({
     submitting,
     textareaRef,
     triggerCommandPrefix,
-    updateBody,
+    editBody,
     updateMentionQuery,
     visibleBody,
     voiceMode,
@@ -994,7 +1037,11 @@ function ComposerEditor({
         maxLength={TEAMHUB_MESSAGE_MAX_LENGTH}
         onChange={(event) => {
           peek.typed(event.target.value.length);
-          updateBody(event.target.value);
+          editBody(
+            event.target.value,
+            event.target.selectionStart,
+            (event.nativeEvent as InputEvent).inputType,
+          );
           updateMentionQuery(
             event.target.value,
             event.target.selectionStart ?? event.target.value.length,
@@ -1151,6 +1198,7 @@ function ComposerSendControls({
     disabled,
     documentContexts,
     draftHasMentions,
+    unresolvedDocuments,
     fileInputRef,
     handleFiles,
     onCancel,
@@ -1227,6 +1275,7 @@ function ComposerSendControls({
         disabled ||
         submitting ||
         resolvingDocumentLinks > 0 ||
+        unresolvedDocuments.length > 0 ||
         body.trim().length > TEAMHUB_MESSAGE_MAX_LENGTH ||
         selectedFiles.some((attachment) => attachment.status !== "ready") ||
         (!body.trim() &&
@@ -1311,28 +1360,11 @@ function DocumentContextChips({
   );
 }
 
-type ComposerReferenceMatch =
-  | {
-      actor: TeamHubActorRef;
-      end: number;
-      kind: "actor";
-      start: number;
-      token: string;
-    }
-  | {
-      document: MessageDocumentOption;
-      end: number;
-      kind: "document";
-      start: number;
-      token: string;
-    }
-  | {
-      end: number;
-      kind: "skill";
-      skill: MessageSkillOption;
-      start: number;
-      token: string;
-    };
+type ComposerReferenceMatch = { start: number; end: number; token: string } & (
+  | { kind: "actor"; actor: TeamHubActorRef }
+  | { kind: "document"; document: MessageDocumentOption }
+  | { kind: "skill"; skill: MessageSkillOption }
+);
 
 interface ComposerComposition {
   start: number;
@@ -1499,84 +1531,47 @@ function findComposerReferenceMatches(
       ),
     ),
   );
-  const documentsByToken = new Map<string, MessageDocumentOption>();
+  const documentsByOccurrence = new Map<string, MessageDocumentOption>();
   for (const reference of documentReferences) {
     const document = findDocumentOption(reference, documentOptions);
-    if (document) documentsByToken.set(reference.token, document);
+    if (document)
+      documentsByOccurrence.set(documentReferenceKey(reference), document);
   }
-  const skillsByTargetAndToken = new Map<string, MessageSkillOption>(
-    skillReferences.flatMap((reference) => {
-      const skill = skillOptions.find(
-        (option) =>
-          option.agent.id === reference.target &&
-          option.manifestVersion === reference.manifestVersion &&
-          option.skillId === reference.skillId,
-      );
-      return skill
-        ? [[`${reference.target}\u0000${reference.token}`, skill] as const]
-        : [];
-    }),
+  const { skillsByTargetAndToken, localSkillTokens } = composerSkillHighlights(
+    skillReferences,
+    skillOptions,
   );
-  // Also highlight local inherited skill tokens (which have no structured TeamHub skillReference).
-  const localSkillTokens: string[] = [];
-  if (hasLocalSkillOptions) {
-    const tokenMap = buildSkillTokenMap(skillOptions);
-    for (const option of skillOptions) {
-      if (option.structured !== false) continue;
-      const token = lookupSkillToken(tokenMap, option);
-      const key = `${option.agent.id}\u0000${token}`;
-      if (!skillsByTargetAndToken.has(key)) {
-        skillsByTargetAndToken.set(key, option);
-        localSkillTokens.push(token);
-      }
-    }
-  }
-
   const matches: ComposerReferenceMatch[] = [];
   let activeAgentId: string | null =
     directAgent?.kind === "agent" ? directAgent.id : null;
   const tokens = new Set([
     ...actorsByToken.keys(),
-    ...documentsByToken.keys(),
+    ...documentReferences.map((ref) => ref.token),
     ...skillReferences.map((reference) => reference.token),
     ...localSkillTokens,
   ]);
   for (const match of findTeamHubMessageTokenMatches(body, tokens)) {
-    const start = match.index ?? 0;
+    const position = {
+      start: match.index,
+      end: match.index + match.token.length,
+      token: match.token,
+    };
     const actor = actorsByToken.get(match.token);
     if (actor) {
       activeAgentId = actor.kind === "agent" ? actor.id : null;
-      matches.push({
-        actor,
-        end: start + match.token.length,
-        kind: "actor",
-        start,
-        token: match.token,
-      });
+      matches.push({ ...position, kind: "actor", actor });
       continue;
     }
     const skill = activeAgentId
       ? skillsByTargetAndToken.get(`${activeAgentId}\u0000${match.token}`)
       : undefined;
     if (skill) {
-      matches.push({
-        end: start + match.token.length,
-        kind: "skill",
-        skill,
-        start,
-        token: match.token,
-      });
+      matches.push({ ...position, kind: "skill", skill });
       continue;
     }
-    const document = documentsByToken.get(match.token);
+    const document = documentsByOccurrence.get(documentReferenceKey(match));
     if (document) {
-      matches.push({
-        document,
-        end: start + match.token.length,
-        kind: "document",
-        start,
-        token: match.token,
-      });
+      matches.push({ ...position, kind: "document", document });
     }
   }
   return matches;

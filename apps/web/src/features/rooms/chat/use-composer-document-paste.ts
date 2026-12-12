@@ -1,11 +1,13 @@
 import type { ClipboardEvent } from "react";
 
 import { readDocumentClipboardLink } from "@/features/rooms/files/document-clipboard-link";
+import { findTeamHubMessageTokenMatches } from "@/features/teamhub/teamhub-message-content";
 import { translate } from "@/i18n/language";
 import { composerMessages } from "./composer.messages";
 import type { MessageComposerProps } from "./message-composer";
 import {
   formatDocumentToken,
+  editDocumentReferences,
   type MessageDocumentOption,
   parseInternalDocumentLink,
 } from "./message-composer-references";
@@ -91,16 +93,63 @@ export function useComposerDocumentPaste({
       ),
       provisional,
     ]);
-    selectedDocumentsRef.current = [
-      ...selectedDocumentsRef.current.filter(
-        (item) => item.documentId !== provisional.documentId,
-      ),
-      { documentId: provisional.documentId, token: provisionalToken },
-    ];
+    selectedDocumentsRef.current = editDocumentReferences(
+      bodyBeforePaste,
+      provisionalBody,
+      pendingCaretRef.current,
+      selectedDocumentsRef.current,
+      {
+        start: tokenStart,
+        token: provisionalToken,
+        documentId: provisional.documentId,
+      },
+    );
     updateBody(provisionalBody, documentContexts, provisionalOptions);
     closePicker();
     resolvingDocumentLinksRef.current += 1;
     setResolvingDocumentLinks(resolvingDocumentLinksRef.current);
+    function replacePending(
+      replacement: string,
+      resolved?: MessageDocumentOption,
+    ) {
+      const current = bodyRef.current;
+      const matches = findTeamHubMessageTokenMatches(current, [
+        provisionalToken,
+      ]);
+      const starts = selectedDocumentsRef.current.flatMap((ref) => {
+        if (
+          ref.documentId !== provisional.documentId ||
+          ref.token !== provisionalToken
+        )
+          return [];
+        return matches[ref.occurrence ?? 0]?.index ?? [];
+      });
+      const start = starts.includes(tokenStart)
+        ? tokenStart
+        : starts.length === 1
+          ? starts[0]
+          : undefined;
+      if (start === undefined) return;
+      const next =
+        current.slice(0, start) +
+        replacement +
+        current.slice(start + provisionalToken.length);
+      selectedDocumentsRef.current = editDocumentReferences(
+        current,
+        next,
+        start + replacement.length,
+        selectedDocumentsRef.current,
+        resolved
+          ? { start, token: replacement, documentId: resolved.documentId }
+          : undefined,
+      );
+      updateBody(
+        next,
+        documentContexts,
+        resolved ? [...documentOptions, resolved] : documentOptions,
+      );
+    }
+
     void resolve(link)
       .then((resolved) => {
         if (
@@ -112,42 +161,21 @@ export function useComposerDocumentPaste({
         }
         const options = [...documentOptions, resolved];
         const token = formatDocumentToken(resolved, options);
-        const nextBody = replacePendingDocumentToken(
-          bodyRef.current,
-          tokenStart,
-          provisionalToken,
-          token,
-        );
         setResolvedDocumentOptions((current) => [
           ...current.filter(
             (option) => option.documentId !== resolved.documentId,
           ),
           resolved,
         ]);
-        selectedDocumentsRef.current = [
-          ...selectedDocumentsRef.current.filter(
-            (item) => item.documentId !== resolved.documentId,
-          ),
-          { documentId: resolved.documentId, token },
-        ];
-        updateBody(nextBody, documentContexts, options);
+        replacePending(token, resolved);
       })
       .catch((error) => {
-        const restoredBody = replacePendingDocumentToken(
-          bodyRef.current,
-          tokenStart,
-          provisionalToken,
-          pasted,
-        );
         setResolvedDocumentOptions((current) =>
           current.filter(
             (option) => option.documentId !== provisional.documentId,
           ),
         );
-        selectedDocumentsRef.current = selectedDocumentsRef.current.filter(
-          (item) => item.documentId !== provisional.documentId,
-        );
-        updateBody(restoredBody, documentContexts, documentOptions);
+        replacePending(pasted);
         setMessageError(
           error instanceof Error
             ? error.message
@@ -196,33 +224,20 @@ export function useComposerDocumentPaste({
     const nextBody = `${before}${prefix}${token}${suffix}${after}`;
     pendingCaretRef.current =
       before.length + prefix.length + token.length + suffix.length;
-    selectedDocumentsRef.current = [
-      ...selectedDocumentsRef.current.filter((item) => item.token !== token),
+    selectedDocumentsRef.current = editDocumentReferences(
+      body,
+      nextBody,
+      pendingCaretRef.current,
+      selectedDocumentsRef.current,
       {
-        documentId: document.documentId,
+        start: before.length + prefix.length,
         token,
+        documentId: document.documentId,
       },
-    ];
+    );
     updateBody(nextBody);
     closePicker();
   }
 
   return { handlePaste };
-}
-
-function replacePendingDocumentToken(
-  body: string,
-  expectedStart: number,
-  pendingToken: string,
-  replacement: string,
-) {
-  if (
-    body.slice(expectedStart, expectedStart + pendingToken.length) ===
-    pendingToken
-  ) {
-    return `${body.slice(0, expectedStart)}${replacement}${body.slice(expectedStart + pendingToken.length)}`;
-  }
-  const match = body.indexOf(pendingToken);
-  if (match < 0 || match !== body.lastIndexOf(pendingToken)) return body;
-  return `${body.slice(0, match)}${replacement}${body.slice(match + pendingToken.length)}`;
 }
