@@ -2,6 +2,7 @@ import { File01Icon } from "@hugeicons/core-free-icons";
 import { memo } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { formatLocale, type Translation } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { dateTimeFormat } from "@/lib/date-format";
@@ -11,8 +12,12 @@ import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { ActorAvatar } from "../members/actor-avatar";
 
 import { composerMessages } from "./composer.messages";
+import type { MessageDocumentOption } from "./message-composer-references";
 import { formatMentionToken } from "./message-mentions";
-import type { AtPickerItem } from "./use-composer-picker";
+
+export type MentionPickerItem =
+  | { actor: TeamHubActorRef; kind: "actor" }
+  | { document: MessageDocumentOption; kind: "document" };
 
 const composerDateFormatters = new Map<string, Intl.DateTimeFormat>();
 
@@ -61,8 +66,8 @@ export const MentionOption = memo(function MentionOption({
   computerLabel?: string;
   id: string;
   index: number;
-  item: AtPickerItem;
-  onSelect: (item: AtPickerItem) => void;
+  item: MentionPickerItem;
+  onSelect: (item: MentionPickerItem) => void;
   onSelectionChange: (index: number) => void;
   posInSet?: number;
   setSize?: number;
