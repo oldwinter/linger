@@ -22,6 +22,7 @@ import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { ChannelBrandIcon } from "../channel-icon";
 import { RoomArchivedBanner } from "../room-archived-banner";
@@ -789,7 +790,12 @@ export function RoomChatComposerSection({
                   shortcut: btwCabinShortcutLabel(),
                 })}
                 aria-pressed={Boolean(btwCabinOpen)}
-                className="inline-flex min-h-11 items-center rounded-lg px-2 text-xs font-medium text-app-muted transition-colors duration-150 motion-reduce:transition-none hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-7"
+                className={cn(
+                  "inline-flex min-h-11 items-center rounded-full border px-2.5 text-xs font-medium transition-colors duration-150 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-7",
+                  btwCabinOpen
+                    ? "border-foreground/25 bg-muted text-foreground"
+                    : "border-border/80 bg-muted/50 text-muted-foreground hover:border-border-hover hover:bg-muted hover:text-foreground",
+                )}
                 data-testid="composer-btw-trigger"
                 onClick={() =>
                   openBtwCabin(

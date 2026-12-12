@@ -1,7 +1,6 @@
 import {
   ComputerIcon,
   Moon02Icon,
-  SidebarLeftIcon,
   Sun02Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -81,10 +80,13 @@ const THEME_OPTIONS = [
   readonly icon: typeof ComputerIcon;
 }>;
 
-function GeneralPreferencesSection() {
+function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
   const { language, t } = useTranslation();
   const [failed, setFailed] = useState(false);
   const [switching, setSwitching] = useState(false);
+  const [navCustomizerOpen, setNavCustomizerOpen] = useState(false);
+  const { preferences, resetPreferences, updatePreferences } =
+    usePrimaryNavPreferences(accountId);
 
   function choose(value: string) {
     if (!isLanguage(value) || value === language) return;
@@ -126,8 +128,34 @@ function GeneralPreferencesSection() {
             </Select>
           </div>
         </SettingRow>
+        <AppearanceSettingRow />
+        <SettingRow
+          description={t(
+            navigationMessages.customizeNavigationSettingsDescription,
+          )}
+          label={t(navigationMessages.customizeNavigationSettingsTitle)}
+        >
+          <Button
+            onClick={() => setNavCustomizerOpen(true)}
+            size="compact"
+            tone="secondary"
+          >
+            {t(navigationMessages.customizeNavigationButton)}
+          </Button>
+        </SettingRow>
+        <DesktopNotificationsSettings accountId={accountId} embedded />
         <DesktopPreventSleep hint={null} />
       </SettingsCard>
+      {navCustomizerOpen ? (
+        <Suspense fallback={null}>
+          <PrimaryNavCustomizerDialog
+            onChange={updatePreferences}
+            onClose={() => setNavCustomizerOpen(false)}
+            onReset={resetPreferences}
+            preferences={preferences}
+          />
+        </Suspense>
+      ) : null}
     </SettingsSection>
   );
 }
@@ -198,13 +226,7 @@ export function AccountSettingsPage() {
         </p>
       ) : null}
 
-      <GeneralPreferencesSection />
-
-      <AppearanceSettings />
-
-      <PrimaryNavigationSettings accountId={accountId} />
-
-      <DesktopNotificationsSettings accountId={accountId} />
+      <GeneralPreferencesSection accountId={accountId} />
 
       <BrowserPreferencesSettings />
       {!hideCredentials && changeAccountOpen && accountQuery.data ? (
@@ -269,9 +291,9 @@ export function AccountSettingsPage() {
   );
 }
 
-function AppearanceSettings() {
+function AppearanceSettingRow() {
   const t = useT();
-  const headingId = useId();
+  const labelId = useId();
   const { preference, setPreference } = useTheme();
   const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const hasSelectedPreference = THEME_OPTIONS.some(
@@ -301,102 +323,43 @@ function AppearanceSettings() {
   }
 
   return (
-    <section
-      aria-labelledby={headingId}
-      className="rounded-2xl border border-border bg-background p-6"
+    <SettingRow
+      description={t(themeMessages.appearanceHint)}
+      label={<span id={labelId}>{t(themeMessages.appearance)}</span>}
     >
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0">
-          <h2 className="text-sm font-medium text-foreground" id={headingId}>
-            {t(themeMessages.appearance)}
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {t(themeMessages.appearanceHint)}
-          </p>
-        </div>
-        <div
-          aria-labelledby={headingId}
-          className="inline-flex shrink-0 flex-wrap items-center gap-1 self-start rounded-lg border border-border bg-muted p-1 sm:self-auto"
-          role="radiogroup"
-        >
-          {THEME_OPTIONS.map((option, index) => {
-            const active = preference === option.value;
-            const focusable = active || (!hasSelectedPreference && index === 0);
-            return (
-              <button
-                aria-checked={active}
-                className={cn(
-                  "inline-flex min-h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
-                  active
-                    ? "bg-card text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-                key={option.value}
-                onClick={() => setPreference(option.value)}
-                onKeyDown={(event) => handleRadioKeyDown(event, index)}
-                ref={(node) => {
-                  radioRefs.current[index] = node;
-                }}
-                role="radio"
-                tabIndex={focusable ? 0 : -1}
-                type="button"
-              >
-                <Icon icon={option.icon} size={14} />
-                <span>{t(option.label)}</span>
-              </button>
-            );
-          })}
-        </div>
+      <div
+        aria-labelledby={labelId}
+        className="inline-flex w-fit max-w-full shrink-0 flex-wrap items-center gap-0.5 self-start rounded-lg bg-muted p-[3px] sm:self-auto"
+        role="radiogroup"
+      >
+        {THEME_OPTIONS.map((option, index) => {
+          const active = preference === option.value;
+          const focusable = active || (!hasSelectedPreference && index === 0);
+          return (
+            <button
+              aria-checked={active}
+              className={cn(
+                "inline-flex min-h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                active
+                  ? "bg-card text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+              key={option.value}
+              onClick={() => setPreference(option.value)}
+              onKeyDown={(event) => handleRadioKeyDown(event, index)}
+              ref={(node) => {
+                radioRefs.current[index] = node;
+              }}
+              role="radio"
+              tabIndex={focusable ? 0 : -1}
+              type="button"
+            >
+              <Icon icon={option.icon} size={14} />
+              <span>{t(option.label)}</span>
+            </button>
+          );
+        })}
       </div>
-    </section>
-  );
-}
-
-function PrimaryNavigationSettings({ accountId }: { accountId?: string }) {
-  const t = useT();
-  const headingId = useId();
-  const [open, setOpen] = useState(false);
-  const { preferences, resetPreferences, updatePreferences } =
-    usePrimaryNavPreferences(accountId);
-
-  return (
-    <section
-      aria-labelledby={headingId}
-      className="rounded-2xl border border-border bg-background p-6"
-    >
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-        <div className="flex min-w-0 items-start gap-3">
-          <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
-            <Icon icon={SidebarLeftIcon} size={18} />
-          </span>
-          <div className="min-w-0">
-            <h2 className="text-sm font-medium text-foreground" id={headingId}>
-              {t(navigationMessages.customizeNavigationSettingsTitle)}
-            </h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {t(navigationMessages.customizeNavigationSettingsDescription)}
-            </p>
-          </div>
-        </div>
-        <Button
-          className="self-start sm:self-center"
-          onClick={() => setOpen(true)}
-          size="compact"
-          tone="secondary"
-        >
-          {t(navigationMessages.customizeNavigationButton)}
-        </Button>
-      </div>
-      {open ? (
-        <Suspense fallback={null}>
-          <PrimaryNavCustomizerDialog
-            onChange={updatePreferences}
-            onClose={() => setOpen(false)}
-            onReset={resetPreferences}
-            preferences={preferences}
-          />
-        </Suspense>
-      ) : null}
-    </section>
+    </SettingRow>
   );
 }

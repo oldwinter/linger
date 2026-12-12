@@ -25,15 +25,26 @@ describe("knowledge collection expansion", () => {
     expect(
       screen.getByRole("button", { name: "Expand Meetings" }),
     ).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(screen.getByText("Meetings", { exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand Meetings" }));
     expect(
       screen.getByRole("button", { name: "Collapse Meetings" }),
     ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByTestId("location")).toHaveTextContent("/original");
-    fireEvent.click(screen.getByText("Meetings", { exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Meetings" }));
     expect(
       screen.getByRole("button", { name: "Expand Meetings" }),
     ).toHaveAttribute("aria-expanded", "false");
+    // Clicking the Meetings label navigates to the Library Meetings tab.
+    const meetingsLink = screen.getByRole("link", { name: "Meetings" });
+    expect(meetingsLink).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library?tab=meetings",
+    );
+    fireEvent.click(meetingsLink);
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/library?tab=meetings",
+    );
+    expect(meetingsLink).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("region", { name: "Pages" })).toBeNull();
   });
 
@@ -101,11 +112,12 @@ describe("knowledge collection expansion", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "Expand Meetings" }),
     );
-    // Meetings sit under their day's heading; the arrow opens the
-    // Workspace Meetings tab on the past seven days.
-    expect(screen.getByRole("link", { name: "Open Meetings" })).toHaveAttribute(
+    // Meetings sit under their day's heading; the collection label opens the
+    // Workspace Meetings tab without a duplicate trailing arrow link.
+    expect(screen.queryByRole("link", { name: "Open Meetings" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Meetings" })).toHaveAttribute(
       "href",
-      "/t/tenant-northstar/library?tab=meetings&meetings=7d",
+      "/t/tenant-northstar/library?tab=meetings",
     );
     const day = await screen.findByRole("region", {
       name: "Meetings on 2026-09-23",
@@ -219,7 +231,7 @@ describe("knowledge collection expansion", () => {
       </QueryClientProvider>
     );
     const view = render(tree("tenant-northstar", "wiki-route"));
-    fireEvent.click(screen.getByText("Meetings", { exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Expand Meetings" }));
     expect(await screen.findByText("No completed meetings yet.")).toBeVisible();
     view.rerender(tree("tenant-northstar", "document-route"));
     expect(screen.getByText("No completed meetings yet.")).toBeVisible();
@@ -242,6 +254,11 @@ describe("knowledge collection expansion", () => {
 });
 
 function LocationDisplay() {
-  const { pathname } = useLocation();
-  return <span data-testid="location">{pathname}</span>;
+  const { pathname, search } = useLocation();
+  return (
+    <span data-testid="location">
+      {pathname}
+      {search}
+    </span>
+  );
 }

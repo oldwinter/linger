@@ -70,7 +70,7 @@ export const searchMessages = defineMessages("search", {
   quickNavSettingsComputers: "Settings › Computers",
   quickNavDailyReview: "Daily Review",
   quickNavDailyReviewDetail: "Pocket, meetings & daily report",
-  quickNavWhoIsAwake: "Who is awake",
+  quickNavWhoIsAwake: "Active agents",
   quickNavWhoIsAwakeDetail: "Agents you can reach right now",
   actionToggleAppearance: "Toggle appearance (Dark / Light)",
   actionToggleAppearanceDetail: "Switch between Dark and Light mode",

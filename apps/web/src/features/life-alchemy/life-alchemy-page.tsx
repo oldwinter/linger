@@ -284,10 +284,10 @@ export function LifeAlchemyPage() {
               <label className="sr-only" htmlFor={monthInputId}>
                 {t(m.monthInputLabel)}
               </label>
-              <div className="inline-flex items-center gap-1">
+              <div className="inline-flex h-9 items-center rounded-lg border border-border bg-card p-0.5">
                 <button
                   aria-label={t(m.previousMonth)}
-                  className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                  className="inline-flex h-full w-7 shrink-0 items-center justify-center rounded-md text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none"
                   disabled={!canStepOlder || generateTicket.isPending}
                   onClick={() => {
                     const older = selectableMonths[selectedMonthIndex + 1];
@@ -297,9 +297,13 @@ export function LifeAlchemyPage() {
                 >
                   <Icon icon={ArrowLeft01Icon} size={14} />
                 </button>
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 h-4 w-px shrink-0 bg-border"
+                />
                 <Select
                   aria-label={t(m.monthInputLabel)}
-                  className="h-9 min-w-36 text-xs tabular-nums"
+                  className="h-full min-h-0 min-w-36 rounded-md border-0 bg-transparent px-2.5 text-xs font-medium tabular-nums"
                   disabled={generateTicket.isPending}
                   id={monthInputId}
                   onValueChange={setSelectedMonth}
@@ -311,9 +315,13 @@ export function LifeAlchemyPage() {
                     </SelectItem>
                   ))}
                 </Select>
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 h-4 w-px shrink-0 bg-border"
+                />
                 <button
                   aria-label={t(m.nextMonth)}
-                  className="life-alchemy-btn life-alchemy-btn--ghost px-2"
+                  className="inline-flex h-full w-7 shrink-0 items-center justify-center rounded-md text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-45 motion-reduce:transition-none"
                   disabled={!canStepNewer || generateTicket.isPending}
                   onClick={() => {
                     const newer = selectableMonths[selectedMonthIndex - 1];

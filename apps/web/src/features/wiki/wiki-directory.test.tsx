@@ -1476,4 +1476,27 @@ describe("Wiki directory", () => {
     expect(graph.nodes).toHaveLength(2);
     expect(graph.edges).toHaveLength(1);
   });
+
+  it("labels the Wiki ideas collection as Idea notes in directory and collection search", async () => {
+    await setup("/t/tenant-northstar/library/wiki/ideas", undefined, {
+      alpha: "ideas/alpha.md",
+      beta: "topics/beta.md",
+    });
+    const main = screen.getByRole("main");
+    const search = await within(main).findByRole("searchbox", {
+      name: "Search idea notes",
+    });
+    expect(
+      await within(main).findByRole("link", { name: /alpha/ }),
+    ).toBeVisible();
+    fireEvent.change(search, { target: { value: "alpha" } });
+    expect(within(main).getByText("1 of 1 idea note")).toBeVisible();
+    fireEvent.change(search, { target: { value: "missing" } });
+    expect(
+      within(main).getByText("No idea notes match “missing”."),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("navigation", { name: "Idea notes files" }),
+    ).toBeVisible();
+  });
 });

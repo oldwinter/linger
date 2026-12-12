@@ -1396,15 +1396,15 @@ describe("Connected apps", () => {
     expect(screen.getByRole("button", { name: "Gmail" })).toBeVisible();
   });
 
-  it("loads connector logos eagerly with a fallback placeholder while loading and on error", async () => {
+  it("renders bundled SVGs for built-in connectors and loads remote connector logos eagerly with a fallback placeholder while loading and on error", async () => {
     const runtime = await testRuntime();
     const catalog = await runtime.client.listExternalApps();
     vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
       ...catalog,
       apps: catalog.apps.map((app) =>
-        app.key === "gmail"
-          ? { ...app, logo_url: "https://cdn.example.test/gmail.svg" }
-          : app.key === "slack"
+        app.key === "discord"
+          ? { ...app, logo_url: "https://cdn.example.test/discord.svg" }
+          : app.key === "google_meet"
             ? { ...app, logo_url: "https://cdn.example.test/broken.svg" }
             : app,
       ),
@@ -1412,31 +1412,45 @@ describe("Connected apps", () => {
 
     renderPage(runtime);
 
+    // Built-in high-frequency connectors render bundled SVGs immediately without <img> requests.
     const gmailCard = await screen.findByRole("button", { name: "Gmail" });
-    const gmailImg = gmailCard.querySelector("img");
-    expect(gmailImg).not.toBeNull();
-    expect(gmailImg).not.toHaveAttribute("loading", "lazy");
     expect(
-      gmailCard.querySelector('[data-logo-fallback="loading"]'),
+      gmailCard.querySelector('[data-builtin-logo="gmail"]'),
+    ).not.toBeNull();
+    expect(gmailCard.querySelector("img")).toBeNull();
+
+    const slackCard = screen.getByRole("button", { name: "Slack" });
+    expect(
+      slackCard.querySelector('[data-builtin-logo="slack"]'),
+    ).not.toBeNull();
+    expect(slackCard.querySelector("img")).toBeNull();
+
+    // Non-bundled connectors keep eager remote <img> loading and monogram error fallback.
+    const discordCard = screen.getByRole("button", { name: "Discord" });
+    const discordImg = discordCard.querySelector("img");
+    expect(discordImg).not.toBeNull();
+    expect(discordImg).not.toHaveAttribute("loading", "lazy");
+    expect(
+      discordCard.querySelector('[data-logo-fallback="loading"]'),
     ).not.toBeNull();
 
-    Object.defineProperty(gmailImg!, "naturalWidth", {
+    Object.defineProperty(discordImg!, "naturalWidth", {
       configurable: true,
       value: 64,
     });
-    fireEvent.load(gmailImg!);
+    fireEvent.load(discordImg!);
     expect(
-      gmailCard.querySelector('[data-logo-fallback="loading"]'),
+      discordCard.querySelector('[data-logo-fallback="loading"]'),
     ).toBeNull();
-    expect(gmailImg).toHaveClass("opacity-100");
+    expect(discordImg).toHaveClass("opacity-100");
 
-    const slackCard = screen.getByRole("button", { name: "Slack" });
-    const slackImg = slackCard.querySelector("img");
-    expect(slackImg).not.toBeNull();
-    fireEvent.error(slackImg!);
-    expect(slackCard.querySelector("img")).toBeNull();
+    const meetCard = screen.getByRole("button", { name: "Google Meet" });
+    const meetImg = meetCard.querySelector("img");
+    expect(meetImg).not.toBeNull();
+    fireEvent.error(meetImg!);
+    expect(meetCard.querySelector("img")).toBeNull();
     expect(
-      within(slackCard).getByRole("img", { name: "Slack icon" }),
+      within(meetCard).getByRole("img", { name: "Google Meet icon" }),
     ).toBeVisible();
   });
 

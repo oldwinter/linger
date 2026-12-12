@@ -3,7 +3,10 @@ import { defineMessages } from "@/i18n/messages";
 /** Pages a route falls back to: the unknown address and the loading error. */
 export const routePagesMessages = defineMessages("routePages", {
   notFoundTitle: "Page not found",
+  notFoundSubtitle: "This link may be outdated, moved, or no longer available.",
   openMessages: "Open Messages",
+  goBack: "Go back",
+
   loadingError: "TeamHub loading error",
   rooms: "Rooms",
   backToRooms: "Back to my Rooms",

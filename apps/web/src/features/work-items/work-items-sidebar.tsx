@@ -53,7 +53,9 @@ export interface WorkItemsSidebarProps {
   effectiveScope: WorkItemDashboardScope;
   filters: WorkItemDashboardFilters;
   items: readonly TeamHubWorkItem[];
+  mobileOpen?: boolean;
   onCollapse: () => void;
+  onMobileClose?: () => void;
   onUpdateFilters: (next: WorkItemDashboardFilters) => void;
   onUpdateScope: (
     scope: WorkItemDashboardScope,
@@ -80,7 +82,7 @@ const STATE_DOT_CLASS: Record<WorkItemDashboardState, string> = {
 function rowButtonClass(active: boolean) {
   return cn(
     workspaceNavRowClass,
-    "w-full text-left",
+    "w-full text-left max-md:min-h-11",
     active ? workspaceNavRowCurrentClass : workspaceNavRowIdleClass,
   );
 }
@@ -97,7 +99,9 @@ export function WorkItemsSidebar({
   effectiveScope,
   filters,
   items,
+  mobileOpen = false,
   onCollapse,
+  onMobileClose,
   onUpdateFilters,
   onUpdateScope,
   roomOptions,
@@ -264,7 +268,12 @@ export function WorkItemsSidebar({
     <>
       <aside
         aria-label={t(vm.dashboardSidebar)}
-        className="workspace-scrollbar hidden shrink-0 overflow-y-auto bg-app-surface px-2 pb-4 md:block md:w-[calc(var(--sidebar-width)+20px)] md:pl-[10px] md:pr-[18px]"
+        className={cn(
+          "workspace-scrollbar shrink-0 overflow-y-auto bg-app-surface px-2 pb-4 md:block md:w-[calc(var(--sidebar-width)+20px)] md:pl-[10px] md:pr-[18px]",
+          mobileOpen
+            ? "max-md:absolute max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:block max-md:w-[min(300px,85vw)] max-md:shadow-xl"
+            : "max-md:hidden",
+        )}
         data-dashboard-sidebar=""
         data-voice-area="sidebar"
         data-voice-scroll="sidebar"
@@ -282,9 +291,10 @@ export function WorkItemsSidebar({
               <button
                 className="rounded-md px-1.5 py-1 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                 data-voice-risk="confirm"
-                onClick={() =>
-                  onUpdateFilters(clearWorkItemDashboardFilters(filters))
-                }
+                onClick={() => {
+                  onUpdateFilters(clearWorkItemDashboardFilters(filters));
+                  onMobileClose?.();
+                }}
                 type="button"
               >
                 {t(vm.sidebarResetFilters)}
@@ -293,7 +303,7 @@ export function WorkItemsSidebar({
             {!hasUnifiedToggle ? (
               <button
                 aria-label={t(vm.hideDashboardSidebar)}
-                className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                className="hidden size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus md:inline-flex"
                 data-voice-close
                 onClick={onCollapse}
                 title={t(vm.hideDashboardSidebar)}
@@ -320,7 +330,10 @@ export function WorkItemsSidebar({
                   aria-pressed={selected}
                   className={rowButtonClass(selected)}
                   key={row.id}
-                  onClick={() => onUpdateScope(row.id, { clearState: true })}
+                  onClick={() => {
+                    onUpdateScope(row.id, { clearState: true });
+                    onMobileClose?.();
+                  }}
                   type="button"
                 >
                   <Icon
@@ -351,7 +364,10 @@ export function WorkItemsSidebar({
                 aria-pressed={row.active}
                 className={rowButtonClass(row.active)}
                 key={row.id}
-                onClick={row.onToggle}
+                onClick={() => {
+                  row.onToggle();
+                  onMobileClose?.();
+                }}
                 type="button"
               >
                 <Icon
@@ -386,12 +402,13 @@ export function WorkItemsSidebar({
                   aria-pressed={selected}
                   className={rowButtonClass(selected)}
                   key={state}
-                  onClick={() =>
+                  onClick={() => {
                     onUpdateFilters({
                       ...filters,
                       state: selected ? "" : state,
-                    })
-                  }
+                    });
+                    onMobileClose?.();
+                  }}
                   type="button"
                 >
                   <span
@@ -424,7 +441,10 @@ export function WorkItemsSidebar({
               <button
                 aria-pressed={!filters.room}
                 className={rowButtonClass(!filters.room)}
-                onClick={() => onUpdateFilters({ ...filters, room: "" })}
+                onClick={() => {
+                  onUpdateFilters({ ...filters, room: "" });
+                  onMobileClose?.();
+                }}
                 type="button"
               >
                 <Icon
@@ -444,12 +464,13 @@ export function WorkItemsSidebar({
                     aria-pressed={selected}
                     className={rowButtonClass(selected)}
                     key={option.id}
-                    onClick={() =>
+                    onClick={() => {
                       onUpdateFilters({
                         ...filters,
                         room: selected ? "" : option.id,
-                      })
-                    }
+                      });
+                      onMobileClose?.();
+                    }}
                     type="button"
                   >
                     <Icon

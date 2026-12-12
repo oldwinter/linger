@@ -1,4 +1,4 @@
-import { Add01Icon } from "@hugeicons/core-free-icons";
+import { GitBranchIcon } from "@hugeicons/core-free-icons";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -34,7 +34,7 @@ export function SideChatHeaderButton({
       title={tooltip}
       tone="subtle"
     >
-      <Icon icon={Add01Icon} size={14} />
+      <Icon icon={GitBranchIcon} size={14} />
       {!compact ? <span>{t(sideChatMessages.newSideChat)}</span> : null}
     </Button>
   );

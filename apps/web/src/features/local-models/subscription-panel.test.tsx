@@ -218,6 +218,24 @@ describe("SubscriptionPanel batch refactor", () => {
     expect(
       within(batchSection).getByText(/Pending → Antigravity · gemini-4-neon/u),
     ).toBeVisible();
+    expect(
+      within(batchSection)
+        .getByText(/Idle · 2/u)
+        .closest(".town-badge"),
+    ).toHaveClass("town-badge-success");
+    expect(
+      within(batchSection)
+        .getByText(/Running · 1/u)
+        .closest(".town-badge"),
+    ).toHaveClass("town-badge-warning");
+    expect(
+      within(batchSection)
+        .getByText(/Pending → Antigravity · gemini-4-neon/u)
+        .closest(".town-badge"),
+    ).toHaveClass("town-badge-warning");
+    for (const readyBadge of within(batchSection).getAllByText("Ready")) {
+      expect(readyBadge).toHaveClass("town-badge", "town-badge-success");
+    }
 
     expect(
       within(antigravitySection).getByRole("heading", {

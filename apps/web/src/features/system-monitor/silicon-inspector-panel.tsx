@@ -1,4 +1,4 @@
-import { Alert02Icon, Timer01Icon } from "@hugeicons/core-free-icons";
+import { Timer01Icon } from "@hugeicons/core-free-icons";
 import {
   AnimatePresence,
   m as motionElem,
@@ -6,6 +6,7 @@ import {
 } from "motion/react";
 
 import { Icon } from "@/components/ui/icon";
+import { StatusPill } from "@/components/ui/status-pill";
 import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -49,17 +50,19 @@ interface MeterSpec {
   readonly inverted?: boolean;
 }
 
-function thermalStateTone(state: SystemTelemetryThermal["state"]): string {
+function thermalStateTone(
+  state: SystemTelemetryThermal["state"],
+): "danger" | "neutral" | "success" | "warning" {
   switch (state) {
     case "nominal":
-      return "bg-app-success/15 text-app-success";
+      return "success";
     case "fair":
-      return "bg-app-warning/15 text-app-warning";
+      return "warning";
     case "serious":
     case "critical":
-      return "bg-app-danger/15 text-app-danger";
+      return "danger";
     default:
-      return "bg-muted text-muted-foreground";
+      return "neutral";
   }
 }
 
@@ -228,19 +231,11 @@ export function SiliconInspectorPanel({
           </p>
         </div>
         {hardware.thermal.throttling ? (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-app-danger/15 px-2 py-0.5 text-[11px] font-semibold text-app-danger">
-            <Icon icon={Alert02Icon} size={12} />
-            {t(m.thermalThrottled)}
-          </span>
+          <StatusPill tone="danger">{t(m.thermalThrottled)}</StatusPill>
         ) : (
-          <span
-            className={cn(
-              "shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium",
-              thermalStateTone(hardware.thermal.state),
-            )}
-          >
+          <StatusPill tone={thermalStateTone(hardware.thermal.state)}>
             {thermalLabel}
-          </span>
+          </StatusPill>
         )}
       </div>
 

@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { Suspense } from "react";
-import { MemoryRouter, Route, Routes } from "react-router";
-import { beforeEach, describe, expect, it } from "vitest";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
@@ -36,9 +36,52 @@ function makeItem(
   };
 }
 
+const nativeShowModal = HTMLDialogElement.prototype.showModal;
+const nativeCloseDialog = HTMLDialogElement.prototype.close;
+
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <span data-testid="location">
+      {location.pathname}
+      {location.search}
+    </span>
+  );
+}
+
+function stubMobileViewport() {
+  HTMLDialogElement.prototype.showModal = vi.fn(function (
+    this: HTMLDialogElement,
+  ) {
+    this.open = true;
+  });
+  HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+    this.open = false;
+  });
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      addEventListener: () => undefined,
+      addListener: () => undefined,
+      dispatchEvent: () => false,
+      matches: query.includes("width < 48rem"),
+      media: query,
+      onchange: null,
+      removeEventListener: () => undefined,
+      removeListener: () => undefined,
+    })),
+  );
+}
+
 describe("Dashboard left view and filter sidebar", () => {
   beforeEach(() => {
     window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    HTMLDialogElement.prototype.showModal = nativeShowModal;
+    HTMLDialogElement.prototype.close = nativeCloseDialog;
+    vi.unstubAllGlobals();
   });
 
   it("renders persistent views, focus, status, and Room filters and supports collapsing", async () => {
@@ -277,5 +320,162 @@ describe("Dashboard left view and filter sidebar", () => {
     expect(allButton).toHaveAttribute("aria-pressed", "true");
     expect(todoButton).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByText("Resolved task")).toBeVisible();
+  });
+
+  it("opens a mobile Views drawer even with zero items and switches scope and filters cleanly", async () => {
+    stubMobileViewport();
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [],
+      next_cursor: null,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/dashboard"]}>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route
+                  element={
+                    <>
+                      <WorkItemsPage />
+                      <LocationProbe />
+                    </>
+                  }
+                  path="/t/:tenantId/dashboard"
+                />
+              </Routes>
+            </Suspense>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("No Work Items yet")).toBeVisible();
+
+    // Header keeps a single New issue CTA on mobile (the second one lives inside the empty card).
+    const header = screen.getByRole("banner");
+    expect(
+      within(header).getAllByRole("button", { name: "New issue" }),
+    ).toHaveLength(1);
+
+    const viewsTrigger = within(header).getByRole("button", { name: "Views" });
+    expect(viewsTrigger).toHaveClass("md:hidden");
+    expect(viewsTrigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("mobile-views-active-dot")).toBeNull();
+    expect(
+      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
+    ).toBeNull();
+
+    // Open mobile drawer and switch to Completed scope even when items.length === 0.
+    fireEvent.click(viewsTrigger);
+    const drawer = screen.getByRole("dialog", { name: "Dashboard sidebar" });
+    expect(drawer).toBeVisible();
+    expect(viewsTrigger).toHaveAttribute("aria-expanded", "true");
+
+    const viewsSection = within(drawer).getByRole("region", { name: "Views" });
+    fireEvent.click(
+      within(viewsSection).getByRole("button", { name: /Completed/ }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
+    ).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/dashboard?tab=completed",
+    );
+    expect(screen.getByTestId("mobile-views-active-dot")).toBeVisible();
+
+    // Reopen drawer and select a Focus filter ("Waiting for approval").
+    fireEvent.click(viewsTrigger);
+    const reopenedDrawer = screen.getByRole("dialog", {
+      name: "Dashboard sidebar",
+    });
+    const focusSection = within(reopenedDrawer).getByRole("region", {
+      name: "Focus",
+    });
+    fireEvent.click(
+      within(focusSection).getByRole("button", {
+        name: /Waiting for approval/,
+      }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
+    ).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "execution=waiting_for_approval",
+    );
+  });
+
+  it("opens the mobile Views drawer even if desktop sidebar was collapsed and applies status filters", async () => {
+    stubMobileViewport();
+    window.localStorage.setItem(
+      "linger:secondary-sidebar-collapsed:tenant-northstar:dashboard",
+      "1",
+    );
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [
+        makeItem(human, {
+          id: "wi-waiting-mobile",
+          state: "waiting",
+          title: "Mobile waiting item",
+        }),
+        makeItem(human, {
+          id: "wi-open-mobile",
+          state: "open",
+          title: "Mobile open item",
+        }),
+      ],
+      next_cursor: null,
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/t/tenant-northstar/dashboard"]}>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route
+                  element={<WorkItemsPage />}
+                  path="/t/:tenantId/dashboard"
+                />
+              </Routes>
+            </Suspense>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Mobile waiting item")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "New issue" })).toHaveLength(
+      1,
+    );
+
+    const viewsTrigger = screen.getByRole("button", { name: "Views" });
+    fireEvent.click(viewsTrigger);
+    const drawer = screen.getByRole("dialog", { name: "Dashboard sidebar" });
+    const statusSection = within(drawer).getByRole("region", {
+      name: "Status",
+    });
+    fireEvent.click(
+      within(statusSection).getByRole("button", { name: /Waiting/ }),
+    );
+
+    expect(
+      screen.queryByRole("dialog", { name: "Dashboard sidebar" }),
+    ).toBeNull();
+    expect(screen.getByText("Mobile waiting item")).toBeVisible();
+    expect(screen.queryByText("Mobile open item")).toBeNull();
+    expect(screen.getByTestId("mobile-views-active-dot")).toBeVisible();
   });
 });

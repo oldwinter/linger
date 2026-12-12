@@ -792,11 +792,11 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
     const codexRow = codexLabel.closest(".flex.flex-col.gap-2\\.5")!;
     const readyBadge = within(codexRow as HTMLElement).getByText("Ready");
     expect(readyBadge).toBeVisible();
-    // Status badges use data-theme semantic tokens instead of OS-media dark: classes.
-    expect(readyBadge).toHaveClass("text-app-success");
+    // Status badges use Town semantic badge tokens instead of OS-media dark: classes.
+    expect(readyBadge).toHaveClass("town-badge", "town-badge-success");
     expect(readyBadge.className).not.toMatch(/\bdark:/u);
     const activePill = within(section).getByText("Subscription · Codex");
-    expect(activePill).toHaveClass("text-app-success");
+    expect(activePill).toHaveClass("town-badge", "town-badge-success");
     expect(activePill.className).not.toMatch(/\bdark:/u);
     expect(within(codexRow as HTMLElement).getByText("In use")).toBeVisible();
     expect(

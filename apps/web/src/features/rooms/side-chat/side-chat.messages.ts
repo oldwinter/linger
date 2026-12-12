@@ -4,7 +4,7 @@ export const sideChatMessages = defineMessages("sideChat", {
   newSideChat: "Side Chat",
   newSideChatAction: "New Side Chat",
   newSideChatAria: "Open a new Side Chat",
-  newSideChatTooltip: "Open a parallel Side Chat ({shortcut})",
+  newSideChatTooltip: "Open a persistent Side Chat ({shortcut})",
   sideChatsRegion: "Parallel Side Chats",
   mainChatTab: "Main chat",
   pinnedMainChatTitle: "{name} (pinned)",

@@ -84,8 +84,9 @@ describe("LibraryWeekPage", () => {
       "2 files changed. Thu, Nov 12 held the most, with 2.",
     );
     expect(
-      screen.getByRole("link", { name: "Back to the library" }),
+      screen.getByRole("link", { name: "Back to Library" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/library");
+
     expect(
       screen.getByRole("link", { name: "The week in memory" }),
     ).toHaveAttribute("href", "/t/tenant-northstar/library/week");

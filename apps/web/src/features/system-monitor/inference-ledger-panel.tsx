@@ -7,9 +7,9 @@ import {
 import { useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import { StatusPill } from "@/components/ui/status-pill";
 import type { Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 
 import {
   clampPct,
@@ -24,17 +24,19 @@ import type {
   SystemTelemetrySlot,
 } from "./system-monitor-queries";
 
-function stageBadgeTone(stage: SystemTelemetryRequest["stage"]): string {
+function stageBadgeTone(
+  stage: SystemTelemetryRequest["stage"],
+): "info" | "neutral" | "success" | "warning" {
   switch (stage) {
     case "decoding":
-      return "bg-app-success/15 text-app-success";
+      return "success";
     case "prefilling":
-      return "bg-app-info/15 text-app-info";
+      return "info";
     case "queued":
-      return "bg-app-warning/15 text-app-warning";
+      return "warning";
     case "completed":
     default:
-      return "bg-muted text-muted-foreground";
+      return "neutral";
   }
 }
 
@@ -268,14 +270,9 @@ function RequestLedgerRow({
             icon={isOpen ? ArrowDown01Icon : ArrowRight01Icon}
             size={13}
           />
-          <span
-            className={cn(
-              "shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium",
-              stageBadgeTone(request.stage),
-            )}
-          >
+          <StatusPill tone={stageBadgeTone(request.stage)}>
             {stageText}
-          </span>
+          </StatusPill>
           <span className="min-w-0 truncate font-medium text-foreground">
             {request.client}
           </span>

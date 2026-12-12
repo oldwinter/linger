@@ -175,8 +175,8 @@ describe("Library Documents", () => {
       }),
     ).toBeVisible();
     expect(
-      within(sidebar).queryByRole("link", { name: "Shared with me" }),
-    ).toBeNull();
+      within(sidebar).getByRole("link", { name: "Shared with me" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library?tab=shared");
   });
 
   it("preserves the Owned by Me collection collapse state across route remounts", async () => {
@@ -394,7 +394,9 @@ describe("Library Documents", () => {
     expect(screen.getByRole("tree", { name: "Shared with me" })).toHaveClass(
       "ml-4",
     );
-    expect(screen.queryByRole("link", { name: "Shared with me" })).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Shared with me" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library?tab=shared");
     fireEvent.click(
       screen.getByRole("button", {
         name: "Actions for shared document Shared roadmap",
@@ -1008,7 +1010,7 @@ describe("Library Documents", () => {
     );
     const { router } = renderTree(runtime);
 
-    await chooseNodeAction("Plans", "New file");
+    await chooseNodeAction("Plans", "New page");
     fireEvent.click(await screen.findByRole("menuitem", { name: "md" }));
 
     await waitFor(() =>
@@ -1078,7 +1080,7 @@ describe("Library Documents", () => {
     const uploadWiki = vi.spyOn(runtime.client, "uploadPersonalWikiDocument");
     renderTree(runtime);
 
-    await chooseNodeAction("HTML Plans", "New file");
+    await chooseNodeAction("HTML Plans", "New page");
     expect(await screen.findByRole("menuitem", { name: "md" })).toBeVisible();
     expect(
       screen.queryByRole("menuitem", { name: "html" }),
@@ -2615,7 +2617,7 @@ describe("Library Documents", () => {
       within(folderMenu).getByRole("menuitem", { name: "Delete" }),
     ).toBeVisible();
     expect(
-      within(folderMenu).getByRole("menuitem", { name: "New file" }),
+      within(folderMenu).getByRole("menuitem", { name: "New page" }),
     ).toBeVisible();
     expect(
       within(folderMenu).getByRole("menuitem", { name: "Import" }),
@@ -3090,7 +3092,7 @@ describe("Copy folder contents", () => {
   });
 });
 
-async function chooseCreateAction(action: "New folder" | "New file") {
+async function chooseCreateAction(action: "New folder" | "New page") {
   fireEvent.click(
     screen.getByRole("button", { name: "Create in Owned by Me" }),
   );

@@ -1,8 +1,10 @@
 import { QueryClient } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import {
+  createMemoryRouter,
   matchRoutes,
   RouterContextProvider,
+  RouterProvider,
   type LoaderFunction,
   type RouteObject,
 } from "react-router";
@@ -723,6 +725,37 @@ describe("Web app route contract", () => {
     expect((thrown as Response).headers.get("Location")).toBe(
       "/t/tenant-a/briefing?tab=studio",
     );
+  });
+
+  it("renders 404 recovery actions and navigates back when Go back is clicked", async () => {
+    const routes = createAppRoutes(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      createTestTeamHubRuntime(),
+    );
+    const catchAll = routes.find((route) => route.path === "*");
+    expect(catchAll?.element).toBeDefined();
+
+    const router = createMemoryRouter(
+      [
+        { element: <div>Previous view</div>, path: "/previous" },
+        { element: catchAll!.element, path: "*" },
+      ],
+      { initialEntries: ["/previous", "/does-not-exist"], initialIndex: 1 },
+    );
+    render(<RouterProvider router={router} />);
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Page not found" }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        "This link may be outdated, moved, or no longer available.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Messages" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }));
+    expect(await screen.findByText("Previous view")).toBeVisible();
   });
 });
 

@@ -57,23 +57,23 @@ export function EditionAudioStrip({
   }
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-3 py-2.5">
-      <div className="flex min-w-0 flex-1 items-center gap-3">
-        <Button
-          aria-pressed={speaking}
-          className="rounded-lg"
-          onClick={handleToggleListen}
-          size="compact"
-          tone={speaking ? "secondary" : "primary"}
-          type="button"
-        >
-          <Icon icon={speaking ? StopIcon : PlayIcon} size={13} />
-          {t(speaking ? m.stopListening : m.listenEdition)}
-        </Button>
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-xl border border-border bg-muted/40 px-3 py-2.5 sm:flex-nowrap">
+      <Button
+        aria-pressed={speaking}
+        className="order-1 shrink-0 rounded-lg"
+        onClick={handleToggleListen}
+        size="compact"
+        tone={speaking ? "subtle" : "secondary"}
+        type="button"
+      >
+        <Icon icon={speaking ? StopIcon : PlayIcon} size={13} />
+        {t(speaking ? m.stopListening : m.listenEdition)}
+      </Button>
 
+      <div className="order-3 flex w-full min-w-0 items-center gap-3 sm:order-2 sm:w-auto sm:flex-1">
         <div
           aria-hidden="true"
-          className="hidden h-4 items-center gap-[3px] sm:flex"
+          className="hidden h-4 shrink-0 items-center gap-[3px] sm:flex"
         >
           {WAVEFORM_BAR_HEIGHTS.map((height, idx) => (
             <span
@@ -88,7 +88,7 @@ export function EditionAudioStrip({
           ))}
         </div>
 
-        <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+        <p className="min-w-0 flex-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground sm:line-clamp-none sm:truncate">
           {unavailable
             ? t(m.listenUnavailable)
             : speaking
@@ -99,7 +99,7 @@ export function EditionAudioStrip({
 
       <Link
         className={buttonClassName({
-          className: "rounded-lg",
+          className: "order-2 shrink-0 rounded-lg sm:order-3",
           size: "compact",
           tone: "secondary",
         })}

@@ -92,13 +92,31 @@ describe("Library Home", () => {
     expect(sidebar).toBeVisible();
     const tablist = screen.getByRole("tablist", { name: "Library views" });
     expect(tablist).toHaveClass("sm:hidden");
-    expect(within(sidebar).getByText("Files")).not.toHaveClass("uppercase");
+    expect(within(sidebar).queryByText("Files")).toBeNull();
+    expect(within(sidebar).getAllByText("My pages")).toHaveLength(1);
+    expect(within(sidebar).getAllByText("Shared with me")).toHaveLength(1);
+    expect(within(sidebar).getAllByText("Meetings")).toHaveLength(1);
+    expect(
+      within(sidebar).getByRole("link", { name: "My pages" }),
+    ).toHaveAttribute("aria-current", "page");
     expect(
       screen.getByRole("separator", { name: "Resize Library sidebar" }),
     ).toBeVisible();
     expect(
       within(sidebar).getByRole("region", { name: "Owned by Me tree" }),
     ).toBeVisible();
+    // Clicking the left chevron toggles the subtree without switching views.
+    const ownedToggle = within(sidebar).getByRole("button", {
+      name: "Expand Owned by Me",
+    });
+    fireEvent.click(ownedToggle);
+    expect(
+      within(sidebar).getByRole("button", { name: "Collapse Owned by Me" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(router.state.location.search).toBe("");
+    fireEvent.click(
+      within(sidebar).getByRole("button", { name: "Collapse Owned by Me" }),
+    );
     expect(
       screen.queryByRole("button", { name: "Search documents" }),
     ).not.toBeInTheDocument();
@@ -118,15 +136,28 @@ describe("Library Home", () => {
     );
     expect(tablist).toHaveClass("sm:hidden");
 
-    fireEvent.click(screen.getByRole("tab", { name: "Shared with me" }));
+    const restoredSidebar = screen.getByRole("complementary", {
+      name: "Library sidebar",
+    });
+    fireEvent.click(
+      within(restoredSidebar).getByRole("link", { name: "Shared with me" }),
+    );
     expect(router.state.location.search).toBe("?tab=shared");
+    expect(
+      within(restoredSidebar).getByRole("link", { name: "Shared with me" }),
+    ).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("tab", { name: "Shared with me" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
 
-    fireEvent.click(screen.getByRole("tab", { name: "Meetings" }));
+    fireEvent.click(
+      within(restoredSidebar).getByRole("link", { name: "Meetings" }),
+    );
     expect(router.state.location.search).toBe("?tab=meetings");
+    expect(
+      within(restoredSidebar).getByRole("link", { name: "Meetings" }),
+    ).toHaveAttribute("aria-current", "page");
     // No meetings yet, so the intro stands in for the ranges.
     expect(
       await screen.findByRole("heading", { name: "Record your first meeting" }),
@@ -135,8 +166,13 @@ describe("Library Home", () => {
       screen.queryByRole("combobox", { name: "Sort documents" }),
     ).toBeNull();
 
-    fireEvent.click(screen.getByRole("tab", { name: "My pages" }));
+    fireEvent.click(
+      within(restoredSidebar).getByRole("link", { name: "My pages" }),
+    );
     expect(router.state.location.search).toBe("");
+    expect(
+      within(restoredSidebar).getByRole("link", { name: "My pages" }),
+    ).toHaveAttribute("aria-current", "page");
   });
 
   it("lists canonical recently updated Documents as page sketches", async () => {

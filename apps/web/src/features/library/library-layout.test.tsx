@@ -63,6 +63,20 @@ describe("Library layout", () => {
     expect(
       within(sidebar).getByRole("navigation", { name: "Library sections" }),
     ).toBeVisible();
+    // Each collection appears strictly once as a unified chevron + view link.
+    expect(within(sidebar).queryByText("Files")).toBeNull();
+    expect(within(sidebar).getAllByText("My pages")).toHaveLength(1);
+    expect(within(sidebar).getAllByText("Shared with me")).toHaveLength(1);
+    expect(within(sidebar).getAllByText("Meetings")).toHaveLength(1);
+    expect(
+      within(sidebar).getByRole("link", { name: "My pages" }),
+    ).toHaveAttribute("aria-current", "page");
+    expect(
+      within(sidebar).getByRole("link", { name: "Shared with me" }),
+    ).not.toHaveAttribute("aria-current");
+    expect(
+      within(sidebar).getByRole("link", { name: "Meetings" }),
+    ).not.toHaveAttribute("aria-current");
     expect(
       within(sidebar).getByRole("region", { name: "Owned by Me tree" }),
     ).toBeVisible();
@@ -239,6 +253,31 @@ describe("Library layout", () => {
       }),
     ).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes the mobile drawer when switching Library views via a unified collection link", async () => {
+    const matchMedia = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(width < 40rem)",
+    }));
+    const { router } = renderWorkspace("/t/tenant-northstar/library");
+    const opener = screen.getByRole("button", {
+      name: translate(subpages.openLibraryPages),
+    });
+
+    fireEvent.click(opener);
+    const dialog = screen.getByRole("dialog", {
+      name: translate(subpages.libraryPagesTitle),
+    });
+    fireEvent.click(
+      within(dialog).getByRole("link", { name: "Shared with me" }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toBe("?tab=shared"),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(opener).toHaveAttribute("aria-expanded", "false");
   });
 
   it("names the Library pages drawer in Chinese", async () => {

@@ -8,7 +8,7 @@ export const btwSideCabinMessages = defineMessages("btwSideCabin", {
     "Ask privately without saving to memory or notifying this Room",
   slashHint: "Side Cabin",
   toolbarButton: "/btw",
-  toolbarTooltip: "Open /btw Side Cabin ({shortcut})",
+  toolbarTooltip: "Private /btw aside · not saved to memory ({shortcut})",
   regionLabel: "/btw Side Cabin",
   title: "/btw Side Cabin",
   stealthLine: "Only visible to you · Not saved to memory · Muted",

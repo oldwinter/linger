@@ -1,5 +1,6 @@
 import {
   Alert02Icon,
+  ArrowRight01Icon,
   CheckmarkCircle02Icon,
   Clock01Icon,
   Moon02Icon,
@@ -783,7 +784,7 @@ function StudioAgentDeskCard({
         }
         aria-pressed={whipMode ? undefined : selected}
         className={`live-studio-desk group flex h-full min-w-0 w-full cursor-pointer flex-col gap-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-          hasQuickWhip ? "px-4 pt-4 pb-12" : "p-4"
+          hasQuickWhip && agent.state !== "idle" ? "px-4 pt-4 pb-12" : "p-4"
         } ${selected ? "ring-2 ring-ring" : ""}`}
         data-actor-id={agent.actor_id}
         data-compacting={agent.compacting ? "true" : "false"}
@@ -953,20 +954,26 @@ function StudioAgentDeskCard({
         ) : null}
 
         {agent.state === "needs_you" ? (
-          agent.activity_label ? (
-            <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
-              <span className="min-w-0 flex-1 truncate text-app-body">
+          <div className="flex min-w-0 flex-col">
+            {agent.activity_label ? (
+              <p className="line-clamp-2 text-xs leading-relaxed text-app-body">
                 {agent.activity_label}
-              </span>
-              <span className="shrink-0 font-medium text-app-ink underline underline-offset-2">
-                {t(m.needsYouClickHint)}
-              </span>
+              </p>
+            ) : null}
+            <div
+              className={`flex items-center gap-1 text-xs font-medium text-app-ink ${
+                agent.activity_label ? "mt-1.5" : ""
+              }`}
+            >
+              <span>{t(m.needsYouClickHint)}</span>
+              <Icon
+                aria-hidden="true"
+                className="shrink-0 text-app-muted transition-transform duration-150 group-hover:translate-x-0.5 motion-reduce:transition-none"
+                icon={ArrowRight01Icon}
+                size={13}
+              />
             </div>
-          ) : (
-            <p className="truncate text-xs font-medium text-app-ink underline underline-offset-2">
-              {t(m.needsYouClickHint)}
-            </p>
-          )
+          </div>
         ) : null}
 
         {agent.state === "waiting_quota" ? (

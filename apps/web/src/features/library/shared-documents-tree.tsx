@@ -21,7 +21,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Spinner } from "@/components/ui/spinner";
@@ -58,11 +58,17 @@ import { libraryMessages as m } from "./library.messages";
 import { useLibraryTreeState } from "./use-library-tree-state";
 import { MoveFolderPickerDialog } from "./move-folder-picker-dialog";
 import {
+  isLibraryCollectionCurrent,
+  libraryCollectionPath,
   WORKSPACE_HEADING_ICON_SIZE,
   WORKSPACE_TREE_CHEVRON_SIZE,
   workspaceHeadingActionClass,
-  workspaceHeadingToggleClass,
+  workspaceHeadingChevronClass,
+  workspaceHeadingLinkClass,
+  workspaceNavRowCurrentClass,
+  workspaceNavRowIdleClass,
 } from "./workspace-sidebar-styles";
+import { useLibrarySidebarClose } from "./workspace-tree";
 
 type SharedFolder = Extract<
   TeamHubDocumentPlacementNode,
@@ -605,6 +611,17 @@ function SharedDocumentsTreeSurface({
   treePending: boolean;
 }) {
   const t = useT();
+  const location = useLocation();
+  const closeMobileSidebar = useLibrarySidebarClose();
+  const isCurrent = isLibraryCollectionCurrent(
+    location.pathname,
+    location.search,
+    tenantId,
+    "shared",
+  );
+  const toggleLabel = t(
+    collectionCollapsed ? m.expandShared : m.collapseShared,
+  );
   return (
     <section aria-label={t(m.sharedTree)}>
       {trashingDocument ? (
@@ -625,23 +642,35 @@ function SharedDocumentsTreeSurface({
           pending={deletingFolderId === confirmingDeleteFolder.id}
         />
       ) : null}
-      <div className="flex items-center justify-between gap-1">
+      <div className="flex items-center gap-0.5">
         <button
           aria-expanded={!collectionCollapsed}
-          aria-label={t(
-            collectionCollapsed ? m.expandShared : m.collapseShared,
-          )}
-          className={workspaceHeadingToggleClass}
+          aria-label={toggleLabel}
+          className={workspaceHeadingChevronClass}
           onClick={onCollectionToggle}
+          title={toggleLabel}
           type="button"
         >
           <Icon
+            icon={collectionCollapsed ? ArrowRight01Icon : ArrowDown01Icon}
+            size={WORKSPACE_TREE_CHEVRON_SIZE}
+          />
+        </button>
+        <Link
+          aria-current={isCurrent ? "page" : undefined}
+          className={`${workspaceHeadingLinkClass} ${
+            isCurrent ? workspaceNavRowCurrentClass : workspaceNavRowIdleClass
+          }`}
+          onClick={closeMobileSidebar}
+          to={libraryCollectionPath(tenantId, "shared")}
+        >
+          <Icon
             icon={UserGroupIcon}
-            className="shrink-0 text-app-muted"
+            className={isCurrent ? "shrink-0" : "shrink-0 text-app-muted"}
             size={WORKSPACE_HEADING_ICON_SIZE}
           />
-          <span className="truncate">{t(m.sharedWithMe)}</span>
-        </button>
+          <span className="min-w-0 flex-1 truncate">{t(m.sharedWithMe)}</span>
+        </Link>
         <ActionMenu
           placement="right-start"
           buttonClassName={workspaceHeadingActionClass}

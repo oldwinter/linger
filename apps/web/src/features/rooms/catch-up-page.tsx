@@ -159,13 +159,17 @@ export function CatchUpPage() {
             </div>
           </section>
         ) : (
-          <section className="flex flex-col gap-3">
-            <h2 className="text-2xl text-app-ink">{t(m.catchUpDoneTitle)}</h2>
-            <p className="text-sm text-app-muted">
-              {walk.rooms.length === 0
-                ? t(m.catchUpNothingNew)
-                : t(m.catchUpWalkedChats, { count: walk.rooms.length })}
-            </p>
+          <section className="flex flex-col gap-4 rounded-xl border border-app-border bg-card p-6">
+            <div className="space-y-1">
+              <h2 className="text-xl font-semibold tracking-tight text-app-ink">
+                {t(m.catchUpDoneTitle)}
+              </h2>
+              <p className="text-sm text-app-muted">
+                {walk.rooms.length === 0
+                  ? t(m.catchUpNothingNew)
+                  : t(m.catchUpWalkedChats, { count: walk.rooms.length })}
+              </p>
+            </div>
             {walk.rooms.length > 0 ? (
               <ul className="list-disc pl-5 text-sm text-app-ink">
                 {walk.rooms.map((room) => (
@@ -173,25 +177,37 @@ export function CatchUpPage() {
                 ))}
               </ul>
             ) : null}
-            <div className="flex items-center gap-3">
-              {walk.rooms.length > 0 &&
-              kept !== "kept" &&
-              kept !== "already" ? (
-                <Button
-                  loading={keep.isPending}
-                  onClick={() => {
-                    const note = catchUpNote(walk.rooms, t);
-                    if (note) keep.mutate(note);
-                  }}
-                  size="compact"
-                  tone="secondary"
+            <div className="flex flex-wrap items-center gap-3">
+              {walk.rooms.length === 0 ? (
+                <Link
+                  className={buttonClassName({
+                    size: "compact",
+                    tone: "secondary",
+                  })}
+                  to={chatsPath}
                 >
-                  {t(m.catchUpKeepInNote)}
-                </Button>
-              ) : null}
-              <Button onClick={startOver} size="compact" tone="secondary">
-                {t(m.catchUpStartOver)}
-              </Button>
+                  {t(m.backToChats)}
+                </Link>
+              ) : (
+                <>
+                  {kept !== "kept" && kept !== "already" ? (
+                    <Button
+                      loading={keep.isPending}
+                      onClick={() => {
+                        const note = catchUpNote(walk.rooms, t);
+                        if (note) keep.mutate(note);
+                      }}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(m.catchUpKeepInNote)}
+                    </Button>
+                  ) : null}
+                  <Button onClick={startOver} size="compact" tone="secondary">
+                    {t(m.catchUpStartOver)}
+                  </Button>
+                </>
+              )}
             </div>
             {kept === "kept" || kept === "already" ? (
               <p className="text-sm text-app-ink" role="status">

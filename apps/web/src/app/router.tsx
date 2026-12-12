@@ -1,4 +1,5 @@
 /* oxlint-disable react-doctor/only-export-components -- Route factories and route surfaces share one app-owned interface. */
+import { Compass01Icon } from "@hugeicons/core-free-icons";
 import type { QueryClient } from "@tanstack/react-query";
 import { Suspense, useEffect } from "react";
 import {
@@ -12,6 +13,7 @@ import {
 
 import { authenticationOperation } from "@/features/auth/authentication-operation";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { authenticatedLoginDestination } from "@/features/auth/authentication-return-to";
 import { trySilentDesktopLocalSignIn } from "@/features/auth/desktop-local-account";
@@ -1124,16 +1126,42 @@ function NotFoundRoute({ inShell = false }: { inShell?: boolean }) {
 
   return (
     <main
-      className={`flex flex-col items-center justify-center gap-4 bg-app-canvas px-8 text-center text-app-ink ${inShell ? "h-full min-h-0 flex-1" : "min-h-dvh"}`}
+      className={`flex flex-col items-center justify-center bg-app-canvas px-6 py-12 text-center text-app-ink ${inShell ? "h-full min-h-0 flex-1" : "min-h-dvh"}`}
     >
-      <h1 className="text-lg">{t(routePagesMessages.notFoundTitle)}</h1>
-      <Button
-        onClick={() => {
-          void navigate(tenantId ? `/t/${tenantId}/rooms` : "/");
-        }}
-      >
-        {t(routePagesMessages.openMessages)}
-      </Button>
+      <div className="flex max-w-sm flex-col items-center gap-4">
+        <div
+          aria-hidden="true"
+          className="flex size-11 items-center justify-center rounded-xl border border-border/70 bg-card text-muted-foreground shadow-xs"
+        >
+          <Icon icon={Compass01Icon} size={20} />
+        </div>
+        <div className="space-y-1.5">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            {t(routePagesMessages.notFoundTitle)}
+          </h1>
+          <p className="text-sm leading-6 text-muted-foreground">
+            {t(routePagesMessages.notFoundSubtitle)}
+          </p>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center justify-center gap-2.5">
+          <Button
+            onClick={() => {
+              void navigate(tenantId ? `/t/${tenantId}/rooms` : "/");
+            }}
+            tone="primary"
+          >
+            {t(routePagesMessages.openMessages)}
+          </Button>
+          <Button
+            onClick={() => {
+              void navigate(-1);
+            }}
+            tone="secondary"
+          >
+            {t(routePagesMessages.goBack)}
+          </Button>
+        </div>
+      </div>
     </main>
   );
 }

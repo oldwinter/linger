@@ -1,4 +1,4 @@
-import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+import { ArrowDown01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { type ReactNode, useId, useState } from "react";
 import { Link } from "react-router";
 
@@ -7,6 +7,7 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
+import { StatusPill } from "@/components/ui/status-pill";
 import {
   appNames,
   appStatus,
@@ -121,17 +122,17 @@ export function resolveSubscriptionStatus(
 
 function statusBadgeTone(
   status: InventoryComputer["runtimes"][number]["status"],
-) {
+): "danger" | "neutral" | "success" | "warning" {
   switch (status) {
     case "ready":
-      return "bg-[var(--app-status-success-surface)] text-app-success";
+      return "success";
     case "authentication_required":
-      return "bg-[var(--app-status-warning-surface)] text-app-warning";
+      return "warning";
     case "incompatible":
     case "error":
-      return "bg-[var(--app-status-danger-surface)] text-app-danger";
+      return "danger";
     default:
-      return "bg-muted text-muted-foreground";
+      return "neutral";
   }
 }
 
@@ -489,36 +490,21 @@ export function SubscriptionPanel({
                   </span>
                 ) : null}
                 {magpieActive ? (
-                  <span
-                    className={cn(
-                      "rounded-md px-2 py-0.5 text-[11px] font-medium",
-                      isMagpieRouted
-                        ? "border border-[var(--app-card-info-border)] bg-[var(--app-card-info-surface)] text-[var(--app-card-info-text)]"
-                        : "bg-muted text-muted-foreground",
-                    )}
-                  >
+                  <StatusPill tone={isMagpieRouted ? "info" : "neutral"}>
                     {t(
                       isMagpieRouted
                         ? m.subscriptionRuntimeMagpieBadge
                         : m.subscriptionRuntimeDirectBadge,
                     )}
-                  </span>
+                  </StatusPill>
                 ) : null}
-                <span
-                  className={cn(
-                    "rounded-md px-2 py-0.5 text-[11px] font-medium",
-                    statusBadgeTone(runtimeStatus),
-                  )}
-                >
+                <StatusPill tone={statusBadgeTone(runtimeStatus)}>
                   {Object.hasOwn(runtimeStatusLabels, runtimeStatus)
                     ? t(runtimeStatusLabels[runtimeStatus])
                     : String(runtimeStatus ?? "")}
-                </span>
+                </StatusPill>
                 {isCurrent ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-[11px] font-medium text-foreground">
-                    <span className="size-1.5 rounded-full bg-app-success" />
-                    {t(m.inUse)}
-                  </span>
+                  <StatusPill tone="success">{t(m.inUse)}</StatusPill>
                 ) : null}
               </div>
             </div>
@@ -534,13 +520,18 @@ export function SubscriptionPanel({
                 disabled={disabled || offline}
                 onClick={() => setChosenRuntime(runtimeType)}
                 size="compact"
-                tone={isSelected ? "primary" : "secondary"}
+                tone={isSelected ? "subtle" : "secondary"}
               >
-                {isSelected
-                  ? t(m.subscriptionSelected)
-                  : t(m.subscriptionSelectRuntime, {
-                      runtime: appNames[runtimeType],
-                    })}
+                {isSelected ? (
+                  <>
+                    <Icon className="shrink-0" icon={Tick02Icon} size={13} />
+                    {t(m.subscriptionSelected)}
+                  </>
+                ) : (
+                  t(m.subscriptionSelectRuntime, {
+                    runtime: appNames[runtimeType],
+                  })
+                )}
               </Button>
             ) : (
               <Link
@@ -596,8 +587,7 @@ export function SubscriptionPanel({
           </div>
           {effectiveStatus.mode === "subscription" &&
           resolved.activeRuntimeReady ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--app-status-success-surface)] px-2.5 py-1 text-xs font-medium text-app-success">
-              <span className="size-1.5 rounded-full bg-app-success" />
+            <StatusPill tone="success">
               {t(
                 magpieActive
                   ? activeRuntimeIsMagpie
@@ -606,7 +596,7 @@ export function SubscriptionPanel({
                   : m.sourceSubscription,
                 { runtime: activeRuntimeLabel },
               )}
-            </span>
+            </StatusPill>
           ) : null}
         </div>
 
@@ -627,14 +617,18 @@ export function SubscriptionPanel({
                   })}
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="rounded-md bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-app-success">
-                    {t(m.subscriptionAgentIdleBadge)} · {targetedIdleCount}
-                  </span>
-                  {targetedBusyAgents.length > 0 ? (
-                    <span className="rounded-md bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-app-warning">
-                      {t(m.subscriptionAgentBusyBadge)} ·{" "}
-                      {targetedBusyAgents.length}
+                  <StatusPill tone="success">
+                    <span className="tabular-nums">
+                      {t(m.subscriptionAgentIdleBadge)} · {targetedIdleCount}
                     </span>
+                  </StatusPill>
+                  {targetedBusyAgents.length > 0 ? (
+                    <StatusPill tone="warning">
+                      <span className="tabular-nums">
+                        {t(m.subscriptionAgentBusyBadge)} ·{" "}
+                        {targetedBusyAgents.length}
+                      </span>
+                    </StatusPill>
                   ) : null}
                 </div>
               </div>
@@ -656,17 +650,21 @@ export function SubscriptionPanel({
                 </p>
                 <ul className="mt-1 flex flex-wrap gap-1.5">
                   {pendingQueuedAgents.map((agent) => (
-                    <li
-                      key={agent.actor_id}
-                      className="inline-flex items-center gap-1 rounded-md bg-[var(--app-status-warning-surface)] px-2 py-0.5 text-[11px] font-medium text-app-warning"
-                    >
-                      <span>{agent.name}</span>
-                      <span>·</span>
-                      <span>
-                        {t(m.subscriptionAgentPendingBadge, {
-                          target: formatPendingTarget(agent.pending_switch, t),
-                        })}
-                      </span>
+                    <li key={agent.actor_id} className="inline-flex">
+                      <StatusPill tone="warning">
+                        <span className="inline-flex items-center gap-1">
+                          <span>{agent.name}</span>
+                          <span>·</span>
+                          <span>
+                            {t(m.subscriptionAgentPendingBadge, {
+                              target: formatPendingTarget(
+                                agent.pending_switch,
+                                t,
+                              ),
+                            })}
+                          </span>
+                        </span>
+                      </StatusPill>
                     </li>
                   ))}
                 </ul>
@@ -952,18 +950,15 @@ export function SubscriptionPanel({
                                         {runtimeDisplayLabel(agent.runtime)} ·{" "}
                                         {agent.model}
                                       </span>
-                                      <span
-                                        className={cn(
-                                          "rounded-md px-1.5 py-0.5 text-[10px] font-medium",
-                                          agent.busy
-                                            ? "bg-[var(--app-status-warning-surface)] text-app-warning"
-                                            : "bg-[var(--app-status-success-surface)] text-app-success",
-                                        )}
+                                      <StatusPill
+                                        tone={
+                                          agent.busy ? "warning" : "success"
+                                        }
                                       >
                                         {agent.busy
                                           ? t(m.subscriptionAgentBusyBadge)
                                           : t(m.subscriptionAgentIdleBadge)}
-                                      </span>
+                                      </StatusPill>
                                     </span>
                                   </label>
                                 </li>
@@ -1034,8 +1029,10 @@ export function SubscriptionPanel({
                             <span className="min-w-0 flex-1 font-medium text-foreground">
                               {policy.title}
                               {policy.recommended ? (
-                                <span className="ml-1.5 inline-flex rounded-md bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
-                                  {t(m.subscriptionRecommendedBadge)}
+                                <span className="ml-1.5 inline-flex align-middle">
+                                  <StatusPill tone="success">
+                                    {t(m.subscriptionRecommendedBadge)}
+                                  </StatusPill>
                                 </span>
                               ) : null}
                               <span className="mt-0.5 block font-normal text-[11px] text-muted-foreground">

@@ -556,6 +556,9 @@ describe("Pinned Live Cards (#06-A)", () => {
 
     const empty = await screen.findByTestId("pinned-widgets-empty");
     expect(empty).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Back to Library" }),
+    ).toHaveAttribute("href", `/t/${encodeURIComponent(tenantId)}/library`);
     expect(screen.getByRole("link", { name: "Go to Chat" })).toHaveAttribute(
       "href",
       `/t/${encodeURIComponent(tenantId)}/rooms`,

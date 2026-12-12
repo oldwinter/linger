@@ -1,4 +1,4 @@
-import { ArrowLeft02Icon, SidebarLeftIcon } from "@hugeicons/core-free-icons";
+import { ArrowLeft01Icon, SidebarLeftIcon } from "@hugeicons/core-free-icons";
 import type { ReactNode } from "react";
 import { Link } from "react-router";
 
@@ -83,11 +83,14 @@ export function LibrarySubpageShell({
               </Button>
             ) : null}
             <Link
-              className="inline-flex items-center gap-1.5 rounded-md text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={cn(
+                "inline-flex min-h-8 items-center gap-1.5 rounded-md px-2 py-1 text-sm text-muted-foreground transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                workspaceTree.hasList ? "sm:-ml-2" : "-ml-2",
+              )}
               to={backTo}
             >
-              <Icon icon={ArrowLeft02Icon} size={14} />
-              {backLabel}
+              <Icon className="shrink-0" icon={ArrowLeft01Icon} size={15} />
+              <span>{backLabel}</span>
             </Link>
           </div>
           {headerActions ? (

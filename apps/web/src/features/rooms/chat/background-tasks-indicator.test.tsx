@@ -521,7 +521,7 @@ describe("RoomExecutionDock", () => {
         screen.getByRole("button", { name: "Expand background tasks" }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Open Action center" }),
+        screen.getByRole("button", { name: "Open Action Center" }),
       );
       expect(received).toEqual([{ tab: "running" }]);
       expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
@@ -548,7 +548,7 @@ describe("RoomExecutionDock", () => {
         }),
       );
       fireEvent.click(
-        screen.getByRole("button", { name: "Open Action center" }),
+        screen.getByRole("button", { name: "Open Action Center" }),
       );
       expect(received).toEqual([{ tab: "running" }, { tab: "needs-you" }]);
     } finally {

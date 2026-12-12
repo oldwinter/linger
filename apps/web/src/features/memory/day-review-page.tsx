@@ -1,4 +1,9 @@
-import { ArrowRight02Icon, SidebarLeftIcon } from "@hugeicons/core-free-icons";
+import {
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
+  ArrowRight02Icon,
+  SidebarLeftIcon,
+} from "@hugeicons/core-free-icons";
 import {
   useInfiniteQuery,
   useMutation,
@@ -14,7 +19,7 @@ import {
   useSearchParams,
 } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { SubpageHeader } from "@/components/ui/subpage-header";
@@ -471,26 +476,43 @@ function DayStepper({
   const t = useT();
   const previous = dayReviewPath(tenantId, shiftDay(day, -1));
   const atToday = day >= today;
+  const stepperButtonClass = buttonClassName({
+    className: "h-7 gap-1 px-2.5 text-xs",
+    size: "compact",
+    tone: "secondary",
+  });
   return (
-    <nav aria-label={t(m.daysNav)} className="flex items-center gap-3 text-sm">
-      <Link
-        className="rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        to={previous}
-      >
-        {t(m.previousDay)}
+    <nav
+      aria-label={t(m.daysNav)}
+      className="flex flex-wrap items-center gap-1.5"
+    >
+      <Link className={stepperButtonClass} to={previous}>
+        <Icon className="shrink-0" icon={ArrowLeft01Icon} size={13} />
+        <span>{t(m.previousDay)}</span>
       </Link>
       {atToday ? (
-        <span className="text-muted-foreground">{t(m.nextDay)}</span>
+        <span
+          aria-disabled="true"
+          className={buttonClassName({
+            className: "h-7 cursor-not-allowed gap-1 px-2.5 text-xs opacity-45",
+            size: "compact",
+            tone: "secondary",
+          })}
+        >
+          <span>{t(m.nextDay)}</span>
+          <Icon className="shrink-0" icon={ArrowRight01Icon} size={13} />
+        </span>
       ) : (
         <Link
-          className="rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={stepperButtonClass}
           to={dayReviewPath(tenantId, shiftDay(day, 1))}
         >
-          {t(m.nextDay)}
+          <span>{t(m.nextDay)}</span>
+          <Icon className="shrink-0" icon={ArrowRight01Icon} size={13} />
         </Link>
       )}
       {day === today ? (
-        <span className="rounded-md bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+        <span className="ml-1 inline-flex h-6 items-center rounded-md bg-muted px-2 text-xs font-medium text-secondary-foreground">
           {t(m.today)}
         </span>
       ) : null}
@@ -680,10 +702,12 @@ function TodayPocket({
       ) : null}
       <textarea
         aria-label={t(m.todayPocketLabel)}
-        className="min-h-28 w-full resize-y rounded-xl border border-border bg-app-surface px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="min-h-28 w-full resize-y rounded-xl border border-border bg-app-surface px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         onChange={(event) => handleChange(event.target.value)}
+        placeholder={t(m.todayPocketPlaceholder)}
         value={text}
       />
+
       <div className="flex flex-wrap items-center gap-3">
         <Button
           disabled={save.isPending || !isDirty || Boolean(conflict)}

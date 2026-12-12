@@ -138,6 +138,31 @@ describe("Desktop notifications setting", () => {
       screen.getByText(/cannot show desktop notifications/u),
     ).toBeVisible();
   });
+
+  it("renders as an embedded SettingRow without a standalone section card when embedded is true", async () => {
+    const requestPermission = vi.fn(async () => "granted" as const);
+    stubNotification("default", requestPermission);
+
+    const { container } = render(
+      <DesktopNotificationsSettings accountId="account-a" embedded />,
+    );
+
+    expect(container.querySelector("section")).toBeNull();
+    expect(
+      screen.queryByRole("heading", { name: "Desktop notifications" }),
+    ).toBeNull();
+    expect(screen.getByText("Desktop notifications")).toBeVisible();
+    expect(screen.getByText(/Notifications are off/u)).toBeVisible();
+    expect(
+      screen.getByText(/Unread mentions in Rooms you are not looking at/u),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+    expect(await screen.findByText("Notifications are on.")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Pause for 1 hour" }),
+    ).toBeVisible();
+  });
 });
 
 const pauseEnd = (iso: string) =>

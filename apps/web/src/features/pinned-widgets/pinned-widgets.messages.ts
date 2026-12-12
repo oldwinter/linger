@@ -7,10 +7,11 @@ import { defineMessages } from "@/i18n/messages";
  */
 export const pinnedWidgetsMessages = defineMessages("pinnedWidgets", {
   eyebrow: "Library",
-  pageTitle: "Pinned Live Cards",
+  pageTitle: "Pinned live cards",
   pageSubtitle:
     "Interactive HTML cards saved from chats sync across Web, Desktop, and the Mobile in-app wall. Desktop can float up to 3 isolated windows at once; phone system widgets show structured secret-free summaries.",
-  backToLibrary: "Library",
+  backToLibrary: "Back to Library",
+
   cloudQuota: "{count} / {max} saved",
   desktopQuota: "{count} / {max} floating",
   refreshAction: "Refresh",

@@ -370,16 +370,19 @@ describe("Settings surfaces", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows the desktop notification state on the Account page", async () => {
+  it("shows the desktop notification state inside Preferences on the Account page", async () => {
     vi.stubGlobal("Notification", { permission: "denied" });
     const runtime = await testRuntime();
     renderSettings(runtime);
 
+    const preferences = await screen.findByRole("region", {
+      name: "Preferences",
+    });
     expect(
-      await screen.findByRole("heading", { name: "Desktop notifications" }),
+      within(preferences).getByText("Desktop notifications"),
     ).toBeVisible();
     expect(
-      screen.getByText(/Allow notifications for this site/u),
+      within(preferences).getByText(/Allow notifications for this site/u),
     ).toBeVisible();
   });
 

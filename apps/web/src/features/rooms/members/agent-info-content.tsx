@@ -1,6 +1,7 @@
 /* eslint-disable jsx-a11y/no-autofocus -- The name input is mounted only after an explicit edit action. */
 import {
   ArrowDown01Icon,
+  ArrowLeft01Icon,
   ArrowRight01Icon,
   CpuIcon,
   SparklesIcon,
@@ -116,9 +117,34 @@ export function AgentInfoContent({
   const [tab, setTab] = useState<AgentInfoTab>("basic");
   const [showRuntimeDetails, setShowRuntimeDetails] = useState(false);
   const tabId = useId();
+  const tablistRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<
     Partial<Record<AgentInfoTab, HTMLButtonElement | null>>
   >({});
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false });
+
+  useEffect(() => {
+    const el = tablistRef.current;
+    if (!el) return;
+    const update = () => {
+      const left = el.scrollLeft > 2;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      setTabOverflow((prev) =>
+        prev.left === left && prev.right === right ? prev : { left, right },
+      );
+    };
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(update);
+      observer.observe(el);
+    }
+    return () => {
+      el.removeEventListener("scroll", update);
+      observer?.disconnect();
+    };
+  }, []);
 
   useEffect(() => {
     tabRefs.current[tab]?.scrollIntoView?.({
@@ -140,51 +166,86 @@ export function AgentInfoContent({
         onEdit={onEditIdentity}
       />
       <div className="shrink-0 border-b border-app-border/70 px-3 pb-3">
-        <div
-          className="mx-auto flex w-fit max-w-full flex-nowrap items-center gap-1 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-          role="tablist"
-          aria-label={t(agentInfoMessages.settingsTabs)}
-        >
-          {AGENT_INFO_TABS.map(([id, label], index) => (
+        <div className="relative">
+          {tabOverflow.left ? (
             <button
-              key={id}
+              aria-hidden="true"
+              className="absolute inset-y-0 left-0 z-10 flex w-7 items-center justify-start bg-gradient-to-r from-sidebar via-sidebar/90 to-transparent pl-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              onClick={() =>
+                tablistRef.current?.scrollBy?.({
+                  left: -120,
+                  behavior: "smooth",
+                })
+              }
+              tabIndex={-1}
               type="button"
-              role="tab"
-              aria-selected={tab === id}
-              tabIndex={tab === id ? 0 : -1}
-              ref={(node) => {
-                tabRefs.current[id] = node;
-              }}
-              onKeyDown={(event) => {
-                const next =
-                  event.key === "ArrowRight"
-                    ? (index + 1) % AGENT_INFO_TABS.length
-                    : event.key === "ArrowLeft"
-                      ? (index + AGENT_INFO_TABS.length - 1) %
-                        AGENT_INFO_TABS.length
-                      : event.key === "Home"
-                        ? 0
-                        : event.key === "End"
-                          ? AGENT_INFO_TABS.length - 1
-                          : undefined;
-                if (next === undefined) return;
-                event.preventDefault();
-                const key = AGENT_INFO_TABS[next]![0];
-                setTab(key);
-                tabRefs.current[key]?.focus();
-              }}
-              aria-controls={`${tabId}-${id}`}
-              id={`${tabId}-tab-${id}`}
-              onClick={() => setTab(id)}
-              className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-2.5 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
-                tab === id
-                  ? "bg-sidebar-muted text-foreground"
-                  : "text-muted-foreground hover:bg-sidebar-muted/50 hover:text-foreground"
-              }`}
             >
-              {t(label)}
+              <Icon icon={ArrowLeft01Icon} size={14} />
             </button>
-          ))}
+          ) : null}
+          <div
+            ref={tablistRef}
+            className="mx-auto flex w-fit max-w-full flex-nowrap items-center gap-1 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            role="tablist"
+            aria-label={t(agentInfoMessages.settingsTabs)}
+          >
+            {AGENT_INFO_TABS.map(([id, label], index) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                tabIndex={tab === id ? 0 : -1}
+                ref={(node) => {
+                  tabRefs.current[id] = node;
+                }}
+                onKeyDown={(event) => {
+                  const next =
+                    event.key === "ArrowRight"
+                      ? (index + 1) % AGENT_INFO_TABS.length
+                      : event.key === "ArrowLeft"
+                        ? (index + AGENT_INFO_TABS.length - 1) %
+                          AGENT_INFO_TABS.length
+                        : event.key === "Home"
+                          ? 0
+                          : event.key === "End"
+                            ? AGENT_INFO_TABS.length - 1
+                            : undefined;
+                  if (next === undefined) return;
+                  event.preventDefault();
+                  const key = AGENT_INFO_TABS[next]![0];
+                  setTab(key);
+                  tabRefs.current[key]?.focus();
+                }}
+                aria-controls={`${tabId}-${id}`}
+                id={`${tabId}-tab-${id}`}
+                onClick={() => setTab(id)}
+                className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-2.5 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
+                  tab === id
+                    ? "bg-sidebar-muted text-foreground"
+                    : "text-muted-foreground hover:bg-sidebar-muted/50 hover:text-foreground"
+                }`}
+              >
+                {t(label)}
+              </button>
+            ))}
+          </div>
+          {tabOverflow.right ? (
+            <button
+              aria-hidden="true"
+              className="absolute inset-y-0 right-0 z-10 flex w-7 items-center justify-end bg-gradient-to-l from-sidebar via-sidebar/90 to-transparent pr-0.5 text-muted-foreground transition-colors hover:text-foreground"
+              onClick={() =>
+                tablistRef.current?.scrollBy?.({
+                  left: 120,
+                  behavior: "smooth",
+                })
+              }
+              tabIndex={-1}
+              type="button"
+            >
+              <Icon icon={ArrowRight01Icon} size={14} />
+            </button>
+          ) : null}
         </div>
       </div>
       <div

@@ -19,6 +19,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { NavRowInlineRename } from "../room-nav-actions";
 import { RoomInfoPanel } from "../task-sidebar/room-info-panel";
+import { agentInfoMessages } from "./agent-info.messages";
 import { AgentInstructions } from "./agent-instructions";
 import { EditAgentInstructionsDialog } from "./edit-agent-instructions-dialog";
 import { EditAgentProfileDialog } from "./edit-agent-profile-dialog";
@@ -31,11 +32,13 @@ describe("Starter Agent display language", () => {
       name: "researchName",
       description: "researchDescription",
       instructions: "research",
+      summary: "builtInSummaryResearch",
     },
     {
       name: "reviewName",
       description: "reviewDescription",
       instructions: "review",
+      summary: "builtInSummaryReview",
     },
   ] as const)("follows the interface language for $name", async (keys) => {
     const seed = createTeamHubTestSeed();
@@ -68,6 +71,21 @@ describe("Starter Agent display language", () => {
       description: agent.description,
     });
     expect(
+      screen.getByText(agentInfoMessages[keys.summary].source),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(agent.instructions, { normalizer: (value) => value }),
+    ).toBeNull();
+
+    const toggle = screen.getByRole("button", {
+      name: "View system instructions",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(
+      screen.getByRole("button", { name: "Hide system instructions" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
       screen.getByText(agent.instructions, { normalizer: (value) => value }),
     ).toBeVisible();
 
@@ -76,6 +94,9 @@ describe("Starter Agent display language", () => {
       name: zhCN.starterAgent[keys.name],
       description: zhCN.starterAgent[keys.description],
     });
+    expect(
+      screen.getByText(translate(agentInfoMessages[keys.summary])),
+    ).toBeVisible();
     expect(
       screen.getByText(zhCN.starterAgentInstructions[keys.instructions], {
         normalizer: (value) => value,
@@ -116,27 +137,66 @@ describe("Starter Agent display language", () => {
     expect(
       screen.getByText(custom.instructions, { normalizer: (value) => value }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: translate(agentInfoMessages.viewSystemInstructions),
+      }),
+    ).toBeNull();
   });
 
   it("follows the interface language for Another Me default instructions", async () => {
     const instructions = starterAgentInstructionsMessages.anotherMe.source;
     const view = render(<AgentInstructions instructions={instructions} />);
     expect(
+      screen.getByText(agentInfoMessages.builtInSummaryAnotherMe.source),
+    ).toBeVisible();
+    expect(
+      screen.queryByText(instructions, { normalizer: (value) => value }),
+    ).toBeNull();
+
+    const toggle = screen.getByRole("button", {
+      name: "View system instructions",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(
+      screen.getByRole("button", { name: "Hide system instructions" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
       screen.getByText(instructions, { normalizer: (value) => value }),
     ).toBeVisible();
 
     await act(() => setLanguage("zh-CN"));
+    expect(
+      screen.getByText(translate(agentInfoMessages.builtInSummaryAnotherMe)),
+    ).toBeVisible();
     expect(
       screen.getByText(zhCN.starterAgentInstructions.anotherMe, {
         normalizer: (value) => value,
       }),
     ).toBeVisible();
 
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(agentInfoMessages.hideSystemInstructions),
+      }),
+    );
+    expect(
+      screen.queryByText(zhCN.starterAgentInstructions.anotherMe, {
+        normalizer: (value) => value,
+      }),
+    ).toBeNull();
+
     const custom = `${instructions}\n\nAlways reply concisely.`;
     view.rerender(<AgentInstructions instructions={custom} />);
     expect(
       screen.getByText(custom, { normalizer: (value) => value }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: translate(agentInfoMessages.viewSystemInstructions),
+      }),
+    ).toBeNull();
   });
 
   it("opens the instructions editor in the interface language and saves edits verbatim", async () => {

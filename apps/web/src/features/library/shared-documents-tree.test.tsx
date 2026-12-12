@@ -122,4 +122,44 @@ describe("SharedDocumentsTree", () => {
       ).toBeNull(),
     );
   });
+
+  it("separates subtree expansion on the chevron from Shared with me view navigation", () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items: [] }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/t/tenant-northstar/library?tab=shared"]}>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <SharedDocumentsTree tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const link = screen.getByRole("link", { name: "Shared with me" });
+    expect(link).toHaveAttribute(
+      "href",
+      "/t/tenant-northstar/library?tab=shared",
+    );
+    expect(link).toHaveAttribute("aria-current", "page");
+    expect(link).toHaveClass("bg-app-selected", "text-app-ink");
+
+    const toggle = screen.getByRole("button", {
+      name: "Collapse Shared with me",
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(
+      screen.getByRole("button", { name: "Expand Shared with me" }),
+    ).toHaveAttribute("aria-expanded", "false");
+  });
 });

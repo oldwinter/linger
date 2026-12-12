@@ -890,10 +890,10 @@ describe("Dashboard page", () => {
     const listView = screen.getByRole("button", {
       name: translate(vm.viewList),
     });
-    expect(boardView).toHaveClass("h-8");
-    expect(boardView).toHaveClass("focus-visible:ring-app-focus");
-    expect(listView).toHaveClass("h-8");
-    expect(listView).toHaveClass("focus-visible:ring-app-focus");
+    expect(boardView).toHaveClass("h-7");
+    expect(boardView).toHaveClass("focus-visible:ring-ring");
+    expect(listView).toHaveClass("h-7");
+    expect(listView).toHaveClass("focus-visible:ring-ring");
     const input = screen.getByRole("searchbox", {
       name: translate(m.filterByTitle),
     });

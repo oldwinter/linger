@@ -1,7 +1,4 @@
-import {
-  Delete02Icon,
-  InformationCircleIcon,
-} from "@hugeicons/core-free-icons";
+import { Delete02Icon } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -18,7 +15,6 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
-import { Hint } from "@/features/local-computer/computer-hint";
 import { useDesktopIMessage } from "@/features/local-computer/desktop-imessage";
 import { DesktopIMessageDetail } from "@/features/local-computer/desktop-imessage-card";
 import { ChannelBrandIcon } from "@/features/rooms/channel-icon";
@@ -31,6 +27,7 @@ import { writeClipboardText } from "@/lib/clipboard";
 import { ChannelCard, type ChannelStatusTone } from "./channel-card";
 import { channelsMessages } from "./channels.messages";
 import { QrCodeGraphic } from "./qr-code-graphic";
+import { SettingsPageHeading } from "./settings-page-heading";
 import { SettingsCard } from "./settings-ui";
 
 type IMChannelBinding = components["schemas"]["IMChannelBinding"];
@@ -721,22 +718,10 @@ export function ChannelsSettingsPage() {
 
   return (
     <main className="mx-auto flex min-h-0 w-full max-w-(--app-settings-width) flex-col pb-10">
-      <header className="flex items-center gap-2">
-        <h1 className="text-2xl text-foreground">
-          {t(channelsMessages.title)}
-        </h1>
-        <Hint
-          align="start"
-          className="rounded-full"
-          focusable
-          placement="bottom"
-          text={t(channelsMessages.hint)}
-        >
-          <span className="inline-flex text-muted-foreground/55 transition-colors hover:text-muted-foreground">
-            <Icon icon={InformationCircleIcon} size={15} />
-          </span>
-        </Hint>
-      </header>
+      <SettingsPageHeading
+        description={t(channelsMessages.hint)}
+        title={t(channelsMessages.title)}
+      />
 
       <div className="mt-6 flex min-w-0 flex-col gap-4">
         {channelsQuery.isError ? (

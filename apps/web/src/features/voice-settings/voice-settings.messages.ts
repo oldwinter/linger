@@ -14,8 +14,14 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
   keyStatusMissing: "Not set",
   xaiDetailFromEnvironment:
     "Real-time voice chat with agents. Set with XAI_API_KEY on the server.",
+  xaiDetailCannotSave:
+    "Not set on this server. Set <code>XAI_API_KEY</code> in the server environment to enable live voice calls.",
   sonioxDetailFromEnvironment:
     "Speech to text for meetings, Pocket Notes, and chat. Set with SONIOX_API_KEY on the server.",
+  sonioxDetailCannotSave:
+    "Not set on this server. Set <code>SONIOX_API_KEY</code> in the server environment to enable meeting recording and cloud transcription.",
+  cloudKeysOptionalNote:
+    "Cloud voice keys are optional — Bot FM & Commute Briefing still work using your built-in offline voice engine.",
   speechModelHeading: "Speech-to-text",
   tabLocal: "On this computer",
   voiceSettingsLink: "Voice settings",
@@ -75,7 +81,9 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
   actionCancel: "Cancel",
   actionRetry: "Retry",
   actionRefresh: "Refresh",
+  actionGetApiKey: "Get API key",
   actionSwitchToCloud: "Switch to Cloud",
+  actionSwitchToLocalSetup: "Switch to Local setup",
   actionUseInstead: "Use {name} instead",
 
   runtimeFailedTitle: "The {name} model failed to load",

@@ -1,4 +1,6 @@
 import {
+  ArrowDown01Icon,
+  ArrowRight01Icon,
   FileAddIcon,
   FileImportIcon,
   Folder01Icon,
@@ -12,6 +14,7 @@ import {
   useLayoutEffect,
   useState,
 } from "react";
+import { Link, useLocation } from "react-router";
 
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
@@ -43,10 +46,17 @@ import { renderTreeLevel } from "./my-documents-tree-level";
 import { useDocumentRename } from "./use-document-rename";
 import type { MyDocumentsTreeModel } from "./use-my-documents-tree-model";
 import {
+  isLibraryCollectionCurrent,
+  libraryCollectionPath,
   WORKSPACE_HEADING_ICON_SIZE,
+  WORKSPACE_TREE_CHEVRON_SIZE,
   workspaceHeadingActionClass,
-  workspaceHeadingToggleClass,
+  workspaceHeadingChevronClass,
+  workspaceHeadingLinkClass,
+  workspaceNavRowCurrentClass,
+  workspaceNavRowIdleClass,
 } from "./workspace-sidebar-styles";
+import { useLibrarySidebarClose } from "./workspace-tree";
 
 /** The Owned by Me collection, collapsible as a whole, beside an opened Document. */
 export function MyDocumentsTreeView({
@@ -56,7 +66,15 @@ export function MyDocumentsTreeView({
   collapseCollectionInitially?: boolean;
 }) {
   const t = useT();
+  const location = useLocation();
+  const closeMobileSidebar = useLibrarySidebarClose();
   const rename = useDocumentRename(model.tenantId);
+  const isCurrent = isLibraryCollectionCurrent(
+    location.pathname,
+    location.search,
+    model.tenantId,
+    "owned",
+  );
   const holdsActiveDocument = model.items.some(
     (item) =>
       item.node_kind === "document" &&
@@ -139,6 +157,7 @@ export function MyDocumentsTreeView({
         createDisabled={
           Boolean(model.creating) || model.pending || Boolean(model.loadError)
         }
+        current={isCurrent}
         onCreateDocument={() => {
           revealCollection();
           model.onCreateDocument();
@@ -151,7 +170,9 @@ export function MyDocumentsTreeView({
           revealCollection();
           model.onImportPick();
         }}
+        onNavigate={closeMobileSidebar}
         onToggleCollection={toggleCollection}
+        to={libraryCollectionPath(model.tenantId, "owned")}
       />
       <input
         hidden
@@ -220,35 +241,56 @@ function useOwnedCollectionCollapsed(
 function OwnedTreeHeading({
   collectionCollapsed,
   createDisabled,
+  current,
   onCreateDocument,
   onCreateFolder,
   onImportPick,
+  onNavigate,
   onToggleCollection,
+  to,
 }: {
   collectionCollapsed: boolean;
   createDisabled: boolean;
+  current: boolean;
   onCreateDocument: () => void;
   onCreateFolder: () => void;
   onImportPick: () => void;
+  onNavigate?: () => void;
   onToggleCollection: () => void;
+  to: string;
 }) {
   const t = useT();
+  const toggleLabel = t(collectionCollapsed ? m.expandOwned : m.collapseOwned);
   return (
-    <div className="document-tree-heading flex items-center justify-between gap-1">
+    <div className="document-tree-heading flex items-center gap-0.5">
       <button
         aria-expanded={!collectionCollapsed}
-        aria-label={t(collectionCollapsed ? m.expandOwned : m.collapseOwned)}
-        className={workspaceHeadingToggleClass}
+        aria-label={toggleLabel}
+        className={workspaceHeadingChevronClass}
         onClick={onToggleCollection}
+        title={toggleLabel}
         type="button"
       >
         <Icon
+          icon={collectionCollapsed ? ArrowRight01Icon : ArrowDown01Icon}
+          size={WORKSPACE_TREE_CHEVRON_SIZE}
+        />
+      </button>
+      <Link
+        aria-current={current ? "page" : undefined}
+        className={`${workspaceHeadingLinkClass} ${
+          current ? workspaceNavRowCurrentClass : workspaceNavRowIdleClass
+        }`}
+        onClick={onNavigate}
+        to={to}
+      >
+        <Icon
           icon={Folder01Icon}
-          className="shrink-0 text-app-muted"
+          className={current ? "shrink-0" : "shrink-0 text-app-muted"}
           size={WORKSPACE_HEADING_ICON_SIZE}
         />
-        <span className="truncate">{t(m.myPages)}</span>
-      </button>
+        <span className="min-w-0 flex-1 truncate">{t(m.myPages)}</span>
+      </Link>
       <ActionMenu
         placement="right-start"
         buttonClassName={workspaceHeadingActionClass}

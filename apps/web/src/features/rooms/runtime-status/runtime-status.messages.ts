@@ -78,8 +78,8 @@ export const runtimeStatusMessages = defineMessages("runtimeStatus", {
   nothingToResend: "Nothing to resend",
   resendFailed: "Resend failed. Try again.",
   // Background Tasks of the Room's Meta and unified RoomExecutionDock.
-  actionCenterLink: "Action center",
-  openActionCenter: "Open Action center",
+  actionCenterLink: "Action Center",
+  openActionCenter: "Open Action Center",
   backgroundTasks: "Background tasks",
   backgroundTasksWithCount: "Background tasks ({count})",
   backgroundTaskSingle: "Background task: {title}",

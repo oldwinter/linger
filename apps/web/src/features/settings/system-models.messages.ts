@@ -37,7 +37,6 @@ export const systemModelsMessages = defineMessages("systemModels", {
     "Reviews background tool permission requests before execution.",
 
   // Status badges and effective target labels.
-  badgeFollowing: "Following Another Me",
   badgeCustom: "Custom route",
   badgeFallback: "Fallback to Another Me",
   effectiveTargetLabel: "Active target:",

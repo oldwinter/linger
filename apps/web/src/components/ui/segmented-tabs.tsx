@@ -11,7 +11,7 @@ export interface SegmentedTab<K extends string> {
 
 /** The muted track of a segmented control, shared by tabs and radio switches. */
 export const segmentedTrackClassName =
-  "inline-flex w-fit max-w-full shrink-0 items-center gap-0.5 self-start overflow-x-auto rounded-lg bg-muted p-0.5";
+  "inline-flex w-fit max-w-full shrink-0 items-center gap-0.5 self-start overflow-x-auto rounded-lg bg-muted p-[3px]";
 
 /** One segment; the selected one is raised and nothing else about it changes, so labels never move. */
 export function segmentedItemClassName(selected: boolean) {

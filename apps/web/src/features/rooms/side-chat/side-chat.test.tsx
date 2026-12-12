@@ -277,7 +277,7 @@ describe("Side Chat UI", () => {
 
   it("renders header create button in English and Chinese and invokes onCreate", async () => {
     const onCreate = vi.fn();
-    render(
+    const { rerender } = render(
       <SideChatHeaderButton
         compact={false}
         creating={false}
@@ -286,9 +286,29 @@ describe("Side Chat UI", () => {
     );
     const button = screen.getByTestId("side-chat-create-button");
     expect(button.textContent).toContain("Side Chat");
+    expect(button.getAttribute("title")).toMatch(
+      /^Open a persistent Side Chat \(.+\)$/,
+    );
     fireEvent.click(button);
     expect(onCreate).toHaveBeenCalledTimes(1);
 
+    rerender(
+      <SideChatHeaderButton compact creating={false} onCreate={onCreate} />,
+    );
+    const compactButton = screen.getByTestId("side-chat-create-button");
+    expect(compactButton.textContent).toBe("");
+    expect(compactButton.querySelector("svg")).not.toBeNull();
+    expect(compactButton.getAttribute("title")).toMatch(
+      /^Open a persistent Side Chat \(.+\)$/,
+    );
+
+    rerender(
+      <SideChatHeaderButton
+        compact={false}
+        creating={false}
+        onCreate={onCreate}
+      />,
+    );
     await act(async () => {
       await setLanguage("zh-CN");
     });

@@ -348,7 +348,7 @@ export function GlobalSearchResultList({
                   })}
                 </div>
               ) : section.layout === "chips" ? (
-                <div className="flex flex-wrap gap-1.5 px-3 pb-1 pt-0.5">
+                <div className="grid grid-cols-2 gap-1.5 px-3 pb-1 pt-0.5 sm:grid-cols-3">
                   {section.items.map((result) => {
                     const index = rowIndex++;
                     if (result.kind !== "command") return null;
@@ -358,7 +358,7 @@ export function GlobalSearchResultList({
                       <button
                         aria-selected={active}
                         className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium text-app-ink transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg border px-2.5 text-left text-xs font-medium text-app-ink transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           highlighted
                             ? "border-app-border-strong bg-app-hover"
                             : "border-app-border bg-app-surface hover:border-app-border-strong hover:bg-app-hover",
@@ -375,7 +375,9 @@ export function GlobalSearchResultList({
                           icon={placeIcon(result.command.id)}
                           size={14}
                         />
-                        <span>{result.command.title}</span>
+                        <span className="min-w-0 truncate">
+                          {result.command.title}
+                        </span>
                       </button>
                     );
                   })}
