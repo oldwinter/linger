@@ -3,9 +3,35 @@ import { StatusPill } from "@/components/ui/status-pill";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 
+import type { Translate } from "@/i18n/language";
+
 import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
-import { formatWorkloadLabel } from "./hybrid-routing-matrix";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
+
+export function formatWorkloadLabel(taskKind: string, t: Translate): string {
+  switch (taskKind) {
+    case "background_memory":
+      return t(m.workloadBackgroundMemory);
+    case "wiki_refresh":
+      return t(m.workloadWikiRefresh);
+    case "proactive_shadow":
+      return t(m.workloadProactiveShadow);
+    case "meeting_notes":
+      return t(m.workloadMeetingNotes);
+    case "title_generation":
+      return t(m.workloadTitleGeneration);
+    case "tool_review":
+      return t(m.workloadToolReview);
+    case "interactive_chat":
+      return t(m.workloadInteractiveChat);
+    case "deep_coding":
+      return t(m.workloadDeepCoding);
+    case "task_delegation":
+      return t(m.workloadTaskDelegation);
+    default:
+      return String(taskKind).replace(/_/gu, " ");
+  }
+}
 
 function safeNonNegativeCount(value: number | null | undefined): number {
   return Number.isFinite(value) && (value as number) >= 0
@@ -106,6 +132,9 @@ export function SavingsCockpitCard({
               {t(m.savingsMonthLabel, { month: snapshot?.monthKey ?? "" })}
             </span>
           </div>
+          <p className="text-xs text-muted-foreground">
+            {t(m.savingsScopeNote)}
+          </p>
           <div className="flex flex-wrap items-baseline gap-3">
             <span
               className="text-3xl font-semibold tracking-tight tabular-nums text-app-ink"

@@ -8,18 +8,10 @@ import {
 import type {
   DecisionChoice,
   GlossaryEntry,
-  HybridTaskKind,
   PrivacyClassifierCompareResponse,
-  PrivacyEscalationPrepareRequest,
-  PrivacyEscalationPrepareResponse,
-  PrivacyEscalationRehydrateRequest,
-  PrivacyEscalationRehydrateResponse,
-  PrivacyEscalationResolveRequest,
-  PrivacyEscalationResolveResponse,
   PrivacyPolicyState,
   PrivacyRouterClient,
   PrivacyRouterOverview,
-  TaskRoutingPolicyPatch,
 } from "./api";
 
 export function privacyRouterTenantQueryKey(tenantId: string) {
@@ -146,38 +138,6 @@ export function useSubmitAirlockDecisionMutation(
   });
 }
 
-export function useUpdateRoutingPolicyMutation(
-  client: PrivacyRouterClient,
-  tenantId: string,
-  computerId: string,
-) {
-  const queryClient = useQueryClient();
-  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
-  return useMutation({
-    mutationFn: ({
-      patch,
-      taskKind,
-    }: {
-      readonly taskKind: HybridTaskKind;
-      readonly patch: TaskRoutingPolicyPatch;
-    }) => client.updateRoutingPolicy(taskKind, patch),
-    onSuccess(updatedPolicy) {
-      queryClient.setQueryData<PrivacyRouterOverview>(key, (current) =>
-        current
-          ? {
-              ...current,
-              routing_policies: {
-                ...current.routing_policies,
-                [updatedPolicy.taskKind]: updatedPolicy,
-              },
-            }
-          : current,
-      );
-      void queryClient.invalidateQueries({ queryKey: key });
-    },
-  });
-}
-
 export function useSetReferenceModelMutation(
   client: PrivacyRouterClient,
   tenantId: string,
@@ -218,75 +178,6 @@ export function useComparePrivacyClassifiersMutation(
           ? { ...current, classifier_status: report.classifier_status }
           : current,
       );
-    },
-  });
-}
-
-export function usePreparePrivacyEscalationMutation(
-  client: PrivacyRouterClient,
-  tenantId: string,
-  computerId: string,
-) {
-  const queryClient = useQueryClient();
-  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
-  return useMutation({
-    mutationFn: (
-      request: PrivacyEscalationPrepareRequest,
-    ): Promise<PrivacyEscalationPrepareResponse> => {
-      if (!client.prepareEscalation) {
-        return Promise.reject(
-          new Error("Cloud escalation privacy preparation is unavailable."),
-        );
-      }
-      return client.prepareEscalation(request);
-    },
-    onSuccess() {
-      void queryClient.invalidateQueries({ queryKey: key });
-    },
-  });
-}
-
-export function useResolvePrivacyEscalationMutation(
-  client: PrivacyRouterClient,
-  tenantId: string,
-  computerId: string,
-) {
-  const queryClient = useQueryClient();
-  const key = privacyRouterOverviewQueryKey(tenantId, computerId);
-  return useMutation({
-    mutationFn: ({
-      escalationId,
-      request,
-    }: {
-      readonly escalationId: string;
-      readonly request: PrivacyEscalationResolveRequest;
-    }): Promise<PrivacyEscalationResolveResponse> => {
-      if (!client.resolveEscalation) {
-        return Promise.reject(
-          new Error("Cloud escalation privacy resolution is unavailable."),
-        );
-      }
-      return client.resolveEscalation(escalationId, request);
-    },
-    onSuccess() {
-      void queryClient.invalidateQueries({ queryKey: key });
-    },
-  });
-}
-
-export function useRehydratePrivacyEscalationMutation(
-  client: PrivacyRouterClient,
-) {
-  return useMutation({
-    mutationFn: (
-      request: PrivacyEscalationRehydrateRequest,
-    ): Promise<PrivacyEscalationRehydrateResponse> => {
-      if (!client.rehydrateEscalation) {
-        return Promise.reject(
-          new Error("Cloud escalation rehydration is unavailable."),
-        );
-      }
-      return client.rehydrateEscalation(request);
     },
   });
 }

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -15,9 +14,8 @@ import (
 )
 
 var (
-	allValidPolicyModes  = []string{"standard", "strict", "permissive", "off"}
-	allValidTaskKinds    = []string{"background_memory", "wiki_refresh", "proactive_shadow", "meeting_notes", "title_generation", "tool_review", "interactive_chat", "deep_coding", "task_delegation"}
-	allValidRoutingTiers = []string{"local_only", "local_first_escalate", "cloud_with_airlock", "cloud_direct"}
+	allValidPolicyModes       = []string{"standard", "strict", "permissive", "off"}
+	allValidClassifierEngines = []string{"l1_only", "hot_llm"}
 )
 
 func drawSafeSubjectID(t *rapid.T, name string) string {
@@ -48,20 +46,7 @@ func drawValidPrivacyConfig(t *rapid.T, tenantID, computerID string) PrivacyRout
 			WholeWord:     rapid.Bool().Draw(t, "ww"),
 		}
 	}
-	policies := make(map[string]TaskRoutingPolicy)
-	nPols := rapid.IntRange(0, 4).Draw(t, "nPols")
-	for range nPols {
-		kind := rapid.SampledFrom(allValidTaskKinds).Draw(t, "taskKind")
-		policies[kind] = TaskRoutingPolicy{
-			TaskKind:                     kind,
-			Tier:                         rapid.SampledFrom(allValidRoutingTiers).Draw(t, "tier"),
-			LatencyBudgetMs:              rapid.IntRange(0, maxLatencyBudgetMs).Draw(t, "latency"),
-			MinConfidence:                rapid.Float64Range(0, 1).Draw(t, "conf"),
-			MaxConsecutiveToolErrors:     rapid.IntRange(0, maxRetryOrErrorLimit).Draw(t, "maxToolErr"),
-			MaxSchemaRetries:             rapid.IntRange(0, maxRetryOrErrorLimit).Draw(t, "maxSchemaRet"),
-			RequirePrivacyAirlockOnCloud: rapid.Bool().Draw(t, "reqAirlock"),
-		}
-	}
+	engine := rapid.SampledFrom(allValidClassifierEngines).Draw(t, "engine")
 	return PrivacyRouterConfig{
 		TenantID:   tenantID,
 		ComputerID: computerID,
@@ -69,10 +54,10 @@ func drawValidPrivacyConfig(t *rapid.T, tenantID, computerID string) PrivacyRout
 			Mode:                   rapid.SampledFrom(allValidPolicyModes).Draw(t, "mode"),
 			BlockCategories:        cats,
 			MaxHighRiskBeforeBlock: rapid.IntRange(0, maxHighRiskThreshold).Draw(t, "maxRisk"),
-			LocalClassifierEnabled: rapid.Bool().Draw(t, "localCls"),
+			LocalClassifierEnabled: engine != "l1_only",
+			ClassifierEngine:       engine,
 		},
 		Glossary:         glossary,
-		RoutingPolicies:  policies,
 		ReferenceModelID: drawSafeModelID(t, "refModel"),
 	}
 }
@@ -167,18 +152,13 @@ func TestPropertyLocalAILabValidatorsAndConfigRejection(t *testing.T) {
 			computerID := drawSafeSubjectID(t, "computerID")
 			validCfg := drawValidPrivacyConfig(t, tenantID, computerID)
 
-			// Valid config must save, enforce cloud_with_airlock fail-closed, deduplicate categories, and isolate mutations.
+			// Valid config must save, normalize classifier engine, deduplicate categories, and isolate mutations.
 			saved, err := svc.SavePrivacyRouterConfig(ctx, validCfg)
 			if err != nil {
 				t.Fatalf("SavePrivacyRouterConfig(valid) failed: %v", err)
 			}
-			for kind, pol := range saved.RoutingPolicies {
-				if _, ok := validTaskKinds[kind]; !ok {
-					t.Fatalf("unexpected taskKind %q in saved config", kind)
-				}
-				if pol.Tier == "cloud_with_airlock" && !pol.RequirePrivacyAirlockOnCloud {
-					t.Fatalf("cloud_with_airlock for %s allowed RequirePrivacyAirlockOnCloud=false", kind)
-				}
+			if _, ok := validClassifierEngines[saved.Policy.ClassifierEngine]; !ok {
+				t.Fatalf("unexpected classifier engine %q in saved config", saved.Policy.ClassifierEngine)
 			}
 			seenCats := make(map[string]struct{}, len(saved.Policy.BlockCategories))
 			for _, c := range saved.Policy.BlockCategories {
@@ -199,7 +179,7 @@ func TestPropertyLocalAILabValidatorsAndConfigRejection(t *testing.T) {
 
 			// Inject one adversarial invalid mutation and assert ErrInvalidInput.
 			badCfg := clonePrivacyRouterConfig(validCfg)
-			fault := rapid.IntRange(0, 12).Draw(t, "faultKind")
+			fault := rapid.IntRange(0, 10).Draw(t, "faultKind")
 			switch fault {
 			case 0:
 				badCfg.TenantID = rapid.SampledFrom([]string{"", "../bad", "a/b", "bad\x00id", strings.Repeat("t", maxIdentifierLen+1)}).Draw(t, "badTenant")
@@ -236,37 +216,11 @@ func TestPropertyLocalAILabValidatorsAndConfigRejection(t *testing.T) {
 				// Invalid glossary category.
 				badCfg.Glossary = []GlossaryEntry{{Term: "SecretProject", Category: "bad category!"}}
 			case 9:
-				// Unknown routing taskKind.
-				badKind := rapid.SampledFrom([]string{"__proto__", "unknown_kind", "shell_exec", ""}).Draw(t, "badKind")
-				badCfg.RoutingPolicies[badKind] = TaskRoutingPolicy{Tier: "local_only"}
+				// Unsupported classifier engine.
+				badCfg.Policy.ClassifierEngine = rapid.SampledFrom([]string{"external_cloud", "openai", "none", "L1_ONLY"}).Draw(t, "badEngine")
 			case 10:
-				// Invalid routing tier or budget/retries.
-				kind := rapid.SampledFrom(allValidTaskKinds).Draw(t, "targetKind")
-				pol := TaskRoutingPolicy{TaskKind: kind, Tier: "local_only", LatencyBudgetMs: 1000, MinConfidence: 0.5}
-				switch rapid.IntRange(0, 4).Draw(t, "polFault") {
-				case 0:
-					pol.Tier = "unrestricted_cloud"
-				case 1:
-					pol.LatencyBudgetMs = rapid.SampledFrom([]int{-1, -500, maxLatencyBudgetMs + 1}).Draw(t, "badLatency")
-				case 2:
-					pol.MinConfidence = rapid.SampledFrom([]float64{-0.01, 1.01, math.NaN(), math.Inf(1), math.Inf(-1)}).Draw(t, "badConf")
-				case 3:
-					pol.MaxConsecutiveToolErrors = rapid.SampledFrom([]int{-1, maxRetryOrErrorLimit + 1}).Draw(t, "badToolErr")
-				case 4:
-					pol.MaxSchemaRetries = rapid.SampledFrom([]int{-1, maxRetryOrErrorLimit + 1}).Draw(t, "badSchemaRet")
-				}
-				badCfg.RoutingPolicies[kind] = pol
-			case 11:
 				// Invalid ReferenceModelID.
 				badCfg.ReferenceModelID = rapid.SampledFrom([]string{"--flag", "model with space", "a..b", "bad\x00m", strings.Repeat("m", maxReferenceModelIDLen+1)}).Draw(t, "badModel")
-			case 12:
-				// Direct mergePrivacyConfig rejection check on unknown task kind.
-				defaults := DefaultPrivacyRouterConfig(tenantID, computerID)
-				badCfg.RoutingPolicies["not_a_task_kind"] = TaskRoutingPolicy{Tier: "local_only"}
-				if _, mErr := mergePrivacyConfig(defaults, badCfg); !errors.Is(mErr, ErrInvalidInput) {
-					t.Fatalf("mergePrivacyConfig(unknown taskKind) err=%v, want ErrInvalidInput", mErr)
-				}
-				return
 			}
 
 			if _, saveErr := svc.SavePrivacyRouterConfig(ctx, badCfg); !errors.Is(saveErr, ErrInvalidInput) {
@@ -343,18 +297,8 @@ func TestPropertyLocalAILabValidatorsAndConfigRejection(t *testing.T) {
 					t.Fatalf("decoded unsafe glossary entry: %+v", g)
 				}
 			}
-			if _, hasEvil := got.RoutingPolicies["evil_kind"]; hasEvil {
-				t.Fatal("decoded unknown taskKind evil_kind")
-			}
-			dc := got.RoutingPolicies["deep_coding"]
-			if dc.Tier == "cloud_with_airlock" && !dc.RequirePrivacyAirlockOnCloud {
-				t.Fatal("decoded cloud_with_airlock without RequirePrivacyAirlockOnCloud")
-			}
-			if dc.LatencyBudgetMs <= 0 || dc.LatencyBudgetMs > maxLatencyBudgetMs ||
-				dc.MinConfidence < 0 || dc.MinConfidence > 1 ||
-				dc.MaxConsecutiveToolErrors < 0 || dc.MaxConsecutiveToolErrors > maxRetryOrErrorLimit ||
-				dc.MaxSchemaRetries < 0 || dc.MaxSchemaRetries > maxRetryOrErrorLimit {
-				t.Fatalf("decoded out-of-range routing policy: %+v", dc)
+			if _, ok := validClassifierEngines[got.Policy.ClassifierEngine]; !ok {
+				t.Fatalf("decoded unsupported classifier engine %q", got.Policy.ClassifierEngine)
 			}
 			if !isSafeModelID(got.ReferenceModelID) {
 				t.Fatalf("decoded unsafe ReferenceModelID %q", got.ReferenceModelID)

@@ -74,17 +74,7 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   privacyModeDowngradeDenied: "Kept current",
   privacyModeDowngradeRunning: "Updating…",
 
-  // 2. privacy.routing.downgrade
-  privacyRoutingDowngradeTitle: "Lower task routing privacy",
-  privacyRoutingDowngradeImpact:
-    "This task type will route through a less restrictive privacy level.",
-  privacyRoutingDowngradeApprove: "Lower privacy",
-  privacyRoutingDowngradeDeny: "Keep current",
-  privacyRoutingDowngradeApproved: "Routing updated",
-  privacyRoutingDowngradeDenied: "Kept current",
-  privacyRoutingDowngradeRunning: "Updating…",
-
-  // 3. privacy.glossary.remove_or_clear
+  // 2. privacy.glossary.remove_or_clear
   privacyGlossaryRemoveTitle: "Remove protected glossary terms",
   privacyGlossaryRemoveImpact:
     "Removed terms will no longer be redacted before cloud requests.",
@@ -153,27 +143,7 @@ export const cliActionCardsMessages = defineMessages("cliActionCards", {
   modelsMagpieRestoreDenied: "Kept Magpie",
   modelsMagpieRestoreRunning: "Restoring…",
 
-  // 10. ambient.recall.enable
-  ambientRecallEnableTitle: "Enable Screen Recall capture",
-  ambientRecallEnableImpact:
-    "Starts periodic local screen capture and OCR indexing on this computer.",
-  ambientRecallEnableApprove: "Enable capture",
-  ambientRecallEnableDeny: "Keep off",
-  ambientRecallEnableApproved: "Capture enabled",
-  ambientRecallEnableDenied: "Kept off",
-  ambientRecallEnableRunning: "Enabling…",
-
-  // 11. ambient.recall.delete_recent
-  ambientRecallDeleteTitle: "Delete recent Screen Recall history",
-  ambientRecallDeleteImpact:
-    "Permanently removes recent local screen captures and cannot be undone.",
-  ambientRecallDeleteApprove: "Delete history",
-  ambientRecallDeleteDeny: "Keep history",
-  ambientRecallDeleteApproved: "History deleted",
-  ambientRecallDeleteDenied: "Kept history",
-  ambientRecallDeleteRunning: "Deleting…",
-
-  // 12. widgets.desktop_pin
+  // 9. widgets.desktop_pin
   widgetsDesktopPinTitle: "Pin floating desktop widget",
   widgetsDesktopPinImpact:
     "Places an always-on-top live card over desktop windows. Confirm the source is trusted.",

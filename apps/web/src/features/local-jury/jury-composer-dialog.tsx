@@ -21,7 +21,6 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
-import type { PrivacyPolicyMode } from "@/features/privacy-router/api";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -38,6 +37,8 @@ import {
   normalizeVerdictCardForRoom,
   runeLength,
   sanitizeAndClipRunes,
+  type JuryDebateProgressEvent,
+  type JuryDebateProgressTurn,
   type JuryMemoryGuardStatus,
   type JuryRoomCardFormat,
   type JuryVerdictCard,
@@ -102,8 +103,6 @@ export interface JuryComposerDialogProps {
   readonly roomId: string;
   readonly initialTopic?: string;
   readonly activeLocalModelId?: string;
-  readonly airlockPolicyMode?: PrivacyPolicyMode;
-  readonly airlockMaskedCount?: number;
   readonly client?: LocalJuryClient;
   readonly onClose: () => void;
   readonly onPosted?: (messageId: string) => void;
@@ -111,13 +110,12 @@ export interface JuryComposerDialogProps {
 
 /**
  * Lazy-loaded `/jury` deliberation modal launched from the Room composer slash
- * menu or Privacy Shield popover. Respects the 24 GB unified memory guard and
- * posts one collapsed traffic-light verdict card via `POST /v0/rooms/:id/jury-verdicts`.
+ * menu. Streams live per-juror progress over SSE (eliminating long blocking
+ * proxy timeouts), respects the 24 GB unified memory guard, and posts one
+ * collapsed traffic-light verdict card via `POST /v0/rooms/:id/jury-verdicts`.
  */
 export function JuryComposerDialog({
   activeLocalModelId,
-  airlockMaskedCount,
-  airlockPolicyMode,
   client: clientOverride,
   initialTopic = "",
   onClose,
@@ -126,10 +124,8 @@ export function JuryComposerDialog({
 }: JuryComposerDialogProps) {
   const t = useT();
   const topicId = useId();
-  const groundingScopeId = useId();
   const contextId = useId();
   const localModelFieldId = useId();
-  const cloudModelFieldId = useId();
 
   const client = useMemo(
     () => clientOverride ?? createLocalJuryClient(),
@@ -141,9 +137,6 @@ export function JuryComposerDialog({
   const [guardUnavailable, setGuardUnavailable] = useState(false);
 
   const [presetPack, setPresetPack] = useState<ComposerPresetPack>("standard");
-  const [groundingScope, setGroundingScope] = useState(() =>
-    t(m.juryMagiGroundingDefault),
-  );
   const [topic, setTopic] = useState(() =>
     sanitizeAndClipRunes(initialTopic, MAX_JURY_TOPIC_RUNES),
   );
@@ -152,7 +145,6 @@ export function JuryComposerDialog({
   const [localModelId, setLocalModelId] = useState(
     () => activeLocalModelId?.trim() ?? "",
   );
-  const [cloudModelId, setCloudModelId] = useState("");
   const [selectedPresets, setSelectedPresets] = useState<
     readonly LocalJuryPresetId[]
   >(["sharp_pm", "paranoid_security", "pragmatic_architect"]);
@@ -162,6 +154,14 @@ export function JuryComposerDialog({
   const [format, setFormat] = useState<JuryRoomCardFormat>("html_card");
 
   const [isRunning, setIsRunning] = useState(false);
+  const [progressRound, setProgressRound] = useState<{
+    readonly round: number;
+    readonly total: number;
+  } | null>(null);
+  const [completedTurns, setCompletedTurns] = useState<
+    readonly JuryDebateProgressTurn[]
+  >([]);
+  const [synthesizing, setSynthesizing] = useState(false);
   const [isPosting, setIsPosting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [verdictCard, setVerdictCard] = useState<JuryVerdictCard | null>(null);
@@ -283,6 +283,9 @@ export function JuryComposerDialog({
     runAbortRef.current = controller;
     setErrorText(null);
     setVerdictCard(null);
+    setProgressRound(null);
+    setCompletedTurns([]);
+    setSynthesizing(false);
     setIsRunning(true);
 
     const isMagiPack = presetPack === "magi";
@@ -303,49 +306,52 @@ export function JuryComposerDialog({
       return {
         presetId,
         provider: useCloud ? "cloud" : "local",
-        modelId: useCloud
-          ? cloudModelId.trim() || "cloud-default"
-          : effectiveLocalModel,
+        modelId: useCloud ? "cloud-default" : effectiveLocalModel,
       };
     });
 
     const trimmedContext = contextText.trim();
-    const trimmedScope = groundingScope.trim();
-    const combinedContext = isMagiPack
-      ? [
-          trimmedScope ? `Personal Notes Context Scope: ${trimmedScope}` : null,
-          trimmedContext || null,
-        ]
-          .filter(Boolean)
-          .join("\n\n")
-      : trimmedContext;
+    const debateInput = {
+      topic: trimmedTopic,
+      ...(trimmedContext ? { context: trimmedContext } : {}),
+      ...(useFullMagiPack
+        ? {
+            presetPack: "magi_reading_club" as const,
+            modelId: effectiveLocalModel,
+          }
+        : { personas }),
+      rounds,
+      moderatorModelId: effectiveLocalModel,
+      moderatorProvider: "local" as const,
+    };
+
+    const handleProgress = (event: JuryDebateProgressEvent) => {
+      if (controller.signal.aborted) return;
+      if (event.kind === "round_started") {
+        setProgressRound({
+          round: event.roundNumber,
+          total: event.totalRounds,
+        });
+      } else if (event.kind === "turn_completed") {
+        setCompletedTurns((prev) => [...prev, event.turn]);
+      } else if (event.kind === "synthesis_started") {
+        setSynthesizing(true);
+      }
+    };
 
     try {
-      const response = await client.runDebate(
-        {
-          topic: trimmedTopic,
-          ...(combinedContext ? { context: combinedContext } : {}),
-          ...(useFullMagiPack
-            ? {
-                presetPack: "magi_reading_club" as const,
-                modelId: effectiveLocalModel,
-              }
-            : { personas }),
-          rounds,
-          moderatorModelId: effectiveLocalModel,
-          moderatorProvider: "local",
-        },
-        controller.signal,
-      );
+      const response = client.streamDebate
+        ? await client.streamDebate(debateInput, {
+            signal: controller.signal,
+            onProgress: handleProgress,
+          })
+        : await client.runDebate(debateInput, controller.signal);
       if (controller.signal.aborted) return;
       if (!response.verdict_card) {
         setErrorText(t(m.juryErrorMissingCard));
         return;
       }
-      const normalized = normalizeVerdictCardForRoom(
-        response.verdict_card,
-        airlockMaskedCount,
-      );
+      const normalized = normalizeVerdictCardForRoom(response.verdict_card);
       setVerdictCard(normalized);
       setPostIdempotencyKey(createIdempotencyKey());
     } catch (error: unknown) {
@@ -364,6 +370,8 @@ export function JuryComposerDialog({
     runAbortRef.current?.abort();
     runAbortRef.current = null;
     setIsRunning(false);
+    setProgressRound(null);
+    setSynthesizing(false);
   }
 
   async function handlePostToRoom() {
@@ -375,10 +383,7 @@ export function JuryComposerDialog({
     try {
       const posted = await client.postRoomVerdict({
         roomId,
-        verdictCard: normalizeVerdictCardForRoom(
-          verdictCard,
-          airlockMaskedCount,
-        ),
+        verdictCard: normalizeVerdictCardForRoom(verdictCard),
         format,
         idempotencyKey: key,
       });
@@ -547,6 +552,48 @@ export function JuryComposerDialog({
 
         {errorText ? (
           <FormFeedback tone="danger">{errorText}</FormFeedback>
+        ) : null}
+
+        {isRunning ? (
+          <div
+            aria-live="polite"
+            className="flex flex-col gap-2 rounded-xl border border-border bg-muted/35 px-3.5 py-2.5 text-xs"
+            data-jury-live-progress="true"
+            role="status"
+          >
+            <div className="flex items-center gap-2 font-medium text-app-ink">
+              <Icon
+                className="shrink-0 motion-safe:animate-spin"
+                icon={Loading03Icon}
+                size={13}
+              />
+              <span>
+                {synthesizing
+                  ? t(m.juryProgressSynthesizing)
+                  : progressRound
+                    ? t(m.juryProgressRound, {
+                        round: progressRound.round,
+                        total: progressRound.total,
+                      })
+                    : t(m.juryProgressStarting)}
+              </span>
+            </div>
+            {completedTurns.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {completedTurns.map((turn, idx) => (
+                  <StatusPill
+                    key={`${turn.personaId}:${String(idx)}`}
+                    tone="success"
+                  >
+                    {t(m.juryProgressTurnDone, {
+                      name: turn.personaName,
+                      ms: Math.max(0, Math.round(turn.latencyMs)),
+                    })}
+                  </StatusPill>
+                ))}
+              </div>
+            ) : null}
+          </div>
         ) : null}
 
         {verdictCard ? (
@@ -741,14 +788,17 @@ export function JuryComposerDialog({
               </div>
             </div>
 
-            {effectiveMode === "hybrid" && airlockPolicyMode === "off" ? (
-              <div className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)">
+            {effectiveMode === "hybrid" ? (
+              <div
+                className="flex items-start gap-2 rounded-xl border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+                data-jury-hybrid-direct-warning="true"
+              >
                 <Icon
                   className="mt-0.5 shrink-0"
                   icon={ShieldAlertIcon}
                   size={14}
                 />
-                <span>{t(m.juryModeHybridAirlockOffWarn)}</span>
+                <span>{t(m.juryModeHybridDirectWarn)}</span>
               </div>
             ) : null}
 
@@ -811,72 +861,30 @@ export function JuryComposerDialog({
               </div>
             </div>
 
-            <div
-              className={cn(
-                "grid gap-3",
-                effectiveMode === "hybrid" ? "sm:grid-cols-2" : "grid-cols-1",
-              )}
-            >
-              <div className="flex flex-col gap-1">
-                <label
-                  className="text-xs font-medium text-app-muted"
-                  htmlFor={localModelFieldId}
-                >
-                  {t(m.juryModelLabel)}
-                </label>
-                <input
-                  className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  disabled={isRunning}
-                  id={localModelFieldId}
-                  onChange={(event) => setLocalModelId(event.target.value)}
-                  placeholder={
-                    activeLocalModelId?.trim() || t(m.juryModelPlaceholder)
-                  }
-                  type="text"
-                  value={localModelId}
-                />
-              </div>
+            <div className="flex flex-col gap-1">
+              <label
+                className="text-xs font-medium text-app-muted"
+                htmlFor={localModelFieldId}
+              >
+                {t(m.juryModelLabel)}
+              </label>
+              <input
+                className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                disabled={isRunning}
+                id={localModelFieldId}
+                onChange={(event) => setLocalModelId(event.target.value)}
+                placeholder={
+                  activeLocalModelId?.trim() || t(m.juryModelPlaceholder)
+                }
+                type="text"
+                value={localModelId}
+              />
               {effectiveMode === "hybrid" ? (
-                <div className="flex flex-col gap-1">
-                  <label
-                    className="text-xs font-medium text-app-muted"
-                    htmlFor={cloudModelFieldId}
-                  >
-                    {t(m.juryCloudModelLabel)}
-                  </label>
-                  <input
-                    className="h-8 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    disabled={isRunning}
-                    id={cloudModelFieldId}
-                    onChange={(event) => setCloudModelId(event.target.value)}
-                    placeholder={t(m.juryCloudModelPlaceholder)}
-                    type="text"
-                    value={cloudModelId}
-                  />
-                </div>
+                <p className="text-[11px] text-app-muted">
+                  {t(m.juryCloudModelAutoNote)}
+                </p>
               ) : null}
             </div>
-
-            {presetPack === "magi" ? (
-              <div className="flex flex-col gap-1">
-                <label
-                  className="text-xs font-medium text-app-muted"
-                  htmlFor={groundingScopeId}
-                >
-                  {t(m.juryMagiGroundingLabel)}
-                </label>
-                <input
-                  className="min-h-11 rounded-lg border border-border bg-background px-2.5 text-xs text-app-ink placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8"
-                  disabled={isRunning}
-                  id={groundingScopeId}
-                  onChange={(event) => setGroundingScope(event.target.value)}
-                  onKeyDown={handleFieldKeyDown}
-                  placeholder={t(m.juryMagiGroundingPlaceholder)}
-                  type="text"
-                  value={groundingScope}
-                />
-              </div>
-            ) : null}
 
             <div className="flex flex-col gap-1">
               <label

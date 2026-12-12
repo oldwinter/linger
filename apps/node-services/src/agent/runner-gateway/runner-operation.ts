@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
 import { logAgentEvent } from "../observability/agent-log.js";
+import type { LocalReasoningEffort } from "./local-computer-management.js";
 import {
   formatRuntimeFailureDiagnostics,
   RuntimeExecutionError,
@@ -263,6 +264,8 @@ export const DEFAULT_STOPPED_TASK_GRACE_MS = 45_000;
  */
 export class RunnerOperationState {
   readonly start: OperationStart;
+  readonly runKind: RunKind | undefined;
+  readonly reasoningEffort: LocalReasoningEffort | undefined;
   readonly #events = new AsyncValueQueue<RunEvent>();
   readonly #outcome = deferred<OperationResult>();
   readonly #pendingInputs = new Map<string, PendingInput>();
@@ -349,6 +352,7 @@ export class RunnerOperationState {
     };
   }) {
     this.#epoch = options.target.executionEpoch;
+    this.runKind = options.target.runKind;
     this.#delegatedTask = options.target.runKind === "task";
     this.#priority =
       options.target.priority ??
@@ -386,6 +390,7 @@ export class RunnerOperationState {
     if (start.type !== "operation.start") {
       throw new RunnerGatewayProtocolError("Invalid operation start command");
     }
+    this.reasoningEffort = start.request.runtime.reasoning_effort;
     this.#createdAt = performance.now();
     logAgentEvent("info", "runner.operation.created", {
       operationId: start.operation_id,

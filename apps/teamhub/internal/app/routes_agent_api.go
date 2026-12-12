@@ -117,8 +117,6 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodGet, "/api/agent/v1/privacy/savings", nil, a.getAgentPrivacySavings),
 		route(http.MethodPut, "/api/agent/v1/privacy/savings/reference-model", nil, a.setAgentPrivacySavingsReferenceModel),
 		route(http.MethodPost, "/api/agent/v1/privacy/policy", nil, a.setAgentPrivacyPolicy),
-		route(http.MethodGet, "/api/agent/v1/privacy/routing", nil, a.listAgentPrivacyRouting),
-		route(http.MethodPost, "/api/agent/v1/privacy/routing/set", nil, a.setAgentPrivacyRouting),
 		route(http.MethodPost, "/api/agent/v1/privacy/glossary/add", nil, a.addAgentPrivacyGlossaryTerm),
 		route(http.MethodPost, "/api/agent/v1/privacy/glossary/remove", nil, a.removeAgentPrivacyGlossaryTerm),
 		route(http.MethodPost, "/api/agent/v1/privacy/glossary/clear", nil, a.clearAgentPrivacyGlossary),

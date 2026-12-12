@@ -2047,40 +2047,6 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/api/agent/v1/privacy/routing": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /** List per-task hybrid local/cloud routing policies. */
-    get: operations["listAgentPrivacyRouting"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/agent/v1/privacy/routing/set": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Update one task kind's hybrid routing tier; downgrades or disabling airlock require Sponsor confirmation. */
-    post: operations["setAgentPrivacyRouting"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
   "/api/agent/v1/privacy/glossary/add": {
     parameters: {
       query?: never;
@@ -5499,55 +5465,6 @@ export interface components {
     };
     AgentPrivacyPolicySetResponse:
       | components["schemas"]["AgentPrivacyPolicyAppliedResponse"]
-      | components["schemas"]["AgentCliPendingConfirmationResponse"];
-    /** @enum {string} */
-    AgentPrivacyTaskKind:
-      | "background_memory"
-      | "wiki_refresh"
-      | "proactive_shadow"
-      | "meeting_notes"
-      | "title_generation"
-      | "tool_review"
-      | "interactive_chat"
-      | "deep_coding"
-      | "task_delegation";
-    /** @enum {string} */
-    AgentPrivacyRoutingTier:
-      | "local_only"
-      | "local_first_escalate"
-      | "cloud_with_airlock"
-      | "cloud_direct";
-    AgentPrivacyRoutingEntry: {
-      task_kind: components["schemas"]["AgentPrivacyTaskKind"];
-      tier: components["schemas"]["AgentPrivacyRoutingTier"];
-      latency_budget_ms: number;
-      min_confidence: number;
-      max_consecutive_tool_errors: number;
-      max_schema_retries: number;
-      require_privacy_airlock_on_cloud: boolean;
-    };
-    AgentPrivacyRoutingListResponse: {
-      computer_id: string;
-      routes: components["schemas"]["AgentPrivacyRoutingEntry"][];
-    };
-    AgentPrivacyRoutingSetRequest: {
-      task_kind: components["schemas"]["AgentPrivacyTaskKind"];
-      tier?: components["schemas"]["AgentPrivacyRoutingTier"];
-      latency_budget_ms?: number;
-      min_confidence?: number;
-      max_consecutive_tool_errors?: number;
-      max_schema_retries?: number;
-      require_privacy_airlock_on_cloud?: boolean;
-      reason?: string;
-      operation_id?: string;
-    };
-    AgentPrivacyRoutingAppliedResponse: {
-      applied: boolean;
-      computer_id: string;
-      route: components["schemas"]["AgentPrivacyRoutingEntry"];
-    };
-    AgentPrivacyRoutingSetResponse:
-      | components["schemas"]["AgentPrivacyRoutingAppliedResponse"]
       | components["schemas"]["AgentCliPendingConfirmationResponse"];
     AgentPrivacyGlossaryAddRequest: {
       term: string;
@@ -9974,61 +9891,6 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentPrivacyPolicySetResponse"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      403: components["responses"]["Forbidden"];
-      404: components["responses"]["NotFound"];
-      503: components["responses"]["ServiceUnavailable"];
-      default: components["responses"]["InternalError"];
-    };
-  };
-  listAgentPrivacyRouting: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Per-task hybrid routing policy list. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["AgentPrivacyRoutingListResponse"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      403: components["responses"]["Forbidden"];
-      404: components["responses"]["NotFound"];
-      503: components["responses"]["ServiceUnavailable"];
-      default: components["responses"]["InternalError"];
-    };
-  };
-  setAgentPrivacyRouting: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["AgentPrivacyRoutingSetRequest"];
-      };
-    };
-    responses: {
-      /** @description Applied routing update or pending Sponsor confirmation receipt. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["AgentPrivacyRoutingSetResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

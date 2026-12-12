@@ -939,13 +939,6 @@ var canonicalCliActionCatalog = map[string]cliActionCatalogMeta{
 		defaultCritical:   true,
 		securityDowngrade: true,
 	},
-	"privacy.routing.downgrade": {
-		titleKey:          "decision.cli_action.action.privacy_routing_downgrade.title",
-		approveKey:        "decision.cli_action.action.privacy_routing_downgrade.approve",
-		denyKey:           "decision.cli_action.action.privacy_routing_downgrade.deny",
-		defaultCritical:   true,
-		securityDowngrade: true,
-	},
 	"privacy.glossary.remove_or_clear": {
 		titleKey:          "decision.cli_action.action.privacy_glossary_remove_or_clear.title",
 		approveKey:        "decision.cli_action.action.privacy_glossary_remove_or_clear.approve",
@@ -1001,19 +994,6 @@ var canonicalCliActionCatalog = map[string]cliActionCatalogMeta{
 		titleKey:   "decision.cli_action.action.models_magpie_restore.title",
 		approveKey: "decision.cli_action.action.models_magpie_restore.approve",
 		denyKey:    "decision.cli_action.action.models_magpie_restore.deny",
-	},
-	"ambient.recall.enable": {
-		titleKey:        "decision.cli_action.action.ambient_recall_enable.title",
-		approveKey:      "decision.cli_action.action.ambient_recall_enable.approve",
-		denyKey:         "decision.cli_action.action.ambient_recall_enable.deny",
-		defaultCritical: true,
-	},
-	"ambient.recall.delete_recent": {
-		titleKey:        "decision.cli_action.action.ambient_recall_delete_recent.title",
-		approveKey:      "decision.cli_action.action.ambient_recall_delete_recent.approve",
-		denyKey:         "decision.cli_action.action.ambient_recall_delete_recent.deny",
-		defaultCritical: true,
-		irreversible:    true,
 	},
 	"widgets.desktop_pin": {
 		titleKey:        "decision.cli_action.action.widgets_desktop_pin.title",

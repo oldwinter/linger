@@ -5,6 +5,7 @@
 package privacy
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -118,11 +119,9 @@ const (
 	SourceGlossary DetectionSource = "glossary"
 	// SourceLocalClassifier marks entities returned by the loopback small LLM.
 	SourceLocalClassifier DetectionSource = "local_classifier"
-	// SourceDedicatedNER marks entities returned by the lightweight local ONNX NER model.
-	SourceDedicatedNER DetectionSource = "dedicated_ner"
 )
 
-// ClassifierEngine selects which local L2 semantic privacy engine(s) run alongside L1 rules.
+// ClassifierEngine selects whether the local Hot LLM semantic classifier runs alongside L1 rules.
 type ClassifierEngine string
 
 const (
@@ -130,27 +129,38 @@ const (
 	ClassifierEngineL1Only ClassifierEngine = "l1_only"
 	// ClassifierEngineHotLLM adds an already-loaded loopback local LLM (oMLX / llama.cpp).
 	ClassifierEngineHotLLM ClassifierEngine = "hot_llm"
-	// ClassifierEngineDedicatedNER adds a dedicated lightweight loopback ONNX PII/NER model.
-	ClassifierEngineDedicatedNER ClassifierEngine = "dedicated_ner"
-	// ClassifierEngineCascade runs Dedicated NER always and augments with Hot LLM when loaded.
-	ClassifierEngineCascade ClassifierEngine = "cascade"
 )
 
-// ValidClassifierEngine reports whether raw is a recognized ClassifierEngine value.
+// ValidClassifierEngine reports whether raw is a currently supported ClassifierEngine value.
 func ValidClassifierEngine(raw string) bool {
 	switch ClassifierEngine(raw) {
-	case ClassifierEngineL1Only, ClassifierEngineHotLLM, ClassifierEngineDedicatedNER, ClassifierEngineCascade:
+	case ClassifierEngineL1Only, ClassifierEngineHotLLM:
 		return true
 	default:
 		return false
 	}
 }
 
+// ParseClassifierEngine validates and normalizes a client-supplied or persisted
+// ClassifierEngine string. Legacy persisted values ("dedicated_ner", "cascade")
+// upgrade cleanly to ClassifierEngineHotLLM; unrecognized strings return false.
+func ParseClassifierEngine(raw string) (ClassifierEngine, bool) {
+	switch strings.TrimSpace(raw) {
+	case string(ClassifierEngineL1Only):
+		return ClassifierEngineL1Only, true
+	case string(ClassifierEngineHotLLM), "dedicated_ner", "cascade":
+		return ClassifierEngineHotLLM, true
+	default:
+		return "", false
+	}
+}
+
 // NormalizeClassifierEngine resolves a ClassifierEngine while preserving backward
-// compatibility with the legacy local_classifier_enabled boolean.
+// compatibility with legacy values ("dedicated_ner", "cascade") and the legacy
+// local_classifier_enabled boolean.
 func NormalizeClassifierEngine(raw string, legacyEnabled bool) ClassifierEngine {
-	if ValidClassifierEngine(raw) {
-		return ClassifierEngine(raw)
+	if engine, ok := ParseClassifierEngine(raw); ok {
+		return engine
 	}
 	if legacyEnabled {
 		return ClassifierEngineHotLLM

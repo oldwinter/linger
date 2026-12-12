@@ -1,19 +1,4 @@
 export {
-  createEscalationTracker,
-  EscalationTracker,
-  type EscalationEvaluateOptions,
-  type EscalationRequestState,
-  type EscalationTrackerOptions,
-} from "./escalation.js";
-export {
-  createHybridTaskRouter,
-  DEFAULT_ROUTING_POLICIES,
-  defaultQueuePriorityForTask,
-  HybridTaskRouter,
-  resolveHybridTaskKind,
-  type HybridTaskRouterOptions,
-} from "./router.js";
-export {
   createHybridRouterApp,
   type HybridRouterRouteServices,
 } from "./routes.js";
@@ -46,21 +31,13 @@ export {
   HYBRID_TASK_KINDS,
   HybridRouterPayloadTooLargeError,
   isHybridTaskKind,
-  isRoutingTier,
-  ROUTING_TIERS,
-  type EscalationDecision,
-  type EscalationReason,
-  type HybridRouterConfig,
+  normalizeHybridReasoningEffort,
+  resolveHybridTaskKind,
+  type HybridReasoningEffort,
   type HybridTaskKind,
   type HybridTaskResolutionInput,
-  type LocalAttemptOutcome,
   type ModelPricingRate,
-  type RouteDecision,
-  type RouteRequest,
-  type RoutingTier,
   type SavingsCockpitSnapshot,
-  type TaskRoutingPolicy,
-  type TaskRoutingPolicyPatch,
   type TaskSavingsBreakdown,
   type TokenUsageRecord,
 } from "./types.js";

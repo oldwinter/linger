@@ -1,18 +1,42 @@
 import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
 
-import { BlindBattleManager } from "./blind-battle.js";
 import { CyberDebateOrchestrator } from "./cyber-debate.js";
 import { createLocalArenaApp } from "./routes.js";
-import { SelfRefineRunner } from "./self-refine.js";
 import type { LocalLlmCaller } from "./types.js";
 
 function silentLogger() {
   return createJsonLogger({ service: "node-services", level: "off" });
 }
 
+interface ParsedSseEvent {
+  readonly event: string;
+  readonly data: unknown;
+}
+
+function parseSseFrames(raw: string): ParsedSseEvent[] {
+  const frames: ParsedSseEvent[] = [];
+  for (const block of raw.split("\n\n")) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let event = "message";
+    const dataLines: string[] = [];
+    for (const line of trimmed.split("\n")) {
+      if (line.startsWith("event:")) {
+        event = line.slice("event:".length).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice("data:".length).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      frames.push({ event, data: JSON.parse(dataLines.join("\n")) });
+    }
+  }
+  return frames;
+}
+
 describe("createLocalArenaApp HTTP routes", () => {
-  it("serves personas, blind battle lifecycle, scoreboard, and self-refine routes", async () => {
+  it("serves personas and removes retired blind-battle and self-refine routes", async () => {
     const llmCaller: LocalLlmCaller = async (request) => ({
       modelId: request.modelId,
       content:
@@ -32,15 +56,6 @@ describe("createLocalArenaApp HTTP routes", () => {
         llmCaller,
         logger: silentLogger(),
       }),
-      blindBattle: new BlindBattleManager({
-        llmCaller,
-        coinFlip: () => 0,
-        logger: silentLogger(),
-      }),
-      selfRefine: new SelfRefineRunner({
-        llmCaller,
-        logger: silentLogger(),
-      }),
     });
 
     const personasRes = await app.request("/internal/v1/local-arena/personas");
@@ -50,40 +65,24 @@ describe("createLocalArenaApp HTTP routes", () => {
     };
     expect(personasBody.presets).toHaveLength(7);
 
-    const startBattleRes = await app.request(
+    // Retired BlindBattle and SelfRefine routes return 404.
+    const retiredBattle = await app.request(
       "/internal/v1/local-arena/battles",
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          prompt: "Compare mutex vs channel",
-          category: "coding",
-          modelIds: ["qwen3-8b", "llama3.3-8b"],
-        }),
+        body: "{}",
       },
     );
-    expect(startBattleRes.status).toBe(201);
-    const battle = (await startBattleRes.json()) as { battleId: string };
+    expect(retiredBattle.status).toBe(404);
 
-    const voteRes = await app.request(
-      `/internal/v1/local-arena/battles/${battle.battleId}/vote`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ vote: "a_better" }),
-      },
+    const retiredRefine = await app.request(
+      "/internal/v1/local-arena/self-refine/proposals",
     );
-    expect(voteRes.status).toBe(200);
-
-    const pairsRes = await app.request(
-      "/internal/v1/local-arena/preference-pairs",
-    );
-    expect(pairsRes.status).toBe(200);
-    const pairsBody = (await pairsRes.json()) as { pairs: unknown[] };
-    expect(pairsBody.pairs).toHaveLength(1);
+    expect(retiredRefine.status).toBe(404);
   });
 
-  it("enforces body limits, strict query/number validation, and catches loader errors safely", async () => {
+  it("enforces body limits and numeric validation on /debates and /debates/stream", async () => {
     const llmCaller: LocalLlmCaller = async (request) => ({
       modelId: request.modelId,
       content: "reply",
@@ -94,60 +93,170 @@ describe("createLocalArenaApp HTTP routes", () => {
         llmCaller,
         logger: silentLogger(),
       }),
-      blindBattle: new BlindBattleManager({
-        llmCaller,
-        logger: silentLogger(),
-      }),
-      selfRefine: new SelfRefineRunner({
-        llmCaller,
-        logger: silentLogger(),
-      }),
-      loadSelfRefineDocuments: async () => {
-        throw new Error(
-          `loader failed with Bearer synthetic_secret_${"X".repeat(20)}`,
-        );
-      },
     });
 
-    // Oversized JSON payload returns 413.
+    // Oversized JSON payload returns 413 on both JSON and SSE routes.
+    const hugeBody = JSON.stringify({
+      topic: "A".repeat(300 * 1024),
+      personas: [],
+    });
     const hugeDebate = await app.request("/internal/v1/local-arena/debates", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ topic: "A".repeat(300 * 1024), personas: [] }),
+      body: hugeBody,
     });
     expect(hugeDebate.status).toBe(413);
 
-    // Invalid status filter returns 400.
-    const badStatus = await app.request(
-      "/internal/v1/local-arena/self-refine/proposals?status=bogus",
-    );
-    expect(badStatus.status).toBe(400);
-
-    // Non-numeric maxTokens returns 400.
-    const badMaxTokens = await app.request("/internal/v1/local-arena/battles", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        prompt: "hi",
-        category: "coding",
-        modelIds: ["m1", "m2"],
-        maxTokens: "not-a-number",
-      }),
-    });
-    expect(badMaxTokens.status).toBe(400);
-
-    // Loader errors on self-refine/run are caught and redacted.
-    const loaderFail = await app.request(
-      "/internal/v1/local-arena/self-refine/run",
+    const hugeStream = await app.request(
+      "/internal/v1/local-arena/debates/stream",
       {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ modelId: "qwen3-8b" }),
+        body: hugeBody,
       },
     );
-    expect(loaderFail.status).toBe(400);
-    const errText = await loaderFail.text();
-    expect(errText).not.toContain("synthetic_secret_");
+    expect(hugeStream.status).toBe(413);
+
+    // Non-numeric rounds returns JSON 400 before SSE opens.
+    const badRounds = await app.request(
+      "/internal/v1/local-arena/debates/stream",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          topic: "Bad rounds",
+          personas: [
+            { presetId: "sharp_pm", modelId: "qwen3-8b" },
+            { presetId: "cost_controller", modelId: "qwen3-8b" },
+          ],
+          rounds: "two",
+        }),
+      },
+    );
+    expect(badRounds.status).toBe(400);
+    expect(badRounds.headers.get("content-type")).toContain("application/json");
+  });
+
+  it("streams SSE progress and result frames on POST /debates/stream and returns JSON errors on preflight guard rejection", async () => {
+    const llmCaller: LocalLlmCaller = async (request) => ({
+      modelId: request.modelId,
+      content:
+        request.responseFormat === "json_object"
+          ? JSON.stringify({
+              summary: "Ship streaming SSE jury.",
+              consensus: ["Incremental UX reduces perceived latency."],
+              divergences: [],
+              recommendedNextSteps: ["Deploy SSE endpoint."],
+            })
+          : `Argument from ${request.modelId}`,
+      latencyMs: 5,
+    });
+    const app = createLocalArenaApp({
+      debateOrchestrator: new CyberDebateOrchestrator({
+        llmCaller,
+        hostTotalMemoryBytes: 24 * 1024 ** 3,
+        logger: silentLogger(),
+      }),
+    });
+
+    // 24 GB guard rejects multi-local synchronously with JSON 409 before opening SSE.
+    const blocked = await app.request(
+      "/internal/v1/local-arena/debates/stream",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          topic: "Multi local SSE preflight",
+          personas: [
+            { presetId: "sharp_pm", modelId: "qwen3-8b" },
+            { presetId: "cost_controller", modelId: "llama3.3-8b" },
+          ],
+        }),
+      },
+    );
+    expect(blocked.status).toBe(409);
+    expect(blocked.headers.get("content-type")).toContain("application/json");
+    const blockedBody = (await blocked.json()) as { error: { code: string } };
+    expect(blockedBody.error.code).toBe("multi_local_model_blocked");
+
+    // Valid debate streams SSE frames in order and terminates with result.
+    const streamRes = await app.request(
+      "/internal/v1/local-arena/debates/stream",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          topic: "SSE streaming jury test",
+          personas: [
+            { presetId: "sharp_pm", modelId: "qwen3-8b" },
+            { presetId: "cost_controller", modelId: "qwen3-8b" },
+          ],
+          rounds: 1,
+        }),
+      },
+    );
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("content-type")).toBe(
+      "text/event-stream; charset=utf-8",
+    );
+    expect(streamRes.headers.get("cache-control")).toBe("no-store");
+    expect(streamRes.headers.get("x-accel-buffering")).toBe("no");
+
+    const frames = parseSseFrames(await streamRes.text());
+    const progressKinds = frames
+      .filter((f) => f.event === "progress")
+      .map((f) =>
+        typeof f.data === "object" && f.data !== null && "kind" in f.data
+          ? f.data.kind
+          : undefined,
+      );
+    expect(progressKinds).toEqual([
+      "round_started",
+      "turn_completed",
+      "turn_completed",
+      "synthesis_started",
+      "debate_completed",
+    ]);
+    const resultFrame = frames.find((f) => f.event === "result");
+    expect(resultFrame).toBeDefined();
+    expect(resultFrame?.data).toMatchObject({
+      verdict_card: { schema_version: 1 },
+    });
+
+    // Mid-stream runtime failure emits an SSE error frame without leaking secrets.
+    const failingApp = createLocalArenaApp({
+      debateOrchestrator: new CyberDebateOrchestrator({
+        llmCaller: async () => {
+          throw new Error(
+            `upstream down Bearer synthetic_secret_${"Z".repeat(20)}`,
+          );
+        },
+        hostTotalMemoryBytes: 24 * 1024 ** 3,
+        logger: silentLogger(),
+      }),
+    });
+    const errStreamRes = await failingApp.request(
+      "/internal/v1/local-arena/debates/stream",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          topic: "Mid-stream error test",
+          personas: [
+            { presetId: "sharp_pm", modelId: "qwen3-8b" },
+            { presetId: "cost_controller", modelId: "qwen3-8b" },
+          ],
+          rounds: 1,
+        }),
+      },
+    );
+    expect(errStreamRes.status).toBe(200);
+    const errRaw = await errStreamRes.text();
+    expect(errRaw).not.toContain("synthetic_secret_");
+    const errFrames = parseSseFrames(errRaw);
+    const errorFrame = errFrames.find((f) => f.event === "error");
+    expect(errorFrame).toBeDefined();
+    expect(errorFrame?.data).toMatchObject({ code: "debate_failed" });
   });
 
   it("exposes GET /guard, maps 24 GB guard errors to 409/429/503, validates provider, and returns verdict_card", async () => {
@@ -180,14 +289,6 @@ describe("createLocalArenaApp HTTP routes", () => {
       debateOrchestrator: new CyberDebateOrchestrator({
         llmCaller,
         hostTotalMemoryBytes: 24 * 1024 ** 3,
-        logger: silentLogger(),
-      }),
-      blindBattle: new BlindBattleManager({
-        llmCaller,
-        logger: silentLogger(),
-      }),
-      selfRefine: new SelfRefineRunner({
-        llmCaller,
         logger: silentLogger(),
       }),
     });

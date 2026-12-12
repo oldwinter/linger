@@ -1,4 +1,11 @@
 import { runPriorities, RunPriority } from "../../../src/model-tasks.js";
+import { createJsonLogger } from "@linger/service-kit/node";
+import {
+  createHybridRouterRuntimeBridge,
+  createSavingsLedger,
+  normalizeHybridReasoningEffort,
+} from "../../../src/hybrid-router/index.js";
+import type { RunnerRunOperationRecord } from "../../../src/agent/runner-gateway/runner-gateway-context.js";
 import { describe, expect, it, vi } from "vitest";
 import type {
   AgentToDaemonEnvelope,
@@ -1046,6 +1053,144 @@ describe("RunnerGateway", () => {
     await expect(operation.result).resolves.toMatchObject({ type: "run" });
     expect(recordRunOperation).toHaveBeenLastCalledWith({ ...identity, usage });
     expect(recordRunOperation).toHaveBeenCalledTimes(3);
+  });
+
+  it("forwards runKind and reasoningEffort on RunnerRunOperationRecord for savings attribution", async () => {
+    const logger = createJsonLogger({
+      service: "runner-operations-test",
+      level: "off",
+    });
+    const fixedNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+    const ledger = createSavingsLedger({ logger, now: () => fixedNow });
+    const bridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger,
+      now: () => fixedNow,
+    });
+    const recorded: RunnerRunOperationRecord[] = [];
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+      recordRunOperation: async (record) => {
+        recorded.push(record);
+        if (record.usage && record.usage.length > 0) {
+          const effort = normalizeHybridReasoningEffort(record.reasoningEffort);
+          bridge.recordRunOperationUsage({
+            runtimeType: record.runtimeType,
+            ...(record.runKind ? { runKind: record.runKind } : {}),
+            ...(effort ? { effort } : {}),
+            usage: record.usage,
+          });
+        }
+      },
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      contextHello(),
+      defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+    );
+    try {
+      const cases = [
+        {
+          runKind: "task" as const,
+          effort: "minimal",
+          input: 1_000,
+          output: 200,
+        },
+        {
+          runKind: "proactive" as const,
+          effort: "medium",
+          input: 1_500,
+          output: 300,
+        },
+        {
+          runKind: "chat" as const,
+          effort: "high",
+          input: 2_000,
+          output: 400,
+        },
+      ];
+      for (const [idx, item] of cases.entries()) {
+        const baseTarget = contextRunTarget(localContextViewIdentity());
+        const operation = await gateway.startOperation({
+          ...baseTarget,
+          executionEpoch: `epoch-${String(idx + 1)}`,
+          runKind: item.runKind,
+          request: {
+            ...baseTarget.request,
+            runtime: {
+              ...baseTarget.request.runtime,
+              reasoning_effort: item.effort,
+            },
+          },
+        });
+        const start = peer.sent
+          .filter((command) => command.type === "operation.start")
+          .at(-1);
+        if (start?.type !== "operation.start") {
+          throw new Error("Expected operation.start");
+        }
+        await connection.receive(
+          event(start, 1, {
+            type: "operation.accepted",
+            command_id: start.command_id,
+            runner_pid: 100 + idx,
+          }),
+        );
+        await connection.receive(
+          event(start, 2, {
+            type: "operation.completed",
+            result: {
+              type: "run",
+              final_response: "done",
+              session: { thread_id: `thread-${String(idx + 1)}` },
+              usage: [
+                {
+                  model: "gpt-5",
+                  provider: "openai",
+                  input: item.input,
+                  cache_read: 0,
+                  cache_write: 0,
+                  output: item.output,
+                },
+              ],
+            },
+          }),
+        );
+        await expect(operation.result).resolves.toMatchObject({ type: "run" });
+      }
+
+      await bridge.flush();
+      const snapshot = ledger.getSnapshot("2026-12");
+      const byTask = new Map(
+        snapshot.per_task.map((row) => [row.taskKind, row]),
+      );
+      expect(byTask.get("task_delegation")?.cloudCalls).toBe(1);
+      expect(byTask.get("task_delegation")?.cloudInputTokens).toBe(1_000);
+      expect(byTask.get("proactive_shadow")?.cloudCalls).toBe(1);
+      expect(byTask.get("proactive_shadow")?.cloudInputTokens).toBe(1_500);
+      expect(byTask.get("deep_coding")?.cloudCalls).toBe(1);
+      expect(byTask.get("deep_coding")?.cloudInputTokens).toBe(2_000);
+      expect(byTask.get("interactive_chat")?.cloudCalls ?? 0).toBe(0);
+
+      const terminalRecords = recorded.filter(
+        (item) => item.usage && item.usage.length > 0,
+      );
+      expect(
+        terminalRecords.map((item) => ({
+          runKind: item.runKind,
+          reasoningEffort: item.reasoningEffort,
+        })),
+      ).toEqual([
+        { runKind: "task", reasoningEffort: "minimal" },
+        { runKind: "proactive", reasoningEffort: "medium" },
+        { runKind: "chat", reasoningEffort: "high" },
+      ]);
+    } finally {
+      connection.disconnect();
+    }
   });
 
   it("reserves capacity atomically and cancels waiters", async () => {

@@ -99,15 +99,6 @@ type PendingAirlockDecision struct {
 	CreatedAt    string                  `json:"created_at"`
 }
 
-// TaskRoutingPolicy mirrors the read-only hybrid routing tier summary from the host.
-type TaskRoutingPolicy struct {
-	TaskKind                   string  `json:"taskKind"`
-	Tier                       string  `json:"tier"`
-	LatencyBudgetMs            int     `json:"latencyBudgetMs"`
-	MinConfidence              float64 `json:"minConfidence"`
-	RequirePrivacyAirlockCloud bool    `json:"requirePrivacyAirlockOnCloud"`
-}
-
 // TaskSavingsBreakdown reports monthly local vs cloud usage for one task class.
 type TaskSavingsBreakdown struct {
 	TaskKind          string  `json:"taskKind"`
@@ -143,26 +134,24 @@ type SavingsCockpitSnapshot struct {
 // and reduced to GlossaryCount so sensitive customer/project terms never
 // persist to SQLite or linger in mobile memory.
 type PrivacyRouterOverview struct {
-	ComputerID       string                       `json:"computer_id"`
-	Policy           PrivacyPolicyState           `json:"policy"`
-	GlossaryCount    int                          `json:"-"`
-	SessionAudit     PrivacySessionAudit          `json:"session_audit"`
-	PendingDecisions []PendingAirlockDecision     `json:"pending_decisions"`
-	RoutingPolicies  map[string]TaskRoutingPolicy `json:"routing_policies"`
-	Savings          SavingsCockpitSnapshot       `json:"savings"`
+	ComputerID       string                   `json:"computer_id"`
+	Policy           PrivacyPolicyState       `json:"policy"`
+	GlossaryCount    int                      `json:"-"`
+	SessionAudit     PrivacySessionAudit      `json:"session_audit"`
+	PendingDecisions []PendingAirlockDecision `json:"pending_decisions"`
+	Savings          SavingsCockpitSnapshot   `json:"savings"`
 }
 
 // UnmarshalJSON decodes PrivacyRouterOverview while stripping raw glossary terms
 // down to an aggregate entry count.
 func (o *PrivacyRouterOverview) UnmarshalJSON(data []byte) error {
 	type wireOverview struct {
-		ComputerID       string                       `json:"computer_id"`
-		Policy           PrivacyPolicyState           `json:"policy"`
-		Glossary         []json.RawMessage            `json:"glossary"`
-		SessionAudit     PrivacySessionAudit          `json:"session_audit"`
-		PendingDecisions []PendingAirlockDecision     `json:"pending_decisions"`
-		RoutingPolicies  map[string]TaskRoutingPolicy `json:"routing_policies"`
-		Savings          SavingsCockpitSnapshot       `json:"savings"`
+		ComputerID       string                   `json:"computer_id"`
+		Policy           PrivacyPolicyState       `json:"policy"`
+		Glossary         []json.RawMessage        `json:"glossary"`
+		SessionAudit     PrivacySessionAudit      `json:"session_audit"`
+		PendingDecisions []PendingAirlockDecision `json:"pending_decisions"`
+		Savings          SavingsCockpitSnapshot   `json:"savings"`
 	}
 	var w wireOverview
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -174,7 +163,6 @@ func (o *PrivacyRouterOverview) UnmarshalJSON(data []byte) error {
 		GlossaryCount:    len(w.Glossary),
 		SessionAudit:     w.SessionAudit,
 		PendingDecisions: w.PendingDecisions,
-		RoutingPolicies:  w.RoutingPolicies,
 		Savings:          w.Savings,
 	}
 	return nil

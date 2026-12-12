@@ -37,7 +37,6 @@ import {
   ENTITY_CATEGORIES,
   type EntityCategory,
   type GlossaryEntry,
-  type PrivacyHybridEscalationPolicy,
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
   type PrivacyRouterOverview,
@@ -1255,88 +1254,6 @@ export function ComposerPrivacyShield({
               />
             ) : null}
           </section>
-
-          {/* Smart Hybrid (Local-First) Escalation Controls */}
-          {isLocal || policy.hybrid_escalation?.enabled ? (
-            <section
-              className="flex flex-col gap-2 rounded-xl border border-border/80 bg-muted/20 p-2.5"
-              data-smart-hybrid-controls="true"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-app-ink">
-                  {t(m.smartHybridSectionTitle)}
-                </span>
-                <Button
-                  aria-pressed={Boolean(policy.hybrid_escalation?.enabled)}
-                  data-smart-hybrid-toggle="true"
-                  data-voice-risk="never"
-                  disabled={updatePolicy.isPending}
-                  onClick={() => {
-                    const current = policy.hybrid_escalation;
-                    const next: PrivacyHybridEscalationPolicy = {
-                      enabled: !current?.enabled,
-                      cloud_partner_runtime:
-                        current?.cloud_partner_runtime || "claude",
-                      cloud_partner_model: current?.cloud_partner_model ?? "",
-                      auto_escalate_complex:
-                        current?.auto_escalate_complex ?? true,
-                      silent_level1: current?.silent_level1 ?? true,
-                    };
-                    updatePolicy.mutate({ hybrid_escalation: next });
-                  }}
-                  size="compact"
-                  tone={
-                    policy.hybrid_escalation?.enabled ? "primary" : "secondary"
-                  }
-                >
-                  {policy.hybrid_escalation?.enabled
-                    ? t(m.smartHybridToggleOn)
-                    : t(m.smartHybridToggleOff)}
-                </Button>
-              </div>
-              <p className="text-[11px] leading-relaxed text-app-muted">
-                {t(m.smartHybridSectionDesc)}
-              </p>
-              {policy.hybrid_escalation?.enabled ? (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-app-muted">
-                    {t(m.smartHybridPartnerLabel)}
-                  </span>
-                  <div className="w-36 shrink-0">
-                    <Select
-                      aria-label={t(m.smartHybridPartnerAria)}
-                      className="h-8 min-h-8 w-full shrink-0 rounded-lg border border-border bg-background px-2.5! text-xs! hover:bg-muted/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring aria-expanded:border-ring aria-expanded:ring-2 aria-expanded:ring-ring"
-                      disabled={updatePolicy.isPending}
-                      onValueChange={(nextPartner) => {
-                        const current = policy.hybrid_escalation;
-                        updatePolicy.mutate({
-                          hybrid_escalation: {
-                            enabled: true,
-                            cloud_partner_runtime: nextPartner,
-                            cloud_partner_model:
-                              current?.cloud_partner_model ?? "",
-                            auto_escalate_complex:
-                              current?.auto_escalate_complex ?? true,
-                            silent_level1: current?.silent_level1 ?? true,
-                          },
-                        });
-                      }}
-                      value={
-                        policy.hybrid_escalation.cloud_partner_runtime ||
-                        "claude"
-                      }
-                      variant="field"
-                    >
-                      <SelectItem value="claude">Claude Code</SelectItem>
-                      <SelectItem value="codex">Codex</SelectItem>
-                      <SelectItem value="opencode">OpenCode</SelectItem>
-                      <SelectItem value="antigravity">Antigravity</SelectItem>
-                    </Select>
-                  </div>
-                </div>
-              ) : null}
-            </section>
-          ) : null}
 
           {/* Live Draft Preview (only when draft actually contains sensitive matches) */}
           {!isLocal && draftPreview.totalMasked > 0 ? (

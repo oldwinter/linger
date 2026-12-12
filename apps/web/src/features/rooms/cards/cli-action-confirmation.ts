@@ -51,7 +51,7 @@ export interface CliActionCatalogEntry {
 }
 
 /**
- * Canonical 16-action Tier C client dictionary (1:1 aligned across W1-A,
+ * Canonical 13-action Tier C client dictionary (1:1 aligned across W1-A,
  * W0-3-Web, and W0-3-Mobile).
  * Note: `privacy.intercept.allow` is permanently Hard DENY (never in Agent CLI)
  * and is intentionally absent here.
@@ -69,18 +69,6 @@ export const CLI_ACTION_CATALOG: Readonly<
     requireSecondConfirm: true,
     running: m.privacyModeDowngradeRunning,
     title: m.privacyModeDowngradeTitle,
-    tone: "danger",
-  },
-  "privacy.routing.downgrade": {
-    approve: m.privacyRoutingDowngradeApprove,
-    approved: m.privacyRoutingDowngradeApproved,
-    defaultFlags: ["security_downgrade"],
-    denied: m.privacyRoutingDowngradeDenied,
-    deny: m.privacyRoutingDowngradeDeny,
-    impact: m.privacyRoutingDowngradeImpact,
-    requireSecondConfirm: true,
-    running: m.privacyRoutingDowngradeRunning,
-    title: m.privacyRoutingDowngradeTitle,
     tone: "danger",
   },
   "privacy.glossary.remove_or_clear": {
@@ -166,30 +154,6 @@ export const CLI_ACTION_CATALOG: Readonly<
     running: m.modelsMagpieRestoreRunning,
     title: m.modelsMagpieRestoreTitle,
     tone: "primary",
-  },
-  "ambient.recall.enable": {
-    approve: m.ambientRecallEnableApprove,
-    approved: m.ambientRecallEnableApproved,
-    defaultFlags: ["security_downgrade"],
-    denied: m.ambientRecallEnableDenied,
-    deny: m.ambientRecallEnableDeny,
-    impact: m.ambientRecallEnableImpact,
-    requireSecondConfirm: true,
-    running: m.ambientRecallEnableRunning,
-    title: m.ambientRecallEnableTitle,
-    tone: "danger",
-  },
-  "ambient.recall.delete_recent": {
-    approve: m.ambientRecallDeleteApprove,
-    approved: m.ambientRecallDeleteApproved,
-    defaultFlags: ["irreversible"],
-    denied: m.ambientRecallDeleteDenied,
-    deny: m.ambientRecallDeleteDeny,
-    impact: m.ambientRecallDeleteImpact,
-    requireSecondConfirm: true,
-    running: m.ambientRecallDeleteRunning,
-    title: m.ambientRecallDeleteTitle,
-    tone: "danger",
   },
   "widgets.desktop_pin": {
     approve: m.widgetsDesktopPinApprove,

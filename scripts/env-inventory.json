@@ -310,7 +310,7 @@
     },
     "local-inference": {
       "owner": "code-default",
-      "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint, local ASR relay URL, localmodels state directory, and omlx-runtime.json descriptor overrides read by node-services (Local AI Lab and Voice Companion), voice-runtime (Voice Companion), teamhub (agent package preview chat), local-daemon (Privacy Airlock classifier), and desktop (Screen Recall and Ambient Sentinel). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
+      "description": "Optional loopback-only local oMLX OpenAI-compatible inference endpoint, local ASR relay URL, localmodels state directory, and omlx-runtime.json descriptor overrides read by node-services (Local Jury, Savings Cockpit, and Voice Companion), voice-runtime (Voice Companion), teamhub (agent package preview chat), and local-daemon (Privacy Airlock classifier). Code defaults target http://127.0.0.1:8000/v1/chat/completions.",
       "names": [
         "LINGER_LOCAL_ASR_URL",
         "LINGER_LOCAL_INFERENCE_URL",

@@ -1193,72 +1193,6 @@ func (e CliActionRiskFlag) Valid() bool {
 	}
 }
 
-// Defines values for CloudEscalationPrivacyDecisionViewChannelKind.
-const (
-	CloudEscalationPrivacyDecisionViewChannelKindDirect    CloudEscalationPrivacyDecisionViewChannelKind = "direct"
-	CloudEscalationPrivacyDecisionViewChannelKindProtected CloudEscalationPrivacyDecisionViewChannelKind = "protected"
-)
-
-// Valid indicates whether the value is a known member of the CloudEscalationPrivacyDecisionViewChannelKind enum.
-func (e CloudEscalationPrivacyDecisionViewChannelKind) Valid() bool {
-	switch e {
-	case CloudEscalationPrivacyDecisionViewChannelKindDirect:
-		return true
-	case CloudEscalationPrivacyDecisionViewChannelKindProtected:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for CloudEscalationPrivacyDecisionViewEngineUsed.
-const (
-	CloudEscalationPrivacyDecisionViewEngineUsedCascade      CloudEscalationPrivacyDecisionViewEngineUsed = "cascade"
-	CloudEscalationPrivacyDecisionViewEngineUsedDedicatedNer CloudEscalationPrivacyDecisionViewEngineUsed = "dedicated_ner"
-	CloudEscalationPrivacyDecisionViewEngineUsedHotLlm       CloudEscalationPrivacyDecisionViewEngineUsed = "hot_llm"
-	CloudEscalationPrivacyDecisionViewEngineUsedL1Only       CloudEscalationPrivacyDecisionViewEngineUsed = "l1_only"
-)
-
-// Valid indicates whether the value is a known member of the CloudEscalationPrivacyDecisionViewEngineUsed enum.
-func (e CloudEscalationPrivacyDecisionViewEngineUsed) Valid() bool {
-	switch e {
-	case CloudEscalationPrivacyDecisionViewEngineUsedCascade:
-		return true
-	case CloudEscalationPrivacyDecisionViewEngineUsedDedicatedNer:
-		return true
-	case CloudEscalationPrivacyDecisionViewEngineUsedHotLlm:
-		return true
-	case CloudEscalationPrivacyDecisionViewEngineUsedL1Only:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for CloudEscalationPrivacyFindingItemRisk.
-const (
-	CloudEscalationPrivacyFindingItemRiskCritical CloudEscalationPrivacyFindingItemRisk = "critical"
-	CloudEscalationPrivacyFindingItemRiskHigh     CloudEscalationPrivacyFindingItemRisk = "high"
-	CloudEscalationPrivacyFindingItemRiskLow      CloudEscalationPrivacyFindingItemRisk = "low"
-	CloudEscalationPrivacyFindingItemRiskMedium   CloudEscalationPrivacyFindingItemRisk = "medium"
-)
-
-// Valid indicates whether the value is a known member of the CloudEscalationPrivacyFindingItemRisk enum.
-func (e CloudEscalationPrivacyFindingItemRisk) Valid() bool {
-	switch e {
-	case CloudEscalationPrivacyFindingItemRiskCritical:
-		return true
-	case CloudEscalationPrivacyFindingItemRiskHigh:
-		return true
-	case CloudEscalationPrivacyFindingItemRiskLow:
-		return true
-	case CloudEscalationPrivacyFindingItemRiskMedium:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for ComputerPermissionActionAction.
 const (
 	ComputerPermissionActionOpenSettings ComputerPermissionActionAction = "open_settings"
@@ -1528,21 +1462,20 @@ func (e DecisionApprovalScope) Valid() bool {
 
 // Defines values for DecisionKind.
 const (
-	DecisionKindAgentChange            DecisionKind = "agent_change"
-	DecisionKindBrowserConnection      DecisionKind = "browser_connection"
-	DecisionKindCliActionConfirmation  DecisionKind = "cli_action_confirmation"
-	DecisionKindCloudEscalationPrivacy DecisionKind = "cloud_escalation_privacy"
-	DecisionKindComputerPermission     DecisionKind = "computer_permission"
-	DecisionKindConnectionAuth         DecisionKind = "connection_auth"
-	DecisionKindConnectorWrite         DecisionKind = "connector_write"
-	DecisionKindExternalAccessRequest  DecisionKind = "external_access_request"
-	DecisionKindProfileSetupApps       DecisionKind = "profile_setup_apps"
-	DecisionKindProfileSetupSources    DecisionKind = "profile_setup_sources"
-	DecisionKindProviderKey            DecisionKind = "provider_key"
-	DecisionKindQuestion               DecisionKind = "question"
-	DecisionKindRoomCreation           DecisionKind = "room_creation"
-	DecisionKindRuntimePermission      DecisionKind = "runtime_permission"
-	DecisionKindSearchKey              DecisionKind = "search_key"
+	DecisionKindAgentChange           DecisionKind = "agent_change"
+	DecisionKindBrowserConnection     DecisionKind = "browser_connection"
+	DecisionKindCliActionConfirmation DecisionKind = "cli_action_confirmation"
+	DecisionKindComputerPermission    DecisionKind = "computer_permission"
+	DecisionKindConnectionAuth        DecisionKind = "connection_auth"
+	DecisionKindConnectorWrite        DecisionKind = "connector_write"
+	DecisionKindExternalAccessRequest DecisionKind = "external_access_request"
+	DecisionKindProfileSetupApps      DecisionKind = "profile_setup_apps"
+	DecisionKindProfileSetupSources   DecisionKind = "profile_setup_sources"
+	DecisionKindProviderKey           DecisionKind = "provider_key"
+	DecisionKindQuestion              DecisionKind = "question"
+	DecisionKindRoomCreation          DecisionKind = "room_creation"
+	DecisionKindRuntimePermission     DecisionKind = "runtime_permission"
+	DecisionKindSearchKey             DecisionKind = "search_key"
 )
 
 // Valid indicates whether the value is a known member of the DecisionKind enum.
@@ -1553,8 +1486,6 @@ func (e DecisionKind) Valid() bool {
 	case DecisionKindBrowserConnection:
 		return true
 	case DecisionKindCliActionConfirmation:
-		return true
-	case DecisionKindCloudEscalationPrivacy:
 		return true
 	case DecisionKindComputerPermission:
 		return true
@@ -7042,22 +6973,16 @@ func (e PinnedWidgetSizePreset) Valid() bool {
 
 // Defines values for PrivacyClassifierEngine.
 const (
-	PrivacyClassifierEngineCascade      PrivacyClassifierEngine = "cascade"
-	PrivacyClassifierEngineDedicatedNer PrivacyClassifierEngine = "dedicated_ner"
-	PrivacyClassifierEngineHotLlm       PrivacyClassifierEngine = "hot_llm"
-	PrivacyClassifierEngineL1Only       PrivacyClassifierEngine = "l1_only"
+	HotLlm PrivacyClassifierEngine = "hot_llm"
+	L1Only PrivacyClassifierEngine = "l1_only"
 )
 
 // Valid indicates whether the value is a known member of the PrivacyClassifierEngine enum.
 func (e PrivacyClassifierEngine) Valid() bool {
 	switch e {
-	case PrivacyClassifierEngineCascade:
+	case HotLlm:
 		return true
-	case PrivacyClassifierEngineDedicatedNer:
-		return true
-	case PrivacyClassifierEngineHotLlm:
-		return true
-	case PrivacyClassifierEngineL1Only:
+	case L1Only:
 		return true
 	default:
 		return false
@@ -7066,118 +6991,19 @@ func (e PrivacyClassifierEngine) Valid() bool {
 
 // Defines values for PrivacyDecisionSubmitRequestChoice.
 const (
-	PrivacyDecisionSubmitRequestChoiceAbort               PrivacyDecisionSubmitRequestChoice = "abort"
-	PrivacyDecisionSubmitRequestChoiceFallbackLocal       PrivacyDecisionSubmitRequestChoice = "fallback_local"
-	PrivacyDecisionSubmitRequestChoicePseudonymizeAndSend PrivacyDecisionSubmitRequestChoice = "pseudonymize_and_send"
+	Abort               PrivacyDecisionSubmitRequestChoice = "abort"
+	FallbackLocal       PrivacyDecisionSubmitRequestChoice = "fallback_local"
+	PseudonymizeAndSend PrivacyDecisionSubmitRequestChoice = "pseudonymize_and_send"
 )
 
 // Valid indicates whether the value is a known member of the PrivacyDecisionSubmitRequestChoice enum.
 func (e PrivacyDecisionSubmitRequestChoice) Valid() bool {
 	switch e {
-	case PrivacyDecisionSubmitRequestChoiceAbort:
+	case Abort:
 		return true
-	case PrivacyDecisionSubmitRequestChoiceFallbackLocal:
+	case FallbackLocal:
 		return true
-	case PrivacyDecisionSubmitRequestChoicePseudonymizeAndSend:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for PrivacyEscalationPrepareResponseChannelKind.
-const (
-	PrivacyEscalationPrepareResponseChannelKindDirect    PrivacyEscalationPrepareResponseChannelKind = "direct"
-	PrivacyEscalationPrepareResponseChannelKindProtected PrivacyEscalationPrepareResponseChannelKind = "protected"
-)
-
-// Valid indicates whether the value is a known member of the PrivacyEscalationPrepareResponseChannelKind enum.
-func (e PrivacyEscalationPrepareResponseChannelKind) Valid() bool {
-	switch e {
-	case PrivacyEscalationPrepareResponseChannelKindDirect:
-		return true
-	case PrivacyEscalationPrepareResponseChannelKindProtected:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for PrivacyEscalationPrepareResponseStatus.
-const (
-	PrivacyEscalationPrepareResponseStatusConfirmRequired PrivacyEscalationPrepareResponseStatus = "confirm_required"
-	PrivacyEscalationPrepareResponseStatusFallbackLocal   PrivacyEscalationPrepareResponseStatus = "fallback_local"
-	PrivacyEscalationPrepareResponseStatusReady           PrivacyEscalationPrepareResponseStatus = "ready"
-)
-
-// Valid indicates whether the value is a known member of the PrivacyEscalationPrepareResponseStatus enum.
-func (e PrivacyEscalationPrepareResponseStatus) Valid() bool {
-	switch e {
-	case PrivacyEscalationPrepareResponseStatusConfirmRequired:
-		return true
-	case PrivacyEscalationPrepareResponseStatusFallbackLocal:
-		return true
-	case PrivacyEscalationPrepareResponseStatusReady:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for PrivacyEscalationResolveRequestChoice.
-const (
-	PrivacyEscalationResolveRequestChoiceFallbackLocal    PrivacyEscalationResolveRequestChoice = "fallback_local"
-	PrivacyEscalationResolveRequestChoiceMaskAndEscalate  PrivacyEscalationResolveRequestChoice = "mask_and_escalate"
-	PrivacyEscalationResolveRequestChoiceSendOriginalOnce PrivacyEscalationResolveRequestChoice = "send_original_once"
-)
-
-// Valid indicates whether the value is a known member of the PrivacyEscalationResolveRequestChoice enum.
-func (e PrivacyEscalationResolveRequestChoice) Valid() bool {
-	switch e {
-	case PrivacyEscalationResolveRequestChoiceFallbackLocal:
-		return true
-	case PrivacyEscalationResolveRequestChoiceMaskAndEscalate:
-		return true
-	case PrivacyEscalationResolveRequestChoiceSendOriginalOnce:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for PrivacyEscalationResolveResponseChoice.
-const (
-	PrivacyEscalationResolveResponseChoiceFallbackLocal    PrivacyEscalationResolveResponseChoice = "fallback_local"
-	PrivacyEscalationResolveResponseChoiceMaskAndEscalate  PrivacyEscalationResolveResponseChoice = "mask_and_escalate"
-	PrivacyEscalationResolveResponseChoiceSendOriginalOnce PrivacyEscalationResolveResponseChoice = "send_original_once"
-)
-
-// Valid indicates whether the value is a known member of the PrivacyEscalationResolveResponseChoice enum.
-func (e PrivacyEscalationResolveResponseChoice) Valid() bool {
-	switch e {
-	case PrivacyEscalationResolveResponseChoiceFallbackLocal:
-		return true
-	case PrivacyEscalationResolveResponseChoiceMaskAndEscalate:
-		return true
-	case PrivacyEscalationResolveResponseChoiceSendOriginalOnce:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for PrivacyEscalationResolveResponseStatus.
-const (
-	PrivacyEscalationResolveResponseStatusFallbackLocal PrivacyEscalationResolveResponseStatus = "fallback_local"
-	PrivacyEscalationResolveResponseStatusReady         PrivacyEscalationResolveResponseStatus = "ready"
-)
-
-// Valid indicates whether the value is a known member of the PrivacyEscalationResolveResponseStatus enum.
-func (e PrivacyEscalationResolveResponseStatus) Valid() bool {
-	switch e {
-	case PrivacyEscalationResolveResponseStatusFallbackLocal:
-		return true
-	case PrivacyEscalationResolveResponseStatusReady:
+	case PseudonymizeAndSend:
 		return true
 	default:
 		return false
@@ -8870,54 +8696,6 @@ func (e TaskExecutionStatus) Valid() bool {
 	}
 }
 
-// Defines values for TaskRoutingPolicyTier.
-const (
-	TaskRoutingPolicyTierCloudDirect        TaskRoutingPolicyTier = "cloud_direct"
-	TaskRoutingPolicyTierCloudWithAirlock   TaskRoutingPolicyTier = "cloud_with_airlock"
-	TaskRoutingPolicyTierLocalFirstEscalate TaskRoutingPolicyTier = "local_first_escalate"
-	TaskRoutingPolicyTierLocalOnly          TaskRoutingPolicyTier = "local_only"
-)
-
-// Valid indicates whether the value is a known member of the TaskRoutingPolicyTier enum.
-func (e TaskRoutingPolicyTier) Valid() bool {
-	switch e {
-	case TaskRoutingPolicyTierCloudDirect:
-		return true
-	case TaskRoutingPolicyTierCloudWithAirlock:
-		return true
-	case TaskRoutingPolicyTierLocalFirstEscalate:
-		return true
-	case TaskRoutingPolicyTierLocalOnly:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for TaskRoutingPolicyPatchTier.
-const (
-	TaskRoutingPolicyPatchTierCloudDirect        TaskRoutingPolicyPatchTier = "cloud_direct"
-	TaskRoutingPolicyPatchTierCloudWithAirlock   TaskRoutingPolicyPatchTier = "cloud_with_airlock"
-	TaskRoutingPolicyPatchTierLocalFirstEscalate TaskRoutingPolicyPatchTier = "local_first_escalate"
-	TaskRoutingPolicyPatchTierLocalOnly          TaskRoutingPolicyPatchTier = "local_only"
-)
-
-// Valid indicates whether the value is a known member of the TaskRoutingPolicyPatchTier enum.
-func (e TaskRoutingPolicyPatchTier) Valid() bool {
-	switch e {
-	case TaskRoutingPolicyPatchTierCloudDirect:
-		return true
-	case TaskRoutingPolicyPatchTierCloudWithAirlock:
-		return true
-	case TaskRoutingPolicyPatchTierLocalFirstEscalate:
-		return true
-	case TaskRoutingPolicyPatchTierLocalOnly:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for TaskSubscriptionDroppedByKind.
 const (
 	TaskSubscriptionDroppedByAnotherMe TaskSubscriptionDroppedByKind = "another_me"
@@ -10261,22 +10039,22 @@ func (e WorkItemKind) Valid() bool {
 
 // Defines values for WorkItemPriority.
 const (
-	High   WorkItemPriority = "high"
-	Low    WorkItemPriority = "low"
-	Medium WorkItemPriority = "medium"
-	Urgent WorkItemPriority = "urgent"
+	WorkItemPriorityHigh   WorkItemPriority = "high"
+	WorkItemPriorityLow    WorkItemPriority = "low"
+	WorkItemPriorityMedium WorkItemPriority = "medium"
+	WorkItemPriorityUrgent WorkItemPriority = "urgent"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemPriority enum.
 func (e WorkItemPriority) Valid() bool {
 	switch e {
-	case High:
+	case WorkItemPriorityHigh:
 		return true
-	case Low:
+	case WorkItemPriorityLow:
 		return true
-	case Medium:
+	case WorkItemPriorityMedium:
 		return true
-	case Urgent:
+	case WorkItemPriorityUrgent:
 		return true
 	default:
 		return false
@@ -10285,22 +10063,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	Completed  WorkItemResolution = "completed"
-	Duplicate  WorkItemResolution = "duplicate"
-	Failed     WorkItemResolution = "failed"
-	NotPlanned WorkItemResolution = "not_planned"
+	WorkItemResolutionCompleted  WorkItemResolution = "completed"
+	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
+	WorkItemResolutionFailed     WorkItemResolution = "failed"
+	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case Completed:
+	case WorkItemResolutionCompleted:
 		return true
-	case Duplicate:
+	case WorkItemResolutionDuplicate:
 		return true
-	case Failed:
+	case WorkItemResolutionFailed:
 		return true
-	case NotPlanned:
+	case WorkItemResolutionNotPlanned:
 		return true
 	default:
 		return false
@@ -12021,48 +11799,6 @@ type CliActionDiffItem struct {
 // CliActionRiskFlag Server-assigned risk qualifiers driving danger styling and two-step confirmation arming across Web, Desktop, and Mobile clients.
 type CliActionRiskFlag string
 
-// CloudEscalationPrivacyDecisionView Secret-free Level 2 cloud escalation privacy confirmation card shown inline in a Room. Raw secrets remain strictly in volatile Local Computer Daemon RAM and are never stored in TeamHub.
-type CloudEscalationPrivacyDecisionView struct {
-	BlockReason           *string                                       `json:"block_reason,omitempty"`
-	CanRemember           bool                                          `json:"can_remember"`
-	ChannelKind           CloudEscalationPrivacyDecisionViewChannelKind `json:"channel_kind"`
-	ComputerId            string                                        `json:"computer_id"`
-	EngineUsed            CloudEscalationPrivacyDecisionViewEngineUsed  `json:"engine_used"`
-	EntityCounts          *map[string]int                               `json:"entity_counts,omitempty"`
-	EscalationId          string                                        `json:"escalation_id"`
-	Items                 []CloudEscalationPrivacyFindingItem           `json:"items"`
-	Reason                *string                                       `json:"reason,omitempty"`
-	RouteFrom             string                                        `json:"route_from"`
-	RouteTo               string                                        `json:"route_to"`
-	SanitizedBriefPreview string                                        `json:"sanitized_brief_preview"`
-	TargetModel           *string                                       `json:"target_model,omitempty"`
-	TotalMasked           int                                           `json:"total_masked"`
-	WorkspaceRiskWarning  bool                                          `json:"workspace_risk_warning"`
-}
-
-// CloudEscalationPrivacyDecisionViewChannelKind defines model for CloudEscalationPrivacyDecisionView.ChannelKind.
-type CloudEscalationPrivacyDecisionViewChannelKind string
-
-// CloudEscalationPrivacyDecisionViewEngineUsed defines model for CloudEscalationPrivacyDecisionView.EngineUsed.
-type CloudEscalationPrivacyDecisionViewEngineUsed string
-
-// CloudEscalationPrivacyFindingItem defines model for CloudEscalationPrivacyFindingItem.
-type CloudEscalationPrivacyFindingItem struct {
-	Category        string                                `json:"category"`
-	Confidence      *float32                              `json:"confidence,omitempty"`
-	Index           int                                   `json:"index"`
-	Label           string                                `json:"label"`
-	MaskedByDefault bool                                  `json:"masked_by_default"`
-	Placeholder     string                                `json:"placeholder"`
-	RedactedPreview string                                `json:"redacted_preview"`
-	Risk            CloudEscalationPrivacyFindingItemRisk `json:"risk"`
-	SnippetIndex    *int                                  `json:"snippet_index,omitempty"`
-	Source          string                                `json:"source"`
-}
-
-// CloudEscalationPrivacyFindingItemRisk defines model for CloudEscalationPrivacyFindingItem.Risk.
-type CloudEscalationPrivacyFindingItemRisk string
-
 // CompleteExternalConnectionAuthorizationRequest defines model for CompleteExternalConnectionAuthorizationRequest.
 type CompleteExternalConnectionAuthorizationRequest struct {
 	// ConnectedAccountId The connected account the Composio callback named, when it named one.
@@ -12479,9 +12215,6 @@ type DecisionRequestedMessageCard struct {
 
 	// CliActionConfirmation Sponsor-facing view of a cli_action_confirmation Typed Card. Only the Agent's Sponsor may decide it, can_remember is always false, and agent_rationale is untrusted plain text.
 	CliActionConfirmation *CliActionConfirmationDecisionView `json:"cli_action_confirmation,omitempty"`
-
-	// CloudEscalationPrivacy Secret-free Level 2 cloud escalation privacy confirmation card shown inline in a Room. Raw secrets remain strictly in volatile Local Computer Daemon RAM and are never stored in TeamHub.
-	CloudEscalationPrivacy *CloudEscalationPrivacyDecisionView `json:"cloud_escalation_privacy,omitempty"`
 
 	// ComputerPermission The view of a computer_permission decision: the macOS permissions one app on the owner's Local Computer needs. The card reads their live state from the Computer; once all are granted TeamHub answers it granted.
 	ComputerPermission *ComputerPermissionDecisionView `json:"computer_permission,omitempty"`
@@ -18521,10 +18254,10 @@ type PostRoomJuryVerdictResponse struct {
 
 // PrivacyClassifierCompareDiff defines model for PrivacyClassifierCompareDiff.
 type PrivacyClassifierCompareDiff struct {
-	AgreedCount           int `json:"agreed_count"`
-	L1BaselineCount       int `json:"l1_baseline_count"`
-	OnlyDedicatedNerCount int `json:"only_dedicated_ner_count"`
-	OnlyHotLlmCount       int `json:"only_hot_llm_count"`
+	HotLlmCount          int                    `json:"hot_llm_count"`
+	L1BaselineCount      int                    `json:"l1_baseline_count"`
+	OnlyHotLlmCount      int                    `json:"only_hot_llm_count"`
+	AdditionalProperties map[string]interface{} `json:"-"`
 }
 
 // PrivacyClassifierCompareRequest defines model for PrivacyClassifierCompareRequest.
@@ -18576,13 +18309,8 @@ type PrivacyClassifierEngine string
 type PrivacyClassifierStatus struct {
 	ActiveEngine         PrivacyClassifierEngine `json:"active_engine"`
 	HotLlmAvailable      bool                    `json:"hot_llm_available"`
+	HotLlmEndpoint       *string                 `json:"hot_llm_endpoint,omitempty"`
 	HotLlmModel          *string                 `json:"hot_llm_model,omitempty"`
-	NerAvailable         bool                    `json:"ner_available"`
-	NerBackend           *string                 `json:"ner_backend,omitempty"`
-	NerDetail            *string                 `json:"ner_detail,omitempty"`
-	NerEndpoint          *string                 `json:"ner_endpoint,omitempty"`
-	NerModel             *string                 `json:"ner_model,omitempty"`
-	NerRssMb             *float32                `json:"ner_rss_mb,omitempty"`
 	AdditionalProperties map[string]interface{}  `json:"-"`
 }
 
@@ -18593,109 +18321,6 @@ type PrivacyDecisionSubmitRequest struct {
 
 // PrivacyDecisionSubmitRequestChoice defines model for PrivacyDecisionSubmitRequest.Choice.
 type PrivacyDecisionSubmitRequestChoice string
-
-// PrivacyEscalationFindingItem defines model for PrivacyEscalationFindingItem.
-type PrivacyEscalationFindingItem struct {
-	Category             string                 `json:"category"`
-	Confidence           float32                `json:"confidence"`
-	Index                int                    `json:"index"`
-	Label                string                 `json:"label"`
-	MaskedByDefault      bool                   `json:"masked_by_default"`
-	Placeholder          string                 `json:"placeholder"`
-	RedactedPreview      string                 `json:"redacted_preview"`
-	Risk                 string                 `json:"risk"`
-	SnippetIndex         int                    `json:"snippet_index"`
-	Source               string                 `json:"source"`
-	AdditionalProperties map[string]interface{} `json:"-"`
-}
-
-// PrivacyEscalationPrepareRequest defines model for PrivacyEscalationPrepareRequest.
-type PrivacyEscalationPrepareRequest struct {
-	AllowWorkspaceAccess *bool     `json:"allow_workspace_access,omitempty"`
-	Brief                string    `json:"brief"`
-	ContextSnippets      *[]string `json:"context_snippets,omitempty"`
-	Reason               *string   `json:"reason,omitempty"`
-	SessionId            *string   `json:"session_id,omitempty"`
-	SilentLevel1         *bool     `json:"silent_level1,omitempty"`
-	TargetModel          *string   `json:"target_model,omitempty"`
-	TargetRuntime        *string   `json:"target_runtime,omitempty"`
-}
-
-// PrivacyEscalationPrepareResponse defines model for PrivacyEscalationPrepareResponse.
-type PrivacyEscalationPrepareResponse struct {
-	BlockReason          *string                                     `json:"block_reason,omitempty"`
-	ChannelKind          PrivacyEscalationPrepareResponseChannelKind `json:"channel_kind"`
-	ClassifierDegraded   *bool                                       `json:"classifier_degraded,omitempty"`
-	EngineUsed           PrivacyClassifierEngine                     `json:"engine_used"`
-	EntityCounts         map[string]int                              `json:"entity_counts"`
-	EscalationId         *string                                     `json:"escalation_id,omitempty"`
-	ExpiresAt            *time.Time                                  `json:"expires_at,omitempty"`
-	Items                []PrivacyEscalationFindingItem              `json:"items"`
-	Reason               *string                                     `json:"reason,omitempty"`
-	RiskTier             int                                         `json:"risk_tier"`
-	RouteFrom            string                                      `json:"route_from"`
-	RouteTo              string                                      `json:"route_to"`
-	ScrubbedBrief        string                                      `json:"scrubbed_brief"`
-	ScrubbedSnippets     *[]string                                   `json:"scrubbed_snippets,omitempty"`
-	Status               PrivacyEscalationPrepareResponseStatus      `json:"status"`
-	TargetModel          *string                                     `json:"target_model,omitempty"`
-	TotalMasked          int                                         `json:"total_masked"`
-	VaultSessionId       string                                      `json:"vault_session_id"`
-	WorkspaceRiskWarning bool                                        `json:"workspace_risk_warning"`
-	AdditionalProperties map[string]interface{}                      `json:"-"`
-}
-
-// PrivacyEscalationPrepareResponseChannelKind defines model for PrivacyEscalationPrepareResponse.ChannelKind.
-type PrivacyEscalationPrepareResponseChannelKind string
-
-// PrivacyEscalationPrepareResponseStatus defines model for PrivacyEscalationPrepareResponse.Status.
-type PrivacyEscalationPrepareResponseStatus string
-
-// PrivacyEscalationRehydrateRequest defines model for PrivacyEscalationRehydrateRequest.
-type PrivacyEscalationRehydrateRequest struct {
-	SessionId *string `json:"session_id,omitempty"`
-	Text      string  `json:"text"`
-}
-
-// PrivacyEscalationRehydrateResponse defines model for PrivacyEscalationRehydrateResponse.
-type PrivacyEscalationRehydrateResponse struct {
-	RehydratedCount      int                    `json:"rehydrated_count"`
-	RehydratedText       string                 `json:"rehydrated_text"`
-	VaultSessionId       string                 `json:"vault_session_id"`
-	AdditionalProperties map[string]interface{} `json:"-"`
-}
-
-// PrivacyEscalationResolveRequest defines model for PrivacyEscalationResolveRequest.
-type PrivacyEscalationResolveRequest struct {
-	Choice          PrivacyEscalationResolveRequestChoice `json:"choice"`
-	UnmaskedIndices *[]int                                `json:"unmasked_indices,omitempty"`
-}
-
-// PrivacyEscalationResolveRequestChoice defines model for PrivacyEscalationResolveRequest.Choice.
-type PrivacyEscalationResolveRequestChoice string
-
-// PrivacyEscalationResolveResponse defines model for PrivacyEscalationResolveResponse.
-type PrivacyEscalationResolveResponse struct {
-	Choice               PrivacyEscalationResolveResponseChoice `json:"choice"`
-	EngineUsed           *PrivacyClassifierEngine               `json:"engine_used,omitempty"`
-	EntityCounts         map[string]int                         `json:"entity_counts"`
-	EscalationId         string                                 `json:"escalation_id"`
-	RouteFrom            string                                 `json:"route_from"`
-	RouteTo              string                                 `json:"route_to"`
-	ScrubbedBrief        *string                                `json:"scrubbed_brief,omitempty"`
-	ScrubbedSnippets     *[]string                              `json:"scrubbed_snippets,omitempty"`
-	Status               PrivacyEscalationResolveResponseStatus `json:"status"`
-	TargetModel          *string                                `json:"target_model,omitempty"`
-	TotalMasked          int                                    `json:"total_masked"`
-	VaultSessionId       string                                 `json:"vault_session_id"`
-	AdditionalProperties map[string]interface{}                 `json:"-"`
-}
-
-// PrivacyEscalationResolveResponseChoice defines model for PrivacyEscalationResolveResponse.Choice.
-type PrivacyEscalationResolveResponseChoice string
-
-// PrivacyEscalationResolveResponseStatus defines model for PrivacyEscalationResolveResponse.Status.
-type PrivacyEscalationResolveResponseStatus string
 
 // PrivacyGlossaryEntry defines model for PrivacyGlossaryEntry.
 type PrivacyGlossaryEntry struct {
@@ -18710,25 +18335,14 @@ type PrivacyGlossaryUpdateRequest struct {
 	Entries []PrivacyGlossaryEntry `json:"entries"`
 }
 
-// PrivacyHybridEscalationPolicy defines model for PrivacyHybridEscalationPolicy.
-type PrivacyHybridEscalationPolicy struct {
-	AutoEscalateComplex bool    `json:"auto_escalate_complex"`
-	CloudPartnerModel   *string `json:"cloud_partner_model,omitempty"`
-	CloudPartnerRuntime *string `json:"cloud_partner_runtime,omitempty"`
-	Enabled             bool    `json:"enabled"`
-	SilentLevel1        bool    `json:"silent_level1"`
-}
-
 // PrivacyPolicyPatch defines model for PrivacyPolicyPatch.
 type PrivacyPolicyPatch struct {
-	BlockCategories        *[]string                      `json:"block_categories,omitempty"`
-	ClassifierEngine       *PrivacyClassifierEngine       `json:"classifier_engine,omitempty"`
-	HybridEscalation       *PrivacyHybridEscalationPolicy `json:"hybrid_escalation,omitempty"`
-	LocalClassifierEnabled *bool                          `json:"local_classifier_enabled,omitempty"`
-	MaxHighRiskBeforeBlock *int                           `json:"max_high_risk_before_block,omitempty"`
-	Mode                   *PrivacyPolicyPatchMode        `json:"mode,omitempty"`
-	NerEndpoint            *string                        `json:"ner_endpoint,omitempty"`
-	AdditionalProperties   map[string]interface{}         `json:"-"`
+	BlockCategories        *[]string                `json:"block_categories,omitempty"`
+	ClassifierEngine       *PrivacyClassifierEngine `json:"classifier_engine,omitempty"`
+	LocalClassifierEnabled *bool                    `json:"local_classifier_enabled,omitempty"`
+	MaxHighRiskBeforeBlock *int                     `json:"max_high_risk_before_block,omitempty"`
+	Mode                   *PrivacyPolicyPatchMode  `json:"mode,omitempty"`
+	AdditionalProperties   map[string]interface{}   `json:"-"`
 }
 
 // PrivacyPolicyPatchMode defines model for PrivacyPolicyPatch.Mode.
@@ -18736,14 +18350,12 @@ type PrivacyPolicyPatchMode string
 
 // PrivacyPolicyState defines model for PrivacyPolicyState.
 type PrivacyPolicyState struct {
-	BlockCategories        []string                       `json:"block_categories"`
-	ClassifierEngine       *PrivacyClassifierEngine       `json:"classifier_engine,omitempty"`
-	HybridEscalation       *PrivacyHybridEscalationPolicy `json:"hybrid_escalation,omitempty"`
-	LocalClassifierEnabled bool                           `json:"local_classifier_enabled"`
-	MaxHighRiskBeforeBlock int                            `json:"max_high_risk_before_block"`
-	Mode                   PrivacyPolicyStateMode         `json:"mode"`
-	NerEndpoint            *string                        `json:"ner_endpoint,omitempty"`
-	AdditionalProperties   map[string]interface{}         `json:"-"`
+	BlockCategories        []string                 `json:"block_categories"`
+	ClassifierEngine       *PrivacyClassifierEngine `json:"classifier_engine,omitempty"`
+	LocalClassifierEnabled bool                     `json:"local_classifier_enabled"`
+	MaxHighRiskBeforeBlock int                      `json:"max_high_risk_before_block"`
+	Mode                   PrivacyPolicyStateMode   `json:"mode"`
+	AdditionalProperties   map[string]interface{}   `json:"-"`
 }
 
 // PrivacyPolicyStateMode defines model for PrivacyPolicyState.Mode.
@@ -18751,16 +18363,15 @@ type PrivacyPolicyStateMode string
 
 // PrivacyRouterOverview defines model for PrivacyRouterOverview.
 type PrivacyRouterOverview struct {
-	ClassifierStatus     *PrivacyClassifierStatus     `json:"classifier_status,omitempty"`
-	ComputerId           string                       `json:"computer_id"`
-	Glossary             []PrivacyGlossaryEntry       `json:"glossary"`
-	PendingDecisions     []map[string]interface{}     `json:"pending_decisions"`
-	Policy               PrivacyPolicyState           `json:"policy"`
-	PricingModels        []map[string]interface{}     `json:"pricing_models"`
-	RoutingPolicies      map[string]TaskRoutingPolicy `json:"routing_policies"`
-	Savings              SavingsCockpitSnapshot       `json:"savings"`
-	SessionAudit         map[string]interface{}       `json:"session_audit"`
-	AdditionalProperties map[string]interface{}       `json:"-"`
+	ClassifierStatus     *PrivacyClassifierStatus `json:"classifier_status,omitempty"`
+	ComputerId           string                   `json:"computer_id"`
+	Glossary             []PrivacyGlossaryEntry   `json:"glossary"`
+	PendingDecisions     []map[string]interface{} `json:"pending_decisions"`
+	Policy               PrivacyPolicyState       `json:"policy"`
+	PricingModels        []map[string]interface{} `json:"pricing_models"`
+	Savings              SavingsCockpitSnapshot   `json:"savings"`
+	SessionAudit         map[string]interface{}   `json:"session_audit"`
+	AdditionalProperties map[string]interface{}   `json:"-"`
 }
 
 // ProactiveAction notify tells the Human now, track records a Tracking Item to follow up, silent does nothing.
@@ -20769,35 +20380,6 @@ type TaskExecutionProjectionDesiredControl string
 
 // TaskExecutionStatus A delegated Task's state. None is terminal: a Meta message wakes every state but running.
 type TaskExecutionStatus string
-
-// TaskRoutingPolicy defines model for TaskRoutingPolicy.
-type TaskRoutingPolicy struct {
-	LatencyBudgetMs              int                    `json:"latencyBudgetMs"`
-	MaxConsecutiveToolErrors     int                    `json:"maxConsecutiveToolErrors"`
-	MaxSchemaRetries             int                    `json:"maxSchemaRetries"`
-	MinConfidence                float32                `json:"minConfidence"`
-	RequirePrivacyAirlockOnCloud bool                   `json:"requirePrivacyAirlockOnCloud"`
-	TaskKind                     string                 `json:"taskKind"`
-	Tier                         TaskRoutingPolicyTier  `json:"tier"`
-	AdditionalProperties         map[string]interface{} `json:"-"`
-}
-
-// TaskRoutingPolicyTier defines model for TaskRoutingPolicy.Tier.
-type TaskRoutingPolicyTier string
-
-// TaskRoutingPolicyPatch defines model for TaskRoutingPolicyPatch.
-type TaskRoutingPolicyPatch struct {
-	LatencyBudgetMs              *int                        `json:"latencyBudgetMs,omitempty"`
-	MaxConsecutiveToolErrors     *int                        `json:"maxConsecutiveToolErrors,omitempty"`
-	MaxSchemaRetries             *int                        `json:"maxSchemaRetries,omitempty"`
-	MinConfidence                *float32                    `json:"minConfidence,omitempty"`
-	RequirePrivacyAirlockOnCloud *bool                       `json:"requirePrivacyAirlockOnCloud,omitempty"`
-	Tier                         *TaskRoutingPolicyPatchTier `json:"tier,omitempty"`
-	AdditionalProperties         map[string]interface{}      `json:"-"`
-}
-
-// TaskRoutingPolicyPatchTier defines model for TaskRoutingPolicyPatch.Tier.
-type TaskRoutingPolicyPatchTier string
 
 // TaskRunSpecV1 defines model for TaskRunSpecV1.
 type TaskRunSpecV1 struct {
@@ -23110,16 +22692,6 @@ type SearchLibraryDocumentsParams struct {
 	Limit    *int    `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
-// GetLocalArenaScoreboardParams defines parameters for GetLocalArenaScoreboard.
-type GetLocalArenaScoreboardParams struct {
-	Category *string `form:"category,omitempty" json:"category,omitempty"`
-}
-
-// ListLocalArenaSelfRefineProposalsParams defines parameters for ListLocalArenaSelfRefineProposals.
-type ListLocalArenaSelfRefineProposalsParams struct {
-	Status *string `form:"status,omitempty" json:"status,omitempty"`
-}
-
 // GetLocalBenchmarkLeaderboardParams defines parameters for GetLocalBenchmarkLeaderboard.
 type GetLocalBenchmarkLeaderboardParams struct {
 	Axis          *BenchmarkAxis          `form:"axis,omitempty" json:"axis,omitempty"`
@@ -23791,23 +23363,11 @@ type CreateExternalConnectionReauthorizationJSONRequestBody = CreateExternalConn
 // CreateExternalConnectionStatusCheckJSONRequestBody defines body for CreateExternalConnectionStatusCheck for application/json ContentType.
 type CreateExternalConnectionStatusCheckJSONRequestBody = ExternalConnectionStatusCheckRequest
 
-// StartLocalArenaBattleJSONRequestBody defines body for StartLocalArenaBattle for application/json ContentType.
-type StartLocalArenaBattleJSONRequestBody = JsonObjectPayload
-
-// VoteLocalArenaBattleJSONRequestBody defines body for VoteLocalArenaBattle for application/json ContentType.
-type VoteLocalArenaBattleJSONRequestBody = JsonObjectPayload
-
 // RunLocalArenaDebateJSONRequestBody defines body for RunLocalArenaDebate for application/json ContentType.
 type RunLocalArenaDebateJSONRequestBody = JsonObjectPayload
 
-// AcceptLocalArenaSelfRefineProposalJSONRequestBody defines body for AcceptLocalArenaSelfRefineProposal for application/json ContentType.
-type AcceptLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
-
-// DismissLocalArenaSelfRefineProposalJSONRequestBody defines body for DismissLocalArenaSelfRefineProposal for application/json ContentType.
-type DismissLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
-
-// RunLocalArenaSelfRefineJSONRequestBody defines body for RunLocalArenaSelfRefine for application/json ContentType.
-type RunLocalArenaSelfRefineJSONRequestBody = JsonObjectPayload
+// StreamLocalArenaDebateJSONRequestBody defines body for StreamLocalArenaDebate for application/json ContentType.
+type StreamLocalArenaDebateJSONRequestBody = JsonObjectPayload
 
 // SubmitLocalBenchmarkJSONRequestBody defines body for SubmitLocalBenchmark for application/json ContentType.
 type SubmitLocalBenchmarkJSONRequestBody = BenchmarkSubmissionInput
@@ -23823,21 +23383,6 @@ type ProveLocalIdentityJSONRequestBody = LocalIdentityChallenge
 
 // CreateLocalSessionJSONRequestBody defines body for CreateLocalSession for application/json ContentType.
 type CreateLocalSessionJSONRequestBody = LocalSessionRequest
-
-// RollbackLoraForgeAdapterJSONRequestBody defines body for RollbackLoraForgeAdapter for application/json ContentType.
-type RollbackLoraForgeAdapterJSONRequestBody = JsonObjectPayload
-
-// BuildLoraForgeDatasetJSONRequestBody defines body for BuildLoraForgeDataset for application/json ContentType.
-type BuildLoraForgeDatasetJSONRequestBody = JsonObjectPayload
-
-// StartLoraForgeJobJSONRequestBody defines body for StartLoraForgeJob for application/json ContentType.
-type StartLoraForgeJobJSONRequestBody = JsonObjectPayload
-
-// RunLoraForgeSandboxJSONRequestBody defines body for RunLoraForgeSandbox for application/json ContentType.
-type RunLoraForgeSandboxJSONRequestBody = JsonObjectPayload
-
-// RateLoraForgeSandboxJSONRequestBody defines body for RateLoraForgeSandbox for application/json ContentType.
-type RateLoraForgeSandboxJSONRequestBody = JsonObjectPayload
 
 // ReportDesktopHandoffStateJSONRequestBody defines body for ReportDesktopHandoffState for application/json ContentType.
 type ReportDesktopHandoffStateJSONRequestBody = DesktopHandoffStateRequest
@@ -24070,23 +23615,11 @@ type ComparePrivacyClassifiersJSONRequestBody = PrivacyClassifierCompareRequest
 // SubmitPrivacyRouterDecisionJSONRequestBody defines body for SubmitPrivacyRouterDecision for application/json ContentType.
 type SubmitPrivacyRouterDecisionJSONRequestBody = PrivacyDecisionSubmitRequest
 
-// PreparePrivacyCloudEscalationJSONRequestBody defines body for PreparePrivacyCloudEscalation for application/json ContentType.
-type PreparePrivacyCloudEscalationJSONRequestBody = PrivacyEscalationPrepareRequest
-
-// RehydratePrivacyCloudEscalationJSONRequestBody defines body for RehydratePrivacyCloudEscalation for application/json ContentType.
-type RehydratePrivacyCloudEscalationJSONRequestBody = PrivacyEscalationRehydrateRequest
-
-// ResolvePrivacyCloudEscalationJSONRequestBody defines body for ResolvePrivacyCloudEscalation for application/json ContentType.
-type ResolvePrivacyCloudEscalationJSONRequestBody = PrivacyEscalationResolveRequest
-
 // UpdatePrivacyRouterGlossaryJSONRequestBody defines body for UpdatePrivacyRouterGlossary for application/json ContentType.
 type UpdatePrivacyRouterGlossaryJSONRequestBody = PrivacyGlossaryUpdateRequest
 
 // UpdatePrivacyRouterPolicyJSONRequestBody defines body for UpdatePrivacyRouterPolicy for application/json ContentType.
 type UpdatePrivacyRouterPolicyJSONRequestBody = PrivacyPolicyPatch
-
-// UpdateHybridRoutingPolicyJSONRequestBody defines body for UpdateHybridRoutingPolicy for application/json ContentType.
-type UpdateHybridRoutingPolicyJSONRequestBody = TaskRoutingPolicyPatch
 
 // SetSavingsReferenceModelJSONRequestBody defines body for SetSavingsReferenceModel for application/json ContentType.
 type SetSavingsReferenceModelJSONRequestBody = SavingsReferenceModelRequest
@@ -25154,6 +24687,98 @@ func (a HerdrCoreTemplate) MarshalJSON() ([]byte, error) {
 	return json.Marshal(object)
 }
 
+// Getter for additional properties for PrivacyClassifierCompareDiff. Returns the specified
+// element and whether it was found
+func (a PrivacyClassifierCompareDiff) Get(fieldName string) (value interface{}, found bool) {
+	if a.AdditionalProperties != nil {
+		value, found = a.AdditionalProperties[fieldName]
+	}
+	return
+}
+
+// Setter for additional properties for PrivacyClassifierCompareDiff
+func (a *PrivacyClassifierCompareDiff) Set(fieldName string, value interface{}) {
+	if a.AdditionalProperties == nil {
+		a.AdditionalProperties = make(map[string]interface{})
+	}
+	a.AdditionalProperties[fieldName] = value
+}
+
+// Override default JSON handling for PrivacyClassifierCompareDiff to handle AdditionalProperties
+func (a *PrivacyClassifierCompareDiff) UnmarshalJSON(b []byte) error {
+	object := make(map[string]json.RawMessage)
+	err := json.Unmarshal(b, &object)
+	if err != nil {
+		return err
+	}
+
+	if raw, found := object["hot_llm_count"]; found {
+		err = json.Unmarshal(raw, &a.HotLlmCount)
+		if err != nil {
+			return fmt.Errorf("error reading 'hot_llm_count': %w", err)
+		}
+		delete(object, "hot_llm_count")
+	}
+
+	if raw, found := object["l1_baseline_count"]; found {
+		err = json.Unmarshal(raw, &a.L1BaselineCount)
+		if err != nil {
+			return fmt.Errorf("error reading 'l1_baseline_count': %w", err)
+		}
+		delete(object, "l1_baseline_count")
+	}
+
+	if raw, found := object["only_hot_llm_count"]; found {
+		err = json.Unmarshal(raw, &a.OnlyHotLlmCount)
+		if err != nil {
+			return fmt.Errorf("error reading 'only_hot_llm_count': %w", err)
+		}
+		delete(object, "only_hot_llm_count")
+	}
+
+	if len(object) != 0 {
+		a.AdditionalProperties = make(map[string]interface{})
+		for fieldName, fieldBuf := range object {
+			var fieldVal interface{}
+			err := json.Unmarshal(fieldBuf, &fieldVal)
+			if err != nil {
+				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
+			}
+			a.AdditionalProperties[fieldName] = fieldVal
+		}
+	}
+	return nil
+}
+
+// Override default JSON handling for PrivacyClassifierCompareDiff to handle AdditionalProperties
+func (a PrivacyClassifierCompareDiff) MarshalJSON() ([]byte, error) {
+	var err error
+	object := make(map[string]json.RawMessage)
+
+	object["hot_llm_count"], err = json.Marshal(a.HotLlmCount)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'hot_llm_count': %w", err)
+	}
+
+	object["l1_baseline_count"], err = json.Marshal(a.L1BaselineCount)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'l1_baseline_count': %w", err)
+	}
+
+	object["only_hot_llm_count"], err = json.Marshal(a.OnlyHotLlmCount)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling 'only_hot_llm_count': %w", err)
+	}
+
+	for fieldName, field := range a.AdditionalProperties {
+		object[fieldName], err = json.Marshal(field)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
+		}
+	}
+	return json.Marshal(object)
+}
+
 // Getter for additional properties for PrivacyClassifierCompareResponse. Returns the specified
 // element and whether it was found
 func (a PrivacyClassifierCompareResponse) Get(fieldName string) (value interface{}, found bool) {
@@ -25650,60 +25275,20 @@ func (a *PrivacyClassifierStatus) UnmarshalJSON(b []byte) error {
 		delete(object, "hot_llm_available")
 	}
 
+	if raw, found := object["hot_llm_endpoint"]; found {
+		err = json.Unmarshal(raw, &a.HotLlmEndpoint)
+		if err != nil {
+			return fmt.Errorf("error reading 'hot_llm_endpoint': %w", err)
+		}
+		delete(object, "hot_llm_endpoint")
+	}
+
 	if raw, found := object["hot_llm_model"]; found {
 		err = json.Unmarshal(raw, &a.HotLlmModel)
 		if err != nil {
 			return fmt.Errorf("error reading 'hot_llm_model': %w", err)
 		}
 		delete(object, "hot_llm_model")
-	}
-
-	if raw, found := object["ner_available"]; found {
-		err = json.Unmarshal(raw, &a.NerAvailable)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_available': %w", err)
-		}
-		delete(object, "ner_available")
-	}
-
-	if raw, found := object["ner_backend"]; found {
-		err = json.Unmarshal(raw, &a.NerBackend)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_backend': %w", err)
-		}
-		delete(object, "ner_backend")
-	}
-
-	if raw, found := object["ner_detail"]; found {
-		err = json.Unmarshal(raw, &a.NerDetail)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_detail': %w", err)
-		}
-		delete(object, "ner_detail")
-	}
-
-	if raw, found := object["ner_endpoint"]; found {
-		err = json.Unmarshal(raw, &a.NerEndpoint)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_endpoint': %w", err)
-		}
-		delete(object, "ner_endpoint")
-	}
-
-	if raw, found := object["ner_model"]; found {
-		err = json.Unmarshal(raw, &a.NerModel)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_model': %w", err)
-		}
-		delete(object, "ner_model")
-	}
-
-	if raw, found := object["ner_rss_mb"]; found {
-		err = json.Unmarshal(raw, &a.NerRssMb)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_rss_mb': %w", err)
-		}
-		delete(object, "ner_rss_mb")
 	}
 
 	if len(object) != 0 {
@@ -25735,863 +25320,18 @@ func (a PrivacyClassifierStatus) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("error marshaling 'hot_llm_available': %w", err)
 	}
 
+	if a.HotLlmEndpoint != nil {
+		object["hot_llm_endpoint"], err = json.Marshal(a.HotLlmEndpoint)
+		if err != nil {
+			return nil, fmt.Errorf("error marshaling 'hot_llm_endpoint': %w", err)
+		}
+	}
+
 	if a.HotLlmModel != nil {
 		object["hot_llm_model"], err = json.Marshal(a.HotLlmModel)
 		if err != nil {
 			return nil, fmt.Errorf("error marshaling 'hot_llm_model': %w", err)
 		}
-	}
-
-	object["ner_available"], err = json.Marshal(a.NerAvailable)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'ner_available': %w", err)
-	}
-
-	if a.NerBackend != nil {
-		object["ner_backend"], err = json.Marshal(a.NerBackend)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_backend': %w", err)
-		}
-	}
-
-	if a.NerDetail != nil {
-		object["ner_detail"], err = json.Marshal(a.NerDetail)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_detail': %w", err)
-		}
-	}
-
-	if a.NerEndpoint != nil {
-		object["ner_endpoint"], err = json.Marshal(a.NerEndpoint)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_endpoint': %w", err)
-		}
-	}
-
-	if a.NerModel != nil {
-		object["ner_model"], err = json.Marshal(a.NerModel)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_model': %w", err)
-		}
-	}
-
-	if a.NerRssMb != nil {
-		object["ner_rss_mb"], err = json.Marshal(a.NerRssMb)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_rss_mb': %w", err)
-		}
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for PrivacyEscalationFindingItem. Returns the specified
-// element and whether it was found
-func (a PrivacyEscalationFindingItem) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for PrivacyEscalationFindingItem
-func (a *PrivacyEscalationFindingItem) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for PrivacyEscalationFindingItem to handle AdditionalProperties
-func (a *PrivacyEscalationFindingItem) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["category"]; found {
-		err = json.Unmarshal(raw, &a.Category)
-		if err != nil {
-			return fmt.Errorf("error reading 'category': %w", err)
-		}
-		delete(object, "category")
-	}
-
-	if raw, found := object["confidence"]; found {
-		err = json.Unmarshal(raw, &a.Confidence)
-		if err != nil {
-			return fmt.Errorf("error reading 'confidence': %w", err)
-		}
-		delete(object, "confidence")
-	}
-
-	if raw, found := object["index"]; found {
-		err = json.Unmarshal(raw, &a.Index)
-		if err != nil {
-			return fmt.Errorf("error reading 'index': %w", err)
-		}
-		delete(object, "index")
-	}
-
-	if raw, found := object["label"]; found {
-		err = json.Unmarshal(raw, &a.Label)
-		if err != nil {
-			return fmt.Errorf("error reading 'label': %w", err)
-		}
-		delete(object, "label")
-	}
-
-	if raw, found := object["masked_by_default"]; found {
-		err = json.Unmarshal(raw, &a.MaskedByDefault)
-		if err != nil {
-			return fmt.Errorf("error reading 'masked_by_default': %w", err)
-		}
-		delete(object, "masked_by_default")
-	}
-
-	if raw, found := object["placeholder"]; found {
-		err = json.Unmarshal(raw, &a.Placeholder)
-		if err != nil {
-			return fmt.Errorf("error reading 'placeholder': %w", err)
-		}
-		delete(object, "placeholder")
-	}
-
-	if raw, found := object["redacted_preview"]; found {
-		err = json.Unmarshal(raw, &a.RedactedPreview)
-		if err != nil {
-			return fmt.Errorf("error reading 'redacted_preview': %w", err)
-		}
-		delete(object, "redacted_preview")
-	}
-
-	if raw, found := object["risk"]; found {
-		err = json.Unmarshal(raw, &a.Risk)
-		if err != nil {
-			return fmt.Errorf("error reading 'risk': %w", err)
-		}
-		delete(object, "risk")
-	}
-
-	if raw, found := object["snippet_index"]; found {
-		err = json.Unmarshal(raw, &a.SnippetIndex)
-		if err != nil {
-			return fmt.Errorf("error reading 'snippet_index': %w", err)
-		}
-		delete(object, "snippet_index")
-	}
-
-	if raw, found := object["source"]; found {
-		err = json.Unmarshal(raw, &a.Source)
-		if err != nil {
-			return fmt.Errorf("error reading 'source': %w", err)
-		}
-		delete(object, "source")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for PrivacyEscalationFindingItem to handle AdditionalProperties
-func (a PrivacyEscalationFindingItem) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	object["category"], err = json.Marshal(a.Category)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'category': %w", err)
-	}
-
-	object["confidence"], err = json.Marshal(a.Confidence)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'confidence': %w", err)
-	}
-
-	object["index"], err = json.Marshal(a.Index)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'index': %w", err)
-	}
-
-	object["label"], err = json.Marshal(a.Label)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'label': %w", err)
-	}
-
-	object["masked_by_default"], err = json.Marshal(a.MaskedByDefault)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'masked_by_default': %w", err)
-	}
-
-	object["placeholder"], err = json.Marshal(a.Placeholder)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'placeholder': %w", err)
-	}
-
-	object["redacted_preview"], err = json.Marshal(a.RedactedPreview)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'redacted_preview': %w", err)
-	}
-
-	object["risk"], err = json.Marshal(a.Risk)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'risk': %w", err)
-	}
-
-	object["snippet_index"], err = json.Marshal(a.SnippetIndex)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'snippet_index': %w", err)
-	}
-
-	object["source"], err = json.Marshal(a.Source)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'source': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for PrivacyEscalationPrepareResponse. Returns the specified
-// element and whether it was found
-func (a PrivacyEscalationPrepareResponse) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for PrivacyEscalationPrepareResponse
-func (a *PrivacyEscalationPrepareResponse) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for PrivacyEscalationPrepareResponse to handle AdditionalProperties
-func (a *PrivacyEscalationPrepareResponse) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["block_reason"]; found {
-		err = json.Unmarshal(raw, &a.BlockReason)
-		if err != nil {
-			return fmt.Errorf("error reading 'block_reason': %w", err)
-		}
-		delete(object, "block_reason")
-	}
-
-	if raw, found := object["channel_kind"]; found {
-		err = json.Unmarshal(raw, &a.ChannelKind)
-		if err != nil {
-			return fmt.Errorf("error reading 'channel_kind': %w", err)
-		}
-		delete(object, "channel_kind")
-	}
-
-	if raw, found := object["classifier_degraded"]; found {
-		err = json.Unmarshal(raw, &a.ClassifierDegraded)
-		if err != nil {
-			return fmt.Errorf("error reading 'classifier_degraded': %w", err)
-		}
-		delete(object, "classifier_degraded")
-	}
-
-	if raw, found := object["engine_used"]; found {
-		err = json.Unmarshal(raw, &a.EngineUsed)
-		if err != nil {
-			return fmt.Errorf("error reading 'engine_used': %w", err)
-		}
-		delete(object, "engine_used")
-	}
-
-	if raw, found := object["entity_counts"]; found {
-		err = json.Unmarshal(raw, &a.EntityCounts)
-		if err != nil {
-			return fmt.Errorf("error reading 'entity_counts': %w", err)
-		}
-		delete(object, "entity_counts")
-	}
-
-	if raw, found := object["escalation_id"]; found {
-		err = json.Unmarshal(raw, &a.EscalationId)
-		if err != nil {
-			return fmt.Errorf("error reading 'escalation_id': %w", err)
-		}
-		delete(object, "escalation_id")
-	}
-
-	if raw, found := object["expires_at"]; found {
-		err = json.Unmarshal(raw, &a.ExpiresAt)
-		if err != nil {
-			return fmt.Errorf("error reading 'expires_at': %w", err)
-		}
-		delete(object, "expires_at")
-	}
-
-	if raw, found := object["items"]; found {
-		err = json.Unmarshal(raw, &a.Items)
-		if err != nil {
-			return fmt.Errorf("error reading 'items': %w", err)
-		}
-		delete(object, "items")
-	}
-
-	if raw, found := object["reason"]; found {
-		err = json.Unmarshal(raw, &a.Reason)
-		if err != nil {
-			return fmt.Errorf("error reading 'reason': %w", err)
-		}
-		delete(object, "reason")
-	}
-
-	if raw, found := object["risk_tier"]; found {
-		err = json.Unmarshal(raw, &a.RiskTier)
-		if err != nil {
-			return fmt.Errorf("error reading 'risk_tier': %w", err)
-		}
-		delete(object, "risk_tier")
-	}
-
-	if raw, found := object["route_from"]; found {
-		err = json.Unmarshal(raw, &a.RouteFrom)
-		if err != nil {
-			return fmt.Errorf("error reading 'route_from': %w", err)
-		}
-		delete(object, "route_from")
-	}
-
-	if raw, found := object["route_to"]; found {
-		err = json.Unmarshal(raw, &a.RouteTo)
-		if err != nil {
-			return fmt.Errorf("error reading 'route_to': %w", err)
-		}
-		delete(object, "route_to")
-	}
-
-	if raw, found := object["scrubbed_brief"]; found {
-		err = json.Unmarshal(raw, &a.ScrubbedBrief)
-		if err != nil {
-			return fmt.Errorf("error reading 'scrubbed_brief': %w", err)
-		}
-		delete(object, "scrubbed_brief")
-	}
-
-	if raw, found := object["scrubbed_snippets"]; found {
-		err = json.Unmarshal(raw, &a.ScrubbedSnippets)
-		if err != nil {
-			return fmt.Errorf("error reading 'scrubbed_snippets': %w", err)
-		}
-		delete(object, "scrubbed_snippets")
-	}
-
-	if raw, found := object["status"]; found {
-		err = json.Unmarshal(raw, &a.Status)
-		if err != nil {
-			return fmt.Errorf("error reading 'status': %w", err)
-		}
-		delete(object, "status")
-	}
-
-	if raw, found := object["target_model"]; found {
-		err = json.Unmarshal(raw, &a.TargetModel)
-		if err != nil {
-			return fmt.Errorf("error reading 'target_model': %w", err)
-		}
-		delete(object, "target_model")
-	}
-
-	if raw, found := object["total_masked"]; found {
-		err = json.Unmarshal(raw, &a.TotalMasked)
-		if err != nil {
-			return fmt.Errorf("error reading 'total_masked': %w", err)
-		}
-		delete(object, "total_masked")
-	}
-
-	if raw, found := object["vault_session_id"]; found {
-		err = json.Unmarshal(raw, &a.VaultSessionId)
-		if err != nil {
-			return fmt.Errorf("error reading 'vault_session_id': %w", err)
-		}
-		delete(object, "vault_session_id")
-	}
-
-	if raw, found := object["workspace_risk_warning"]; found {
-		err = json.Unmarshal(raw, &a.WorkspaceRiskWarning)
-		if err != nil {
-			return fmt.Errorf("error reading 'workspace_risk_warning': %w", err)
-		}
-		delete(object, "workspace_risk_warning")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for PrivacyEscalationPrepareResponse to handle AdditionalProperties
-func (a PrivacyEscalationPrepareResponse) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	if a.BlockReason != nil {
-		object["block_reason"], err = json.Marshal(a.BlockReason)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'block_reason': %w", err)
-		}
-	}
-
-	object["channel_kind"], err = json.Marshal(a.ChannelKind)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'channel_kind': %w", err)
-	}
-
-	if a.ClassifierDegraded != nil {
-		object["classifier_degraded"], err = json.Marshal(a.ClassifierDegraded)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'classifier_degraded': %w", err)
-		}
-	}
-
-	object["engine_used"], err = json.Marshal(a.EngineUsed)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'engine_used': %w", err)
-	}
-
-	if a.EntityCounts != nil {
-		object["entity_counts"], err = json.Marshal(a.EntityCounts)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'entity_counts': %w", err)
-		}
-	}
-
-	if a.EscalationId != nil {
-		object["escalation_id"], err = json.Marshal(a.EscalationId)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'escalation_id': %w", err)
-		}
-	}
-
-	if a.ExpiresAt != nil {
-		object["expires_at"], err = json.Marshal(a.ExpiresAt)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'expires_at': %w", err)
-		}
-	}
-
-	if a.Items != nil {
-		object["items"], err = json.Marshal(a.Items)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'items': %w", err)
-		}
-	}
-
-	if a.Reason != nil {
-		object["reason"], err = json.Marshal(a.Reason)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'reason': %w", err)
-		}
-	}
-
-	object["risk_tier"], err = json.Marshal(a.RiskTier)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'risk_tier': %w", err)
-	}
-
-	object["route_from"], err = json.Marshal(a.RouteFrom)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'route_from': %w", err)
-	}
-
-	object["route_to"], err = json.Marshal(a.RouteTo)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'route_to': %w", err)
-	}
-
-	object["scrubbed_brief"], err = json.Marshal(a.ScrubbedBrief)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'scrubbed_brief': %w", err)
-	}
-
-	if a.ScrubbedSnippets != nil {
-		object["scrubbed_snippets"], err = json.Marshal(a.ScrubbedSnippets)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'scrubbed_snippets': %w", err)
-		}
-	}
-
-	object["status"], err = json.Marshal(a.Status)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'status': %w", err)
-	}
-
-	if a.TargetModel != nil {
-		object["target_model"], err = json.Marshal(a.TargetModel)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'target_model': %w", err)
-		}
-	}
-
-	object["total_masked"], err = json.Marshal(a.TotalMasked)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'total_masked': %w", err)
-	}
-
-	object["vault_session_id"], err = json.Marshal(a.VaultSessionId)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'vault_session_id': %w", err)
-	}
-
-	object["workspace_risk_warning"], err = json.Marshal(a.WorkspaceRiskWarning)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'workspace_risk_warning': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for PrivacyEscalationRehydrateResponse. Returns the specified
-// element and whether it was found
-func (a PrivacyEscalationRehydrateResponse) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for PrivacyEscalationRehydrateResponse
-func (a *PrivacyEscalationRehydrateResponse) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for PrivacyEscalationRehydrateResponse to handle AdditionalProperties
-func (a *PrivacyEscalationRehydrateResponse) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["rehydrated_count"]; found {
-		err = json.Unmarshal(raw, &a.RehydratedCount)
-		if err != nil {
-			return fmt.Errorf("error reading 'rehydrated_count': %w", err)
-		}
-		delete(object, "rehydrated_count")
-	}
-
-	if raw, found := object["rehydrated_text"]; found {
-		err = json.Unmarshal(raw, &a.RehydratedText)
-		if err != nil {
-			return fmt.Errorf("error reading 'rehydrated_text': %w", err)
-		}
-		delete(object, "rehydrated_text")
-	}
-
-	if raw, found := object["vault_session_id"]; found {
-		err = json.Unmarshal(raw, &a.VaultSessionId)
-		if err != nil {
-			return fmt.Errorf("error reading 'vault_session_id': %w", err)
-		}
-		delete(object, "vault_session_id")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for PrivacyEscalationRehydrateResponse to handle AdditionalProperties
-func (a PrivacyEscalationRehydrateResponse) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	object["rehydrated_count"], err = json.Marshal(a.RehydratedCount)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'rehydrated_count': %w", err)
-	}
-
-	object["rehydrated_text"], err = json.Marshal(a.RehydratedText)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'rehydrated_text': %w", err)
-	}
-
-	object["vault_session_id"], err = json.Marshal(a.VaultSessionId)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'vault_session_id': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for PrivacyEscalationResolveResponse. Returns the specified
-// element and whether it was found
-func (a PrivacyEscalationResolveResponse) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for PrivacyEscalationResolveResponse
-func (a *PrivacyEscalationResolveResponse) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for PrivacyEscalationResolveResponse to handle AdditionalProperties
-func (a *PrivacyEscalationResolveResponse) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["choice"]; found {
-		err = json.Unmarshal(raw, &a.Choice)
-		if err != nil {
-			return fmt.Errorf("error reading 'choice': %w", err)
-		}
-		delete(object, "choice")
-	}
-
-	if raw, found := object["engine_used"]; found {
-		err = json.Unmarshal(raw, &a.EngineUsed)
-		if err != nil {
-			return fmt.Errorf("error reading 'engine_used': %w", err)
-		}
-		delete(object, "engine_used")
-	}
-
-	if raw, found := object["entity_counts"]; found {
-		err = json.Unmarshal(raw, &a.EntityCounts)
-		if err != nil {
-			return fmt.Errorf("error reading 'entity_counts': %w", err)
-		}
-		delete(object, "entity_counts")
-	}
-
-	if raw, found := object["escalation_id"]; found {
-		err = json.Unmarshal(raw, &a.EscalationId)
-		if err != nil {
-			return fmt.Errorf("error reading 'escalation_id': %w", err)
-		}
-		delete(object, "escalation_id")
-	}
-
-	if raw, found := object["route_from"]; found {
-		err = json.Unmarshal(raw, &a.RouteFrom)
-		if err != nil {
-			return fmt.Errorf("error reading 'route_from': %w", err)
-		}
-		delete(object, "route_from")
-	}
-
-	if raw, found := object["route_to"]; found {
-		err = json.Unmarshal(raw, &a.RouteTo)
-		if err != nil {
-			return fmt.Errorf("error reading 'route_to': %w", err)
-		}
-		delete(object, "route_to")
-	}
-
-	if raw, found := object["scrubbed_brief"]; found {
-		err = json.Unmarshal(raw, &a.ScrubbedBrief)
-		if err != nil {
-			return fmt.Errorf("error reading 'scrubbed_brief': %w", err)
-		}
-		delete(object, "scrubbed_brief")
-	}
-
-	if raw, found := object["scrubbed_snippets"]; found {
-		err = json.Unmarshal(raw, &a.ScrubbedSnippets)
-		if err != nil {
-			return fmt.Errorf("error reading 'scrubbed_snippets': %w", err)
-		}
-		delete(object, "scrubbed_snippets")
-	}
-
-	if raw, found := object["status"]; found {
-		err = json.Unmarshal(raw, &a.Status)
-		if err != nil {
-			return fmt.Errorf("error reading 'status': %w", err)
-		}
-		delete(object, "status")
-	}
-
-	if raw, found := object["target_model"]; found {
-		err = json.Unmarshal(raw, &a.TargetModel)
-		if err != nil {
-			return fmt.Errorf("error reading 'target_model': %w", err)
-		}
-		delete(object, "target_model")
-	}
-
-	if raw, found := object["total_masked"]; found {
-		err = json.Unmarshal(raw, &a.TotalMasked)
-		if err != nil {
-			return fmt.Errorf("error reading 'total_masked': %w", err)
-		}
-		delete(object, "total_masked")
-	}
-
-	if raw, found := object["vault_session_id"]; found {
-		err = json.Unmarshal(raw, &a.VaultSessionId)
-		if err != nil {
-			return fmt.Errorf("error reading 'vault_session_id': %w", err)
-		}
-		delete(object, "vault_session_id")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for PrivacyEscalationResolveResponse to handle AdditionalProperties
-func (a PrivacyEscalationResolveResponse) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	object["choice"], err = json.Marshal(a.Choice)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'choice': %w", err)
-	}
-
-	if a.EngineUsed != nil {
-		object["engine_used"], err = json.Marshal(a.EngineUsed)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'engine_used': %w", err)
-		}
-	}
-
-	if a.EntityCounts != nil {
-		object["entity_counts"], err = json.Marshal(a.EntityCounts)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'entity_counts': %w", err)
-		}
-	}
-
-	object["escalation_id"], err = json.Marshal(a.EscalationId)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'escalation_id': %w", err)
-	}
-
-	object["route_from"], err = json.Marshal(a.RouteFrom)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'route_from': %w", err)
-	}
-
-	object["route_to"], err = json.Marshal(a.RouteTo)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'route_to': %w", err)
-	}
-
-	if a.ScrubbedBrief != nil {
-		object["scrubbed_brief"], err = json.Marshal(a.ScrubbedBrief)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'scrubbed_brief': %w", err)
-		}
-	}
-
-	if a.ScrubbedSnippets != nil {
-		object["scrubbed_snippets"], err = json.Marshal(a.ScrubbedSnippets)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'scrubbed_snippets': %w", err)
-		}
-	}
-
-	object["status"], err = json.Marshal(a.Status)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'status': %w", err)
-	}
-
-	if a.TargetModel != nil {
-		object["target_model"], err = json.Marshal(a.TargetModel)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'target_model': %w", err)
-		}
-	}
-
-	object["total_masked"], err = json.Marshal(a.TotalMasked)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'total_masked': %w", err)
-	}
-
-	object["vault_session_id"], err = json.Marshal(a.VaultSessionId)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'vault_session_id': %w", err)
 	}
 
 	for fieldName, field := range a.AdditionalProperties {
@@ -26644,14 +25384,6 @@ func (a *PrivacyPolicyPatch) UnmarshalJSON(b []byte) error {
 		delete(object, "classifier_engine")
 	}
 
-	if raw, found := object["hybrid_escalation"]; found {
-		err = json.Unmarshal(raw, &a.HybridEscalation)
-		if err != nil {
-			return fmt.Errorf("error reading 'hybrid_escalation': %w", err)
-		}
-		delete(object, "hybrid_escalation")
-	}
-
 	if raw, found := object["local_classifier_enabled"]; found {
 		err = json.Unmarshal(raw, &a.LocalClassifierEnabled)
 		if err != nil {
@@ -26674,14 +25406,6 @@ func (a *PrivacyPolicyPatch) UnmarshalJSON(b []byte) error {
 			return fmt.Errorf("error reading 'mode': %w", err)
 		}
 		delete(object, "mode")
-	}
-
-	if raw, found := object["ner_endpoint"]; found {
-		err = json.Unmarshal(raw, &a.NerEndpoint)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_endpoint': %w", err)
-		}
-		delete(object, "ner_endpoint")
 	}
 
 	if len(object) != 0 {
@@ -26717,13 +25441,6 @@ func (a PrivacyPolicyPatch) MarshalJSON() ([]byte, error) {
 		}
 	}
 
-	if a.HybridEscalation != nil {
-		object["hybrid_escalation"], err = json.Marshal(a.HybridEscalation)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'hybrid_escalation': %w", err)
-		}
-	}
-
 	if a.LocalClassifierEnabled != nil {
 		object["local_classifier_enabled"], err = json.Marshal(a.LocalClassifierEnabled)
 		if err != nil {
@@ -26742,13 +25459,6 @@ func (a PrivacyPolicyPatch) MarshalJSON() ([]byte, error) {
 		object["mode"], err = json.Marshal(a.Mode)
 		if err != nil {
 			return nil, fmt.Errorf("error marshaling 'mode': %w", err)
-		}
-	}
-
-	if a.NerEndpoint != nil {
-		object["ner_endpoint"], err = json.Marshal(a.NerEndpoint)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_endpoint': %w", err)
 		}
 	}
 
@@ -26802,14 +25512,6 @@ func (a *PrivacyPolicyState) UnmarshalJSON(b []byte) error {
 		delete(object, "classifier_engine")
 	}
 
-	if raw, found := object["hybrid_escalation"]; found {
-		err = json.Unmarshal(raw, &a.HybridEscalation)
-		if err != nil {
-			return fmt.Errorf("error reading 'hybrid_escalation': %w", err)
-		}
-		delete(object, "hybrid_escalation")
-	}
-
 	if raw, found := object["local_classifier_enabled"]; found {
 		err = json.Unmarshal(raw, &a.LocalClassifierEnabled)
 		if err != nil {
@@ -26832,14 +25534,6 @@ func (a *PrivacyPolicyState) UnmarshalJSON(b []byte) error {
 			return fmt.Errorf("error reading 'mode': %w", err)
 		}
 		delete(object, "mode")
-	}
-
-	if raw, found := object["ner_endpoint"]; found {
-		err = json.Unmarshal(raw, &a.NerEndpoint)
-		if err != nil {
-			return fmt.Errorf("error reading 'ner_endpoint': %w", err)
-		}
-		delete(object, "ner_endpoint")
 	}
 
 	if len(object) != 0 {
@@ -26875,13 +25569,6 @@ func (a PrivacyPolicyState) MarshalJSON() ([]byte, error) {
 		}
 	}
 
-	if a.HybridEscalation != nil {
-		object["hybrid_escalation"], err = json.Marshal(a.HybridEscalation)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'hybrid_escalation': %w", err)
-		}
-	}
-
 	object["local_classifier_enabled"], err = json.Marshal(a.LocalClassifierEnabled)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling 'local_classifier_enabled': %w", err)
@@ -26895,13 +25582,6 @@ func (a PrivacyPolicyState) MarshalJSON() ([]byte, error) {
 	object["mode"], err = json.Marshal(a.Mode)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling 'mode': %w", err)
-	}
-
-	if a.NerEndpoint != nil {
-		object["ner_endpoint"], err = json.Marshal(a.NerEndpoint)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'ner_endpoint': %w", err)
-		}
 	}
 
 	for fieldName, field := range a.AdditionalProperties {
@@ -26986,14 +25666,6 @@ func (a *PrivacyRouterOverview) UnmarshalJSON(b []byte) error {
 		delete(object, "pricing_models")
 	}
 
-	if raw, found := object["routing_policies"]; found {
-		err = json.Unmarshal(raw, &a.RoutingPolicies)
-		if err != nil {
-			return fmt.Errorf("error reading 'routing_policies': %w", err)
-		}
-		delete(object, "routing_policies")
-	}
-
 	if raw, found := object["savings"]; found {
 		err = json.Unmarshal(raw, &a.Savings)
 		if err != nil {
@@ -27064,13 +25736,6 @@ func (a PrivacyRouterOverview) MarshalJSON() ([]byte, error) {
 		object["pricing_models"], err = json.Marshal(a.PricingModels)
 		if err != nil {
 			return nil, fmt.Errorf("error marshaling 'pricing_models': %w", err)
-		}
-	}
-
-	if a.RoutingPolicies != nil {
-		object["routing_policies"], err = json.Marshal(a.RoutingPolicies)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'routing_policies': %w", err)
 		}
 	}
 
@@ -27282,293 +25947,6 @@ func (a SavingsCockpitSnapshot) MarshalJSON() ([]byte, error) {
 	object["updated_at"], err = json.Marshal(a.UpdatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling 'updated_at': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for TaskRoutingPolicy. Returns the specified
-// element and whether it was found
-func (a TaskRoutingPolicy) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for TaskRoutingPolicy
-func (a *TaskRoutingPolicy) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
-func (a *TaskRoutingPolicy) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["latencyBudgetMs"]; found {
-		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
-		if err != nil {
-			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
-		}
-		delete(object, "latencyBudgetMs")
-	}
-
-	if raw, found := object["maxConsecutiveToolErrors"]; found {
-		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
-		}
-		delete(object, "maxConsecutiveToolErrors")
-	}
-
-	if raw, found := object["maxSchemaRetries"]; found {
-		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
-		}
-		delete(object, "maxSchemaRetries")
-	}
-
-	if raw, found := object["minConfidence"]; found {
-		err = json.Unmarshal(raw, &a.MinConfidence)
-		if err != nil {
-			return fmt.Errorf("error reading 'minConfidence': %w", err)
-		}
-		delete(object, "minConfidence")
-	}
-
-	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
-		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-		delete(object, "requirePrivacyAirlockOnCloud")
-	}
-
-	if raw, found := object["taskKind"]; found {
-		err = json.Unmarshal(raw, &a.TaskKind)
-		if err != nil {
-			return fmt.Errorf("error reading 'taskKind': %w", err)
-		}
-		delete(object, "taskKind")
-	}
-
-	if raw, found := object["tier"]; found {
-		err = json.Unmarshal(raw, &a.Tier)
-		if err != nil {
-			return fmt.Errorf("error reading 'tier': %w", err)
-		}
-		delete(object, "tier")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
-func (a TaskRoutingPolicy) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
-	}
-
-	object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
-	}
-
-	object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
-	}
-
-	object["minConfidence"], err = json.Marshal(a.MinConfidence)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
-	}
-
-	object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
-	}
-
-	object["taskKind"], err = json.Marshal(a.TaskKind)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'taskKind': %w", err)
-	}
-
-	object["tier"], err = json.Marshal(a.Tier)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'tier': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for TaskRoutingPolicyPatch. Returns the specified
-// element and whether it was found
-func (a TaskRoutingPolicyPatch) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for TaskRoutingPolicyPatch
-func (a *TaskRoutingPolicyPatch) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
-func (a *TaskRoutingPolicyPatch) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["latencyBudgetMs"]; found {
-		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
-		if err != nil {
-			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
-		}
-		delete(object, "latencyBudgetMs")
-	}
-
-	if raw, found := object["maxConsecutiveToolErrors"]; found {
-		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
-		}
-		delete(object, "maxConsecutiveToolErrors")
-	}
-
-	if raw, found := object["maxSchemaRetries"]; found {
-		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
-		}
-		delete(object, "maxSchemaRetries")
-	}
-
-	if raw, found := object["minConfidence"]; found {
-		err = json.Unmarshal(raw, &a.MinConfidence)
-		if err != nil {
-			return fmt.Errorf("error reading 'minConfidence': %w", err)
-		}
-		delete(object, "minConfidence")
-	}
-
-	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
-		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-		delete(object, "requirePrivacyAirlockOnCloud")
-	}
-
-	if raw, found := object["tier"]; found {
-		err = json.Unmarshal(raw, &a.Tier)
-		if err != nil {
-			return fmt.Errorf("error reading 'tier': %w", err)
-		}
-		delete(object, "tier")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
-func (a TaskRoutingPolicyPatch) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	if a.LatencyBudgetMs != nil {
-		object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
-		}
-	}
-
-	if a.MaxConsecutiveToolErrors != nil {
-		object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
-		}
-	}
-
-	if a.MaxSchemaRetries != nil {
-		object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
-		}
-	}
-
-	if a.MinConfidence != nil {
-		object["minConfidence"], err = json.Marshal(a.MinConfidence)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
-		}
-	}
-
-	if a.RequirePrivacyAirlockOnCloud != nil {
-		object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-	}
-
-	if a.Tier != nil {
-		object["tier"], err = json.Marshal(a.Tier)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'tier': %w", err)
-		}
 	}
 
 	for fieldName, field := range a.AdditionalProperties {

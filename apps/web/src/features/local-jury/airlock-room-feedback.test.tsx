@@ -230,7 +230,6 @@ describe("Airlock room feedback & receipts", () => {
       updateGlossary: vi.fn(),
       purgeSessionVault: vi.fn(),
       submitDecision,
-      updateRoutingPolicy: vi.fn(),
       setReferenceModel: vi.fn(),
     };
 

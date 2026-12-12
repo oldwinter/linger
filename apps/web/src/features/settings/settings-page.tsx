@@ -2,10 +2,7 @@ import {
   Activity01Icon,
   AiBrain01Icon,
   AiChipIcon,
-  ArrowDown01Icon,
-  ArrowRight01Icon,
   BubbleChatIcon,
-  EyeIcon,
   Idea01Icon,
   InformationCircleIcon,
   KeyboardIcon,
@@ -38,11 +35,6 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
-import {
-  isLocalAiLabPath,
-  setLocalAiLabEnabled,
-  useLocalAiLabEnabled,
-} from "./local-ai-lab-toggle";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
 
@@ -95,12 +87,7 @@ export function SettingsLayout() {
     tenantId ?? "",
     "settings",
   );
-  const labOptedIn = useLocalAiLabEnabled();
-  const onLabRoute = isLocalAiLabPath(pathname);
-  const showLocalAiLab = labOptedIn || onLabRoute;
   const navRef = useRef<HTMLElement>(null);
-  const labGroupRef = useRef<HTMLDivElement>(null);
-  const prevShowLocalAiLabRef = useRef(showLocalAiLab);
   const [navScrollFade, setNavScrollFade] = useState<NavScrollFade>("none");
 
   const syncNavScrollFade = useCallback(() => {
@@ -111,23 +98,12 @@ export function SettingsLayout() {
   }, []);
 
   useEffect(() => {
-    const justExpandedLab = !prevShowLocalAiLabRef.current && showLocalAiLab;
-    prevShowLocalAiLabRef.current = showLocalAiLab;
-
     const scrollTargetIntoView = () => {
       const activeLink = navRef.current?.querySelector<HTMLElement>(
         '[aria-current="page"]',
       );
-      const labLinks = labGroupRef.current?.querySelectorAll<HTMLElement>("a");
-      const lastLabLink = labLinks?.length
-        ? labLinks[labLinks.length - 1]
-        : null;
-      const target =
-        justExpandedLab && !labGroupRef.current?.contains(activeLink ?? null)
-          ? (lastLabLink ?? labGroupRef.current ?? activeLink)
-          : activeLink;
-      if (target && typeof target.scrollIntoView === "function") {
-        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (activeLink && typeof activeLink.scrollIntoView === "function") {
+        activeLink.scrollIntoView({ block: "nearest", inline: "nearest" });
       }
     };
 
@@ -140,7 +116,7 @@ export function SettingsLayout() {
     return () => {
       window.cancelAnimationFrame(rafId);
     };
-  }, [pathname, showLocalAiLab, syncNavScrollFade]);
+  }, [pathname, syncNavScrollFade]);
 
   useEffect(() => {
     const nav = navRef.current;
@@ -287,57 +263,12 @@ export function SettingsLayout() {
               label={t(settingsMessages.voice)}
               to="voice"
             />
+            <SettingsLink
+              icon={<Icon icon={Shield01Icon} size={14} />}
+              label={t(settingsMessages.privacyRouter)}
+              to="privacy-router"
+            />
           </div>
-
-          <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-0 md:ml-0 md:block md:border-t md:border-l-0 md:pt-2 md:pl-0">
-            <button
-              aria-expanded={showLocalAiLab}
-              aria-label={t(settingsMessages.localAiLabToggleLabel)}
-              className="flex h-9 shrink-0 items-center justify-between gap-1.5 whitespace-nowrap rounded-md px-2 py-1.5 text-[11px] font-medium tracking-[0.02em] text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:w-full"
-              data-local-ai-lab-toggle="true"
-              onClick={() => setLocalAiLabEnabled(!labOptedIn)}
-              title={t(settingsMessages.localAiLabHelper)}
-              type="button"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Icon
-                  icon={showLocalAiLab ? ArrowDown01Icon : ArrowRight01Icon}
-                  size={12}
-                />
-                <span>{t(settingsMessages.localAiLab)}</span>
-              </span>
-              <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-medium tracking-normal text-muted-foreground">
-                {t(settingsMessages.localAiLabExperimental)}
-              </span>
-            </button>
-          </div>
-          {showLocalAiLab ? (
-            <div
-              aria-label={t(settingsMessages.localAiLab)}
-              className="flex shrink-0 items-center gap-1 md:flex-col md:items-stretch md:gap-0.5"
-              ref={labGroupRef}
-              role="group"
-            >
-              <p className="hidden px-2 pb-1 text-[11px] leading-snug text-muted-foreground/80 md:block">
-                {t(settingsMessages.localAiLabHelper)}
-              </p>
-              <SettingsLink
-                icon={<Icon icon={Shield01Icon} size={14} />}
-                label={t(settingsMessages.privacyRouter)}
-                to="privacy-router"
-              />
-              <SettingsLink
-                icon={<Icon icon={EyeIcon} size={14} />}
-                label={t(settingsMessages.ambientRecall)}
-                to="ambient-recall"
-              />
-              <SettingsLink
-                icon={<Icon icon={AiBrain01Icon} size={14} />}
-                label={t(settingsMessages.modelArena)}
-                to="model-arena"
-              />
-            </div>
-          ) : null}
 
           <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
             <SettingsLink

@@ -4,8 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   classifyExecutionTarget,
   createHybridRouterRuntimeBridge,
-  createHybridTaskRouter,
   createSavingsLedger,
+  normalizeHybridReasoningEffort,
   type LocalRuntimeAvailabilitySnapshot,
 } from "./index.js";
 
@@ -55,13 +55,11 @@ describe("classifyExecutionTarget", () => {
 describe("HybridRouterRuntimeBridge", () => {
   it("records live model invoke usage with cached-token input math and skips zero-token calls", async () => {
     const fixedNow = Date.UTC(2026, 11, 7, 12, 0, 0);
-    const router = createHybridTaskRouter({ logger: silentLogger() });
     const ledger = createSavingsLedger({
       logger: silentLogger(),
       now: () => fixedNow,
     });
     const bridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger: silentLogger(),
       now: () => fixedNow,
@@ -134,13 +132,11 @@ describe("HybridRouterRuntimeBridge", () => {
 
   it("records session compaction and run operation usage entries safely", async () => {
     const fixedNow = Date.UTC(2026, 11, 7, 13, 0, 0);
-    const router = createHybridTaskRouter({ logger: silentLogger() });
     const ledger = createSavingsLedger({
       logger: silentLogger(),
       now: () => fixedNow,
     });
     const bridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger: silentLogger(),
       now: () => fixedNow,
@@ -195,14 +191,72 @@ describe("HybridRouterRuntimeBridge", () => {
     expect(chatRow?.cloudOutputTokens).toBe(400);
   });
 
+  it("attributes non-chat Run operations and high-effort runs to task_delegation, proactive_shadow, and deep_coding", async () => {
+    expect(normalizeHybridReasoningEffort("none")).toBe("none");
+    expect(normalizeHybridReasoningEffort("minimal")).toBe("low");
+    expect(normalizeHybridReasoningEffort("low")).toBe("low");
+    expect(normalizeHybridReasoningEffort("medium")).toBe("medium");
+    expect(normalizeHybridReasoningEffort("high")).toBe("high");
+    expect(normalizeHybridReasoningEffort("xhigh")).toBe("high");
+    expect(normalizeHybridReasoningEffort("max")).toBe("high");
+    expect(normalizeHybridReasoningEffort("unknown")).toBeUndefined();
+    expect(normalizeHybridReasoningEffort(undefined)).toBeUndefined();
+
+    const fixedNow = Date.UTC(2026, 11, 7, 14, 0, 0);
+    const ledger = createSavingsLedger({
+      logger: silentLogger(),
+      now: () => fixedNow,
+    });
+    const bridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+      now: () => fixedNow,
+    });
+
+    bridge.recordRunOperationUsage({
+      runtimeType: "pi",
+      runKind: "task",
+      effort: normalizeHybridReasoningEffort("minimal"),
+      usage: [
+        { model: "localmodels-lib-qwen3/qwen3-8b", input: 1000, output: 200 },
+      ],
+    });
+    bridge.recordRunOperationUsage({
+      runtimeType: "pi",
+      runKind: "proactive",
+      effort: normalizeHybridReasoningEffort("medium"),
+      usage: [
+        { model: "localmodels-lib-qwen3/qwen3-8b", input: 1500, output: 300 },
+      ],
+    });
+    bridge.recordRunOperationUsage({
+      runtimeType: "pi",
+      runKind: "chat",
+      effort: normalizeHybridReasoningEffort("xhigh"),
+      usage: [
+        { model: "localmodels-lib-qwen3/qwen3-8b", input: 2000, output: 400 },
+      ],
+    });
+
+    await bridge.flush();
+    const snapshot = ledger.getSnapshot("2026-12");
+    const byTask = new Map(snapshot.per_task.map((row) => [row.taskKind, row]));
+
+    expect(byTask.get("task_delegation")?.localCalls).toBe(1);
+    expect(byTask.get("task_delegation")?.localInputTokens).toBe(1000);
+    expect(byTask.get("proactive_shadow")?.localCalls).toBe(1);
+    expect(byTask.get("proactive_shadow")?.localInputTokens).toBe(1500);
+    expect(byTask.get("deep_coding")?.localCalls).toBe(1);
+    expect(byTask.get("deep_coding")?.localInputTokens).toBe(2000);
+    expect(byTask.get("interactive_chat")?.localCalls ?? 0).toBe(0);
+  });
+
   it("synchronizes memoryArbiterYielded atomically and isolates listener errors", () => {
-    const router = createHybridTaskRouter({ logger: silentLogger() });
     const ledger = createSavingsLedger({ logger: silentLogger() });
     const seen: LocalRuntimeAvailabilitySnapshot[] = [];
     let shouldThrow = false;
 
     const bridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger: silentLogger(),
       onAvailabilityChange: (snapshot) => {
@@ -221,7 +275,6 @@ describe("HybridRouterRuntimeBridge", () => {
       privacyAirlockEnabled: true,
     });
     expect(loaded.effectiveLocalAvailable).toBe(true);
-    expect(router.getConfig().localModelAvailable).toBe(true);
 
     // Invalid activeLocalModelBytes must NOT partially mutate activeLocalModelId.
     expect(() =>
@@ -243,18 +296,15 @@ describe("HybridRouterRuntimeBridge", () => {
     expect(yielded.localModelAvailable).toBe(true);
     expect(yielded.memoryArbiterYielded).toBe(true);
     expect(yielded.effectiveLocalAvailable).toBe(false);
-    expect(router.getConfig().localModelAvailable).toBe(false);
     expect(seen).toHaveLength(2);
 
     // Restoring memory arbiter restores effective local availability.
     shouldThrow = false;
     const restored = bridge.updateAvailability({ memoryArbiterYielded: false });
     expect(restored.effectiveLocalAvailable).toBe(true);
-    expect(router.getConfig().localModelAvailable).toBe(true);
   });
 
   it("enforces bounded pending write queue under burst load and tolerates ledger write failures", async () => {
-    const router = createHybridTaskRouter({ logger: silentLogger() });
     const ledger = createSavingsLedger({ logger: silentLogger() });
 
     let releaseFirst!: () => void;
@@ -274,7 +324,6 @@ describe("HybridRouterRuntimeBridge", () => {
       });
 
     const bridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger: silentLogger(),
       maxPendingRecords: 2,

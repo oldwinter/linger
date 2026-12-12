@@ -457,12 +457,12 @@ components:
 
     PrivacyClassifierEngine:
       type: string
-      enum: [l1_only, hot_llm, dedicated_ner, cascade]
+      enum: [l1_only, hot_llm]
 
     PrivacyClassifierStatus:
       type: object
       additionalProperties: true
-      required: [active_engine, hot_llm_available, ner_available]
+      required: [active_engine, hot_llm_available]
       properties:
         active_engine:
           $ref: "#/components/schemas/PrivacyClassifierEngine"
@@ -470,17 +470,7 @@ components:
           type: boolean
         hot_llm_model:
           type: string
-        ner_available:
-          type: boolean
-        ner_model:
-          type: string
-        ner_backend:
-          type: string
-        ner_rss_mb:
-          type: number
-        ner_endpoint:
-          type: string
-        ner_detail:
+        hot_llm_endpoint:
           type: string
 
     PrivacyClassifierCompareSpan:
@@ -559,22 +549,14 @@ components:
 
     PrivacyClassifierCompareDiff:
       type: object
-      additionalProperties: false
-      required:
-        [
-          agreed_count,
-          only_hot_llm_count,
-          only_dedicated_ner_count,
-          l1_baseline_count,
-        ]
+      additionalProperties: true
+      required: [l1_baseline_count, hot_llm_count, only_hot_llm_count]
       properties:
-        agreed_count:
+        l1_baseline_count:
+          type: integer
+        hot_llm_count:
           type: integer
         only_hot_llm_count:
-          type: integer
-        only_dedicated_ner_count:
-          type: integer
-        l1_baseline_count:
           type: integer
 
     PrivacyClassifierCompareRequest:
@@ -603,249 +585,6 @@ components:
         classifier_status:
           $ref: "#/components/schemas/PrivacyClassifierStatus"
 
-    PrivacyHybridEscalationPolicy:
-      type: object
-      additionalProperties: false
-      required: [enabled, auto_escalate_complex, silent_level1]
-      properties:
-        enabled:
-          type: boolean
-        cloud_partner_runtime:
-          type: string
-          maxLength: 64
-        cloud_partner_model:
-          type: string
-          maxLength: 128
-        auto_escalate_complex:
-          type: boolean
-        silent_level1:
-          type: boolean
-
-    PrivacyEscalationFindingItem:
-      type: object
-      additionalProperties: true
-      required:
-        [
-          index,
-          category,
-          label,
-          placeholder,
-          risk,
-          source,
-          confidence,
-          redacted_preview,
-          masked_by_default,
-          snippet_index,
-        ]
-      properties:
-        index:
-          type: integer
-          minimum: 0
-        category:
-          type: string
-        label:
-          type: string
-        placeholder:
-          type: string
-        risk:
-          type: string
-        source:
-          type: string
-        confidence:
-          type: number
-        redacted_preview:
-          type: string
-        masked_by_default:
-          type: boolean
-        snippet_index:
-          type: integer
-
-    PrivacyEscalationPrepareRequest:
-      type: object
-      additionalProperties: false
-      required: [brief]
-      properties:
-        session_id:
-          type: string
-          maxLength: 128
-        brief:
-          type: string
-          minLength: 1
-          maxLength: 65536
-        context_snippets:
-          type: array
-          maxItems: 16
-          items:
-            type: string
-            maxLength: 32768
-        target_runtime:
-          type: string
-          maxLength: 64
-        target_model:
-          type: string
-          maxLength: 128
-        reason:
-          type: string
-          maxLength: 128
-        allow_workspace_access:
-          type: boolean
-        silent_level1:
-          type: boolean
-
-    PrivacyEscalationPrepareResponse:
-      type: object
-      additionalProperties: true
-      required:
-        [
-          status,
-          risk_tier,
-          route_from,
-          route_to,
-          channel_kind,
-          workspace_risk_warning,
-          engine_used,
-          vault_session_id,
-          scrubbed_brief,
-          total_masked,
-          entity_counts,
-          items,
-        ]
-      properties:
-        status:
-          type: string
-          enum: [ready, confirm_required, fallback_local]
-        escalation_id:
-          type: string
-        expires_at:
-          type: string
-          format: date-time
-        risk_tier:
-          type: integer
-          minimum: 0
-          maximum: 2
-        route_from:
-          type: string
-        route_to:
-          type: string
-        target_model:
-          type: string
-        reason:
-          type: string
-        channel_kind:
-          type: string
-          enum: [protected, direct]
-        workspace_risk_warning:
-          type: boolean
-        engine_used:
-          $ref: "#/components/schemas/PrivacyClassifierEngine"
-        classifier_degraded:
-          type: boolean
-        vault_session_id:
-          type: string
-        scrubbed_brief:
-          type: string
-        scrubbed_snippets:
-          type: array
-          items:
-            type: string
-        total_masked:
-          type: integer
-        entity_counts:
-          type: object
-          additionalProperties:
-            type: integer
-        items:
-          type: array
-          items:
-            $ref: "#/components/schemas/PrivacyEscalationFindingItem"
-        block_reason:
-          type: string
-
-    PrivacyEscalationResolveRequest:
-      type: object
-      additionalProperties: false
-      required: [choice]
-      properties:
-        choice:
-          type: string
-          enum: [mask_and_escalate, fallback_local, send_original_once]
-        unmasked_indices:
-          type: array
-          maxItems: 256
-          items:
-            type: integer
-            minimum: 0
-
-    PrivacyEscalationResolveResponse:
-      type: object
-      additionalProperties: true
-      required:
-        [
-          status,
-          escalation_id,
-          choice,
-          route_from,
-          route_to,
-          vault_session_id,
-          total_masked,
-          entity_counts,
-        ]
-      properties:
-        status:
-          type: string
-          enum: [ready, fallback_local]
-        escalation_id:
-          type: string
-        choice:
-          type: string
-          enum: [mask_and_escalate, fallback_local, send_original_once]
-        route_from:
-          type: string
-        route_to:
-          type: string
-        target_model:
-          type: string
-        engine_used:
-          $ref: "#/components/schemas/PrivacyClassifierEngine"
-        vault_session_id:
-          type: string
-        scrubbed_brief:
-          type: string
-        scrubbed_snippets:
-          type: array
-          items:
-            type: string
-        total_masked:
-          type: integer
-        entity_counts:
-          type: object
-          additionalProperties:
-            type: integer
-
-    PrivacyEscalationRehydrateRequest:
-      type: object
-      additionalProperties: false
-      required: [text]
-      properties:
-        session_id:
-          type: string
-          maxLength: 128
-        text:
-          type: string
-          maxLength: 131072
-
-    PrivacyEscalationRehydrateResponse:
-      type: object
-      additionalProperties: true
-      required: [vault_session_id, rehydrated_text, rehydrated_count]
-      properties:
-        vault_session_id:
-          type: string
-        rehydrated_text:
-          type: string
-        rehydrated_count:
-          type: integer
-
     PrivacyPolicyState:
       type: object
       additionalProperties: true
@@ -870,10 +609,6 @@ components:
           type: boolean
         classifier_engine:
           $ref: "#/components/schemas/PrivacyClassifierEngine"
-        ner_endpoint:
-          type: string
-        hybrid_escalation:
-          $ref: "#/components/schemas/PrivacyHybridEscalationPolicy"
 
     PrivacyPolicyPatch:
       type: object
@@ -892,10 +627,6 @@ components:
           type: boolean
         classifier_engine:
           $ref: "#/components/schemas/PrivacyClassifierEngine"
-        ner_endpoint:
-          type: string
-        hybrid_escalation:
-          $ref: "#/components/schemas/PrivacyHybridEscalationPolicy"
 
     PrivacyGlossaryEntry:
       type: object
@@ -929,54 +660,6 @@ components:
         choice:
           type: string
           enum: [pseudonymize_and_send, fallback_local, abort]
-
-    TaskRoutingPolicy:
-      type: object
-      additionalProperties: true
-      required:
-        - taskKind
-        - tier
-        - latencyBudgetMs
-        - minConfidence
-        - maxConsecutiveToolErrors
-        - maxSchemaRetries
-        - requirePrivacyAirlockOnCloud
-      properties:
-        taskKind:
-          type: string
-        tier:
-          type: string
-          enum:
-            [local_only, local_first_escalate, cloud_with_airlock, cloud_direct]
-        latencyBudgetMs:
-          type: integer
-        minConfidence:
-          type: number
-        maxConsecutiveToolErrors:
-          type: integer
-        maxSchemaRetries:
-          type: integer
-        requirePrivacyAirlockOnCloud:
-          type: boolean
-
-    TaskRoutingPolicyPatch:
-      type: object
-      additionalProperties: true
-      properties:
-        tier:
-          type: string
-          enum:
-            [local_only, local_first_escalate, cloud_with_airlock, cloud_direct]
-        latencyBudgetMs:
-          type: integer
-        minConfidence:
-          type: number
-        maxConsecutiveToolErrors:
-          type: integer
-        maxSchemaRetries:
-          type: integer
-        requirePrivacyAirlockOnCloud:
-          type: boolean
 
     SavingsReferenceModelRequest:
       type: object
@@ -1038,7 +721,6 @@ components:
         - glossary
         - session_audit
         - pending_decisions
-        - routing_policies
         - savings
         - pricing_models
       properties:
@@ -1058,10 +740,6 @@ components:
           items:
             type: object
             additionalProperties: true
-        routing_policies:
-          type: object
-          additionalProperties:
-            $ref: "#/components/schemas/TaskRoutingPolicy"
         savings:
           $ref: "#/components/schemas/SavingsCockpitSnapshot"
         pricing_models:
@@ -1088,9 +766,6 @@ components:
             - purge_vault
             - submit_decision
             - privacy_compare
-            - escalation_prepare
-            - escalation_resolve
-            - escalation_rehydrate
             - local_gateway_status
             - local_gateway_models
             - local_gateway_takeover

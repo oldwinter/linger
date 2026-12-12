@@ -38,7 +38,7 @@ describe(
       ).toBeVisible();
       await expect(screen.getByTestId("briefing-context-counts")).toBeVisible();
 
-      // Live Meeting Coach stays hidden while Local AI Lab is disabled.
+      // Live Meeting Coach stays hidden until toggled inline in the Briefing header.
       await expect(
         screen.getByRole("complementary", "Live Meeting Coach"),
       ).toBeHidden();

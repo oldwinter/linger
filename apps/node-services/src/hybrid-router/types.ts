@@ -1,9 +1,9 @@
 import { errorMessage } from "@linger/service-kit";
 
-import type { ModelCallKind, RunKind, RunPriority } from "../model-tasks.js";
+import type { ModelCallKind, RunKind } from "../model-tasks.js";
 import { redactSensitiveText } from "../sensitive-text.js";
 
-/** Linger workload categories supported by the task-granularity hybrid router. */
+/** Linger workload categories tracked by the Savings Cockpit ledger. */
 export const HYBRID_TASK_KINDS = [
   "background_memory",
   "wiki_refresh",
@@ -18,115 +18,87 @@ export const HYBRID_TASK_KINDS = [
 
 export type HybridTaskKind = (typeof HYBRID_TASK_KINDS)[number];
 
-/** Execution routing tiers selectable per task kind. */
-export const ROUTING_TIERS = [
-  "local_only",
-  "local_first_escalate",
-  "cloud_with_airlock",
-  "cloud_direct",
-] as const;
-
-export type RoutingTier = (typeof ROUTING_TIERS)[number];
-
-/** Structured trigger reasons for escalating a local-first attempt to cloud. */
-export type EscalationReason =
-  | "low_confidence"
-  | "schema_validation_failed"
-  | "consecutive_tool_errors"
-  | "latency_budget_exceeded"
-  | "local_unavailable";
-
-export interface TaskRoutingPolicy {
-  readonly taskKind: HybridTaskKind;
-  readonly tier: RoutingTier;
-  /** Maximum acceptable local attempt duration in milliseconds before escalating. */
-  readonly latencyBudgetMs: number;
-  /** Minimum structured confidence score (0..1) required to accept a local result. */
-  readonly minConfidence: number;
-  /** Consecutive tool-call errors before escalating a local-first run to cloud. */
-  readonly maxConsecutiveToolErrors: number;
-  /** Number of local schema-validation retries permitted before escalating. */
-  readonly maxSchemaRetries: number;
-  /** Whether cloud hops triggered by this policy must transit the Privacy Airlock. */
-  readonly requirePrivacyAirlockOnCloud: boolean;
-}
-
-export interface TaskRoutingPolicyPatch {
-  readonly tier?: RoutingTier;
-  readonly latencyBudgetMs?: number;
-  readonly minConfidence?: number;
-  readonly maxConsecutiveToolErrors?: number;
-  readonly maxSchemaRetries?: number;
-  readonly requirePrivacyAirlockOnCloud?: boolean;
-}
-
-export interface HybridRouterConfig {
-  readonly policies: Readonly<Record<HybridTaskKind, TaskRoutingPolicy>>;
-  readonly localModelAvailable: boolean;
-  readonly privacyAirlockEnabled: boolean;
-  readonly defaultCloudReferenceModel: string;
-}
-
-export interface RouteRequest {
-  readonly taskKind: HybridTaskKind;
-  readonly requestId?: string;
-  readonly sessionId?: string;
-  /** Accepts either a numeric priority or a live RunPriority from model-tasks. */
-  readonly priority?: number | RunPriority;
-  readonly localModelId?: string;
-  readonly localModelReady?: boolean;
-  readonly cloudModelId?: string;
-  /** Marks prompts containing sensitive local context so cloud_direct still engages the airlock. */
-  readonly privacySensitive?: boolean;
-}
-
-export interface RouteDecision {
-  readonly taskKind: HybridTaskKind;
-  readonly tier: RoutingTier;
-  readonly target: "local" | "cloud";
-  readonly available: boolean;
-  readonly usePrivacyAirlock: boolean;
-  readonly fallbackAllowed: boolean;
-  readonly latencyBudgetMs: number;
-  readonly queuePriority: number;
-  readonly reason: string;
-  readonly policy: TaskRoutingPolicy;
-}
-
-export interface LocalAttemptOutcome {
-  readonly latencyMs: number;
-  /** Structured self-reported confidence score in [0, 1] when provided by the model/caller. */
-  readonly confidence?: number;
-  /** Explicit structured low-confidence signal from the local model wrapper. */
-  readonly lowConfidenceMarker?: boolean;
-  /** Result of JSON schema validation against the caller's output specification. */
-  readonly schemaValid?: boolean;
-  /** Structured schema validation error identifiers (not raw prose matching). */
-  readonly schemaErrorCodes?: readonly string[];
-  /** True when the local model produced an invalid or failed tool call on this turn. */
-  readonly toolErrorOccurred?: boolean;
-  /** Structured local runtime failure code when the local call could not complete. */
-  readonly localErrorCode?: string;
-}
-
-export interface EscalationDecision {
-  readonly escalate: boolean;
-  readonly target: "local" | "cloud";
-  readonly usePrivacyAirlock: boolean;
-  readonly reasons: readonly EscalationReason[];
-  readonly attemptNumber: number;
-  readonly consecutiveToolErrors: number;
-  readonly schemaFailures: number;
-  readonly shouldRetryLocal: boolean;
-  readonly summary: string;
-}
+export type HybridReasoningEffort = "none" | "low" | "medium" | "high";
 
 export interface HybridTaskResolutionInput {
   readonly modelCallKind?: ModelCallKind;
   readonly runKind?: RunKind;
   readonly isTitleGeneration?: boolean;
   readonly isDeepCoding?: boolean;
-  readonly effort?: "none" | "low" | "medium" | "high";
+  readonly effort?: HybridReasoningEffort;
+}
+
+/**
+ * Normalizes a LocalReasoningEffort wire value (`none` / `minimal` / `low` /
+ * `medium` / `high` / `xhigh` / `max`) into the coarse effort bucket used for
+ * Savings Cockpit task attribution.
+ */
+export function normalizeHybridReasoningEffort(
+  effort: string | undefined,
+): HybridReasoningEffort | undefined {
+  if (typeof effort !== "string") return undefined;
+  switch (effort.trim().toLowerCase()) {
+    case "none":
+      return "none";
+    case "minimal":
+    case "low":
+      return "low";
+    case "medium":
+      return "medium";
+    case "high":
+    case "xhigh":
+    case "max":
+      return "high";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Maps Linger's native ModelCallKind / RunKind identifiers and effort bucket
+ * into the corresponding HybridTaskKind used by the Savings Cockpit ledger.
+ */
+export function resolveHybridTaskKind(
+  input: HybridTaskResolutionInput,
+): HybridTaskKind {
+  if (input.isTitleGeneration) {
+    return "title_generation";
+  }
+  if (input.isDeepCoding) {
+    return "deep_coding";
+  }
+  if (input.modelCallKind) {
+    switch (input.modelCallKind) {
+      case "approval":
+        return "tool_review";
+      case "meeting_notes":
+      case "voice_ask":
+        return "meeting_notes";
+      case "wiki":
+        return "wiki_refresh";
+      case "memory":
+      case "agent_memory":
+      case "profile":
+      case "insight":
+        return "background_memory";
+    }
+  }
+  if (input.runKind) {
+    switch (input.runKind) {
+      case "chat":
+      case "agent_message":
+        return input.effort === "high" ? "deep_coding" : "interactive_chat";
+      case "proactive":
+      case "routine":
+      case "follow_up":
+        return "proactive_shadow";
+      case "task":
+      case "task_callback":
+      case "document":
+        return input.effort === "high" ? "deep_coding" : "task_delegation";
+    }
+  }
+  return "interactive_chat";
 }
 
 export interface ModelPricingRate {
@@ -184,13 +156,6 @@ export function isHybridTaskKind(value: unknown): value is HybridTaskKind {
   return (
     typeof value === "string" &&
     (HYBRID_TASK_KINDS as readonly string[]).includes(value)
-  );
-}
-
-export function isRoutingTier(value: unknown): value is RoutingTier {
-  return (
-    typeof value === "string" &&
-    (ROUTING_TIERS as readonly string[]).includes(value)
   );
 }
 

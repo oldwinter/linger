@@ -7,12 +7,10 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/config"
 )
 
-func TestCliActionCanonical16CatalogAndDiffFields(t *testing.T) {
+func TestCliActionCanonical13CatalogAndDiffFields(t *testing.T) {
 	t.Cleanup(func() { SetPreference(config.LanguageEN) })
 
 	wantCodes := []string{
-		"ambient.recall.delete_recent",
-		"ambient.recall.enable",
 		"models.download",
 		"models.kit.apply",
 		"models.load.force_memory",
@@ -23,7 +21,6 @@ func TestCliActionCanonical16CatalogAndDiffFields(t *testing.T) {
 		"prefs.security.change",
 		"privacy.glossary.remove_or_clear",
 		"privacy.policy.downgrade",
-		"privacy.routing.downgrade",
 		"privacy.vault.clear",
 		"room.archive",
 		"widgets.desktop_pin",
@@ -59,7 +56,7 @@ func TestCliActionCanonical16CatalogAndDiffFields(t *testing.T) {
 		}
 	}
 
-	// Verify all 16 canonical action codes in both EN and zh-Hans.
+	// Verify all 13 canonical action codes in both EN and zh-Hans.
 	for _, pref := range []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans} {
 		SetPreference(pref)
 		if DecisionKindLabel("cli_action_confirmation") == "cli_action_confirmation" {

@@ -1262,9 +1262,7 @@ describe("Global search dialog", () => {
     ["services", /^Third party/, `/t/${TENANT}/apps`],
     ["composio", /^Third party/, `/t/${TENANT}/apps`],
     ["system", /^System/, `/t/${TENANT}/settings/system`],
-    ["privacy", /^Privacy & Router/, `/t/${TENANT}/settings/privacy-router`],
-    ["ambient", /^Ambient & Recall/, `/t/${TENANT}/settings/ambient-recall`],
-    ["lora", /^Arena & LoRA Forge/, `/t/${TENANT}/settings/model-arena`],
+    ["privacy", /^Privacy Airlock/, `/t/${TENANT}/settings/privacy-router`],
     ["about", /^About/, `/t/${TENANT}/settings/about`],
   ])(
     "opens the %s place directly from Cmd+K",

@@ -994,19 +994,6 @@ function createSettingsRoute(): RouteObject {
     );
   }
 
-  function openModelArena({
-    params,
-    request,
-  }: {
-    params: { tenantId?: string };
-    request: Request;
-  }): never {
-    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-    throw redirect(
-      `/t/${tenantId}/settings/model-arena${new URL(request.url).search}`,
-    );
-  }
-
   function openConnectors({
     params,
     request,
@@ -1063,13 +1050,13 @@ function createSettingsRoute(): RouteObject {
       // Services folded into Connectors; old bookmarks land on Connectors.
       { loader: openConnectors, path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
-      // Retired Silicon Arena & Mesh route redirects to Arena & LoRA Forge.
-      { loader: openModelArena, path: "local-arena" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
-      { lazy: lazySettingsRoute("ambient-recall"), path: "ambient-recall" },
+      // Retired Local AI Lab routes redirect to active Settings destinations.
+      { loader: openModels, path: "local-arena" },
+      { loader: openModels, path: "model-arena" },
+      { loader: openGeneral, path: "ambient-recall" },
       // Legacy settings URL redirects to the top-level Briefing workspace.
       { loader: openBriefing, path: "voice-companion" },
-      { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
       { lazy: lazySettingsRoute("about"), path: "about" },
       { loader: openGeneral, path: "account" },
       { loader: openGeneral, path: "language" },

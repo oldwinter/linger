@@ -2402,7 +2402,6 @@ internal fun decisionCardDisplayTitle(decoded: DecodedDecisionCard): String {
 private fun cliActionTitle(payload: DecisionCardPayload.CliActionConfirmation): String =
     when (payload.canonicalActionCode) {
         "privacy.policy.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_policy_downgrade_title)
-        "privacy.routing.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_routing_downgrade_title)
         "privacy.glossary.remove_or_clear" -> stringResource(R.string.decisions_cli_act_privacy_glossary_remove_title)
         "privacy.vault.clear" -> stringResource(R.string.decisions_cli_act_privacy_vault_clear_title)
         "models.download" -> stringResource(R.string.decisions_cli_act_models_download_title)
@@ -2412,8 +2411,6 @@ private fun cliActionTitle(payload: DecisionCardPayload.CliActionConfirmation): 
         "models.source.switch" -> stringResource(R.string.decisions_cli_act_models_source_switch_title)
         "models.magpie.takeover" -> stringResource(R.string.decisions_cli_act_models_magpie_takeover_title)
         "models.magpie.restore" -> stringResource(R.string.decisions_cli_act_models_magpie_restore_title)
-        "ambient.recall.enable" -> stringResource(R.string.decisions_cli_act_ambient_recall_enable_title)
-        "ambient.recall.delete_recent" -> stringResource(R.string.decisions_cli_act_ambient_recall_delete_recent_title)
         "widgets.desktop_pin" -> stringResource(R.string.decisions_cli_act_widgets_desktop_pin_title)
         "room.archive" -> stringResource(R.string.decisions_cli_act_room_archive_title)
         "prefs.security.change" -> stringResource(R.string.decisions_cli_act_prefs_security_change_title)
@@ -2425,7 +2422,6 @@ private fun cliActionTitle(payload: DecisionCardPayload.CliActionConfirmation): 
 private fun cliActionApproveLabel(payload: DecisionCardPayload.CliActionConfirmation): String =
     when (payload.canonicalActionCode) {
         "privacy.policy.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_policy_downgrade_approve)
-        "privacy.routing.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_routing_downgrade_approve)
         "privacy.glossary.remove_or_clear" -> stringResource(R.string.decisions_cli_act_privacy_glossary_remove_approve)
         "privacy.vault.clear" -> stringResource(R.string.decisions_cli_act_privacy_vault_clear_approve)
         "models.download" -> stringResource(R.string.decisions_cli_act_models_download_approve)
@@ -2435,8 +2431,6 @@ private fun cliActionApproveLabel(payload: DecisionCardPayload.CliActionConfirma
         "models.source.switch" -> stringResource(R.string.decisions_cli_act_models_source_switch_approve)
         "models.magpie.takeover" -> stringResource(R.string.decisions_cli_act_models_magpie_takeover_approve)
         "models.magpie.restore" -> stringResource(R.string.decisions_cli_act_models_magpie_restore_approve)
-        "ambient.recall.enable" -> stringResource(R.string.decisions_cli_act_ambient_recall_enable_approve)
-        "ambient.recall.delete_recent" -> stringResource(R.string.decisions_cli_act_ambient_recall_delete_recent_approve)
         "widgets.desktop_pin" -> stringResource(R.string.decisions_cli_act_widgets_desktop_pin_approve)
         "room.archive" -> stringResource(R.string.decisions_cli_act_room_archive_approve)
         "prefs.security.change" -> stringResource(R.string.decisions_cli_act_prefs_security_change_approve)
@@ -2447,7 +2441,6 @@ private fun cliActionApproveLabel(payload: DecisionCardPayload.CliActionConfirma
 private fun cliActionDenyLabel(payload: DecisionCardPayload.CliActionConfirmation): String =
     when (payload.canonicalActionCode) {
         "privacy.policy.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_policy_downgrade_deny)
-        "privacy.routing.downgrade" -> stringResource(R.string.decisions_cli_act_privacy_routing_downgrade_deny)
         "privacy.glossary.remove_or_clear" -> stringResource(R.string.decisions_cli_act_privacy_glossary_remove_deny)
         "privacy.vault.clear" -> stringResource(R.string.decisions_cli_act_privacy_vault_clear_deny)
         "models.download" -> stringResource(R.string.decisions_cli_act_models_download_deny)
@@ -2457,8 +2450,6 @@ private fun cliActionDenyLabel(payload: DecisionCardPayload.CliActionConfirmatio
         "models.source.switch" -> stringResource(R.string.decisions_cli_act_models_source_switch_deny)
         "models.magpie.takeover" -> stringResource(R.string.decisions_cli_act_models_magpie_takeover_deny)
         "models.magpie.restore" -> stringResource(R.string.decisions_cli_act_models_magpie_restore_deny)
-        "ambient.recall.enable" -> stringResource(R.string.decisions_cli_act_ambient_recall_enable_deny)
-        "ambient.recall.delete_recent" -> stringResource(R.string.decisions_cli_act_ambient_recall_delete_recent_deny)
         "widgets.desktop_pin" -> stringResource(R.string.decisions_cli_act_widgets_desktop_pin_deny)
         "room.archive" -> stringResource(R.string.decisions_cli_act_room_archive_deny)
         "prefs.security.change" -> stringResource(R.string.decisions_cli_act_prefs_security_change_deny)

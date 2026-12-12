@@ -306,8 +306,6 @@
     "privacy savings get": ["隐私节省", "本地省钱统计", "本地分流比例"],
     "privacy savings set-reference": ["设置基准模型", "改省钱对比模型"],
     "privacy policy set": ["改隐私策略", "设置隐私模式", "开关本地分类器"],
-    "privacy routing list": ["查隐私路由", "查看混合路由", "任务路由策略"],
-    "privacy routing set": ["改隐私路由", "设任务路由档位", "开关云端气闸"],
     "privacy glossary add": ["加隐私词条", "添加受保护词", "新增脱敏词"],
     "privacy glossary remove": ["删隐私词条", "移除受保护词"],
     "privacy glossary clear": ["清空隐私词库", "清除所有受保护词"],

@@ -28,6 +28,7 @@ import type {
   AgentCliCredentialIssuer,
   AgentCliProfile,
 } from "./agent-cli-credential-issuer.js";
+import type { RunKind } from "../../model-tasks.js";
 import type { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import { AgentRunnerConnectionReconciliation } from "./agent-runner-reconciliation.js";
 import type { ComputerRelease } from "./computer-release.js";
@@ -194,6 +195,10 @@ export interface RunnerRunOperationRecord {
     | "cursor"
     | "opencode"
     | "hermes";
+  /** What queued the Run, when specified on the operation target. */
+  readonly runKind?: RunKind;
+  /** Effective reasoning effort configured on the operation start request. */
+  readonly reasoningEffort?: LocalReasoningEffort;
   /** The Runtime turn the Operation started, once the Daemon reported it. */
   readonly turnId?: string;
   readonly usage?: readonly Record<string, unknown>[];

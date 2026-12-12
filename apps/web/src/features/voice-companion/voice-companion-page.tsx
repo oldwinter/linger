@@ -16,7 +16,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
-import { useLocalAiLabEnabled } from "@/features/settings/local-ai-lab-toggle";
+import {
+  setMeetingCoachEnabled,
+  useMeetingCoachEnabled,
+} from "./meeting-coach-toggle";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
@@ -529,7 +532,7 @@ function VoiceCompanionPageContent({
     [client],
   );
 
-  const showMeetingCoach = useLocalAiLabEnabled();
+  const showMeetingCoach = useMeetingCoachEnabled();
   const briefingQuery = useLatestBriefing(client, scope);
   const coachQuery = useMeetingCoachState(client, scope, showMeetingCoach);
 
@@ -687,32 +690,45 @@ function VoiceCompanionPageContent({
           </h1>
           <p className="mt-1.5 text-sm text-app-muted">{t(m.pageSubtitle)}</p>
         </div>
-        {allErrored ? (
-          <StatusPill tone="danger">{t(m.serviceUnavailableBadge)}</StatusPill>
-        ) : (
-          <div
-            className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1.5 text-xs text-app-muted"
-            data-testid="local-only-privacy-badge"
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            aria-pressed={showMeetingCoach}
+            data-meeting-coach-toggle="true"
+            onClick={() => setMeetingCoachEnabled(!showMeetingCoach)}
+            size="compact"
+            tone={showMeetingCoach ? "primary" : "secondary"}
           >
-            <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-app-ink whitespace-nowrap">
-              <span
-                aria-hidden="true"
-                className="size-1.5 shrink-0 rounded-full bg-app-success"
-              />
-              <span>{t(m.localPrivacyBadge)}</span>
-            </span>
-            <span className="min-w-0 text-app-muted [overflow-wrap:anywhere]">
-              {t(m.localPrivacyDetail)}
-            </span>
-          </div>
-        )}
+            {t(m.tabMeetingCoach)}
+          </Button>
+          {allErrored ? (
+            <StatusPill tone="danger">
+              {t(m.serviceUnavailableBadge)}
+            </StatusPill>
+          ) : (
+            <div
+              className="inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border border-app-border bg-app-surface-soft px-2.5 py-1.5 text-xs text-app-muted"
+              data-testid="local-only-privacy-badge"
+            >
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-medium text-app-ink whitespace-nowrap">
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 rounded-full bg-app-success"
+                />
+                <span>{t(m.localPrivacyBadge)}</span>
+              </span>
+              <span className="min-w-0 text-app-muted [overflow-wrap:anywhere]">
+                {t(m.localPrivacyDetail)}
+              </span>
+            </div>
+          )}
+        </div>
       </header>
 
       {isLoadingInitial ? (
         <div
           className={
             showMeetingCoach
-              ? "grid gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]"
+              ? "grid grid-cols-[minmax(0,1fr)] gap-5 lg:grid-cols-[minmax(0,1fr)_22rem]"
               : "flex flex-col gap-4"
           }
         >
@@ -755,7 +771,7 @@ function VoiceCompanionPageContent({
         <div
           className={
             showMeetingCoach
-              ? "grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]"
+              ? "grid grid-cols-[minmax(0,1fr)] items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]"
               : "flex min-w-0 flex-col gap-4"
           }
         >
@@ -812,7 +828,7 @@ function VoiceCompanionPageContent({
             )}
           </div>
 
-          {/* Right docked Live Private Meeting Coach sidebar (Local AI Lab) */}
+          {/* Right docked Live Private Meeting Coach sidebar (toggled inline in the Briefing header) */}
           {showMeetingCoach ? (
             <MeetingCoachSidebar
               errorMessage={

@@ -104,10 +104,6 @@ const ComputerPermissionDecision = lazy(async () => {
   const module = await import("./decision-computer-permission-view");
   return { default: module.ComputerPermissionDecision };
 });
-const CloudEscalationPrivacyDecision = lazy(async () => {
-  const module = await import("./decision-cloud-escalation-view");
-  return { default: module.CloudEscalationPrivacyDecision };
-});
 
 type DecisionState =
   | "pending"
@@ -185,12 +181,6 @@ export function DecisionCard(props: DecisionCardProps) {
       return (
         <Suspense fallback={null}>
           <ComputerPermissionDecision {...props} />
-        </Suspense>
-      );
-    case "cloud_escalation_privacy":
-      return (
-        <Suspense fallback={null}>
-          <CloudEscalationPrivacyDecision {...props} />
         </Suspense>
       );
     default:

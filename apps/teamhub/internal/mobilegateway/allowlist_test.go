@@ -55,9 +55,10 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"PATCH", "/v0/tenants/tenant_1/life-alchemy/tickets/lt_1"},
 		{"POST", "/v0/tenants/tenant_1/life-alchemy/flashback/action"},
 		{"POST", "/v0/tenants/tenant_1/life-alchemy/undercurrents/lue_1/action"},
-		// Local Jury mobile routes (guard, debate, and single-card verdict post).
+		// Local Jury mobile routes (guard, debate, streaming debate, and single-card verdict post).
 		{"GET", "/v0/local-arena/guard"},
 		{"POST", "/v0/local-arena/debates"},
+		{"POST", "/v0/local-arena/debates/stream"},
 		{"POST", "/v0/rooms/room_1/jury-verdicts"},
 	}
 	for _, tc := range allowedCases {

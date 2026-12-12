@@ -61,9 +61,6 @@ import type { Module, ModuleContext } from "./modules.js";
 import { hasControlChars, sameOrigin } from "./navigation.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
-import type { ScreenRecallModule } from "./screen-recall/module.js";
-import type { AmbientSentinelModule } from "./sentinel/module.js";
-import { quietHoursSchema, sentinelRuleInputSchema } from "./sentinel/types.js";
 import { applyShellTheme } from "./shell-theme.js";
 import {
   readDesktopPermissionOverview,
@@ -424,155 +421,6 @@ const storageTargetPathInput = z
   .max(4096)
   .refine(noControlChars, "Path must not contain control characters");
 
-const ambientIdInput = z
-  .string()
-  .trim()
-  .min(1)
-  .max(160)
-  .refine(noControlChars, "Invalid identifier");
-const optionalDurationMsInput = z
-  .number()
-  .finite()
-  .positive()
-  .max(7 * 24 * 60 * 60_000)
-  .optional();
-const sentinelTriggerStatusInput = z.enum(["pending", "accepted", "dismissed"]);
-const blockedEntryInput = z
-  .string()
-  .trim()
-  .min(1)
-  .max(200)
-  .refine(noControlChars, "Invalid exclusion entry");
-const sentinelConfigPatchInput = z
-  .object({
-    enabled: z.boolean().optional(),
-    sources: z
-      .object({
-        clipboard: z.boolean().optional(),
-        downloads: z.boolean().optional(),
-        terminal: z.boolean().optional(),
-        browser: z.boolean().optional(),
-      })
-      .strict()
-      .optional(),
-    localModelUrl: z
-      .string()
-      .min(1)
-      .max(2048)
-      .refine(noControlChars, "Invalid URL")
-      .optional(),
-    localModelId: z
-      .string()
-      .min(1)
-      .max(160)
-      .refine(noControlChars, "Invalid model id")
-      .optional(),
-    modelTimeoutMs: z.number().int().min(500).max(60_000).optional(),
-    confidenceThreshold: z.number().finite().min(0).max(1).optional(),
-    defaultRuleCooldownMs: z
-      .number()
-      .int()
-      .min(0)
-      .max(24 * 60 * 60 * 1000)
-      .optional(),
-    maxTriggersPerHour: z.number().int().min(1).max(200).optional(),
-    minTriggerGapMs: z
-      .number()
-      .int()
-      .min(0)
-      .max(60 * 60 * 1000)
-      .optional(),
-    quietHours: quietHoursSchema.partial().strict().optional(),
-    maxLedgerEntries: z.number().int().min(10).max(1000).optional(),
-  })
-  .strict();
-const sentinelRuleStrictInput = sentinelRuleInputSchema.strict();
-const screenRecallConfigPatchInput = z
-  .object({
-    enabled: z.boolean().optional(),
-    checkIntervalMs: z.number().int().min(1_000).max(300_000).optional(),
-    minCaptureGapMs: z.number().int().min(500).max(300_000).optional(),
-    visualDeltaThreshold: z.number().finite().min(0.01).max(1).optional(),
-    rawFrameRetentionHours: z.number().finite().min(0).max(168).optional(),
-    maxRecords: z.number().int().min(50).max(20_000).optional(),
-    indexingMode: z.enum(["native_ocr", "local_vlm"]).optional(),
-    localVlmUrl: z
-      .string()
-      .min(1)
-      .max(2048)
-      .refine(noControlChars, "Invalid URL")
-      .optional(),
-    localVlmModelId: z
-      .string()
-      .min(1)
-      .max(160)
-      .refine(noControlChars, "Invalid model id")
-      .optional(),
-    localOcrUrl: z
-      .string()
-      .min(1)
-      .max(2048)
-      .refine(noControlChars, "Invalid URL")
-      .nullable()
-      .optional(),
-    inferenceTimeoutMs: z.number().int().min(1_000).max(120_000).optional(),
-    exclusions: z
-      .object({
-        blockedApps: z
-          .array(
-            z
-              .string()
-              .trim()
-              .min(1)
-              .max(120)
-              .refine(noControlChars, "Invalid app name"),
-          )
-          .max(200)
-          .optional(),
-        blockedTitlePatterns: z
-          .array(
-            z
-              .string()
-              .trim()
-              .min(1)
-              .max(200)
-              .refine(noControlChars, "Invalid title pattern"),
-          )
-          .max(200)
-          .optional(),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-const screenRecallSearchInput = z
-  .object({
-    query: z
-      .string()
-      .max(512)
-      .refine(noControlChars, "Invalid query")
-      .optional(),
-    appName: z
-      .string()
-      .max(120)
-      .refine(noControlChars, "Invalid app filter")
-      .optional(),
-    tag: z
-      .string()
-      .max(64)
-      .refine(noControlChars, "Invalid tag filter")
-      .optional(),
-    color: z
-      .string()
-      .max(64)
-      .refine(noControlChars, "Invalid color filter")
-      .optional(),
-    from: z.string().max(64).refine(noControlChars, "Invalid date").optional(),
-    to: z.string().max(64).refine(noControlChars, "Invalid date").optional(),
-    limit: z.number().int().min(1).max(200).optional(),
-    offset: z.number().int().min(0).max(20_000).optional(),
-  })
-  .strict();
 const mobileCompanionCommandInput = z
   .unknown()
   .refine(
@@ -706,8 +554,6 @@ export class DesktopIpcModule implements Module {
     "BundleUpdater",
     "ReleaseOrchestrator",
     "HerdrCoreBridge",
-    "AmbientSentinel",
-    "ScreenRecall",
     "PinnedCards",
   ];
   readonly #badge: DesktopBadgeHost | undefined;
@@ -721,8 +567,6 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
-  readonly #ambientSentinel: AmbientSentinelModule | undefined;
-  readonly #screenRecall: ScreenRecallModule | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
@@ -742,8 +586,6 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
-    ambientSentinel?: AmbientSentinelModule;
-    screenRecall?: ScreenRecallModule;
     artifactFiles?: ArtifactFilesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
@@ -773,8 +615,6 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
-    this.#ambientSentinel = options.ambientSentinel;
-    this.#screenRecall = options.screenRecall;
     this.#artifactFiles = options.artifactFiles;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
@@ -1475,91 +1315,6 @@ export class DesktopIpcModule implements Module {
         }
         return localModelsStorage.revealPath(parsed.data);
       });
-    }
-
-    const ambientSentinel = this.#ambientSentinel;
-    if (ambientSentinel) {
-      handleMainFrame(IPC.ambientSentinelGetSnapshot, () =>
-        ambientSentinel.getSnapshot(),
-      );
-      handleMainFrame(IPC.ambientSentinelUpdateConfig, (patch) =>
-        ambientSentinel.updateConfig(
-          sentinelConfigPatchInput.parse(rejectForbiddenKeys(patch)),
-        ),
-      );
-      handleMainFrame(IPC.ambientSentinelAddRule, (rule) =>
-        ambientSentinel.addRule(
-          sentinelRuleStrictInput.parse(rejectForbiddenKeys(rule)),
-        ),
-      );
-      handleMainFrame(IPC.ambientSentinelToggleRule, (ruleId, enabled) =>
-        ambientSentinel.toggleRule(
-          ambientIdInput.parse(ruleId),
-          z.boolean().parse(enabled),
-        ),
-      );
-      handleMainFrame(IPC.ambientSentinelRemoveRule, (ruleId) =>
-        ambientSentinel.removeRule(ambientIdInput.parse(ruleId)),
-      );
-      handleMainFrame(IPC.ambientSentinelPause, (durationMs) =>
-        ambientSentinel.pause(optionalDurationMsInput.parse(durationMs)),
-      );
-      handleMainFrame(IPC.ambientSentinelResume, () =>
-        ambientSentinel.resume(),
-      );
-      handleMainFrame(
-        IPC.ambientSentinelUpdateTriggerStatus,
-        (triggerId, nextStatus) =>
-          ambientSentinel.updateTriggerStatus(
-            ambientIdInput.parse(triggerId),
-            sentinelTriggerStatusInput.parse(nextStatus),
-          ),
-      );
-    }
-
-    const screenRecall = this.#screenRecall;
-    if (screenRecall) {
-      handleMainFrame(IPC.screenRecallGetSnapshot, () =>
-        screenRecall.getSnapshot(),
-      );
-      handleMainFrame(IPC.screenRecallUpdateConfig, (patch) =>
-        screenRecall.updateConfig(
-          screenRecallConfigPatchInput.parse(rejectForbiddenKeys(patch)),
-        ),
-      );
-      handleMainFrame(IPC.screenRecallSearch, (query) =>
-        screenRecall.search(
-          query === undefined
-            ? {}
-            : screenRecallSearchInput.parse(rejectForbiddenKeys(query)),
-        ),
-      );
-      handleMainFrame(IPC.screenRecallAddBlockedApp, (appName) =>
-        screenRecall.addBlockedApp(blockedEntryInput.parse(appName)),
-      );
-      handleMainFrame(IPC.screenRecallRemoveBlockedApp, (appName) =>
-        screenRecall.removeBlockedApp(blockedEntryInput.parse(appName)),
-      );
-      handleMainFrame(IPC.screenRecallAddBlockedTitlePattern, (pattern) =>
-        screenRecall.addBlockedTitlePattern(blockedEntryInput.parse(pattern)),
-      );
-      handleMainFrame(IPC.screenRecallRemoveBlockedTitlePattern, (pattern) =>
-        screenRecall.removeBlockedTitlePattern(
-          blockedEntryInput.parse(pattern),
-        ),
-      );
-      handleMainFrame(IPC.screenRecallPause, (durationMs) => {
-        screenRecall.pause(optionalDurationMsInput.parse(durationMs));
-      });
-      handleMainFrame(IPC.screenRecallResume, () => {
-        screenRecall.resume();
-      });
-      handleMainFrame(IPC.screenRecallDeleteLastHour, () =>
-        screenRecall.deleteLastHour(),
-      );
-      handleMainFrame(IPC.screenRecallDeleteRecord, (recordId) =>
-        screenRecall.deleteRecord(ambientIdInput.parse(recordId)),
-      );
     }
 
     const artifactFolders = this.#artifactFolders;

@@ -751,22 +751,6 @@ var actionPolicyTable = map[string]ActionPolicy{
 		Stage1SensitiveWrite:     true,
 		RequiresConfirmationCard: true,
 	},
-	"privacy_routing_list": {
-		Tier:                    ActionTierA,
-		ReadOnlySweepAllowed:    true,
-		TaskContextAllowed:      true,
-		ExternalNonOwnerAllowed: false,
-		GeneralAgentAllowed:     true,
-	},
-	"privacy_routing_set": {
-		Tier:                     ActionTierC,
-		ReadOnlySweepAllowed:     false,
-		TaskContextAllowed:       false,
-		ExternalNonOwnerAllowed:  false,
-		GeneralAgentAllowed:      false,
-		Stage1SensitiveWrite:     true,
-		RequiresConfirmationCard: true,
-	},
 	"privacy_glossary_add": {
 		Tier:                    ActionTierB,
 		ReadOnlySweepAllowed:    false,

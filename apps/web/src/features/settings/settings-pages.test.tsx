@@ -36,7 +36,6 @@ import {
   secondarySidebarCollapsedKey,
   writeSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
-import { ModelArenaForgePage } from "@/features/model-arena-forge/model-arena-forge-page";
 import { VoiceSettingsPage } from "@/features/voice-settings/voice-settings-page";
 
 import { DisconnectAccountDialog } from "./account-disconnect-dialogs";
@@ -218,6 +217,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/about",
     ]);
     expect(
@@ -449,6 +449,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/models",
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
+      "/t/tenant-northstar/settings/privacy-router",
       "/t/tenant-northstar/settings/about",
     ]);
     for (const link of links) {
@@ -713,7 +714,7 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Background models", "Voice"]);
+    ).toEqual(["Models", "Background models", "Voice", "Privacy Airlock"]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();
@@ -893,72 +894,28 @@ describe("Account API keys", () => {
     ).toBeNull();
   });
 
-  it("hides experimental Local AI Lab tabs by default, reveals them on toggle, and auto-expands on a direct lab route", async () => {
+  it("exposes Privacy Airlock directly under AI & Voice without the retired Local AI Lab drawer", async () => {
     const runtime = await testRuntime();
-    const { unmount } = renderSettings(runtime);
+    renderSettings(runtime);
 
     const nav = await screen.findByRole("navigation", {
       name: "Settings sections",
     });
     expect(
-      within(nav).queryByRole("link", { name: "Privacy & Router" }),
+      within(nav).getByRole("link", { name: "Privacy Airlock" }),
+    ).toBeVisible();
+    expect(
+      within(nav).queryByRole("button", { name: /Local AI Lab/i }),
+    ).toBeNull();
+    expect(
+      within(nav).queryByRole("link", { name: "Ambient & Recall" }),
     ).toBeNull();
     expect(
       within(nav).queryByRole("link", { name: "Arena & LoRA Forge" }),
     ).toBeNull();
-
-    const toggle = within(nav).getByRole("button", {
-      name: /Local AI Lab/i,
-    });
-    expect(toggle).not.toHaveClass("uppercase");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
-    try {
-      fireEvent.click(toggle);
-      expect(toggle).toHaveAttribute("aria-expanded", "true");
-      expect(
-        within(nav).getByRole("link", { name: "Privacy & Router" }),
-      ).toBeVisible();
-      expect(
-        within(nav).getByRole("link", { name: "Arena & LoRA Forge" }),
-      ).toBeVisible();
-      expect(
-        within(nav).getByText(
-          "Also enables experimental local tools such as Live Meeting Coach in Briefing.",
-        ),
-      ).toBeInTheDocument();
-      expect(scrollIntoView).toHaveBeenCalledWith({
-        block: "nearest",
-        inline: "nearest",
-      });
-    } finally {
-      scrollIntoView.mockRestore();
-    }
-    unmount();
-
-    // Direct navigation to a Local AI Lab route auto-expands even when cleared.
-    window.localStorage.clear();
-    renderSettings(runtime, "/t/tenant-northstar/settings/privacy-router");
-    expect(await screen.findByText("Privacy router page")).toBeVisible();
-    const expandedNav = screen.getByRole("navigation", {
-      name: "Settings sections",
-    });
-    expect(
-      within(expandedNav).getByRole("link", { name: "Privacy & Router" }),
-    ).toBeVisible();
-    const labGroup = within(expandedNav).getByRole("group", {
-      name: "Local AI Lab",
-    });
-    expect(within(labGroup).getAllByRole("link")).toHaveLength(3);
-    expect(
-      within(labGroup).queryByRole("link", { name: "Silicon Arena & Mesh" }),
-    ).toBeNull();
-    expect(
-      within(labGroup).queryByRole("link", { name: "Offline Voice" }),
-    ).toBeNull();
   });
 
-  it("renders strictly one main landmark with no nested main on Voice and Arena & LoRA Forge settings pages", async () => {
+  it("renders strictly one main landmark with no nested main on Voice settings page", async () => {
     const runtime = await testRuntime();
 
     const voiceView = renderSettings(
@@ -972,16 +929,6 @@ describe("Account API keys", () => {
     expect(voiceMains).toHaveLength(1);
     expect(voiceMains[0]?.querySelector("main")).toBeNull();
     voiceView.unmount();
-
-    const arenaView = renderSettings(
-      runtime,
-      "/t/tenant-northstar/settings/model-arena",
-    );
-    expect(await screen.findByRole("heading", { level: 1 })).toBeVisible();
-    const arenaMains = screen.getAllByRole("main");
-    expect(arenaMains).toHaveLength(1);
-    expect(arenaMains[0]?.querySelector("main")).toBeNull();
-    arenaView.unmount();
   });
 
   it("supports arrow, Home, and End keyboard navigation with roving tabIndex on the Appearance radiogroup", async () => {
@@ -1061,12 +1008,6 @@ function renderSettings(
                   { element: <ShortcutsSettingsPage />, path: "shortcuts" },
                   { element: <VoiceSettingsPage />, path: "voice" },
                   { element: <ServicesSettingsPage />, path: "services" },
-                  {
-                    element: (
-                      <ModelArenaForgePage availableModels={["qwen3-8b-q4"]} />
-                    ),
-                    path: "model-arena",
-                  },
                   {
                     element: <p>Privacy router page</p>,
                     path: "privacy-router",

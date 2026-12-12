@@ -1,38 +1,30 @@
 import {
+  InformationCircleIcon,
   RefreshIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
 import { errorMessage } from "@linger/service-kit";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
-import {
-  SegmentedTabs,
-  type SegmentedTab,
-} from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { ComputerPicker } from "@/features/local-models/computer-picker";
 import { useActiveComputer } from "@/features/settings/use-active-computer";
 import { useT } from "@/i18n/use-translation";
 
+import { AirlockDryRunTester } from "./airlock-dry-run-tester";
 import {
   createPrivacyRouterClient,
   type DecisionChoice,
   type GlossaryEntry,
-  type HybridTaskKind,
-  type PrivacyClassifierEngine,
-  type PrivacyHybridEscalationPolicy,
   type PrivacyPolicyMode,
   type PrivacyRouterClient,
-  type TaskRoutingPolicyPatch,
 } from "./api";
-import { HybridRoutingMatrix } from "./hybrid-routing-matrix";
-import { PrivacyClassifierCompareLab } from "./privacy-classifier-compare-lab";
 import { privacyRouterStrings as m } from "./privacy-router.messages";
 import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 import {
@@ -43,11 +35,8 @@ import {
   useSubmitAirlockDecisionMutation,
   useUpdateGlossaryMutation,
   useUpdatePrivacyPolicyMutation,
-  useUpdateRoutingPolicyMutation,
 } from "./queries";
 import { SavingsCockpitCard } from "./savings-cockpit-card";
-
-type PrivacyRouterTab = "routing" | "privacy";
 
 export interface PrivacyRouterPageProps {
   readonly tenantId?: string;
@@ -58,9 +47,9 @@ export interface PrivacyRouterPageProps {
 }
 
 /**
- * Lazy-loadable Settings page uniting the Local Model Savings cockpit,
- * interactive Privacy Shield audit popover, 3-tier Airlock controls, and
- * task-granularity Local/Cloud Hybrid Routing matrix.
+ * Lazy-loadable Settings page for Privacy Airlock (reversibly masking secrets
+ * and PII in volatile local RAM for proxied cloud runtimes), 1-click live
+ * dry-run redaction testing, and Local Model Savings tracking.
  */
 export function PrivacyRouterPage({
   baseUrl,
@@ -70,24 +59,8 @@ export function PrivacyRouterPage({
 }: PrivacyRouterPageProps = {}) {
   const t = useT();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [activeTab, setActiveTab] = useState<PrivacyRouterTab>("routing");
-  const [focusAirlockTick, setFocusAirlockTick] = useState(0);
-  const airlockPanelRef = useRef<HTMLDivElement>(null);
-  const [pendingTaskKind, setPendingTaskKind] = useState<HybridTaskKind | null>(
-    null,
-  );
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [decisionNotice, setDecisionNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (focusAirlockTick === 0 || activeTab !== "privacy") return;
-    airlockPanelRef.current?.focus();
-  }, [activeTab, focusAirlockTick]);
-
-  function handleOpenAirlockTab() {
-    setActiveTab("privacy");
-    setFocusAirlockTick((tick) => tick + 1);
-  }
 
   const queryComputerId = searchParams.get("computer")?.trim() || undefined;
   const activeComputer = useActiveComputer({
@@ -107,9 +80,6 @@ export function PrivacyRouterPage({
   });
 
   const tenantId = activeComputer.tenantId ?? "default";
-  // Never fall back to a fabricated `"local"` computer ID against TeamHub.
-  // An injected test client without an explicit computer ID still uses a
-  // synthetic cache scope so standalone tests can exercise the page.
   const computerId =
     activeComputer.computerId ?? (clientOverride ? "injected" : undefined);
   const queryComputerScope = computerId ?? "";
@@ -151,11 +121,6 @@ export function PrivacyRouterPage({
     tenantId,
     queryComputerScope,
   );
-  const updateRouting = useUpdateRoutingPolicyMutation(
-    client,
-    tenantId,
-    queryComputerScope,
-  );
   const setReferenceModel = useSetReferenceModelMutation(
     client,
     tenantId,
@@ -180,16 +145,6 @@ export function PrivacyRouterPage({
   const glossaryEntries = Array.isArray(overview?.glossary)
     ? overview.glossary
     : [];
-  const tabs: readonly SegmentedTab<PrivacyRouterTab>[] = [
-    { id: "routing", label: t(m.tabRouting) },
-    {
-      id: "privacy",
-      label:
-        pendingDecisionCount > 0
-          ? t(m.tabPrivacyPending, { count: pendingDecisionCount })
-          : t(m.tabPrivacy),
-    },
-  ];
 
   const routeTenantId = useParams().tenantId;
   const resolvedTenantId = activeComputer.tenantId || routeTenantId;
@@ -204,6 +159,17 @@ export function PrivacyRouterPage({
   function handlePolicyModeChange(mode: PrivacyPolicyMode) {
     setMutationError(null);
     updatePolicy.mutate({ mode }, { onError: reportMutationError });
+  }
+
+  function handleLocalClassifierChange(enabled: boolean) {
+    setMutationError(null);
+    updatePolicy.mutate(
+      {
+        local_classifier_enabled: enabled,
+        classifier_engine: enabled ? "hot_llm" : "l1_only",
+      },
+      { onError: reportMutationError },
+    );
   }
 
   function handlePurgeSession(sessionId: string) {
@@ -228,47 +194,13 @@ export function PrivacyRouterPage({
     updateGlossary.mutate(entries, { onError: reportMutationError });
   }
 
-  function handleUpdateRouting(
-    taskKind: HybridTaskKind,
-    patch: TaskRoutingPolicyPatch,
-  ) {
-    setMutationError(null);
-    setPendingTaskKind(taskKind);
-    updateRouting.mutate(
-      { taskKind, patch },
-      {
-        onError: reportMutationError,
-        onSettled: () => setPendingTaskKind(null),
-      },
-    );
-  }
-
   function handleSelectReferenceModel(modelId: string) {
     setMutationError(null);
     setReferenceModel.mutate(modelId, { onError: reportMutationError });
   }
 
-  function handleSelectClassifierEngine(engine: PrivacyClassifierEngine) {
-    setMutationError(null);
-    updatePolicy.mutate(
-      {
-        classifier_engine: engine,
-        local_classifier_enabled: engine !== "l1_only",
-      },
-      { onError: reportMutationError },
-    );
-  }
-
-  function handleRunCompare(text: string) {
+  function handleRunDryRun(text: string) {
     compareClassifiers.mutate(text);
-  }
-
-  function handleUpdateHybridEscalation(next: PrivacyHybridEscalationPolicy) {
-    setMutationError(null);
-    updatePolicy.mutate(
-      { hybrid_escalation: next },
-      { onError: reportMutationError },
-    );
   }
 
   return (
@@ -298,44 +230,36 @@ export function PrivacyRouterPage({
           ) : null}
 
           {overview ? (
-            <button
-              aria-label={t(m.openAirlockTabAria)}
-              className="inline-flex min-h-11 cursor-pointer items-center rounded-md transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-8 [&>.town-badge]:h-9 [&>.town-badge]:rounded-md [&>.town-badge]:px-2.5 sm:[&>.town-badge]:h-7"
-              data-privacy-status-shortcut="true"
-              onClick={handleOpenAirlockTab}
-              type="button"
+            <StatusPill
+              tone={
+                pendingDecisionCount > 0 || policyMode === "off"
+                  ? "danger"
+                  : policyMode === "permissive"
+                    ? "warning"
+                    : "success"
+              }
             >
-              <StatusPill
-                tone={
+              <Icon
+                icon={
                   pendingDecisionCount > 0 || policyMode === "off"
-                    ? "danger"
-                    : policyMode === "permissive"
-                      ? "warning"
-                      : "success"
+                    ? ShieldAlertIcon
+                    : ShieldCheckIcon
                 }
-              >
-                <Icon
-                  icon={
-                    pendingDecisionCount > 0 || policyMode === "off"
-                      ? ShieldAlertIcon
-                      : ShieldCheckIcon
-                  }
-                  size={13}
-                />
-                <span>{t(m.shieldBadgeLabel)}</span>
-                <span className="font-mono tabular-nums">
-                  {pendingDecisionCount > 0
-                    ? t(m.shieldPendingCount, {
-                        count: pendingDecisionCount,
+                size={13}
+              />
+              <span>{t(m.shieldBadgeLabel)}</span>
+              <span className="font-mono tabular-nums">
+                {pendingDecisionCount > 0
+                  ? t(m.shieldPendingCount, {
+                      count: pendingDecisionCount,
+                    })
+                  : totalMasked > 0
+                    ? t(m.shieldActiveCount, {
+                        count: totalMasked,
                       })
-                    : totalMasked > 0
-                      ? t(m.shieldActiveCount, {
-                          count: totalMasked,
-                        })
-                      : t(m.shieldClean)}
-                </span>
-              </StatusPill>
-            </button>
+                    : t(m.shieldClean)}
+              </span>
+            </StatusPill>
           ) : null}
 
           <Button
@@ -448,71 +372,66 @@ export function PrivacyRouterPage({
           </div>
         </div>
       ) : (
-        <>
+        <div className="flex flex-col gap-5">
+          <section
+            aria-label={t(m.coverageHeading)}
+            className="flex items-start gap-3 rounded-2xl border border-border/80 bg-muted/30 px-4 py-3.5 text-xs text-app-muted"
+            data-privacy-coverage-notice="true"
+          >
+            <Icon
+              className="mt-0.5 shrink-0 text-app-ink"
+              icon={InformationCircleIcon}
+              size={15}
+            />
+            <div className="flex min-w-0 flex-col gap-1">
+              <p className="font-medium text-app-ink">{t(m.coverageHeading)}</p>
+              <p className="leading-relaxed">
+                {t(m.coverageProtectedRuntimes)}
+              </p>
+              <p className="leading-relaxed text-muted-foreground">
+                {t(m.coverageDirectNote)}
+              </p>
+            </div>
+          </section>
+
+          <PrivacyAirlockSettingsPanel
+            classifierStatus={overview.classifier_status}
+            decisionNotice={decisionNotice}
+            glossary={glossaryEntries}
+            isPurging={purgeSession.isPending}
+            isSubmittingDecision={submitDecision.isPending}
+            isUpdatingGlossary={updateGlossary.isPending}
+            isUpdatingPolicy={updatePolicy.isPending}
+            onLocalClassifierChange={handleLocalClassifierChange}
+            onPolicyModeChange={handlePolicyModeChange}
+            onPurgeSession={handlePurgeSession}
+            onSubmitDecision={handleSubmitDecision}
+            onUpdateGlossary={handleUpdateGlossary}
+            pendingDecisions={pendingDecisions}
+            policy={overview.policy}
+            sessionAudit={overview.session_audit}
+          />
+
+          <AirlockDryRunTester
+            classifierStatus={overview.classifier_status}
+            compareError={
+              compareClassifiers.isError
+                ? errorMessage(compareClassifiers.error)
+                : null
+            }
+            compareResult={compareClassifiers.data ?? null}
+            isComparing={compareClassifiers.isPending}
+            onRunTest={handleRunDryRun}
+            policy={overview.policy}
+          />
+
           <SavingsCockpitCard
             isUpdatingReferenceModel={setReferenceModel.isPending}
             onSelectReferenceModel={handleSelectReferenceModel}
             pricingModels={pricingModels}
             snapshot={overview.savings}
           />
-
-          <div className="flex flex-col gap-4">
-            <SegmentedTabs
-              className="flex-wrap"
-              items={tabs}
-              label={t(m.pageTitle)}
-              onChange={setActiveTab}
-              value={activeTab}
-            />
-
-            <div role="tabpanel">
-              {activeTab === "routing" ? (
-                <HybridRoutingMatrix
-                  onUpdatePolicy={handleUpdateRouting}
-                  pendingTaskKind={pendingTaskKind}
-                  policies={overview.routing_policies}
-                />
-              ) : (
-                <div
-                  className="flex flex-col gap-5 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  ref={airlockPanelRef}
-                  tabIndex={-1}
-                >
-                  <PrivacyAirlockSettingsPanel
-                    decisionNotice={decisionNotice}
-                    glossary={glossaryEntries}
-                    isPurging={purgeSession.isPending}
-                    isSubmittingDecision={submitDecision.isPending}
-                    isUpdatingGlossary={updateGlossary.isPending}
-                    isUpdatingPolicy={updatePolicy.isPending}
-                    onPolicyModeChange={handlePolicyModeChange}
-                    onPurgeSession={handlePurgeSession}
-                    onSubmitDecision={handleSubmitDecision}
-                    onUpdateGlossary={handleUpdateGlossary}
-                    pendingDecisions={pendingDecisions}
-                    policy={overview.policy}
-                    sessionAudit={overview.session_audit}
-                  />
-                  <PrivacyClassifierCompareLab
-                    classifierStatus={overview.classifier_status}
-                    compareError={
-                      compareClassifiers.isError
-                        ? errorMessage(compareClassifiers.error)
-                        : null
-                    }
-                    compareResult={compareClassifiers.data ?? null}
-                    isComparing={compareClassifiers.isPending}
-                    isUpdatingPolicy={updatePolicy.isPending}
-                    onRunCompare={handleRunCompare}
-                    onSelectEngine={handleSelectClassifierEngine}
-                    onUpdateHybridEscalation={handleUpdateHybridEscalation}
-                    policy={overview.policy}
-                  />
-                </div>
-              )}
-            </div>
-          </div>
-        </>
+        </div>
       )}
     </div>
   );

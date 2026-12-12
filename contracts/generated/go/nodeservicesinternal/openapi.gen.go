@@ -1001,9 +1001,6 @@ func (e InternalErrorCode) Valid() bool {
 // Defines values for LocalAiControlRequestAction.
 const (
 	AirlockStatus        LocalAiControlRequestAction = "airlock_status"
-	EscalationPrepare    LocalAiControlRequestAction = "escalation_prepare"
-	EscalationRehydrate  LocalAiControlRequestAction = "escalation_rehydrate"
-	EscalationResolve    LocalAiControlRequestAction = "escalation_resolve"
 	LocalGatewayModels   LocalAiControlRequestAction = "local_gateway_models"
 	LocalGatewayRestore  LocalAiControlRequestAction = "local_gateway_restore"
 	LocalGatewayStatus   LocalAiControlRequestAction = "local_gateway_status"
@@ -1024,12 +1021,6 @@ const (
 func (e LocalAiControlRequestAction) Valid() bool {
 	switch e {
 	case AirlockStatus:
-		return true
-	case EscalationPrepare:
-		return true
-	case EscalationRehydrate:
-		return true
-	case EscalationResolve:
 		return true
 	case LocalGatewayModels:
 		return true
@@ -2612,54 +2603,6 @@ func (e SystemTelemetryThermalState) Valid() bool {
 	case SystemTelemetryThermalStateNominal:
 		return true
 	case SystemTelemetryThermalStateSerious:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for TaskRoutingPolicyTier.
-const (
-	TaskRoutingPolicyTierCloudDirect        TaskRoutingPolicyTier = "cloud_direct"
-	TaskRoutingPolicyTierCloudWithAirlock   TaskRoutingPolicyTier = "cloud_with_airlock"
-	TaskRoutingPolicyTierLocalFirstEscalate TaskRoutingPolicyTier = "local_first_escalate"
-	TaskRoutingPolicyTierLocalOnly          TaskRoutingPolicyTier = "local_only"
-)
-
-// Valid indicates whether the value is a known member of the TaskRoutingPolicyTier enum.
-func (e TaskRoutingPolicyTier) Valid() bool {
-	switch e {
-	case TaskRoutingPolicyTierCloudDirect:
-		return true
-	case TaskRoutingPolicyTierCloudWithAirlock:
-		return true
-	case TaskRoutingPolicyTierLocalFirstEscalate:
-		return true
-	case TaskRoutingPolicyTierLocalOnly:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for TaskRoutingPolicyPatchTier.
-const (
-	TaskRoutingPolicyPatchTierCloudDirect        TaskRoutingPolicyPatchTier = "cloud_direct"
-	TaskRoutingPolicyPatchTierCloudWithAirlock   TaskRoutingPolicyPatchTier = "cloud_with_airlock"
-	TaskRoutingPolicyPatchTierLocalFirstEscalate TaskRoutingPolicyPatchTier = "local_first_escalate"
-	TaskRoutingPolicyPatchTierLocalOnly          TaskRoutingPolicyPatchTier = "local_only"
-)
-
-// Valid indicates whether the value is a known member of the TaskRoutingPolicyPatchTier enum.
-func (e TaskRoutingPolicyPatchTier) Valid() bool {
-	switch e {
-	case TaskRoutingPolicyPatchTierCloudDirect:
-		return true
-	case TaskRoutingPolicyPatchTierCloudWithAirlock:
-		return true
-	case TaskRoutingPolicyPatchTierLocalFirstEscalate:
-		return true
-	case TaskRoutingPolicyPatchTierLocalOnly:
 		return true
 	default:
 		return false
@@ -5033,35 +4976,6 @@ type SystemTelemetryThermal struct {
 // SystemTelemetryThermalState defines model for SystemTelemetryThermalState.
 type SystemTelemetryThermalState string
 
-// TaskRoutingPolicy defines model for TaskRoutingPolicy.
-type TaskRoutingPolicy struct {
-	LatencyBudgetMs              int                    `json:"latencyBudgetMs"`
-	MaxConsecutiveToolErrors     int                    `json:"maxConsecutiveToolErrors"`
-	MaxSchemaRetries             int                    `json:"maxSchemaRetries"`
-	MinConfidence                float32                `json:"minConfidence"`
-	RequirePrivacyAirlockOnCloud bool                   `json:"requirePrivacyAirlockOnCloud"`
-	TaskKind                     string                 `json:"taskKind"`
-	Tier                         TaskRoutingPolicyTier  `json:"tier"`
-	AdditionalProperties         map[string]interface{} `json:"-"`
-}
-
-// TaskRoutingPolicyTier defines model for TaskRoutingPolicy.Tier.
-type TaskRoutingPolicyTier string
-
-// TaskRoutingPolicyPatch defines model for TaskRoutingPolicyPatch.
-type TaskRoutingPolicyPatch struct {
-	LatencyBudgetMs              *int                        `json:"latencyBudgetMs,omitempty"`
-	MaxConsecutiveToolErrors     *int                        `json:"maxConsecutiveToolErrors,omitempty"`
-	MaxSchemaRetries             *int                        `json:"maxSchemaRetries,omitempty"`
-	MinConfidence                *float32                    `json:"minConfidence,omitempty"`
-	RequirePrivacyAirlockOnCloud *bool                       `json:"requirePrivacyAirlockOnCloud,omitempty"`
-	Tier                         *TaskRoutingPolicyPatchTier `json:"tier,omitempty"`
-	AdditionalProperties         map[string]interface{}      `json:"-"`
-}
-
-// TaskRoutingPolicyPatchTier defines model for TaskRoutingPolicyPatch.Tier.
-type TaskRoutingPolicyPatchTier string
-
 // TeamHubId Opaque, case-sensitive TeamHub identifier.
 type TeamHubId = string
 
@@ -5318,16 +5232,6 @@ type GetInternalHybridRouterOverviewParams struct {
 	ReferenceModelId *string `form:"reference_model_id,omitempty" json:"reference_model_id,omitempty"`
 }
 
-// InternalGetLocalArenaScoreboardParams defines parameters for InternalGetLocalArenaScoreboard.
-type InternalGetLocalArenaScoreboardParams struct {
-	Category *string `form:"category,omitempty" json:"category,omitempty"`
-}
-
-// InternalListLocalArenaSelfRefineProposalsParams defines parameters for InternalListLocalArenaSelfRefineProposals.
-type InternalListLocalArenaSelfRefineProposalsParams struct {
-	Status *string `form:"status,omitempty" json:"status,omitempty"`
-}
-
 // ListMemoryEntriesParams defines parameters for ListMemoryEntries.
 type ListMemoryEntriesParams struct {
 	TenantId     AgentId `form:"tenant_id" json:"tenant_id"`
@@ -5378,47 +5282,17 @@ type DisconnectDocumentConnectionsJSONRequestBody = DisconnectDocumentConnection
 // RetryMemoryFailuresJSONRequestBody defines body for RetryMemoryFailures for application/json ContentType.
 type RetryMemoryFailuresJSONRequestBody = MemoryFailureRetryRequest
 
-// UpdateInternalHybridRouterTaskPolicyJSONRequestBody defines body for UpdateInternalHybridRouterTaskPolicy for application/json ContentType.
-type UpdateInternalHybridRouterTaskPolicyJSONRequestBody = TaskRoutingPolicyPatch
-
 // SetInternalHybridRouterReferenceModelJSONRequestBody defines body for SetInternalHybridRouterReferenceModel for application/json ContentType.
 type SetInternalHybridRouterReferenceModelJSONRequestBody = SavingsReferenceModelRequest
-
-// InternalStartLocalArenaBattleJSONRequestBody defines body for InternalStartLocalArenaBattle for application/json ContentType.
-type InternalStartLocalArenaBattleJSONRequestBody = JsonObjectPayload
-
-// InternalVoteLocalArenaBattleJSONRequestBody defines body for InternalVoteLocalArenaBattle for application/json ContentType.
-type InternalVoteLocalArenaBattleJSONRequestBody = JsonObjectPayload
 
 // InternalRunLocalArenaDebateJSONRequestBody defines body for InternalRunLocalArenaDebate for application/json ContentType.
 type InternalRunLocalArenaDebateJSONRequestBody = JsonObjectPayload
 
-// InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody defines body for InternalAcceptLocalArenaSelfRefineProposal for application/json ContentType.
-type InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
-
-// InternalDismissLocalArenaSelfRefineProposalJSONRequestBody defines body for InternalDismissLocalArenaSelfRefineProposal for application/json ContentType.
-type InternalDismissLocalArenaSelfRefineProposalJSONRequestBody = JsonObjectPayload
-
-// InternalRunLocalArenaSelfRefineJSONRequestBody defines body for InternalRunLocalArenaSelfRefine for application/json ContentType.
-type InternalRunLocalArenaSelfRefineJSONRequestBody = JsonObjectPayload
+// InternalStreamLocalArenaDebateJSONRequestBody defines body for InternalStreamLocalArenaDebate for application/json ContentType.
+type InternalStreamLocalArenaDebateJSONRequestBody = JsonObjectPayload
 
 // RevokeLocalMcpRelayJSONRequestBody defines body for RevokeLocalMcpRelay for application/json ContentType.
 type RevokeLocalMcpRelayJSONRequestBody = InternalRevokeLocalMcpRelayRequest
-
-// InternalRollbackLoraForgeAdapterJSONRequestBody defines body for InternalRollbackLoraForgeAdapter for application/json ContentType.
-type InternalRollbackLoraForgeAdapterJSONRequestBody = JsonObjectPayload
-
-// InternalBuildLoraForgeDatasetJSONRequestBody defines body for InternalBuildLoraForgeDataset for application/json ContentType.
-type InternalBuildLoraForgeDatasetJSONRequestBody = JsonObjectPayload
-
-// InternalStartLoraForgeJobJSONRequestBody defines body for InternalStartLoraForgeJob for application/json ContentType.
-type InternalStartLoraForgeJobJSONRequestBody = JsonObjectPayload
-
-// InternalRunLoraForgeSandboxJSONRequestBody defines body for InternalRunLoraForgeSandbox for application/json ContentType.
-type InternalRunLoraForgeSandboxJSONRequestBody = JsonObjectPayload
-
-// InternalRateLoraForgeSandboxJSONRequestBody defines body for InternalRateLoraForgeSandbox for application/json ContentType.
-type InternalRateLoraForgeSandboxJSONRequestBody = JsonObjectPayload
 
 // GetPersonalKnowledgeGraphVisualizationJSONRequestBody defines body for GetPersonalKnowledgeGraphVisualization for application/json ContentType.
 type GetPersonalKnowledgeGraphVisualizationJSONRequestBody = PersonalKnowledgeGraphVisualizationRequest
@@ -5715,293 +5589,6 @@ func (a SavingsCockpitSnapshot) MarshalJSON() ([]byte, error) {
 	object["updated_at"], err = json.Marshal(a.UpdatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling 'updated_at': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for TaskRoutingPolicy. Returns the specified
-// element and whether it was found
-func (a TaskRoutingPolicy) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for TaskRoutingPolicy
-func (a *TaskRoutingPolicy) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
-func (a *TaskRoutingPolicy) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["latencyBudgetMs"]; found {
-		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
-		if err != nil {
-			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
-		}
-		delete(object, "latencyBudgetMs")
-	}
-
-	if raw, found := object["maxConsecutiveToolErrors"]; found {
-		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
-		}
-		delete(object, "maxConsecutiveToolErrors")
-	}
-
-	if raw, found := object["maxSchemaRetries"]; found {
-		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
-		}
-		delete(object, "maxSchemaRetries")
-	}
-
-	if raw, found := object["minConfidence"]; found {
-		err = json.Unmarshal(raw, &a.MinConfidence)
-		if err != nil {
-			return fmt.Errorf("error reading 'minConfidence': %w", err)
-		}
-		delete(object, "minConfidence")
-	}
-
-	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
-		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-		delete(object, "requirePrivacyAirlockOnCloud")
-	}
-
-	if raw, found := object["taskKind"]; found {
-		err = json.Unmarshal(raw, &a.TaskKind)
-		if err != nil {
-			return fmt.Errorf("error reading 'taskKind': %w", err)
-		}
-		delete(object, "taskKind")
-	}
-
-	if raw, found := object["tier"]; found {
-		err = json.Unmarshal(raw, &a.Tier)
-		if err != nil {
-			return fmt.Errorf("error reading 'tier': %w", err)
-		}
-		delete(object, "tier")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for TaskRoutingPolicy to handle AdditionalProperties
-func (a TaskRoutingPolicy) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
-	}
-
-	object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
-	}
-
-	object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
-	}
-
-	object["minConfidence"], err = json.Marshal(a.MinConfidence)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
-	}
-
-	object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
-	}
-
-	object["taskKind"], err = json.Marshal(a.TaskKind)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'taskKind': %w", err)
-	}
-
-	object["tier"], err = json.Marshal(a.Tier)
-	if err != nil {
-		return nil, fmt.Errorf("error marshaling 'tier': %w", err)
-	}
-
-	for fieldName, field := range a.AdditionalProperties {
-		object[fieldName], err = json.Marshal(field)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling '%s': %w", fieldName, err)
-		}
-	}
-	return json.Marshal(object)
-}
-
-// Getter for additional properties for TaskRoutingPolicyPatch. Returns the specified
-// element and whether it was found
-func (a TaskRoutingPolicyPatch) Get(fieldName string) (value interface{}, found bool) {
-	if a.AdditionalProperties != nil {
-		value, found = a.AdditionalProperties[fieldName]
-	}
-	return
-}
-
-// Setter for additional properties for TaskRoutingPolicyPatch
-func (a *TaskRoutingPolicyPatch) Set(fieldName string, value interface{}) {
-	if a.AdditionalProperties == nil {
-		a.AdditionalProperties = make(map[string]interface{})
-	}
-	a.AdditionalProperties[fieldName] = value
-}
-
-// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
-func (a *TaskRoutingPolicyPatch) UnmarshalJSON(b []byte) error {
-	object := make(map[string]json.RawMessage)
-	err := json.Unmarshal(b, &object)
-	if err != nil {
-		return err
-	}
-
-	if raw, found := object["latencyBudgetMs"]; found {
-		err = json.Unmarshal(raw, &a.LatencyBudgetMs)
-		if err != nil {
-			return fmt.Errorf("error reading 'latencyBudgetMs': %w", err)
-		}
-		delete(object, "latencyBudgetMs")
-	}
-
-	if raw, found := object["maxConsecutiveToolErrors"]; found {
-		err = json.Unmarshal(raw, &a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxConsecutiveToolErrors': %w", err)
-		}
-		delete(object, "maxConsecutiveToolErrors")
-	}
-
-	if raw, found := object["maxSchemaRetries"]; found {
-		err = json.Unmarshal(raw, &a.MaxSchemaRetries)
-		if err != nil {
-			return fmt.Errorf("error reading 'maxSchemaRetries': %w", err)
-		}
-		delete(object, "maxSchemaRetries")
-	}
-
-	if raw, found := object["minConfidence"]; found {
-		err = json.Unmarshal(raw, &a.MinConfidence)
-		if err != nil {
-			return fmt.Errorf("error reading 'minConfidence': %w", err)
-		}
-		delete(object, "minConfidence")
-	}
-
-	if raw, found := object["requirePrivacyAirlockOnCloud"]; found {
-		err = json.Unmarshal(raw, &a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return fmt.Errorf("error reading 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-		delete(object, "requirePrivacyAirlockOnCloud")
-	}
-
-	if raw, found := object["tier"]; found {
-		err = json.Unmarshal(raw, &a.Tier)
-		if err != nil {
-			return fmt.Errorf("error reading 'tier': %w", err)
-		}
-		delete(object, "tier")
-	}
-
-	if len(object) != 0 {
-		a.AdditionalProperties = make(map[string]interface{})
-		for fieldName, fieldBuf := range object {
-			var fieldVal interface{}
-			err := json.Unmarshal(fieldBuf, &fieldVal)
-			if err != nil {
-				return fmt.Errorf("error unmarshaling field %s: %w", fieldName, err)
-			}
-			a.AdditionalProperties[fieldName] = fieldVal
-		}
-	}
-	return nil
-}
-
-// Override default JSON handling for TaskRoutingPolicyPatch to handle AdditionalProperties
-func (a TaskRoutingPolicyPatch) MarshalJSON() ([]byte, error) {
-	var err error
-	object := make(map[string]json.RawMessage)
-
-	if a.LatencyBudgetMs != nil {
-		object["latencyBudgetMs"], err = json.Marshal(a.LatencyBudgetMs)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'latencyBudgetMs': %w", err)
-		}
-	}
-
-	if a.MaxConsecutiveToolErrors != nil {
-		object["maxConsecutiveToolErrors"], err = json.Marshal(a.MaxConsecutiveToolErrors)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'maxConsecutiveToolErrors': %w", err)
-		}
-	}
-
-	if a.MaxSchemaRetries != nil {
-		object["maxSchemaRetries"], err = json.Marshal(a.MaxSchemaRetries)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'maxSchemaRetries': %w", err)
-		}
-	}
-
-	if a.MinConfidence != nil {
-		object["minConfidence"], err = json.Marshal(a.MinConfidence)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'minConfidence': %w", err)
-		}
-	}
-
-	if a.RequirePrivacyAirlockOnCloud != nil {
-		object["requirePrivacyAirlockOnCloud"], err = json.Marshal(a.RequirePrivacyAirlockOnCloud)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'requirePrivacyAirlockOnCloud': %w", err)
-		}
-	}
-
-	if a.Tier != nil {
-		object["tier"], err = json.Marshal(a.Tier)
-		if err != nil {
-			return nil, fmt.Errorf("error marshaling 'tier': %w", err)
-		}
 	}
 
 	for fieldName, field := range a.AdditionalProperties {
@@ -6921,90 +6508,25 @@ type ClientInterface interface {
 	// GetInternalHybridRouterOverview request
 	GetInternalHybridRouterOverview(ctx context.Context, params *GetInternalHybridRouterOverviewParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// UpdateInternalHybridRouterTaskPolicyWithBody request with any body
-	UpdateInternalHybridRouterTaskPolicyWithBody(ctx context.Context, taskKind string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	UpdateInternalHybridRouterTaskPolicy(ctx context.Context, taskKind string, body UpdateInternalHybridRouterTaskPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
 	// SetInternalHybridRouterReferenceModelWithBody request with any body
 	SetInternalHybridRouterReferenceModelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	SetInternalHybridRouterReferenceModel(ctx context.Context, body SetInternalHybridRouterReferenceModelJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalStartLocalArenaBattleWithBody request with any body
-	InternalStartLocalArenaBattleWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalStartLocalArenaBattle(ctx context.Context, body InternalStartLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalVoteLocalArenaBattleWithBody request with any body
-	InternalVoteLocalArenaBattleWithBody(ctx context.Context, battleId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalVoteLocalArenaBattle(ctx context.Context, battleId string, body InternalVoteLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// InternalRunLocalArenaDebateWithBody request with any body
 	InternalRunLocalArenaDebateWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	InternalRunLocalArenaDebate(ctx context.Context, body InternalRunLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// InternalGetLocalArenaScoreboard request
-	InternalGetLocalArenaScoreboard(ctx context.Context, params *InternalGetLocalArenaScoreboardParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+	// InternalStreamLocalArenaDebateWithBody request with any body
+	InternalStreamLocalArenaDebateWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
-	// InternalListLocalArenaSelfRefineProposals request
-	InternalListLocalArenaSelfRefineProposals(ctx context.Context, params *InternalListLocalArenaSelfRefineProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalAcceptLocalArenaSelfRefineProposalWithBody request with any body
-	InternalAcceptLocalArenaSelfRefineProposalWithBody(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalAcceptLocalArenaSelfRefineProposal(ctx context.Context, proposalId string, body InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalDismissLocalArenaSelfRefineProposalWithBody request with any body
-	InternalDismissLocalArenaSelfRefineProposalWithBody(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalDismissLocalArenaSelfRefineProposal(ctx context.Context, proposalId string, body InternalDismissLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalRunLocalArenaSelfRefineWithBody request with any body
-	InternalRunLocalArenaSelfRefineWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalRunLocalArenaSelfRefine(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+	InternalStreamLocalArenaDebate(ctx context.Context, body InternalStreamLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// RevokeLocalMcpRelayWithBody request with any body
 	RevokeLocalMcpRelayWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	RevokeLocalMcpRelay(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalRollbackLoraForgeAdapterWithBody request with any body
-	InternalRollbackLoraForgeAdapterWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalRollbackLoraForgeAdapter(ctx context.Context, body InternalRollbackLoraForgeAdapterJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalActivateLoraForgeAdapter request
-	InternalActivateLoraForgeAdapter(ctx context.Context, adapterId string, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalBuildLoraForgeDatasetWithBody request with any body
-	InternalBuildLoraForgeDatasetWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalBuildLoraForgeDataset(ctx context.Context, body InternalBuildLoraForgeDatasetJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalStartLoraForgeJobWithBody request with any body
-	InternalStartLoraForgeJobWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalStartLoraForgeJob(ctx context.Context, body InternalStartLoraForgeJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalCancelLoraForgeJob request
-	InternalCancelLoraForgeJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalGetLoraForgeOverview request
-	InternalGetLoraForgeOverview(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalRunLoraForgeSandboxWithBody request with any body
-	InternalRunLoraForgeSandboxWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalRunLoraForgeSandbox(ctx context.Context, body InternalRunLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	// InternalRateLoraForgeSandboxWithBody request with any body
-	InternalRateLoraForgeSandboxWithBody(ctx context.Context, runId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
-
-	InternalRateLoraForgeSandbox(ctx context.Context, runId string, body InternalRateLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ListMemoryEntries request
 	ListMemoryEntries(ctx context.Context, params *ListMemoryEntriesParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -7406,30 +6928,6 @@ func (c *Client) GetInternalHybridRouterOverview(ctx context.Context, params *Ge
 	return c.Client.Do(req)
 }
 
-func (c *Client) UpdateInternalHybridRouterTaskPolicyWithBody(ctx context.Context, taskKind string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewUpdateInternalHybridRouterTaskPolicyRequestWithBody(c.Server, taskKind, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) UpdateInternalHybridRouterTaskPolicy(ctx context.Context, taskKind string, body UpdateInternalHybridRouterTaskPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewUpdateInternalHybridRouterTaskPolicyRequest(c.Server, taskKind, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
 func (c *Client) SetInternalHybridRouterReferenceModelWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSetInternalHybridRouterReferenceModelRequestWithBody(c.Server, contentType, body)
 	if err != nil {
@@ -7444,54 +6942,6 @@ func (c *Client) SetInternalHybridRouterReferenceModelWithBody(ctx context.Conte
 
 func (c *Client) SetInternalHybridRouterReferenceModel(ctx context.Context, body SetInternalHybridRouterReferenceModelJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSetInternalHybridRouterReferenceModelRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalStartLocalArenaBattleWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalStartLocalArenaBattleRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalStartLocalArenaBattle(ctx context.Context, body InternalStartLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalStartLocalArenaBattleRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalVoteLocalArenaBattleWithBody(ctx context.Context, battleId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalVoteLocalArenaBattleRequestWithBody(c.Server, battleId, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalVoteLocalArenaBattle(ctx context.Context, battleId string, body InternalVoteLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalVoteLocalArenaBattleRequest(c.Server, battleId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -7526,8 +6976,8 @@ func (c *Client) InternalRunLocalArenaDebate(ctx context.Context, body InternalR
 	return c.Client.Do(req)
 }
 
-func (c *Client) InternalGetLocalArenaScoreboard(ctx context.Context, params *InternalGetLocalArenaScoreboardParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalGetLocalArenaScoreboardRequest(c.Server, params)
+func (c *Client) InternalStreamLocalArenaDebateWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInternalStreamLocalArenaDebateRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
 	}
@@ -7538,80 +6988,8 @@ func (c *Client) InternalGetLocalArenaScoreboard(ctx context.Context, params *In
 	return c.Client.Do(req)
 }
 
-func (c *Client) InternalListLocalArenaSelfRefineProposals(ctx context.Context, params *InternalListLocalArenaSelfRefineProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalListLocalArenaSelfRefineProposalsRequest(c.Server, params)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalAcceptLocalArenaSelfRefineProposalWithBody(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalAcceptLocalArenaSelfRefineProposalRequestWithBody(c.Server, proposalId, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalAcceptLocalArenaSelfRefineProposal(ctx context.Context, proposalId string, body InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalAcceptLocalArenaSelfRefineProposalRequest(c.Server, proposalId, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalDismissLocalArenaSelfRefineProposalWithBody(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalDismissLocalArenaSelfRefineProposalRequestWithBody(c.Server, proposalId, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalDismissLocalArenaSelfRefineProposal(ctx context.Context, proposalId string, body InternalDismissLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalDismissLocalArenaSelfRefineProposalRequest(c.Server, proposalId, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRunLocalArenaSelfRefineWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRunLocalArenaSelfRefineRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRunLocalArenaSelfRefine(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRunLocalArenaSelfRefineRequest(c.Server, body)
+func (c *Client) InternalStreamLocalArenaDebate(ctx context.Context, body InternalStreamLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewInternalStreamLocalArenaDebateRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -7636,162 +7014,6 @@ func (c *Client) RevokeLocalMcpRelayWithBody(ctx context.Context, contentType st
 
 func (c *Client) RevokeLocalMcpRelay(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewRevokeLocalMcpRelayRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRollbackLoraForgeAdapterWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRollbackLoraForgeAdapterRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRollbackLoraForgeAdapter(ctx context.Context, body InternalRollbackLoraForgeAdapterJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRollbackLoraForgeAdapterRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalActivateLoraForgeAdapter(ctx context.Context, adapterId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalActivateLoraForgeAdapterRequest(c.Server, adapterId)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalBuildLoraForgeDatasetWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalBuildLoraForgeDatasetRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalBuildLoraForgeDataset(ctx context.Context, body InternalBuildLoraForgeDatasetJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalBuildLoraForgeDatasetRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalStartLoraForgeJobWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalStartLoraForgeJobRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalStartLoraForgeJob(ctx context.Context, body InternalStartLoraForgeJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalStartLoraForgeJobRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalCancelLoraForgeJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalCancelLoraForgeJobRequest(c.Server, jobId)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalGetLoraForgeOverview(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalGetLoraForgeOverviewRequest(c.Server)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRunLoraForgeSandboxWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRunLoraForgeSandboxRequestWithBody(c.Server, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRunLoraForgeSandbox(ctx context.Context, body InternalRunLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRunLoraForgeSandboxRequest(c.Server, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRateLoraForgeSandboxWithBody(ctx context.Context, runId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRateLoraForgeSandboxRequestWithBody(c.Server, runId, contentType, body)
-	if err != nil {
-		return nil, err
-	}
-	req = req.WithContext(ctx)
-	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
-		return nil, err
-	}
-	return c.Client.Do(req)
-}
-
-func (c *Client) InternalRateLoraForgeSandbox(ctx context.Context, runId string, body InternalRateLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
-	req, err := NewInternalRateLoraForgeSandboxRequest(c.Server, runId, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9240,53 +8462,6 @@ func NewGetInternalHybridRouterOverviewRequest(server string, params *GetInterna
 	return req, nil
 }
 
-// NewUpdateInternalHybridRouterTaskPolicyRequest calls the generic UpdateInternalHybridRouterTaskPolicy builder with application/json body
-func NewUpdateInternalHybridRouterTaskPolicyRequest(server string, taskKind string, body UpdateInternalHybridRouterTaskPolicyJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewUpdateInternalHybridRouterTaskPolicyRequestWithBody(server, taskKind, "application/json", bodyReader)
-}
-
-// NewUpdateInternalHybridRouterTaskPolicyRequestWithBody generates requests for UpdateInternalHybridRouterTaskPolicy with any type of body
-func NewUpdateInternalHybridRouterTaskPolicyRequestWithBody(server string, taskKind string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "taskKind", taskKind, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/hybrid-router/routing/%s", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPatch, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
 // NewSetInternalHybridRouterReferenceModelRequest calls the generic SetInternalHybridRouterReferenceModel builder with application/json body
 func NewSetInternalHybridRouterReferenceModelRequest(server string, body SetInternalHybridRouterReferenceModelJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -9318,93 +8493,6 @@ func NewSetInternalHybridRouterReferenceModelRequestWithBody(server string, cont
 	}
 
 	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalStartLocalArenaBattleRequest calls the generic InternalStartLocalArenaBattle builder with application/json body
-func NewInternalStartLocalArenaBattleRequest(server string, body InternalStartLocalArenaBattleJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalStartLocalArenaBattleRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalStartLocalArenaBattleRequestWithBody generates requests for InternalStartLocalArenaBattle with any type of body
-func NewInternalStartLocalArenaBattleRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/battles")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalVoteLocalArenaBattleRequest calls the generic InternalVoteLocalArenaBattle builder with application/json body
-func NewInternalVoteLocalArenaBattleRequest(server string, battleId string, body InternalVoteLocalArenaBattleJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalVoteLocalArenaBattleRequestWithBody(server, battleId, "application/json", bodyReader)
-}
-
-// NewInternalVoteLocalArenaBattleRequestWithBody generates requests for InternalVoteLocalArenaBattle with any type of body
-func NewInternalVoteLocalArenaBattleRequestWithBody(server string, battleId string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "battleId", battleId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/battles/%s/vote", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
 	if err != nil {
 		return nil, err
 	}
@@ -9454,221 +8542,19 @@ func NewInternalRunLocalArenaDebateRequestWithBody(server string, contentType st
 	return req, nil
 }
 
-// NewInternalGetLocalArenaScoreboardRequest generates requests for InternalGetLocalArenaScoreboard
-func NewInternalGetLocalArenaScoreboardRequest(server string, params *InternalGetLocalArenaScoreboardParams) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/scoreboard")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	if params != nil {
-		// queryValues collects non-styled parameters (passthrough, JSON)
-		// that are safe to round-trip through url.Values.Encode().
-		queryValues := queryURL.Query()
-		// rawQueryFragments collects pre-encoded query fragments from
-		// styled parameters, preserving literal commas as delimiters
-		// per the OpenAPI spec (e.g. "color=blue,black,brown").
-		var rawQueryFragments []string
-
-		if params.Category != nil {
-
-			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "category", *params.Category, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
-				return nil, err
-			} else {
-				for _, qp := range strings.Split(queryFrag, "&") {
-					rawQueryFragments = append(rawQueryFragments, qp)
-				}
-			}
-
-		}
-
-		if encoded := queryValues.Encode(); encoded != "" {
-			rawQueryFragments = append(rawQueryFragments, encoded)
-		}
-		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
-	}
-
-	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
-// NewInternalListLocalArenaSelfRefineProposalsRequest generates requests for InternalListLocalArenaSelfRefineProposals
-func NewInternalListLocalArenaSelfRefineProposalsRequest(server string, params *InternalListLocalArenaSelfRefineProposalsParams) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/self-refine/proposals")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	if params != nil {
-		// queryValues collects non-styled parameters (passthrough, JSON)
-		// that are safe to round-trip through url.Values.Encode().
-		queryValues := queryURL.Query()
-		// rawQueryFragments collects pre-encoded query fragments from
-		// styled parameters, preserving literal commas as delimiters
-		// per the OpenAPI spec (e.g. "color=blue,black,brown").
-		var rawQueryFragments []string
-
-		if params.Status != nil {
-
-			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "status", *params.Status, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
-				return nil, err
-			} else {
-				for _, qp := range strings.Split(queryFrag, "&") {
-					rawQueryFragments = append(rawQueryFragments, qp)
-				}
-			}
-
-		}
-
-		if encoded := queryValues.Encode(); encoded != "" {
-			rawQueryFragments = append(rawQueryFragments, encoded)
-		}
-		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
-	}
-
-	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
-// NewInternalAcceptLocalArenaSelfRefineProposalRequest calls the generic InternalAcceptLocalArenaSelfRefineProposal builder with application/json body
-func NewInternalAcceptLocalArenaSelfRefineProposalRequest(server string, proposalId string, body InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody) (*http.Request, error) {
+// NewInternalStreamLocalArenaDebateRequest calls the generic InternalStreamLocalArenaDebate builder with application/json body
+func NewInternalStreamLocalArenaDebateRequest(server string, body InternalStreamLocalArenaDebateJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
 	bodyReader = bytes.NewReader(buf)
-	return NewInternalAcceptLocalArenaSelfRefineProposalRequestWithBody(server, proposalId, "application/json", bodyReader)
+	return NewInternalStreamLocalArenaDebateRequestWithBody(server, "application/json", bodyReader)
 }
 
-// NewInternalAcceptLocalArenaSelfRefineProposalRequestWithBody generates requests for InternalAcceptLocalArenaSelfRefineProposal with any type of body
-func NewInternalAcceptLocalArenaSelfRefineProposalRequestWithBody(server string, proposalId string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "proposalId", proposalId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/self-refine/proposals/%s/accept", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalDismissLocalArenaSelfRefineProposalRequest calls the generic InternalDismissLocalArenaSelfRefineProposal builder with application/json body
-func NewInternalDismissLocalArenaSelfRefineProposalRequest(server string, proposalId string, body InternalDismissLocalArenaSelfRefineProposalJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalDismissLocalArenaSelfRefineProposalRequestWithBody(server, proposalId, "application/json", bodyReader)
-}
-
-// NewInternalDismissLocalArenaSelfRefineProposalRequestWithBody generates requests for InternalDismissLocalArenaSelfRefineProposal with any type of body
-func NewInternalDismissLocalArenaSelfRefineProposalRequestWithBody(server string, proposalId string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "proposalId", proposalId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/self-refine/proposals/%s/dismiss", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalRunLocalArenaSelfRefineRequest calls the generic InternalRunLocalArenaSelfRefine builder with application/json body
-func NewInternalRunLocalArenaSelfRefineRequest(server string, body InternalRunLocalArenaSelfRefineJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalRunLocalArenaSelfRefineRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalRunLocalArenaSelfRefineRequestWithBody generates requests for InternalRunLocalArenaSelfRefine with any type of body
-func NewInternalRunLocalArenaSelfRefineRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+// NewInternalStreamLocalArenaDebateRequestWithBody generates requests for InternalStreamLocalArenaDebate with any type of body
+func NewInternalStreamLocalArenaDebateRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
 	var err error
 
 	serverURL, err := url.Parse(server)
@@ -9676,7 +8562,7 @@ func NewInternalRunLocalArenaSelfRefineRequestWithBody(server string, contentTyp
 		return nil, err
 	}
 
-	operationPath := fmt.Sprintf("/internal/v1/local-arena/self-refine/run")
+	operationPath := fmt.Sprintf("/internal/v1/local-arena/debates/stream")
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -9717,308 +8603,6 @@ func NewRevokeLocalMcpRelayRequestWithBody(server string, contentType string, bo
 	}
 
 	operationPath := fmt.Sprintf("/internal/v1/local-mcp-relay/revoke")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalRollbackLoraForgeAdapterRequest calls the generic InternalRollbackLoraForgeAdapter builder with application/json body
-func NewInternalRollbackLoraForgeAdapterRequest(server string, body InternalRollbackLoraForgeAdapterJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalRollbackLoraForgeAdapterRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalRollbackLoraForgeAdapterRequestWithBody generates requests for InternalRollbackLoraForgeAdapter with any type of body
-func NewInternalRollbackLoraForgeAdapterRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/adapters/rollback")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalActivateLoraForgeAdapterRequest generates requests for InternalActivateLoraForgeAdapter
-func NewInternalActivateLoraForgeAdapterRequest(server string, adapterId string) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "adapterId", adapterId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/adapters/%s/activate", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
-// NewInternalBuildLoraForgeDatasetRequest calls the generic InternalBuildLoraForgeDataset builder with application/json body
-func NewInternalBuildLoraForgeDatasetRequest(server string, body InternalBuildLoraForgeDatasetJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalBuildLoraForgeDatasetRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalBuildLoraForgeDatasetRequestWithBody generates requests for InternalBuildLoraForgeDataset with any type of body
-func NewInternalBuildLoraForgeDatasetRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/datasets/build")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalStartLoraForgeJobRequest calls the generic InternalStartLoraForgeJob builder with application/json body
-func NewInternalStartLoraForgeJobRequest(server string, body InternalStartLoraForgeJobJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalStartLoraForgeJobRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalStartLoraForgeJobRequestWithBody generates requests for InternalStartLoraForgeJob with any type of body
-func NewInternalStartLoraForgeJobRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/jobs")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalCancelLoraForgeJobRequest generates requests for InternalCancelLoraForgeJob
-func NewInternalCancelLoraForgeJobRequest(server string, jobId string) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "jobId", jobId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/jobs/%s/cancel", pathParam0)
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
-// NewInternalGetLoraForgeOverviewRequest generates requests for InternalGetLoraForgeOverview
-func NewInternalGetLoraForgeOverviewRequest(server string) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/overview")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
-	if err != nil {
-		return nil, err
-	}
-
-	return req, nil
-}
-
-// NewInternalRunLoraForgeSandboxRequest calls the generic InternalRunLoraForgeSandbox builder with application/json body
-func NewInternalRunLoraForgeSandboxRequest(server string, body InternalRunLoraForgeSandboxJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalRunLoraForgeSandboxRequestWithBody(server, "application/json", bodyReader)
-}
-
-// NewInternalRunLoraForgeSandboxRequestWithBody generates requests for InternalRunLoraForgeSandbox with any type of body
-func NewInternalRunLoraForgeSandboxRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/sandbox/run")
-	if operationPath[0] == '/' {
-		operationPath = "." + operationPath
-	}
-
-	queryURL, err := serverURL.Parse(operationPath)
-	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Add("Content-Type", contentType)
-
-	return req, nil
-}
-
-// NewInternalRateLoraForgeSandboxRequest calls the generic InternalRateLoraForgeSandbox builder with application/json body
-func NewInternalRateLoraForgeSandboxRequest(server string, runId string, body InternalRateLoraForgeSandboxJSONRequestBody) (*http.Request, error) {
-	var bodyReader io.Reader
-	buf, err := json.Marshal(body)
-	if err != nil {
-		return nil, err
-	}
-	bodyReader = bytes.NewReader(buf)
-	return NewInternalRateLoraForgeSandboxRequestWithBody(server, runId, "application/json", bodyReader)
-}
-
-// NewInternalRateLoraForgeSandboxRequestWithBody generates requests for InternalRateLoraForgeSandbox with any type of body
-func NewInternalRateLoraForgeSandboxRequestWithBody(server string, runId string, contentType string, body io.Reader) (*http.Request, error) {
-	var err error
-
-	var pathParam0 string
-
-	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "runId", runId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
-	if err != nil {
-		return nil, err
-	}
-
-	serverURL, err := url.Parse(server)
-	if err != nil {
-		return nil, err
-	}
-
-	operationPath := fmt.Sprintf("/internal/v1/lora-forge/sandbox/%s/rate", pathParam0)
 	if operationPath[0] == '/' {
 		operationPath = "." + operationPath
 	}
@@ -12910,90 +11494,25 @@ type ClientWithResponsesInterface interface {
 	// GetInternalHybridRouterOverviewWithResponse request
 	GetInternalHybridRouterOverviewWithResponse(ctx context.Context, params *GetInternalHybridRouterOverviewParams, reqEditors ...RequestEditorFn) (*GetInternalHybridRouterOverviewResponse, error)
 
-	// UpdateInternalHybridRouterTaskPolicyWithBodyWithResponse request with any body
-	UpdateInternalHybridRouterTaskPolicyWithBodyWithResponse(ctx context.Context, taskKind string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateInternalHybridRouterTaskPolicyResponse, error)
-
-	UpdateInternalHybridRouterTaskPolicyWithResponse(ctx context.Context, taskKind string, body UpdateInternalHybridRouterTaskPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdateInternalHybridRouterTaskPolicyResponse, error)
-
 	// SetInternalHybridRouterReferenceModelWithBodyWithResponse request with any body
 	SetInternalHybridRouterReferenceModelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetInternalHybridRouterReferenceModelResponse, error)
 
 	SetInternalHybridRouterReferenceModelWithResponse(ctx context.Context, body SetInternalHybridRouterReferenceModelJSONRequestBody, reqEditors ...RequestEditorFn) (*SetInternalHybridRouterReferenceModelResponse, error)
-
-	// InternalStartLocalArenaBattleWithBodyWithResponse request with any body
-	InternalStartLocalArenaBattleWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStartLocalArenaBattleResponse, error)
-
-	InternalStartLocalArenaBattleWithResponse(ctx context.Context, body InternalStartLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStartLocalArenaBattleResponse, error)
-
-	// InternalVoteLocalArenaBattleWithBodyWithResponse request with any body
-	InternalVoteLocalArenaBattleWithBodyWithResponse(ctx context.Context, battleId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalVoteLocalArenaBattleResponse, error)
-
-	InternalVoteLocalArenaBattleWithResponse(ctx context.Context, battleId string, body InternalVoteLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalVoteLocalArenaBattleResponse, error)
 
 	// InternalRunLocalArenaDebateWithBodyWithResponse request with any body
 	InternalRunLocalArenaDebateWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaDebateResponse, error)
 
 	InternalRunLocalArenaDebateWithResponse(ctx context.Context, body InternalRunLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaDebateResponse, error)
 
-	// InternalGetLocalArenaScoreboardWithResponse request
-	InternalGetLocalArenaScoreboardWithResponse(ctx context.Context, params *InternalGetLocalArenaScoreboardParams, reqEditors ...RequestEditorFn) (*InternalGetLocalArenaScoreboardResponse, error)
+	// InternalStreamLocalArenaDebateWithBodyWithResponse request with any body
+	InternalStreamLocalArenaDebateWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStreamLocalArenaDebateResponse, error)
 
-	// InternalListLocalArenaSelfRefineProposalsWithResponse request
-	InternalListLocalArenaSelfRefineProposalsWithResponse(ctx context.Context, params *InternalListLocalArenaSelfRefineProposalsParams, reqEditors ...RequestEditorFn) (*InternalListLocalArenaSelfRefineProposalsResponse, error)
-
-	// InternalAcceptLocalArenaSelfRefineProposalWithBodyWithResponse request with any body
-	InternalAcceptLocalArenaSelfRefineProposalWithBodyWithResponse(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalAcceptLocalArenaSelfRefineProposalResponse, error)
-
-	InternalAcceptLocalArenaSelfRefineProposalWithResponse(ctx context.Context, proposalId string, body InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalAcceptLocalArenaSelfRefineProposalResponse, error)
-
-	// InternalDismissLocalArenaSelfRefineProposalWithBodyWithResponse request with any body
-	InternalDismissLocalArenaSelfRefineProposalWithBodyWithResponse(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalDismissLocalArenaSelfRefineProposalResponse, error)
-
-	InternalDismissLocalArenaSelfRefineProposalWithResponse(ctx context.Context, proposalId string, body InternalDismissLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalDismissLocalArenaSelfRefineProposalResponse, error)
-
-	// InternalRunLocalArenaSelfRefineWithBodyWithResponse request with any body
-	InternalRunLocalArenaSelfRefineWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaSelfRefineResponse, error)
-
-	InternalRunLocalArenaSelfRefineWithResponse(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaSelfRefineResponse, error)
+	InternalStreamLocalArenaDebateWithResponse(ctx context.Context, body InternalStreamLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStreamLocalArenaDebateResponse, error)
 
 	// RevokeLocalMcpRelayWithBodyWithResponse request with any body
 	RevokeLocalMcpRelayWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error)
 
 	RevokeLocalMcpRelayWithResponse(ctx context.Context, body RevokeLocalMcpRelayJSONRequestBody, reqEditors ...RequestEditorFn) (*RevokeLocalMcpRelayResponse, error)
-
-	// InternalRollbackLoraForgeAdapterWithBodyWithResponse request with any body
-	InternalRollbackLoraForgeAdapterWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error)
-
-	InternalRollbackLoraForgeAdapterWithResponse(ctx context.Context, body InternalRollbackLoraForgeAdapterJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error)
-
-	// InternalActivateLoraForgeAdapterWithResponse request
-	InternalActivateLoraForgeAdapterWithResponse(ctx context.Context, adapterId string, reqEditors ...RequestEditorFn) (*InternalActivateLoraForgeAdapterResponse, error)
-
-	// InternalBuildLoraForgeDatasetWithBodyWithResponse request with any body
-	InternalBuildLoraForgeDatasetWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalBuildLoraForgeDatasetResponse, error)
-
-	InternalBuildLoraForgeDatasetWithResponse(ctx context.Context, body InternalBuildLoraForgeDatasetJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalBuildLoraForgeDatasetResponse, error)
-
-	// InternalStartLoraForgeJobWithBodyWithResponse request with any body
-	InternalStartLoraForgeJobWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStartLoraForgeJobResponse, error)
-
-	InternalStartLoraForgeJobWithResponse(ctx context.Context, body InternalStartLoraForgeJobJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStartLoraForgeJobResponse, error)
-
-	// InternalCancelLoraForgeJobWithResponse request
-	InternalCancelLoraForgeJobWithResponse(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*InternalCancelLoraForgeJobResponse, error)
-
-	// InternalGetLoraForgeOverviewWithResponse request
-	InternalGetLoraForgeOverviewWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*InternalGetLoraForgeOverviewResponse, error)
-
-	// InternalRunLoraForgeSandboxWithBodyWithResponse request with any body
-	InternalRunLoraForgeSandboxWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRunLoraForgeSandboxResponse, error)
-
-	InternalRunLoraForgeSandboxWithResponse(ctx context.Context, body InternalRunLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLoraForgeSandboxResponse, error)
-
-	// InternalRateLoraForgeSandboxWithBodyWithResponse request with any body
-	InternalRateLoraForgeSandboxWithBodyWithResponse(ctx context.Context, runId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRateLoraForgeSandboxResponse, error)
-
-	InternalRateLoraForgeSandboxWithResponse(ctx context.Context, runId string, body InternalRateLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRateLoraForgeSandboxResponse, error)
 
 	// ListMemoryEntriesWithResponse request
 	ListMemoryEntriesWithResponse(ctx context.Context, params *ListMemoryEntriesParams, reqEditors ...RequestEditorFn) (*ListMemoryEntriesResponse, error)
@@ -13489,38 +12008,6 @@ func (r GetInternalHybridRouterOverviewResponse) ContentType() string {
 	return ""
 }
 
-type UpdateInternalHybridRouterTaskPolicyResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *TaskRoutingPolicy
-	JSON400      *BadRequest
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r UpdateInternalHybridRouterTaskPolicyResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r UpdateInternalHybridRouterTaskPolicyResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r UpdateInternalHybridRouterTaskPolicyResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
 type SetInternalHybridRouterReferenceModelResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -13547,70 +12034,6 @@ func (r SetInternalHybridRouterReferenceModelResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r SetInternalHybridRouterReferenceModelResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalStartLocalArenaBattleResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON201      *JsonObjectPayload
-	JSON400      *BadRequest
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalStartLocalArenaBattleResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalStartLocalArenaBattleResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalStartLocalArenaBattleResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalVoteLocalArenaBattleResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON400      *BadRequest
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalVoteLocalArenaBattleResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalVoteLocalArenaBattleResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalVoteLocalArenaBattleResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -13649,15 +12072,15 @@ func (r InternalRunLocalArenaDebateResponse) ContentType() string {
 	return ""
 }
 
-type InternalGetLocalArenaScoreboardResponse struct {
+type InternalStreamLocalArenaDebateResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
+	JSON400      *BadRequest
 	JSON401      *Unauthenticated
 }
 
 // Status returns HTTPResponse.Status
-func (r InternalGetLocalArenaScoreboardResponse) Status() string {
+func (r InternalStreamLocalArenaDebateResponse) Status() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Status
 	}
@@ -13665,7 +12088,7 @@ func (r InternalGetLocalArenaScoreboardResponse) Status() string {
 }
 
 // StatusCode returns HTTPResponse.StatusCode
-func (r InternalGetLocalArenaScoreboardResponse) StatusCode() int {
+func (r InternalStreamLocalArenaDebateResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -13673,131 +12096,7 @@ func (r InternalGetLocalArenaScoreboardResponse) StatusCode() int {
 }
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalGetLocalArenaScoreboardResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalListLocalArenaSelfRefineProposalsResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalListLocalArenaSelfRefineProposalsResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalListLocalArenaSelfRefineProposalsResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalListLocalArenaSelfRefineProposalsResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalAcceptLocalArenaSelfRefineProposalResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalAcceptLocalArenaSelfRefineProposalResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalAcceptLocalArenaSelfRefineProposalResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalAcceptLocalArenaSelfRefineProposalResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalDismissLocalArenaSelfRefineProposalResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalDismissLocalArenaSelfRefineProposalResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalDismissLocalArenaSelfRefineProposalResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalDismissLocalArenaSelfRefineProposalResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalRunLocalArenaSelfRefineResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalRunLocalArenaSelfRefineResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalRunLocalArenaSelfRefineResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalRunLocalArenaSelfRefineResponse) ContentType() string {
+func (r InternalStreamLocalArenaDebateResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -13830,254 +12129,6 @@ func (r RevokeLocalMcpRelayResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r RevokeLocalMcpRelayResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalRollbackLoraForgeAdapterResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalRollbackLoraForgeAdapterResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalRollbackLoraForgeAdapterResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalRollbackLoraForgeAdapterResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalActivateLoraForgeAdapterResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalActivateLoraForgeAdapterResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalActivateLoraForgeAdapterResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalActivateLoraForgeAdapterResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalBuildLoraForgeDatasetResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON201      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalBuildLoraForgeDatasetResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalBuildLoraForgeDatasetResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalBuildLoraForgeDatasetResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalStartLoraForgeJobResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalStartLoraForgeJobResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalStartLoraForgeJobResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalStartLoraForgeJobResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalCancelLoraForgeJobResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalCancelLoraForgeJobResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalCancelLoraForgeJobResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalCancelLoraForgeJobResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalGetLoraForgeOverviewResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalGetLoraForgeOverviewResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalGetLoraForgeOverviewResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalGetLoraForgeOverviewResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalRunLoraForgeSandboxResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalRunLoraForgeSandboxResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalRunLoraForgeSandboxResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalRunLoraForgeSandboxResponse) ContentType() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Header.Get("Content-Type")
-	}
-	return ""
-}
-
-type InternalRateLoraForgeSandboxResponse struct {
-	Body         []byte
-	HTTPResponse *http.Response
-	JSON200      *JsonObjectPayload
-	JSON401      *Unauthenticated
-}
-
-// Status returns HTTPResponse.Status
-func (r InternalRateLoraForgeSandboxResponse) Status() string {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.Status
-	}
-	return http.StatusText(0)
-}
-
-// StatusCode returns HTTPResponse.StatusCode
-func (r InternalRateLoraForgeSandboxResponse) StatusCode() int {
-	if r.HTTPResponse != nil {
-		return r.HTTPResponse.StatusCode
-	}
-	return 0
-}
-
-// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
-func (r InternalRateLoraForgeSandboxResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -16159,23 +14210,6 @@ func (c *ClientWithResponses) GetInternalHybridRouterOverviewWithResponse(ctx co
 	return ParseGetInternalHybridRouterOverviewResponse(rsp)
 }
 
-// UpdateInternalHybridRouterTaskPolicyWithBodyWithResponse request with arbitrary body returning *UpdateInternalHybridRouterTaskPolicyResponse
-func (c *ClientWithResponses) UpdateInternalHybridRouterTaskPolicyWithBodyWithResponse(ctx context.Context, taskKind string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateInternalHybridRouterTaskPolicyResponse, error) {
-	rsp, err := c.UpdateInternalHybridRouterTaskPolicyWithBody(ctx, taskKind, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseUpdateInternalHybridRouterTaskPolicyResponse(rsp)
-}
-
-func (c *ClientWithResponses) UpdateInternalHybridRouterTaskPolicyWithResponse(ctx context.Context, taskKind string, body UpdateInternalHybridRouterTaskPolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdateInternalHybridRouterTaskPolicyResponse, error) {
-	rsp, err := c.UpdateInternalHybridRouterTaskPolicy(ctx, taskKind, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseUpdateInternalHybridRouterTaskPolicyResponse(rsp)
-}
-
 // SetInternalHybridRouterReferenceModelWithBodyWithResponse request with arbitrary body returning *SetInternalHybridRouterReferenceModelResponse
 func (c *ClientWithResponses) SetInternalHybridRouterReferenceModelWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SetInternalHybridRouterReferenceModelResponse, error) {
 	rsp, err := c.SetInternalHybridRouterReferenceModelWithBody(ctx, contentType, body, reqEditors...)
@@ -16191,40 +14225,6 @@ func (c *ClientWithResponses) SetInternalHybridRouterReferenceModelWithResponse(
 		return nil, err
 	}
 	return ParseSetInternalHybridRouterReferenceModelResponse(rsp)
-}
-
-// InternalStartLocalArenaBattleWithBodyWithResponse request with arbitrary body returning *InternalStartLocalArenaBattleResponse
-func (c *ClientWithResponses) InternalStartLocalArenaBattleWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStartLocalArenaBattleResponse, error) {
-	rsp, err := c.InternalStartLocalArenaBattleWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalStartLocalArenaBattleResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalStartLocalArenaBattleWithResponse(ctx context.Context, body InternalStartLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStartLocalArenaBattleResponse, error) {
-	rsp, err := c.InternalStartLocalArenaBattle(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalStartLocalArenaBattleResponse(rsp)
-}
-
-// InternalVoteLocalArenaBattleWithBodyWithResponse request with arbitrary body returning *InternalVoteLocalArenaBattleResponse
-func (c *ClientWithResponses) InternalVoteLocalArenaBattleWithBodyWithResponse(ctx context.Context, battleId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalVoteLocalArenaBattleResponse, error) {
-	rsp, err := c.InternalVoteLocalArenaBattleWithBody(ctx, battleId, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalVoteLocalArenaBattleResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalVoteLocalArenaBattleWithResponse(ctx context.Context, battleId string, body InternalVoteLocalArenaBattleJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalVoteLocalArenaBattleResponse, error) {
-	rsp, err := c.InternalVoteLocalArenaBattle(ctx, battleId, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalVoteLocalArenaBattleResponse(rsp)
 }
 
 // InternalRunLocalArenaDebateWithBodyWithResponse request with arbitrary body returning *InternalRunLocalArenaDebateResponse
@@ -16244,73 +14244,21 @@ func (c *ClientWithResponses) InternalRunLocalArenaDebateWithResponse(ctx contex
 	return ParseInternalRunLocalArenaDebateResponse(rsp)
 }
 
-// InternalGetLocalArenaScoreboardWithResponse request returning *InternalGetLocalArenaScoreboardResponse
-func (c *ClientWithResponses) InternalGetLocalArenaScoreboardWithResponse(ctx context.Context, params *InternalGetLocalArenaScoreboardParams, reqEditors ...RequestEditorFn) (*InternalGetLocalArenaScoreboardResponse, error) {
-	rsp, err := c.InternalGetLocalArenaScoreboard(ctx, params, reqEditors...)
+// InternalStreamLocalArenaDebateWithBodyWithResponse request with arbitrary body returning *InternalStreamLocalArenaDebateResponse
+func (c *ClientWithResponses) InternalStreamLocalArenaDebateWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStreamLocalArenaDebateResponse, error) {
+	rsp, err := c.InternalStreamLocalArenaDebateWithBody(ctx, contentType, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
-	return ParseInternalGetLocalArenaScoreboardResponse(rsp)
+	return ParseInternalStreamLocalArenaDebateResponse(rsp)
 }
 
-// InternalListLocalArenaSelfRefineProposalsWithResponse request returning *InternalListLocalArenaSelfRefineProposalsResponse
-func (c *ClientWithResponses) InternalListLocalArenaSelfRefineProposalsWithResponse(ctx context.Context, params *InternalListLocalArenaSelfRefineProposalsParams, reqEditors ...RequestEditorFn) (*InternalListLocalArenaSelfRefineProposalsResponse, error) {
-	rsp, err := c.InternalListLocalArenaSelfRefineProposals(ctx, params, reqEditors...)
+func (c *ClientWithResponses) InternalStreamLocalArenaDebateWithResponse(ctx context.Context, body InternalStreamLocalArenaDebateJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStreamLocalArenaDebateResponse, error) {
+	rsp, err := c.InternalStreamLocalArenaDebate(ctx, body, reqEditors...)
 	if err != nil {
 		return nil, err
 	}
-	return ParseInternalListLocalArenaSelfRefineProposalsResponse(rsp)
-}
-
-// InternalAcceptLocalArenaSelfRefineProposalWithBodyWithResponse request with arbitrary body returning *InternalAcceptLocalArenaSelfRefineProposalResponse
-func (c *ClientWithResponses) InternalAcceptLocalArenaSelfRefineProposalWithBodyWithResponse(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalAcceptLocalArenaSelfRefineProposalResponse, error) {
-	rsp, err := c.InternalAcceptLocalArenaSelfRefineProposalWithBody(ctx, proposalId, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalAcceptLocalArenaSelfRefineProposalResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalAcceptLocalArenaSelfRefineProposalWithResponse(ctx context.Context, proposalId string, body InternalAcceptLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalAcceptLocalArenaSelfRefineProposalResponse, error) {
-	rsp, err := c.InternalAcceptLocalArenaSelfRefineProposal(ctx, proposalId, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalAcceptLocalArenaSelfRefineProposalResponse(rsp)
-}
-
-// InternalDismissLocalArenaSelfRefineProposalWithBodyWithResponse request with arbitrary body returning *InternalDismissLocalArenaSelfRefineProposalResponse
-func (c *ClientWithResponses) InternalDismissLocalArenaSelfRefineProposalWithBodyWithResponse(ctx context.Context, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalDismissLocalArenaSelfRefineProposalResponse, error) {
-	rsp, err := c.InternalDismissLocalArenaSelfRefineProposalWithBody(ctx, proposalId, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalDismissLocalArenaSelfRefineProposalResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalDismissLocalArenaSelfRefineProposalWithResponse(ctx context.Context, proposalId string, body InternalDismissLocalArenaSelfRefineProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalDismissLocalArenaSelfRefineProposalResponse, error) {
-	rsp, err := c.InternalDismissLocalArenaSelfRefineProposal(ctx, proposalId, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalDismissLocalArenaSelfRefineProposalResponse(rsp)
-}
-
-// InternalRunLocalArenaSelfRefineWithBodyWithResponse request with arbitrary body returning *InternalRunLocalArenaSelfRefineResponse
-func (c *ClientWithResponses) InternalRunLocalArenaSelfRefineWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaSelfRefineResponse, error) {
-	rsp, err := c.InternalRunLocalArenaSelfRefineWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRunLocalArenaSelfRefineResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalRunLocalArenaSelfRefineWithResponse(ctx context.Context, body InternalRunLocalArenaSelfRefineJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLocalArenaSelfRefineResponse, error) {
-	rsp, err := c.InternalRunLocalArenaSelfRefine(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRunLocalArenaSelfRefineResponse(rsp)
+	return ParseInternalStreamLocalArenaDebateResponse(rsp)
 }
 
 // RevokeLocalMcpRelayWithBodyWithResponse request with arbitrary body returning *RevokeLocalMcpRelayResponse
@@ -16328,118 +14276,6 @@ func (c *ClientWithResponses) RevokeLocalMcpRelayWithResponse(ctx context.Contex
 		return nil, err
 	}
 	return ParseRevokeLocalMcpRelayResponse(rsp)
-}
-
-// InternalRollbackLoraForgeAdapterWithBodyWithResponse request with arbitrary body returning *InternalRollbackLoraForgeAdapterResponse
-func (c *ClientWithResponses) InternalRollbackLoraForgeAdapterWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error) {
-	rsp, err := c.InternalRollbackLoraForgeAdapterWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRollbackLoraForgeAdapterResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalRollbackLoraForgeAdapterWithResponse(ctx context.Context, body InternalRollbackLoraForgeAdapterJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRollbackLoraForgeAdapterResponse, error) {
-	rsp, err := c.InternalRollbackLoraForgeAdapter(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRollbackLoraForgeAdapterResponse(rsp)
-}
-
-// InternalActivateLoraForgeAdapterWithResponse request returning *InternalActivateLoraForgeAdapterResponse
-func (c *ClientWithResponses) InternalActivateLoraForgeAdapterWithResponse(ctx context.Context, adapterId string, reqEditors ...RequestEditorFn) (*InternalActivateLoraForgeAdapterResponse, error) {
-	rsp, err := c.InternalActivateLoraForgeAdapter(ctx, adapterId, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalActivateLoraForgeAdapterResponse(rsp)
-}
-
-// InternalBuildLoraForgeDatasetWithBodyWithResponse request with arbitrary body returning *InternalBuildLoraForgeDatasetResponse
-func (c *ClientWithResponses) InternalBuildLoraForgeDatasetWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalBuildLoraForgeDatasetResponse, error) {
-	rsp, err := c.InternalBuildLoraForgeDatasetWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalBuildLoraForgeDatasetResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalBuildLoraForgeDatasetWithResponse(ctx context.Context, body InternalBuildLoraForgeDatasetJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalBuildLoraForgeDatasetResponse, error) {
-	rsp, err := c.InternalBuildLoraForgeDataset(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalBuildLoraForgeDatasetResponse(rsp)
-}
-
-// InternalStartLoraForgeJobWithBodyWithResponse request with arbitrary body returning *InternalStartLoraForgeJobResponse
-func (c *ClientWithResponses) InternalStartLoraForgeJobWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalStartLoraForgeJobResponse, error) {
-	rsp, err := c.InternalStartLoraForgeJobWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalStartLoraForgeJobResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalStartLoraForgeJobWithResponse(ctx context.Context, body InternalStartLoraForgeJobJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalStartLoraForgeJobResponse, error) {
-	rsp, err := c.InternalStartLoraForgeJob(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalStartLoraForgeJobResponse(rsp)
-}
-
-// InternalCancelLoraForgeJobWithResponse request returning *InternalCancelLoraForgeJobResponse
-func (c *ClientWithResponses) InternalCancelLoraForgeJobWithResponse(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*InternalCancelLoraForgeJobResponse, error) {
-	rsp, err := c.InternalCancelLoraForgeJob(ctx, jobId, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalCancelLoraForgeJobResponse(rsp)
-}
-
-// InternalGetLoraForgeOverviewWithResponse request returning *InternalGetLoraForgeOverviewResponse
-func (c *ClientWithResponses) InternalGetLoraForgeOverviewWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*InternalGetLoraForgeOverviewResponse, error) {
-	rsp, err := c.InternalGetLoraForgeOverview(ctx, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalGetLoraForgeOverviewResponse(rsp)
-}
-
-// InternalRunLoraForgeSandboxWithBodyWithResponse request with arbitrary body returning *InternalRunLoraForgeSandboxResponse
-func (c *ClientWithResponses) InternalRunLoraForgeSandboxWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRunLoraForgeSandboxResponse, error) {
-	rsp, err := c.InternalRunLoraForgeSandboxWithBody(ctx, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRunLoraForgeSandboxResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalRunLoraForgeSandboxWithResponse(ctx context.Context, body InternalRunLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRunLoraForgeSandboxResponse, error) {
-	rsp, err := c.InternalRunLoraForgeSandbox(ctx, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRunLoraForgeSandboxResponse(rsp)
-}
-
-// InternalRateLoraForgeSandboxWithBodyWithResponse request with arbitrary body returning *InternalRateLoraForgeSandboxResponse
-func (c *ClientWithResponses) InternalRateLoraForgeSandboxWithBodyWithResponse(ctx context.Context, runId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*InternalRateLoraForgeSandboxResponse, error) {
-	rsp, err := c.InternalRateLoraForgeSandboxWithBody(ctx, runId, contentType, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRateLoraForgeSandboxResponse(rsp)
-}
-
-func (c *ClientWithResponses) InternalRateLoraForgeSandboxWithResponse(ctx context.Context, runId string, body InternalRateLoraForgeSandboxJSONRequestBody, reqEditors ...RequestEditorFn) (*InternalRateLoraForgeSandboxResponse, error) {
-	rsp, err := c.InternalRateLoraForgeSandbox(ctx, runId, body, reqEditors...)
-	if err != nil {
-		return nil, err
-	}
-	return ParseInternalRateLoraForgeSandboxResponse(rsp)
 }
 
 // ListMemoryEntriesWithResponse request returning *ListMemoryEntriesResponse
@@ -17509,46 +15345,6 @@ func ParseGetInternalHybridRouterOverviewResponse(rsp *http.Response) (*GetInter
 	return response, nil
 }
 
-// ParseUpdateInternalHybridRouterTaskPolicyResponse parses an HTTP response from a UpdateInternalHybridRouterTaskPolicyWithResponse call
-func ParseUpdateInternalHybridRouterTaskPolicyResponse(rsp *http.Response) (*UpdateInternalHybridRouterTaskPolicyResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &UpdateInternalHybridRouterTaskPolicyResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest TaskRoutingPolicy
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
-		var dest BadRequest
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON400 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
 // ParseSetInternalHybridRouterReferenceModelResponse parses an HTTP response from a SetInternalHybridRouterReferenceModelWithResponse call
 func ParseSetInternalHybridRouterReferenceModelResponse(rsp *http.Response) (*SetInternalHybridRouterReferenceModelResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -17565,86 +15361,6 @@ func ParseSetInternalHybridRouterReferenceModelResponse(rsp *http.Response) (*Se
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest SavingsCockpitSnapshot
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
-		var dest BadRequest
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON400 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalStartLocalArenaBattleResponse parses an HTTP response from a InternalStartLocalArenaBattleWithResponse call
-func ParseInternalStartLocalArenaBattleResponse(rsp *http.Response) (*InternalStartLocalArenaBattleResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalStartLocalArenaBattleResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON201 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
-		var dest BadRequest
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON400 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalVoteLocalArenaBattleResponse parses an HTTP response from a InternalVoteLocalArenaBattleWithResponse call
-func ParseInternalVoteLocalArenaBattleResponse(rsp *http.Response) (*InternalVoteLocalArenaBattleResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalVoteLocalArenaBattleResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
@@ -17709,158 +15425,26 @@ func ParseInternalRunLocalArenaDebateResponse(rsp *http.Response) (*InternalRunL
 	return response, nil
 }
 
-// ParseInternalGetLocalArenaScoreboardResponse parses an HTTP response from a InternalGetLocalArenaScoreboardWithResponse call
-func ParseInternalGetLocalArenaScoreboardResponse(rsp *http.Response) (*InternalGetLocalArenaScoreboardResponse, error) {
+// ParseInternalStreamLocalArenaDebateResponse parses an HTTP response from a InternalStreamLocalArenaDebateWithResponse call
+func ParseInternalStreamLocalArenaDebateResponse(rsp *http.Response) (*InternalStreamLocalArenaDebateResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
 	defer func() { _ = rsp.Body.Close() }()
 	if err != nil {
 		return nil, err
 	}
 
-	response := &InternalGetLocalArenaScoreboardResponse{
+	response := &InternalStreamLocalArenaDebateResponse{
 		Body:         bodyBytes,
 		HTTPResponse: rsp,
 	}
 
 	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalListLocalArenaSelfRefineProposalsResponse parses an HTTP response from a InternalListLocalArenaSelfRefineProposalsWithResponse call
-func ParseInternalListLocalArenaSelfRefineProposalsResponse(rsp *http.Response) (*InternalListLocalArenaSelfRefineProposalsResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalListLocalArenaSelfRefineProposalsResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalAcceptLocalArenaSelfRefineProposalResponse parses an HTTP response from a InternalAcceptLocalArenaSelfRefineProposalWithResponse call
-func ParseInternalAcceptLocalArenaSelfRefineProposalResponse(rsp *http.Response) (*InternalAcceptLocalArenaSelfRefineProposalResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalAcceptLocalArenaSelfRefineProposalResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalDismissLocalArenaSelfRefineProposalResponse parses an HTTP response from a InternalDismissLocalArenaSelfRefineProposalWithResponse call
-func ParseInternalDismissLocalArenaSelfRefineProposalResponse(rsp *http.Response) (*InternalDismissLocalArenaSelfRefineProposalResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalDismissLocalArenaSelfRefineProposalResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalRunLocalArenaSelfRefineResponse parses an HTTP response from a InternalRunLocalArenaSelfRefineWithResponse call
-func ParseInternalRunLocalArenaSelfRefineResponse(rsp *http.Response) (*InternalRunLocalArenaSelfRefineResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalRunLocalArenaSelfRefineResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
+		response.JSON400 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest Unauthenticated
@@ -17904,270 +15488,6 @@ func ParseRevokeLocalMcpRelayResponse(rsp *http.Response) (*RevokeLocalMcpRelayR
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest ErrorResponse
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalRollbackLoraForgeAdapterResponse parses an HTTP response from a InternalRollbackLoraForgeAdapterWithResponse call
-func ParseInternalRollbackLoraForgeAdapterResponse(rsp *http.Response) (*InternalRollbackLoraForgeAdapterResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalRollbackLoraForgeAdapterResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalActivateLoraForgeAdapterResponse parses an HTTP response from a InternalActivateLoraForgeAdapterWithResponse call
-func ParseInternalActivateLoraForgeAdapterResponse(rsp *http.Response) (*InternalActivateLoraForgeAdapterResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalActivateLoraForgeAdapterResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalBuildLoraForgeDatasetResponse parses an HTTP response from a InternalBuildLoraForgeDatasetWithResponse call
-func ParseInternalBuildLoraForgeDatasetResponse(rsp *http.Response) (*InternalBuildLoraForgeDatasetResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalBuildLoraForgeDatasetResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON201 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalStartLoraForgeJobResponse parses an HTTP response from a InternalStartLoraForgeJobWithResponse call
-func ParseInternalStartLoraForgeJobResponse(rsp *http.Response) (*InternalStartLoraForgeJobResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalStartLoraForgeJobResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalCancelLoraForgeJobResponse parses an HTTP response from a InternalCancelLoraForgeJobWithResponse call
-func ParseInternalCancelLoraForgeJobResponse(rsp *http.Response) (*InternalCancelLoraForgeJobResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalCancelLoraForgeJobResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalGetLoraForgeOverviewResponse parses an HTTP response from a InternalGetLoraForgeOverviewWithResponse call
-func ParseInternalGetLoraForgeOverviewResponse(rsp *http.Response) (*InternalGetLoraForgeOverviewResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalGetLoraForgeOverviewResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalRunLoraForgeSandboxResponse parses an HTTP response from a InternalRunLoraForgeSandboxWithResponse call
-func ParseInternalRunLoraForgeSandboxResponse(rsp *http.Response) (*InternalRunLoraForgeSandboxResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalRunLoraForgeSandboxResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON401 = &dest
-
-	}
-
-	return response, nil
-}
-
-// ParseInternalRateLoraForgeSandboxResponse parses an HTTP response from a InternalRateLoraForgeSandboxWithResponse call
-func ParseInternalRateLoraForgeSandboxResponse(rsp *http.Response) (*InternalRateLoraForgeSandboxResponse, error) {
-	bodyBytes, err := io.ReadAll(rsp.Body)
-	defer func() { _ = rsp.Body.Close() }()
-	if err != nil {
-		return nil, err
-	}
-
-	response := &InternalRateLoraForgeSandboxResponse{
-		Body:         bodyBytes,
-		HTTPResponse: rsp,
-	}
-
-	switch {
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest JsonObjectPayload
-		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
-			return nil, err
-		}
-		response.JSON200 = &dest
-
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
-		var dest Unauthenticated
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

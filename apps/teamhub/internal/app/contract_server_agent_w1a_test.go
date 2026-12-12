@@ -229,7 +229,7 @@ func invokeAgentJSON(handler gin.HandlerFunc, method, target string, body any) *
 	return rec
 }
 
-func TestW1ARegistersAllElevenTierCExecutors(t *testing.T) {
+func TestW1ARegistersAllTenTierCExecutors(t *testing.T) {
 	t.Parallel()
 	app, _ := newW1ATestApp(t, &fakeW1AComputers{}, nil)
 	want := []string{
@@ -242,7 +242,6 @@ func TestW1ARegistersAllElevenTierCExecutors(t *testing.T) {
 		"models.source.switch",
 		"privacy.glossary.remove_or_clear",
 		"privacy.policy.downgrade",
-		"privacy.routing.downgrade",
 		"privacy.vault.clear",
 	}
 	got := app.cliActions.RegisteredActions()
@@ -286,7 +285,7 @@ func TestW1APrivacyStatusHidesGlossaryPlaintextAndEnforcesTokenBudget(t *testing
 	}
 }
 
-func TestW1APrivacyPolicyAndRoutingDynamicTierCEscalationAndTOCTOU(t *testing.T) {
+func TestW1APrivacyPolicyDynamicTierCEscalationAndTOCTOU(t *testing.T) {
 	t.Parallel()
 	app, cards := newW1ATestApp(t, &fakeW1AComputers{}, nil)
 
@@ -353,23 +352,7 @@ func TestW1APrivacyPolicyAndRoutingDynamicTierCEscalationAndTOCTOU(t *testing.T)
 		t.Fatalf("expected TOCTOU state_conflict, got status=%q outcome=%q err=%v", staleRes.Status, staleRes.Outcome, err)
 	}
 
-	// 5. Privacy routing downgrade (local_only -> cloud_direct) escalates to Tier C with HostOwnerRequired.
-	rtRec := invokeAgentJSON(app.setAgentPrivacyRouting, http.MethodPost, "/api/agent/v1/privacy/routing/set", map[string]any{
-		"task_kind": "background_memory",
-		"tier":      "cloud_direct",
-	})
-	if rtRec.Code != http.StatusOK {
-		t.Fatalf("routing downgrade status=%d body=%s", rtRec.Code, rtRec.Body.String())
-	}
-	if len(*cards) != 2 {
-		t.Fatalf("expected routing downgrade card, got %d", len(*cards))
-	}
-	rtCard := (*cards)[1].CliActionConfirmation
-	if rtCard.Request.ActionCode != "privacy.routing.downgrade" || !rtCard.Request.HostOwnerRequired || rtCard.View.RiskLevel != "critical" {
-		t.Fatalf("unexpected routing card: req=%+v view=%+v", rtCard.Request, rtCard.View)
-	}
-
-	// 6. Glossary remove masks sensitive term in FrozenDiff (no raw PII leak in Room).
+	// 5. Glossary remove masks sensitive term in FrozenDiff (no raw PII leak in Room).
 	_ = invokeAgentJSON(app.addAgentPrivacyGlossaryTerm, http.MethodPost, "/api/agent/v1/privacy/glossary/add", map[string]any{
 		"term":     "SuperSecretSSN1234",
 		"category": "pii",
@@ -380,7 +363,7 @@ func TestW1APrivacyPolicyAndRoutingDynamicTierCEscalationAndTOCTOU(t *testing.T)
 	if rmRec.Code != http.StatusOK {
 		t.Fatalf("glossary remove status=%d body=%s", rmRec.Code, rmRec.Body.String())
 	}
-	rmCard := (*cards)[2].CliActionConfirmation
+	rmCard := (*cards)[1].CliActionConfirmation
 	diffJSON, _ := json.Marshal(rmCard.View.FrozenDiff)
 	if strings.Contains(string(diffJSON), "SuperSecretSSN1234") {
 		t.Fatalf("glossary remove card leaked raw sensitive term in FrozenDiff: %s", string(diffJSON))
@@ -870,30 +853,7 @@ func TestW1AExecutorFailClosedAndRoutingDowngradeHardening(t *testing.T) {
 		t.Fatalf("expected empty runtime_model apply to fail, got status=%q outcome=%q err=%v", emptyModelRes.Status, emptyModelRes.Outcome, err)
 	}
 
-	// 3. Security Low #1: unproxied non-local_only route or escalation loosening must escalate to Tier C.
-	unproxiedBefore := localailab.TaskRoutingPolicy{
-		TaskKind:                     "background_memory",
-		Tier:                         "local_first_escalate",
-		LatencyBudgetMs:              8000,
-		MinConfidence:                0.6,
-		MaxConsecutiveToolErrors:     2,
-		MaxSchemaRetries:             2,
-		RequirePrivacyAirlockOnCloud: false,
-	}
-	unproxiedAfter := unproxiedBefore
-	unproxiedAfter.MinConfidence = 0.9
-	if !isPrivacyRoutingDowngrade(unproxiedBefore, unproxiedAfter, nil) {
-		t.Fatal("expected unproxied local_first_escalate threshold tweak to require Tier C confirmation")
-	}
-	airlockedBefore := unproxiedBefore
-	airlockedBefore.RequirePrivacyAirlockOnCloud = true
-	airlockedTighter := airlockedBefore
-	airlockedTighter.Tier = "local_only"
-	if isPrivacyRoutingDowngrade(airlockedBefore, airlockedTighter, nil) {
-		t.Fatal("tightening to local_only must remain Tier B")
-	}
-
-	// 4. Canonical FrozenDiff keys & enriched CommandPreview on kit apply and magpie takeover.
+	// 3. Canonical FrozenDiff keys & enriched CommandPreview on kit apply and magpie takeover.
 	kitRec := invokeAgentJSON(app.applyAgentModelsKitUpdate, http.MethodPost, "/api/agent/v1/models/kit/apply", map[string]any{
 		"channel":     "beta",
 		"force_retry": true,

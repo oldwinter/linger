@@ -1145,69 +1145,6 @@ func (e AgentPrivacyPolicyMode) Valid() bool {
 	}
 }
 
-// Defines values for AgentPrivacyRoutingTier.
-const (
-	AgentPrivacyRoutingTierCloudDirect        AgentPrivacyRoutingTier = "cloud_direct"
-	AgentPrivacyRoutingTierCloudWithAirlock   AgentPrivacyRoutingTier = "cloud_with_airlock"
-	AgentPrivacyRoutingTierLocalFirstEscalate AgentPrivacyRoutingTier = "local_first_escalate"
-	AgentPrivacyRoutingTierLocalOnly          AgentPrivacyRoutingTier = "local_only"
-)
-
-// Valid indicates whether the value is a known member of the AgentPrivacyRoutingTier enum.
-func (e AgentPrivacyRoutingTier) Valid() bool {
-	switch e {
-	case AgentPrivacyRoutingTierCloudDirect:
-		return true
-	case AgentPrivacyRoutingTierCloudWithAirlock:
-		return true
-	case AgentPrivacyRoutingTierLocalFirstEscalate:
-		return true
-	case AgentPrivacyRoutingTierLocalOnly:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for AgentPrivacyTaskKind.
-const (
-	AgentPrivacyTaskKindBackgroundMemory AgentPrivacyTaskKind = "background_memory"
-	AgentPrivacyTaskKindDeepCoding       AgentPrivacyTaskKind = "deep_coding"
-	AgentPrivacyTaskKindInteractiveChat  AgentPrivacyTaskKind = "interactive_chat"
-	AgentPrivacyTaskKindMeetingNotes     AgentPrivacyTaskKind = "meeting_notes"
-	AgentPrivacyTaskKindProactiveShadow  AgentPrivacyTaskKind = "proactive_shadow"
-	AgentPrivacyTaskKindTaskDelegation   AgentPrivacyTaskKind = "task_delegation"
-	AgentPrivacyTaskKindTitleGeneration  AgentPrivacyTaskKind = "title_generation"
-	AgentPrivacyTaskKindToolReview       AgentPrivacyTaskKind = "tool_review"
-	AgentPrivacyTaskKindWikiRefresh      AgentPrivacyTaskKind = "wiki_refresh"
-)
-
-// Valid indicates whether the value is a known member of the AgentPrivacyTaskKind enum.
-func (e AgentPrivacyTaskKind) Valid() bool {
-	switch e {
-	case AgentPrivacyTaskKindBackgroundMemory:
-		return true
-	case AgentPrivacyTaskKindDeepCoding:
-		return true
-	case AgentPrivacyTaskKindInteractiveChat:
-		return true
-	case AgentPrivacyTaskKindMeetingNotes:
-		return true
-	case AgentPrivacyTaskKindProactiveShadow:
-		return true
-	case AgentPrivacyTaskKindTaskDelegation:
-		return true
-	case AgentPrivacyTaskKindTitleGeneration:
-		return true
-	case AgentPrivacyTaskKindToolReview:
-		return true
-	case AgentPrivacyTaskKindWikiRefresh:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for AgentReadMessageAuthorKind.
 const (
 	AgentReadMessageAuthorKindAgent AgentReadMessageAuthorKind = "agent"
@@ -5124,51 +5061,6 @@ type AgentPrivacyPricingModel struct {
 	OutputUsdPerMillion float32 `json:"output_usd_per_million"`
 }
 
-// AgentPrivacyRoutingAppliedResponse defines model for AgentPrivacyRoutingAppliedResponse.
-type AgentPrivacyRoutingAppliedResponse struct {
-	Applied    bool                     `json:"applied"`
-	ComputerId string                   `json:"computer_id"`
-	Route      AgentPrivacyRoutingEntry `json:"route"`
-}
-
-// AgentPrivacyRoutingEntry defines model for AgentPrivacyRoutingEntry.
-type AgentPrivacyRoutingEntry struct {
-	LatencyBudgetMs              int                     `json:"latency_budget_ms"`
-	MaxConsecutiveToolErrors     int                     `json:"max_consecutive_tool_errors"`
-	MaxSchemaRetries             int                     `json:"max_schema_retries"`
-	MinConfidence                float32                 `json:"min_confidence"`
-	RequirePrivacyAirlockOnCloud bool                    `json:"require_privacy_airlock_on_cloud"`
-	TaskKind                     AgentPrivacyTaskKind    `json:"task_kind"`
-	Tier                         AgentPrivacyRoutingTier `json:"tier"`
-}
-
-// AgentPrivacyRoutingListResponse defines model for AgentPrivacyRoutingListResponse.
-type AgentPrivacyRoutingListResponse struct {
-	ComputerId string                     `json:"computer_id"`
-	Routes     []AgentPrivacyRoutingEntry `json:"routes"`
-}
-
-// AgentPrivacyRoutingSetRequest defines model for AgentPrivacyRoutingSetRequest.
-type AgentPrivacyRoutingSetRequest struct {
-	LatencyBudgetMs              *int                     `json:"latency_budget_ms,omitempty"`
-	MaxConsecutiveToolErrors     *int                     `json:"max_consecutive_tool_errors,omitempty"`
-	MaxSchemaRetries             *int                     `json:"max_schema_retries,omitempty"`
-	MinConfidence                *float32                 `json:"min_confidence,omitempty"`
-	OperationId                  *string                  `json:"operation_id,omitempty"`
-	Reason                       *string                  `json:"reason,omitempty"`
-	RequirePrivacyAirlockOnCloud *bool                    `json:"require_privacy_airlock_on_cloud,omitempty"`
-	TaskKind                     AgentPrivacyTaskKind     `json:"task_kind"`
-	Tier                         *AgentPrivacyRoutingTier `json:"tier,omitempty"`
-}
-
-// AgentPrivacyRoutingSetResponse defines model for AgentPrivacyRoutingSetResponse.
-type AgentPrivacyRoutingSetResponse struct {
-	union json.RawMessage
-}
-
-// AgentPrivacyRoutingTier defines model for AgentPrivacyRoutingTier.
-type AgentPrivacyRoutingTier string
-
 // AgentPrivacySavingsReferenceRequest defines model for AgentPrivacySavingsReferenceRequest.
 type AgentPrivacySavingsReferenceRequest struct {
 	ModelId     string  `json:"model_id"`
@@ -5209,9 +5101,6 @@ type AgentPrivacyStatusResponse struct {
 	Policy               AgentPrivacyPolicyState         `json:"policy"`
 	SessionAudit         AgentPrivacySessionAuditSummary `json:"session_audit"`
 }
-
-// AgentPrivacyTaskKind defines model for AgentPrivacyTaskKind.
-type AgentPrivacyTaskKind string
 
 // AgentPrivacyVaultClearRequest defines model for AgentPrivacyVaultClearRequest.
 type AgentPrivacyVaultClearRequest struct {
@@ -7883,9 +7772,6 @@ type RemoveAgentPrivacyGlossaryTermJSONRequestBody = AgentPrivacyGlossaryRemoveR
 // SetAgentPrivacyPolicyJSONRequestBody defines body for SetAgentPrivacyPolicy for application/json ContentType.
 type SetAgentPrivacyPolicyJSONRequestBody = AgentPrivacyPolicySetRequest
 
-// SetAgentPrivacyRoutingJSONRequestBody defines body for SetAgentPrivacyRouting for application/json ContentType.
-type SetAgentPrivacyRoutingJSONRequestBody = AgentPrivacyRoutingSetRequest
-
 // SetAgentPrivacySavingsReferenceModelJSONRequestBody defines body for SetAgentPrivacySavingsReferenceModel for application/json ContentType.
 type SetAgentPrivacySavingsReferenceModelJSONRequestBody = AgentPrivacySavingsReferenceRequest
 
@@ -8805,68 +8691,6 @@ func (t AgentPrivacyPolicySetResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (t *AgentPrivacyPolicySetResponse) UnmarshalJSON(b []byte) error {
-	err := t.union.UnmarshalJSON(b)
-	return err
-}
-
-// AsAgentPrivacyRoutingAppliedResponse returns the union data inside the AgentPrivacyRoutingSetResponse as a AgentPrivacyRoutingAppliedResponse
-func (t AgentPrivacyRoutingSetResponse) AsAgentPrivacyRoutingAppliedResponse() (AgentPrivacyRoutingAppliedResponse, error) {
-	var body AgentPrivacyRoutingAppliedResponse
-	err := json.Unmarshal(t.union, &body)
-	return body, err
-}
-
-// FromAgentPrivacyRoutingAppliedResponse overwrites any union data inside the AgentPrivacyRoutingSetResponse as the provided AgentPrivacyRoutingAppliedResponse
-func (t *AgentPrivacyRoutingSetResponse) FromAgentPrivacyRoutingAppliedResponse(v AgentPrivacyRoutingAppliedResponse) error {
-	b, err := json.Marshal(v)
-	t.union = b
-	return err
-}
-
-// MergeAgentPrivacyRoutingAppliedResponse performs a merge with any union data inside the AgentPrivacyRoutingSetResponse, using the provided AgentPrivacyRoutingAppliedResponse
-func (t *AgentPrivacyRoutingSetResponse) MergeAgentPrivacyRoutingAppliedResponse(v AgentPrivacyRoutingAppliedResponse) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-
-	merged, err := runtime.JSONMerge(t.union, b)
-	t.union = merged
-	return err
-}
-
-// AsAgentCliPendingConfirmationResponse returns the union data inside the AgentPrivacyRoutingSetResponse as a AgentCliPendingConfirmationResponse
-func (t AgentPrivacyRoutingSetResponse) AsAgentCliPendingConfirmationResponse() (AgentCliPendingConfirmationResponse, error) {
-	var body AgentCliPendingConfirmationResponse
-	err := json.Unmarshal(t.union, &body)
-	return body, err
-}
-
-// FromAgentCliPendingConfirmationResponse overwrites any union data inside the AgentPrivacyRoutingSetResponse as the provided AgentCliPendingConfirmationResponse
-func (t *AgentPrivacyRoutingSetResponse) FromAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
-	b, err := json.Marshal(v)
-	t.union = b
-	return err
-}
-
-// MergeAgentCliPendingConfirmationResponse performs a merge with any union data inside the AgentPrivacyRoutingSetResponse, using the provided AgentCliPendingConfirmationResponse
-func (t *AgentPrivacyRoutingSetResponse) MergeAgentCliPendingConfirmationResponse(v AgentCliPendingConfirmationResponse) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-
-	merged, err := runtime.JSONMerge(t.union, b)
-	t.union = merged
-	return err
-}
-
-func (t AgentPrivacyRoutingSetResponse) MarshalJSON() ([]byte, error) {
-	b, err := t.union.MarshalJSON()
-	return b, err
-}
-
-func (t *AgentPrivacyRoutingSetResponse) UnmarshalJSON(b []byte) error {
 	err := t.union.UnmarshalJSON(b)
 	return err
 }

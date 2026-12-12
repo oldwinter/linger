@@ -15,22 +15,6 @@ exemption_reasons:
   - unfinished_or_retired_surface
   - ui_workflow_only
 virtual_surfaces:
-  - id: ambient.screen_recall
-    domain: ambient
-    status: planned
-    wave: wave-2
-    tier: C
-    planned_cli: ambient recall
-    notes:
-      Desktop Electron IPC only in Wave 0; scheduled for controlled bridge in Wave 2 (search
-      --limit 5 <=240 chars, enable/delete-last-hour Tier C).
-  - id: ambient.sentinel
-    domain: ambient
-    status: exempt
-    exemption_reason: unfinished_or_retired_surface
-    notes:
-      AmbientSentinel currently registers 0 collectors in apps/desktop/src/main/index.ts; excluded
-      from CLI.
   - id: bot_fm.browser_playback_store
     domain: briefing
     status: exempt
@@ -803,20 +787,6 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Human library folder organization, history UI, or document editor workflow plumbing.
   - method: POST
-    path: /v0/local-arena/battles
-    operation_id: startLocalArenaBattle
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena side-by-side battle UI workflow; excluded from CLI."
-  - method: POST
-    path: /v0/local-arena/battles/{battleId}/vote
-    operation_id: voteLocalArenaBattle
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena human battle voting UI workflow; excluded from CLI."
-  - method: POST
     path: /v0/local-arena/debates
     operation_id: runLocalArenaDebate
     domain: jury
@@ -827,6 +797,13 @@ operations:
       - run
     server_action: jury_run
     notes: Defaults to <700-token verdict_card; full transcript requires --include-transcript.
+  - method: POST
+    path: /v0/local-arena/debates/stream
+    operation_id: streamLocalArenaDebate
+    domain: jury
+    status: exempt
+    exemption_reason: sse_or_realtime_stream
+    notes: Live SSE progress stream for interactive Room /jury UI; CLI uses POST /v0/local-arena/debates.
   - method: GET
     path: /v0/local-arena/guard
     operation_id: getLocalArenaGuard
@@ -837,41 +814,6 @@ operations:
       - jury
       - guard
     server_action: jury_guard
-  - method: GET
-    path: /v0/local-arena/scoreboard
-    operation_id: getLocalArenaScoreboard
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena scoreboard display UI workflow; excluded from CLI."
-  - method: GET
-    path: /v0/local-arena/self-refine/proposals
-    operation_id: listLocalArenaSelfRefineProposals
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena self-refine review UI workflow; excluded from CLI."
-  - method: POST
-    path: /v0/local-arena/self-refine/proposals/{proposalId}/accept
-    operation_id: acceptLocalArenaSelfRefineProposal
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena self-refine accept UI workflow; excluded from CLI."
-  - method: POST
-    path: /v0/local-arena/self-refine/proposals/{proposalId}/dismiss
-    operation_id: dismissLocalArenaSelfRefineProposal
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena self-refine dismiss UI workflow; excluded from CLI."
-  - method: POST
-    path: /v0/local-arena/self-refine/run
-    operation_id: runLocalArenaSelfRefine
-    domain: jury
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: "Interactive Local Arena self-refine run UI workflow; excluded from CLI."
   - method: GET
     path: /v0/local-benchmarks/leaderboard
     operation_id: getLocalBenchmarkLeaderboard
@@ -928,62 +870,6 @@ operations:
     status: exempt
     exemption_reason: human_auth_or_credentials
     notes: Human authentication, session, or account credential lifecycle.
-  - method: POST
-    path: /v0/lora-forge/adapters/rollback
-    operation_id: rollbackLoraForgeAdapter
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/adapters/{adapterId}/activate
-    operation_id: activateLoraForgeAdapter
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/datasets/build
-    operation_id: buildLoraForgeDataset
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/jobs
-    operation_id: startLoraForgeJob
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/jobs/{jobId}/cancel
-    operation_id: cancelLoraForgeJob
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: GET
-    path: /v0/lora-forge/overview
-    operation_id: getLoraForgeOverview
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry (createHostTelemetryProbe) and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/sandbox/run
-    operation_id: runLoraForgeSandbox
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
-  - method: POST
-    path: /v0/lora-forge/sandbox/{runId}/rate
-    operation_id: rateLoraForgeSandbox
-    domain: models
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: PR #580 wired real host idle telemetry and 24GB MLX guardrails (8 GiB floor, --grad-checkpoint); kept as an interactive local fine-tuning lab workflow outside Wave 0-2 CLI until scheduled.
   - method: GET
     path: /v0/me
     operation_id: getCurrentIdentity
@@ -2557,7 +2443,7 @@ operations:
     domain: privacy
     status: exempt
     exemption_reason: ui_workflow_only
-    notes: Interactive Privacy Classifier Comparison Lab dry-run endpoint; never logs or persists input text.
+    notes: Interactive Privacy Airlock dry-run redaction tester; never logs or persists input text.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}
     operation_id: submitPrivacyRouterDecision
@@ -2568,30 +2454,6 @@ operations:
     notes:
       "Hard DENY: privacy intercept decisions are strictly human-UI-only; never exposed to Agent
       API or CLI."
-  - method: POST
-    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare
-    operation_id: preparePrivacyCloudEscalation
-    domain: privacy
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Mode A pre-flight brief scrubbing workflow invoked by human UI before cloud escalation.
-  - method: POST
-    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate
-    operation_id: rehydratePrivacyCloudEscalation
-    domain: privacy
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Local RAM placeholder rehydration for Mode A cloud escalation replies.
-  - method: POST
-    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve
-    operation_id: resolvePrivacyCloudEscalation
-    domain: privacy
-    status: exempt
-    exemption_reason: human_decider_only
-    hard_deny: true
-    notes:
-      "Hard DENY: Mode A Level 2 privacy escalation approval is strictly human-UI-only; never
-      exposed to Agent API or CLI."
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary
     operation_id: updatePrivacyRouterGlossary
@@ -2618,20 +2480,6 @@ operations:
       - set
     server_action: privacy_policy_set
     notes: Any posture downgrade requires server-side Tier C cli_action_confirmation card.
-  - method: PATCH
-    path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}
-    operation_id: updateHybridRoutingPolicy
-    domain: privacy
-    status: mapped
-    tier: C
-    mapped_cli:
-      - privacy
-      - routing
-      - set
-    server_action: privacy_routing_set
-    notes:
-      Aligns to 4-tier enum; tightening toward local with airlock is Tier B, any downgrade or
-      airlock-off dynamically escalates to Tier C.
   - method: PUT
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model
     operation_id: setSavingsReferenceModel

@@ -1652,10 +1652,6 @@ paths:
     $ref: "../paths/agent-privacy.yaml#/savingsReference"
   /api/agent/v1/privacy/policy:
     $ref: "../paths/agent-privacy.yaml#/policy"
-  /api/agent/v1/privacy/routing:
-    $ref: "../paths/agent-privacy.yaml#/routingList"
-  /api/agent/v1/privacy/routing/set:
-    $ref: "../paths/agent-privacy.yaml#/routingSet"
   /api/agent/v1/privacy/glossary/add:
     $ref: "../paths/agent-privacy.yaml#/glossaryAdd"
   /api/agent/v1/privacy/glossary/remove:

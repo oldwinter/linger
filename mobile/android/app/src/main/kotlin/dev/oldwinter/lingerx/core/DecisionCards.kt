@@ -170,11 +170,6 @@ object CliActionCatalog {
             defaultCritical = true,
             securityDowngrade = true,
         ),
-        "privacy.routing.downgrade" to CliActionCatalogEntry(
-            canonicalCode = "privacy.routing.downgrade",
-            defaultCritical = true,
-            securityDowngrade = true,
-        ),
         "privacy.glossary.remove_or_clear" to CliActionCatalogEntry(
             canonicalCode = "privacy.glossary.remove_or_clear",
             defaultCritical = true,
@@ -207,15 +202,6 @@ object CliActionCatalog {
             defaultCritical = true,
         ),
         "models.magpie.restore" to CliActionCatalogEntry(canonicalCode = "models.magpie.restore"),
-        "ambient.recall.enable" to CliActionCatalogEntry(
-            canonicalCode = "ambient.recall.enable",
-            defaultCritical = true,
-        ),
-        "ambient.recall.delete_recent" to CliActionCatalogEntry(
-            canonicalCode = "ambient.recall.delete_recent",
-            defaultCritical = true,
-            irreversible = true,
-        ),
         "widgets.desktop_pin" to CliActionCatalogEntry(
             canonicalCode = "widgets.desktop_pin",
             defaultCritical = true,

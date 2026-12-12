@@ -456,8 +456,6 @@ export const commandExamples: Record<string, string[]> = {
   privacy_savings_get: [],
   privacy_savings_set_reference: ["claude-sonnet-4-5"],
   privacy_policy_set: ["--mode", "strict"],
-  privacy_routing_list: [],
-  privacy_routing_set: ["background_memory", "--tier", "local_only"],
   privacy_glossary_add: ["Project-Atlas", "--category", "project_code"],
   privacy_glossary_remove: ["Project-Atlas", "--reason", "Project launched"],
   privacy_glossary_clear: ["--reason", "Reset glossary"],

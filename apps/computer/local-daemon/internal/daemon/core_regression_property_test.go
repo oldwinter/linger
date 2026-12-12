@@ -968,7 +968,7 @@ func TestPropertyLocalAiControlSnapshotIsolationAndFIFOLog_6b73e87b5(t *testing.
 				maxHigh := rapid.IntRange(0, 10).Draw(rt, "max_high")
 				localCls := false
 
-				polResp, err := ctrl.updatePolicy(&mode, cats, &maxHigh, &localCls, nil, nil)
+				polResp, err := ctrl.updatePolicy(&mode, cats, &maxHigh, &localCls, nil)
 				if err != nil {
 					rt.Fatalf("updatePolicy: %v", err)
 				}

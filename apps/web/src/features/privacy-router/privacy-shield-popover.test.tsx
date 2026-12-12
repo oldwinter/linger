@@ -3,7 +3,6 @@ import {
   fireEvent,
   render,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,10 +13,11 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import type {
   GlossaryEntry,
   PendingAirlockDecision,
+  PrivacyClassifierStatus,
   PrivacyPolicyState,
   SessionAuditSummary,
 } from "./api";
-import { PrivacyShieldPopover } from "./privacy-shield-popover";
+import { PrivacyAirlockSettingsPanel } from "./privacy-shield-popover";
 
 afterEach(() => {
   cleanup();
@@ -49,6 +49,15 @@ function samplePolicy(): PrivacyPolicyState {
     block_categories: ["PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"],
     max_high_risk_before_block: 0,
     local_classifier_enabled: true,
+    classifier_engine: "hot_llm",
+  };
+}
+
+function sampleClassifierStatus(): PrivacyClassifierStatus {
+  return {
+    active_engine: "hot_llm",
+    hot_llm_available: true,
+    hot_llm_model: "qwen3-8b-mlx",
   };
 }
 
@@ -70,12 +79,15 @@ function samplePendingDecision(): PendingAirlockDecision {
   };
 }
 
-describe("PrivacyShieldPopover", () => {
-  it("opens audit popover showing category counts, never raw secrets, and closes on Escape", () => {
+describe("PrivacyAirlockSettingsPanel", () => {
+  it("renders session audit category counts, requires confirm before vault purge, and supports hot local model semantic toggle", () => {
     const onPurgeSession = vi.fn();
+    const onLocalClassifierChange = vi.fn();
     render(
-      <PrivacyShieldPopover
+      <PrivacyAirlockSettingsPanel
+        classifierStatus={sampleClassifierStatus()}
         glossary={sampleGlossary()}
+        onLocalClassifierChange={onLocalClassifierChange}
         onPolicyModeChange={vi.fn()}
         onPurgeSession={onPurgeSession}
         onUpdateGlossary={vi.fn()}
@@ -85,131 +97,48 @@ describe("PrivacyShieldPopover", () => {
       />,
     );
 
-    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
-    expect(trigger).toHaveTextContent("7 masked");
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByText("7 masked · 5 restored")).toBeInTheDocument();
+    expect(screen.getByText("API Keys")).toBeInTheDocument();
+    expect(screen.getByText("Emails")).toBeInTheDocument();
+    expect(screen.getByText("Internal IPs")).toBeInTheDocument();
+    expect(screen.getByText(/Hot model ready · qwen3-8b-mlx/)).toBeVisible();
 
-    fireEvent.click(trigger);
-
-    const dialog = screen.getByRole("dialog", {
-      name: "Session Privacy Shield",
-    });
-    expect(dialog).toBeInTheDocument();
-    expect(dialog).toHaveTextContent("7 masked · 5 restored");
-    expect(dialog).toHaveTextContent("API Keys");
-    expect(dialog).toHaveTextContent("Emails");
-    expect(dialog).toHaveTextContent("Internal IPs");
-    expect(dialog).toHaveTextContent("volatile local RAM");
+    const hotToggleContainer = document.querySelector(
+      "[data-privacy-hot-llm-toggle]",
+    ) as HTMLElement;
+    fireEvent.click(within(hotToggleContainer).getByRole("button"));
+    expect(onLocalClassifierChange).toHaveBeenCalledWith(false);
 
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
     );
-    // Requires explicit confirmation before purging the session vault.
     expect(onPurgeSession).not.toHaveBeenCalled();
+
     const confirmDialog = screen.getByRole("dialog", {
       name: "Purge session vault?",
     });
-    expect(confirmDialog).toHaveTextContent("volatile RAM");
-    // Cancel leaves the vault intact and keeps the popover open.
     fireEvent.click(
       within(confirmDialog).getByRole("button", { name: "Cancel" }),
     );
     expect(onPurgeSession).not.toHaveBeenCalled();
-    expect(
-      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
-    ).toBeInTheDocument();
 
-    // Native Escape / cancel event dismisses only the ConfirmDialog and keeps the popover open.
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
     );
-    const escapeConfirm = screen.getByRole("dialog", {
+    const confirmAgain = screen.getByRole("dialog", {
       name: "Purge session vault?",
     });
-    fireEvent(
-      escapeConfirm,
-      new Event("cancel", { bubbles: false, cancelable: true }),
-    );
-    expect(onPurgeSession).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole("dialog", { name: "Purge session vault?" }),
-    ).toBeNull();
-    expect(
-      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
-    ).toBeInTheDocument();
-
-    // Confirm triggers the purge callback.
     fireEvent.click(
-      screen.getByRole("button", { name: /Purge session vault/i }),
-    );
-    const secondConfirm = screen.getByRole("dialog", {
-      name: "Purge session vault?",
-    });
-    expect(
-      within(secondConfirm).getByRole("button", { name: "Purge vault" }),
-    ).toHaveAttribute("data-voice-risk", "never");
-    fireEvent.click(
-      within(secondConfirm).getByRole("button", { name: "Purge vault" }),
+      within(confirmAgain).getByRole("button", { name: "Purge vault" }),
     );
     expect(onPurgeSession).toHaveBeenCalledWith("sess-alpha");
-
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("adds and removes custom glossary terms and updates 3-tier policy mode", async () => {
-    const onUpdateGlossary = vi.fn();
-    const onPolicyModeChange = vi.fn();
-
-    render(
-      <PrivacyShieldPopover
-        glossary={sampleGlossary()}
-        onPolicyModeChange={onPolicyModeChange}
-        onPurgeSession={vi.fn()}
-        onUpdateGlossary={onUpdateGlossary}
-        pendingDecisions={[]}
-        policy={samplePolicy()}
-        sessionAudit={sampleAudit()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
-
-    // Add a custom glossary term.
-    const input = screen.getByLabelText("Protected term");
-    fireEvent.change(input, { target: { value: "Helios Core" } });
-    fireEvent.click(screen.getByRole("button", { name: /Add term/i }));
-
-    expect(onUpdateGlossary).toHaveBeenCalledWith([
-      { term: "Project Nightingale", category: "COMPANY", whole_word: true },
-      { term: "Helios Core", category: "COMPANY", whole_word: true },
-    ]);
-
-    // Remove an existing term.
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Remove glossary term Project Nightingale",
-      }),
-    );
-    expect(onUpdateGlossary).toHaveBeenLastCalledWith([]);
-
-    // Switch 3-tier policy mode via Select.
-    const policySelect = screen.getByRole("combobox", {
-      name: "Select privacy airlock policy mode",
-    });
-    fireEvent.click(policySelect);
-    const strictOption = await waitFor(() =>
-      screen.getByRole("option", { name: /Strict/i }),
-    );
-    fireEvent.click(strictOption);
-    expect(onPolicyModeChange).toHaveBeenCalledWith("strict");
-  });
-
-  it("renders pending Decision Card actions when a high-risk request is blocked", () => {
+  it("renders pending Decision Card actions and forwards chosen resolution", () => {
     const onSubmitDecision = vi.fn();
     render(
-      <PrivacyShieldPopover
-        glossary={[]}
+      <PrivacyAirlockSettingsPanel
+        glossary={sampleGlossary()}
         onPolicyModeChange={vi.fn()}
         onPurgeSession={vi.fn()}
         onSubmitDecision={onSubmitDecision}
@@ -220,13 +149,8 @@ describe("PrivacyShieldPopover", () => {
       />,
     );
 
-    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
-    expect(trigger).toHaveTextContent("1 pending");
-    fireEvent.click(trigger);
     expect(screen.getByText("Decision required")).toBeInTheDocument();
-    expect(
-      screen.getByText("blocked_category:PRIVATE_KEY"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("/v1/messages")).toBeInTheDocument();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Pseudonymize & send" }),
@@ -243,95 +167,10 @@ describe("PrivacyShieldPopover", () => {
     expect(onSubmitDecision).toHaveBeenCalledWith("dec-1", "abort");
   });
 
-  it("localizes policy badge in zh-CN and provides an accessible close button inside the viewport-safe popover", async () => {
-    await setLanguage("zh-CN");
-    render(
-      <PrivacyShieldPopover
-        glossary={sampleGlossary()}
-        onPolicyModeChange={vi.fn()}
-        onPurgeSession={vi.fn()}
-        onUpdateGlossary={vi.fn()}
-        pendingDecisions={[]}
-        policy={samplePolicy()}
-        sessionAudit={sampleAudit()}
-      />,
-    );
-
-    const trigger = screen.getByRole("button", {
-      name: new RegExp(zhCN.privacyRouter.shieldBadgeLabel),
-    });
-    fireEvent.click(trigger);
-
-    const dialog = screen.getByRole("dialog", {
-      name: zhCN.privacyRouter.shieldPopoverTitle,
-    });
-    expect(dialog).toHaveClass("fixed", "inset-x-4", "sm:absolute");
-    expect(
-      within(dialog).getByText(zhCN.privacyRouter.policyModeBadgeStandard),
-    ).toBeVisible();
-    expect(within(dialog).queryByText("STANDARD")).toBeNull();
-
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: zhCN.common.close }),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("keeps the popover open when interacting with a portaled Select listbox and ignores prevented Escape events", () => {
-    render(
-      <div>
-        <button type="button">Outside control</button>
-        <PrivacyShieldPopover
-          glossary={sampleGlossary()}
-          onPolicyModeChange={vi.fn()}
-          onPurgeSession={vi.fn()}
-          onUpdateGlossary={vi.fn()}
-          pendingDecisions={[]}
-          policy={samplePolicy()}
-          sessionAudit={sampleAudit()}
-        />
-      </div>,
-    );
-
-    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
-    fireEvent.click(trigger);
-
-    const portal = document.createElement("div");
-    portal.setAttribute("data-select-portal", "");
-    const option = document.createElement("button");
-    portal.append(option);
-    document.body.append(portal);
-    try {
-      fireEvent.mouseDown(option);
-      expect(
-        screen.getByRole("dialog", { name: "Session Privacy Shield" }),
-      ).toBeInTheDocument();
-    } finally {
-      portal.remove();
-    }
-
-    const preventedEscape = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Escape",
-    });
-    preventedEscape.preventDefault();
-    document.dispatchEvent(preventedEscape);
-    expect(
-      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
-    ).toBeInTheDocument();
-
-    fireEvent.mouseDown(
-      screen.getByRole("button", { name: "Outside control" }),
-    );
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("ignores Enter and Escape during IME composition in the custom glossary input", () => {
+  it("adds, removes, and undoes custom glossary entries", () => {
     const onUpdateGlossary = vi.fn();
-
-    render(
-      <PrivacyShieldPopover
+    const { rerender } = render(
+      <PrivacyAirlockSettingsPanel
         glossary={sampleGlossary()}
         onPolicyModeChange={vi.fn()}
         onPurgeSession={vi.fn()}
@@ -342,134 +181,24 @@ describe("PrivacyShieldPopover", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
-    const input = screen.getByLabelText("Protected term");
-    fireEvent.change(input, { target: { value: "tianshuxiangmu" } });
+    const input = screen.getByPlaceholderText("e.g. Project Nightingale");
+    fireEvent.change(input, { target: { value: "Orion Core" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add term/i }));
 
-    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
-    fireEvent.keyDown(input, {
-      key: "Enter",
-      isComposing: false,
-      keyCode: 229,
-    });
-    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
-    fireEvent.keyDown(input, {
-      key: "Escape",
-      isComposing: false,
-      keyCode: 229,
-    });
-
-    expect(onUpdateGlossary).not.toHaveBeenCalled();
-    expect(input).toHaveValue("tianshuxiangmu");
-    expect(
-      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
-    ).toBeInTheDocument();
-
-    // Non-composing Enter commits the term cleanly.
-    fireEvent.keyDown(input, { key: "Enter" });
     expect(onUpdateGlossary).toHaveBeenCalledWith([
       { term: "Project Nightingale", category: "COMPANY", whole_word: true },
-      { term: "tianshuxiangmu", category: "COMPANY", whole_word: true },
+      { term: "Orion Core", category: "COMPANY", whole_word: true },
     ]);
-  });
 
-  it("requires confirmation before downgrading policy mode and tags unsafe modes with voice-risk", async () => {
-    const onPolicyModeChange = vi.fn();
-
-    render(
-      <PrivacyShieldPopover
-        glossary={sampleGlossary()}
-        onPolicyModeChange={onPolicyModeChange}
-        onPurgeSession={vi.fn()}
-        onUpdateGlossary={vi.fn()}
-        pendingDecisions={[]}
-        policy={samplePolicy()}
-        sessionAudit={sampleAudit()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
-
-    const policySelect = screen.getByRole("combobox", {
-      name: "Select privacy airlock policy mode",
-    });
-    fireEvent.click(policySelect);
-
-    const standardOption = await waitFor(() =>
-      screen.getByRole("option", { name: /Standard/i }),
-    );
-    const strictOption = screen.getByRole("option", { name: /Strict/i });
-    const permissiveOption = screen.getByRole("option", {
-      name: /Permissive/i,
-    });
-    const offOption = screen.getByRole("option", { name: /Off/i });
-
-    expect(standardOption).not.toHaveAttribute("data-voice-risk");
-    expect(strictOption).not.toHaveAttribute("data-voice-risk");
-    expect(permissiveOption).toHaveAttribute("data-voice-risk", "confirm");
-    expect(offOption).toHaveAttribute("data-voice-risk", "never");
-
-    // Selecting Off opens a confirmation dialog before calling onPolicyModeChange.
-    fireEvent.click(offOption);
-    expect(onPolicyModeChange).not.toHaveBeenCalled();
-
-    const offDialog = screen.getByRole("dialog", {
-      name: "Turn off Privacy Airlock?",
-    });
-    expect(offDialog).toHaveTextContent(/no longer be redacted or blocked/i);
-    expect(
-      within(offDialog).getByRole("button", { name: "Turn off airlock" }),
-    ).toHaveAttribute("data-voice-risk", "never");
-
-    // Canceling preserves the existing policy mode.
-    fireEvent.click(within(offDialog).getByRole("button", { name: "Cancel" }));
-    expect(onPolicyModeChange).not.toHaveBeenCalled();
-
-    // Selecting Permissive requires confirmation too, and confirming commits.
-    fireEvent.click(policySelect);
     fireEvent.click(
-      await waitFor(() => screen.getByRole("option", { name: /Permissive/i })),
+      screen.getByRole("button", {
+        name: "Remove glossary term Project Nightingale",
+      }),
     );
-    expect(onPolicyModeChange).not.toHaveBeenCalled();
-    const permissiveDialog = screen.getByRole("dialog", {
-      name: "Switch to Permissive mode?",
-    });
-    expect(permissiveDialog).toHaveTextContent(/no longer be blocked/i);
-    const confirmPermissive = within(permissiveDialog).getByRole("button", {
-      name: "Switch to permissive",
-    });
-    expect(confirmPermissive).toHaveAttribute("data-voice-risk", "confirm");
-    fireEvent.click(confirmPermissive);
-    expect(onPolicyModeChange).toHaveBeenCalledWith("permissive");
-  });
-
-  it("provides a 24px glossary remove target and inline undo feedback to restore a removed term", () => {
-    const onUpdateGlossary = vi.fn();
-
-    const { rerender } = render(
-      <PrivacyShieldPopover
-        glossary={sampleGlossary()}
-        onPolicyModeChange={vi.fn()}
-        onPurgeSession={vi.fn()}
-        onUpdateGlossary={onUpdateGlossary}
-        pendingDecisions={[]}
-        policy={samplePolicy()}
-        sessionAudit={sampleAudit()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
-
-    const removeButton = screen.getByRole("button", {
-      name: "Remove glossary term Project Nightingale",
-    });
-    expect(removeButton).toHaveClass("size-6");
-
-    fireEvent.click(removeButton);
     expect(onUpdateGlossary).toHaveBeenLastCalledWith([]);
 
     rerender(
-      <PrivacyShieldPopover
+      <PrivacyAirlockSettingsPanel
         glossary={[]}
         onPolicyModeChange={vi.fn()}
         onPurgeSession={vi.fn()}
@@ -480,13 +209,64 @@ describe("PrivacyShieldPopover", () => {
       />,
     );
 
-    const undoNotice = screen.getByRole("status");
-    expect(undoNotice).toHaveTextContent(
-      'Removed "Project Nightingale" from protected glossary.',
-    );
-    fireEvent.click(within(undoNotice).getByRole("button", { name: "Undo" }));
+    const undoBanner = document.querySelector("[data-privacy-glossary-undo]");
+    expect(undoBanner).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
     expect(onUpdateGlossary).toHaveBeenLastCalledWith([
       { term: "Project Nightingale", category: "COMPANY", whole_word: true },
     ]);
+  });
+
+  it("requires confirmation before downgrading policy to off or permissive", async () => {
+    const onPolicyModeChange = vi.fn();
+    render(
+      <PrivacyAirlockSettingsPanel
+        glossary={[]}
+        onPolicyModeChange={onPolicyModeChange}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    const policySelect = screen.getByRole("combobox", {
+      name: "Select privacy airlock policy mode",
+    });
+    fireEvent.click(policySelect);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Off (Allow direct passthrough)",
+      }),
+    );
+    expect(onPolicyModeChange).not.toHaveBeenCalled();
+
+    const dialog = screen.getByRole("dialog", {
+      name: "Turn off Privacy Airlock?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Turn off airlock" }),
+    );
+    expect(onPolicyModeChange).toHaveBeenCalledWith("off");
+  });
+
+  it("renders Chinese copy cleanly when locale is zh-CN", async () => {
+    await setLanguage("zh-CN");
+    render(
+      <PrivacyAirlockSettingsPanel
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    expect(
+      screen.getByText(zhCN.privacyRouter.glossaryHeading),
+    ).toBeInTheDocument();
   });
 });

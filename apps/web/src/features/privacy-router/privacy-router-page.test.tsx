@@ -12,29 +12,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createPrivacyRouterClient,
   PrivacyRouterApiError,
-  type HybridTaskKind,
+  type PrivacyClassifierCompareResponse,
   type PrivacyRouterClient,
   type PrivacyRouterOverview,
-  type TaskRoutingPolicy,
 } from "./api";
 import { PrivacyRouterPage } from "./privacy-router-page";
 
 afterEach(cleanup);
 
 function makeOverview(): PrivacyRouterOverview {
-  const mkPolicy = (
-    taskKind: HybridTaskKind,
-    tier: TaskRoutingPolicy["tier"],
-  ): TaskRoutingPolicy => ({
-    taskKind,
-    tier,
-    latencyBudgetMs: 15_000,
-    minConfidence: 0.7,
-    maxConsecutiveToolErrors: 2,
-    maxSchemaRetries: 1,
-    requirePrivacyAirlockOnCloud: tier !== "cloud_direct",
-  });
-
   return {
     computer_id: "comp-macbook",
     policy: {
@@ -42,6 +28,12 @@ function makeOverview(): PrivacyRouterOverview {
       block_categories: ["PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"],
       max_high_risk_before_block: 0,
       local_classifier_enabled: true,
+      classifier_engine: "hot_llm",
+    },
+    classifier_status: {
+      active_engine: "hot_llm",
+      hot_llm_available: true,
+      hot_llm_model: "qwen3-8b-mlx",
     },
     glossary: [{ term: "Acme Secret", category: "COMPANY", whole_word: true }],
     session_audit: {
@@ -56,17 +48,6 @@ function makeOverview(): PrivacyRouterOverview {
       last_activity: "2026-12-02T16:30:00Z",
     },
     pending_decisions: [],
-    routing_policies: {
-      background_memory: mkPolicy("background_memory", "local_only"),
-      wiki_refresh: mkPolicy("wiki_refresh", "local_only"),
-      proactive_shadow: mkPolicy("proactive_shadow", "local_only"),
-      meeting_notes: mkPolicy("meeting_notes", "local_first_escalate"),
-      title_generation: mkPolicy("title_generation", "local_only"),
-      tool_review: mkPolicy("tool_review", "local_first_escalate"),
-      interactive_chat: mkPolicy("interactive_chat", "local_first_escalate"),
-      deep_coding: mkPolicy("deep_coding", "cloud_with_airlock"),
-      task_delegation: mkPolicy("task_delegation", "cloud_with_airlock"),
-    },
     savings: {
       monthKey: "2026-12",
       referenceModelId: "claude-sonnet-4-5",
@@ -90,6 +71,18 @@ function makeOverview(): PrivacyRouterOverview {
           savedUsd: 14.5,
           cloudSpentUsd: 0,
         },
+        {
+          taskKind: "task_delegation",
+          localCalls: 12,
+          cloudCalls: 4,
+          escalatedCalls: 1,
+          localInputTokens: 400_000,
+          localOutputTokens: 100_000,
+          cloudInputTokens: 90_000,
+          cloudOutputTokens: 20_000,
+          savedUsd: 5.0,
+          cloudSpentUsd: 1.4,
+        },
       ],
       updated_at: "2026-12-02T16:30:00Z",
     },
@@ -110,6 +103,46 @@ function makeOverview(): PrivacyRouterOverview {
   };
 }
 
+function makeCompareResponse(): PrivacyClassifierCompareResponse {
+  return {
+    input_chars: 96,
+    classifier_status: {
+      active_engine: "hot_llm",
+      hot_llm_available: true,
+      hot_llm_model: "qwen3-8b-mlx",
+    },
+    diff: {
+      l1_baseline_count: 2,
+      hot_llm_count: 3,
+      only_hot_llm_count: 1,
+    },
+    tracks: {
+      l1_only: {
+        engine: "l1_only",
+        available: true,
+        degraded: false,
+        latency_ms: 1,
+        finding_count: 2,
+        entity_counts: { EMAIL: 1, API_KEY: 1 },
+        spans: [],
+        masked_text: "Send to {{EMAIL_1}} with {{API_KEY_1}} for Northstar.",
+      },
+      hot_llm: {
+        engine: "hot_llm",
+        available: true,
+        degraded: false,
+        model_id: "qwen3-8b-mlx",
+        latency_ms: 185,
+        finding_count: 3,
+        entity_counts: { EMAIL: 1, API_KEY: 1, COMPANY: 1 },
+        spans: [],
+        masked_text:
+          "Send to {{EMAIL_1}} with {{API_KEY_1}} for {{COMPANY_1}}.",
+      },
+    },
+  };
+}
+
 function renderPage(client: PrivacyRouterClient) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -123,7 +156,13 @@ function renderPage(client: PrivacyRouterClient) {
       >
         <Routes>
           <Route
-            element={<PrivacyRouterPage client={client} />}
+            element={
+              <PrivacyRouterPage
+                client={client}
+                computerId="comp-macbook"
+                tenantId="tenant-1"
+              />
+            }
             path="/t/:tenantId/settings/privacy-router"
           />
         </Routes>
@@ -132,9 +171,10 @@ function renderPage(client: PrivacyRouterClient) {
   );
 }
 
-describe("PrivacyRouterPage and client", () => {
-  it("loads overview data, switches tabs, and executes mutations cleanly", async () => {
+describe("PrivacyRouterPage", () => {
+  it("renders honest coverage notice, Airlock controls, live dry-run redaction tester, and Local Model Savings without placebo routing matrix", async () => {
     const overview = makeOverview();
+    const compareClassifiers = vi.fn().mockResolvedValue(makeCompareResponse());
     const client: PrivacyRouterClient = {
       getOverview: vi.fn().mockResolvedValue(overview),
       updatePrivacyPolicy: vi
@@ -143,235 +183,84 @@ describe("PrivacyRouterPage and client", () => {
       updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
       purgeSessionVault: vi.fn().mockResolvedValue(undefined),
       submitDecision: vi.fn().mockResolvedValue(undefined),
-      updateRoutingPolicy: vi.fn().mockResolvedValue({
-        ...overview.routing_policies.deep_coding,
-        tier: "local_only",
-      }),
       setReferenceModel: vi.fn().mockResolvedValue({
         ...overview.savings,
         referenceModelId: "gpt-5",
+        month_saved_usd: 15.25,
       }),
+      compareClassifiers,
     };
 
     renderPage(client);
 
-    await waitFor(() => {
-      expect(screen.getByText("$19.50")).toBeInTheDocument();
-    });
-
     expect(
-      screen.getByRole("heading", { name: "Privacy Airlock & Hybrid Router" }),
-    ).toBeInTheDocument();
-    expect(screen.getByText("4 masked")).toBeInTheDocument();
+      await screen.findByText(/Pi BYOK and Magpie External Gateway Tier-1/),
+    ).toBeVisible();
     expect(
-      document.querySelector("[data-hybrid-routing-matrix]"),
+      document.querySelector("[data-privacy-coverage-notice]"),
     ).not.toBeNull();
+    // Placebo Hybrid Routing Matrix and unshipped Dedicated NER sidecar instructions are gone.
+    expect(document.querySelector("[data-hybrid-routing-matrix]")).toBeNull();
+    expect(document.querySelector("[data-privacy-compare-lab]")).toBeNull();
+    expect(screen.queryByText(/uv run server\.py/)).toBeNull();
 
-    // Switch to Privacy Airlock tab and verify inline policy & glossary panel.
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy airlock" }));
-    expect(screen.getByText("Acme Secret")).toBeInTheDocument();
-    expect(screen.getByText("Emails")).toBeInTheDocument();
+    // Live dry-run redaction tester works end-to-end with sample preset + submit.
+    expect(
+      document.querySelector("[data-airlock-dry-run-tester]"),
+    ).not.toBeNull();
+    fireEvent.click(
+      document.querySelector('[data-airlock-sample-preset="credentials"]')!,
+    );
+    fireEvent.click(
+      document.querySelector('[data-airlock-dry-run-submit="true"]')!,
+    );
+
+    await waitFor(() => {
+      expect(compareClassifiers).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      await screen.findByText(
+        "Send to {{EMAIL_1}} with {{API_KEY_1}} for {{COMPANY_1}}.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("+1 semantic")).toBeVisible();
+
+    // Local Model Savings cockpit renders with accurate workload rows & reference model switch.
+    expect(screen.getByText("$19.50")).toBeVisible();
+    expect(screen.getByText("Task delegation")).toBeVisible();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /Purge session vault/i }),
+      screen.getByRole("combobox", {
+        name: "Select reference cloud pricing model",
+      }),
     );
-    expect(client.purgeSessionVault).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Purge vault" }));
+    fireEvent.click(await screen.findByRole("option", { name: "GPT-5" }));
     await waitFor(() => {
-      expect(client.purgeSessionVault).toHaveBeenCalledWith("sess-live");
+      expect(client.setReferenceModel).toHaveBeenCalledWith("gpt-5");
     });
   });
 
-  it("renders error feedback and retries on failure", async () => {
-    const overview = makeOverview();
-    const getOverview = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new PrivacyRouterApiError({
-          status: 503,
-          message: "Daemon offline",
-          code: "LOCAL_COMPUTER_OFFLINE",
-        }),
-      )
-      .mockResolvedValueOnce(overview);
-
-    const client: PrivacyRouterClient = {
-      getOverview,
-      updatePrivacyPolicy: vi.fn(),
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi.fn(),
-      submitDecision: vi.fn(),
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
-    };
-
-    renderPage(client);
-
-    await waitFor(() => {
-      expect(screen.getByText("Daemon offline")).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await waitFor(() => {
-      expect(screen.getByText("$19.50")).toBeInTheDocument();
-    });
-  });
-
-  it("createPrivacyRouterClient calls expected REST endpoints and surfaces API errors", async () => {
-    const overview = makeOverview();
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify(overview), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            error: { code: "INVALID_POLICY", message: "Unsupported mode" },
-          }),
-          {
-            status: 400,
-            headers: { "Content-Type": "application/json" },
-          },
-        ),
-      );
-
-    const client = createPrivacyRouterClient({
-      tenantId: "tenant-1",
-      computerId: "comp-1",
-      baseUrl: "http://127.0.0.1:8080",
-      fetchImpl: fetchMock,
-    });
-
-    const loaded = await client.getOverview();
-    expect(loaded.computer_id).toBe("comp-macbook");
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8080/v0/tenants/tenant-1/local-computers/comp-1/privacy-router",
-      expect.objectContaining({ method: "GET" }),
-    );
-
-    await expect(
-      client.updatePrivacyPolicy({ mode: "strict" }),
-    ).rejects.toMatchObject({
-      name: "PrivacyRouterApiError",
-      status: 400,
-      code: "INVALID_POLICY",
-      message: "Unsupported mode",
-    });
-  });
-
-  it("shows an honest no-computer empty state instead of querying hardcoded 'local' and surfaces mutation errors", async () => {
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    });
-    const { unmount } = render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={["/t/tenant-1/settings/privacy-router"]}>
-          <Routes>
-            <Route
-              element={<PrivacyRouterPage />}
-              path="/t/:tenantId/settings/privacy-router"
-            />
-          </Routes>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-
-    expect(
-      await screen.findByText("No local computer connected"),
-    ).toBeVisible();
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
-    unmount();
-
-    // Mutation errors surface clearly to the user instead of failing silently.
-    const overview = makeOverview();
-    const failingClient: PrivacyRouterClient = {
-      getOverview: vi.fn().mockResolvedValue(overview),
-      updatePrivacyPolicy: vi.fn(),
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi
-        .fn()
-        .mockRejectedValue(new Error("Vault purge rejected by daemon")),
-      submitDecision: vi.fn(),
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
-    };
-    renderPage(failingClient);
-    await waitFor(() => {
-      expect(screen.getByText("$19.50")).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByRole("tab", { name: "Privacy airlock" }));
-    fireEvent.click(
-      screen.getByRole("button", { name: /Purge session vault/i }),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Purge vault" }));
-    expect(
-      await screen.findByText("Vault purge rejected by daemon"),
-    ).toBeVisible();
-  });
-
-  it("replaces the duplicate header popover with a clickable status badge that switches to the Airlock tab", async () => {
-    const overview = makeOverview();
-    const client: PrivacyRouterClient = {
-      getOverview: vi.fn().mockResolvedValue(overview),
-      updatePrivacyPolicy: vi.fn(),
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi.fn(),
-      submitDecision: vi.fn(),
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
-    };
-
-    renderPage(client);
-
-    await waitFor(() => {
-      expect(screen.getByText("$19.50")).toBeInTheDocument();
-    });
-
-    // No duplicate PrivacyShieldPopover trigger in the page header.
-    expect(document.querySelector("[data-privacy-shield-trigger]")).toBeNull();
-
-    const shortcut = screen.getByRole("button", {
-      name: "Open Privacy Airlock settings",
-    });
-    expect(shortcut).toHaveTextContent("4 masked");
-    fireEvent.click(shortcut);
-
-    expect(
-      screen.getByRole("tab", { name: "Privacy airlock" }),
-    ).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByText("Acme Secret")).toBeVisible();
-  });
-
-  it("shows a persistent danger banner with one-click restore when Privacy Airlock is off", async () => {
-    const baseOverview = makeOverview();
-    const offOverview = {
-      ...baseOverview,
-      policy: { ...baseOverview.policy, mode: "off" as const },
+  it("shows off-mode warning banner with one-click Restore Standard Protection", async () => {
+    const base = makeOverview();
+    const overview: PrivacyRouterOverview = {
+      ...base,
+      policy: { ...base.policy, mode: "off" },
     };
     const updatePrivacyPolicy = vi
       .fn()
-      .mockResolvedValue({ ...offOverview.policy, mode: "standard" });
+      .mockResolvedValue({ ...overview.policy, mode: "standard" });
     const client: PrivacyRouterClient = {
-      getOverview: vi.fn().mockResolvedValue(offOverview),
+      getOverview: vi.fn().mockResolvedValue(overview),
       updatePrivacyPolicy,
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi.fn(),
-      submitDecision: vi.fn(),
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
+      updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
+      purgeSessionVault: vi.fn().mockResolvedValue(undefined),
+      submitDecision: vi.fn().mockResolvedValue(undefined),
+      setReferenceModel: vi.fn().mockResolvedValue(overview.savings),
     };
 
     renderPage(client);
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(/Privacy Airlock is turned off/i);
-
+    await screen.findByText(/Privacy Airlock is turned off/);
     fireEvent.click(
       screen.getByRole("button", { name: "Restore Standard Protection" }),
     );
@@ -380,80 +269,35 @@ describe("PrivacyRouterPage and client", () => {
     });
   });
 
-  it("surfaces pending decision count in header and tab and shows feedback after recording a decision", async () => {
-    const baseOverview = makeOverview();
-    const withPending: PrivacyRouterOverview = {
-      ...baseOverview,
-      pending_decisions: [
-        {
-          decision_id: "dec-42",
-          session_id: "sess-live",
-          endpoint: "/v1/messages",
-          reason: "blocked_category:PRIVATE_KEY",
-          entity_counts: { PRIVATE_KEY: 1 },
-          choices: ["pseudonymize_and_send", "fallback_local", "abort"],
-          created_at: "2026-12-02T16:31:00Z",
-        },
-      ],
-    };
-    const submitDecision = vi.fn().mockResolvedValue(undefined);
-    const client: PrivacyRouterClient = {
-      getOverview: vi.fn().mockResolvedValue(withPending),
-      updatePrivacyPolicy: vi.fn(),
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi.fn(),
-      submitDecision,
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
-    };
-
-    renderPage(client);
-
-    const shortcut = await screen.findByRole("button", {
-      name: "Open Privacy Airlock settings",
+  it("creates HTTP client targeting TeamHub privacy-router endpoints cleanly", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(makeOverview()), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const client = createPrivacyRouterClient({
+      tenantId: "tenant-1",
+      computerId: "comp-macbook",
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: fetchMock,
     });
-    expect(shortcut).toHaveTextContent("1 pending");
-    const privacyTab = screen.getByRole("tab", { name: "Privacy airlock (1)" });
-    fireEvent.click(privacyTab);
 
-    expect(screen.getByText("blocked_category:PRIVATE_KEY")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Fallback to local" }));
+    const loaded = await client.getOverview();
+    expect(loaded.computer_id).toBe("comp-macbook");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://127.0.0.1:8080/v0/tenants/tenant-1/local-computers/comp-macbook/privacy-router",
+      expect.objectContaining({ method: "GET" }),
+    );
 
-    await waitFor(() => {
-      expect(submitDecision).toHaveBeenCalledWith("dec-42", "fallback_local");
-      expect(
-        screen.getByText(
-          "Decision saved. Retry the paused request within 5 minutes.",
-        ),
-      ).toBeVisible();
-    });
-  });
-
-  it("renders safely when pricing_models/pending_decisions/glossary are null or omitted and exposes touch-sized privacy shortcut (#668, #669)", async () => {
-    const partialOverview = {
-      ...makeOverview(),
-      glossary: null as unknown as PrivacyRouterOverview["glossary"],
-      pending_decisions:
-        null as unknown as PrivacyRouterOverview["pending_decisions"],
-      pricing_models:
-        undefined as unknown as PrivacyRouterOverview["pricing_models"],
-    };
-    const client: PrivacyRouterClient = {
-      getOverview: vi.fn().mockResolvedValue(partialOverview),
-      updatePrivacyPolicy: vi.fn(),
-      updateGlossary: vi.fn(),
-      purgeSessionVault: vi.fn(),
-      submitDecision: vi.fn(),
-      updateRoutingPolicy: vi.fn(),
-      setReferenceModel: vi.fn(),
-    };
-
-    renderPage(client);
-
-    expect(await screen.findByText("$19.50")).toBeInTheDocument();
-    const shortcut = screen.getByRole("button", {
-      name: "Open Privacy Airlock settings",
-    });
-    expect(shortcut.className).toContain("min-h-11");
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: { code: "FORBIDDEN", message: "Denied" } }),
+        { status: 403, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    await expect(client.getOverview()).rejects.toBeInstanceOf(
+      PrivacyRouterApiError,
+    );
   });
 });

@@ -4668,50 +4668,6 @@ teamhub privacy policy set --mode permissive --reason "Local smoke test" --json
 {"command":["privacy","policy","set"],"description":"Update Privacy Airlock policy; tightening applies immediately while any downgrade requires Sponsor confirmation (exit 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"properties":{"mode":{"enum":["strict","standard","permissive","off"]},"block_categories":{"type":"array","items":{"type":"string"}},"max_high_risk_before_block":{"type":"integer","minimum":0,"maximum":1000},"local_classifier_enabled":{"type":"boolean"},"reason":{"type":"string","maxLength":240}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["applied","computer_id","policy"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"policy":{"type":"object","additionalProperties":false,"required":["mode","block_categories","max_high_risk_before_block","local_classifier_enabled"],"properties":{"mode":{"enum":["strict","standard","permissive","off"]},"block_categories":{"type":"array","items":{"type":"string"}},"max_high_risk_before_block":{"type":"integer","minimum":0},"local_classifier_enabled":{"type":"boolean"}}}}},{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}}]},"cli":{"usage":["[--mode strict|standard|permissive|off] [--block-categories a,b] [--max-high-risk <n>] [--local-classifier true|false] [--reason <text>]"],"arguments":[],"options":{"--mode":{"description":"Policy posture: strict, standard, permissive, or off."},"--block-categories":{"description":"Comma-separated entity categories to block."},"--max-high-risk":{"description":"Maximum high-risk entities allowed before blocking (0-1000)."},"--local-classifier":{"description":"Enable or disable local classifier: true or false."},"--reason":{"description":"Optional short rationale shown on Sponsor confirmation cards if downgraded."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Server compares against the live policy and dynamically escalates any posture downgrade to a Tier C Sponsor confirmation card (exit code 6)."]}}
 ",
   },
-  "privacy routing list": {
-    "help": "exit 0
-teamhub privacy routing list [flags]
-List per-task hybrid local/cloud privacy routing policies.
-
-Options:
-  --json  Return machine-readable JSON.
-  --help  Show this offline command reference.
-  -h  Show help.
-  --schema  Show offline input and output schemas.
-Examples:
-teamhub privacy routing list --json
-",
-    "schema": "exit 0
-{"command":["privacy","routing","list"],"description":"List per-task hybrid local/cloud privacy routing policies.","read_only":true,"input_schema":{"type":"object","additionalProperties":false,"properties":{}},"output_schema":{"type":"object","additionalProperties":false,"required":["computer_id","routes"],"properties":{"computer_id":{"type":"string"},"routes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["task_kind","tier","latency_budget_ms","min_confidence","max_consecutive_tool_errors","max_schema_retries","require_privacy_airlock_on_cloud"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"latency_budget_ms":{"type":"integer","minimum":0},"min_confidence":{"type":"number","minimum":0,"maximum":1},"max_consecutive_tool_errors":{"type":"integer","minimum":0},"max_schema_retries":{"type":"integer","minimum":0},"require_privacy_airlock_on_cloud":{"type":"boolean"}}}}}},"cli":{"usage":["[flags]"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
-",
-  },
-  "privacy routing set": {
-    "help": "exit 0
-teamhub privacy routing set <task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]
-Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).
-
-Arguments:
-  <task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation.
-
-Options:
-  --tier <value>  Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct.
-  --require-airlock <value>  Require Privacy Airlock on cloud escalation: true or false.
-  --latency-budget-ms <value>  Optional latency budget in milliseconds (1-3600000).
-  --min-confidence <value>  Optional minimum confidence threshold (0-1).
-  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
-  --json  Return machine-readable JSON.
-  --help  Show this offline command reference.
-  -h  Show help.
-  --schema  Show offline input and output schemas.
-  --operation-id <value>  Stable operation identity for recovery.
-Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6).
-Examples:
-teamhub privacy routing set background_memory --tier local_only --json
-",
-    "schema": "exit 0
-{"command":["privacy","routing","set"],"description":"Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).","read_only":false,"input_schema":{"type":"object","additionalProperties":false,"required":["task_kind"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"require_privacy_airlock_on_cloud":{"type":"boolean"},"latency_budget_ms":{"type":"integer","minimum":1,"maximum":3600000},"min_confidence":{"type":"number","minimum":0,"maximum":1},"reason":{"type":"string","maxLength":240}}},"output_schema":{"oneOf":[{"type":"object","additionalProperties":false,"required":["applied","computer_id","route"],"properties":{"applied":{"type":"boolean"},"computer_id":{"type":"string"},"route":{"type":"object","additionalProperties":false,"required":["task_kind","tier","latency_budget_ms","min_confidence","max_consecutive_tool_errors","max_schema_retries","require_privacy_airlock_on_cloud"],"properties":{"task_kind":{"enum":["background_memory","wiki_refresh","proactive_shadow","meeting_notes","title_generation","tool_review","interactive_chat","deep_coding","task_delegation"]},"tier":{"enum":["local_only","local_first_escalate","cloud_with_airlock","cloud_direct"]},"latency_budget_ms":{"type":"integer","minimum":0},"min_confidence":{"type":"number","minimum":0,"maximum":1},"max_consecutive_tool_errors":{"type":"integer","minimum":0},"max_schema_retries":{"type":"integer","minimum":0},"require_privacy_airlock_on_cloud":{"type":"boolean"}}}}},{"type":"object","additionalProperties":false,"required":["status","approval_request_id","room_id","message_id","expires_at","action_code","action_summary"],"properties":{"status":{"const":"pending_confirmation","description":"Waiting for Sponsor approval via a cli_action_confirmation card."},"approval_request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Decision ID of the pending Sponsor confirmation card."},"room_id":{"type":"string","minLength":1,"maxLength":128,"description":"Room holding the Sponsor confirmation card."},"message_id":{"type":"string","minLength":1,"maxLength":128,"description":"Message ID of the Sponsor confirmation card."},"expires_at":{"type":"string","format":"date-time","description":"RFC 3339 UTC timestamp when this confirmation card expires."},"action_code":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[a-z][a-z0-9_]*(?:\\\\.[a-z][a-z0-9_]*){1,2}$","description":"Registered static 2- to 3-segment action code for the pending action."},"action_summary":{"type":"string","minLength":1,"maxLength":512,"description":"Server-authored summary of the pending action."}}}]},"cli":{"usage":["<task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]"],"arguments":["<task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation."],"options":{"--tier":{"description":"Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct."},"--require-airlock":{"description":"Require Privacy Airlock on cloud escalation: true or false."},"--latency-budget-ms":{"description":"Optional latency budget in milliseconds (1-3600000)."},"--min-confidence":{"description":"Optional minimum confidence threshold (0-1)."},"--reason":{"description":"Optional short rationale shown on Sponsor confirmation cards if downgraded."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true},"--operation-id":{"description":"Stable operation identity for recovery."}},"notes":["Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6)."]}}
-",
-  },
   "privacy savings get": {
     "help": "exit 0
 teamhub privacy savings get [flags]
@@ -7860,38 +7816,6 @@ Server compares against the live policy and dynamically escalates any posture do
 Examples:
 teamhub privacy policy set --mode strict --json
 teamhub privacy policy set --mode permissive --reason "Local smoke test" --json
-
-teamhub privacy routing list [flags]
-List per-task hybrid local/cloud privacy routing policies.
-
-Options:
-  --json  Return machine-readable JSON.
-  --help  Show this offline command reference.
-  -h  Show help.
-  --schema  Show offline input and output schemas.
-Examples:
-teamhub privacy routing list --json
-
-teamhub privacy routing set <task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]
-Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).
-
-Arguments:
-  <task-kind>  One of: background_memory, wiki_refresh, proactive_shadow, meeting_notes, title_generation, tool_review, interactive_chat, deep_coding, task_delegation.
-
-Options:
-  --tier <value>  Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct.
-  --require-airlock <value>  Require Privacy Airlock on cloud escalation: true or false.
-  --latency-budget-ms <value>  Optional latency budget in milliseconds (1-3600000).
-  --min-confidence <value>  Optional minimum confidence threshold (0-1).
-  --reason <value>  Optional short rationale shown on Sponsor confirmation cards if downgraded.
-  --json  Return machine-readable JSON.
-  --help  Show this offline command reference.
-  -h  Show help.
-  --schema  Show offline input and output schemas.
-  --operation-id <value>  Stable operation identity for recovery.
-Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6).
-Examples:
-teamhub privacy routing set background_memory --tier local_only --json
 
 teamhub privacy glossary add <term> --category <category> [--case-sensitive] [--whole-word]
 Add or update one protected term in the Privacy Airlock glossary (never replaces the full glossary).

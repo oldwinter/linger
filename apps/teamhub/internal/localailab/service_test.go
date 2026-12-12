@@ -3,7 +3,6 @@ package localailab
 import (
 	"context"
 	"errors"
-	"math"
 	"sync"
 	"testing"
 
@@ -165,28 +164,22 @@ func TestLocalAiLabValidationAndFailClosedAirlock(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for negative threshold, got %v", err)
 	}
 
-	// Unknown taskKind and unsupported tier are rejected.
-	badKind := clonePrivacyRouterConfig(base)
-	badKind.RoutingPolicies["__proto__"] = TaskRoutingPolicy{Tier: "local_only"}
-	if _, err := svc.SavePrivacyRouterConfig(ctx, badKind); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for unknown taskKind, got %v", err)
+	// Unsupported classifier engine is rejected; legacy engines normalize to hot_llm.
+	badEngine := clonePrivacyRouterConfig(base)
+	badEngine.Policy.ClassifierEngine = "external_cloud"
+	if _, err := svc.SavePrivacyRouterConfig(ctx, badEngine); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unsupported classifier engine, got %v", err)
 	}
-
-	badTier := clonePrivacyRouterConfig(base)
-	p := badTier.RoutingPolicies["deep_coding"]
-	p.Tier = "cloud_unfiltered"
-	badTier.RoutingPolicies["deep_coding"] = p
-	if _, err := svc.SavePrivacyRouterConfig(ctx, badTier); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for unknown tier, got %v", err)
-	}
-
-	// NaN MinConfidence is rejected.
-	nanConf := clonePrivacyRouterConfig(base)
-	pNan := nanConf.RoutingPolicies["deep_coding"]
-	pNan.MinConfidence = math.NaN()
-	nanConf.RoutingPolicies["deep_coding"] = pNan
-	if _, err := svc.SavePrivacyRouterConfig(ctx, nanConf); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for NaN confidence, got %v", err)
+	for _, legacyEngine := range []string{"dedicated_ner", "cascade"} {
+		legacyCfg := clonePrivacyRouterConfig(base)
+		legacyCfg.Policy.ClassifierEngine = legacyEngine
+		saved, err := svc.SavePrivacyRouterConfig(ctx, legacyCfg)
+		if err != nil {
+			t.Fatalf("legacy engine %q should normalize cleanly: %v", legacyEngine, err)
+		}
+		if saved.Policy.ClassifierEngine != "hot_llm" || !saved.Policy.LocalClassifierEnabled {
+			t.Fatalf("legacy engine %q normalized to %+v, want hot_llm/enabled=true", legacyEngine, saved.Policy)
+		}
 	}
 
 	// Invalid ReferenceModelID (leading dash or whitespace) is rejected.
@@ -205,23 +198,9 @@ func TestLocalAiLabValidationAndFailClosedAirlock(t *testing.T) {
 	if _, err := svc.SavePrivacyRouterConfig(ctx, hugeGlossary); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for oversized glossary, got %v", err)
 	}
-
-	// cloud_with_airlock forces RequirePrivacyAirlockOnCloud=true fail-closed.
-	downgrade := clonePrivacyRouterConfig(base)
-	dc := downgrade.RoutingPolicies["deep_coding"]
-	dc.Tier = "cloud_with_airlock"
-	dc.RequirePrivacyAirlockOnCloud = false
-	downgrade.RoutingPolicies["deep_coding"] = dc
-	saved, err := svc.SavePrivacyRouterConfig(ctx, downgrade)
-	if err != nil {
-		t.Fatalf("save cloud_with_airlock: %v", err)
-	}
-	if !saved.RoutingPolicies["deep_coding"].RequirePrivacyAirlockOnCloud {
-		t.Fatalf("cloud_with_airlock must force RequirePrivacyAirlockOnCloud=true")
-	}
 }
 
-func TestLocalAiLabDecodeCorruptedDBRowFailsClosed(t *testing.T) {
+func TestLocalAiLabDecodeCorruptedAndLegacyDBRowFailsClosed(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := &fakeConfigStore{
@@ -229,10 +208,18 @@ func TestLocalAiLabDecodeCorruptedDBRowFailsClosed(t *testing.T) {
 			"tenant_1::comp_1": {
 				TenantID:            "tenant_1",
 				ComputerID:          "comp_1",
-				PolicyJson:          []byte(`{"mode":"evil_mode","block_categories":["PRIVATE_KEY","bad cat!"],"max_high_risk_before_block":-5}`),
+				PolicyJson:          []byte(`{"mode":"evil_mode","block_categories":["PRIVATE_KEY","bad cat!"],"max_high_risk_before_block":-5,"classifier_engine":"dedicated_ner","ner_endpoint":"http://127.0.0.1:18421","hybrid_escalation":{"enabled":true}}`),
 				GlossaryJson:        []byte(`[{"term":"ValidTerm","category":"CUSTOM_TERM"},{"term":"bad\u0000term","category":"CUSTOM_TERM"}]`),
 				RoutingPoliciesJson: []byte(`{"deep_coding":{"tier":"cloud_with_airlock","latencyBudgetMs":-1,"minConfidence":5.0,"requirePrivacyAirlockOnCloud":false},"evil_kind":{"tier":"cloud_direct"}}`),
 				ReferenceModelID:    "--bad-model",
+			},
+			"tenant_1::comp_cascade": {
+				TenantID:            "tenant_1",
+				ComputerID:          "comp_cascade",
+				PolicyJson:          []byte(`{"mode":"strict","classifier_engine":"cascade"}`),
+				GlossaryJson:        []byte(`[]`),
+				RoutingPoliciesJson: []byte(`{"meeting_notes":{"tier":"local_only"}}`),
+				ReferenceModelID:    "gpt-5",
 			},
 		},
 		mesh: map[string]store.LocalComputeMeshConfig{},
@@ -248,21 +235,25 @@ func TestLocalAiLabDecodeCorruptedDBRowFailsClosed(t *testing.T) {
 	if cfg.Policy.MaxHighRiskBeforeBlock != 0 {
 		t.Fatalf("negative threshold should fall back to 0, got %d", cfg.Policy.MaxHighRiskBeforeBlock)
 	}
+	if cfg.Policy.ClassifierEngine != "hot_llm" || !cfg.Policy.LocalClassifierEnabled {
+		t.Fatalf("legacy dedicated_ner row should normalize to hot_llm, got %+v", cfg.Policy)
+	}
 	if len(cfg.Policy.BlockCategories) != 1 || cfg.Policy.BlockCategories[0] != "PRIVATE_KEY" {
 		t.Fatalf("unexpected sanitized block categories: %v", cfg.Policy.BlockCategories)
 	}
 	if len(cfg.Glossary) != 1 || cfg.Glossary[0].Term != "ValidTerm" {
 		t.Fatalf("unexpected sanitized glossary: %+v", cfg.Glossary)
 	}
-	if _, exists := cfg.RoutingPolicies["evil_kind"]; exists {
-		t.Fatalf("unknown routing taskKind must be dropped on decode")
-	}
-	dc := cfg.RoutingPolicies["deep_coding"]
-	if !dc.RequirePrivacyAirlockOnCloud || dc.LatencyBudgetMs <= 0 || dc.MinConfidence < 0 || dc.MinConfidence > 1 {
-		t.Fatalf("corrupted routing policy was not normalized fail-closed: %+v", dc)
-	}
 	if cfg.ReferenceModelID != "claude-sonnet-4-5" {
 		t.Fatalf("invalid stored reference model should fall back to default, got %q", cfg.ReferenceModelID)
+	}
+
+	cascadeCfg, err := svc.GetPrivacyRouterConfig(ctx, "tenant_1", "comp_cascade")
+	if err != nil {
+		t.Fatalf("GetPrivacyRouterConfig(cascade): %v", err)
+	}
+	if cascadeCfg.Policy.Mode != "strict" || cascadeCfg.Policy.ClassifierEngine != "hot_llm" || !cascadeCfg.Policy.LocalClassifierEnabled {
+		t.Fatalf("legacy cascade row should normalize to hot_llm, got %+v", cascadeCfg.Policy)
 	}
 }
 
@@ -284,13 +275,10 @@ func TestLocalAiLabInMemoryConcurrentAccessIsRaceFree(t *testing.T) {
 					t.Errorf("worker %d get: %v", id, err)
 					return
 				}
-				// Mutate returned map and slices aggressively to ensure deep copy isolation.
+				// Mutate returned slices aggressively to ensure deep copy isolation.
 				cfg.Policy.Mode = "strict"
 				cfg.Policy.BlockCategories = append(cfg.Policy.BlockCategories, "EMAIL")
 				cfg.Glossary = append(cfg.Glossary, GlossaryEntry{Term: "Codename", Category: "CUSTOM_TERM"})
-				p := cfg.RoutingPolicies["meeting_notes"]
-				p.Tier = "local_only"
-				cfg.RoutingPolicies["meeting_notes"] = p
 
 				saved, err := svc.SavePrivacyRouterConfig(ctx, cfg)
 				if err != nil {
@@ -298,7 +286,6 @@ func TestLocalAiLabInMemoryConcurrentAccessIsRaceFree(t *testing.T) {
 					return
 				}
 				// Mutate returned saved object after Save returns.
-				saved.RoutingPolicies["meeting_notes"] = TaskRoutingPolicy{Tier: "cloud_direct"}
 				if len(saved.Policy.BlockCategories) > 0 {
 					saved.Policy.BlockCategories[0] = "MUTATED"
 				}

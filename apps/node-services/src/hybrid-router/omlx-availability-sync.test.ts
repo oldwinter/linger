@@ -10,7 +10,6 @@ import {
   probeLoopbackOmlxAvailability,
   startOmlxAvailabilitySync,
 } from "./omlx-availability-sync.js";
-import { createHybridTaskRouter } from "./router.js";
 import { createHybridRouterRuntimeBridge } from "./runtime-bridge.js";
 import { createSavingsLedger } from "./savings-ledger.js";
 
@@ -110,10 +109,8 @@ describe("omlx-availability-sync", () => {
     );
 
     const observedBytes: number[] = [];
-    const router = createHybridTaskRouter({ logger });
     const ledger = createSavingsLedger({ logger });
     const runtimeBridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger,
       onAvailabilityChange: (snapshot) => {
@@ -262,7 +259,6 @@ describe("omlx-availability-sync", () => {
       level: "off",
     });
     const runtimeBridge = createHybridRouterRuntimeBridge({
-      router: createHybridTaskRouter({ logger }),
       ledger: createSavingsLedger({ logger }),
       logger,
     });

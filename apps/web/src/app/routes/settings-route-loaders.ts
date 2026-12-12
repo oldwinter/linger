@@ -16,8 +16,6 @@ export type SettingsRouteKey =
   | "services"
   | "system"
   | "privacy-router"
-  | "ambient-recall"
-  | "model-arena"
   | "about";
 
 export async function loadSettingsRoute(
@@ -102,18 +100,6 @@ export async function loadSettingsRoute(
         Component: (
           await import("@/features/privacy-router/privacy-router-page")
         ).PrivacyRouterPage,
-      };
-    case "ambient-recall":
-      return {
-        Component: (
-          await import("@/features/ambient-recall/ambient-recall-page")
-        ).AmbientRecallPage,
-      };
-    case "model-arena":
-      return {
-        Component: (
-          await import("@/features/model-arena-forge/model-arena-forge-page")
-        ).ModelArenaForgePage,
       };
     case "about":
       return {

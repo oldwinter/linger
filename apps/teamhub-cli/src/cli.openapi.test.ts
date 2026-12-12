@@ -1230,37 +1230,6 @@ async function respond(request: Request): Promise<Response> {
       },
     });
   }
-  if (endpoint === "/api/agent/v1/privacy/routing") {
-    return Response.json({
-      computer_id: "lc_one",
-      routes: [
-        {
-          task_kind: "background_memory",
-          tier: "local_only",
-          latency_budget_ms: 8000,
-          min_confidence: 0.7,
-          max_consecutive_tool_errors: 2,
-          max_schema_retries: 2,
-          require_privacy_airlock_on_cloud: true,
-        },
-      ],
-    });
-  }
-  if (endpoint === "/api/agent/v1/privacy/routing/set") {
-    return Response.json({
-      applied: true,
-      computer_id: "lc_one",
-      route: {
-        task_kind: "background_memory",
-        tier: "local_only",
-        latency_budget_ms: 8000,
-        min_confidence: 0.7,
-        max_consecutive_tool_errors: 2,
-        max_schema_retries: 2,
-        require_privacy_airlock_on_cloud: true,
-      },
-    });
-  }
   if (endpoint === "/api/agent/v1/privacy/glossary/add") {
     return Response.json({
       added: true,

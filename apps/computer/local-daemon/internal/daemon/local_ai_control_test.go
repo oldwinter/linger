@@ -1240,7 +1240,7 @@ func TestLocalAiControllerInFlightDecisionHoldResumeTimeoutAndAuditEvents(t *tes
 	}
 }
 
-func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
+func TestLocalAiControllerClassifierPolicyCompatibilityAndCompare(t *testing.T) {
 	t.Parallel()
 
 	// Mock loopback Hot LLM (oMLX OpenAI-compatible server).
@@ -1254,22 +1254,8 @@ func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
 	}))
 	defer hotLLMServer.Close()
 
-	// Mock loopback Dedicated ONNX NER sidecar.
-	nerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/health":
-			_, _ = io.WriteString(w, `{"ready":true,"model_id":"gliner-multi-pii-v1-onnx","backend":"gliner_onnx","rss_mb":218.5,"detail":"ready"}`)
-		case "/v1/detect":
-			_, _ = io.WriteString(w, `{"model_id":"gliner-multi-pii-v1-onnx","entities":[{"text":"Dr. Elena Rostova","category":"PERSON","label":"NER_PERSON","risk":"medium","confidence":0.94},{"text":"Northstar Holdings","category":"COMPANY","label":"NER_COMPANY","risk":"medium","confidence":0.91}]}`)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer nerServer.Close()
-
 	stateDir := t.TempDir()
-	ctrl := NewLocalAiController("comp-dual-clf")
+	ctrl := NewLocalAiController("comp-hot-clf")
 	ctrl.SetStateDir(stateDir)
 	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
 		return &wire.LocalModelsSnapshot{
@@ -1288,27 +1274,35 @@ func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
 		}
 	})
 
-	// Reject invalid engine and non-loopback NER endpoint.
+	// Reject unknown/empty classifier engines.
 	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"classifier_engine": "cloud_gpt"})); err == nil {
 		t.Fatal("expected invalid classifier_engine to fail")
 	}
-	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"ner_endpoint": "https://evil.example.com:8443"})); err == nil {
-		t.Fatal("expected non-loopback ner_endpoint to fail")
+	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{"classifier_engine": ""})); err == nil {
+		t.Fatal("expected empty classifier_engine to fail")
 	}
 
-	// Switch to dedicated_ner with loopback NER sidecar endpoint.
-	updated, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
-		"classifier_engine": "dedicated_ner",
-		"ner_endpoint":      nerServer.URL,
-	}))
-	if err != nil {
-		t.Fatalf("update_policy(dedicated_ner): %v", err)
-	}
-	if updated["classifier_engine"] != "dedicated_ner" || updated["local_classifier_enabled"] != true {
-		t.Fatalf("unexpected update_policy response: %+v", updated)
+	// Removed escalation actions must be rejected cleanly.
+	for _, removedAction := range []string{"escalation_prepare", "escalation_resolve", "escalation_rehydrate"} {
+		if _, err := ctrl.Execute(removedAction, mustJSON(map[string]any{})); err == nil {
+			t.Fatalf("expected removed action %q to fail", removedAction)
+		}
 	}
 
-	// airlock_status surfaces live classifier_status for both engines.
+	// Legacy client values ("dedicated_ner", "cascade") upgrade cleanly to "hot_llm".
+	for _, legacyEngine := range []string{"dedicated_ner", "cascade"} {
+		updated, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
+			"classifier_engine": legacyEngine,
+		}))
+		if err != nil {
+			t.Fatalf("update_policy(%s): %v", legacyEngine, err)
+		}
+		if updated["classifier_engine"] != "hot_llm" || updated["local_classifier_enabled"] != true {
+			t.Fatalf("legacy %s did not normalize to hot_llm: %+v", legacyEngine, updated)
+		}
+	}
+
+	// airlock_status surfaces live hot_llm classifier_status.
 	statusPayload, err := ctrl.Execute("airlock_status", nil)
 	if err != nil {
 		t.Fatalf("airlock_status: %v", err)
@@ -1317,32 +1311,60 @@ func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected LocalAiClassifierStatus, got %T", statusPayload["classifier_status"])
 	}
-	if clfStatus.ActiveEngine != "dedicated_ner" || !clfStatus.HotLLMAvailable || clfStatus.HotLLMModel != "qwen3.5-9b-mlx" || !clfStatus.NERAvailable || clfStatus.NERModel != "gliner-multi-pii-v1-onnx" {
+	if clfStatus.ActiveEngine != "hot_llm" || !clfStatus.HotLLMAvailable || clfStatus.HotLLMModel != "qwen3.5-9b-mlx" || clfStatus.HotLLMEndpoint != hotLLMServer.URL {
 		t.Fatalf("unexpected classifier_status: %+v", clfStatus)
 	}
 
-	// Live detector uses dedicated NER when classifier_engine=dedicated_ner.
-	detRes := ctrl.detector.Detect(context.Background(), "Contact Dr. Elena Rostova at Northstar Holdings (13800138000).")
-	foundCompany := false
+	// Live detector uses hot_llm when classifier_engine=hot_llm.
+	detRes := ctrl.detector.Detect(context.Background(), "Contact Dr. Elena Rostova about Project Helios (13800138000).")
+	foundPerson := false
 	for _, f := range detRes.Findings {
-		if f.Value == "Northstar Holdings" && f.Source == privacy.SourceDedicatedNER {
-			foundCompany = true
+		if f.Value == "Dr. Elena Rostova" && f.Source == privacy.SourceLocalClassifier {
+			foundPerson = true
 		}
 	}
-	if !foundCompany {
-		t.Fatalf("expected active dedicated_ner detector to catch Northstar Holdings, got %+v", detRes.Findings)
+	if !foundPerson {
+		t.Fatalf("expected active hot_llm detector to catch Dr. Elena Rostova, got %+v", detRes.Findings)
 	}
 
-	// Restart persistence preserves classifier_engine and ner_endpoint.
-	ctrl2 := NewLocalAiController("comp-dual-clf")
-	ctrl2.SetStateDir(stateDir)
-	status2, err := ctrl2.Execute("airlock_status", nil)
-	if err != nil {
-		t.Fatalf("airlock_status after restart: %v", err)
+	// Legacy persisted privacy-airlock.json with hybrid_escalation, ner_endpoint, and
+	// classifier_engine="dedicated_ner" loads cleanly without error and upgrades to "hot_llm".
+	legacyDir := t.TempDir()
+	legacyJSON := `{
+  "schema": "linger.privacy-airlock/v1",
+  "policy": {
+    "mode": "strict",
+    "block_categories": ["PRIVATE_KEY", "CONTRACT"],
+    "max_high_risk_before_block": 1,
+    "local_classifier_enabled": true,
+    "classifier_engine": "dedicated_ner",
+    "ner_endpoint": "http://127.0.0.1:18421",
+    "hybrid_escalation": {
+      "enabled": true,
+      "cloud_partner_runtime": "claude",
+      "silent_level1": true
+    }
+  },
+  "glossary": [
+    {"term": "Legacy Codename", "category": "CUSTOM_TERM", "whole_word": true}
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(legacyDir, airlockConfigFileName), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy airlock config: %v", err)
 	}
-	pol2 := status2["policy"].(LocalAiPolicyState)
-	if pol2.ClassifierEngine != "dedicated_ner" || !pol2.LocalClassifierEnabled || pol2.NEREndpoint != nerServer.URL {
-		t.Fatalf("reloaded policy = %+v, want dedicated_ner + nerServer.URL", pol2)
+	ctrlLegacy := NewLocalAiController("comp-legacy-disk")
+	ctrlLegacy.SetStateDir(legacyDir)
+	legacyStatus, err := ctrlLegacy.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status(legacy): %v", err)
+	}
+	legacyPol := legacyStatus["policy"].(LocalAiPolicyState)
+	if legacyPol.Mode != "strict" || legacyPol.ClassifierEngine != "hot_llm" || !legacyPol.LocalClassifierEnabled {
+		t.Fatalf("reloaded legacy policy = %+v, want strict + hot_llm", legacyPol)
+	}
+	legacyGlossary := legacyStatus["glossary"].([]LocalAiGlossaryEntry)
+	if len(legacyGlossary) != 1 || legacyGlossary[0].Term != "Legacy Codename" {
+		t.Fatalf("reloaded legacy glossary = %+v, want Legacy Codename", legacyGlossary)
 	}
 
 	// privacy_compare validates input without echoing secrets.
@@ -1353,139 +1375,278 @@ func TestLocalAiControllerDualClassifierAndPrivacyCompare(t *testing.T) {
 		t.Fatalf("expected oversized privacy_compare error without secret echo, got %v", err)
 	}
 
-	// privacy_compare executes all 4 tracks in parallel and returns diff summary.
-	sample := "Share Project Helios terms with Dr. Elena Rostova at Northstar Holdings (13800138000)."
+	// privacy_compare executes strictly l1_only and hot_llm tracks and returns clean diff summary.
+	sample := "Share Project Helios terms with Dr. Elena Rostova (13800138000)."
 	cmpRes, err := ctrl.Execute("privacy_compare", mustJSON(map[string]any{"text": sample}))
 	if err != nil {
 		t.Fatalf("privacy_compare: %v", err)
 	}
 	tracks := cmpRes["tracks"].(map[privacy.ClassifierEngine]privacy.EngineCompareTrack)
 	diff := cmpRes["diff"].(privacy.CompareDiffSummary)
+	if len(tracks) != 2 {
+		t.Fatalf("expected strictly 2 compare tracks, got %d (%+v)", len(tracks), tracks)
+	}
 	if tracks[privacy.ClassifierEngineL1Only].FindingCount != 1 {
 		t.Fatalf("L1 finding count = %d, want 1", tracks[privacy.ClassifierEngineL1Only].FindingCount)
 	}
 	if !tracks[privacy.ClassifierEngineHotLLM].Available || tracks[privacy.ClassifierEngineHotLLM].FindingCount != 3 {
 		t.Fatalf("HotLLM track = %+v, want available + 3 findings", tracks[privacy.ClassifierEngineHotLLM])
 	}
-	if !tracks[privacy.ClassifierEngineDedicatedNER].Available || tracks[privacy.ClassifierEngineDedicatedNER].FindingCount != 3 {
-		t.Fatalf("DedicatedNER track = %+v, want available + 3 findings", tracks[privacy.ClassifierEngineDedicatedNER])
-	}
-	if tracks[privacy.ClassifierEngineCascade].FindingCount != 4 {
-		t.Fatalf("Cascade finding count = %d, want 4", tracks[privacy.ClassifierEngineCascade].FindingCount)
-	}
-	if diff.AgreedCount != 1 || diff.OnlyHotLLMCount != 1 || diff.OnlyDedicatedNERCount != 1 || diff.L1BaselineCount != 1 {
+	if diff.L1BaselineCount != 1 || diff.HotLLMCount != 3 || diff.OnlyHotLLMCount != 2 {
 		t.Fatalf("unexpected diff summary: %+v", diff)
 	}
 }
 
-func TestLocalAiControllerModeAEscalationLifecycle(t *testing.T) {
+func TestLocalAiControllerAirlockEndToEndStreamingAndCompare(t *testing.T) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
-	ctrl := NewLocalAiController("comp-mode-a")
-	ctrl.SetStateDir(stateDir)
+	secretEmail := "elena.rostova@northstar.internal"
+	secretAPIKey := strings.Join([]string{"sk", "live", "9f8e7d6c5b4a3210fedcba9876543210"}, "_")
+	glossaryTerm := "Project Helios"
+	semanticPerson := "Dr. Elena Rostova"
 
-	// Persist hybrid_escalation config and confirm reload across restart.
+	// 1. Real loopback httptest.Server acting as a hot oMLX semantic classifier.
+	var hotLLMCalls atomic.Int32
+	hotLLMServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		hotLLMCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"entities\":[{\"text\":\"Dr. Elena Rostova\",\"category\":\"PERSON\",\"risk\":\"medium\",\"confidence\":0.94}]}"}}]}`)
+	}))
+	defer hotLLMServer.Close()
+
+	// 2. Real httptest.Server acting as an upstream OpenAI SSE Chat Completions endpoint.
+	var upstreamPrompt atomic.Value
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upstream request body: %v", err)
+			http.Error(w, "read failed", http.StatusBadRequest)
+			return
+		}
+		bodyStr := string(rawBody)
+		upstreamPrompt.Store(bodyStr)
+
+		// Upstream MUST NEVER observe raw PII, glossary term, or hot-LLM semantic entity.
+		for _, forbidden := range []string{secretEmail, secretAPIKey, glossaryTerm, semanticPerson} {
+			if strings.Contains(bodyStr, forbidden) {
+				t.Errorf("raw sensitive value %q leaked to upstream: %s", forbidden, bodyStr)
+			}
+		}
+
+		// Upstream MUST receive reversible placeholders instead.
+		for _, expectedPlaceholder := range []string{"{{EMAIL_1}}", "{{SECRET_1}}", "{{CUSTOM_TERM_1}}", "{{PERSON_1}}"} {
+			if !strings.Contains(bodyStr, expectedPlaceholder) {
+				t.Errorf("expected placeholder %q in masked upstream request, got: %s", expectedPlaceholder, bodyStr)
+			}
+		}
+
+		// Stream OpenAI SSE chunks with placeholders split across frame boundaries.
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		sseFrames := []string{
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Notified {{PER\"}}]}\n\n",
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SON_1}} at {{EMA\"}}]}\n\n",
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"IL_1}} for {{CUST\"}}]}\n\n",
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OM_TERM_1}} using {{SEC\"}}]}\n\n",
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"RET_1}}.\"}}]}\n\n",
+			"data: {\"id\":\"chatcmpl-e2e\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+			"data: [DONE]\n\n",
+		}
+		for _, frame := range sseFrames {
+			_, _ = io.WriteString(w, frame)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer upstreamServer.Close()
+
+	// 3. Configure LocalAiController with mode="standard", classifier_engine="hot_llm",
+	//    and a custom glossary entry.
+	ctrl := NewLocalAiController("comp-e2e-airlock")
+	ctrl.SetLocalModelsSnapshotter(func() *wire.LocalModelsSnapshot {
+		return &wire.LocalModelsSnapshot{
+			Available: true,
+			Models: []wire.LocalModel{
+				{
+					ID:      "qwen3.5-9b-mlx",
+					Engine:  localmodels.EngineOMLX,
+					State:   "loaded",
+					PiModel: "omlx/qwen3.5-9b-mlx",
+					Endpoint: &wire.LocalModelEndpoint{
+						BaseURL: hotLLMServer.URL,
+					},
+				},
+			},
+		}
+	})
 	if _, err := ctrl.Execute("update_policy", mustJSON(map[string]any{
-		"hybrid_escalation": map[string]any{
-			"enabled":               true,
-			"cloud_partner_runtime": "claude",
-			"cloud_partner_model":   "claude-sonnet-4-5",
-			"auto_escalate_complex": true,
-			"silent_level1":         true,
+		"mode":              "standard",
+		"classifier_engine": "hot_llm",
+	})); err != nil {
+		t.Fatalf("update_policy: %v", err)
+	}
+	if _, err := ctrl.Execute("update_glossary", mustJSON(map[string]any{
+		"entries": []map[string]any{
+			{"term": glossaryTerm, "category": "CUSTOM_TERM", "whole_word": true},
 		},
 	})); err != nil {
-		t.Fatalf("update_policy hybrid_escalation: %v", err)
-	}
-	ctrlReloaded := NewLocalAiController("comp-mode-a")
-	ctrlReloaded.SetStateDir(stateDir)
-	reloadedStatus, _ := ctrlReloaded.Execute("airlock_status", nil)
-	reloadedPol := reloadedStatus["policy"].(LocalAiPolicyState)
-	if reloadedPol.HybridEscalation == nil || !reloadedPol.HybridEscalation.Enabled || reloadedPol.HybridEscalation.CloudPartnerRuntime != "claude" {
-		t.Fatalf("expected persisted hybrid_escalation, got %+v", reloadedPol.HybridEscalation)
+		t.Fatalf("update_glossary: %v", err)
 	}
 
-	// Level 1 silent prepare -> ready immediately, emits route_from/route_to audit event, rehydrates cleanly.
-	prep1, err := ctrl.Execute("escalation_prepare", mustJSON(map[string]any{
-		"brief":          "Review alert for phone 13800138000 on 10.24.8.15.",
-		"target_runtime": "claude",
-		"reason":         "complex_reasoning",
-	}))
+	// 4. Send a real OpenAI Chat Completions streaming request through AirlockRoundTripper.
+	rt := privacy.NewAirlockRoundTripper(upstreamServer.Client().Transport, *ctrl.AirlockConfig())
+	httpClient := &http.Client{Transport: rt}
+
+	prompt := fmt.Sprintf("Coordinate with %s (%s) on %s using key %s", semanticPerson, secretEmail, glossaryTerm, secretAPIKey)
+	reqBody, err := json.Marshal(map[string]any{
+		"model":  "gpt-5",
+		"stream": true,
+		"messages": []map[string]any{
+			{"role": "user", "content": prompt},
+		},
+	})
 	if err != nil {
-		t.Fatalf("escalation_prepare level 1: %v", err)
+		t.Fatalf("marshal chat request: %v", err)
 	}
-	if prep1["status"] != "ready" || prep1["risk_tier"] != 1 || prep1["total_masked"] != 2 {
-		t.Fatalf("unexpected level 1 prepare result: %+v", prep1)
-	}
-	scrubbed1 := prep1["scrubbed_brief"].(string)
-	if strings.Contains(scrubbed1, "13800138000") || strings.Contains(scrubbed1, "10.24.8.15") {
-		t.Fatalf("level 1 scrubbed brief leaked PII: %q", scrubbed1)
-	}
-
-	// Rehydrate cloud reply back to original local values.
-	rehyd, err := ctrl.Execute("escalation_rehydrate", mustJSON(map[string]any{
-		"session_id": prep1["vault_session_id"],
-		"text":       "Check {{PHONE_1}} and restart {{INTERNAL_IP_1}}.",
-	}))
+	req, err := http.NewRequest(http.MethodPost, upstreamServer.URL+"/v1/chat/completions", bytes.NewReader(reqBody))
 	if err != nil {
-		t.Fatalf("escalation_rehydrate: %v", err)
+		t.Fatalf("new request: %v", err)
 	}
-	if rehyd["rehydrated_count"] != 2 || !strings.Contains(rehyd["rehydrated_text"].(string), "13800138000") {
-		t.Fatalf("unexpected rehydrate result: %+v", rehyd)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("airlock streaming request failed: %v", err)
+	}
+	rawSSE, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read SSE response: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", resp.StatusCode, string(rawSSE))
+	}
+	if resp.Header.Get(privacy.HeaderAirlockAction) != string(privacy.ActionPseudonymize) {
+		t.Fatalf("airlock action header = %q, want pseudonymize", resp.Header.Get(privacy.HeaderAirlockAction))
+	}
+	if hotLLMCalls.Load() < 1 {
+		t.Fatal("expected hot loopback oMLX classifier to be invoked during streaming request")
+	}
+	if upstreamPrompt.Load() == nil {
+		t.Fatal("expected upstream OpenAI server to receive the masked request")
 	}
 
-	// airlock_status recent_events includes route_from=local and route_to=claude.
-	st, _ := ctrl.Execute("airlock_status", nil)
-	recent := st["recent_events"].([]LocalAiAuditEvent)
-	sawRoute := false
-	for _, ev := range recent {
-		if ev.RouteFrom == "local" && ev.RouteTo == "claude" && ev.TotalMasked == 2 {
-			sawRoute = true
+	// 5. Reassemble SSE delta content and verify exact rehydration of all 4 entities.
+	var reassembled strings.Builder
+	for _, line := range strings.Split(string(rawSSE), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		if data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			t.Fatalf("invalid SSE JSON chunk %q: %v", data, err)
+		}
+		if len(chunk.Choices) > 0 {
+			reassembled.WriteString(chunk.Choices[0].Delta.Content)
 		}
 	}
-	if !sawRoute {
-		t.Fatalf("expected Mode A route provenance in recent_events, got %+v", recent)
+	wantText := fmt.Sprintf("Notified %s at %s for %s using %s.", semanticPerson, secretEmail, glossaryTerm, secretAPIKey)
+	if reassembled.String() != wantText {
+		t.Fatalf("rehydrated SSE text = %q, want %q", reassembled.String(), wantText)
+	}
+	if strings.Contains(reassembled.String(), "{{") {
+		t.Fatalf("unresolved placeholder remained in rehydrated stream: %q", reassembled.String())
 	}
 
-	// Level 2 private key -> confirm_required, zero raw key in response JSON, resolve with mask_and_escalate.
-	pem := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==\n-----END PRIVATE KEY-----"
-	prep2, err := ctrl.Execute("escalation_prepare", mustJSON(map[string]any{
-		"brief":                  "Debug 13911112222 with key:\n" + pem,
-		"target_runtime":         "antigravity",
-		"allow_workspace_access": true,
-	}))
+	// Capture live audit & vault state before dry-run privacy_compare.
+	beforeStatus, err := ctrl.Execute("airlock_status", nil)
 	if err != nil {
-		t.Fatalf("escalation_prepare level 2: %v", err)
+		t.Fatalf("airlock_status before compare: %v", err)
 	}
-	if prep2["status"] != "confirm_required" || prep2["channel_kind"] != "direct" || prep2["workspace_risk_warning"] != true {
-		t.Fatalf("unexpected level 2 prepare result: %+v", prep2)
-	}
-	encodedPrep2, _ := json.Marshal(prep2)
-	if strings.Contains(string(encodedPrep2), "MIIEvQIBADAN") {
-		t.Fatalf("level 2 prepare leaked raw private key: %s", string(encodedPrep2))
+	beforeAudit := beforeStatus["session_audit"].(LocalAiSessionAudit)
+	if beforeAudit.TotalRequests != 1 || beforeAudit.PseudonymizedCount != 1 || beforeAudit.TotalMasked != 4 || beforeAudit.TotalRehydrated != 4 {
+		t.Fatalf("unexpected live session_audit after streaming round-trip: %+v", beforeAudit)
 	}
 
-	escID := prep2["escalation_id"].(string)
-	resolved, err := ctrl.Execute("escalation_resolve", mustJSON(map[string]any{
-		"escalation_id":    escID,
-		"choice":           "mask_and_escalate",
-		"unmasked_indices": []int{0},
-	}))
+	// 6. Run privacy_compare dry-run and assert both tracks, clean diff, classifier_status,
+	//    and ZERO mutation to the live session vault or audit counters.
+	compareEmail := "dryrun.audit@northstar.internal"
+	compareSample := fmt.Sprintf("Brief %s (%s) on %s status.", semanticPerson, compareEmail, glossaryTerm)
+	cmpRes, err := ctrl.Execute("privacy_compare", mustJSON(map[string]any{"text": compareSample}))
 	if err != nil {
-		t.Fatalf("escalation_resolve: %v", err)
+		t.Fatalf("privacy_compare: %v", err)
 	}
-	if resolved["status"] != "ready" || resolved["total_masked"] != 1 {
-		t.Fatalf("unexpected resolve result: %+v", resolved)
+
+	tracks := cmpRes["tracks"].(map[privacy.ClassifierEngine]privacy.EngineCompareTrack)
+	if len(tracks) != 2 {
+		t.Fatalf("expected 2 tracks (l1_only, hot_llm), got %d", len(tracks))
 	}
-	if !strings.Contains(resolved["scrubbed_brief"].(string), "13911112222") || strings.Contains(resolved["scrubbed_brief"].(string), "MIIEvQIBADAN") {
-		t.Fatalf("resolve did not honor unmasked_indices cleanly: %q", resolved["scrubbed_brief"])
+	l1Track := tracks[privacy.ClassifierEngineL1Only]
+	hotTrack := tracks[privacy.ClassifierEngineHotLLM]
+
+	if !l1Track.Available || l1Track.FindingCount != 2 {
+		t.Fatalf("l1_only track = %+v, want available + 2 findings (email + glossary)", l1Track)
 	}
-	// Replay must fail closed.
-	if _, err := ctrl.Execute("escalation_resolve", mustJSON(map[string]any{
-		"escalation_id": escID,
-		"choice":        "mask_and_escalate",
-	})); err == nil {
-		t.Fatal("expected replayed escalation_resolve to fail")
+	if strings.Contains(l1Track.MaskedText, compareEmail) || strings.Contains(l1Track.MaskedText, glossaryTerm) {
+		t.Fatalf("l1_only masked preview leaked L1/glossary entities: %q", l1Track.MaskedText)
+	}
+	if !strings.Contains(l1Track.MaskedText, semanticPerson) {
+		t.Fatalf("l1_only track should not mask semantic person without hot_llm: %q", l1Track.MaskedText)
+	}
+
+	if !hotTrack.Available || hotTrack.FindingCount != 3 {
+		t.Fatalf("hot_llm track = %+v, want available + 3 findings (email + glossary + person)", hotTrack)
+	}
+	for _, sensitive := range []string{compareEmail, glossaryTerm, semanticPerson} {
+		if strings.Contains(hotTrack.MaskedText, sensitive) {
+			t.Fatalf("hot_llm masked preview leaked %q: %q", sensitive, hotTrack.MaskedText)
+		}
+	}
+
+	diff := cmpRes["diff"].(privacy.CompareDiffSummary)
+	if diff.L1BaselineCount != 2 || diff.HotLLMCount != 3 || diff.OnlyHotLLMCount != 1 {
+		t.Fatalf("unexpected compare diff: %+v", diff)
+	}
+
+	clfStatus := cmpRes["classifier_status"].(LocalAiClassifierStatus)
+	if clfStatus.ActiveEngine != "hot_llm" || !clfStatus.HotLLMAvailable || clfStatus.HotLLMModel != "qwen3.5-9b-mlx" || clfStatus.HotLLMEndpoint != hotLLMServer.URL {
+		t.Fatalf("unexpected compare classifier_status: %+v", clfStatus)
+	}
+
+	// Verify ZERO mutation to live session vault and audit counters.
+	afterStatus, err := ctrl.Execute("airlock_status", nil)
+	if err != nil {
+		t.Fatalf("airlock_status after compare: %v", err)
+	}
+	afterAudit := afterStatus["session_audit"].(LocalAiSessionAudit)
+	if afterAudit.TotalRequests != beforeAudit.TotalRequests ||
+		afterAudit.PseudonymizedCount != beforeAudit.PseudonymizedCount ||
+		afterAudit.TotalMasked != beforeAudit.TotalMasked ||
+		afterAudit.TotalRehydrated != beforeAudit.TotalRehydrated ||
+		len(afterAudit.EntityCounts) != len(beforeAudit.EntityCounts) {
+		t.Fatalf("privacy_compare mutated session_audit: before=%+v after=%+v", beforeAudit, afterAudit)
+	}
+	if restored, count := ctrl.Vault().RehydrateText(beforeAudit.SessionID, "{{EMAIL_2}}"); count != 0 || restored != "{{EMAIL_2}}" {
+		t.Fatalf("privacy_compare leaked entry into live session vault: restored=%q count=%d", restored, count)
 	}
 }
 

@@ -420,6 +420,10 @@ export class RunnerOperations {
       runId: operation.start.request.run_context.execution_run_ref,
       operationId: operation.start.operation_id,
       runtimeType: operation.start.runtime_type,
+      ...(operation.runKind ? { runKind: operation.runKind } : {}),
+      ...(operation.reasoningEffort
+        ? { reasoningEffort: operation.reasoningEffort }
+        : {}),
       ...(turnId ? { turnId } : {}),
       ...(usage ? { usage } : {}),
     }).catch((error: unknown) =>

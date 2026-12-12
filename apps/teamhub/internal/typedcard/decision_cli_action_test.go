@@ -412,7 +412,6 @@ func TestCliActionCodeSegmentsRationaleAndNoticeSanitization(t *testing.T) {
 		"privacy.policy_downgrade",
 		"models.magpie_takeover",
 		"privacy.policy.downgrade",
-		"privacy.routing.downgrade",
 		"models.magpie.takeover",
 	} {
 		if !ValidCliActionCode(valid) {
