@@ -111,4 +111,34 @@ describe("AccountSettingsPage appearance", () => {
       screen.queryByRole("button", { name: "Copy sign-in account" }),
     ).toBeNull();
   });
+
+  it("consolidates language, appearance, left navigation, and desktop notifications into one Preferences card", async () => {
+    renderAccountSettings();
+
+    const preferences = await screen.findByRole("region", {
+      name: "Preferences",
+    });
+    const cards = preferences.querySelectorAll(".divide-inset.rounded-2xl");
+    expect(cards).toHaveLength(1);
+    const card = cards[0] as HTMLElement;
+
+    expect(
+      within(card).getByRole("combobox", { name: "Interface language" }),
+    ).toBeVisible();
+    const appearanceGroup = within(card).getByRole("radiogroup", {
+      name: "Appearance",
+    });
+    expect(appearanceGroup).toHaveClass("bg-muted", "p-[3px]");
+    expect(
+      within(appearanceGroup).getByRole("radio", { name: "System" }),
+    ).toHaveClass("min-h-7");
+    expect(within(card).getByText("Left navigation")).toBeVisible();
+    expect(
+      within(card).getByRole("button", { name: "Customize" }),
+    ).toBeVisible();
+    expect(within(card).getByText("Desktop notifications")).toBeVisible();
+
+    // Browser preferences remains a separate section below Preferences.
+    expect(screen.getByRole("region", { name: "This browser" })).toBeVisible();
+  });
 });

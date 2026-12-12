@@ -4,6 +4,7 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   CheckListIcon,
+  FilterHorizontalIcon,
   KanbanIcon,
   ListViewIcon,
   PlusSignIcon,
@@ -36,6 +37,7 @@ import {
 
 import { Button, buttonClassName } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { NavigationDrawer } from "@/components/ui/navigation-drawer";
 import { Select, SelectItem } from "@/components/ui/select";
 import { useSecondarySidebarCollapsed } from "@/components/ui/use-sidebar-width";
 import { useHasUnifiedSidebarToggle } from "@/features/rooms/primary-navigation/shell-navigation-bridge";
@@ -549,6 +551,7 @@ function WorkItemsLoadedView({
   const wantsCreateFromQuery = searchParams.get("new") === "1";
   const [createDialogOpen, setCreateDialogOpen] =
     useState(wantsCreateFromQuery);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
@@ -919,47 +922,61 @@ function WorkItemsLoadedView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, setSidebarCollapsed, sidebarCollapsed]);
 
+  const hasMobileViewsActive = showClearFilters || effectiveScope !== "active";
+  const sidebarVisible = !sidebarCollapsed || mobileSidebarOpen;
+
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden bg-app-surface">
-      {sidebarCollapsed ? null : (
-        <WorkItemsSidebar
-          activeCount={activeItems.length}
-          allCount={orderedItems.length}
-          completedCount={completedItems.length}
-          currentActorId={currentActorId}
-          effectiveScope={effectiveScope}
-          filters={filters}
-          items={items}
-          onCollapse={() => setSidebarCollapsed(true)}
-          onUpdateFilters={onUpdateFilters}
-          onUpdateScope={onUpdateScope}
-          roomOptions={roomFilter.options}
-          tenantId={tenantId}
-        />
-      )}
+      {sidebarVisible ? (
+        <NavigationDrawer
+          ariaLabel={t(vm.dashboardSidebar)}
+          closeLabel={t(vm.closeDashboardSidebar)}
+          mobileBreakpoint="md"
+          onClose={() => setMobileSidebarOpen(false)}
+          open={mobileSidebarOpen}
+        >
+          <WorkItemsSidebar
+            activeCount={activeItems.length}
+            allCount={orderedItems.length}
+            completedCount={completedItems.length}
+            currentActorId={currentActorId}
+            effectiveScope={effectiveScope}
+            filters={filters}
+            items={items}
+            mobileOpen={mobileSidebarOpen}
+            onCollapse={() => setSidebarCollapsed(true)}
+            onMobileClose={() => setMobileSidebarOpen(false)}
+            onUpdateFilters={onUpdateFilters}
+            onUpdateScope={onUpdateScope}
+            roomOptions={roomFilter.options}
+            tenantId={tenantId}
+          />
+        </NavigationDrawer>
+      ) : null}
       <main className="work-items-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-app-surface">
-        <header className="work-items-header shrink-0 px-5 py-3 sm:px-8">
-          {/* Row 1: Title + count + scope segmented tabs on left; View toggle + Export + New issue on right. */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5">
-            <div className="flex flex-wrap items-center gap-3">
-              {sidebarCollapsed && !hasUnifiedToggle ? (
-                <button
-                  aria-expanded={false}
-                  aria-label={t(vm.showDashboardSidebar)}
-                  className="hidden size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus md:inline-flex"
-                  data-testid="expand-dashboard-sidebar"
-                  onClick={() => setSidebarCollapsed(false)}
-                  title={t(vm.showDashboardSidebar)}
-                  type="button"
-                >
-                  <Icon icon={SidebarLeftIcon} size={16} />
-                </button>
-              ) : null}
-              <div className="flex items-center gap-2.5">
-                <h1 className="text-xl font-medium tracking-tight text-foreground sm:text-2xl">
+        <header className="work-items-header shrink-0 px-4 py-3 sm:px-8">
+          {/* Row 1: Title + count + scope tabs on left; View toggle + Export + mobile Views + New issue on right. */}
+          {/* On narrow screens (<sm), Title + Views + New issue share Row 1 and List|Board + Export share Row 2 with no orphan wrap. */}
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2.5">
+            <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-3">
+              <div className="order-1 flex min-w-0 items-center gap-2 sm:order-none sm:gap-2.5">
+                {sidebarCollapsed && !hasUnifiedToggle ? (
+                  <button
+                    aria-expanded={false}
+                    aria-label={t(vm.showDashboardSidebar)}
+                    className="hidden size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus md:inline-flex"
+                    data-testid="expand-dashboard-sidebar"
+                    onClick={() => setSidebarCollapsed(false)}
+                    title={t(vm.showDashboardSidebar)}
+                    type="button"
+                  >
+                    <Icon icon={SidebarLeftIcon} size={16} />
+                  </button>
+                ) : null}
+                <h1 className="truncate text-lg font-medium tracking-tight text-foreground sm:text-2xl">
                   {t(m.dashboard)}
                 </h1>
-                <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs tabular-nums text-app-muted">
+                <span className="shrink-0 rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-app-muted sm:px-2 sm:text-xs">
                   {filteredItems.length === items.length
                     ? t(m.itemCount, { count: items.length })
                     : t(m.filteredCount, {
@@ -972,7 +989,7 @@ function WorkItemsLoadedView({
                 <div
                   aria-label={t(vm.scopeTabs)}
                   className={cn(
-                    "inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5",
+                    "order-4 inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg bg-muted p-[3px] sm:order-none",
                     !sidebarCollapsed && "md:hidden",
                   )}
                   role="tablist"
@@ -983,10 +1000,10 @@ function WorkItemsLoadedView({
                       <button
                         aria-selected={selected}
                         className={cn(
-                          "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           selected
-                            ? "bg-app-surface text-app-ink shadow-xs"
-                            : "text-app-muted hover:text-app-ink",
+                            ? "bg-card text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground",
                         )}
                         key={tab.id}
                         onClick={() => onUpdateScope(tab.id)}
@@ -1010,59 +1027,89 @@ function WorkItemsLoadedView({
                 </div>
               ) : null}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <div
-                aria-label={t(vm.viewMode)}
-                className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
-                role="group"
-              >
-                <button
-                  aria-pressed={viewMode === "list"}
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                    viewMode === "list"
-                      ? "bg-app-surface text-app-ink shadow-xs"
-                      : "text-app-muted hover:text-app-ink",
-                  )}
-                  onClick={() => onUpdateViewMode("list")}
-                  type="button"
+            <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+              <div className="order-3 flex w-full items-center justify-between gap-2 sm:order-none sm:contents">
+                <div
+                  aria-label={t(vm.viewMode)}
+                  className="inline-flex items-center gap-0.5 rounded-lg bg-muted p-[3px]"
+                  role="group"
                 >
-                  <Icon icon={ListViewIcon} size={14} />
-                  <span>{t(vm.viewList)}</span>
-                </button>
-                <button
-                  aria-pressed={viewMode === "board"}
-                  className={cn(
-                    "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                    viewMode === "board"
-                      ? "bg-app-surface text-app-ink shadow-xs"
-                      : "text-app-muted hover:text-app-ink",
-                  )}
-                  onClick={() => onUpdateViewMode("board")}
-                  type="button"
-                >
-                  <Icon icon={KanbanIcon} size={14} />
-                  <span>{t(vm.viewBoard)}</span>
-                </button>
+                  <button
+                    aria-pressed={viewMode === "list"}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      viewMode === "list"
+                        ? "bg-card text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() => onUpdateViewMode("list")}
+                    type="button"
+                  >
+                    <Icon icon={ListViewIcon} size={14} />
+                    <span>{t(vm.viewList)}</span>
+                  </button>
+                  <button
+                    aria-pressed={viewMode === "board"}
+                    className={cn(
+                      "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      viewMode === "board"
+                        ? "bg-card text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    onClick={() => onUpdateViewMode("board")}
+                    type="button"
+                  >
+                    <Icon icon={KanbanIcon} size={14} />
+                    <span>{t(vm.viewBoard)}</span>
+                  </button>
+                </div>
+                <WorkItemBoardExportMenu
+                  csv={boardCsv}
+                  csvDisabled={!filteredItems.length}
+                  filters={filters}
+                  markdown={boardMarkdown}
+                  scope={effectiveScope}
+                  sort={sort}
+                  tenantId={tenantId}
+                  viewMode={viewMode}
+                />
               </div>
-              <WorkItemBoardExportMenu
-                csv={boardCsv}
-                csvDisabled={!filteredItems.length}
-                filters={filters}
-                markdown={boardMarkdown}
-                scope={effectiveScope}
-                sort={sort}
-                tenantId={tenantId}
-                viewMode={viewMode}
-              />
-              <Button
-                className="rounded-lg"
-                onClick={() => setCreateDialogOpen(true)}
-                size="compact"
-                tone="primary"
-              >
-                {t(m.newIssue)}
-              </Button>
+              <div className="order-2 flex shrink-0 items-center gap-1.5 sm:order-none sm:contents">
+                <button
+                  aria-expanded={mobileSidebarOpen}
+                  aria-haspopup="dialog"
+                  className={cn(
+                    buttonClassName({
+                      className: "rounded-lg px-2 sm:px-2.5 md:hidden",
+                      size: "compact",
+                      tone: "secondary",
+                    }),
+                    hasMobileViewsActive &&
+                      "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                  )}
+                  data-testid="mobile-views-trigger"
+                  onClick={() => setMobileSidebarOpen(true)}
+                  type="button"
+                >
+                  <Icon icon={FilterHorizontalIcon} size={14} />
+                  <span>{t(vm.mobileViewsButton)}</span>
+                  {hasMobileViewsActive ? (
+                    <span
+                      aria-hidden="true"
+                      className="size-1.5 shrink-0 rounded-full bg-foreground"
+                      data-testid="mobile-views-active-dot"
+                    />
+                  ) : null}
+                </button>
+                <Button
+                  className="rounded-lg"
+                  onClick={() => setCreateDialogOpen(true)}
+                  size="compact"
+                  tone="primary"
+                >
+                  {t(m.newIssue)}
+                </Button>
+              </div>
             </div>
           </div>
 

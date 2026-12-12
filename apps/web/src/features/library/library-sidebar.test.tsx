@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { LibrarySidebar } from "./library-sidebar";
 
@@ -64,28 +64,46 @@ describe("LibrarySidebar", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("leaves Meetings in Workspace and removes its old Wiki destination", () => {
+  it("leaves Meetings in Workspace as a unified collection link without a duplicate Open Meetings arrow", () => {
     renderSidebar();
     expect(screen.queryByRole("link", { name: "Open Wiki" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Open Meetings" })).toHaveAttribute(
+    expect(screen.queryByRole("link", { name: "Open Meetings" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Meetings" })).toHaveAttribute(
       "href",
-      "/t/tenant-northstar/library?tab=meetings&meetings=7d",
+      "/t/tenant-northstar/library?tab=meetings",
     );
     expect(
       screen.queryByRole("link", { name: "Open Memory" }),
     ).not.toBeInTheDocument();
   });
 
+  it("highlights the active Meetings collection link on Library root and closes mobile sidebar on click", () => {
+    const onMobileClose = vi.fn();
+    renderSidebar({
+      active: "overview",
+      initialEntry: "/t/tenant-northstar/library?tab=meetings",
+      mobileOpen: true,
+      onMobileClose,
+    });
+    const meetingsLink = screen.getByRole("link", { name: "Meetings" });
+    expect(meetingsLink).toHaveAttribute("aria-current", "page");
+    expect(meetingsLink).toHaveClass("bg-app-selected", "text-app-ink");
+    fireEvent.click(meetingsLink);
+    expect(onMobileClose).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])(
     "keeps the document tree close to Memory (mobileOpen=%s)",
     (mobileOpen) => {
       renderSidebar({ mobileOpen });
-      // The document tree sits directly under the header, and the
-      // knowledge collections follow it closely.
-      const treeContainer = screen.getByText("Tree").parentElement!;
-      expect(treeContainer.previousElementSibling).toContainElement(
+      // The unified sections nav sits directly under the header with clean mt-2
+      // spacing, and Meetings follows the document tree closely.
+      const nav = screen.getByRole("navigation", { name: "Library sections" });
+      expect(nav).toHaveClass("mt-2");
+      expect(nav.previousElementSibling).toContainElement(
         screen.getByRole("link", { name: "Back to Library" }),
       );
+      const treeContainer = screen.getByText("Tree").parentElement!;
       const knowledge = treeContainer.nextElementSibling;
       expect(knowledge).toHaveClass("mt-1");
       expect(knowledge).not.toHaveClass("mt-4");
@@ -93,13 +111,21 @@ describe("LibrarySidebar", () => {
   );
 });
 
-function renderSidebar(input: { mobileOpen?: boolean } = {}) {
+function renderSidebar(
+  input: {
+    active?: "my-documents" | "overview";
+    initialEntry?: string;
+    mobileOpen?: boolean;
+    onMobileClose?: () => void;
+  } = {},
+) {
   return render(
     <QueryClientProvider client={new QueryClient()}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[input.initialEntry ?? "/"]}>
         <LibrarySidebar
-          active="my-documents"
+          active={input.active ?? "my-documents"}
           mobileOpen={input.mobileOpen}
+          onMobileClose={input.onMobileClose}
           tenantId="tenant-northstar"
         >
           <p>Tree</p>

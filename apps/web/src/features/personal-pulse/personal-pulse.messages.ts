@@ -263,6 +263,7 @@ export const personalPulseMessages = defineMessages("personalPulse", {
   goalModalSubtitle:
     "Write goals as structured briefs: clear outcome, verifiable checkpoints, and strict execution boundaries.",
   goalModalTemplatesLabel: "Local-first starter templates",
+  useTemplateButton: "Use template",
   templateResearchTitle: "Weekly Local Research & Wiki Synthesis",
   templateResearchOutcome:
     "Every Sunday night, synthesize local readings, meetings, and Pocket Notes into structured Personal Wiki pages — privately on your device.",

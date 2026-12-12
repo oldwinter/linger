@@ -87,6 +87,7 @@ export const roomActionsMessages = defineMessages("roomActions", {
   handOffDone: "{name} has it. It waits on the dashboard.",
   handOffSeeDashboard: "See it on the dashboard",
   handOffJobLabel: "What needs doing",
+  handOffJobPlaceholder: "e.g., Draft the release notes",
   handOffNoCandidates: "There is no one else here to hand work to.",
   handOffToPerson: "Hand it to {name}",
   handOffFailed: "That handoff did not go through.",

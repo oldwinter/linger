@@ -207,7 +207,7 @@ describe("Profile card content", () => {
     expect(screen.queryByRole("img", { name: "Outlook icon" })).toBeNull();
   });
 
-  it("passes appKey to AppLogo so monochrome source logos invert in Town Dark", async () => {
+  it("renders bundled currentColor GitHub and multicolor Gmail source logos for Town Light/Dark", async () => {
     getPersonalProfile.mockResolvedValue({
       current: {
         profile: profileDocument(
@@ -235,14 +235,18 @@ describe("Profile card content", () => {
     await screen.findByRole("img", { name: "GitHub icon" });
     const list = screen.getByRole("list", { name: "Profile sources" });
     const githubItem = list.querySelector('li[title="GitHub"]');
-    expect(githubItem?.querySelector("img")).toHaveAttribute(
-      "data-brand-monochrome",
-      "true",
+    const githubLogo = githubItem?.querySelector(
+      '[data-builtin-logo="github"]',
+    );
+    expect(githubLogo).toBeTruthy();
+    expect(githubLogo?.querySelector("svg path")).toHaveAttribute(
+      "fill",
+      "currentColor",
     );
     const gmailItem = list.querySelector('li[title="Gmail"]');
-    expect(gmailItem?.querySelector("img")).not.toHaveAttribute(
-      "data-brand-monochrome",
-    );
+    expect(
+      gmailItem?.querySelector('[data-builtin-logo="gmail"]'),
+    ).toBeTruthy();
   });
 
   it("keeps the original summary if the Profile is unavailable", async () => {

@@ -1,4 +1,4 @@
-import { Search01Icon } from "@hugeicons/core-free-icons";
+import { ArrowLeft01Icon, Search01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
@@ -104,20 +104,28 @@ export function JumpPage() {
   return (
     <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7">
       <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
-        <header>
-          <div className="flex items-baseline justify-between gap-3">
+        <header className="flex flex-col gap-3">
+          <div className="flex items-center">
+            <Button
+              className="-ml-2"
+              onClick={leaveJump}
+              size="compact"
+              tone="ghost"
+            >
+              <Icon className="shrink-0" icon={ArrowLeft01Icon} size={15} />
+              <span>{t(commonMessages.back)}</span>
+            </Button>
+          </div>
+          <div>
             <h1 className="text-xl font-semibold tracking-tight text-foreground">
               {t(m.title)}
             </h1>
-            <Button onClick={leaveJump} size="compact" tone="ghost">
-              {t(commonMessages.back)}
-            </Button>
+            <p className="mt-1.5 text-sm text-app-muted">{t(m.subtitle)}</p>
+            <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-1.5 text-xs text-app-muted">
+              <Icon className="shrink-0" icon={Search01Icon} size={14} />
+              <span>{t(m.searchHint, { shortcut: searchShortcut })}</span>
+            </p>
           </div>
-          <p className="mt-2 text-sm text-app-muted">{t(m.subtitle)}</p>
-          <p className="mt-2.5 inline-flex items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 py-1.5 text-xs text-app-muted">
-            <Icon className="shrink-0" icon={Search01Icon} size={14} />
-            <span>{t(m.searchHint, { shortcut: searchShortcut })}</span>
-          </p>
         </header>
         <div className="flex flex-col gap-2">
           <label
@@ -126,25 +134,32 @@ export function JumpPage() {
           >
             {t(m.fieldLabel)}
           </label>
-          <input
-            aria-activedescendant={
-              places[active] ? `jump-place-${places[active].id}` : undefined
-            }
-            aria-autocomplete="list"
-            aria-controls="jump-places"
-            aria-expanded={!loading && places.length > 0}
-            className="rounded-2xl border border-app-border bg-app-surface px-4 py-3 text-sm text-app-ink shadow-xs placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            id="jump-query"
-            ref={inputRef}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setActiveIndex(0);
-            }}
-            onKeyDown={onKeyDown}
-            placeholder={t(m.placeholder)}
-            role="combobox"
-            value={query}
-          />
+          <div className="flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 shadow-xs transition-[border-color,box-shadow] focus-within:border-border-hover focus-within:ring-2 focus-within:ring-ring motion-reduce:transition-none">
+            <Icon
+              className="shrink-0 text-muted-foreground"
+              icon={Search01Icon}
+              size={16}
+            />
+            <input
+              aria-activedescendant={
+                places[active] ? `jump-place-${places[active].id}` : undefined
+              }
+              aria-autocomplete="list"
+              aria-controls="jump-places"
+              aria-expanded={!loading && places.length > 0}
+              className="min-w-0 flex-1 bg-transparent py-3 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none"
+              id="jump-query"
+              ref={inputRef}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setActiveIndex(0);
+              }}
+              onKeyDown={onKeyDown}
+              placeholder={t(m.placeholder)}
+              role="combobox"
+              value={query}
+            />
+          </div>
         </div>
         {failed ? (
           <div
@@ -190,9 +205,7 @@ export function JumpPage() {
               <li
                 aria-selected={index === active}
                 className={
-                  index === active
-                    ? "rounded-2xl bg-app-selected"
-                    : "rounded-2xl"
+                  index === active ? "rounded-xl bg-app-selected" : "rounded-xl"
                 }
                 id={`jump-place-${place.id}`}
                 key={place.id}
@@ -202,7 +215,7 @@ export function JumpPage() {
                 role="option"
               >
                 <Link
-                  className="flex items-baseline justify-between gap-3 rounded-2xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  className="flex items-baseline justify-between gap-3 rounded-xl px-4 py-3 text-sm text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   onMouseMove={() => setActiveIndex(index)}
                   to={place.path}
                 >

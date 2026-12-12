@@ -5,7 +5,7 @@ export const authMessages = defineMessages("auth", {
   loginSubtitle: "Welcome back to LingerX.",
   sessionExpired: "Your session has expired. Sign in again to continue.",
   email: "Email",
-  emailPlaceholder: "you@company.com",
+  emailPlaceholder: "you@example.com",
   password: "Password",
   showPassword: "Show password",
   hidePassword: "Hide password",

@@ -959,7 +959,7 @@ describe("Wiki Profile sources", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("passes appKey to AppLogo so monochrome source logos invert in Town Dark", async () => {
+  it("renders bundled currentColor GitHub and multicolor Gmail source logos for Town Light/Dark", async () => {
     const runtime = await testRuntime();
     const catalog = await runtime.client.listExternalApps();
     vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
@@ -981,17 +981,21 @@ describe("Wiki Profile sources", () => {
     const githubButton = await within(sources).findByRole("button", {
       name: "Connect GitHub",
     });
-    expect(githubButton.querySelector("img")).toHaveAttribute(
-      "data-brand-monochrome",
-      "true",
+    const githubLogo = githubButton.querySelector(
+      '[data-builtin-logo="github"]',
+    );
+    expect(githubLogo).toBeTruthy();
+    expect(githubLogo?.querySelector("svg path")).toHaveAttribute(
+      "fill",
+      "currentColor",
     );
 
     const gmailButton = within(sources).getByRole("button", {
       name: "Gmail · jenny@linger.test — connected",
     });
-    expect(gmailButton.querySelector("img")).not.toHaveAttribute(
-      "data-brand-monochrome",
-    );
+    expect(
+      gmailButton.querySelector('[data-builtin-logo="gmail"]'),
+    ).toBeTruthy();
   });
 });
 

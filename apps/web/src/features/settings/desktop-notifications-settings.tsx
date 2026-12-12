@@ -20,6 +20,7 @@ import type { Message } from "@/i18n/messages";
 import { useTranslation } from "@/i18n/use-translation";
 
 import { accountSettingsMessages as m } from "./account-settings.messages";
+import { SettingRow } from "./settings-ui";
 
 const statusCopy: Record<DesktopNotificationPermission, Message<string>> = {
   denied: m.notificationsDenied,
@@ -44,8 +45,10 @@ function formatPauseEnd(iso: string, locale: string): string {
  */
 export function DesktopNotificationsSettings({
   accountId,
+  embedded = false,
 }: {
   accountId?: string;
+  embedded?: boolean;
 }) {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
@@ -75,70 +78,114 @@ export function DesktopNotificationsSettings({
     );
   }
 
+  const statusText = t(
+    Object.hasOwn(statusCopy, permission)
+      ? statusCopy[permission]
+      : m.notificationsUnsupported,
+  );
+
+  const enableButton =
+    permission === "default" ? (
+      <Button
+        loading={requesting}
+        onClick={() => void enable()}
+        size="compact"
+        tone="secondary"
+      >
+        {t(m.enable)}
+      </Button>
+    ) : null;
+
+  const pauseControls =
+    permission === "granted" ? (
+      pausedUntil ? (
+        <div
+          className={
+            embedded
+              ? "mt-2.5 flex flex-wrap items-center gap-2"
+              : "mt-3 flex flex-wrap items-center gap-2"
+          }
+        >
+          <p
+            className={
+              embedded ? "text-xs text-foreground" : "text-sm text-foreground"
+            }
+            role="status"
+          >
+            {t(m.pausedUntil)}{" "}
+            <time className="tabular-nums" dateTime={pausedUntil}>
+              {formatPauseEnd(pausedUntil, locale)}
+            </time>
+            {t(m.pausedUntilEnd)}
+          </p>
+          <Button
+            onClick={() => clearDesktopNotificationPause(accountId)}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.resumeNow)}
+          </Button>
+        </div>
+      ) : (
+        <div
+          className={
+            embedded
+              ? "mt-2.5 flex flex-wrap items-center gap-2"
+              : "mt-3 flex flex-wrap items-center gap-2"
+          }
+        >
+          <span
+            className={
+              embedded
+                ? "text-xs text-muted-foreground"
+                : "text-sm text-muted-foreground"
+            }
+          >
+            {t(m.pauseNotifications)}
+          </span>
+          <Button onClick={() => pause("hour")} size="compact" tone="secondary">
+            {t(m.pauseForHour)}
+          </Button>
+          <Button
+            onClick={() => pause("morning")}
+            size="compact"
+            tone="secondary"
+          >
+            {t(m.pauseUntilMorning)}
+          </Button>
+        </div>
+      )
+    ) : null;
+
+  if (embedded) {
+    return (
+      <SettingRow
+        description={statusText}
+        footer={
+          <>
+            {pauseControls}
+            <p className="mt-2 text-xs text-muted-foreground">
+              {t(m.desktopNotificationsFooter)}
+            </p>
+          </>
+        }
+        label={t(m.desktopNotifications)}
+      >
+        {enableButton}
+      </SettingRow>
+    );
+  }
+
   return (
     <section className="rounded-2xl border border-border bg-background p-6">
       <div className="flex min-h-7 items-center justify-between gap-3">
         <h2 className="text-sm font-medium text-app-ink">
           {t(m.desktopNotifications)}
         </h2>
-        {permission === "default" ? (
-          <Button
-            loading={requesting}
-            onClick={() => void enable()}
-            size="compact"
-            tone="secondary"
-          >
-            {t(m.enable)}
-          </Button>
-        ) : null}
+        {enableButton}
       </div>
-      <p className="mt-3 text-sm text-muted-foreground">
-        {t(
-          Object.hasOwn(statusCopy, permission)
-            ? statusCopy[permission]
-            : m.notificationsUnsupported,
-        )}
-      </p>
-      {permission === "granted" ? (
-        pausedUntil ? (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <p className="text-sm text-foreground" role="status">
-              {t(m.pausedUntil)}{" "}
-              <time className="tabular-nums" dateTime={pausedUntil}>
-                {formatPauseEnd(pausedUntil, locale)}
-              </time>
-              {t(m.pausedUntilEnd)}
-            </p>
-            <Button
-              onClick={() => clearDesktopNotificationPause(accountId)}
-              size="compact"
-              tone="secondary"
-            >
-              {t(m.resumeNow)}
-            </Button>
-          </div>
-        ) : (
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <span className="text-sm text-muted-foreground">
-              {t(m.pauseNotifications)}
-            </span>
-            <Button
-              onClick={() => pause("hour")}
-              size="compact"
-              tone="secondary"
-            >
-              {t(m.pauseForHour)}
-            </Button>
-            <Button
-              onClick={() => pause("morning")}
-              size="compact"
-              tone="secondary"
-            >
-              {t(m.pauseUntilMorning)}
-            </Button>
-          </div>
-        )
-      ) : null}
+      <p className="mt-3 text-sm text-muted-foreground">{statusText}</p>
+      {pauseControls}
       <p className="mt-2 text-xs text-muted-foreground">
         {t(m.desktopNotificationsFooter)}
       </p>

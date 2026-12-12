@@ -535,6 +535,18 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     expect(screen.getByText("45.2")).toBeVisible();
     expect(screen.getByText("18,420")).toBeVisible();
     expect(screen.getByText("Healthy Headroom")).toBeVisible();
+    expect(screen.getByText("Pressure: Normal")).toHaveClass(
+      "town-badge",
+      "town-badge-success",
+    );
+    expect(screen.getByText("Nominal")).toHaveClass(
+      "town-badge",
+      "town-badge-success",
+    );
+    expect(screen.getByText("decoding")).toHaveClass(
+      "town-badge",
+      "town-badge-success",
+    );
     expect(
       container.querySelector("[data-bandwidth-estimated]"),
     ).toHaveTextContent("est.");
@@ -1252,6 +1264,7 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
       return node!;
     });
     expect(badge).toHaveAttribute("data-stream-status", "connecting");
+    expect(badge).toHaveClass("town-badge", "town-badge-warning");
     expect(badge).toHaveTextContent("Connecting");
     expect(badge).not.toHaveTextContent("Offline");
 
@@ -1262,6 +1275,7 @@ describe("SystemMonitorPage (Magpie Cockpit)", () => {
     await waitFor(() =>
       expect(badge).toHaveAttribute("data-stream-status", "live"),
     );
+    expect(badge).toHaveClass("town-badge", "town-badge-success");
 
     const ribbon = await screen.findByRole("region", {
       name: "Real-time inference command ribbon",

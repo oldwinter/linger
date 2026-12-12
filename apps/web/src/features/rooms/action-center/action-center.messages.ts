@@ -2,9 +2,9 @@ import { defineMessages } from "@/i18n/messages";
 
 /** Global Action Center / Needs You orchestration drawer reachable from the primary rail. */
 export const actionCenterMessages = defineMessages("actionCenter", {
-  title: "Action center",
+  title: "Action Center",
   subtitle: "Decisions, waiting work, and live runs across your workspace.",
-  closeDrawer: "Close action center",
+  closeDrawer: "Close Action Center",
   tabsLabel: "Inbox sections",
   tabNeedsYou: "Needs you",
   tabWaiting: "Waiting",

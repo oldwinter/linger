@@ -255,10 +255,41 @@ describe("SystemModelsPage", () => {
     expect(screen.getByText("Voice & meeting notes")).toBeVisible();
     expect(screen.getByText("Permission review")).toBeVisible();
 
-    // Fallback state on Profile & insights is surfaced clearly.
-    expect(screen.getByText("Fallback to Another Me")).toBeVisible();
+    // Default target summary card shows the shared Another Me route once.
+    const defaultSection = screen.getByRole("region", {
+      name: "Default target (Another Me)",
+    });
     expect(
-      screen.getByText(
+      within(defaultSection).getByText(
+        "Mac Studio · Antigravity · gemini-4-neon",
+      ),
+    ).toBeVisible();
+
+    // Inherited rows omit the redundant badge and repeated Active target line.
+    const wikiCard = screen
+      .getByText("Wiki compiler")
+      .closest("article") as HTMLElement;
+    expect(within(wikiCard).queryByText("Following Another Me")).toBeNull();
+    expect(within(wikiCard).queryByText("Active target:")).toBeNull();
+    expect(
+      within(wikiCard).queryByText("Mac Studio · Antigravity · gemini-4-neon"),
+    ).toBeNull();
+    expect(wikiCard).not.toHaveClass("bg-muted/20");
+
+    // Fallback state on Profile & insights is surfaced clearly with explicit target and accent tint.
+    const profileCard = screen
+      .getByText("Profile & insights")
+      .closest("article") as HTMLElement;
+    expect(profileCard).toHaveClass("bg-muted/20");
+    expect(
+      within(profileCard).getByText("Fallback to Another Me"),
+    ).toBeVisible();
+    expect(within(profileCard).getByText("Active target:")).toBeVisible();
+    expect(
+      within(profileCard).getByText("Mac Studio · Antigravity · gemini-4-neon"),
+    ).toBeVisible();
+    expect(
+      within(profileCard).getByText(
         "Configured Computer is no longer available; running on Another Me instead.",
       ),
     ).toBeVisible();
@@ -272,9 +303,6 @@ describe("SystemModelsPage", () => {
     await selectOption("Model for Wiki compiler", "GPT-5.4");
     await selectOption("Thinking effort for Wiki compiler", "Medium");
 
-    const wikiCard = screen
-      .getByText("Wiki compiler")
-      .closest("article") as HTMLElement;
     fireEvent.click(within(wikiCard).getByRole("button", { name: "Save" }));
 
     expect(
@@ -287,12 +315,14 @@ describe("SystemModelsPage", () => {
       runtime_model: "gpt-5.4",
       runtime_reasoning_effort: "medium",
     });
+    expect(wikiCard).toHaveClass("bg-muted/20");
     expect(within(wikiCard).getByText("Custom route")).toBeVisible();
+    expect(within(wikiCard).getByText("Active target:")).toBeVisible();
     expect(
       within(wikiCard).getByText("Mac Studio · Codex · gpt-5.4"),
     ).toBeVisible();
 
-    // Reset back to Follow Another Me.
+    // Reset back to Follow Another Me: redundant badge, Active target, and accent tint disappear.
     fireEvent.click(
       within(wikiCard).getByRole("button", { name: "Follow Another Me" }),
     );
@@ -301,9 +331,17 @@ describe("SystemModelsPage", () => {
         mode: "follow_another_me",
       }),
     );
-    expect(
-      await within(wikiCard).findByText("Following Another Me"),
-    ).toBeVisible();
+    await vi.waitFor(() =>
+      expect(
+        within(wikiCard).getByRole("combobox", {
+          name: "Routing mode for Wiki compiler",
+        }),
+      ).toHaveValue("follow_another_me"),
+    );
+    expect(within(wikiCard).queryByText("Custom route")).toBeNull();
+    expect(within(wikiCard).queryByText("Following Another Me")).toBeNull();
+    expect(within(wikiCard).queryByText("Active target:")).toBeNull();
+    expect(wikiCard).not.toHaveClass("bg-muted/20");
   });
 
   it("rolls back to server state without wedging when resetting a custom route to Follow Another Me fails, and allows immediate retry", async () => {
@@ -373,11 +411,14 @@ describe("SystemModelsPage", () => {
       "Follow Another Me",
     );
 
+    await vi.waitFor(() => expect(modeSelect).toHaveValue("follow_another_me"));
     expect(
-      await within(profileCard).findByText("Following Another Me"),
-    ).toBeVisible();
+      within(profileCard).queryByText("Fallback to Another Me"),
+    ).toBeNull();
+    expect(within(profileCard).queryByText("Following Another Me")).toBeNull();
+    expect(within(profileCard).queryByText("Active target:")).toBeNull();
+    expect(profileCard).not.toHaveClass("bg-muted/20");
     expect(putSpy).toHaveBeenCalledTimes(2);
-    expect(modeSelect).toHaveValue("follow_another_me");
   });
 
   it("renders associated visible field labels in a 2-column grid and uses localized punctuation in EN and zh-CN", async () => {

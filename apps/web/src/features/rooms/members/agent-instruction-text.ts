@@ -5,6 +5,9 @@ import { starterAgentInstructionsMessages } from "./starter-agent-instructions.m
 
 import { agentInfoMessages } from "./agent-info.messages";
 
+export type BuiltInAgentInstructionsKey =
+  keyof typeof starterAgentInstructionsMessages;
+
 export const UNSET_AGENT_INSTRUCTIONS =
   agentInfoMessages.instructionsUnset.source;
 
@@ -15,14 +18,27 @@ export function presentAgentInstructions(instructions: string) {
   return (wrapped?.[1] ?? text).trim();
 }
 
+export function builtInAgentInstructionsKey(
+  instructions: string,
+): BuiltInAgentInstructionsKey | null {
+  for (const key of Object.keys(
+    starterAgentInstructionsMessages,
+  ) as BuiltInAgentInstructionsKey[]) {
+    if (starterAgentInstructionsMessages[key].source === instructions) {
+      return key;
+    }
+  }
+  return null;
+}
+
 /** Shows built-in default instructions in the interface language while keeping
  * custom instructions unchanged. */
 export function displayAgentInstructions(
   instructions: string,
   t: Translate,
 ): string {
-  const builtIn = Object.values(starterAgentInstructionsMessages).find(
-    (message) => message.source === instructions,
-  );
-  return builtIn ? t(builtIn) : presentAgentInstructions(instructions);
+  const builtInKey = builtInAgentInstructionsKey(instructions);
+  return builtInKey
+    ? t(starterAgentInstructionsMessages[builtInKey])
+    : presentAgentInstructions(instructions);
 }

@@ -136,6 +136,9 @@ export function IdeasPage() {
     promoted: 0,
   };
 
+  const totalIdeasCount =
+    counts.fresh + counts.incubating + counts.promoted + counts.dismissed;
+
   const statusTabs: readonly { id: IdeaStatusFilter; label: string }[] =
     useMemo(
       () => [
@@ -152,9 +155,16 @@ export function IdeasPage() {
           id: "dismissed",
           label: `${t(m.ideasTabDismissed)} (${counts.dismissed})`,
         },
-        { id: "all", label: t(m.ideasTabAll) },
+        { id: "all", label: `${t(m.ideasTabAll)} (${totalIdeasCount})` },
       ],
-      [counts.dismissed, counts.fresh, counts.incubating, counts.promoted, t],
+      [
+        counts.dismissed,
+        counts.fresh,
+        counts.incubating,
+        counts.promoted,
+        t,
+        totalIdeasCount,
+      ],
     );
 
   const visibleIdeas = useMemo(() => {
@@ -376,11 +386,16 @@ export function IdeasPage() {
 
             <div className="flex shrink-0 items-center justify-end gap-2">
               <button
-                className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-expanded={captureExpanded}
+                className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-border-hover hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 onClick={() => setCaptureExpanded((v) => !v)}
                 type="button"
               >
                 {t(m.captureDetailsToggle)}
+                <Icon
+                  icon={captureExpanded ? ArrowUp01Icon : ArrowDown01Icon}
+                  size={12}
+                />
               </button>
               <Button
                 className="rounded-lg"

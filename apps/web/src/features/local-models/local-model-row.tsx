@@ -9,6 +9,7 @@ import { useId, type MouseEvent } from "react";
 import { AutoHeight } from "@/components/ui/auto-height";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { StatusPill } from "@/components/ui/status-pill";
 import { Hint } from "@/features/local-computer/computer-hint";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -477,21 +478,20 @@ export function ModelRow({
                 </Hint>
               ) : null}
               {recommendation ? (
-                <span
-                  className={cn(
-                    "inline-flex h-5 shrink-0 items-center rounded-full px-2 text-xs font-medium",
+                <StatusPill
+                  tone={
                     recommendation === "recommended"
-                      ? "bg-[var(--app-mention-surface)] text-app-info"
+                      ? "info"
                       : recommendation === "fits_now"
-                        ? "bg-[var(--app-status-success-surface)] text-app-success"
-                        : "bg-muted text-secondary-foreground",
-                  )}
+                        ? "success"
+                        : "neutral"
+                  }
                 >
                   {recommendationLabel(recommendation, isMac, t)}
-                </span>
+                </StatusPill>
               ) : recommended ? (
                 <span
-                  className="inline-flex h-5 shrink-0 items-center rounded-full bg-[var(--app-mention-surface)] px-2 text-xs font-medium text-app-info"
+                  className="town-badge town-badge-info"
                   data-best-for-host={bestForHost ? "true" : undefined}
                 >
                   {t(m.recommended)}

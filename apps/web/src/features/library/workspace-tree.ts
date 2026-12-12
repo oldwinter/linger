@@ -18,3 +18,12 @@ export const WorkspaceTreeContext = createContext<{
 export function useWorkspaceTree() {
   return useContext(WorkspaceTreeContext);
 }
+
+/** Propagates the Library sidebar's mobile-drawer close handler to unified collection links. */
+export const LibrarySidebarCloseContext = createContext<
+  (() => void) | undefined
+>(undefined);
+
+export function useLibrarySidebarClose() {
+  return useContext(LibrarySidebarCloseContext);
+}

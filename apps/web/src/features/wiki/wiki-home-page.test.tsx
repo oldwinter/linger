@@ -753,6 +753,10 @@ it("displays and searches ADRs, Runbooks, and Ideas collections on Wiki home", a
   expect(
     screen.getByRole("link", { name: /Cross-Bot Proposals/ }),
   ).toHaveAttribute("href", "/t/tenant-northstar/documents/idea-proposal");
+  expect(screen.getByRole("heading", { name: "Idea notes" })).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: /Monthly receipts/ }),
+  ).toHaveAttribute("href", "/t/tenant-northstar/library/life-alchemy");
 
   const search = screen.getByRole("searchbox", {
     name: translate(m.searchWikiPages),

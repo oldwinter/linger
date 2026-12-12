@@ -5,6 +5,10 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  BuiltinConnectorIcon,
+  resolveBuiltinConnectorKey,
+} from "./builtin-connector-icons";
 import { connectorMessages as m } from "./connectors.messages";
 
 const SIZES = {
@@ -66,6 +70,11 @@ export function AppLogo({
   const [loadedUrl, setLoadedUrl] = useState<string>();
   const [failedUrl, setFailedUrl] = useState<string>();
   const t = useT();
+  const builtinKey = resolveBuiltinConnectorKey({
+    appKey,
+    name,
+    urlSlug: logoSlugFromUrl(url),
+  });
   const isLoaded = Boolean(url && loadedUrl === url);
   const showImage = Boolean(url && failedUrl !== url);
   const monochrome = isMonochromeDarkBrandLogo(appKey, url);
@@ -80,6 +89,22 @@ export function AppLogo({
     },
     [url],
   );
+
+  if (builtinKey) {
+    return (
+      <span
+        aria-label={t(m.appIcon, { name })}
+        className={cn(
+          "relative inline-flex shrink-0 items-center justify-center text-foreground",
+          SIZES[size].image,
+        )}
+        data-builtin-logo={builtinKey}
+        role="img"
+      >
+        <BuiltinConnectorIcon className="size-full" connector={builtinKey} />
+      </span>
+    );
+  }
 
   return (
     <span

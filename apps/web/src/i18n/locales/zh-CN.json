@@ -538,6 +538,9 @@
     "avatarSaveFailed": "头像保存失败，请重试。",
     "avatarUnusable": "这张图片无法使用，请换一张 JPEG、PNG 或 WebP 图片。",
     "avatars": "头像",
+    "builtInSummaryAnotherMe": "你在各个 Room 中的私人代理，协助梳理工作、与其他 Agent 协作，并在敏感操作前先征询你的批准。",
+    "builtInSummaryResearch": "从 Room、文档与已授权工具中搜集一手证据，清晰区分已证实的事实与待确认的疑问。",
+    "builtInSummaryReview": "以只读方式审查代码变更的正确性、安全性与可维护性，按严重程度报告具体问题。",
     "chooseAvatar": "选择头像",
     "closeProfile": "关闭个人资料",
     "createdAgents": "创建的 Agent",
@@ -547,6 +550,7 @@
     "editName": "编辑名称 {name}",
     "editProfile": "编辑资料",
     "handleMember": "{handle} · 成员",
+    "hideSystemInstructions": "收起底层系统指令",
     "human": "成员",
     "instructions": "指令",
     "instructionsContent": "指令内容",
@@ -595,7 +599,8 @@
     },
     "uploadImage": "上传图片",
     "viewActivity": "查看活动",
-    "viewAgentActivity": "查看 {name} 的活动：{prompt}"
+    "viewAgentActivity": "查看 {name} 的活动：{prompt}",
+    "viewSystemInstructions": "查看底层系统指令"
   },
   "agentLiveActivities": {
     "title": "实时活动"
@@ -1094,7 +1099,7 @@
     "artTitleSecond": "总是先你一步。",
     "desktopAccountUnavailable": "无法使用这台电脑的账号。请用邮箱和密码登录。",
     "email": "邮箱",
-    "emailPlaceholder": "name@company.com",
+    "emailPlaceholder": "you@example.com",
     "hidePassword": "隐藏密码",
     "invalidCredentials": "邮箱或密码不正确。",
     "invalidEmail": "请输入有效的邮箱地址。",
@@ -1210,7 +1215,7 @@
     "targetAgentLabel": "提问对象",
     "title": "/btw 旁白舱",
     "toolbarButton": "/btw",
-    "toolbarTooltip": "打开 /btw 旁白舱（{shortcut}）",
+    "toolbarTooltip": "临时私问 /btw · 不入记忆（{shortcut}）",
     "useInDraftAction": "采用",
     "waitingReply": "正在等待回复…",
     "youAuthor": "你"
@@ -4159,7 +4164,6 @@
     "itemNotMoved": "无法移动这一项。",
     "lastEdited": "{time}编辑",
     "librarySidebar": "资料库侧边栏",
-    "librarySidebarFiles": "文件目录",
     "librarySidebarViews": "资料库分区",
     "libraryTimeViews": "资料库时间视图",
     "libraryViews": "资料库视图",
@@ -4178,7 +4182,7 @@
     "moveToFolder": "移动到文件夹",
     "myDocuments": "我的页面",
     "myPages": "我的页面",
-    "newFile": "新建文件",
+    "newFile": "新建页面",
     "newFolder": "新建文件夹",
     "newMenu": "新建",
     "noDocumentsYet": "还没有文档。",
@@ -4320,9 +4324,9 @@
     "loadingOverview": "正在整理票根…",
     "monthInputLabel": "目标月份",
     "nextMonth": "下个月",
-    "overviewUnavailable": "月度电子票根暂时不可用。",
+    "overviewUnavailable": "月度票根暂时不可用。",
     "pageSubtitle": "从你的随手记、记忆回顾、会议与已完成事项中沉淀出的安静票根。",
-    "pageTitle": "月度电子票根",
+    "pageTitle": "月度票根",
     "pngFooterRedacted": "LingerX · 已脱敏票根 · 密钥与路径已移除",
     "pngFooterScrubbed": "LingerX · 归档票根 · 密钥与路径已移除",
     "pngSampleWatermark": "样例预览",
@@ -4488,7 +4492,7 @@
     "weekdayTuesday": "周二",
     "weekdayWednesday": "周三",
     "wikiTeaserSubtitle": "撕边穿孔票根、慢闪回与 14 天静默暗流",
-    "wikiTeaserTitle": "月度电子票根"
+    "wikiTeaserTitle": "月度票根"
   },
   "liveRunCapsule": {
     "collapseDetails": "收起实时运行详情",
@@ -4634,7 +4638,7 @@
     "timelapseAspectPortrait": "9:16 竖屏",
     "timelapseCanvasAria": "夜间延时回放工作室画布",
     "timelapseConfigureRoutine": "配置 Routine",
-    "timelapseEmptyBody": "最近时段没有记录到夜间 Agent 运行。你可以配置 Routine，或在下方预览示例布局。",
+    "timelapseEmptyBody": "最近时段没有记录到夜间 Agent 运行。你可以配置 Routine，或预览示例布局。",
     "timelapseEmptyTitle": "昨晚工作室很安静",
     "timelapseExitSample": "关闭示例预览",
     "timelapseHeading": "10 秒夜间延时回放",
@@ -6007,6 +6011,7 @@
     "timelineViews": "记忆时间线视图",
     "today": "今天",
     "todayPocketLabel": "今日随手记",
+    "todayPocketPlaceholder": "想到什么就记下来。明天会换一页新的。",
     "upNextSubtitle": "实时倒计时显示最近的一场会议。",
     "upNextTitle": "即将开始",
     "upcomingScheduleHeading": "即将到来的日程",
@@ -6290,7 +6295,7 @@
     "distillButton": "提炼本地信号",
     "distillFailed": "提炼本地信号失败。",
     "distillResultCreated": "已从 {sources} 提炼出 {count} 条新点子。",
-    "distillResultNone": "已扫描 {sources} —— 当前本地信号都已在你的点子桌上。",
+    "distillResultNone": "已扫描 {sources}，当前本地信号都已在你的点子桌上。",
     "distillingButton": "正在扫描本地信号…",
     "dreamingEmpty": "还没有自定义偏好。在任意一条动态下点击「早点告诉我」「晚点再说」或「以后静默」，即可引导 Another Me。",
     "dreamingRuleActive": "生效中",
@@ -6399,7 +6404,7 @@
     "headlineGoalAndProofSingle": "1 个目标稳步推进，已完成 1 项本地核验。",
     "headlineGoalSingleMoving": "1 个目标稳步推进，已完成 {proofs} 项本地核验。",
     "headlineGoalsMoving": "{goals} 个目标稳步推进，已完成 {proofs} 项本地核验。",
-    "headlineQuiet": "私人案头此刻安静无扰 —— 去记下一个点子，或锁定你的第一个目标吧。",
+    "headlineQuiet": "私人案头此刻安静无扰，去记下一个点子，或锁定你的第一个目标吧。",
     "headlineSparksReady": "案头已有 {sparks} 条新鲜本地点子，另有 {goals} 个进行中目标。",
     "ideaDeleteDescription": "永久删除「{title}」？此操作无法撤销。",
     "ideaDeleteFailed": "删除点子失败。",
@@ -6411,7 +6416,7 @@
     "ideaUpdateFailed": "更新点子失败。",
     "ideasEmptyBody": "在上方随手记下一个念头，或点击「提炼本地信号」从你的 Wiki、随手记和工作项里挖掘火花。",
     "ideasEmptyTitle": "点子桌目前很清爽",
-    "ideasSubtitle": "由本地 Wiki、随手记、工作项与会议沉淀出的可执行提案 —— 完全在你的设备上私密运行。",
+    "ideasSubtitle": "由本地 Wiki、随手记、工作项与会议沉淀出的可执行提案，完全在你的设备上私密运行。",
     "ideasTabAll": "全部",
     "ideasTabDismissed": "已忽略",
     "ideasTabFresh": "新火花",
@@ -6438,7 +6443,7 @@
     "momentsEmptyCtaGoals": "创建目标简报",
     "momentsEmptyCtaIdeas": "提炼本地点子",
     "momentsEmptyTitle": "此刻动态安静无扰",
-    "momentsSubtitle": "你的私人编辑部头版 —— 可验证的本地交付、今日焦点，以及 Another Me 的偏好进化轨迹。",
+    "momentsSubtitle": "你的私人编辑部头版：可验证的本地交付、今日焦点，以及 Another Me 的偏好进化轨迹。",
     "momentsTitle": "动态",
     "moveToFresh": "恢复到新火花",
     "narrationFocusLead": "当前首要焦点：{title}。",
@@ -6498,6 +6503,7 @@
     "templateResearchOutcome": "每周日晚在本地汇总阅读、会议与随手记，沉淀为结构化的个人 Wiki 页面，完全在你的设备上私密运行。",
     "templateResearchTitle": "每周本地精读与 Wiki 知识沉淀",
     "unlockContractButton": "解锁编辑",
+    "useTemplateButton": "使用模板",
     "viewPromotedGoal": "查看目标",
     "whyNowHide": "收起依据",
     "whyNowToggle": "为什么现在想到它 · 本地证据"
@@ -6614,7 +6620,7 @@
   "pinnedWidgets": {
     "alwaysOnTop": "始终置顶",
     "backToChat": "回到原对话",
-    "backToLibrary": "资料库",
+    "backToLibrary": "返回资料库",
     "cancelAction": "取消",
     "closeAllFloating": "关闭全部悬浮窗",
     "closeFloatingWindow": "关闭桌面悬浮窗",
@@ -7099,6 +7105,7 @@
     "handOffFailed": "交接未能完成。",
     "handOffFallbackAssignee": "对方",
     "handOffJobLabel": "需要处理的事项",
+    "handOffJobPlaceholder": "例如：起草发布说明",
     "handOffNoCandidates": "此 Room 中没有其他成员可以交接。",
     "handOffSeeDashboard": "在仪表盘中查看",
     "handOffThreadNotice": "话题依附于所属 Room。请在 Room 本身发起交接。",
@@ -7320,6 +7327,7 @@
     "newSectionEllipsis": "新建分组…",
     "newSideChat": "新建旁聊",
     "newSideChatFor": "为 {name} 新建旁聊",
+    "noChannelsConnected": "暂未连接渠道",
     "noRunningRooms": "当前没有运行中的 Room",
     "noUnreadMentions": "没有未读提及",
     "noUnreadRooms": "没有未读 Room",
@@ -7527,8 +7535,10 @@
   },
   "routePages": {
     "backToRooms": "返回我的 Room",
+    "goBack": "返回上一页",
     "loadFailedBody": "请检查网络后重试。",
     "loadingError": "TeamHub 加载出错",
+    "notFoundSubtitle": "此链接可能已过期、已移动，或不再可用。",
     "notFoundTitle": "找不到页面",
     "openMessages": "打开消息",
     "pageRestrictedTitle": "你无法访问这个页面",
@@ -8503,7 +8513,7 @@
     "newSideChat": "旁聊",
     "newSideChatAction": "新建旁聊",
     "newSideChatAria": "新建旁聊",
-    "newSideChatTooltip": "新建并行旁聊（{shortcut}）",
+    "newSideChatTooltip": "打开持久化旁聊（{shortcut}）",
     "pinnedMainChatTitle": "{name}（已固定）",
     "recapAction": "汇总到主对话",
     "recapArchiveCheckbox": "发送总结后归档此旁聊",
@@ -8632,7 +8642,6 @@
   "systemModels": {
     "badgeCustom": "独立配置",
     "badgeFallback": "已回退至 Another Me",
-    "badgeFollowing": "跟随 Another Me",
     "computerFieldLabel": "电脑",
     "computerLabel": "{workload} 使用的电脑",
     "computerOfflineLabel": "{name}（离线）",
@@ -9210,9 +9219,11 @@
   "voiceSettings": {
     "actionCancel": "取消",
     "actionDownload": "下载",
+    "actionGetApiKey": "获取 API 密钥",
     "actionRefresh": "刷新",
     "actionRetry": "重试",
     "actionSwitchToCloud": "切换到云端",
+    "actionSwitchToLocalSetup": "切换到本地语音设置",
     "actionUseInstead": "改用 {name}",
     "capabilityAccurate": "精准",
     "capabilityBestQuality": "{label} · 最佳质量",
@@ -9221,6 +9232,7 @@
     "capabilityMultilingual": "多语言",
     "capabilityStandard": "标准",
     "capabilityTiny": "轻量",
+    "cloudKeysOptionalNote": "云端语音密钥为可选项：未配置时，Bot FM 与通勤简报仍可使用内置离线语音引擎运行。",
     "deleteDialogBody": "将从这台电脑移除 {name}，释放约 {size} 磁盘空间。之后可以随时重新下载。",
     "deleteDialogConfirm": "删除",
     "deleteDialogTitle": "删除语音转文字模型？",
@@ -9295,6 +9307,7 @@
     "sizeGb": "{gb} GB",
     "sizeKb": "{kb} KB",
     "sizeMb": "{mb} MB",
+    "sonioxDetailCannotSave": "当前服务器尚未配置。请在服务器环境变量中设置 <code>SONIOX_API_KEY</code> 以开启会议录音与云端听写。",
     "sonioxDetailFromEnvironment": "用于会议、随手记和对话的语音转文字。由服务器上的 SONIOX_API_KEY 设置。",
     "sourceCloud": "云端",
     "sourceLocal": "本地",
@@ -9360,6 +9373,7 @@
     "unavailableToolNotInstalled": "这台电脑尚未安装本地语音工具。请前往<link>设置 → 电脑</link>查看，或切换到云端。",
     "voiceModeLabel": "语音模式",
     "voiceSettingsLink": "语音设置",
+    "xaiDetailCannotSave": "当前服务器尚未配置。请在服务器环境变量中设置 <code>XAI_API_KEY</code> 以开启实时语音通话。",
     "xaiDetailFromEnvironment": "与 Agent 进行实时语音对话。由服务器上的 XAI_API_KEY 设置。"
   },
   "voiceSpeechSwitch": {
@@ -9765,7 +9779,7 @@
       "other": "显示 {shown} / {count} 家公司"
     },
     "filteredIdeaCount": {
-      "other": "{shown} / {count} 个灵感"
+      "other": "{shown} / {count} 篇灵感笔记"
     },
     "filteredPersonCount": {
       "other": "显示 {shown} / {count} 位人物"
@@ -9792,10 +9806,10 @@
     "howAnotherMeTellsYourLife": "Another Me 会如何讲述你的经历",
     "hybridMatchBadge": "混合命中",
     "ideaCount": {
-      "other": "{count} 个灵感"
+      "other": "{count} 篇灵感笔记"
     },
-    "ideaFiles": "灵感文件",
-    "ideas": "灵感",
+    "ideaFiles": "灵感笔记文件",
+    "ideas": "灵感笔记",
     "introduceInRoom": "在 Room 中介绍你",
     "introducedInRoom": "已在 {room} 中介绍。",
     "keep": "保留",
@@ -9831,14 +9845,14 @@
     "noDailyReports": "LingerX 每晚会根据你当天的内容写一份。",
     "noGeneratedAdrs": "还没有生成的架构决策。",
     "noGeneratedCompanies": "还没有生成的公司。",
-    "noGeneratedIdeas": "还没有生成的灵感。",
+    "noGeneratedIdeas": "还没有生成的灵感笔记。",
     "noGeneratedPages": "还没有生成的页面。",
     "noGeneratedPeople": "还没有生成的人物。",
     "noGeneratedProjects": "还没有生成的项目。",
     "noGeneratedRunbooks": "还没有生成的运维手册。",
     "noGeneratedTopics": "还没有生成的主题。",
-    "noIdeas": "还没有灵感。",
-    "noIdeasMatch": "没有匹配“{query}”的灵感。",
+    "noIdeas": "还没有灵感笔记。",
+    "noIdeasMatch": "没有匹配“{query}”的灵感笔记。",
     "noMeetings": "还没有已结束的会议。",
     "noPagesMatch": "没有页面匹配“{query}”。",
     "noPeople": "LingerX 从你的对话、会议和资料库页面中了解到的人物会出现在这里。",
@@ -9861,7 +9875,6 @@
     "openDailyFromOneMonthAgo": "打开一个月前的日报（{day}）",
     "openDailyFromOneYearAgo": "打开一年前的日报（{day}）",
     "openLibraryPages": "打开资料库页面",
-    "openMeetings": "打开会议",
     "openPage": "打开页面",
     "openSystemModelsSettings": "打开设置 › 后台模型",
     "openTimelineToRead": "打开时间线阅读这份报告。",
@@ -9935,7 +9948,7 @@
       "other": "{count} 个集合"
     },
     "searchCompanies": "搜索公司",
-    "searchIdeas": "搜索灵感",
+    "searchIdeas": "搜索灵感笔记",
     "searchMatchCount": {
       "other": "{count} 个匹配"
     },
@@ -9970,7 +9983,7 @@
     "surpriseMeHint": "随机打开你的一个 Wiki 页面",
     "targetedRefreshNoSources": "没有匹配该目标的可用来源。",
     "ticketStubsTeaserSubtitle": "默认脱敏票根墙与静默慢闪回",
-    "ticketStubsTeaserTitle": "月度电子票根",
+    "ticketStubsTeaserTitle": "月度票根",
     "timeline": "时间线",
     "title": "Wiki",
     "topicCount": {
@@ -10633,6 +10646,7 @@
     "archiveAll": "全部归档",
     "archiveCompleted": "归档已完成项（{count}）",
     "clearStatusFilter": "清除状态筛选",
+    "closeDashboardSidebar": "关闭仪表盘侧边栏",
     "collapseColumn": "收起{column}列",
     "columnActions": "操作",
     "columnAssignees": "负责人",
@@ -10678,6 +10692,7 @@
       "other": "已将 {count} 个工作项标记为已完成。"
     },
     "markedCompletePartial": "已完成标记 {done}/{total} 个工作项。失败：{failed}。",
+    "mobileViewsButton": "视图",
     "moreFilters": "更多",
     "moreFiltersCount": "更多（{count}）",
     "moreFiltersPanel": "更多视图选项",

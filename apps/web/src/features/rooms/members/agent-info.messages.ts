@@ -34,6 +34,14 @@ export const agentInfoMessages = defineMessages("agentInfo", {
     "Instructions haven't been set yet. They'll be written from the first conversation.",
   showMore: "Show more",
   showLess: "Show less",
+  builtInSummaryAnotherMe:
+    "Your private delegate across Rooms — helps organize work, coordinate with other Agents, and asks for your approval before acting outside policy.",
+  builtInSummaryResearch:
+    "Gathers primary-source evidence from Rooms, Documents, and authorized tools, separating confirmed facts from open questions.",
+  builtInSummaryReview:
+    "Reviews code changes read-only for correctness, security, and maintainability, reporting concrete findings by severity.",
+  viewSystemInstructions: "View system instructions",
+  hideSystemInstructions: "Hide system instructions",
 
   // Where the Agent runs.
   runtimeConfiguration: "Runtime configuration",

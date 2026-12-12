@@ -1,5 +1,6 @@
 import { type InfiniteData, useInfiniteQuery } from "@tanstack/react-query";
 import {
+  ArrowDown01Icon,
   ArrowRight01Icon,
   Calendar03Icon,
   RefreshIcon,
@@ -17,10 +18,16 @@ import { personalWikiDocumentsQueryKey } from "@/features/teamhub/document-queri
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import {
+  isLibraryCollectionCurrent,
+  libraryCollectionPath,
   WORKSPACE_HEADING_ICON_SIZE,
-  workspaceHeadingActionClass,
-  workspaceHeadingToggleClass,
+  WORKSPACE_TREE_CHEVRON_SIZE,
+  workspaceHeadingChevronClass,
+  workspaceHeadingLinkClass,
+  workspaceNavRowCurrentClass,
+  workspaceNavRowIdleClass,
 } from "@/features/library/workspace-sidebar-styles";
+import { useLibrarySidebarClose } from "@/features/library/workspace-tree";
 import type { TeamHubDocumentPage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -34,7 +41,6 @@ import {
   meetingsByDate,
   type CalendarMeeting,
 } from "@/features/memory/meetings-calendar";
-import { meetingsTabPath } from "@/features/memory/meetings-panel";
 
 /**
  * The read-only Meetings collection beside an opened Document or meeting. It
@@ -77,36 +83,51 @@ export function MeetingsSidebarTree({
     });
   }, [holdsRoutedMeeting, setCollapsed]);
   const t = useT();
+  const closeMobileSidebar = useLibrarySidebarClose();
+  const closeSidebar = onFileOpen ?? closeMobileSidebar;
+  const isCurrent = isLibraryCollectionCurrent(
+    location.pathname,
+    location.search,
+    tenantId,
+    "meetings",
+  );
   const toggleLabel = t(collapsed ? m.expandMeetings : m.collapseMeetings);
   const contentId = "library-meetings-collection";
 
   return (
     <section aria-label={t(m.meetingsTree)}>
-      {/* The tree marks the open meeting, not the collection holding it. */}
-      <div className="flex items-center justify-between gap-1">
+      {/* The tree marks the open meeting; on Library root the link marks the Meetings tab. */}
+      <div className="flex items-center gap-0.5">
         <button
           aria-controls={contentId}
           aria-expanded={!collapsed}
           aria-label={toggleLabel}
-          className={workspaceHeadingToggleClass}
+          className={workspaceHeadingChevronClass}
           onClick={() => setCollapsed((value) => !value)}
           title={toggleLabel}
           type="button"
         >
           <Icon
-            icon={Calendar03Icon}
-            className="shrink-0 text-app-muted"
-            size={WORKSPACE_HEADING_ICON_SIZE}
+            icon={collapsed ? ArrowRight01Icon : ArrowDown01Icon}
+            size={WORKSPACE_TREE_CHEVRON_SIZE}
           />
-          <span className="truncate">{t(libraryMessages.meetings)}</span>
         </button>
         <Link
-          aria-label={t(m.openMeetings)}
-          className={workspaceHeadingActionClass}
-          title={t(m.openMeetings)}
-          to={meetingsTabPath(tenantId, "week")}
+          aria-current={isCurrent ? "page" : undefined}
+          className={`${workspaceHeadingLinkClass} ${
+            isCurrent ? workspaceNavRowCurrentClass : workspaceNavRowIdleClass
+          }`}
+          onClick={closeSidebar}
+          to={libraryCollectionPath(tenantId, "meetings")}
         >
-          <Icon icon={ArrowRight01Icon} size={WORKSPACE_HEADING_ICON_SIZE} />
+          <Icon
+            icon={Calendar03Icon}
+            className={isCurrent ? "shrink-0" : "shrink-0 text-app-muted"}
+            size={WORKSPACE_HEADING_ICON_SIZE}
+          />
+          <span className="min-w-0 flex-1 truncate">
+            {t(libraryMessages.meetings)}
+          </span>
         </Link>
       </div>
       <div hidden={collapsed} id={contentId}>

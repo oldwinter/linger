@@ -3,7 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 /** Life Waste Alchemy (#05 light): monthly ticket stubs, slow flashback, and silent 14-day undercurrents. */
 export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   // Shell & header
-  pageTitle: "Monthly ticket stubs",
+  pageTitle: "Monthly receipts",
   pageSubtitle:
     "Quiet receipts distilled from your Pocket Notes, Memory recaps, meetings, and finished tasks.",
   backToWiki: "Back to Wiki",
@@ -25,7 +25,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
 
   // Loading & errors
   loadingOverview: "Gathering your receipts…",
-  overviewUnavailable: "Monthly ticket stubs are currently unavailable.",
+  overviewUnavailable: "Monthly receipts are currently unavailable.",
   retryAction: "Try again",
   generateFailed: "Could not compile this month's ticket stub.",
   updateFailed: "Could not save your ticket stub update.",
@@ -132,7 +132,7 @@ export const lifeAlchemyMessages = defineMessages("lifeAlchemy", {
   pngSampleWatermark: "SAMPLE PREVIEW",
 
   // Wiki home teaser link
-  wikiTeaserTitle: "Monthly ticket stubs",
+  wikiTeaserTitle: "Monthly receipts",
   wikiTeaserSubtitle:
     "Perforated receipts, slow flashback, and 14-day undercurrents",
 

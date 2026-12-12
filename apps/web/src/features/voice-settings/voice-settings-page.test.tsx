@@ -730,25 +730,123 @@ describe("VoiceSettingsPage", () => {
     expect(within(soniox).queryByRole("button")).toBeNull();
   });
 
-  it("offers no key action and explains when the server cannot store keys", async () => {
+  it("shows server environment variable guidance and an external Get API key link when the server cannot store keys", async () => {
     const fixture = setupFixture({
       policy: {
         active_speech_provider: "cloud",
         soniox_key: { can_save: false, source: "none" },
+        xai_key: { can_save: false, source: "none" },
       },
       settings: { speech_provider: "cloud" },
     });
     renderVoicePage(fixture);
+
+    const liveSection = await screen.findByRole("region", {
+      name: "Live voice calls",
+    });
+    const xai = providerKeyRow(liveSection, "xai");
+    expect(within(xai).queryByText("Not set")).toBeNull();
+    expect(within(xai).getByText("XAI_API_KEY")).toBeInTheDocument();
+    expect(xai).toHaveTextContent(
+      /Not set on this server\. Set XAI_API_KEY in the server environment/u,
+    );
+    expect(within(xai).queryByRole("button")).toBeNull();
+    const xaiLink = within(xai).getByRole("link", { name: "Get API key" });
+    expect(xaiLink).toHaveAttribute("href", "https://console.x.ai/");
+    expect(xaiLink).toHaveAttribute("target", "_blank");
+    expect(xaiLink).toHaveAttribute("rel", "noopener noreferrer");
 
     const meetingSection = await screen.findByRole("region", {
       name: "Meeting recording",
     });
     const soniox = providerKeyRow(meetingSection, "soniox");
     expect(within(soniox).queryByText("Not set")).toBeNull();
-    expect(
-      within(soniox).getByText("Not set on this server."),
-    ).toBeInTheDocument();
+    expect(within(soniox).getByText("SONIOX_API_KEY")).toBeInTheDocument();
+    expect(soniox).toHaveTextContent(
+      /Not set on this server\. Set SONIOX_API_KEY in the server environment/u,
+    );
     expect(within(soniox).queryByRole("button")).toBeNull();
+    const sonioxLink = within(soniox).getByRole("link", {
+      name: "Get API key",
+    });
+    expect(sonioxLink).toHaveAttribute("href", "https://console.soniox.com/");
+    expect(sonioxLink).toHaveAttribute("target", "_blank");
+    expect(sonioxLink).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("shows a calm offline-voice reassurance card on Cloud when no keys are configured and jumps to Local setup", async () => {
+    const fixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        local_speech_enabled: true,
+        soniox_key: { can_save: false, source: "none" },
+        xai_key: { can_save: false, source: "none" },
+      },
+      settings: { speech_provider: "cloud" },
+    });
+    renderVoicePage(fixture);
+
+    const cloudPanel = await waitFor(() => {
+      const panel = sourcePanel("cloud");
+      if (!panel) throw new Error("no cloud panel");
+      return panel;
+    });
+    const note = cloudPanel.querySelector(
+      "[data-voice-cloud-offline-note]",
+    ) as HTMLElement;
+    expect(note).toBeInTheDocument();
+    expect(note).toHaveTextContent(
+      /Bot FM & Commute Briefing still work using your built-in offline voice engine/u,
+    );
+
+    const switchButton = within(note).getByRole("button", {
+      name: "Switch to Local setup",
+    });
+    fireEvent.click(switchButton);
+    await findListening();
+    expect(sourcePanel("local")).toBeInTheDocument();
+    expect(sourcePanel("cloud")).toBeNull();
+    expect(fixture.settingsUpdates).toEqual([]);
+  });
+
+  it("hides the Switch to Local setup button when local speech is disabled and hides the offline note once a cloud key is set", async () => {
+    const noLocalFixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        local_speech_enabled: false,
+        soniox_key: { can_save: false, source: "none" },
+        xai_key: { can_save: false, source: "none" },
+      },
+      settings: { speech_provider: "cloud" },
+    });
+    renderVoicePage(noLocalFixture);
+
+    await screen.findByRole("region", { name: "Live voice calls" });
+    const note = document.querySelector(
+      "[data-voice-cloud-offline-note]",
+    ) as HTMLElement;
+    expect(note).toBeInTheDocument();
+    expect(
+      within(note).queryByRole("button", { name: "Switch to Local setup" }),
+    ).toBeNull();
+
+    cleanup();
+
+    const configuredFixture = setupFixture({
+      policy: {
+        active_speech_provider: "cloud",
+        local_speech_enabled: true,
+        soniox_key: { can_save: true, source: "stored" },
+        xai_key: { can_save: true, source: "none" },
+      },
+      settings: { speech_provider: "cloud" },
+    });
+    renderVoicePage(configuredFixture);
+
+    await screen.findByRole("region", { name: "Live voice calls" });
+    expect(
+      document.querySelector("[data-voice-cloud-offline-note]"),
+    ).toBeNull();
   });
 
   it.each([

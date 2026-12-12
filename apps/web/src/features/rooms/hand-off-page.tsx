@@ -2,8 +2,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { fieldControlClassName } from "@/components/ui/field";
+import { SubpageHeader } from "@/components/ui/subpage-header";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -117,17 +118,13 @@ export function HandOffPage() {
   if (room.data.kind === "thread") {
     return (
       <div className="min-h-0 flex-1 overflow-y-auto bg-app-surface">
-        <section className="mx-auto w-full max-w-xl px-6 py-10">
-          <h1 className="text-2xl text-foreground">{t(m.handOffTitle)}</h1>
-          <p className="mt-3 text-sm text-muted-foreground">
-            {t(m.handOffThreadNotice)}
-          </p>
-          <Link
-            className="mt-6 inline-block text-sm text-foreground underline"
-            to={`/t/${encodeURIComponent(tenantId)}/rooms`}
-          >
-            {t(m.backToRooms)}
-          </Link>
+        <section className="mx-auto w-full max-w-xl px-4 py-8 sm:px-6 sm:py-10">
+          <SubpageHeader
+            backLabel={t(m.backToRooms)}
+            backTo={`/t/${encodeURIComponent(tenantId)}/rooms`}
+            description={t(m.handOffThreadNotice)}
+            title={t(m.handOffTitle)}
+          />
         </section>
       </div>
     );
@@ -150,18 +147,23 @@ export function HandOffPage() {
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-app-surface">
       <section className="mx-auto w-full max-w-xl px-4 py-8 sm:px-6 sm:py-10">
-        <p className="truncate text-sm text-muted-foreground">
-          {room.data.name}
-        </p>
-        <h1 className="mt-1 text-2xl text-foreground">{t(m.handOffTitle)}</h1>
-        <p className="mt-3 text-sm leading-6 text-muted-foreground">
-          {t(m.handOffDescription)}
-        </p>
+        <SubpageHeader
+          backLabel={t(m.backToNamedRoom, { name: room.data.name })}
+          backTo={chatPath}
+          description={t(m.handOffDescription)}
+          eyebrow={room.data.name}
+          title={t(m.handOffTitle)}
+        />
         {handed ? (
-          <div className="mt-8">
-            <p role="status">{t(m.handOffDone, { name: handed.name })}</p>
+          <div className="mt-8 flex flex-col items-start gap-4 rounded-xl border border-app-border bg-card p-6">
+            <p className="text-sm text-foreground" role="status">
+              {t(m.handOffDone, { name: handed.name })}
+            </p>
             <Link
-              className="mt-4 inline-block text-sm text-foreground underline"
+              className={buttonClassName({
+                size: "compact",
+                tone: "primary",
+              })}
               to={dashboardWorkItemPath(tenantId, handed.workItemId)}
             >
               {t(m.handOffSeeDashboard)}
@@ -180,11 +182,12 @@ export function HandOffPage() {
                 <input
                   className={cn(
                     fieldControlClassName,
-                    "focus:outline-none focus-visible:outline-none",
+                    "placeholder:text-app-placeholder focus:outline-none focus-visible:outline-none",
                   )}
                   id={titleId}
                   maxLength={240}
                   onChange={(event) => setTitle(event.target.value)}
+                  placeholder={t(m.handOffJobPlaceholder)}
                   ref={titleRef}
                   value={title}
                 />
@@ -207,6 +210,7 @@ export function HandOffPage() {
                         disabled={!title.trim() || handOff.isPending}
                         onClick={() => handOff.mutate(person.id)}
                         title={label}
+                        tone="primary"
                         type="button"
                       >
                         <span className="min-w-0 truncate">{label}</span>
@@ -223,12 +227,6 @@ export function HandOffPage() {
             ) : null}
           </div>
         )}
-        <Link
-          className="mt-8 inline-block max-w-full truncate text-sm text-muted-foreground underline"
-          to={chatPath}
-        >
-          {t(m.backToNamedRoom, { name: room.data.name })}
-        </Link>
       </section>
     </div>
   );

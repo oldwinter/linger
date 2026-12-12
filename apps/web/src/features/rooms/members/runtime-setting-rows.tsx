@@ -113,13 +113,13 @@ export function SettingSelect({
   value: string;
 }) {
   return (
-    <div className="flex items-center gap-3 py-0.5">
+    <div className="flex items-center gap-3 py-1">
       <span className="w-28 shrink-0 whitespace-nowrap pl-2.5 text-sm text-muted-foreground">
         {label}
       </span>
       <Select
         aria-label={ariaLabel}
-        className="w-full min-w-0 flex-1"
+        className="w-full min-w-0 flex-1 border-border bg-muted/45 enabled:hover:border-border-hover enabled:hover:bg-muted/80 focus-visible:border-foreground/70 aria-expanded:border-foreground/70 aria-expanded:bg-muted/80 disabled:border-border/60 disabled:bg-muted/30"
         disabled={disabled}
         onValueChange={onValueChange}
         placeholder={placeholder}

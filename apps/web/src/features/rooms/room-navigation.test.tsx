@@ -779,13 +779,13 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const trigger = await within(primary).findByRole("button", {
-      name: /^Action center/,
+      name: /^Action Center/,
     });
     expect(trigger).toBeVisible();
     expect(screen.queryByTestId("action-center-drawer")).toBeNull();
 
     fireEvent.click(trigger);
-    const drawer = await screen.findByRole("dialog", { name: "Action center" });
+    const drawer = await screen.findByRole("dialog", { name: "Action Center" });
     expect(drawer).toBeVisible();
     expect(
       within(drawer).queryByRole("region", { name: "Active runs" }),
@@ -837,7 +837,7 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const trigger = await within(primary).findByRole("button", {
-      name: "Action center (1, 1 running)",
+      name: "Action Center (1, 1 running)",
     });
     expect(trigger).toBeVisible();
     expect(
@@ -904,7 +904,7 @@ describe("Room navigation", () => {
     // Room has both a pending decision and 2 unread mentions; total badge must stay 1, not 2.
     await waitFor(() =>
       expect(
-        within(primary).getByRole("button", { name: "Action center (1)" }),
+        within(primary).getByRole("button", { name: "Action Center (1)" }),
       ).toBeVisible(),
     );
   });
@@ -938,7 +938,7 @@ describe("Room navigation", () => {
     });
     // Red numeric badge counts ONLY needs-you (1 failed room), never passive running rooms.
     const failedTrigger = await within(primary).findByRole("button", {
-      name: "Action center (1, 1 running)",
+      name: "Action Center (1, 1 running)",
     });
     const failedBadge = within(failedTrigger).getByTestId(
       "action-center-urgent-badge",
@@ -975,7 +975,7 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const mentionTrigger = await within(mentionPrimary).findByRole("button", {
-      name: "Action center (1, 1 running)",
+      name: "Action Center (1, 1 running)",
     });
     const mentionBadge = within(mentionTrigger).getByTestId(
       "action-center-urgent-badge",
@@ -1009,7 +1009,7 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const calmTrigger = await within(calmPrimary).findByRole("button", {
-      name: "Action center (1 running)",
+      name: "Action Center (1 running)",
     });
     expect(
       within(calmTrigger).queryByTestId("action-center-urgent-badge"),
@@ -1064,7 +1064,7 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const trigger = await within(primary).findByRole("button", {
-      name: "Action center (1 running)",
+      name: "Action Center (1 running)",
     });
     expect(
       within(trigger).queryByTestId("action-center-urgent-badge"),
@@ -1073,9 +1073,9 @@ describe("Room navigation", () => {
     expect(dot.className).toContain("bg-app-success");
     expect(dot.className).toContain("motion-safe:animate-pulse");
 
-    // Clicking Action center with 0 needs-you and 1 running lands directly on the Running tab!
+    // Clicking Action Center with 0 needs-you and 1 running lands directly on the Running tab!
     fireEvent.click(trigger);
-    const drawer = await screen.findByRole("dialog", { name: "Action center" });
+    const drawer = await screen.findByRole("dialog", { name: "Action Center" });
     expect(
       within(drawer).getByRole("tab", { name: /Running/ }),
     ).toHaveAttribute("aria-selected", "true");
@@ -1092,15 +1092,15 @@ describe("Room navigation", () => {
     });
     await waitFor(() =>
       expect(
-        within(primary).getByRole("button", { name: "Action center" }),
+        within(primary).getByRole("button", { name: "Action Center" }),
       ).toBeVisible(),
     );
 
     fireEvent.click(
-      within(primary).getByRole("button", { name: "Action center" }),
+      within(primary).getByRole("button", { name: "Action Center" }),
     );
     const reopened = await screen.findByRole("dialog", {
-      name: "Action center",
+      name: "Action Center",
     });
     fireEvent.click(within(reopened).getByRole("tab", { name: /Running/ }));
     const recentlyCompleted = within(reopened).getByTestId(
@@ -1137,7 +1137,7 @@ describe("Room navigation", () => {
     expect(triggerBar).toHaveTextContent("1 running");
 
     fireEvent.click(triggerBar);
-    const drawer = await screen.findByRole("dialog", { name: "Action center" });
+    const drawer = await screen.findByRole("dialog", { name: "Action Center" });
     expect(
       within(drawer).getByRole("tab", { name: /Running/ }),
     ).toHaveAttribute("aria-selected", "true");
@@ -1146,7 +1146,7 @@ describe("Room navigation", () => {
     ).toBeVisible();
   });
 
-  it("closes the mobile navigation drawer when opening Action center so it is never trapped behind the modal drawer", async () => {
+  it("closes the mobile navigation drawer when opening Action Center so it is never trapped behind the modal drawer", async () => {
     const fixture = await navigationFixture();
     const onCloseMobile = vi.fn();
     renderNavigation(
@@ -1163,11 +1163,11 @@ describe("Room navigation", () => {
     });
     onCloseMobile.mockClear();
     fireEvent.click(
-      within(primary).getByRole("button", { name: /^Action center/ }),
+      within(primary).getByRole("button", { name: /^Action Center/ }),
     );
     expect(onCloseMobile).toHaveBeenCalledTimes(1);
     expect(
-      await screen.findByRole("dialog", { name: "Action center" }),
+      await screen.findByRole("dialog", { name: "Action Center" }),
     ).toBeVisible();
   });
 
@@ -1190,11 +1190,11 @@ describe("Room navigation", () => {
       name: "Primary navigation",
     });
     const trigger = within(primary).getByRole("button", {
-      name: /^Action center/,
+      name: /^Action Center/,
     });
     fireEvent.click(trigger);
     expect(
-      await screen.findByRole("dialog", { name: "Action center" }),
+      await screen.findByRole("dialog", { name: "Action Center" }),
     ).toBeVisible();
   });
 
@@ -1305,7 +1305,7 @@ describe("Room navigation", () => {
     );
     expect(within(primary).queryByRole("link", { name: "Wiki" })).toBeNull();
 
-    // Customizer dialog pins Live Studio to Main, moves Action center into More,
+    // Customizer dialog pins Live Studio to Main, moves Action Center into More,
     // keeps Messages locked visible, and resets back to default.
     fireEvent.click(within(primary).getByRole("button", { name: "More" }));
     fireEvent.click(
@@ -1330,7 +1330,7 @@ describe("Room navigation", () => {
     fireEvent.click(within(studioGroup).getByRole("button", { name: "Main" }));
 
     const actionCenterGroup = within(dialog).getByRole("group", {
-      name: "Position for Action center",
+      name: "Position for Action Center",
     });
     fireEvent.click(
       within(actionCenterGroup).getByRole("button", { name: "More" }),
@@ -1340,7 +1340,7 @@ describe("Room navigation", () => {
     expect(
       within(primary).getByRole("link", { name: "Live Studio" }),
     ).not.toHaveAttribute("data-temporary-active");
-    // Urgent unread mention badge bubbles up onto More while Action center is hidden.
+    // Urgent unread mention badge bubbles up onto More while Action Center is hidden.
     expect(within(primary).getByTestId("more-urgent-badge")).toHaveTextContent(
       "1",
     );
@@ -1471,7 +1471,7 @@ describe("Room navigation", () => {
     await screen.findByRole("navigation", { name: "Room navigation" });
     await waitFor(() => {
       expect(
-        screen.getByRole("button", { name: "Action center (1)" }),
+        screen.getByRole("button", { name: "Action Center (1)" }),
       ).toBeVisible();
     });
     expect(screen.queryByTestId("live-pulse-trigger")).toBeNull();

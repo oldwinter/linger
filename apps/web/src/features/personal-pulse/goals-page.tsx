@@ -169,10 +169,19 @@ export function GoalsPage() {
   const statusTabs: readonly { id: GoalStatusFilter; label: string }[] =
     useMemo(
       () => [
-        { id: "active", label: `${t(m.goalsTabActive)} (${summary.active})` },
+        {
+          id: "active",
+          label:
+            summary.active > 0
+              ? `${t(m.goalsTabActive)} (${summary.active})`
+              : t(m.goalsTabActive),
+        },
         {
           id: "achieved",
-          label: `${t(m.goalsTabAchieved)} (${summary.achieved})`,
+          label:
+            summary.achieved > 0
+              ? `${t(m.goalsTabAchieved)} (${summary.achieved})`
+              : t(m.goalsTabAchieved),
         },
         { id: "paused", label: t(m.goalsTabPaused) },
         { id: "archived", label: t(m.goalsTabArchived) },
@@ -566,8 +575,8 @@ export function GoalsPage() {
                       </p>
                     </div>
                     <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors group-hover:text-foreground">
-                      <Icon icon={PlusSignIcon} size={12} />
-                      {t(m.newGoalButton)}
+                      {t(m.useTemplateButton)}
+                      <Icon icon={ArrowRight01Icon} size={12} />
                     </span>
                   </button>
                 ))}

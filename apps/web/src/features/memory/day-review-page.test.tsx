@@ -147,9 +147,13 @@ describe("This day", () => {
       "href",
       "/t/tenant-northstar/library/week",
     );
-    expect(screen.getByLabelText("Today's Pocket Note")).toHaveValue(
-      "Buy milk",
+    const pocketTextarea = screen.getByLabelText("Today's Pocket Note");
+    expect(pocketTextarea).toHaveValue("Buy milk");
+    expect(pocketTextarea).toHaveAttribute(
+      "placeholder",
+      "Jot anything down. Tomorrow starts a fresh page.",
     );
+
     expect(
       screen.getByRole("link", { name: "Meeting Nov 14, 09:05" }),
     ).toHaveAttribute(

@@ -1163,7 +1163,7 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(22);
+    expect(options).toHaveLength(21);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
@@ -1315,7 +1315,12 @@ describe("Global search dialog", () => {
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });
 
-      const option = await results().findByRole("option", { name: rowPattern });
+      const placesSection = await results().findByRole("region", {
+        name: "Places",
+      });
+      const option = within(placesSection).getByRole("option", {
+        name: rowPattern,
+      });
       fireEvent.click(option);
 
       await waitFor(() =>
@@ -1420,6 +1425,13 @@ describe("Global search dialog", () => {
       const quickNav = screen.getByRole("region", {
         name: "Quick navigation",
       });
+      const quickNavOptions = within(quickNav).getAllByRole("option");
+      expect(quickNavOptions).toHaveLength(12);
+      expect(quickNavOptions[0]?.parentElement).toHaveClass(
+        "grid",
+        "grid-cols-2",
+        "sm:grid-cols-3",
+      );
       for (const label of [
         "Library",
         "Wiki",
@@ -1432,8 +1444,7 @@ describe("Global search dialog", () => {
         "Connectors",
         "Settings › Models",
         "Settings › Computers",
-        "Daily Review",
-        "Who is awake",
+        "Active agents",
       ]) {
         expect(
           within(quickNav).getByRole("option", { name: label }),
@@ -1519,7 +1530,8 @@ describe("Global search dialog", () => {
 
   it.each([
     ["daily review", /Daily Review/, `/t/${TENANT}/library/day`],
-    ["who is awake", /Who is awake/, `/t/${TENANT}/awake`],
+    ["who is awake", /Active agents/, `/t/${TENANT}/awake`],
+    ["awake", /Active agents/, `/t/${TENANT}/awake`],
     ["catch up", /Jump to Catch up/, `/t/${TENANT}/rooms/catch-up`],
   ])(
     "matches and opens %s from Cmd+K query results",
@@ -1528,7 +1540,12 @@ describe("Global search dialog", () => {
       const input = screen.getByRole("combobox", { name: INPUT_NAME });
       fireEvent.change(input, { target: { value: query } });
 
-      const option = await results().findByRole("option", { name: rowPattern });
+      const placesSection = await results().findByRole("region", {
+        name: "Places",
+      });
+      const option = within(placesSection).getByRole("option", {
+        name: rowPattern,
+      });
       fireEvent.click(option);
 
       await waitFor(() =>

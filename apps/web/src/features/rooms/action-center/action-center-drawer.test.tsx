@@ -227,14 +227,14 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
-    const dialog = screen.getByRole("dialog", { name: "Action center" });
+    const dialog = screen.getByRole("dialog", { name: "Action Center" });
     expect(dialog).toBeVisible();
     expect(
       within(dialog).getByText("All quiet — no active runs or alerts"),
     ).toBeVisible();
 
     const closeButton = within(dialog).getByRole("button", {
-      name: "Close action center",
+      name: "Close Action Center",
     });
     expect(closeButton).toHaveAttribute("data-voice-close");
 
@@ -826,9 +826,9 @@ describe("ActionCenterDrawer", () => {
         </MemoryRouter>,
       );
 
-      const dialog = screen.getByRole("dialog", { name: "Action center" });
+      const dialog = screen.getByRole("dialog", { name: "Action Center" });
       const closeButton = within(dialog).getByRole("button", {
-        name: "Close action center",
+        name: "Close Action Center",
       });
       const needsYouTab = within(dialog).getByRole("tab", {
         name: "Needs you",
@@ -1556,7 +1556,7 @@ describe("ActionCenterDrawer", () => {
         <StrictMode>
           <MemoryRouter>
             <button onClick={() => setOpen(true)} type="button">
-              Action center
+              Action Center
             </button>
             {open ? (
               <ActionCenterDrawer
@@ -1573,18 +1573,18 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     trigger.focus();
     fireEvent.click(trigger);
 
-    const dialog = screen.getByRole("dialog", { name: "Action center" });
+    const dialog = screen.getByRole("dialog", { name: "Action Center" });
     const closeButton = within(dialog).getByRole("button", {
-      name: "Close action center",
+      name: "Close Action Center",
     });
     expect(closeButton).toHaveFocus();
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
@@ -1596,7 +1596,7 @@ describe("ActionCenterDrawer", () => {
       return (
         <MemoryRouter>
           <button onClick={() => setOpen(true)} type="button">
-            Action center
+            Action Center
           </button>
           {open ? (
             <ActionCenterDrawer
@@ -1612,7 +1612,7 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     trigger.focus();
     fireEvent.click(trigger);
 
@@ -1622,7 +1622,7 @@ describe("ActionCenterDrawer", () => {
     openRoomLink.focus();
     fireEvent.click(openRoomLink);
 
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await Promise.resolve();
     expect(trigger).not.toHaveFocus();
   });
@@ -1633,7 +1633,7 @@ describe("ActionCenterDrawer", () => {
       return (
         <MemoryRouter>
           <button onClick={() => setOpen(true)} type="button">
-            Action center
+            Action Center
           </button>
           <button type="button">Other control</button>
           {open ? (
@@ -1650,20 +1650,20 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     const otherControl = screen.getByRole("button", { name: "Other control" });
     trigger.focus();
     fireEvent.click(trigger);
 
     expect(
-      screen.getByRole("button", { name: "Close action center" }),
+      screen.getByRole("button", { name: "Close Action Center" }),
     ).toHaveFocus();
 
     otherControl.focus();
     expect(otherControl).toHaveFocus();
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await Promise.resolve();
     expect(otherControl).toHaveFocus();
     expect(trigger).not.toHaveFocus();
@@ -1675,7 +1675,7 @@ describe("ActionCenterDrawer", () => {
       return (
         <MemoryRouter>
           <button onClick={() => setOpen(true)} type="button">
-            Action center
+            Action Center
           </button>
           <button id="next-target" type="button">
             Next target
@@ -1697,13 +1697,13 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     const nextTarget = screen.getByRole("button", { name: "Next target" });
     trigger.focus();
     fireEvent.click(trigger);
 
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await Promise.resolve();
     expect(nextTarget).toHaveFocus();
     expect(trigger).not.toHaveFocus();
@@ -1715,7 +1715,7 @@ describe("ActionCenterDrawer", () => {
       return (
         <MemoryRouter>
           <button onClick={() => setOpen(true)} type="button">
-            Action center
+            Action Center
           </button>
           {open ? (
             <ActionCenterDrawer
@@ -1731,12 +1731,12 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     trigger.focus();
     fireEvent.click(trigger);
 
     const closeButton = screen.getByRole("button", {
-      name: "Close action center",
+      name: "Close Action Center",
     });
     expect(closeButton).toHaveFocus();
 
@@ -1747,7 +1747,7 @@ describe("ActionCenterDrawer", () => {
       .firstElementChild as HTMLElement;
     fireEvent.click(backdropOverlay);
 
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
@@ -1759,7 +1759,7 @@ describe("ActionCenterDrawer", () => {
         <MemoryRouter>
           {showTrigger ? (
             <button onClick={() => setOpen(true)} type="button">
-              Action center
+              Action Center
             </button>
           ) : null}
           <button onClick={() => setShowTrigger(false)} type="button">
@@ -1779,14 +1779,14 @@ describe("ActionCenterDrawer", () => {
     }
 
     render(<Harness />);
-    const trigger = screen.getByRole("button", { name: "Action center" });
+    const trigger = screen.getByRole("button", { name: "Action Center" });
     trigger.focus();
     fireEvent.click(trigger);
 
     fireEvent.click(screen.getByRole("button", { name: "Hide trigger" }));
     fireEvent.keyDown(window, { key: "Escape" });
 
-    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Action Center" })).toBeNull();
     await Promise.resolve();
     expect(trigger.isConnected).toBe(false);
     expect(document.activeElement).not.toBe(trigger);

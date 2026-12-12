@@ -100,7 +100,7 @@ describe("jump places", () => {
       "Companies",
       "ADRs",
       "Runbooks",
-      "Ideas",
+      "Idea notes",
       "Bot FM & Briefing",
       "Live Studio",
       "Connectors",

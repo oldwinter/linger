@@ -107,6 +107,7 @@ describe("SegmentedTabs", () => {
       "max-w-full",
       "shrink-0",
       "overflow-x-auto",
+      "p-[3px]",
       "custom-track",
     );
 

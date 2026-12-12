@@ -1032,7 +1032,7 @@ export function ActionCenterDrawer({
 
         <div
           aria-label={t(m.tabsLabel)}
-          className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-5 py-2.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="flex items-center gap-4 overflow-x-auto border-b border-border px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
         >
           {tabs.map((tab, index) => {
@@ -1040,10 +1040,10 @@ export function ActionCenterDrawer({
             return (
               <button
                 aria-selected={selected}
-                className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
+                className={`relative inline-flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap px-0.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
                   selected
-                    ? "bg-card text-foreground shadow-xs ring-1 ring-border"
-                    : "text-app-muted hover:bg-app-hover hover:text-foreground"
+                    ? "font-semibold text-foreground"
+                    : "font-medium text-app-muted hover:text-foreground"
                 }`}
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
@@ -1061,11 +1061,19 @@ export function ActionCenterDrawer({
                     className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums ${
                       tab.id === "needs-you" && selected
                         ? "bg-(--app-unread) text-(--app-unread-foreground)"
-                        : "bg-app-surface-soft text-app-muted"
+                        : selected
+                          ? "bg-muted text-foreground"
+                          : "bg-app-surface-soft text-app-muted"
                     }`}
                   >
                     {tab.count}
                   </span>
+                ) : null}
+                {selected ? (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-foreground"
+                  />
                 ) : null}
               </button>
             );

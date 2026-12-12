@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { StatusPill } from "@/components/ui/status-pill";
 import type { Language, Translate } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -26,18 +27,18 @@ interface MemorySegment {
   readonly hatch?: "free" | "compressed";
 }
 
-function pressureToneClass(
+function pressureTone(
   pressure: SystemTelemetryMemory["memory_pressure"],
-): string {
+): "danger" | "neutral" | "success" | "warning" {
   switch (pressure) {
     case "normal":
-      return "bg-app-success/15 text-app-success";
+      return "success";
     case "warning":
-      return "bg-app-warning/15 text-app-warning";
+      return "warning";
     case "critical":
-      return "bg-app-danger/15 text-app-danger";
+      return "danger";
     default:
-      return "bg-muted text-muted-foreground";
+      return "neutral";
   }
 }
 
@@ -277,14 +278,9 @@ export function MemoryPoolPanel({
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {pressureLabel ? (
-            <span
-              className={cn(
-                "rounded-md px-2 py-0.5 font-medium",
-                pressureToneClass(memory.memory_pressure),
-              )}
-            >
+            <StatusPill tone={pressureTone(memory.memory_pressure)}>
               {t(m.pressureLabel, { level: pressureLabel })}
-            </span>
+            </StatusPill>
           ) : null}
           {swapText ? (
             <span className="rounded-md bg-muted px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">

@@ -700,19 +700,27 @@ describe("TeamHubLoginPage in the desktop app", () => {
   it("lets visitors switch interface language on the login screen before signing in", async () => {
     renderAuthenticationPage({});
     const switcher = screen.getByRole("group", { name: "Interface language" });
+    expect(switcher).toHaveClass("rounded-lg", "bg-muted");
+    expect(switcher).not.toHaveClass("rounded-full");
+    expect(screen.getByPlaceholderText("you@example.com")).toBeVisible();
+
     const chineseButton = switcher.querySelectorAll("button")[1]!;
     fireEvent.click(chineseButton);
 
     await waitFor(() =>
       expect(chineseButton).toHaveAttribute("aria-pressed", "true"),
     );
-    expect(screen.getByPlaceholderText("name@company.com")).toBeVisible();
+    expect(chineseButton).toHaveClass("rounded-md", "bg-card", "shadow-sm");
+    expect(
+      screen.getByPlaceholderText(zhCN.auth.emailPlaceholder),
+    ).toBeVisible();
 
     const englishButton = switcher.querySelectorAll("button")[0]!;
     fireEvent.click(englishButton);
     await waitFor(() =>
       expect(englishButton).toHaveAttribute("aria-pressed", "true"),
     );
+    expect(screen.getByPlaceholderText("you@example.com")).toBeVisible();
   });
 
   it("renders the inline LingerX wordmark with X glyph, currentColor letterforms, and an uninverted brand dot", () => {
@@ -750,9 +758,12 @@ describe("TeamHubLoginPage in the desktop app", () => {
           teamHubErrorResponse(401, "INVALID_CREDENTIALS", "Invalid login"),
       });
 
-      fireEvent.change(screen.getByPlaceholderText("name@company.com"), {
-        target: { value: "jenny@example.com" },
-      });
+      fireEvent.change(
+        screen.getByPlaceholderText(zhCN.auth.emailPlaceholder),
+        {
+          target: { value: "jenny@example.com" },
+        },
+      );
       fireEvent.change(
         screen.getByLabelText(zhCN.auth.password, { selector: "input" }),
         { target: { value: "wrong-password" } },

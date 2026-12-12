@@ -367,7 +367,9 @@ export function buildSearchPlaces(
       detail: t(m.quickNavWhoIsAwakeDetail),
       id: "who-is-awake",
       keywords: [
+        "who is awake",
         "awake",
+        "active",
         "agents",
         "online",
         "available",
@@ -687,12 +689,6 @@ export function buildStartViewQuickCommands(
         id: "computers",
         path: `/t/${encodedTenant}/settings/computers`,
         title: t(m.quickNavSettingsComputers),
-      },
-      {
-        detail: t(m.quickNavDailyReviewDetail),
-        id: "daily-review",
-        path: `/t/${encodedTenant}/library/day`,
-        title: t(m.quickNavDailyReview),
       },
       {
         detail: t(m.quickNavWhoIsAwakeDetail),

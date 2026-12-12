@@ -44,7 +44,9 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   pocketLoadFailed: "Pocket could not be loaded.",
   nothingInPocket: "Nothing was kept in Pocket.",
   todayPocketLabel: "Today's Pocket Note",
+  todayPocketPlaceholder: "Jot anything down. Tomorrow starts a fresh page.",
   saveToPocket: "Save to Pocket",
+
   pocketSaved: "Saved. Another Me reads this into memory.",
   pocketNotSaved: "Pocket was not saved.",
   pocketConflictTitle: "Today's Pocket Note was updated elsewhere.",

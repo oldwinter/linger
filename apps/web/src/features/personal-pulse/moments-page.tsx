@@ -498,7 +498,7 @@ export function MomentsPage() {
                   className={buttonClassName({
                     className: "rounded-lg",
                     size: "compact",
-                    tone: "primary",
+                    tone: pendingNeedsYouCount > 0 ? "secondary" : "primary",
                   })}
                   to={`/t/${encodeURIComponent(tenantId)}/goals`}
                 >
@@ -706,30 +706,33 @@ export function MomentsPage() {
                 <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
                   {t(m.momentsEmptyBody)}
                 </p>
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <Link
-                    className={buttonClassName({
-                      className: "rounded-lg",
-                      size: "compact",
-                      tone: "secondary",
-                    })}
-                    to={`/t/${encodeURIComponent(tenantId)}/ideas`}
-                  >
-                    <Icon icon={Idea01Icon} size={13} />
-                    {t(m.momentsEmptyCtaIdeas)}
-                  </Link>
-                  <Link
-                    className={buttonClassName({
-                      className: "rounded-lg",
-                      size: "compact",
-                      tone: "secondary",
-                    })}
-                    to={`/t/${encodeURIComponent(tenantId)}/goals`}
-                  >
-                    <Icon icon={Flag01Icon} size={13} />
-                    {t(m.momentsEmptyCtaGoals)}
-                  </Link>
-                </div>
+                {(edition?.focus_priorities.length ?? 0) > 0 ||
+                category !== "all" ? (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <Link
+                      className={buttonClassName({
+                        className: "rounded-lg",
+                        size: "compact",
+                        tone: "secondary",
+                      })}
+                      to={`/t/${encodeURIComponent(tenantId)}/ideas`}
+                    >
+                      <Icon icon={Idea01Icon} size={13} />
+                      {t(m.momentsEmptyCtaIdeas)}
+                    </Link>
+                    <Link
+                      className={buttonClassName({
+                        className: "rounded-lg",
+                        size: "compact",
+                        tone: "secondary",
+                      })}
+                      to={`/t/${encodeURIComponent(tenantId)}/goals`}
+                    >
+                      <Icon icon={Flag01Icon} size={13} />
+                      {t(m.momentsEmptyCtaGoals)}
+                    </Link>
+                  </div>
+                ) : null}
               </div>
             )}
           </section>

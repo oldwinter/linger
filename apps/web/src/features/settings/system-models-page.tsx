@@ -23,6 +23,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
 
 import { SettingsPageHeading } from "./settings-page-heading";
 import {
@@ -401,11 +402,14 @@ function WorkloadRouteCard({
     draft.model === RUNTIME_DEFAULT_SENTINEL ||
     discoveredModels.some((model) => model.id === draft.model);
 
-  const effectiveTarget = formatSystemModelTarget(
-    item.effective,
-    t(m.runtimeDefaultModel),
-    { includeComputer: true },
-  );
+  const isFollowingDefault =
+    item.mode === "follow_another_me" &&
+    item.effective?.source !== "another_me_fallback";
+  const effectiveTarget = isFollowingDefault
+    ? undefined
+    : formatSystemModelTarget(item.effective, t(m.runtimeDefaultModel), {
+        includeComputer: true,
+      });
   const dirty = isDraftDirty(item, {
     ...draft,
     computerId: effectiveComputerId,
@@ -413,17 +417,11 @@ function WorkloadRouteCard({
   const canSaveCustom = Boolean(effectiveComputerId && draft.runtimeType);
 
   const statusTone =
-    item.effective?.source === "another_me_fallback"
-      ? "warning"
-      : item.mode === "custom"
-        ? "info"
-        : "neutral";
+    item.effective?.source === "another_me_fallback" ? "warning" : "info";
   const statusLabel =
     item.effective?.source === "another_me_fallback"
       ? t(m.badgeFallback)
-      : item.mode === "custom"
-        ? t(m.badgeCustom)
-        : t(m.badgeFollowing);
+      : t(m.badgeCustom);
 
   function handleComputerChange(nextComputerId: string) {
     const nextComputer = computers.find(
@@ -511,7 +509,10 @@ function WorkloadRouteCard({
 
   return (
     <article
-      className="flex flex-col gap-2.5 px-4 py-4"
+      className={cn(
+        "flex flex-col gap-2.5 px-4 py-4",
+        !isFollowingDefault && "bg-muted/20",
+      )}
       data-workload-kind={item.workload_kind}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -520,7 +521,9 @@ function WorkloadRouteCard({
             <h3 className="text-sm font-medium text-foreground">
               {workloadTitle}
             </h3>
-            <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
+            {!isFollowingDefault ? (
+              <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
+            ) : null}
           </div>
           <p className="text-xs text-muted-foreground">{t(copy.description)}</p>
         </div>
@@ -543,17 +546,19 @@ function WorkloadRouteCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-        <span className="font-medium text-foreground">
-          {t(m.effectiveTargetLabel)}
-        </span>
-        <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
-        {item.effective?.source === "another_me_fallback" ? (
-          <span className="text-warning-foreground">
-            {t(m.fallbackComputerRemoved)}
+      {!isFollowingDefault ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">
+            {t(m.effectiveTargetLabel)}
           </span>
-        ) : null}
-      </div>
+          <span>{effectiveTarget ?? t(m.effectiveTargetUnresolved)}</span>
+          {item.effective?.source === "another_me_fallback" ? (
+            <span className="text-warning-foreground">
+              {t(m.fallbackComputerRemoved)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {draft.mode === "custom" ? (
         <div className="grid grid-cols-1 gap-3 border-t border-border/70 pt-3 sm:grid-cols-2">

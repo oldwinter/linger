@@ -6,6 +6,7 @@ import {
 } from "motion/react";
 import { useState } from "react";
 
+import { StatusPill } from "@/components/ui/status-pill";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
 import { HerdrCoreCockpitCard } from "@/features/herdr-core/herdr-core-cockpit-card";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
@@ -190,11 +191,11 @@ export function MagpieCockpit({
                     {t(m.slotsUnit)}
                   </span>
                   {inference.queued_requests_count > 0 ? (
-                    <span className="rounded bg-app-warning/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-app-warning">
+                    <StatusPill tone="warning">
                       {t(m.queuedBadge, {
                         count: inference.queued_requests_count,
                       })}
-                    </span>
+                    </StatusPill>
                   ) : null}
                 </div>
                 <div className="truncate text-[11px] tabular-nums text-muted-foreground">

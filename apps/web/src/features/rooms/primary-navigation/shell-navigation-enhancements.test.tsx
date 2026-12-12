@@ -175,8 +175,9 @@ describe("Shell navigation enhancements (P0, P1, P2)", () => {
 
   it("expands a collapsed Room section and highlights the active Room on Reveal Current", async () => {
     const runtime = createTestTeamHubRuntime();
-    const scrollIntoView = vi.fn();
-    HTMLElement.prototype.scrollIntoView = scrollIntoView;
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(() => undefined);
     const router = createMemoryRouter(
       [
         {

@@ -145,6 +145,9 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(
       await screen.findByTestId("life-alchemy-sample-banner"),
     ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Monthly receipts" }),
+    ).toBeVisible();
     expect(seenRedact).toEqual(["true"]);
     expect(screen.getByTestId("life-ticket-2026-12")).toHaveAttribute(
       "data-sample",

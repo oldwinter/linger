@@ -1,15 +1,15 @@
-import { Tick02Icon } from "@hugeicons/core-free-icons";
+import { ArrowUpRight01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams, useSearchParams } from "react-router";
 
-import { Button } from "@/components/ui/button";
+import { Button, buttonClassName } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { AppLogoTile } from "@/features/apps/app-logo";
+import { AppLogo, AppLogoTile } from "@/features/apps/app-logo";
 import {
   ProviderKeyLink,
   useProviderKeyForm,
@@ -50,7 +50,7 @@ import type {
   TeamHubVoiceProviderKeyStatus,
   TeamHubVoiceSettings,
 } from "@/features/teamhub/teamhub-types";
-import { useT } from "@/i18n/use-translation";
+import { RichMessage, useT } from "@/i18n/use-translation";
 
 import { VoiceLocalModelsSection } from "./voice-local-models-section";
 import {
@@ -77,6 +77,14 @@ import { speechLanguageOptions } from "./voice-speech-copy";
 import { type VoiceSource, VoiceSourceSwitch } from "./voice-settings-layout";
 
 const SYSTEM_DEFAULT_DEVICE_VALUE = "__system_default__";
+
+const ENV_CODE_TAGS = {
+  code: (text: string) => (
+    <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground">
+      {text}
+    </code>
+  ),
+};
 
 /**
  * The source voice uses now: the saved choice, or for `auto` the provider
@@ -330,6 +338,26 @@ export function VoiceSettingsPage() {
               className="flex flex-col gap-8"
               data-voice-source-panel="cloud"
             >
+              {!cloudKeyConfigured ? (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-muted/45 px-4 py-3 text-xs text-muted-foreground shadow-outline"
+                  data-voice-cloud-offline-note=""
+                >
+                  <p className="min-w-0 flex-1 leading-relaxed">
+                    {t(m.cloudKeysOptionalNote)}
+                  </p>
+                  {localSpeech ? (
+                    <Button
+                      onClick={() => setViewedSource("local")}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(m.actionSwitchToLocalSetup)}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
+
               <VoiceProviderKeySection
                 initiallyOpen={deepLinkOpenProvider === "xai"}
                 key={`xai:${requestedProvider ?? ""}`}
@@ -440,6 +468,7 @@ function VoiceProviderKeySection({
   const logoUrl = voiceProviderLogo(provider);
   const fromServer = keyStatus?.source === "environment";
   const canSave = !fromServer && keyStatus?.can_save !== false;
+  const serverManagedUnset = !fromServer && keyStatus?.can_save === false;
   const [dialogOpen, setDialogOpen] = useState(initiallyOpen && canSave);
   const [keySaved, setKeySaved] = useState(false);
 
@@ -448,9 +477,7 @@ function VoiceProviderKeySection({
       ? provider === "xai"
         ? m.xaiDetailFromEnvironment
         : m.sonioxDetailFromEnvironment
-      : keyStatus?.can_save === false
-        ? accountSettingsMessages.composioDetailCannotSave
-        : details.purpose,
+      : details.purpose,
   );
 
   function open() {
@@ -461,15 +488,43 @@ function VoiceProviderKeySection({
   return (
     <SettingsSection title={title}>
       <SettingsCard>
-        <ProviderKeySettingRow
-          canSave={canSave}
-          dataProvider={provider}
-          detail={detail}
-          logoUrl={logoUrl}
-          name={details.name}
-          onOpen={open}
-          source={keyStatus?.source}
-        />
+        {serverManagedUnset ? (
+          <SettingRow
+            data-voice-provider-key={provider}
+            description={
+              <RichMessage
+                message={
+                  provider === "xai"
+                    ? m.xaiDetailCannotSave
+                    : m.sonioxDetailCannotSave
+                }
+                tags={ENV_CODE_TAGS}
+              />
+            }
+            label={details.name}
+            leading={<AppLogo name={details.name} url={logoUrl} />}
+          >
+            <a
+              className={buttonClassName({ size: "compact", tone: "subtle" })}
+              href={details.href}
+              rel="noopener noreferrer"
+              target="_blank"
+            >
+              <span>{t(m.actionGetApiKey)}</span>
+              <Icon icon={ArrowUpRight01Icon} size={14} />
+            </a>
+          </SettingRow>
+        ) : (
+          <ProviderKeySettingRow
+            canSave={canSave}
+            dataProvider={provider}
+            detail={detail}
+            logoUrl={logoUrl}
+            name={details.name}
+            onOpen={open}
+            source={keyStatus?.source}
+          />
+        )}
       </SettingsCard>
 
       {keySaved ? (

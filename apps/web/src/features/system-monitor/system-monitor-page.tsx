@@ -33,7 +33,6 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubLocalComputerPage } from "@/features/teamhub/teamhub-types";
 import { RichMessage, useT } from "@/i18n/use-translation";
-import { cn } from "@/lib/cn";
 
 import { MagpieCockpit } from "./magpie-cockpit";
 import { systemMonitorMessages as m } from "./system-monitor.messages";
@@ -59,29 +58,18 @@ function modelsPath(tenantId: string, computerId: string) {
   return `/t/${tenantId}/settings/models?computer=${encodeURIComponent(computerId)}`;
 }
 
-function streamBadgeTone(status: SystemTelemetryStreamStatus): string {
+function streamBadgeTone(
+  status: SystemTelemetryStreamStatus,
+): "neutral" | "success" | "warning" {
   switch (status) {
     case "live":
-      return "bg-app-success/15 text-app-success";
+      return "success";
     case "connecting":
     case "reconnecting":
-      return "bg-app-warning/15 text-app-warning";
+      return "warning";
     case "paused":
     case "offline":
-      return "bg-muted text-muted-foreground";
-  }
-}
-
-function streamDotTone(status: SystemTelemetryStreamStatus): string {
-  switch (status) {
-    case "live":
-      return "bg-app-success";
-    case "connecting":
-    case "reconnecting":
-      return "bg-app-warning";
-    case "paused":
-    case "offline":
-      return "bg-muted-foreground";
+      return "neutral";
   }
 }
 
@@ -352,19 +340,9 @@ function ComputerSystemMonitor({
           )}
 
           <span
-            className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium",
-              streamBadgeTone(effectiveStatus),
-            )}
+            className={`town-badge town-badge-${streamBadgeTone(effectiveStatus)}`}
             data-stream-status={effectiveStatus}
           >
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 rounded-full",
-                streamDotTone(effectiveStatus),
-              )}
-            />
             {statusLabel(effectiveStatus)}
           </span>
 

@@ -153,7 +153,7 @@ describe("AccountMoreDialog", () => {
     );
   });
 
-  it("passes appKey to AppLogo so monochrome brand logos invert in Town Dark", async () => {
+  it("renders bundled SVG marks for built-in connectors and passes appKey for remote monochrome logos", async () => {
     const runtime = createTestTeamHubRuntime();
     const catalog = await runtime.client.listExternalApps();
     vi.spyOn(runtime.client, "listExternalApps").mockResolvedValue({
@@ -175,14 +175,21 @@ describe("AccountMoreDialog", () => {
     const githubButton = await within(dialog).findByRole("button", {
       name: "Choose GitHub",
     });
-    const githubImg = githubButton.parentElement?.querySelector("img");
-    expect(githubImg).toHaveAttribute("data-brand-monochrome", "true");
+    const githubLogo = githubButton.parentElement?.querySelector(
+      '[data-builtin-logo="github"]',
+    );
+    expect(githubLogo).toBeTruthy();
+    expect(githubLogo?.querySelector("svg path")).toHaveAttribute(
+      "fill",
+      "currentColor",
+    );
 
     const gmailButton = within(dialog).getByRole("button", {
       name: "Add Gmail",
     });
-    const gmailImg = gmailButton.parentElement?.querySelector("img");
-    expect(gmailImg).not.toHaveAttribute("data-brand-monochrome");
+    expect(
+      gmailButton.parentElement?.querySelector('[data-builtin-logo="gmail"]'),
+    ).toBeTruthy();
   });
 });
 

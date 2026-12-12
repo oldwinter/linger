@@ -1,10 +1,4 @@
-import {
-  ArrowLeft01Icon,
-  Calendar03Icon,
-  Folder01Icon,
-  SidebarLeft01Icon,
-  UserGroupIcon,
-} from "@hugeicons/core-free-icons";
+import { ArrowLeft01Icon, SidebarLeft01Icon } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
 import {
   type ReactNode,
@@ -13,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Link, useLocation, useParams, useSearchParams } from "react-router";
+import { Link, useParams } from "react-router";
 
 import {
   secondaryNavigationHeaderClass,
@@ -31,12 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { WikiDirectory } from "@/features/wiki/wiki-directory";
 
 import { libraryMessages as m } from "./library.messages";
-import {
-  WORKSPACE_HEADING_ICON_SIZE,
-  workspaceNavRowClass,
-  workspaceNavRowCurrentClass,
-  workspaceNavRowIdleClass,
-} from "./workspace-sidebar-styles";
+import { LibrarySidebarCloseContext } from "./workspace-tree";
 
 export type LibrarySection =
   | "my-documents"
@@ -46,8 +35,8 @@ export type LibrarySection =
 
 /**
  * Persistent secondary sidebar for Library, Wiki, open Documents, and Meetings.
- * On Library home it lists quick views above the document and meeting trees;
- * beside an open Document it leads with Back to Library for quick switching.
+ * Unifies collection view switching and expandable trees into one list; beside
+ * an open Document it leads with Back to Library for quick switching.
  */
 export function LibrarySidebar({
   active,
@@ -76,9 +65,7 @@ export function LibrarySidebar({
   tenantId: string;
 }) {
   const t = useT();
-  const location = useLocation();
   const params = useParams();
-  const [searchParams] = useSearchParams();
   const sidebarRef = useRef<HTMLElement>(null);
   const hasUnifiedToggle = useHasUnifiedSidebarToggle();
   const wikiOnly = active === "wiki" || holdsOpenFile === "wiki";
@@ -86,8 +73,6 @@ export function LibrarySidebar({
   const scrollKey = `linger:${wikiOnly ? "wiki" : "library"}-sidebar-scroll:${tenantId}`;
   const navigationWidth = useSecondaryNavigationWidth(tenantId);
   const baseLibraryPath = `/t/${encodeURIComponent(tenantId)}/library`;
-  const onLibraryRoot = location.pathname === baseLibraryPath;
-  const activeTab = searchParams.get("tab") ?? "owned";
   const activeDocumentId = params.documentId;
   const activeFolderId = params.folderId;
 
@@ -157,30 +142,6 @@ export function LibrarySidebar({
     };
   }, [scrollKey]);
 
-  const overviewLinks = [
-    {
-      current: onLibraryRoot && activeTab === "owned",
-      icon: Folder01Icon,
-      id: "owned",
-      label: t(m.myPages),
-      to: baseLibraryPath,
-    },
-    {
-      current: onLibraryRoot && activeTab === "shared",
-      icon: UserGroupIcon,
-      id: "shared",
-      label: t(m.sharedWithMe),
-      to: `${baseLibraryPath}?tab=shared`,
-    },
-    {
-      current: onLibraryRoot && activeTab === "meetings",
-      icon: Calendar03Icon,
-      id: "meetings",
-      label: t(m.meetings),
-      to: `${baseLibraryPath}?tab=meetings`,
-    },
-  ] as const;
-
   const aside = (
     <aside
       aria-label={t(wikiOnly ? m.wikiSidebar : m.librarySidebar)}
@@ -243,52 +204,18 @@ export function LibrarySidebar({
               </button>
             ) : null}
           </header>
-          {onLibraryOverview ? (
-            <nav
-              aria-label={t(m.librarySidebarViews)}
-              className="space-y-0.5 pt-2 pb-2"
-            >
-              {overviewLinks.map((entry) => (
-                <Link
-                  aria-current={entry.current ? "page" : undefined}
-                  className={`${workspaceNavRowClass} max-sm:min-h-11 ${
-                    entry.current
-                      ? workspaceNavRowCurrentClass
-                      : workspaceNavRowIdleClass
-                  }`}
-                  key={entry.id}
-                  onClick={onMobileClose}
-                  to={entry.to}
-                >
-                  <Icon
-                    className={
-                      entry.current ? "shrink-0" : "shrink-0 text-app-muted"
-                    }
-                    icon={entry.icon}
-                    size={WORKSPACE_HEADING_ICON_SIZE}
-                  />
-                  <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-                </Link>
-              ))}
+          <LibrarySidebarCloseContext value={onMobileClose}>
+            <nav aria-label={t(m.librarySidebarViews)} className="mt-2">
+              <div>{children}</div>
+              <div className="mt-1">
+                <MeetingsSidebarTree
+                  key={tenantId}
+                  onFileOpen={onMobileClose}
+                  tenantId={tenantId}
+                />
+              </div>
             </nav>
-          ) : null}
-          {onLibraryOverview ? (
-            <div className="mt-3 border-t border-border/70 pt-3">
-              <p className="px-2 pb-1.5 text-xs font-medium text-app-muted">
-                {t(m.librarySidebarFiles)}
-              </p>
-              {children}
-            </div>
-          ) : (
-            <div className="pt-2">{children}</div>
-          )}
-          <div className="mt-1">
-            <MeetingsSidebarTree
-              key={tenantId}
-              onFileOpen={onMobileClose}
-              tenantId={tenantId}
-            />
-          </div>
+          </LibrarySidebarCloseContext>
         </>
       )}
     </aside>
