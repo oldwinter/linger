@@ -132,11 +132,28 @@ WHERE message.tenant_id=sqlc.arg(tenant_id)::text
 ORDER BY created_at DESC,message_id DESC
 LIMIT sqlc.arg(page_limit)::int;
 
--- name: FindAgentHistoryThread :one
-SELECT thread.id AS room_id,thread.root_message_id::text AS root_message_id FROM rooms thread
-LEFT JOIN messages reply ON reply.room_id=thread.id AND reply.id=sqlc.arg(message_id)::text
-WHERE thread.tenant_id=sqlc.arg(tenant_id)::text AND thread.parent_room_id IS NOT NULL
- AND (thread.root_message_id=sqlc.arg(message_id)::text OR reply.id IS NOT NULL);
+-- name: ListVisibleAgentHistoryThreads :many
+-- Map only this page. Check each distinct Thread once, using the same authority
+-- as a direct Thread read in the caller's repeatable-read snapshot.
+WITH page AS MATERIALIZED (
+    SELECT m.id, m.room_id FROM messages m
+    WHERE m.tenant_id=sqlc.arg(tenant_id)::text AND m.id=ANY(sqlc.arg(message_ids)::text[])
+), links AS MATERIALIZED (
+    SELECT p.id AS message_id, t.id AS thread_id
+    FROM page p JOIN rooms t ON t.parent_room_id=p.room_id AND t.root_message_id=p.id
+    WHERE t.tenant_id=sqlc.arg(tenant_id)::text
+    UNION ALL
+    SELECT p.id AS message_id, t.id AS thread_id
+    FROM page p JOIN rooms t ON t.id=p.room_id
+    WHERE t.tenant_id=sqlc.arg(tenant_id)::text AND t.parent_room_id IS NOT NULL
+), threads AS MATERIALIZED (
+    SELECT DISTINCT links.thread_id FROM links
+), visible AS MATERIALIZED (
+    SELECT threads.thread_id FROM threads
+    WHERE actor_can_read_inbox(sqlc.arg(tenant_id)::text,sqlc.arg(actor_id)::text,'thread:'||threads.thread_id)
+)
+SELECT links.message_id, links.thread_id
+FROM links JOIN visible ON visible.thread_id=links.thread_id;
 
 -- name: IsAgentReplySourceMessage :one
 SELECT EXISTS(

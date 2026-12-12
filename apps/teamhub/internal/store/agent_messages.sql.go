@@ -28,30 +28,6 @@ func (q *Queries) CanReadAgentHistoryInbox(ctx context.Context, arg CanReadAgent
 	return allowed, err
 }
 
-const findAgentHistoryThread = `-- name: FindAgentHistoryThread :one
-SELECT thread.id AS room_id,thread.root_message_id::text AS root_message_id FROM rooms thread
-LEFT JOIN messages reply ON reply.room_id=thread.id AND reply.id=$1::text
-WHERE thread.tenant_id=$2::text AND thread.parent_room_id IS NOT NULL
- AND (thread.root_message_id=$1::text OR reply.id IS NOT NULL)
-`
-
-type FindAgentHistoryThreadParams struct {
-	MessageID string `json:"message_id"`
-	TenantID  string `json:"tenant_id"`
-}
-
-type FindAgentHistoryThreadRow struct {
-	RoomID        string `json:"room_id"`
-	RootMessageID string `json:"root_message_id"`
-}
-
-func (q *Queries) FindAgentHistoryThread(ctx context.Context, arg FindAgentHistoryThreadParams) (FindAgentHistoryThreadRow, error) {
-	row := q.db.QueryRow(ctx, findAgentHistoryThread, arg.MessageID, arg.TenantID)
-	var i FindAgentHistoryThreadRow
-	err := row.Scan(&i.RoomID, &i.RootMessageID)
-	return i, err
-}
-
 const isAgentReplySourceMessage = `-- name: IsAgentReplySourceMessage :one
 SELECT EXISTS(
   SELECT 1 FROM messages message
@@ -120,6 +96,61 @@ func (q *Queries) ListAgentHistoryInboxes(ctx context.Context, arg ListAgentHist
 	for rows.Next() {
 		var i ListAgentHistoryInboxesRow
 		if err := rows.Scan(&i.InboxID, &i.Kind, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listVisibleAgentHistoryThreads = `-- name: ListVisibleAgentHistoryThreads :many
+WITH page AS MATERIALIZED (
+    SELECT m.id, m.room_id FROM messages m
+    WHERE m.tenant_id=$1::text AND m.id=ANY($2::text[])
+), links AS MATERIALIZED (
+    SELECT p.id AS message_id, t.id AS thread_id
+    FROM page p JOIN rooms t ON t.parent_room_id=p.room_id AND t.root_message_id=p.id
+    WHERE t.tenant_id=$1::text
+    UNION ALL
+    SELECT p.id AS message_id, t.id AS thread_id
+    FROM page p JOIN rooms t ON t.id=p.room_id
+    WHERE t.tenant_id=$1::text AND t.parent_room_id IS NOT NULL
+), threads AS MATERIALIZED (
+    SELECT DISTINCT links.thread_id FROM links
+), visible AS MATERIALIZED (
+    SELECT threads.thread_id FROM threads
+    WHERE actor_can_read_inbox($1::text,$3::text,'thread:'||threads.thread_id)
+)
+SELECT links.message_id, links.thread_id
+FROM links JOIN visible ON visible.thread_id=links.thread_id
+`
+
+type ListVisibleAgentHistoryThreadsParams struct {
+	TenantID   string   `json:"tenant_id"`
+	MessageIds []string `json:"message_ids"`
+	ActorID    string   `json:"actor_id"`
+}
+
+type ListVisibleAgentHistoryThreadsRow struct {
+	MessageID string `json:"message_id"`
+	ThreadID  string `json:"thread_id"`
+}
+
+// Map only this page. Check each distinct Thread once, using the same authority
+// as a direct Thread read in the caller's repeatable-read snapshot.
+func (q *Queries) ListVisibleAgentHistoryThreads(ctx context.Context, arg ListVisibleAgentHistoryThreadsParams) ([]ListVisibleAgentHistoryThreadsRow, error) {
+	rows, err := q.db.Query(ctx, listVisibleAgentHistoryThreads, arg.TenantID, arg.MessageIds, arg.ActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListVisibleAgentHistoryThreadsRow{}
+	for rows.Next() {
+		var i ListVisibleAgentHistoryThreadsRow
+		if err := rows.Scan(&i.MessageID, &i.ThreadID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
