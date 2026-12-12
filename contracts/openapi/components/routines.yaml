@@ -162,6 +162,8 @@ components:
           type: boolean
         next_run_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+        watch_pr:
+          $ref: "#/components/schemas/RoutineWatchPrState"
         revision:
           type: integer
           format: int64
@@ -272,3 +274,117 @@ components:
           minLength: 1
           maxLength: 120
           description: Name snapshotted when a Routine fires, for Human-facing Message provenance.
+    RoutineWatchPrState:
+      type: object
+      additionalProperties: false
+      required: [pr_subject, attempt, max_attempts, awaiting_push]
+      properties:
+        pr_subject:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Canonical lowercase GitHub PR reference (owner/repo#n).
+        attempt:
+          type: integer
+          minimum: 0
+          maximum: 3
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 3
+        last_head_sha:
+          type: string
+          minLength: 7
+          maxLength: 40
+        awaiting_push:
+          type: boolean
+        paused_reason:
+          type: string
+          enum:
+            - merged
+            - closed
+            - ready_to_merge
+            - needs_owner
+            - stopped
+            - deadline_reached
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    RoutineWatchPrRequest:
+      type: object
+      additionalProperties: false
+      required: [pr]
+      properties:
+        pr:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: GitHub PR reference (owner/repo#n or full github.com pull request URL).
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        mention_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+        for_duration:
+          type: string
+          minLength: 2
+          maxLength: 32
+          description: Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
+        by:
+          type: string
+          format: date-time
+          description: Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 255
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Maximum bounded automated repair attempts (default 2, max 3).
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        head_sha:
+          type: string
+          minLength: 7
+          maxLength: 40
+          pattern: "^[0-9a-fA-F]{7,40}$"
+    RoutineWatchPrStopRequest:
+      type: object
+      additionalProperties: false
+      required: [pr]
+      properties:
+        pr:
+          type: string
+          minLength: 1
+          maxLength: 512
+        mention_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    RoutineWatchPrStopResponse:
+      type: object
+      additionalProperties: false
+      required: [stopped, pr_subject]
+      properties:
+        stopped:
+          type: boolean
+        pr_subject:
+          type: string
+          minLength: 1
+          maxLength: 512
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        routine:
+          $ref: "#/components/schemas/Routine"

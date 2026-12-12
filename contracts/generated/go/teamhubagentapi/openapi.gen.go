@@ -1670,6 +1670,36 @@ func (e AgentUpdateTaskRequestState) Valid() bool {
 	}
 }
 
+// Defines values for AgentWatchPrStatePausedReason.
+const (
+	Closed          AgentWatchPrStatePausedReason = "closed"
+	DeadlineReached AgentWatchPrStatePausedReason = "deadline_reached"
+	Merged          AgentWatchPrStatePausedReason = "merged"
+	NeedsOwner      AgentWatchPrStatePausedReason = "needs_owner"
+	ReadyToMerge    AgentWatchPrStatePausedReason = "ready_to_merge"
+	Stopped         AgentWatchPrStatePausedReason = "stopped"
+)
+
+// Valid indicates whether the value is a known member of the AgentWatchPrStatePausedReason enum.
+func (e AgentWatchPrStatePausedReason) Valid() bool {
+	switch e {
+	case Closed:
+		return true
+	case DeadlineReached:
+		return true
+	case Merged:
+		return true
+	case NeedsOwner:
+		return true
+	case ReadyToMerge:
+		return true
+	case Stopped:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ComputerPermissionId.
 const (
 	ComputerPermissionIdAccessibility   ComputerPermissionId = "accessibility"
@@ -5699,7 +5729,8 @@ type AgentRoutine struct {
 	Schedule *AgentRoutineSchedule `json:"schedule,omitempty"`
 
 	// TrackingItemId Tracking Item this Routine serves, when it serves one.
-	TrackingItemId *string `json:"tracking_item_id,omitempty"`
+	TrackingItemId *string            `json:"tracking_item_id,omitempty"`
+	WatchPr        *AgentWatchPrState `json:"watch_pr,omitempty"`
 }
 
 // AgentRoutineLastFireStatus defines model for AgentRoutine.LastFireStatus.
@@ -5943,6 +5974,28 @@ type AgentStopTaskResponse struct {
 
 	// TaskId A delegated Task created by this Room's Meta.
 	TaskId AgentTaskId `json:"task_id"`
+}
+
+// AgentStopWatchPrRoutineRequest defines model for AgentStopWatchPrRoutineRequest.
+type AgentStopWatchPrRoutineRequest struct {
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MentionActorId *Id    `json:"mention_actor_id,omitempty"`
+	Pr             string `json:"pr"`
+}
+
+// AgentStopWatchPrRoutineResponse defines model for AgentStopWatchPrRoutineResponse.
+type AgentStopWatchPrRoutineResponse struct {
+	PrSubject string `json:"pr_subject"`
+
+	// Routine A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app.
+	Routine *AgentRoutine `json:"routine,omitempty"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId *Id  `json:"routine_id,omitempty"`
+	Stopped   bool `json:"stopped"`
 }
 
 // AgentSystemStatusResponse Single-shot 10-field hardware and inference snapshot (<250 tokens).
@@ -6278,6 +6331,57 @@ type AgentUpdateTaskResponse struct {
 	WaitReason *string     `json:"wait_reason,omitempty"`
 	WakeSource *string     `json:"wake_source,omitempty"`
 }
+
+// AgentWatchPrRoutineRequest defines model for AgentWatchPrRoutineRequest.
+type AgentWatchPrRoutineRequest struct {
+	// By Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+	By *time.Time `json:"by,omitempty"`
+
+	// ForDuration Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
+	ForDuration *string `json:"for_duration,omitempty"`
+	HeadSha     *string `json:"head_sha,omitempty"`
+	Instruction *string `json:"instruction,omitempty"`
+
+	// InvocationId Stable SHA-256 operation identity derived by the CLI from the Agent identity, command, and caller operation ID. Credential rotation and Runtime restarts do not change it.
+	InvocationId AgentInvocationId `json:"invocation_id"`
+
+	// MaxAttempts Maximum bounded automated repair attempts (default 2, max 3).
+	MaxAttempts *int `json:"max_attempts,omitempty"`
+
+	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MentionActorId *Id     `json:"mention_actor_id,omitempty"`
+	ModelOverride  *string `json:"model_override,omitempty"`
+	Name           *string `json:"name,omitempty"`
+
+	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
+	Pr string `json:"pr"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId   *Id     `json:"task_id,omitempty"`
+	Timezone *string `json:"timezone,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// AgentWatchPrState defines model for AgentWatchPrState.
+type AgentWatchPrState struct {
+	Attempt      int                            `json:"attempt"`
+	AwaitingPush bool                           `json:"awaiting_push"`
+	LastHeadSha  *string                        `json:"last_head_sha,omitempty"`
+	MaxAttempts  int                            `json:"max_attempts"`
+	PausedReason *AgentWatchPrStatePausedReason `json:"paused_reason,omitempty"`
+	PrSubject    string                         `json:"pr_subject"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// AgentWatchPrStatePausedReason defines model for AgentWatchPrState.PausedReason.
+type AgentWatchPrStatePausedReason string
 
 // AgentWebhookDeleteResponse defines model for AgentWebhookDeleteResponse.
 type AgentWebhookDeleteResponse struct {
@@ -8426,6 +8530,12 @@ type RunAgentRoutineJSONRequestBody = AgentRoutineIdRequest
 
 // UpdateAgentRoutineJSONRequestBody defines body for UpdateAgentRoutine for application/json ContentType.
 type UpdateAgentRoutineJSONRequestBody = AgentUpdateRoutineRequest
+
+// UpsertAgentWatchPrRoutineJSONRequestBody defines body for UpsertAgentWatchPrRoutine for application/json ContentType.
+type UpsertAgentWatchPrRoutineJSONRequestBody = AgentWatchPrRoutineRequest
+
+// StopAgentWatchPrRoutineJSONRequestBody defines body for StopAgentWatchPrRoutine for application/json ContentType.
+type StopAgentWatchPrRoutineJSONRequestBody = AgentStopWatchPrRoutineRequest
 
 // CreateAgentTaskJSONRequestBody defines body for CreateAgentTask for application/json ContentType.
 type CreateAgentTaskJSONRequestBody = AgentCreateTaskRequest

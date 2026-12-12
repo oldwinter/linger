@@ -347,6 +347,11 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 			Path: "schedule.wait_event_key", Code: "invalid_once_wait",
 			Message: "Provide wait_event_source (github, linear, or webhook), wait_event_key, and a future run_at deadline.",
 		}})
+	case errors.Is(err, reminder.ErrWatchPRInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Watch-PR specification is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "pr", Code: "invalid_watch_pr",
+			Message: "Provide a valid GitHub PR reference (owner/repo#n or URL), max_attempts 1-3, optional 7-40 hex head_sha, and a future horizon up to 7 days.",
+		}})
 	case errors.Is(err, reminder.ErrModelOverrideInvalid):
 		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine model override is invalid", []teamhubagentapi.AgentApiErrorIssue{{
 			Path: "model_override", Code: "invalid_model_override",
@@ -444,7 +449,7 @@ func reminderSchedule(schedule teamhubagentapi.AgentRoutineSchedule) reminder.Sc
 
 func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 	model := teamhubagentapi.AgentRoutine{
-		Id: value.ID, Name: value.Name, Instruction: value.Instruction, Enabled: value.Enabled,
+		Id: value.ID, Name: value.Name, Instruction: reminder.StripWatchPRState(value.Instruction), Enabled: value.Enabled,
 		Revision: value.Revision, RoomId: optionalNonEmptyString(value.RoomID),
 	}
 	if value.Listener != nil {
@@ -468,6 +473,7 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 		model.LastFireDetail = &detail
 	}
 	model.TrackingItemId = value.TrackingItemID
+	model.WatchPr = agentWatchPrStateModel(value.WatchPR)
 	if value.NextRunAt != nil {
 		next := value.NextRunAt.UTC()
 		model.NextRunAt = &next

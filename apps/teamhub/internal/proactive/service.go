@@ -201,6 +201,7 @@ type Outcome struct {
 	CoalescedCount     int                              `json:"coalesced_count,omitempty"`
 	RoutedTasks        []SubscriptionDeliveryOutcome    `json:"routed_tasks,omitempty"`
 	TriggeredOnceWaits []reminder.OnceWaitTriggerResult `json:"triggered_once_waits,omitempty"`
+	WatchPRSwallowed   int                              `json:"watch_pr_swallowed,omitempty"`
 }
 
 // ErrNoDirectRoom means the Human has no ready AnotherMe direct Room.

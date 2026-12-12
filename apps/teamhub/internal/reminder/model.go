@@ -46,6 +46,10 @@ func reminderFromRecord(record store.RoomReminder) Reminder {
 		tracking := record.TrackingItemID.String
 		value.TrackingItemID = &tracking
 	}
+	if state, ok := ParseWatchPRState(record.Instruction); ok {
+		stateCopy := state
+		value.WatchPR = &stateCopy
+	}
 	return value
 }
 

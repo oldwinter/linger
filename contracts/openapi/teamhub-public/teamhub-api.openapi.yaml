@@ -2650,6 +2650,14 @@ paths:
     parameters:
       - $ref: '#/components/parameters/RoomId'
     $ref: '../paths/teamhub-public-routines.yaml#/roomRoutines'
+  /v0/rooms/{roomId}/routines/watch-pr:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    $ref: '../paths/teamhub-public-routines.yaml#/roomWatchPrRoutine'
+  /v0/rooms/{roomId}/routines/watch-pr/stop:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    $ref: '../paths/teamhub-public-routines.yaml#/roomWatchPrRoutineStop'
   /v0/routines/{routineId}:
     parameters:
       - $ref: '#/components/parameters/RoutineId'

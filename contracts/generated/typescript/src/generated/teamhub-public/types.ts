@@ -2145,6 +2145,50 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/routines/watch-pr": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create or replace a composite watch-pr once_wait Routine in the current Room.
+     * @description Compiles a canonical GitHub pull request watch into a single once_wait Routine subscribed to CI, conflict, push, merge, close, and review lifecycle events with a push-gated bounded repair state machine. Replaces any existing active watch-pr Routine for the same (room, agent, pr_subject).
+     */
+    post: operations["upsertRoomWatchPrRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/routines/watch-pr/stop": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Stop an active composite watch-pr Routine in the current Room.
+     * @description Disables any active composite watch-pr Routine matching the normalized PR reference in this Room. Stopping an already-inactive PR is idempotent.
+     */
+    post: operations["stopRoomWatchPrRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/routines/{routineId}": {
     parameters: {
       query?: never;
@@ -13212,6 +13256,24 @@ export interface components {
       | "skipped_closed"
       | "event_triggered"
       | "deadline_triggered";
+    RoutineWatchPrState: {
+      /** @description Canonical lowercase GitHub PR reference (owner/repo#n). */
+      pr_subject: string;
+      attempt: number;
+      max_attempts: number;
+      last_head_sha?: string;
+      awaiting_push: boolean;
+      /** @enum {string} */
+      paused_reason?:
+        | "merged"
+        | "closed"
+        | "ready_to_merge"
+        | "needs_owner"
+        | "stopped"
+        | "deadline_reached";
+      work_item_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+    };
     /** @description A Routine has exactly one of cadence and listener. A listener Routine is AnotherMe's app listener; it can only be paused and resumed, and goes away when the Human revokes AnotherMe's access to the app. */
     Routine: {
       id: components["schemas"]["Id"];
@@ -13232,6 +13294,7 @@ export interface components {
       last_fire_detail?: string;
       enabled: boolean;
       next_run_at?: components["schemas"]["Timestamp"];
+      watch_pr?: components["schemas"]["RoutineWatchPrState"];
       /** Format: int64 */
       revision: number;
       created_at: components["schemas"]["Timestamp"];
@@ -13252,6 +13315,37 @@ export interface components {
       precheck_command?: string;
       /** @description Defaults to true when omitted. */
       enabled?: boolean;
+    };
+    RoutineWatchPrRequest: {
+      /** @description GitHub PR reference (owner/repo#n or full github.com pull request URL). */
+      pr: string;
+      name?: string;
+      instruction?: string;
+      mention_actor_id?: components["schemas"]["Id"];
+      model_override?: string;
+      /** @description Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by. */
+      for_duration?: string;
+      /**
+       * Format: date-time
+       * @description Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+       */
+      by?: string;
+      timezone?: string;
+      /** @description Maximum bounded automated repair attempts (default 2, max 3). */
+      max_attempts?: number;
+      work_item_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+      head_sha?: string;
+    };
+    RoutineWatchPrStopRequest: {
+      pr: string;
+      mention_actor_id?: components["schemas"]["Id"];
+    };
+    RoutineWatchPrStopResponse: {
+      stopped: boolean;
+      pr_subject: string;
+      routine_id?: components["schemas"]["Id"];
+      routine?: components["schemas"]["Routine"];
     };
     RoutineUpdateRequest: {
       /** Format: int64 */
@@ -22949,6 +23043,77 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  upsertRoomWatchPrRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineWatchPrRequest"];
+      };
+    };
+    responses: {
+      /** @description Existing active watch-pr Routine replaced. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Routine"];
+        };
+      };
+      /** @description Composite watch-pr Routine created. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["Routine"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  stopRoomWatchPrRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RoutineWatchPrStopRequest"];
+      };
+    };
+    responses: {
+      /** @description Watch stop outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoutineWatchPrStopResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

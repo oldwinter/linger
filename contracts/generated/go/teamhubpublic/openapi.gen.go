@@ -8210,6 +8210,36 @@ func (e RoutineWaitEventSource) Valid() bool {
 	}
 }
 
+// Defines values for RoutineWatchPrStatePausedReason.
+const (
+	RoutineWatchPrStatePausedReasonClosed          RoutineWatchPrStatePausedReason = "closed"
+	RoutineWatchPrStatePausedReasonDeadlineReached RoutineWatchPrStatePausedReason = "deadline_reached"
+	RoutineWatchPrStatePausedReasonMerged          RoutineWatchPrStatePausedReason = "merged"
+	RoutineWatchPrStatePausedReasonNeedsOwner      RoutineWatchPrStatePausedReason = "needs_owner"
+	RoutineWatchPrStatePausedReasonReadyToMerge    RoutineWatchPrStatePausedReason = "ready_to_merge"
+	RoutineWatchPrStatePausedReasonStopped         RoutineWatchPrStatePausedReason = "stopped"
+)
+
+// Valid indicates whether the value is a known member of the RoutineWatchPrStatePausedReason enum.
+func (e RoutineWatchPrStatePausedReason) Valid() bool {
+	switch e {
+	case RoutineWatchPrStatePausedReasonClosed:
+		return true
+	case RoutineWatchPrStatePausedReasonDeadlineReached:
+		return true
+	case RoutineWatchPrStatePausedReasonMerged:
+		return true
+	case RoutineWatchPrStatePausedReasonNeedsOwner:
+		return true
+	case RoutineWatchPrStatePausedReasonReadyToMerge:
+		return true
+	case RoutineWatchPrStatePausedReasonStopped:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoutineWeekday.
 const (
 	Friday    RoutineWeekday = "friday"
@@ -10672,22 +10702,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	WorkItemResolutionCompleted  WorkItemResolution = "completed"
-	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
-	WorkItemResolutionFailed     WorkItemResolution = "failed"
-	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
+	Completed  WorkItemResolution = "completed"
+	Duplicate  WorkItemResolution = "duplicate"
+	Failed     WorkItemResolution = "failed"
+	NotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case WorkItemResolutionCompleted:
+	case Completed:
 		return true
-	case WorkItemResolutionDuplicate:
+	case Duplicate:
 		return true
-	case WorkItemResolutionFailed:
+	case Failed:
 		return true
-	case WorkItemResolutionNotPlanned:
+	case NotPlanned:
 		return true
 	default:
 		return false
@@ -20651,7 +20681,8 @@ type Routine struct {
 	RoomId Id `json:"room_id"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	UpdatedAt Timestamp `json:"updated_at"`
+	UpdatedAt Timestamp            `json:"updated_at"`
+	WatchPr   *RoutineWatchPrState `json:"watch_pr,omitempty"`
 }
 
 // RoutineCadence defines model for RoutineCadence.
@@ -20765,6 +20796,75 @@ type RoutineUpdateRequest struct {
 
 // RoutineWaitEventSource defines model for RoutineWaitEventSource.
 type RoutineWaitEventSource string
+
+// RoutineWatchPrRequest defines model for RoutineWatchPrRequest.
+type RoutineWatchPrRequest struct {
+	// By Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+	By *time.Time `json:"by,omitempty"`
+
+	// ForDuration Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
+	ForDuration *string `json:"for_duration,omitempty"`
+	HeadSha     *string `json:"head_sha,omitempty"`
+	Instruction *string `json:"instruction,omitempty"`
+
+	// MaxAttempts Maximum bounded automated repair attempts (default 2, max 3).
+	MaxAttempts *int `json:"max_attempts,omitempty"`
+
+	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MentionActorId *Id     `json:"mention_actor_id,omitempty"`
+	ModelOverride  *string `json:"model_override,omitempty"`
+	Name           *string `json:"name,omitempty"`
+
+	// Pr GitHub PR reference (owner/repo#n or full github.com pull request URL).
+	Pr string `json:"pr"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId   *Id     `json:"task_id,omitempty"`
+	Timezone *string `json:"timezone,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// RoutineWatchPrState defines model for RoutineWatchPrState.
+type RoutineWatchPrState struct {
+	Attempt      int                              `json:"attempt"`
+	AwaitingPush bool                             `json:"awaiting_push"`
+	LastHeadSha  *string                          `json:"last_head_sha,omitempty"`
+	MaxAttempts  int                              `json:"max_attempts"`
+	PausedReason *RoutineWatchPrStatePausedReason `json:"paused_reason,omitempty"`
+
+	// PrSubject Canonical lowercase GitHub PR reference (owner/repo#n).
+	PrSubject string `json:"pr_subject"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId *Id `json:"work_item_id,omitempty"`
+}
+
+// RoutineWatchPrStatePausedReason defines model for RoutineWatchPrState.PausedReason.
+type RoutineWatchPrStatePausedReason string
+
+// RoutineWatchPrStopRequest defines model for RoutineWatchPrStopRequest.
+type RoutineWatchPrStopRequest struct {
+	// MentionActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MentionActorId *Id    `json:"mention_actor_id,omitempty"`
+	Pr             string `json:"pr"`
+}
+
+// RoutineWatchPrStopResponse defines model for RoutineWatchPrStopResponse.
+type RoutineWatchPrStopResponse struct {
+	PrSubject string `json:"pr_subject"`
+
+	// Routine A Routine has exactly one of cadence and listener. A listener Routine is AnotherMe's app listener; it can only be paused and resumed, and goes away when the Human revokes AnotherMe's access to the app.
+	Routine *Routine `json:"routine,omitempty"`
+
+	// RoutineId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoutineId *Id  `json:"routine_id,omitempty"`
+	Stopped   bool `json:"stopped"`
+}
 
 // RoutineWeekday defines model for RoutineWeekday.
 type RoutineWeekday string
@@ -25318,6 +25418,12 @@ type UpdateRoomReadStateJSONRequestBody = RoomReadStateUpdateRequest
 
 // CreateRoomRoutineJSONRequestBody defines body for CreateRoomRoutine for application/json ContentType.
 type CreateRoomRoutineJSONRequestBody = RoutineCreateRequest
+
+// UpsertRoomWatchPrRoutineJSONRequestBody defines body for UpsertRoomWatchPrRoutine for application/json ContentType.
+type UpsertRoomWatchPrRoutineJSONRequestBody = RoutineWatchPrRequest
+
+// StopRoomWatchPrRoutineJSONRequestBody defines body for StopRoomWatchPrRoutine for application/json ContentType.
+type StopRoomWatchPrRoutineJSONRequestBody = RoutineWatchPrStopRequest
 
 // CancelRoomRunJSONRequestBody defines body for CancelRoomRun for application/json ContentType.
 type CancelRoomRunJSONRequestBody = RoomRunCancelRequest

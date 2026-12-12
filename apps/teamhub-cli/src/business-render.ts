@@ -457,6 +457,7 @@ export function renderBusinessResult(command: string, result: Json): string {
   if (command.startsWith("routine ")) {
     const routine = result.routine as Json;
     const action = command.slice("routine ".length);
+    const watchPr = routine.watch_pr as Json | undefined;
     return [
       `${action === "run" ? "Posted routine instruction" : action === "create" || action === "watch-pr" ? "Created routine" : action === "pause" ? "Paused routine" : action === "update" ? "Updated routine" : "Enabled routine"} ${String(routine.id)}`,
       ...optionalLine("Room ID", routine.room_id),
@@ -464,6 +465,17 @@ export function renderBusinessResult(command: string, result: Json): string {
       `Enabled: ${String(routine.enabled)}`,
       `Schedule: ${schedule(routine)}`,
       ...optionalLine("Next run", routine.next_run_at),
+      ...(watchPr
+        ? [
+            `PR: ${String(watchPr.pr_subject)}`,
+            `Attempts: ${String(watchPr.attempt)}/${String(watchPr.max_attempts)}`,
+            `Awaiting push: ${String(watchPr.awaiting_push)}`,
+            ...optionalLine("Head SHA", watchPr.last_head_sha),
+            ...optionalLine("Paused reason", watchPr.paused_reason),
+            ...optionalLine("Work Item ID", watchPr.work_item_id),
+            ...optionalLine("Task ID", watchPr.task_id),
+          ]
+        : []),
       ...optionalLine("Mention Actor ID", routine.mention_actor_id),
       ...optionalLine("Model override", routine.model_override),
       ...optionalLine("Precheck command", routine.precheck_command),

@@ -211,6 +211,8 @@ var ErrNoJudge = errors.New("proactive event judge is unavailable")
 type FastRouteOutcome struct {
 	RoutedTasks          []SubscriptionDeliveryOutcome
 	TriggeredOnceWaits   []reminder.OnceWaitTriggerResult
+	WatchPRHandled       int
+	WatchPRSwallowed     int
 	DeliveredTasks       int
 	SkippedNonHumanEnded int
 	Revoked              bool
@@ -233,23 +235,13 @@ func (s *Service) RouteEventFast(ctx context.Context, event Event) (FastRouteOut
 		return FastRouteOutcome{}, err
 	}
 	var outcome FastRouteOutcome
-	if reminders := s.reminderService(); reminders != nil {
-		if key, ok := matchableSubscriptionKey(event); ok {
-			triggered, err := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
-				TenantID:          owner.TenantID,
-				OwnerActorID:      owner.ActorID,
-				Source:            string(key.SourceType),
-				Key:               key.NormalizedKey,
-				EventKind:         event.Kind,
-				Summary:           event.Summary,
-				WebhookEndpointID: event.WebhookEndpointID,
-			})
-			if err != nil {
-				return FastRouteOutcome{}, err
-			}
-			outcome.TriggeredOnceWaits = triggered
-		}
+	onceWaitDispatch, err := s.routeOnceWaitEvent(ctx, owner, event)
+	if err != nil {
+		return FastRouteOutcome{}, err
 	}
+	outcome.TriggeredOnceWaits = onceWaitDispatch.Triggered
+	outcome.WatchPRHandled = onceWaitDispatch.HandledCount
+	outcome.WatchPRSwallowed = onceWaitDispatch.SwallowedCount
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, "", now)
 	if revoked(err) {
 		outcome.Revoked = true
@@ -308,24 +300,11 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 			return Outcome{}, err
 		}
 	}
-	var triggeredOnceWaits []reminder.OnceWaitTriggerResult
-	if reminders := s.reminderService(); reminders != nil {
-		if key, ok := matchableSubscriptionKey(event); ok {
-			triggered, waitErr := reminders.TriggerOnceWait(ctx, reminder.OnceWaitEvent{
-				TenantID:          owner.TenantID,
-				OwnerActorID:      owner.ActorID,
-				Source:            string(key.SourceType),
-				Key:               key.NormalizedKey,
-				EventKind:         event.Kind,
-				Summary:           event.Summary,
-				WebhookEndpointID: event.WebhookEndpointID,
-			})
-			if waitErr != nil {
-				return Outcome{}, waitErr
-			}
-			triggeredOnceWaits = triggered
-		}
+	onceWaitDispatch, waitErr := s.routeOnceWaitEvent(ctx, owner, event)
+	if waitErr != nil {
+		return Outcome{}, waitErr
 	}
+	triggeredOnceWaits := onceWaitDispatch.Triggered
 	routed, err := s.routeSubscribedEvent(ctx, owner, event, accountLabel, now)
 	if revoked(err) {
 		return Outcome{Candidate: candidate, Skipped: "authorization_revoked"}, nil
@@ -339,6 +318,7 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 			Skipped:            "routed_to_subscription",
 			RoutedTasks:        routed.outcomes,
 			TriggeredOnceWaits: triggeredOnceWaits,
+			WatchPRSwallowed:   onceWaitDispatch.SwallowedCount,
 		}, nil
 	}
 	if len(triggeredOnceWaits) > 0 {
@@ -347,6 +327,15 @@ func (s *Service) HandleEvent(ctx context.Context, event Event) (Outcome, error)
 			Skipped:            "routed_to_once_wait",
 			RoutedTasks:        routed.outcomes,
 			TriggeredOnceWaits: triggeredOnceWaits,
+			WatchPRSwallowed:   onceWaitDispatch.SwallowedCount,
+		}, nil
+	}
+	if onceWaitDispatch.SwallowedCount > 0 {
+		return Outcome{
+			Candidate:        candidate,
+			Skipped:          "watch_pr_swallowed",
+			RoutedTasks:      routed.outcomes,
+			WatchPRSwallowed: onceWaitDispatch.SwallowedCount,
 		}, nil
 	}
 	if routed.skippedNonHumanEnded > 0 {

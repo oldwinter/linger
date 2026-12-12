@@ -136,3 +136,75 @@ routineRun:
         $ref: "../components/common.yaml#/components/responses/NotFound"
       "409":
         $ref: "../components/common.yaml#/components/responses/Conflict"
+
+roomWatchPrRoutine:
+  post:
+    tags: [Routines]
+    operationId: upsertRoomWatchPrRoutine
+    summary: Create or replace a composite watch-pr once_wait Routine in the current Room.
+    description: >-
+      Compiles a canonical GitHub pull request watch into a single once_wait Routine
+      subscribed to CI, conflict, push, merge, close, and review lifecycle events with
+      a push-gated bounded repair state machine. Replaces any existing active watch-pr
+      Routine for the same (room, agent, pr_subject).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineWatchPrRequest"
+    responses:
+      "200":
+        description: Existing active watch-pr Routine replaced.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/Routine"
+      "201":
+        description: Composite watch-pr Routine created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/Routine"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+roomWatchPrRoutineStop:
+  post:
+    tags: [Routines]
+    operationId: stopRoomWatchPrRoutine
+    summary: Stop an active composite watch-pr Routine in the current Room.
+    description: >-
+      Disables any active composite watch-pr Routine matching the normalized PR reference
+      in this Room. Stopping an already-inactive PR is idempotent.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/routines.yaml#/components/schemas/RoutineWatchPrStopRequest"
+    responses:
+      "200":
+        description: Watch stop outcome.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/routines.yaml#/components/schemas/RoutineWatchPrStopResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"

@@ -1315,6 +1315,27 @@ operations:
       - routine
       - create
     server_action: create_routine
+  - method: POST
+    path: /v0/rooms/{roomId}/routines/watch-pr
+    operation_id: upsertRoomWatchPrRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - watch-pr
+    server_action: watch_pr_routine
+  - method: POST
+    path: /v0/rooms/{roomId}/routines/watch-pr/stop
+    operation_id: stopRoomWatchPrRoutine
+    domain: routine
+    status: mapped
+    tier: B
+    mapped_cli:
+      - routine
+      - watch-pr
+      - stop
+    server_action: stop_watch_pr_routine
   - method: GET
     path: /v0/rooms/{roomId}/run-statuses
     operation_id: listRoomRunStatuses

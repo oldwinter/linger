@@ -846,6 +846,43 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/routines/watch-pr": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create or replace a composite watch-pr once_wait Routine in the current room
+     * @description Compiles a canonical GitHub pull request reference into a single composite once_wait Routine with push-gated bounded repair tracking and replaces any existing active watch on the same (room, agent, pr_subject).
+     */
+    post: operations["upsertAgentWatchPrRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/routines/watch-pr/stop": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Stop an active composite watch-pr Routine in the current room */
+    post: operations["stopAgentWatchPrRoutine"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/agents/templates": {
     parameters: {
       query?: never;
@@ -4234,6 +4271,23 @@ export interface components {
         | "slack"
         | "feishu_mail";
     };
+    AgentWatchPrState: {
+      pr_subject: string;
+      attempt: number;
+      max_attempts: number;
+      last_head_sha?: string;
+      awaiting_push: boolean;
+      /** @enum {string} */
+      paused_reason?:
+        | "merged"
+        | "closed"
+        | "ready_to_merge"
+        | "needs_owner"
+        | "stopped"
+        | "deadline_reached";
+      work_item_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+    };
     /** @description A Routine has exactly one of schedule and listener. A listener Routine is an app listener; it can only be paused and enabled, and goes away when the Human revokes AnotherMe's access to the app. */
     AgentRoutine: {
       id: components["schemas"]["Id"];
@@ -4264,6 +4318,7 @@ export interface components {
       next_run_at?: components["schemas"]["Timestamp"];
       /** @description Tracking Item this Routine serves, when it serves one. */
       tracking_item_id?: string;
+      watch_pr?: components["schemas"]["AgentWatchPrState"];
       /**
        * Format: int64
        * @description Monotonic revision, sent back as expected_revision to update.
@@ -4312,6 +4367,40 @@ export interface components {
       /** @constant */
       deleted: true;
       routine_id: components["schemas"]["Id"];
+    };
+    AgentWatchPrRoutineRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      /** @description GitHub PR reference (owner/repo#n or full github.com pull request URL). */
+      pr: string;
+      name?: string;
+      instruction?: string;
+      /** @description Agent actor woken on PR events; defaults to self. */
+      mention_actor_id?: components["schemas"]["Id"];
+      model_override?: string;
+      /** @description Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by. */
+      for_duration?: string;
+      /**
+       * Format: date-time
+       * @description Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+       */
+      by?: string;
+      timezone?: string;
+      /** @description Maximum bounded automated repair attempts (default 2, max 3). */
+      max_attempts?: number;
+      work_item_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+      head_sha?: string;
+    };
+    AgentStopWatchPrRoutineRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      pr: string;
+      mention_actor_id?: components["schemas"]["Id"];
+    };
+    AgentStopWatchPrRoutineResponse: {
+      stopped: boolean;
+      pr_subject: string;
+      routine_id?: components["schemas"]["Id"];
+      routine?: components["schemas"]["AgentRoutine"];
     };
     /**
      * @description Functional domain grouping for a built-in Agent template package.
@@ -7901,6 +7990,68 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["AgentDeleteRoutineResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  upsertAgentWatchPrRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentWatchPrRoutineRequest"];
+      };
+    };
+    responses: {
+      /** @description The created or replaced watch-pr Routine. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRoutineResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  stopAgentWatchPrRoutine: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentStopWatchPrRoutineRequest"];
+      };
+    };
+    responses: {
+      /** @description Watch stop outcome. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentStopWatchPrRoutineResponse"];
         };
       };
       400: components["responses"]["BadRequest"];

@@ -323,11 +323,14 @@ export const commandExamples: Record<string, string[]> = {
   delete_routine: ["routine_one"],
   watch_pr_routine: [
     "oldwinter/linger#42",
-    "--by",
-    "2026-12-30T18:00:00Z",
+    "--for",
+    "2h",
+    "--max-attempts",
+    "2",
     "--model",
     "fast",
   ],
+  stop_watch_pr_routine: ["oldwinter/linger#42"],
   create_webhook: [
     "--name",
     "GitHub PRs",
