@@ -26,7 +26,7 @@ function dependenciesOf(snapshot) {
   );
 }
 
-function externalDependencyPath(name, reference) {
+export function externalDependencyPath(name, reference) {
   if (reference.startsWith("link:")) return undefined;
   if (reference.startsWith("runtime:")) return reference;
   if (reference.startsWith("@")) return reference;
@@ -50,7 +50,7 @@ function workspaceImporter(importerId, reference) {
   );
 }
 
-function packageKeyForSnapshot(lockfile, dependencyPath) {
+export function packageKeyForSnapshot(lockfile, dependencyPath) {
   if (lockfile.packages?.[dependencyPath]) return dependencyPath;
   const peerSuffix = dependencyPath.indexOf("(");
   const base =
@@ -87,7 +87,7 @@ function collectImporters(lockfile, roots) {
   return selected;
 }
 
-export function filterReleaseLockfile(lockfile, roots) {
+export function filterReleaseLockfile(lockfile, roots, snapshotRoots = []) {
   const supportedKeys = new Set([
     "lockfileVersion",
     "settings",
@@ -110,20 +110,20 @@ export function filterReleaseLockfile(lockfile, roots) {
   const importerIds = collectImporters(lockfile, roots);
   const selectedSnapshots = new Set();
   const selectedPackages = new Set();
-  const pending = [];
+  const pending = snapshotRoots.map((id) => [id, "bundle"]);
 
   for (const importerId of importerIds) {
     for (const [name, value] of dependenciesOf(
       lockfile.importers[importerId],
     )) {
       const reference = dependencyReference(value);
-      if (reference) pending.push([name, reference, importerId]);
+      if (reference)
+        pending.push([externalDependencyPath(name, reference), importerId]);
     }
   }
 
   while (pending.length > 0) {
-    const [name, reference, parent] = pending.shift();
-    const dependencyPath = externalDependencyPath(name, reference);
+    const [dependencyPath, parent] = pending.shift();
     if (!dependencyPath || selectedSnapshots.has(dependencyPath)) continue;
     const snapshot = lockfile.snapshots?.[dependencyPath];
     if (!snapshot) {
@@ -135,7 +135,10 @@ export function filterReleaseLockfile(lockfile, roots) {
     selectedSnapshots.add(dependencyPath);
     selectedPackages.add(packageKeyForSnapshot(lockfile, dependencyPath));
     for (const [childName, childReference] of dependenciesOf(snapshot)) {
-      pending.push([childName, childReference, dependencyPath]);
+      pending.push([
+        externalDependencyPath(childName, childReference),
+        dependencyPath,
+      ]);
     }
   }
 

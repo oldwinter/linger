@@ -21,6 +21,11 @@ export interface NativeDepsHashResult {
   }[];
 }
 
+export declare function computeProductionInputs(
+  lockfileText: string,
+  options?: { targets?: readonly string[]; nodeMajor?: string },
+): { web: string; backend: string; native: NativeDepsHashResult };
+
 export declare function computeNativeDepsHash(
   lockfileText: string,
   options?: {
