@@ -94,6 +94,34 @@ describe("TeamHub event transport", () => {
     ).toHaveLength(1);
   });
 
+  it("keeps live events on the covering stream separate from a new subscriber's replay", async () => {
+    const { sources, transport } = setup();
+    const first = roomSubscriber("room-1", 2);
+    transport.subscribeRoom(first.input);
+    await vi.waitFor(() => expect(sources).toHaveLength(1));
+    sources[0]!.dispatch("stream.resync", { reason: "connected" });
+    await vi.waitFor(() => expect(first.statuses.at(-1)).toBe("connected"));
+
+    const second = roomSubscriber("room-1", 0);
+    transport.subscribeRoom(second.input);
+    await vi.waitFor(() => expect(sources).toHaveLength(2));
+    sources[0]!.dispatch("room.event", roomEvent("room-1", 3));
+    await vi.waitFor(() => expect(first.applied).toEqual([3]));
+    expect(second.applied).toEqual([]);
+    expect(second.statuses.at(-1)).toBe("catching-up");
+    expect(sources[0]!.close).not.toHaveBeenCalled();
+
+    for (const seq of [1, 2, 3]) {
+      sources[1]!.dispatch("room.event", roomEvent("room-1", seq));
+    }
+    sources[1]!.dispatch("stream.resync", { reason: "connected" });
+    await vi.waitFor(() => expect(second.statuses.at(-1)).toBe("connected"));
+    expect(first.applied).toEqual([3]);
+    expect(second.applied).toEqual([1, 2, 3]);
+    expect([...first.errors, ...second.errors]).toEqual([]);
+    expect(sources[0]!.close).toHaveBeenCalledOnce();
+  });
+
   it("reconnects with the applied cursor after a failure and resyncs once", async () => {
     const { signals, sources, transport } = setup();
     transport.subscribeSignals((signal) => signals.push(signal));
