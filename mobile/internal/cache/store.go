@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -510,6 +511,10 @@ func (s *Store) UpsertPocketNotes(ctx context.Context, tenantID string, notes []
 	if len(notes) == 0 {
 		return nil
 	}
+	return s.db.Transaction(ctx, s.pocketStatements(tenantID, notes))
+}
+
+func (s *Store) pocketStatements(tenantID string, notes []api.PocketNote) []Statement {
 	stmts := make([]Statement, 0, len(notes)*3)
 	for _, n := range notes {
 		ftsID := tenantID + ":" + n.NoteDate
@@ -527,8 +532,23 @@ func (s *Store) UpsertPocketNotes(ctx context.Context, tenantID string, notes []
 			stmts = append(stmts, embStmt)
 		}
 	}
-	err := s.db.Transaction(ctx, stmts)
-	return err
+	return stmts
+}
+
+// QueuePocketDraft commits the cached note and replacement job together so
+// a failed edit leaves the previous draft and its retry metadata intact.
+func (s *Store) QueuePocketDraft(ctx context.Context, tenantID string, note api.PocketNote, previousID int64, key, kind string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	stmts := s.pocketStatements(tenantID, []api.PocketNote{note})
+	if previousID != 0 {
+		stmts = append(stmts, Statement{SQL: "DELETE FROM outbox_queue WHERE id = ?", Args: []any{previousID}})
+	}
+	stmts = append(stmts, Statement{SQL: `INSERT INTO outbox_queue(idempotency_key, kind, target_id, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?)`, Args: []any{key, kind, tenantID, string(raw), time.Now().UTC().Format(time.RFC3339Nano)}})
+	return s.db.Transaction(ctx, stmts)
 }
 
 // ListPocketNotes returns cached pocket notes newest day first.
@@ -778,7 +798,7 @@ func (s *Store) DrainOutbox(ctx context.Context, sendFn func(context.Context, Ou
 	if err != nil {
 		return 0, err
 	}
-	return s.drainItems(ctx, items, sendFn)
+	return s.drainItems(ctx, items, sendFn, false)
 }
 
 // DrainOutboxByKind replays ONLY queued items matching kind in FIFO order, leaving
@@ -788,7 +808,18 @@ func (s *Store) DrainOutboxByKind(ctx context.Context, kind string, sendFn func(
 	if err != nil {
 		return 0, err
 	}
-	return s.drainItems(ctx, items, sendFn)
+	return s.drainItems(ctx, items, sendFn, false)
+}
+
+// DrainOutboxForTarget leaves other tenants untouched. Keep recoverable user
+// input after repeated network failures, allowing later entries to make progress.
+func (s *Store) DrainOutboxForTarget(ctx context.Context, kind, target string, sendFn func(context.Context, OutboxItem) error) (int, error) {
+	items, err := s.ListOutboxByKind(ctx, kind)
+	if err != nil {
+		return 0, err
+	}
+	items = slices.DeleteFunc(items, func(item OutboxItem) bool { return item.TargetID != target })
+	return s.drainItems(ctx, items, sendFn, true)
 }
 
 // MaxOutboxAttempts caps retry attempts for a single outbox entry before it is
@@ -811,19 +842,28 @@ func PermanentOutboxError(err error) error {
 	return fmt.Errorf("%w: %v", ErrPermanentOutboxFailure, err)
 }
 
-func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(context.Context, OutboxItem) error) (sent int, err error) {
+func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(context.Context, OutboxItem) error, retainOnExhaustion bool) (sent int, err error) {
 	var lastErr error
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
 		}
 		if sendErr := sendFn(ctx, item); sendErr != nil {
-			if errors.Is(sendErr, ErrPermanentOutboxFailure) || item.Attempts+1 >= MaxOutboxAttempts {
-				_ = s.AckOutbox(ctx, item.ID)
+			exhausted := item.Attempts+1 >= MaxOutboxAttempts
+			if errors.Is(sendErr, ErrPermanentOutboxFailure) || (exhausted && !retainOnExhaustion) {
+				if err := s.AckOutbox(ctx, item.ID); err != nil {
+					return sent, err
+				}
 				lastErr = sendErr
 				continue
 			}
-			_ = s.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
+			if err := s.MarkOutboxAttempt(ctx, item.ID, sendErr.Error()); err != nil {
+				return sent, err
+			}
+			if exhausted {
+				lastErr = sendErr
+				continue
+			}
 			return sent, sendErr
 		}
 		if ackErr := s.AckOutbox(ctx, item.ID); ackErr != nil {

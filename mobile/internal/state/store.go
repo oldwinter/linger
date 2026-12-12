@@ -135,6 +135,7 @@ type Options struct {
 	OnNotify                func() // invokes Window.Update / redraw on state mutation
 	OnNavigate              func(tab int, path string)
 	OnHTTPClientReady       func(client *http.Client)
+	OnPocketSync            func(context.Context)
 	OnHapticsChanged        func(enabled bool)
 	CacheOpener             cache.Opener
 	ThemeOverride           *config.ThemePreference
@@ -156,6 +157,7 @@ type AppStore struct {
 	onNotify          func()
 	onNavigate        func(tab int, path string)
 	onHTTPClientReady func(client *http.Client)
+	onPocketSync      func(context.Context)
 	onHapticsChanged  func(enabled bool)
 	cacheOpener       cache.Opener
 	onThemeChanged    func(config.ThemePreference)
@@ -328,6 +330,7 @@ func NewAppStore(opts Options) *AppStore {
 		onNotify:              opts.OnNotify,
 		onNavigate:            opts.OnNavigate,
 		onHTTPClientReady:     opts.OnHTTPClientReady,
+		onPocketSync:          opts.OnPocketSync,
 		onHapticsChanged:      opts.OnHapticsChanged,
 		cacheOpener:           opts.CacheOpener,
 		sessionTheme:          sessTheme,
@@ -657,6 +660,21 @@ func (s *AppStore) ConnectionContext() context.Context {
 	return canceled
 }
 
+// OutboxSession binds the client, tenant and cache to the same host even if
+// another connection replaces them while a request is in flight.
+type OutboxSession struct {
+	Client   *api.Client
+	Cache    *cache.Store
+	TenantID string
+	Online   bool
+}
+
+func (s *AppStore) OutboxSession() OutboxSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return OutboxSession{Client: s.client, Cache: s.cacheStore, TenantID: s.tenantID, Online: s.online}
+}
+
 // Cache returns the active host's SQLite *cache.Store (nil when disconnected or not opened).
 func (s *AppStore) Cache() *cache.Store {
 	s.mu.RLock()
@@ -876,6 +894,15 @@ func (s *AppStore) SetBiometricPreference(enabled bool) error {
 	return s.UpdatePreferences(p)
 }
 
+func (s *AppStore) drainOutboxes(ctx context.Context) {
+	_, _ = s.DrainMessageOutbox(ctx)
+	_, _ = s.DrainEdgeHandoffOutbox(ctx)
+	_, _ = s.DrainQuickAskOutbox(ctx)
+	if s.onPocketSync != nil && ctx.Err() == nil {
+		s.onPocketSync(ctx)
+	}
+}
+
 // SetOnline propagates OS network reachability changes to the SSE engine.
 func (s *AppStore) SetOnline(online bool) {
 	s.mu.Lock()
@@ -897,9 +924,7 @@ func (s *AppStore) SetOnline(online bool) {
 		s.onRoomOrgOnlineRecovered()
 		go func(ctx context.Context) {
 			s.TryLANUpgrade(ctx)
-			_, _ = s.DrainMessageOutbox(ctx)
-			_, _ = s.DrainEdgeHandoffOutbox(ctx)
-			_, _ = s.DrainQuickAskOutbox(ctx)
+			s.drainOutboxes(ctx)
 		}(sessCtx)
 	}
 	s.notify()
@@ -1016,6 +1041,11 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	s.client = nil
 	prevCache := s.cacheStore
 	s.cacheStore = nil
+	s.tenantID = profile.TenantID
+	s.pocketNotes = nil
+	s.pendingQuickAsks = 0
+	s.pendingHandoffs = 0
+	s.cacheStats = cache.CacheStats{}
 	s.phase = PhaseConnecting
 	s.sseState = realtime.StateDisconnected
 	s.transientError = ""
@@ -1209,9 +1239,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 				prof.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
 			}
 			_ = s.cfg.UpsertHost(prof)
-			_, _ = s.DrainMessageOutbox(bgCtx)
-			_, _ = s.DrainEdgeHandoffOutbox(bgCtx)
-			_, _ = s.DrainQuickAskOutbox(bgCtx)
+			s.drainOutboxes(bgCtx)
 			if prof.PushEnabled {
 				_, _ = s.SyncPushGrant(bgCtx)
 			}
@@ -1301,9 +1329,7 @@ func (s *AppStore) connectHost(ctx context.Context, hostID string, asyncAfterPai
 	// then drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
 	go func(ctx context.Context) {
-		_, _ = s.DrainMessageOutbox(ctx)
-		_, _ = s.DrainEdgeHandoffOutbox(ctx)
-		_, _ = s.DrainQuickAskOutbox(ctx)
+		s.drainOutboxes(ctx)
 		if profile.PushEnabled {
 			_, _ = s.SyncPushGrant(ctx)
 		}
@@ -1333,6 +1359,9 @@ func (s *AppStore) Disconnect() {
 	s.client = nil
 	cs := s.cacheStore
 	s.cacheStore = nil
+	s.pendingQuickAsks = 0
+	s.pendingHandoffs = 0
+	s.cacheStats = cache.CacheStats{}
 	s.phase = PhaseDisconnected
 	s.sseState = realtime.StateDisconnected
 	s.activeVia = ""
@@ -1999,9 +2028,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 			s.scheduleCoalescedRefresh(ctx, gen)
 		}
 		go func() {
-			_, _ = s.DrainMessageOutbox(ctx)
-			_, _ = s.DrainEdgeHandoffOutbox(ctx)
-			_, _ = s.DrainQuickAskOutbox(ctx)
+			s.drainOutboxes(ctx)
 		}()
 	}
 	if changed {
@@ -2067,6 +2094,10 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 
 	s.mu.Lock()
+	if s.cacheStore != cs {
+		s.mu.Unlock()
+		return
+	}
 	if len(rooms) > 0 && len(s.rooms) == 0 {
 		s.rooms = rooms
 	}
@@ -2084,7 +2115,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	s.cacheStats = stats
 	s.pendingHandoffs = len(handoffs)
-	s.pendingQuickAsks = len(quickAsks)
+	s.pendingQuickAsks = countQuickAsks(quickAsks, tenantID)
 	s.mu.Unlock()
 	s.notify()
 }

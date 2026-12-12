@@ -259,3 +259,41 @@ func TestPocketNotesRejectStaleExpectedUpdatedAtAndAllowUnconditionalWrites(t *t
 		t.Fatalf("today text after legacy write=%q", got)
 	}
 }
+
+func TestPocketNotesRejectWrongDayEvenWhenEmpty(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+	path := "/v0/tenants/" + acmeTenant + "/me/pocket-notes"
+	status, _, body := env.request(alice, http.MethodGet, path, nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("list status=%d", status)
+	}
+	var page struct{ Today string }
+	decode(t, body, &page)
+	write := func(date, text string, want int) {
+		t.Helper()
+		payload := map[string]string{"text": text}
+		if text != "" {
+			payload["expected_updated_at"] = ""
+		}
+		status, _, body := env.request(alice, http.MethodPut, path+"/today?expected_date="+date, payload, "")
+		if status != want {
+			t.Fatalf("date=%q status=%d want=%d body=%s", date, status, want, body)
+		}
+		if want == http.StatusConflict {
+			var reply struct{ Error struct{ Code string } }
+			decode(t, body, &reply)
+			if reply.Error.Code != "POCKET_NOTE_CONFLICT" {
+				t.Fatalf("conflict code=%q", reply.Error.Code)
+			}
+		}
+	}
+	write("2000-01-01", "previous day", http.StatusConflict)
+	write("2026-02-30", "invalid", http.StatusBadRequest)
+	write(page.Today, "today only", http.StatusOK)
+	write("2000-01-01", "", http.StatusConflict)
+	if got := countRows(t, env, "SELECT count(*) FROM pocket_notes WHERE tenant_id=$1 AND note_date=$2::text::date AND body='today only'", acmeTenant, page.Today); got != 1 {
+		t.Fatalf("today's note count=%d", got)
+	}
+}

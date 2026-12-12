@@ -300,7 +300,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/meetings/:captureSessionId", nil, session, a.hideMeeting),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/pocket-notes", httpapi.ListPocketNotesParams{}, session, a.listPocketNotes),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/pocket-notes/:noteDate", nil, session, a.deletePocketNote),
-		route(http.MethodPut, "/v0/tenants/:tenantId/me/pocket-notes/today", nil, session, a.putTodayPocketNote),
+		route(http.MethodPut, "/v0/tenants/:tenantId/me/pocket-notes/today", httpapi.PutTodayPocketNoteParams{}, session, a.putTodayPocketNote),
 		route(http.MethodGet, "/v0/tenants/:tenantId/me/proactive-rules", nil, session, a.listProactiveRules),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.editProactiveRule),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/me/proactive-rules/:ruleId", nil, session, a.deleteProactiveRule),

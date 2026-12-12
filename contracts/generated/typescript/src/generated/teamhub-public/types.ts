@@ -29348,7 +29348,10 @@ export interface operations {
   };
   putTodayPocketNote: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description Only write if this is still the TeamHub calendar day. A mismatch returns 409 POCKET_NOTE_CONFLICT without changing any page. */
+        expected_date?: components["schemas"]["PocketNoteDate"];
+      };
       header?: never;
       path: {
         tenantId: components["parameters"]["TenantId"];

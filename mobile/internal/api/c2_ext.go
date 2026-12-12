@@ -413,12 +413,14 @@ func (c *Client) ListPocketNotesC2(ctx context.Context, tenantID string, limit i
 	return out, err
 }
 
-// PutTodayPocketNoteWithExpected updates today's Pocket Note via PUT /v0/tenants/:tenantId/me/pocket-notes/today.
+// PutTodayPocketNoteWithExpected updates today's page. Send the last known
+// server day as a query parameter so older servers with strict JSON decoding
+// can still process the request. Verify the receipt even on those servers.
 // expectedUpdatedAt is tri-state matching TeamHub's PocketNoteUpdateRequest contract:
 //   - nil: unconditional write (omit expected_updated_at)
 //   - ptr(""): require today's page to currently be empty
 //   - ptr(RFC3339): require today's stored updated_at to match
-func (c *Client) PutTodayPocketNoteWithExpected(ctx context.Context, tenantID, text string, expectedUpdatedAt *string) (PocketNoteRecord, error) {
+func (c *Client) PutTodayPocketNoteWithExpected(ctx context.Context, tenantID, text, expectedDate string, expectedUpdatedAt *string) (PocketNoteRecord, error) {
 	body := map[string]string{
 		"text": text,
 	}
@@ -426,13 +428,20 @@ func (c *Client) PutTodayPocketNoteWithExpected(ctx context.Context, tenantID, t
 		body["expected_updated_at"] = strings.TrimSpace(*expectedUpdatedAt)
 	}
 	var out PocketNoteRecord
-	err := c.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/v0/tenants/%s/me/pocket-notes/today", url.PathEscape(tenantID)), body, &out)
+	path := fmt.Sprintf("/v0/tenants/%s/me/pocket-notes/today", url.PathEscape(tenantID))
+	if expectedDate != "" {
+		path += "?expected_date=" + url.QueryEscape(expectedDate)
+	}
+	err := c.DoJSON(ctx, http.MethodPut, path, body, &out)
+	if err == nil && expectedDate != "" && out.Date != expectedDate {
+		return PocketNoteRecord{}, errors.New("pocket note write returned a different calendar day")
+	}
 	return out, err
 }
 
 // PutTodayPocketNoteC2 updates today's Pocket Note via PUT /v0/tenants/:tenantId/me/pocket-notes/today.
 func (c *Client) PutTodayPocketNoteC2(ctx context.Context, tenantID, text string) (PocketNoteRecord, error) {
-	return c.PutTodayPocketNoteWithExpected(ctx, tenantID, text, nil)
+	return c.PutTodayPocketNoteWithExpected(ctx, tenantID, text, "", nil)
 }
 
 // --- Library Documents, Trees, History, Comments, Link Share & Preview ---

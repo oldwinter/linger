@@ -1092,9 +1092,13 @@ class WorkController(
                             conflict = decoded.conflict,
                             queuedOffline = decoded.outboxPending > 0,
                         )
+                        val queuedDraftRecovered = prev.pocketOutboxPending > 0 &&
+                            status == PocketSaveStatus.SAVED && !decoded.offline &&
+                            (decoded.todayText == prev.pocketDraft ||
+                                decoded.items.any { it.date == prev.pocketToday && it.text == prev.pocketDraft })
                         val shouldPreserveLocal = !reloadLatest &&
-                            (prev.isPocketProtected || pocketSaveSeq != startSeq) &&
-                            status != PocketSaveStatus.CONFLICT
+                            (pocketSaveSeq != startSeq ||
+                                (prev.isPocketProtected && !queuedDraftRecovered && status != PocketSaveStatus.CONFLICT))
                         val nextDraft = if (shouldPreserveLocal) prev.pocketDraft else decoded.todayText
                         val nextDirty = if (shouldPreserveLocal) prev.pocketDirty else (status == PocketSaveStatus.CONFLICT || decoded.outboxPending > 0)
                         val nextExpected = if (shouldPreserveLocal) prev.pocketExpectedUpdatedAt else decoded.expectedUpdatedAt

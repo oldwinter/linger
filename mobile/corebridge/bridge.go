@@ -135,8 +135,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		rt.mu.RUnlock()
 		return loc
 	})
-	initPrefs := cfgStore.Preferences()
-	i18n.SetPreference(initPrefs.Language)
+	i18n.SetPreference(cfgStore.Preferences().Language)
 
 	updPlatform := hostUpdaterPlatform{
 		host:        host,
@@ -169,6 +168,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		DataDir:                 dataDir,
 		DeviceName:              strings.TrimSpace(cfg.DeviceName),
 		CacheOpener:             opts.CacheOpener,
+		OnPocketSync:            rt.syncPendingPocket,
 		Updater:                 updMgr,
 		PushProvider:            rt.pushProv,
 		AndroidProgressNotifier: progressNotifier,

@@ -660,7 +660,11 @@ func defaultCommitQuickAskMsg(
 	if a.collaboration == nil {
 		return quickAskCommit{}, errQuickAskServiceUnavailable
 	}
-	msgReq := httpapi.MessageCreateRequest{RawMessage: rawMessage}
+	var segment httpapi.MessageSegment
+	if err := segment.FromTextSegment(httpapi.TextSegment{Type: "text", Content: rawMessage}); err != nil {
+		return quickAskCommit{}, err
+	}
+	msgReq := httpapi.MessageCreateRequest{RawMessage: rawMessage, Segments: []httpapi.MessageSegment{segment}}
 	content, err := collaboration.NormalizeMessageCreateRequest(msgReq)
 	if err != nil {
 		return quickAskCommit{}, err

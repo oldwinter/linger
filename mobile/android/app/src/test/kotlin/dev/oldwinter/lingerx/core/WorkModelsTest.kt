@@ -293,6 +293,41 @@ class WorkModelsTest {
     }
 
     @Test
+    fun `pocket refresh clears the queued indicator after replay and keeps newer edits`() = runBlocking {
+        var pending = true
+        val gateway = object : WorkCoreGateway {
+            override val isActive = true
+            override fun dispatch(type: String, payload: JsonElement?) = ActionResponseDto(
+                ok = true,
+                data = buildJsonObject {
+                    put("today", "2026-12-09")
+                    put("today_text", "queued draft")
+                    put("save_state", if (pending) "saved_offline" else "saved")
+                    put("outbox_pending", if (pending) 1 else 0)
+                    put("offline", pending)
+                },
+            )
+        }
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        controller.refreshPocketNotes()
+        assertEquals(PocketSaveStatus.SAVED_OFFLINE, controller.state.value.pocketSaveStatus)
+        pending = false
+        controller.refreshPocketNotes(syncOutbox = false)
+        assertEquals(PocketSaveStatus.SAVED, controller.state.value.pocketSaveStatus)
+        assertEquals(0, controller.state.value.pocketOutboxPending)
+        assertFalse(controller.state.value.pocketDirty)
+        controller.onPocketDraftChanged("newer edit")
+        controller.refreshPocketNotes()
+        assertEquals("newer edit", controller.state.value.pocketDraft)
+        controller.flushPocketDraft()
+    }
+
+    @Test
     fun `work controller handles pocket conflict reload overwrite and structure apply`() = runBlocking {
         val dispatched = mutableListOf<Pair<String, JsonElement?>>()
         var conflictMode = true

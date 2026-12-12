@@ -100,13 +100,13 @@ func TestC2ExtendedEndpointsEndToEnd(t *testing.T) {
 
 	// Pocket note optimistic concurrency conflict detection (stale timestamp & empty-day precondition)
 	stale := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
-	_, conflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "stale write", &stale)
+	_, conflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "stale write", "2026-11-24", &stale)
 	var apiErr *api.APIError
 	if !errors.As(conflictErr, &apiErr) || !apiErr.IsCode("POCKET_NOTE_CONFLICT") {
 		t.Fatalf("expected POCKET_NOTE_CONFLICT on stale expected_updated_at, got %v", conflictErr)
 	}
 	emptyExpected := ""
-	_, emptyConflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "empty day write", &emptyExpected)
+	_, emptyConflictErr := client.PutTodayPocketNoteWithExpected(ctx, srv.TenantID, "empty day write", "2026-11-24", &emptyExpected)
 	var emptyAPIErr *api.APIError
 	if !errors.As(emptyConflictErr, &emptyAPIErr) || !emptyAPIErr.IsCode("POCKET_NOTE_CONFLICT") {
 		t.Fatalf("expected POCKET_NOTE_CONFLICT when expected_updated_at=\"\" on populated day, got %v", emptyConflictErr)
@@ -137,6 +137,9 @@ func TestC2ExtendedEndpointsEndToEnd(t *testing.T) {
 func TestPutTodayPocketNoteExpectedUpdatedAtTriStateWire(t *testing.T) {
 	var rawBodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("expected_date"); got != "2026-11-24" {
+			t.Errorf("expected_date=%q", got)
+		}
 		b, _ := io.ReadAll(r.Body)
 		var decoded map[string]any
 		if err := json.Unmarshal(b, &decoded); err != nil {
@@ -160,17 +163,17 @@ func TestPutTodayPocketNoteExpectedUpdatedAtTriStateWire(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. nil -> omits expected_updated_at (unconditional overwrite)
-	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "force", nil); err != nil {
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "force", "2026-11-24", nil); err != nil {
 		t.Fatalf("nil expected: %v", err)
 	}
 	// 2. ptr("") -> sends explicit "expected_updated_at": "" (empty-day precondition)
 	empty := ""
-	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "first note", &empty); err != nil {
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "first note", "2026-11-24", &empty); err != nil {
 		t.Fatalf("empty expected: %v", err)
 	}
 	// 3. ptr(ts) -> sends explicit timestamp precondition
 	ts := "2026-11-24T12:00:00Z"
-	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "updated", &ts); err != nil {
+	if _, err := cl.PutTodayPocketNoteWithExpected(ctx, "ten_1", "updated", "2026-11-24", &ts); err != nil {
 		t.Fatalf("timestamp expected: %v", err)
 	}
 

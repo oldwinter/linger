@@ -446,9 +446,17 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 	defer func() { _ = cs.Close() }()
 
 	const offlineDraft = "Offline note drafted on airplane -> synced via Companion Gateway"
+	const offlineDay = "2026-11-24"
+	upstream.SetBeforeServe(func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/me/pocket-notes/today") && r.URL.Query().Get("expected_date") != offlineDay {
+			t.Error("gateway lost expected_date")
+		}
+		return false
+	})
 	if err := cs.EnqueueOutbox(ctx, "e2e-pocket-1", "pocket_note.put", "ten_1", map[string]string{
 		"tenant_id": "ten_1",
 		"text":      offlineDraft,
+		"date":      offlineDay,
 	}); err != nil {
 		t.Fatalf("EnqueueOutbox: %v", err)
 	}
@@ -459,12 +467,13 @@ func TestCrossStackGoMobileWithRealNodeCompanionGateway(t *testing.T) {
 	sent, err := cs.DrainOutboxByKind(ctx, "pocket_note.put", func(dCtx context.Context, item cache.OutboxItem) error {
 		var pl struct {
 			TenantID string `json:"tenant_id"`
+			Date     string `json:"date"`
 			Text     string `json:"text"`
 		}
 		if err := json.Unmarshal([]byte(item.PayloadJSON), &pl); err != nil {
 			return err
 		}
-		_, err := client.PutTodayPocketNoteWithExpected(dCtx, pl.TenantID, pl.Text, nil)
+		_, err := client.PutTodayPocketNoteWithExpected(dCtx, pl.TenantID, pl.Text, pl.Date, nil)
 		return err
 	})
 	if err != nil || sent != 1 {

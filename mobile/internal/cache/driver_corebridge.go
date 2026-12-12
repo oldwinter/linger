@@ -5,80 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 	"unicode/utf8"
 )
-
-var (
-	memRegistryMu sync.Mutex
-	memRegistry   = map[string]*memoryDB{}
-)
-
-// builtinDefaultOpener supplies a thread-safe pure-Go in-memory DB under
-// -tags corebridge when no SQLite FTS5 driver has been registered via
-// SetDefaultOpener or OpenWith. Named file paths share an in-process state
-// entry by cleaned path so reopening the same cache path hydrates cached rows,
-// without writing non-SQLite bytes to .sqlite files on disk.
-func builtinDefaultOpener(_ context.Context, path string, _ time.Duration) (DB, error) {
-	if path == "" || path == ":memory:" {
-		return &memConn{db: newMemoryDB()}, nil
-	}
-	key := filepath.Clean(path)
-	memRegistryMu.Lock()
-	db, ok := memRegistry[key]
-	if !ok {
-		db = newMemoryDB()
-		memRegistry[key] = db
-	}
-	memRegistryMu.Unlock()
-	return &memConn{db: db}, nil
-}
-
-type memConn struct {
-	mu     sync.RWMutex
-	closed bool
-	db     *memoryDB
-}
-
-func (c *memConn) Close() error {
-	c.mu.Lock()
-	c.closed = true
-	c.mu.Unlock()
-	return nil
-}
-
-func (c *memConn) isClosed() bool {
-	c.mu.RLock()
-	closed := c.closed
-	c.mu.RUnlock()
-	return closed
-}
-
-func (c *memConn) Execute(ctx context.Context, rawSQL string, args ...any) error {
-	if c.isClosed() {
-		return errors.New("cache: database is closed")
-	}
-	return c.db.Execute(ctx, rawSQL, args...)
-}
-
-func (c *memConn) Transaction(ctx context.Context, stmts []Statement) error {
-	if c.isClosed() {
-		return errors.New("cache: database is closed")
-	}
-	return c.db.Transaction(ctx, stmts)
-}
-
-func (c *memConn) Query(ctx context.Context, rawSQL string, args ...any) (Rows, error) {
-	if c.isClosed() {
-		return Rows{}, errors.New("cache: database is closed")
-	}
-	return c.db.Query(ctx, rawSQL, args...)
-}
 
 type memPayloadRow struct {
 	tenantID  string
@@ -477,9 +409,12 @@ func (m *memoryDB) execLocked(rawSQL string, args []any) error {
 		m.searchFTS = append(m.searchFTS, row)
 		return nil
 
-	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO outbox_queue("):
+	case strings.HasPrefix(norm, "INSERT OR IGNORE INTO outbox_queue("), strings.HasPrefix(norm, "INSERT INTO outbox_queue("):
 		ikey := asString(args, 0)
 		if _, dup := m.outboxKeys[ikey]; dup {
+			if strings.HasPrefix(norm, "INSERT INTO") {
+				return errors.New("cache: duplicate outbox key")
+			}
 			return nil
 		}
 		m.outboxKeys[ikey] = struct{}{}

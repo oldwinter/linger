@@ -35,9 +35,8 @@ var (
 )
 
 // SetDefaultOpener overrides the process-wide Opener used by Open when no
-// explicit Opener is supplied via OpenWith. Passing nil restores the built-in
-// build-tag default (MyGo sqlite under !corebridge; in-memory fallback under
-// corebridge until a native SQLite FTS5 driver is registered).
+// explicit Opener is supplied via OpenWith. Passing nil restores SQLite for
+// file paths and a fresh, isolated test database for ":memory:".
 func SetDefaultOpener(fn Opener) {
 	defaultOpenerMu.Lock()
 	defaultOpenerFn = fn
