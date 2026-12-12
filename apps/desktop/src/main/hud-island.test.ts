@@ -175,14 +175,17 @@ const {
   HANDOFF_GHOST_HIDE_MS,
   HUD_CONFIRM_HEIGHT,
   HUD_EXPANDED_MAX_HEIGHT,
+  HUD_EXPANDED_WIDTH,
   HUD_ISLAND_URL,
   HUD_PILL_HEIGHT,
   HUD_PILL_WIDTH,
   HudIslandModule,
   LIVE_PULSE_COMPLETION_HOLD_MS,
+  formatAcceleratorCompact,
   hudClampBounds,
   hudDefaultPosition,
   hudIslandInset,
+  hudResizeCenteredBounds,
   hudWindowOptions,
   readValidatedDropFile,
   validateDropFilePath,
@@ -225,6 +228,7 @@ async function createFixture(options: FixtureOptions = {}) {
     { roomId: "room-eng", label: "Code Reviewer" },
   ];
   const openInMainWindow = vi.fn();
+  const openQuickPanel = vi.fn();
   const refreshNow = vi.fn(async () => {});
   const removeDecisionOptimistically = vi.fn((decisionId: string) => {
     needsYouItems = needsYouItems.filter((i) => i.decisionId !== decisionId);
@@ -285,6 +289,7 @@ async function createFixture(options: FixtureOptions = {}) {
     homeDir: options.homeDir,
     userDataDir: options.userDataDir,
     openInMainWindow,
+    openQuickPanel,
     maxDropFileBytes: options.maxDropFileBytes,
     maxDropTotalBytes: options.maxDropTotalBytes,
   });
@@ -323,6 +328,7 @@ async function createFixture(options: FixtureOptions = {}) {
     language,
     module,
     openInMainWindow,
+    openQuickPanel,
     refreshNow,
     removeDecisionOptimistically,
     sessionCookie,
@@ -719,13 +725,99 @@ describe("HudIslandModule", () => {
     f.setNeedsYou([item1, item3]);
     expect(win.getBounds().height).toBeGreaterThan(HUD_PILL_HEIGHT + pad);
 
-    // Expanded height allows up to HUD_EXPANDED_MAX_HEIGHT (296px).
-    expect(HUD_EXPANDED_MAX_HEIGHT).toBe(296);
+    // Expanded height allows up to HUD_EXPANDED_MAX_HEIGHT (396px).
+    expect(HUD_EXPANDED_MAX_HEIGHT).toBe(396);
     fake.listeners.get(HUD_ISLAND_IPC.setExpanded)!(
       { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
-      { expanded: true, height: 296, collapsedNeedsYouSignature: null },
+      { expanded: true, height: 396, collapsedNeedsYouSignature: null },
     );
-    expect(win.getBounds().height).toBe(296 + pad);
+    expect(win.getBounds().height).toBe(396 + pad);
+    expect(win.getBounds().width).toBe(HUD_EXPANDED_WIDTH + pad);
+
+    await f.host.stop("quit");
+  });
+
+  it("resizes horizontally around center via hudResizeCenteredBounds, formats shortcuts, serves Geist font, and supports Quick Panel + Hub drawer IPC", async () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 875 };
+    const expanded = hudResizeCenteredBounds(
+      { x: 540, y: 25, width: 360, height: 76 },
+      { width: 436, height: 300 },
+      workArea,
+    );
+    // Horizontal center stays at 540 + 180 = 720 -> new x = 720 - 218 = 502.
+    expect(expanded).toEqual({ x: 502, y: 25, width: 436, height: 300 });
+
+    // Clamps cleanly when near right screen edge.
+    const edgeClamped = hudResizeCenteredBounds(
+      { x: 1080, y: 25, width: 360, height: 76 },
+      { width: 436, height: 300 },
+      workArea,
+    );
+    expect(edgeClamped.x).toBe(1440 - 436);
+
+    expect(
+      formatAcceleratorCompact("CommandOrControl+Alt+Space", "darwin"),
+    ).toBe("⌘⌥Space");
+    expect(
+      formatAcceleratorCompact("CommandOrControl+Alt+Space", "win32"),
+    ).toBe("Ctrl+Alt+Space");
+
+    const f = await createFixture({ enabled: true });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    // Serves bundled Geist Variable font and rejects unknown paths.
+    const fontRes = fake.getProtocolHandler()!(
+      new Request(`${HUD_ISLAND_URL}geist.woff2`),
+    );
+    expect(fontRes.status).toBe(200);
+    expect(fontRes.headers.get("content-type")).toBe("font/woff2");
+    const notFoundRes = fake.getProtocolHandler()!(
+      new Request(`${HUD_ISLAND_URL}unknown.js`),
+    );
+    expect(notFoundRes.status).toBe(404);
+
+    // Hub drawer expanded in ambient state persists across background polls.
+    const pad = hudIslandInset("darwin") * 2;
+    fake.listeners.get(HUD_ISLAND_IPC.setExpanded)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { expanded: true, height: 248 },
+    );
+    expect(win.getBounds().width).toBe(HUD_EXPANDED_WIDTH + pad);
+    expect(win.getBounds().height).toBe(248 + pad);
+    f.setActiveCount(1);
+    expect(win.getBounds().height).toBe(248 + pad);
+
+    // openQuickPanel enforces origin and forwards validated mode.
+    fake.listeners.get(HUD_ISLAND_IPC.openQuickPanel)!(
+      { sender: {}, senderFrame: { url: HUD_ISLAND_URL } },
+      "ask",
+    );
+    expect(f.openQuickPanel).not.toHaveBeenCalled();
+
+    fake.listeners.get(HUD_ISLAND_IPC.openQuickPanel)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      "note",
+    );
+    expect(f.openQuickPanel).toHaveBeenCalledWith("note");
+
+    // computer_use.changed populates activeAgents in snapshot.
+    f.bus.emit("computer_use.changed", [
+      {
+        bundleId: "com.apple.Safari",
+        appName: "Safari",
+        pid: 42,
+        windowIds: [1],
+      },
+    ]);
+    expect(f.module.snapshot().activeAgents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          label: "Safari",
+          status: "computer_use",
+        }),
+      ]),
+    );
 
     await f.host.stop("quit");
   });

@@ -8,6 +8,7 @@ import {
   type HudDropHandoffResult,
   type HudLocalePayload,
   type HudOpenTarget,
+  type HudQuickPanelMode,
   type HudSnapshot,
   type LingerHudIslandApi,
 } from "../shared/hud-island.js";
@@ -46,6 +47,8 @@ const api: LingerHudIslandApi = {
   resetPosition: () => ipcRenderer.send(HUD_ISLAND_IPC.resetPosition),
   openInLinger: (target?: HudOpenTarget) =>
     ipcRenderer.send(HUD_ISLAND_IPC.openInLinger, target),
+  openQuickPanel: (mode?: HudQuickPanelMode) =>
+    ipcRenderer.send(HUD_ISLAND_IPC.openQuickPanel, mode),
   decide: (request: HudDecisionRequest) =>
     ipcRenderer.invoke(
       HUD_ISLAND_IPC.decide,

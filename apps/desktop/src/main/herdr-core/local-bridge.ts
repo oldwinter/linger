@@ -9,6 +9,7 @@ import type { Duplex } from "node:stream";
 
 import type { Logger } from "../log.js";
 import { sameOrigin } from "../navigation.js";
+import { summarizeHerdrTerminals } from "./activity-summary.js";
 import {
   detectHerdrCore,
   probeHerdrCoreFast,
@@ -812,34 +813,7 @@ export class HerdrCoreLocalBridge {
         "terminal.list",
         { all: true },
       );
-      let workingCount = 0;
-      let blockedCount = 0;
-      let primaryLabel: string | undefined;
-      for (const term of list.terminals ?? []) {
-        if (term.state !== "live") continue;
-        const word = terminalStatusWord(term);
-        if (word === "blocked") {
-          blockedCount += 1;
-          primaryLabel ??=
-            term.status?.app?.trim() ||
-            term.name?.trim() ||
-            term.template?.trim() ||
-            undefined;
-        } else if (word === "working") {
-          workingCount += 1;
-          primaryLabel ??=
-            term.status?.app?.trim() ||
-            term.name?.trim() ||
-            term.template?.trim() ||
-            undefined;
-        }
-      }
-      return {
-        available: true,
-        workingCount,
-        blockedCount,
-        ...(primaryLabel ? { primaryLabel } : {}),
-      };
+      return summarizeHerdrTerminals(list.terminals ?? []);
     } catch {
       return { available: false, workingCount: 0, blockedCount: 0 };
     }
