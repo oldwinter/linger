@@ -30,6 +30,7 @@ type DownloadOptions struct {
 	ExpectedSize   int64
 	ExpectedSHA256 string
 	MaxBytes       int64
+	IdleTimeout    time.Duration
 	CacheDir       string
 	AppVersion     string
 	AllowHTTP      bool
@@ -85,7 +86,7 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 	// on-disk SHA-256 matches the expected digest.
 	if expectedSHA != "" {
 		if info, err := os.Lstat(finalPath); err == nil {
-			if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes {
+			if info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes && (opts.ExpectedSize <= 0 || info.Size() == opts.ExpectedSize) {
 				if actual, hashErr := FileSHA256(finalPath); hashErr == nil && actual == expectedSHA {
 					if opts.OnProgress != nil {
 						opts.OnProgress(DownloadProgress{
@@ -115,7 +116,16 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 		httpClient.Timeout = 0
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)
+	// A stalled connection must also interrupt a blocked header or body read.
+	idle := opts.IdleTimeout
+	if idle <= 0 {
+		idle = 30 * time.Second
+	}
+	transfer, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchdog := time.AfterFunc(idle, func() { cancel(context.DeadlineExceeded) })
+	defer watchdog.Stop()
+	req, err := http.NewRequestWithContext(transfer, http.MethodGet, opts.URL, nil)
 	if err != nil {
 		return DownloadResult{}, newUpdateError(ErrCodeNetwork, "failed to create APK download request", err)
 	}
@@ -123,6 +133,9 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if errors.Is(context.Cause(transfer), context.DeadlineExceeded) {
+			return DownloadResult{}, newUpdateError(ErrCodeNetwork, "APK download timed out", context.DeadlineExceeded)
+		}
 		if errors.Is(err, context.Canceled) {
 			return DownloadResult{}, newUpdateError(ErrCodeCanceled, "download canceled", err)
 		}
@@ -194,6 +207,7 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 		}
 		n, readErr := limited.Read(buf)
 		if n > 0 {
+			watchdog.Reset(idle)
 			downloaded += int64(n)
 			if downloaded > maxBytes {
 				cleanupTmp()
@@ -204,6 +218,10 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 				return DownloadResult{}, newUpdateError(ErrCodeInstallFailed, fmt.Sprintf("write APK chunk: %v", wErr), wErr)
 			}
 			emitProgress(false)
+		}
+		if errors.Is(context.Cause(transfer), context.DeadlineExceeded) {
+			cleanupTmp()
+			return DownloadResult{}, newUpdateError(ErrCodeNetwork, "APK download timed out", context.DeadlineExceeded)
 		}
 		if readErr == io.EOF {
 			break
@@ -217,6 +235,11 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 		}
 	}
 
+	watchdog.Stop()
+	if opts.ExpectedSize > 0 && downloaded != opts.ExpectedSize {
+		cleanupTmp()
+		return DownloadResult{}, newUpdateError(ErrCodeInvalidRelease, fmt.Sprintf("APK size mismatch (expected %d, got %d)", opts.ExpectedSize, downloaded), nil)
+	}
 	if downloaded == 0 {
 		cleanupTmp()
 		return DownloadResult{}, newUpdateError(ErrCodeInstallFailed, "downloaded APK is empty", nil)
@@ -252,6 +275,10 @@ func DownloadAndVerifyAPK(ctx context.Context, opts DownloadOptions) (DownloadRe
 		)
 	}
 
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(tmpPath)
+		return DownloadResult{}, newUpdateError(ErrCodeCanceled, "download canceled", err)
+	}
 	if err := os.Rename(tmpPath, finalPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return DownloadResult{}, newUpdateError(ErrCodeInstallFailed, fmt.Sprintf("finalize APK file: %v", err), err)

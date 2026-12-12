@@ -155,6 +155,8 @@ class SettingsController(
 
     fun downloadUpdate() = runUpdater("updater.download")
 
+    fun cancelUpdateDownload() = runUpdater("updater.cancel")
+
     fun installUpdate() = runUpdater("updater.install")
 
     /** Fetches the active Companion host's paired devices; silent on failure. */

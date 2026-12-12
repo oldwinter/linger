@@ -674,6 +674,7 @@ fun MoreScreen(
                 update = settings.update,
                 onCheck = { controller.checkForUpdate() },
                 onDownload = { controller.downloadUpdate() },
+                onCancelDownload = { controller.cancelUpdateDownload() },
                 onInstall = { controller.installUpdate() },
                 onOpenPermission = { ApkInstaller.openUnknownSourcesSettings(context.applicationContext) },
             )
@@ -890,6 +891,7 @@ private fun UpdatesSection(
     update: UpdaterSnapshotDto,
     onCheck: () -> Unit,
     onDownload: () -> Unit,
+    onCancelDownload: () -> Unit,
     onInstall: () -> Unit,
     onOpenPermission: () -> Unit,
 ) {
@@ -939,7 +941,12 @@ private fun UpdatesSection(
         }
     }
     when (phase) {
-        UpdatePhase.UNSUPPORTED, UpdatePhase.DOWNLOADING -> Unit
+        UpdatePhase.UNSUPPORTED -> Unit
+        UpdatePhase.DOWNLOADING -> TownSecondaryButton(
+            label = stringResource(R.string.common_cancel),
+            onClick = onCancelDownload,
+            modifier = Modifier.fillMaxWidth(),
+        )
         UpdatePhase.IDLE, UpdatePhase.UP_TO_DATE, UpdatePhase.ERROR, UpdatePhase.CHECKING -> TownSecondaryButton(
             label = stringResource(R.string.settings_update_check),
             loading = phase == UpdatePhase.CHECKING,

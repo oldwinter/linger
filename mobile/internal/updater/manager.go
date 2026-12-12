@@ -456,7 +456,8 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	var readyAPKPath, readySHA string
 	if newer && canSelfInstall && res.Release.APKAsset != nil && cacheDir != "" {
 		candidatePath := TargetAPKPath(cacheDir, res.Release.Version, res.Release.APKAsset.Name)
-		if info, statErr := os.Lstat(candidatePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if info, statErr := os.Lstat(candidatePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= m.maxAPKBytes &&
+			(res.Release.APKAsset.Size <= 0 || info.Size() == res.Release.APKAsset.Size) {
 			if res.Release.ExpectedSHA256 != "" {
 				if sum, hashErr := FileSHA256(candidatePath); hashErr == nil && sum == res.Release.ExpectedSHA256 {
 					readyAPKPath = candidatePath
@@ -656,7 +657,7 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 	}
 	m.mu.Unlock()
 
-	return m.installDownloaded(ctx, true)
+	return m.installDownloaded(dlCtx, true)
 }
 
 func (m *Manager) handleDownloadError(err error) Snapshot {
@@ -807,6 +808,9 @@ func (m *Manager) installDownloaded(ctx context.Context, fromDownload bool) Snap
 	m.mu.Unlock()
 	m.notify()
 
+	if err := ctx.Err(); err != nil {
+		return m.handleDownloadError(err)
+	}
 	if err := m.platform.InstallAPK(ctx, apkPath); err != nil {
 		code := CodeOf(err)
 		m.mu.Lock()

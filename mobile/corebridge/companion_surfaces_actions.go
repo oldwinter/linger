@@ -1780,7 +1780,11 @@ func cloneDemoBriefingSession(src BriefingSessionDTO) BriefingSessionDTO {
 }
 
 func dispatchTimeout(action string) time.Duration {
-	if action == "pinned.briefing" {
+	switch action {
+	case "updater.download", "updater.install":
+		// Installation may need to fetch a missing cached APK.
+		return 30 * time.Minute
+	case "pinned.briefing":
 		return 35 * time.Second
 	}
 	return defaultDispatchTimeout
