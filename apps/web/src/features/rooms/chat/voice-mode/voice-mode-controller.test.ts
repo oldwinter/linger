@@ -40,6 +40,59 @@ const tick = async () => {
 };
 
 describe("Voice Mode turn delivery", () => {
+  it.each(["resolve", "reject"])(
+    "restarts once after a paused opening settles (%s)",
+    async (result) => {
+      const f = setup();
+      let settle!: () => void;
+      f.open.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            settle = () =>
+              result === "resolve"
+                ? resolve(f.connection)
+                : reject(new VoiceModeDisconnectedError("disconnected"));
+          }),
+      );
+      const opening = f.controller.start();
+      await tick();
+      const closing = f.controller.pause();
+      const restart = f.controller.start();
+      const duplicate = f.controller.start();
+      expect(f.open).toHaveBeenCalledOnce();
+      settle();
+      await Promise.all([opening, closing, restart, duplicate]);
+      expect(f.open).toHaveBeenCalledTimes(2);
+      expect(f.close).toHaveBeenCalledTimes(result === "resolve" ? 1 : 0);
+      expect(f.controller.getState()).toMatchObject({
+        status: "listening",
+        error: undefined,
+      });
+    },
+  );
+
+  it("keeps an existing failure visible when pausing after a failed opening", async () => {
+    const f = setup();
+    f.open.mockRejectedValueOnce(new Error("open failed"));
+    await f.controller.start();
+    await f.controller.pause();
+    expect(f.controller.getState()).toMatchObject({
+      status: "error",
+      error: "open failed",
+    });
+  });
+
+  it("lets a later pause cancel a restart waiting for close", async () => {
+    const f = setup();
+    await f.controller.start();
+    const closing = f.controller.pause();
+    const restart = f.controller.start();
+    await f.controller.pause();
+    await Promise.all([closing, restart]);
+    expect(f.open).toHaveBeenCalledOnce();
+    expect(f.controller.getState().status).toBe("paused");
+  });
+
   it("reconnects after a transient voice connection loss and preserves the draft", async () => {
     vi.useFakeTimers();
     try {

@@ -116,6 +116,7 @@ export class VoiceModeController {
   private microphone?: VoiceModeMicrophone;
   private opening?: Promise<void>;
   private closing?: Promise<void>;
+  private pendingStart?: Promise<void>;
   private automatic = false;
   private generation = 0;
   private finalizedThrough = -1;
@@ -164,8 +165,17 @@ export class VoiceModeController {
   }
 
   start(): Promise<void> {
+    if (this.closing) {
+      if (this.pendingStart) return this.pendingStart;
+      const restart: Promise<void> = this.closing.then(() => {
+        if (this.pendingStart !== restart) return;
+        this.pendingStart = undefined;
+        return this.start();
+      });
+      this.pendingStart = restart;
+      return restart;
+    }
     if (this.opening) return this.opening;
-    if (this.closing) return this.closing.then(() => this.start());
     if (this.state.error) return Promise.resolve();
     if (this.state.status === "listening") return Promise.resolve();
     const generation = ++this.generation;
@@ -195,7 +205,8 @@ export class VoiceModeController {
             if (generation === this.generation) this.receive(event);
           },
           (error) => {
-            if (generation === this.generation) this.fail(error);
+            if (generation === this.generation && this.automatic)
+              this.fail(error);
           },
           (microphone) => {
             if (generation !== this.generation) return;
@@ -219,7 +230,9 @@ export class VoiceModeController {
         this.publish({ status: "listening" });
         void this.deliver();
       } catch (error) {
-        this.fail(error);
+        // A paused opening may reject while close drains. Its failure must
+        // not block the next start. Still surface a failed connection close.
+        if (this.automatic || this.connection) this.fail(error);
       }
     })();
     this.opening = operation;
@@ -245,6 +258,7 @@ export class VoiceModeController {
 
   /** Disable automatic sends synchronously before waiting for trailing finals. */
   pause(): Promise<void> {
+    this.pendingStart = undefined;
     this.automatic = false;
     this.recoveryAttempts = 0;
     if (this.recoveryTimer !== undefined) clearTimeout(this.recoveryTimer);
@@ -256,7 +270,10 @@ export class VoiceModeController {
         // The transport cuts the physical track before its bounded final drain.
         await this.connection?.close();
         await this.opening;
-        this.publish({ status: "paused", flushing: false });
+        this.publish({
+          status: this.state.error ? "error" : "paused",
+          flushing: false,
+        });
       } catch (error) {
         this.publish({
           status: "error",
