@@ -1,6 +1,9 @@
 import { useId, useMemo, useState } from "react";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { agentComputerMessages } from "../agent-computer.messages";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 import {
   buildDocumentSearchIndex,
   buildSkillSearchIndex,
@@ -45,7 +48,10 @@ export interface ComposerPickerInput {
   directAgent?: TeamHubActorRef;
   documentMentionsEnabled: boolean;
   draft: ComposerDraft;
+  mentionComputerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
+  mentionComputerLabels?: ReadonlyMap<string, string>;
   mentionOptions: TeamHubActorRef[];
+  mentionTokenMap?: ReadonlyMap<string, string>;
   onDocumentQueryChange?: (query: string | null) => void;
   recentSkillKeys?: readonly string[];
   skillOptions: MessageSkillOption[];
@@ -60,13 +66,17 @@ const MAX_RECENT_PICKER_SKILLS = 3;
 export function useComposerPicker({
   directAgent,
   documentMentionsEnabled,
-  draft: { documentOptions, selectedMentionsRef },
+  draft: { documentOptions, selectedMentionsRef, selectedMentionTokensRef },
+  mentionComputerIdentities,
+  mentionComputerLabels,
   mentionOptions,
+  mentionTokenMap,
   onDocumentQueryChange,
   recentSkillKeys = EMPTY_RECENT_SKILL_KEYS,
   skillOptions,
   slashCommands = EMPTY_SLASH_COMMANDS,
 }: ComposerPickerInput) {
+  const t = useT();
   const [mentionQuery, setMentionQuery] = useState<MessageMentionQuery | null>(
     null,
   );
@@ -79,10 +89,56 @@ export function useComposerPicker({
     useState<MessageMentionQuery | null>(null);
   const mentionListId = useId();
   const hasNonEmptyMentionQuery = Boolean(mentionQuery?.query);
+  const thisComputerSearchLabel = t(agentComputerMessages.thisComputer);
+  const mentionExtraSearchText = useMemo(() => {
+    if (
+      !mentionComputerIdentities?.size &&
+      !mentionComputerLabels?.size &&
+      !mentionTokenMap?.size
+    ) {
+      return undefined;
+    }
+    const map = new Map<string, string>();
+    for (const actor of mentionOptions) {
+      const parts: string[] = [];
+      const token = mentionTokenMap?.get(actor.id);
+      if (token) parts.push(token.slice(1));
+      const identity = mentionComputerIdentities?.get(actor.id);
+      if (identity) {
+        parts.push(identity.computer.displayName, identity.computer.shortLabel);
+        if (identity.computer.ownerLabel) {
+          parts.push(identity.computer.ownerLabel);
+        }
+        if (identity.computer.ownerDisplayName) {
+          parts.push(identity.computer.ownerDisplayName);
+        }
+        if (identity.computer.isThisComputer) {
+          parts.push(thisComputerSearchLabel);
+        }
+      } else {
+        const label = mentionComputerLabels?.get(actor.id);
+        if (label) parts.push(label);
+      }
+      if (parts.length > 0) {
+        map.set(actor.id, parts.join(" "));
+      }
+    }
+    return map.size > 0 ? map : undefined;
+  }, [
+    mentionComputerIdentities,
+    mentionComputerLabels,
+    mentionOptions,
+    mentionTokenMap,
+    thisComputerSearchLabel,
+  ]);
   const matchingRoomMentions = useMemo(() => {
     if (!mentionQuery || mentionTab === "docs") return EMPTY_ACTORS;
-    return findMessageMentionCandidates(mentionQuery, mentionOptions);
-  }, [mentionOptions, mentionQuery, mentionTab]);
+    return findMessageMentionCandidates(
+      mentionQuery,
+      mentionOptions,
+      mentionExtraSearchText,
+    );
+  }, [mentionExtraSearchText, mentionOptions, mentionQuery, mentionTab]);
   const needsDocumentSearchIndex =
     documentMentionsEnabled &&
     mentionTab !== "people" &&
@@ -270,13 +326,13 @@ export function useComposerPicker({
   function updateMentionQuery(nextBody: string, cursor: number) {
     const nextMentionQuery = findMessageMentionQuery(nextBody, cursor);
     applyMentionQuery(nextMentionQuery);
-
     const hasAnySkills = skillOptions.length > 0;
     const rawSkillQuery =
       !nextMentionQuery && hasAnySkills
         ? findMessageSkillQuery(nextBody, cursor, selectedMentionsRef.current, {
             allowUnscoped: true,
             directAgent,
+            mentionTokens: selectedMentionTokensRef.current,
           })
         : null;
 

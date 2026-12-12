@@ -251,7 +251,9 @@ function ThreadPanelContent({
     agents: rowContext.agents,
     client,
     currentActorId,
-    enabled: rowContext.agents.length > 0,
+    enabled:
+      rowContext.agents.length > 0 ||
+      mentionOptions.some((actor) => actor.kind === "agent"),
     tenantId,
   });
   const navigation = useRoomChatNavigation(client, tenantId, parentRoomId);
@@ -594,6 +596,7 @@ function ThreadPanelContent({
             composerRef.current.restoreDraft({
               body: pending.body,
               mentions: pending.mentions,
+              mentionTokens: pending.mentionTokens,
             });
             await conversation.delivery.cancelMessage(clientId);
           }}
@@ -675,6 +678,7 @@ function ThreadPanelContent({
           })}
           historyScope={draftScope}
           initialMentions={initialDraft.mentions}
+          initialMentionTokens={initialDraft.mentionTokens}
           initialSkillReferences={initialDraft.skillReferences}
           initialValue={initialDraft.body}
           mentionComputerIdentities={agentComputerByActorId}

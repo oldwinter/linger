@@ -55,6 +55,8 @@ export const MentionOption = memo(function MentionOption({
   id,
   index,
   item,
+  joinsRoom = false,
+  mentionToken,
   onSelect,
   onSelectionChange,
   posInSet,
@@ -67,6 +69,8 @@ export const MentionOption = memo(function MentionOption({
   id: string;
   index: number;
   item: MentionPickerItem;
+  joinsRoom?: boolean;
+  mentionToken?: string;
   onSelect: (item: MentionPickerItem) => void;
   onSelectionChange: (index: number) => void;
   posInSet?: number;
@@ -75,6 +79,14 @@ export const MentionOption = memo(function MentionOption({
 }) {
   const translation = useTranslation();
   const { t } = translation;
+  const actorMentionToken =
+    item.kind === "actor"
+      ? (mentionToken ?? formatMentionToken(item.actor))
+      : undefined;
+  const hasDisambiguatedToken =
+    item.kind === "actor" &&
+    Boolean(actorMentionToken) &&
+    actorMentionToken !== formatMentionToken(item.actor);
   return (
     <button
       aria-posinset={posInSet}
@@ -130,22 +142,35 @@ export const MentionOption = memo(function MentionOption({
         <span className="block truncate text-[12px] text-app-subtle">
           {item.kind === "actor"
             ? item.actor.kind === "agent"
-              ? computerIdentity
-                ? formatMentionToken(item.actor)
+              ? computerIdentity || hasDisambiguatedToken
+                ? actorMentionToken
                 : (computerLabel ?? t(composerMessages.agent))
-              : formatMentionToken(item.actor)
+              : actorMentionToken
             : documentUpdatedLabel(item.document.updatedAt, translation)}
         </span>
       </span>
-      <span className="shrink-0 text-[10px] font-medium text-app-muted">
-        {t(
-          item.kind === "document"
-            ? composerMessages.doc
-            : item.actor.kind === "agent"
-              ? composerMessages.agent
-              : composerMessages.person,
-        )}
-      </span>
+      {joinsRoom ? (
+        <span
+          className={`shrink-0 rounded-[5px] border px-1.5 py-px text-[10px] leading-[15px] font-medium text-app-muted ${
+            active
+              ? "border-border bg-popover/85"
+              : "border-border/80 bg-app-surface-soft"
+          }`}
+          data-mention-joins-room="true"
+        >
+          {t(composerMessages.mentionJoinsRoom)}
+        </span>
+      ) : (
+        <span className="shrink-0 text-[10px] font-medium text-app-muted">
+          {t(
+            item.kind === "document"
+              ? composerMessages.doc
+              : item.actor.kind === "agent"
+                ? composerMessages.agent
+                : composerMessages.person,
+          )}
+        </span>
+      )}
     </button>
   );
 });
