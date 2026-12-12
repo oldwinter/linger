@@ -611,6 +611,34 @@ describe("Living UI in Room navigation", () => {
       ),
     );
   };
+  it("keeps a single Computer quiet until the user opts in and holds Alt", async () => {
+    const { container } = renderSidebar({
+      agents: [makeAgent("solo", "Solo", "station")],
+      rooms: [makeDirectRoom("room-solo", "solo", "Solo")],
+      computers: [makeComputer("station", "Studio")],
+    });
+    const dialog = await open();
+    await waitFor(() => expect(dialog.getByText("Studio")).toBeVisible());
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Compare same-name layouts" }),
+    );
+    fireEvent.click(dialog.getByRole("button", { name: /A · Label/ }));
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Hold Option / Alt to show all" }),
+    );
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Keep on this device" }),
+    );
+    expect(container.querySelector("[data-agent-host-tag]")).toBeNull();
+    fireEvent.keyDown(window, { key: "Alt", altKey: true });
+    expect(container.querySelector("[data-agent-host-tag]")).toHaveTextContent(
+      "Studio",
+    );
+    fireEvent.keyUp(window, { key: "Alt" });
+    expect(container.querySelector("[data-agent-host-tag]")).toBeNull();
+    expect(container.querySelector("[data-computer-group]")).toBeNull();
+  });
+
   it("compares real offline duplicates, previews the remote token and applies without opening the Room", async () => {
     const { container } = view();
     await waitFor(() =>
