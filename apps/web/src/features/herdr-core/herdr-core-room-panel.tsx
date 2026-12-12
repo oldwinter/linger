@@ -161,7 +161,7 @@ export function ProjectTerminalDialog({
       onClose={onClose}
       className="w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
     >
-      <div className="h-[min(800px,calc(96dvh-72px))] min-h-0">
+      <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3">
         <HerdrCoreRoomPanel {...props} directOpen />
       </div>
     </ModalDialog>
