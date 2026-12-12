@@ -3942,6 +3942,17 @@
     "validationScopeRequired": "请至少选择一个 Google OAuth 权限范围。"
   },
   "herdrCore": {
+    "newShell": "新建 Shell 标签（Ctrl+B，C）",
+    "sideBySide": "左右分屏（Ctrl+B，%）",
+    "stacked": "上下分屏（Ctrl+B，\"）",
+    "restorePane": "还原窗格（Ctrl+B，Z）",
+    "zoomPane": "放大窗格（Ctrl+B，Z）",
+    "detach": "分离窗格，保持进程运行",
+    "project": "项目或工作树",
+    "workspaceShortcuts": "终端快捷键",
+    "workspaceKeys": "先按 Ctrl+B，再按 % 左右分屏、\" 上下分屏、O 或方向键切换窗格、Z 放大或还原、C 新建标签、N/P 切换标签、Ctrl+B 发送前缀",
+    "unreachablePane": "会话失联或身份已变化。请刷新重连，或新建 Shell。",
+    "filteredPane": "筛选条件已隐藏此会话。请在终端列表中调整筛选条件以重新连接。",
     "addressCopied": "已复制 {address}",
     "allMachines": "全部",
     "annotateCopied": "已复制批注",

@@ -1,3 +1,4 @@
+import { TerminalWorkspace } from "./terminal-workspace";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Add01Icon,
@@ -119,6 +120,7 @@ export function HerdrCoreWorkbench({
   const t = useT();
   const queryClient = useQueryClient();
   const desktopApi = useMemo(() => getDesktopHerdrCoreApi(), []);
+  const [bridgeChecked, setBridgeChecked] = useState(false);
   const [desktopBridge, setDesktopBridge] =
     useState<DesktopHerdrCoreBridgeInfo | null>(null);
   const [startingLocalCore, setStartingLocalCore] = useState(false);
@@ -139,6 +141,9 @@ export function HerdrCoreWorkbench({
       })
       .catch(() => {
         if (active) setDesktopBridge(null);
+      })
+      .finally(() => {
+        if (active) setBridgeChecked(true);
       });
     return () => {
       active = false;
@@ -276,6 +281,7 @@ export function HerdrCoreWorkbench({
   const statusQuery = useQuery({
     queryKey: ["herdr-core", "status", computerId, client.transportMode],
     queryFn: ({ signal }) => client.getStatus(signal),
+    refetchOnMount: "always",
     retry: false,
     refetchOnWindowFocus: (query) =>
       !desktopReportsNotInstalled &&
@@ -306,11 +312,12 @@ export function HerdrCoreWorkbench({
       "terminals",
       computerId,
       client.transportMode,
-      filters.showFinished,
+      directOpen || filters.showFinished,
     ],
     queryFn: ({ signal }) =>
-      client.listTerminals({ all: filters.showFinished }, signal),
+      client.listTerminals({ all: directOpen || filters.showFinished }, signal),
     enabled: isAvailable,
+    refetchOnMount: "always",
     retry: false,
     refetchInterval: 5_000,
   });
@@ -402,40 +409,6 @@ export function HerdrCoreWorkbench({
         ?.focus();
     }
   }, [narrowPane, isFullscreen, viewMode]);
-  const opened = useRef(false);
-  useEffect(() => {
-    if (
-      !directOpen ||
-      opened.current ||
-      !isAvailable ||
-      !terminalsQuery.isFetchedAfterMount ||
-      terminalsQuery.isError ||
-      (isDesktopLocalComputer && desktopApi && !desktopBridge)
-    )
-      return;
-    opened.current = true;
-    const existing = filteredTerminals.find(
-      (term) => terminalIdentity(coreId, term) === owned,
-    );
-    if (existing) {
-      setSelectedAddress(existing.address);
-      setNarrowPane("detail");
-      setViewMode("interactive");
-    } else if (!owned) {
-      setLaunchOpen(true);
-    }
-  }, [
-    coreId,
-    desktopApi,
-    desktopBridge,
-    directOpen,
-    filteredTerminals,
-    isAvailable,
-    isDesktopLocalComputer,
-    owned,
-    terminalsQuery.isError,
-    terminalsQuery.isFetchedAfterMount,
-  ]);
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({
       queryKey: ["herdr-core", "status", computerId],
@@ -493,7 +466,10 @@ export function HerdrCoreWorkbench({
     }
   }
 
-  async function handleLaunch(request: HerdrCoreLaunchRequest) {
+  async function handleLaunch(
+    request: HerdrCoreLaunchRequest,
+    onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
+  ) {
     const epoch = targetEpochRef.current;
     setLaunching(true);
     setLaunchError(null);
@@ -517,6 +493,7 @@ export function HerdrCoreWorkbench({
           if (coreId && term.created_ms && term.pid)
             writePreference(projectKey && projectKey + ".owner", id);
         }
+        onCreated?.(term, plain);
         setViewMode(plain ? "interactive" : "light");
         setFilters((prev) => ({
           ...prev,
@@ -664,6 +641,79 @@ export function HerdrCoreWorkbench({
   const selectedWorktreeBranch =
     selectedTerminal?.labels?.["linger.worktree_branch"]?.trim();
 
+  const renderList = (select: (address: string) => void) => (
+    <TerminalSidebarList
+      allTerminals={allTerminals}
+      filters={filters}
+      groupBySpace={groupBySpace}
+      herdrAppDoc={herdrAppDoc}
+      machines={machines}
+      onFiltersChange={(patch) => setFilters((prev) => ({ ...prev, ...patch }))}
+      onGroupBySpaceChange={setGroupBySpace}
+      writableAddress={
+        !directOpen && canWrite ? selectedTerminal?.address : undefined
+      }
+      onQuickKeys={handleQuickKeys}
+      onSelect={select}
+      onSyncToSpace={handleSyncToSpace}
+      quickKeyBusyAddress={quickKeyBusyAddress}
+      roomId={roomId}
+      selectedAddress={activeAddress}
+      syncingAddress={syncingAddress}
+      terminals={filteredTerminals}
+    />
+  );
+  const renderLaunch = (
+    cwd: string,
+    onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
+    close = () => setLaunchOpen(false),
+  ) => (
+    <LaunchTerminalDialog
+      defaultCwd={cwd}
+      defaultMachine={filters.machine}
+      defaultRoomId={roomId}
+      defaultWorkItemId={filters.workItemId}
+      error={launchError}
+      machines={machines}
+      onClose={close}
+      onLaunch={(request) => handleLaunch(request, onCreated)}
+      pending={launching}
+      recentCwds={recentCwds}
+      teamHubApi={teamHubApi}
+      templates={templatesQuery.data?.templates ?? []}
+      tenantId={tenantId}
+    />
+  );
+  if (directOpen && isAvailable) {
+    if (
+      !terminalsQuery.isFetchedAfterMount ||
+      !statusQuery.isFetchedAfterMount ||
+      (isDesktopLocalComputer &&
+        desktopApi &&
+        !bridgeChecked &&
+        !providedClient)
+    )
+      return <div role="status">{t(m.loadingWorkbench)}</div>;
+    return (
+      <TerminalWorkspace
+        storageKey={projectKey}
+        coreId={coreId}
+        client={client}
+        roomId={roomId}
+        terminals={allTerminals}
+        visible={filteredTerminals}
+        error={terminalsQuery.isError}
+        refresh={refreshAll}
+        renderList={renderList}
+        renderLaunch={renderLaunch}
+        launchOpen={launchOpen}
+        onLaunchOpen={(value) => {
+          setLaunchError(null);
+          setLaunchOpen(value);
+        }}
+      />
+    );
+  }
   const workbenchContent = (
     <div
       className={cn(
@@ -908,29 +958,10 @@ export function HerdrCoreWorkbench({
               narrowPane === "list" ? "flex" : "hidden",
             )}
           >
-            <TerminalSidebarList
-              allTerminals={allTerminals}
-              filters={filters}
-              groupBySpace={groupBySpace}
-              herdrAppDoc={herdrAppDoc}
-              machines={machines}
-              onFiltersChange={(patch) =>
-                setFilters((prev) => ({ ...prev, ...patch }))
-              }
-              onGroupBySpaceChange={setGroupBySpace}
-              writableAddress={canWrite ? selectedTerminal?.address : undefined}
-              onQuickKeys={handleQuickKeys}
-              onSelect={(address) => {
-                setSelectedAddress(address);
-                setNarrowPane("detail");
-              }}
-              onSyncToSpace={handleSyncToSpace}
-              quickKeyBusyAddress={quickKeyBusyAddress}
-              roomId={roomId}
-              selectedAddress={activeAddress}
-              syncingAddress={syncingAddress}
-              terminals={filteredTerminals}
-            />
+            {renderList((address) => {
+              setSelectedAddress(address);
+              setNarrowPane("detail");
+            })}
           </aside>
 
           {/* Main terminal inspection & interactive pane */}
@@ -1144,23 +1175,7 @@ export function HerdrCoreWorkbench({
         </div>
       )}
 
-      {launchOpen ? (
-        <LaunchTerminalDialog
-          defaultCwd={projectCwd || (directOpen ? "" : selectedCwd)}
-          defaultMachine={filters.machine}
-          defaultRoomId={roomId}
-          defaultWorkItemId={filters.workItemId}
-          error={launchError}
-          machines={machines}
-          onClose={() => setLaunchOpen(false)}
-          onLaunch={handleLaunch}
-          pending={launching}
-          recentCwds={recentCwds}
-          teamHubApi={teamHubApi}
-          templates={templatesQuery.data?.templates ?? []}
-          tenantId={tenantId}
-        />
-      ) : null}
+      {launchOpen ? renderLaunch(projectCwd || selectedCwd) : null}
     </div>
   );
 
