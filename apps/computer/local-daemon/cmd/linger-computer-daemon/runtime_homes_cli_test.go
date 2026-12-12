@@ -116,8 +116,11 @@ func TestStartPeriodicRuntimeHomePruneSweepsAndStops(t *testing.T) {
 	seedTestRuntimeHomes(t, root, "antigravity", localworkspace.DefaultRuntimeHomeMaxDirsPerProvider+3, 64)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	startPeriodicRuntimeHomePrune(ctx, root, 15*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	done := startPeriodicRuntimeHomePrune(ctx, root, 15*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -177,13 +180,30 @@ func TestRuntimeHomesCLIAndPeriodicPruneProtectRetainedResidentsForAllProviders(
 	}
 
 	// Periodic prune must also preserve every retained resident home across all providers.
+	// Stop the sweep before releasing resident locks. Otherwise an in-flight
+	// prune can delete those homes while TempDir cleanup walks the same tree,
+	// and Windows RemoveAll then fails with "The directory is not empty."
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	startPeriodicRuntimeHomePrune(ctx, root, 15*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	done := startPeriodicRuntimeHomePrune(ctx, root, 15*time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	defer func() {
+		cancel()
+		<-done
+	}()
 	time.Sleep(60 * time.Millisecond)
 	for _, provider := range providers {
 		if _, err := os.Stat(filepath.Join(retained[provider], "blob.bin")); err != nil {
 			t.Fatalf("periodic prune removed retained %s resident home: %v", provider, err)
 		}
+	}
+}
+
+func TestPeriodicRuntimeHomePruneStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := startPeriodicRuntimeHomePrune(ctx, t.TempDir(), time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic runtime-home prune did not stop after cancel")
 	}
 }

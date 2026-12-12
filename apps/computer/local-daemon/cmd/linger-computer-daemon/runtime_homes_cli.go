@@ -18,11 +18,18 @@ import (
 
 const defaultRuntimeHomePruneInterval = 6 * time.Hour
 
-func startPeriodicRuntimeHomePrune(ctx context.Context, root string, interval time.Duration, logger *slog.Logger) {
+// startPeriodicRuntimeHomePrune sweeps root until ctx is canceled. The
+// returned channel closes after that goroutine exits, including any prune
+// already in progress, so callers can drop root only once it has stopped
+// touching the tree.
+func startPeriodicRuntimeHomePrune(ctx context.Context, root string, interval time.Duration, logger *slog.Logger) <-chan struct{} {
+	done := make(chan struct{})
 	if root == "" || interval <= 0 {
-		return
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -38,6 +45,7 @@ func startPeriodicRuntimeHomePrune(ctx context.Context, root string, interval ti
 			}
 		}
 	}()
+	return done
 }
 
 // runRuntimeHomesCLI executes stateless runtime-homes inspection and LRU
