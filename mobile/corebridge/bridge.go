@@ -1425,26 +1425,22 @@ func (r *Runtime) dispatchAction(ctx context.Context, actionType string, payload
 		r.coalescer.MarkDirty("settings")
 		return map[string]any{"status": st}, "", nil
 
-	case "updater.check":
+	case "updater.check", "updater.cancel", "updater.download", "updater.install":
 		upd := r.store.Updater()
 		if upd == nil {
 			return nil, "UNSUPPORTED", errors.ErrUnsupported
 		}
-		return upd.CheckNow(ctx), "", nil
-
-	case "updater.download":
-		upd := r.store.Updater()
-		if upd == nil {
-			return nil, "UNSUPPORTED", errors.ErrUnsupported
+		switch actionType {
+		case "updater.check":
+			return upd.CheckNow(ctx), "", nil
+		case "updater.cancel":
+			upd.CancelDownload()
+			return upd.Snapshot(), "", nil
+		case "updater.download":
+			return upd.DownloadAndInstall(ctx), "", nil
+		default:
+			return upd.InstallDownloaded(ctx), "", nil
 		}
-		return upd.DownloadAndInstall(ctx), "", nil
-
-	case "updater.install":
-		upd := r.store.Updater()
-		if upd == nil {
-			return nil, "UNSUPPORTED", errors.ErrUnsupported
-		}
-		return upd.InstallDownloaded(ctx), "", nil
 
 	// --- Localization helper ---
 	case "i18n.format":
