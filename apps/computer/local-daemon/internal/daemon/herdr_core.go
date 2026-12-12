@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -1309,9 +1310,7 @@ func (d *Daemon) herdrCoreAnswer(ctx context.Context, arguments json.RawMessage)
 
 func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 	labels := map[string]string{}
-	for k, v := range t.Labels {
-		labels[k] = v
-	}
+	maps.Copy(labels, t.Labels)
 	fgCwd := ""
 	if t.Foreground != nil {
 		fgCwd = t.Foreground.Cwd
@@ -1338,6 +1337,8 @@ func serializeHerdrCoreTerminal(t herdrcore.Terminal) map[string]any {
 		"cols":           t.Cols,
 		"rows":           t.Rows,
 		"created_ms":     t.CreatedMS,
+		"pid":            t.PID,
+		"reported":       t.Reported,
 		"finished_ms":    t.FinishedMS,
 		"exit_code":      t.ExitCode,
 	}
@@ -1360,11 +1361,7 @@ func serializeHerdrCoreStatus(status *herdrcore.Status) any {
 		out["msg"] = status.Msg
 	}
 	if status.Progress != nil {
-		v := float64(*status.Progress)
-		if v > 100 {
-			v = 100
-		}
-		out["progress"] = v
+		out["progress"] = min(float64(*status.Progress), 100)
 	}
 	if status.Title != "" {
 		out["title"] = status.Title
