@@ -4,6 +4,54 @@ import { ModelQueue } from "../../../src/agent/runner-gateway/model-queue.js";
 import { INTERACTIVE_PRIORITY } from "../../../src/model-tasks.js";
 
 describe("ModelQueue.healthSummary", () => {
+  it("puts work ahead of 128 idle models without pruning learned limits", async () => {
+    const queue = new ModelQueue(() => ({ initial: 1, max: 1 }), Date.now);
+    const endpoint = (name: string) => ({
+      computerId: "local",
+      runtimeType: "pi" as const,
+      model: `localmodels-lib-${name}/demo`,
+    });
+    const acquire = (name: string, key: string) =>
+      queue.acquire(
+        endpoint(name),
+        { kind: "chat", priority: INTERACTIVE_PRIORITY, key },
+        new AbortController().signal,
+      );
+    const done = { outcome: "completed" };
+    for (let i = 0; i < 128; i++)
+      (await acquire(String(i), "idle")).release(done);
+    const first = await acquire("z-active", "a");
+    const second = await acquire("z-busy", "b");
+    const queued = acquire("z-busy", "c");
+    const summary = queue.healthSummary("local");
+    expect(summary.lanes).toHaveLength(128);
+    expect(summary).toMatchObject({ total_active_leases: 2, total_waiting: 1 });
+    expect(summary.lanes.slice(0, 2).map((lane) => lane.model)).toEqual([
+      endpoint("z-busy").model,
+      endpoint("z-active").model,
+    ]);
+    const extra = await Promise.all(
+      Array.from({ length: 128 }, (_, i) => acquire(String(i), "live")),
+    );
+    const full = queue.healthSummary("local");
+    expect(full.lanes).toHaveLength(128);
+    expect(full.total_active_leases).toBe(130);
+    expect(full.total_waiting).toBe(1);
+    expect(full.lanes[0]!.model).toBe(endpoint("z-busy").model);
+    for (const lease of extra) lease.release(done);
+    queue.rejectWaiters("local", new Error("offline"));
+    await expect(queued).rejects.toThrow("offline");
+    first.release(done);
+    second.release(done);
+    const resumed = await acquire("z-busy", "retry");
+    expect(queue.healthSummary().lanes[0]).toMatchObject({
+      model: endpoint("z-busy").model,
+      queue_depth: 0,
+      active_leases: 1,
+    });
+    resumed.release(done);
+  });
+
   it("reports active leases, waiting queue depth, adaptive cap, overload cooldown, quiet window, and filters by computerId without mutating state", async () => {
     let now = 10_000;
     const queue = new ModelQueue(

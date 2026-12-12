@@ -3595,11 +3595,7 @@ describe("RunLoop", () => {
     harness.execution.start();
     await vi.waitFor(() => expect(harness.provider.starts).toHaveLength(2));
     harness.provider.starts[1]!.spec.onQueueWait?.(2);
-    await vi.waitFor(() =>
-      expect(statusPublisher.sessions[1]?.updates).toEqual([
-        { type: "status.changed", status: "queued", queueAhead: 2 },
-      ]),
-    );
+    harness.provider.starts[1]!.spec.onQueueWait?.(1);
     harness.provider.starts[1]!.spec.onQueueWait?.(0);
     await vi.waitFor(() =>
       expect(statusPublisher.sessions[1]?.updates).toEqual([

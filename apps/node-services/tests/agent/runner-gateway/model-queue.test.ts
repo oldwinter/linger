@@ -2226,7 +2226,7 @@ describe("ModelQueue limit", () => {
     queue.observe(codex, callLatency(500));
     second.value!.release(done);
     await flush();
-
+    queue.rejectWaiters(codex.computerId, new Error("offline"));
     const again = await queue.acquire(codex, run("c"), signal);
     const alongside = track(queue.acquire(codex, run("d"), signal));
     await flush();

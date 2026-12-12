@@ -131,6 +131,11 @@ export function buildModelQueueHealthSummary(
   }
 
   lanes.sort((a, b) => {
+    const activity =
+      b.active_leases - a.active_leases ||
+      b.queue_depth - a.queue_depth ||
+      b.suspended_leases - a.suspended_leases;
+    if (activity !== 0) return activity;
     if (a.computer_id !== b.computer_id) {
       return a.computer_id.localeCompare(b.computer_id);
     }
