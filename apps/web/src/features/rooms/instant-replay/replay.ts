@@ -77,10 +77,11 @@ function run(value: unknown, size: number, candidate: boolean): Run {
       ).test(version),
   );
   check(
-    source ===
-      (!candidate && version.startsWith("fixture-")
-        ? "fixture/append-only"
-        : "mobile/upsertRoomMessageLocked"),
+    typeof source === "string" &&
+      source ===
+        (!candidate && version.startsWith("fixture-")
+          ? "fixture/append-only"
+          : "mobile/upsertRoomMessageLocked"),
   );
   check(Array.isArray(counts) && counts.length === size);
   return {

@@ -231,7 +231,7 @@ export function ReplayPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-1">
         <strong>{t(m.title)}</strong>
-        <Button tone="ghost" onClick={onClose}>
+        <Button tone="ghost" data-voice-close onClick={onClose}>
           {t(m.close)}
         </Button>
       </div>
