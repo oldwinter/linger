@@ -19,6 +19,32 @@ export function parseReleaseTag(tag, repo) {
   return { kind, tag, version, prerelease: version.includes("-") };
 }
 
+export function listReleases(repo) {
+  const output = execFileSync(
+    "gh",
+    [
+      "release",
+      "list",
+      "--repo",
+      repo,
+      "--limit",
+      "50",
+      "--json",
+      "tagName,isDraft,isPrerelease,isLatest",
+    ],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  );
+  return JSON.parse(output);
+}
+
+export function latestShellTag(repo, releases) {
+  const latest = releases.find(
+    (release) => release.isLatest && !release.isDraft && !release.isPrerelease,
+  );
+  const parsed = parseReleaseTag(latest?.tagName, repo);
+  return parsed?.kind === "desktop" && !parsed.prerelease ? parsed.tag : null;
+}
+
 export function resolveMinShellVersion({
   repo,
   explicit = "auto",
@@ -49,20 +75,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     : null;
   let latestTag;
   if (explicit === "auto" && previous?.compat?.minShellVersion == null) {
-    latestTag = execFileSync(
-      "gh",
-      [
-        "release",
-        "view",
-        "--repo",
-        repo,
-        "--json",
-        "tagName",
-        "--jq",
-        ".tagName",
-      ],
-      { encoding: "utf8" },
-    ).trim();
+    latestTag = latestShellTag(repo, listReleases(repo));
   }
   process.stdout.write(
     resolveMinShellVersion({ repo, explicit, previous, latestTag }) + "\n",

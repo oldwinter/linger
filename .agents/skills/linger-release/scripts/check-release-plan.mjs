@@ -25,6 +25,8 @@ import {
 } from "../../../../scripts/ci/changelog.mjs";
 import {
   desktopTagPrefix,
+  latestShellTag,
+  listReleases,
   parseReleaseTag,
   resolveMinShellVersion,
   VERSION_RE as SEMVER_RE,
@@ -234,6 +236,31 @@ export function hasDestructiveSql(sql) {
   return DESTRUCTIVE_SQL_RE.test(stripSqlComments(sql));
 }
 
+function findReleaseRemote(cwd, gitExec, repo) {
+  const options = { cwd, allowFailure: true };
+  const remotes = gitExec(["remote"], options).split("\n");
+  for (const name of remotes) {
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(name)) continue;
+    const matches = (args) => {
+      const url = gitExec(
+        ["remote", "get-url", "--all", ...args, name],
+        options,
+      );
+      const match =
+        /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(
+          url,
+        );
+      return match?.[1].toLowerCase() === repo;
+    };
+    if (matches([]) && matches(["--push"])) return name;
+  }
+  return null;
+}
+
+function missingRemoteMessage(repo) {
+  return `No verified fetch and push remote for ${repo}. Check both URLs before rerunning the planner. Release commands withheld.`;
+}
+
 function listLocalReleaseTags(cwd, gitExec, repo) {
   const out = gitExec(["tag", "-l", `${desktopTagPrefix(repo)}*`, "app-v*"], {
     cwd,
@@ -283,8 +310,7 @@ function extractExecErrorMessage(error) {
 }
 
 function isHttp404Error(error) {
-  const text = `${extractExecErrorMessage(error)} ${error instanceof Error ? error.message : ""}`;
-  return /\b404\b|not found/i.test(text);
+  return /^HTTP\/\S+ 404\b/m.test(String(error.stdout ?? ""));
 }
 
 function probeGithubState({ repo, channel, offline }) {
@@ -299,55 +325,28 @@ function probeGithubState({ repo, channel, offline }) {
       draftTags: [],
     };
   }
-  let latestDesktopTag = null;
+  // A successful empty list is different from a failed GitHub query.
+  const releases = listReleases(repo);
+  if (releases.length === 0) {
+    return {
+      checked: true,
+      latestDesktopTag: null,
+      channelStatus: "missing",
+      channelError: null,
+      channelManifest: null,
+      remoteTags: [],
+      draftTags: [],
+    };
+  }
+  const latestDesktopTag = latestShellTag(repo, releases);
   let channelManifest = null;
   let channelStatus;
   let channelError = null;
   const remoteTags = [];
   const draftTags = [];
-
-  try {
-    const relJson = execFileSync(
-      "gh",
-      [
-        "release",
-        "list",
-        "--repo",
-        repo,
-        "--limit",
-        "50",
-        "--json",
-        "tagName,isDraft,isPrerelease,isLatest",
-      ],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
-    const releases = JSON.parse(relJson);
-    for (const r of releases) {
-      const parsed = parseReleaseTag(r.tagName, repo);
-      if (r.isDraft) {
-        if (parsed) draftTags.push(parsed);
-        continue;
-      }
-      if (parsed) remoteTags.push(parsed);
-      if (
-        r.isLatest &&
-        parsed?.kind === "desktop" &&
-        !parsed.prerelease &&
-        !r.isPrerelease
-      ) {
-        latestDesktopTag = r.tagName;
-      }
-    }
-  } catch (error) {
-    return {
-      checked: false,
-      latestDesktopTag: null,
-      channelStatus: "skipped",
-      channelError: extractExecErrorMessage(error),
-      channelManifest: null,
-      remoteTags: [],
-      draftTags: [],
-    };
+  for (const release of releases) {
+    const parsed = parseReleaseTag(release.tagName, repo);
+    if (parsed) (release.isDraft ? draftTags : remoteTags).push(parsed);
   }
 
   // Distinguish uninitialized channel (HTTP 404) from transient network,
@@ -355,7 +354,7 @@ function probeGithubState({ repo, channel, offline }) {
   try {
     execFileSync(
       "gh",
-      ["api", `repos/${repo}/releases/tags/channel-${channel}`],
+      ["api", "--include", `repos/${repo}/releases/tags/channel-${channel}`],
       {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
@@ -517,6 +516,8 @@ export function evaluateReleasePlan({
     );
   }
 
+  repo = repo.toLowerCase();
+  const releaseRemote = findReleaseRemote(repoRoot, gitExec, repo);
   const localTags = listLocalReleaseTags(repoRoot, gitExec, repo);
   const changelogVersions =
     providedChangelogVersions ?? readChangelogVersions(repoRoot, ref, gitExec);
@@ -542,7 +543,7 @@ export function evaluateReleasePlan({
   const sinceTag = since ?? stableTags[0]?.tag ?? latestDesktop?.tag;
   if (!sinceTag) {
     throw new Error(
-      "Could not find a baseline Desktop Shell or app-v* tag. Pass --since <tag> explicitly.",
+      "Could not find a baseline Desktop Shell or app-v* tag. Pass --since <tag> explicitly. Without a stable shell release or prior manifest, set min_shell_version explicitly for app releases.",
     );
   }
 
@@ -552,7 +553,7 @@ export function evaluateReleasePlan({
   );
   if (!resolvedSince) {
     throw new Error(
-      `Baseline tag ${sinceTag} is not in local git. Run 'git fetch --tags origin' first.`,
+      `Baseline tag ${sinceTag} is not in local git. ${releaseRemote ? `Run 'git fetch --tags ${releaseRemote}' for ${repo} first.` : missingRemoteMessage(repo)}`,
     );
   }
 
@@ -600,15 +601,20 @@ export function evaluateReleasePlan({
       ...(refNodeMajor ? { toolchain: { nodeMajor: refNodeMajor } } : {}),
     });
 
-  const hasAppBundleChanges =
-    classified.appBundles.web.length > 0 ||
-    classified.appBundles.backend.length > 0 ||
-    classified.appBundles["node-native-deps"].length > 0;
+  // A devDependencies-only package.json edit matches an owned path even
+  // when every production fingerprint and inherited artifact is unchanged.
+  const appFiles = Object.values(classified.appBundles).flat();
+  const manifestsReused =
+    appFiles.every((file) => file.endsWith("/package.json")) &&
+    bundlePlan.toBuild.length === 0 &&
+    Object.keys(BUNDLE_INPUT_SPECS).every((id) =>
+      bundlePlan.reused.includes(id),
+    );
 
   let mode = "none";
   if (classified.shellRequired.length > 0) {
     mode = "desktop";
-  } else if (hasAppBundleChanges) {
+  } else if (appFiles.length > 0 && !manifestsReused) {
     mode = "app";
   }
 
@@ -627,15 +633,17 @@ export function evaluateReleasePlan({
     ? validateProposedVersion(proposedVersion, occupiedVersions)
     : computeNextPatchVersion(occupiedVersions);
 
-  const nextTag =
-    mode === "desktop"
+  const testBuild = nextVersion.toLowerCase().includes("-v2test");
+  const nextTag = testBuild
+    ? null
+    : mode === "desktop"
       ? `${desktopTagPrefix(repo)}${nextVersion}`
       : mode === "app"
         ? `app-v${nextVersion}`
         : null;
 
   const minShellVersion =
-    mode === "app"
+    !testBuild && mode === "app"
       ? resolveMinShellVersion({
           repo,
           previous: ghState.channelManifest,
@@ -650,12 +658,14 @@ export function evaluateReleasePlan({
   );
 
   const warnings = [];
+  if ((nextTag || testBuild) && !releaseRemote)
+    warnings.push(missingRemoteMessage(repo));
   if (classified.shellAdvisory.length > 0 && mode !== "desktop") {
     warnings.push(
       `Release workflow/script changed (${classified.shellAdvisory.join(", ")}); confirm whether a full Desktop Shell rebuild is needed.`,
     );
   }
-  if (mode === "app" && channelStatus === "missing") {
+  if (!testBuild && mode === "app" && channelStatus === "missing") {
     warnings.push(
       `channel-${channel} does not exist yet on ${repo}; the first app-v* publish will build all 3 baseline bundles (web + backend + node-native-deps).`,
     );
@@ -666,6 +676,7 @@ export function evaluateReleasePlan({
     );
   }
   if (
+    !testBuild &&
     mode === "app" &&
     channelStatus === "ready" &&
     ghState.channelManifest?.compat?.minShellVersion &&
@@ -695,6 +706,7 @@ export function evaluateReleasePlan({
     ref,
     sinceTag,
     repo,
+    releaseRemote,
     minShellVersion,
     latestDesktopTag: latestDesktop?.tag ?? null,
     channel,
@@ -709,6 +721,7 @@ export function evaluateReleasePlan({
     mode,
     recommendedVersion: nextVersion,
     recommendedTag: nextTag,
+    testBuild,
     shellRequiredFiles: classified.shellRequired,
     shellAdvisoryFiles: classified.shellAdvisory,
     changedByBundlePath: {
@@ -734,13 +747,14 @@ export function formatReleasePlan(result) {
         ? "not initialized yet (HTTP 404)"
         : result.channelStatus === "error"
           ? `unavailable (${result.channelError ?? "fetch failed"})`
-          : "skipped (--offline or gh unavailable)";
+          : "skipped (--offline)";
 
   const lines = [
     `=== Linger Release Plan (${result.sinceTag}..${result.ref}) ===`,
-    `Mode:                ${result.mode === "desktop" ? `FULL DESKTOP SHELL (${desktopTagPrefix(result.repo)}*)` : result.mode === "app" ? "2+1 INCREMENTAL APP BUNDLE (app-v*)" : "NO RUNTIME RELEASE NEEDED (docs/tests/CI only)"}`,
+    `Mode:                ${result.mode === "desktop" ? `FULL DESKTOP SHELL (${desktopTagPrefix(result.repo)}*)` : result.mode === "app" ? "2+1 INCREMENTAL APP BUNDLE (app-v*)" : "NO RUNTIME RELEASE NEEDED"}`,
     `Recommended Version: ${result.recommendedVersion}${result.recommendedTag ? `  (tag: ${result.recommendedTag})` : ""}`,
     `Release repository:  ${result.repo}`,
+    `Verified remote:     ${result.releaseRemote ?? "(none)"}`,
     ...(result.minShellVersion
       ? [`Minimum Shell:       ${result.minShellVersion}`]
       : []),
@@ -765,26 +779,25 @@ export function formatReleasePlan(result) {
     for (const w of result.warnings) lines.push(`  ! ${w}`);
   }
 
-  if (result.mode === "desktop") {
+  if (result.testBuild && result.releaseRemote) {
     lines.push(
       "",
-      "Next commands (Full Desktop Shell):",
-      `  1. Add "${result.recommendedVersion}" to docs/changelog/releases.json and merge to main`,
-      `     node scripts/ci/changelog.mjs validate --require-version ${result.recommendedVersion}`,
-      `  2. git checkout main && git pull --ff-only origin main`,
-      `     git tag ${result.recommendedTag} && git push origin ${result.recommendedTag}`,
-      `  3. Check ${result.repo} for the release and verify the installers.`,
+      "Private QA test pack only (no release or tag):",
+      `  gh workflow run desktop-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=false`,
     );
-  } else if (result.mode === "app") {
+  } else if (result.recommendedTag && result.releaseRemote) {
+    const desktop = result.mode === "desktop";
+    const remote = result.releaseRemote;
+    const tag = result.recommendedTag;
     lines.push(
       "",
-      "Next commands (2+1 Incremental App Bundle):",
-      `  1. Add "${result.recommendedVersion}" to docs/changelog/releases.json and merge to main`,
+      `Next commands (${desktop ? "Full Desktop Shell" : "2+1 Incremental App Bundle"}):`,
+      `  1. Add "${result.recommendedVersion}" to docs/changelog/releases.json and merge to ${result.repo} main`,
       `     node scripts/ci/changelog.mjs validate --require-version ${result.recommendedVersion}`,
-      `  2. Standard publish:`,
-      `     git checkout main && git pull --ff-only origin main`,
-      `     git tag app-v${result.recommendedVersion} && git push origin app-v${result.recommendedVersion}`,
-      `     (Or use 'gh workflow run app-release.yml' if overriding min_shell_version / rollback_safe / rollout_percent.)`,
+      `  2. git fetch --no-tags ${remote} refs/heads/main && git tag ${tag} FETCH_HEAD && git push ${remote} refs/tags/${tag}`,
+      desktop
+        ? `  3. Check ${result.repo} for the release and verify the installers.`
+        : `     (Or override inputs with 'gh workflow run app-release.yml --repo ${result.repo} --ref main -f version=${result.recommendedVersion} -f publish=false' for a dry run.)`,
     );
   }
 

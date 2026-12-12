@@ -70,37 +70,18 @@ Three hard invariants enforced by the codebase (`scripts/ci/changelog.mjs`, `app
 
 ## Execution Recipes
 
-### Path A: Full Desktop Shell (`vX.Y.Z`)
+### Path A and B: Desktop Shell and Incremental App Bundle
 
-```bash
-# 1. Add <X.Y.Z> to docs/changelog/releases.json, validate, and merge to main
-node scripts/ci/changelog.mjs validate --require-version <X.Y.Z>
+Use the selected repository and verified remote printed by the checker. Both the fetch URL and the push URL must resolve to that GitHub repository. If no remote matches, stop and verify the checkout. Never assume that `origin` is the release destination.
 
-# 2. Tag main and push (publishes the fork release after checks pass)
-git checkout main && git pull --ff-only origin main
-git tag v<X.Y.Z>
-git push origin v<X.Y.Z>
+After merging the validated changelog into the selected repository's `main`, rerun the checker. Its standard command tags the freshly fetched main commit for that repository. A Desktop Shell uses the repository-specific prefix above. An incremental release uses `app-v`. If all three bundles are reusable and only bundle package manifests matched, skip the incremental release.
 
-```
-
-### Path B: 2+1 Incremental App Bundle (`app-vX.Y.Z`)
-
-Standard push (when `min_shell_version=auto`, `rollback_safe=true`, `rollout_percent=100`):
-
-```bash
-# 1. Add <X.Y.Z> to docs/changelog/releases.json, validate, and merge to main
-node scripts/ci/changelog.mjs validate --require-version <X.Y.Z>
-
-# 2. Tag main and push (updates app-v<X.Y.Z> + channel-stable prereleases; keeps releases/latest on v*)
-git checkout main && git pull --ff-only origin main
-git tag app-v<X.Y.Z>
-git push origin app-v<X.Y.Z>
-```
+For manual runs, set `RELEASE_REPO` to the exact owner/name shown by the checker. Verify the workflow target and inputs before dispatch.
 
 Manual dispatch (when setting `min_shell_version`, `rollback_safe=false`, `rollout_percent < 100`, `urgent=true`, or dry-run `publish=false`):
 
 ```bash
-gh workflow run app-release.yml --ref main \
+gh workflow run app-release.yml --repo "${RELEASE_REPO:?}" --ref main \
   -f version=<X.Y.Z> \
   -f channel=stable \
   -f min_shell_version=<auto|A.B.C> \
@@ -112,7 +93,7 @@ gh workflow run app-release.yml --ref main \
 ### Path C: Private QA Test Build (No Release / No Tag)
 
 ```bash
-gh workflow run desktop-release.yml --ref <branch-or-main> \
+gh workflow run desktop-release.yml --repo "${RELEASE_REPO:?}" --ref <branch-or-main> \
   -f version=<X.Y.Z>-v2test.1 \
   -f publish=false
 ```
