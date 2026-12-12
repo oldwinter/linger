@@ -41,6 +41,7 @@ export function useComposerTextarea({
     pendingCaretRef,
     selectedDocumentsRef,
     selectedMentionsRef,
+    selectedMentionTokensRef,
     selectedSkillsRef,
     setDocumentContexts,
     setMessageError,
@@ -63,6 +64,7 @@ export function useComposerTextarea({
       setMessageError(null);
       closePicker();
       selectedMentionsRef.current = [];
+      selectedMentionTokensRef.current = {};
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
     },
@@ -75,6 +77,7 @@ export function useComposerTextarea({
       attachmentIntentKeyRef.current = undefined;
       closePicker();
       selectedMentionsRef.current = [];
+      selectedMentionTokensRef.current = {};
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
     },
@@ -93,7 +96,11 @@ export function useComposerTextarea({
       updateBody(nextBody);
       textareaRef.current?.focus();
     },
-    restoreDraft: ({ body: restoredBody, mentions: restoredMentions = [] }) => {
+    restoreDraft: ({
+      body: restoredBody,
+      mentions: restoredMentions = [],
+      mentionTokens: restoredMentionTokens,
+    }) => {
       const current = bodyRef.current;
       const nextBody = current.trim()
         ? restoredBody.trim()
@@ -108,6 +115,12 @@ export function useComposerTextarea({
           ...selectedMentionsRef.current,
           ...restoredMentions.filter((actor) => !existingIds.has(actor.id)),
         ];
+      }
+      if (restoredMentionTokens) {
+        selectedMentionTokensRef.current = {
+          ...selectedMentionTokensRef.current,
+          ...restoredMentionTokens,
+        };
       }
       closePicker();
       pendingCaretRef.current = nextBody.length;

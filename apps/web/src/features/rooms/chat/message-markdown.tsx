@@ -41,7 +41,10 @@ import type {
   TeamHubMessageDocumentSegment,
   TeamHubMessageSegment,
 } from "@/features/teamhub/teamhub-types";
-import { teamHubMentionTokenAliases } from "@/features/teamhub/teamhub-message-content";
+import {
+  formatTeamHubMentionToken,
+  teamHubActorMentionTokens,
+} from "@/features/teamhub/teamhub-message-content";
 
 import { useAgentMentionStyle } from "./agent-mention-style";
 import { chatMessages } from "./chat.messages";
@@ -116,6 +119,7 @@ interface MessageMarkdownProps {
   documentReferences?: TeamHubMessageDocumentSegment[];
   documentTitles?: Readonly<Record<string, string>>;
   mentions?: TeamHubActorRef[];
+  mentionTokens?: Readonly<Record<string, string>>;
   onOpenActor?: (actorId: string) => void;
   onOpenDocument?: (document: TeamHubMessageDocumentSegment) => void;
   onOpenUrl?: (url: string) => void;
@@ -171,13 +175,19 @@ const MemoizedMarkdownContent = memo(function MarkdownContent({
   segments,
   documentReferences = EMPTY_DOCUMENT_REFERENCES,
   mentions = EMPTY_MENTIONS,
+  mentionTokens,
   variant,
 }: Omit<
   MessageMarkdownProps,
   "documentTitles" | "onOpenActor" | "onOpenDocument" | "readOnlyReferences"
 >) {
   const t = useT();
-  const mentionContent = prepareMentionContent(body, segments, mentions);
+  const mentionContent = prepareMentionContent(
+    body,
+    segments,
+    mentions,
+    mentionTokens,
+  );
   const markdownBody =
     authorKind === "agent"
       ? normalizeAgentReplyMarkdown(mentionContent.body)
@@ -604,6 +614,7 @@ function prepareMentionContent(
   body: string,
   segments: TeamHubMessageSegment[] | undefined,
   mentions: TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
 ) {
   const tokens = new Map<string, MentionToken>();
   const skills = new Map<string, SkillToken>();
@@ -615,7 +626,7 @@ function prepareMentionContent(
   );
   if (!hasStructuredSegments) {
     for (const actor of mentions) {
-      for (const label of teamHubMentionTokenAliases(actor)) {
+      for (const label of teamHubActorMentionTokens(actor, mentionTokens)) {
         tokens.set(label, {
           actorId: actor.id,
           kind: actor.kind,
@@ -1091,6 +1102,21 @@ function MarkdownCodeBlock({ children }: { children: ReactNode }) {
   return codeBlockElement;
 }
 
+function extractMentionQualifier(
+  label: string,
+  name: string,
+): string | undefined {
+  const base = formatTeamHubMentionToken({
+    display_name: name,
+    id: "",
+    kind: "agent",
+    tenant_id: "",
+  });
+  if (!label.startsWith(`${base} (`) || !label.endsWith(")")) return undefined;
+  const qualifier = label.slice(base.length + 2, -1).trim();
+  return qualifier || undefined;
+}
+
 /**
  * An Agent mention reads as the Agent itself: its avatar and name, the name
  * in the avatar's background colour (darkened when too light to read) on a
@@ -1109,6 +1135,7 @@ function AgentMention({
   onOpen?: () => void;
 }) {
   const style = useAgentMentionStyle(actorId, name);
+  const qualifier = extractMentionQualifier(label, name);
   const content = (
     <>
       <span aria-hidden="true" className="shrink-0">
@@ -1121,6 +1148,14 @@ function AgentMention({
         />
       </span>
       <span className="min-w-0 truncate">{name}</span>
+      {qualifier ? (
+        <span
+          className="shrink-0 text-[0.85em] font-normal opacity-75"
+          data-mention-qualifier={qualifier}
+        >
+          ({qualifier})
+        </span>
+      ) : null}
     </>
   );
   return onOpen ? (

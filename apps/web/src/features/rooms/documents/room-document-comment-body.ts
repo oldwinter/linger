@@ -11,6 +11,7 @@ export function commentBodyFromComposition(
   const content = createTeamHubMessageContent({
     files: [],
     mentions: composition.mentions,
+    mentionTokens: composition.mentionTokens,
     text: composition.body,
   });
   return [
@@ -35,6 +36,7 @@ export function commentCompositionFromBody(
 ): MessageComposition {
   const actorsById = new Map(mentionOptions.map((actor) => [actor.id, actor]));
   const mentions = new Map<string, TeamHubActorRef>();
+  const mentionTokens: Record<string, string> = {};
   const blocks = Array.isArray(body) ? body : [];
   let text = "";
 
@@ -48,16 +50,23 @@ export function commentCompositionFromBody(
         : undefined,
       actorsById,
       mentions,
+      mentionTokens,
     );
   });
 
-  return { body: text, files: [], mentions: [...mentions.values()] };
+  return {
+    body: text,
+    files: [],
+    mentions: [...mentions.values()],
+    ...(Object.keys(mentionTokens).length > 0 ? { mentionTokens } : {}),
+  };
 }
 
 function commentContentText(
   content: unknown,
   actorsById: Map<string, TeamHubActorRef>,
   mentions: Map<string, TeamHubActorRef>,
+  mentionTokens: Record<string, string>,
 ): string {
   if (typeof content === "string") {
     return content;
@@ -83,14 +92,25 @@ function commentContentText(
           typeof actorId === "string" ? actorsById.get(actorId) : undefined;
         if (actor !== undefined) {
           mentions.set(actor.id, actor);
-          return formatTeamHubMentionToken(actor);
+          const defaultToken = formatTeamHubMentionToken(actor);
+          const rawLabel =
+            typeof props?.label === "string" ? props.label.trim() : "";
+          const normalizedLabel = rawLabel
+            ? rawLabel.startsWith("@")
+              ? rawLabel
+              : `@${rawLabel}`
+            : defaultToken;
+          if (normalizedLabel !== defaultToken) {
+            mentionTokens[actor.id] = normalizedLabel;
+          }
+          return normalizedLabel;
         }
         if (typeof props?.label === "string") {
           return props.label.startsWith("@") ? props.label : `@${props.label}`;
         }
       }
       return "content" in value
-        ? commentContentText(value.content, actorsById, mentions)
+        ? commentContentText(value.content, actorsById, mentions, mentionTokens)
         : "";
     })
     .join("");

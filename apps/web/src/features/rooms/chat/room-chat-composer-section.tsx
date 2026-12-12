@@ -158,6 +158,7 @@ export function RoomChatComposerSection({
     tenantId,
   } = data;
   const {
+    admittableAgentIds,
     agentAvailability,
     agentComputerByActorId,
     agentDirectory,
@@ -171,6 +172,7 @@ export function RoomChatComposerSection({
     draftScope,
     initialDraft,
     interactions,
+    memberMentionOptions,
     mentionOptions,
     orderedMessages,
     reserveDockSlot,
@@ -329,7 +331,7 @@ export function RoomChatComposerSection({
     memberAgentTypes: members.items
       .filter((member) => member.actor.kind === "agent")
       .map((member) => agentRegistrations.get(member.actor.id)?.agent_type),
-    mentionOptionKinds: mentionOptions.map((actor) => actor.kind),
+    mentionOptionKinds: memberMentionOptions.map((actor) => actor.kind),
   });
   const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
     number | undefined
@@ -604,11 +606,12 @@ export function RoomChatComposerSection({
     }
     const targetAgent =
       (latestStopped
-        ? mentionOptions.find(
+        ? memberMentionOptions.find(
             (actor) =>
               actor.kind === "agent" && actor.id === latestStopped.agent.id,
           )
-        : undefined) ?? mentionOptions.find((actor) => actor.kind === "agent");
+        : undefined) ??
+      memberMentionOptions.find((actor) => actor.kind === "agent");
     if (targetAgent) {
       await sendMessage({
         body: `@${targetAgent.display_name} ${basePrompt}`,
@@ -625,7 +628,7 @@ export function RoomChatComposerSection({
   }, [
     agentStreaming.runStatuses,
     dock,
-    mentionOptions,
+    memberMentionOptions,
     room.kind,
     sendMessage,
   ]);
@@ -785,6 +788,7 @@ export function RoomChatComposerSection({
         />
       ) : null}
       <MessageComposer
+        admittableAgentIds={admittableAgentIds}
         agentPeek={agentPeek}
         agentOptionsReady={agentDirectory.isSuccess}
         agentWorking={agentWorking}
@@ -800,6 +804,7 @@ export function RoomChatComposerSection({
         initialDocumentContexts={initialDraft.documentContexts}
         initialDocumentReferences={initialDraft.documentReferences}
         initialMentions={initialDraft.mentions}
+        initialMentionTokens={initialDraft.mentionTokens}
         initialSkillReferences={initialDraft.skillReferences}
         initialValue={initialDraft.body}
         mentionComputerIdentities={agentComputerByActorId}

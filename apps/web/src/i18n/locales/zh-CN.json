@@ -2304,6 +2304,7 @@
     "listSeparator": "、",
     "localAgentStatusUnavailable": "暂时查不到这个 Agent 的状态。",
     "manageSkillsAction": "管理 Skill",
+    "mentionJoinsRoom": "自动加入",
     "mentionPicker": "提及成员或文档",
     "mentionTabAll": "全部",
     "mentionTabDocs": "文档",

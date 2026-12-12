@@ -33,6 +33,7 @@ export interface RoomComposerDraft {
   body: string;
   documentReferences: RoomComposerDocumentReference[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Record<string, string>;
   skillReferences: TeamHubMessageSkillReference[];
 }
 
@@ -42,6 +43,7 @@ export interface RoomComposerHistoryEntry {
   body: string;
   documentReferences: RoomComposerDocumentReference[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Record<string, string>;
   skillReferences: TeamHubMessageSkillReference[];
 }
 
@@ -194,6 +196,7 @@ export function readRoomComposerHistory(
     return Array.isArray(candidate.entries)
       ? candidate.entries.flatMap((entry: unknown) => {
           if (!isRecord(entry) || typeof entry.body !== "string") return [];
+          const mentionTokens = parseMentionTokens(entry.mentionTokens);
           return [
             {
               body: entry.body,
@@ -203,6 +206,7 @@ export function readRoomComposerHistory(
               mentions: Array.isArray(entry.mentions)
                 ? entry.mentions.filter(isActorReference)
                 : [],
+              ...(mentionTokens ? { mentionTokens } : {}),
               skillReferences: Array.isArray(entry.skillReferences)
                 ? entry.skillReferences.filter(isSkillReference)
                 : [],
@@ -300,6 +304,7 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
     if (!isRecord(candidate) || candidate.format !== composerDraftFormat) {
       return emptyComposerDraft();
     }
+    const mentionTokens = parseMentionTokens(candidate.mentionTokens);
     return {
       ...(Array.isArray(candidate.contextMessages)
         ? {
@@ -326,6 +331,7 @@ function parseComposerDraft(stored: string): RoomComposerDraft {
       mentions: Array.isArray(candidate.mentions)
         ? candidate.mentions.filter(isActorReference)
         : [],
+      ...(mentionTokens ? { mentionTokens } : {}),
       skillReferences: Array.isArray(candidate.skillReferences)
         ? candidate.skillReferences.filter(isSkillReference)
         : [],
@@ -385,6 +391,22 @@ function isDocumentContext(
     Number.isSafeInteger(value.versionNumber) &&
     (value.versionNumber as number) > 0
   );
+}
+
+function parseMentionTokens(
+  value: unknown,
+): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const entries = Object.entries(value).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[0] === "string" &&
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      entry[1].startsWith("@") &&
+      entry[1].length > 1 &&
+      entry[1].length <= 256,
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
 }
 
 function isActorReference(value: unknown): value is TeamHubActorRef {

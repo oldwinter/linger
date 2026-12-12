@@ -360,6 +360,51 @@ describe("TeamHub Message content validation", () => {
     ).toThrow("matches more than one Actor");
   });
 
+  it("serializes same-name Agents across computers into distinct reference segments via mentionTokens", () => {
+    const localCodex: TeamHubActorRef = {
+      display_name: "Codex",
+      id: "actor-codex-mini",
+      kind: "agent",
+      tenant_id: "tenant-1",
+    };
+    const remoteCodex: TeamHubActorRef = {
+      display_name: "Codex",
+      id: "actor-codex-mbp",
+      kind: "agent",
+      tenant_id: "tenant-1",
+    };
+
+    const content = createTeamHubMessageContent({
+      files: [],
+      mentions: [localCodex, remoteCodex],
+      mentionTokens: {
+        [localCodex.id]: "@Codex (Mac-Mini)",
+        [remoteCodex.id]: "@Codex (MacBook-Pro)",
+      },
+      text: "@Codex (Mac-Mini)\u548c@Codex (MacBook-Pro) compare outputs",
+    });
+
+    expect(content.raw_message).toBe(
+      "@Codex (Mac-Mini)\u548c@Codex (MacBook-Pro) compare outputs",
+    );
+    expect(content.segments).toEqual([
+      {
+        content: "@Codex (Mac-Mini)",
+        target: localCodex.id,
+        target_type: "agent",
+        type: "reference",
+      },
+      { content: "\u548c", type: "text" },
+      {
+        content: "@Codex (MacBook-Pro)",
+        target: remoteCodex.id,
+        target_type: "agent",
+        type: "reference",
+      },
+      { content: " compare outputs", type: "text" },
+    ]);
+  });
+
   it("returns empty results instead of throwing for Go nil slices and null segment entries (#612)", () => {
     expect(referencedMessageActors(null, [human, agent])).toEqual([]);
     expect(referencedMessageActors(undefined, [human, agent])).toEqual([]);

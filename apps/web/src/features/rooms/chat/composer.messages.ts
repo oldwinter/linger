@@ -81,6 +81,7 @@ export const composerMessages = defineMessages("composer", {
   agent: "Agent",
   person: "Person",
   doc: "Doc",
+  mentionJoinsRoom: "Joins room",
   updatedRecently: "Updated recently",
   updatedToday: "Updated today {time}",
   updatedYesterday: "Updated yesterday {time}",
