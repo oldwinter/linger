@@ -22,7 +22,6 @@ import {
   ArrowUp01Icon,
   BookOpen01Icon,
   ChartRelationshipIcon,
-  ComputerTerminal01Icon,
   CrosshairIcon,
   KanbanIcon,
   LibrariesIcon,
@@ -106,6 +105,10 @@ import {
   useNavigationHistory,
 } from "./primary-navigation/use-navigation-history";
 import { roomListMessages } from "./room-list.messages";
+import {
+  RoomRailGlyph,
+  TerminalRailButton,
+} from "./primary-navigation/terminal-rail-button";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
 import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
@@ -115,10 +118,6 @@ const RoomSecondaryNavigation = lazy(async () => ({
     .RoomSecondaryNavigation,
 }));
 
-const ProjectTerminalDialog = lazy(async () => ({
-  default: (await import("@/features/herdr-core/herdr-core-room-panel"))
-    .ProjectTerminalDialog,
-}));
 const ActionCenterDrawer = lazy(async () => ({
   default: (await import("./action-center/action-center-drawer"))
     .ActionCenterDrawer,
@@ -200,35 +199,6 @@ export function RoomNavigation({
   const t = useT();
   const spaceName = t(navigationMessages.space, { name: username });
   const [expanded, setExpanded] = useState(false);
-  const [terminalOpen, setTerminalOpen] = useState(false);
-  const openTerminals = useCallback(() => {
-    onCloseMobile();
-    setTerminalOpen(true);
-  }, [onCloseMobile]);
-  useEffect(() => {
-    if (inert) return;
-    function onKey(event: KeyboardEvent) {
-      if (
-        event.defaultPrevented ||
-        event.repeat ||
-        event.isComposing ||
-        event.code !== "Backquote" ||
-        !event.ctrlKey ||
-        event.metaKey ||
-        event.altKey ||
-        event.shiftKey
-      )
-        return;
-      if (window.document.querySelector("dialog:modal") && !terminalOpen)
-        return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (terminalOpen) setTerminalOpen(false);
-      else openTerminals();
-    }
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [inert, openTerminals, terminalOpen]);
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     itemId: PrimaryNavItemId;
@@ -1408,19 +1378,13 @@ export function RoomNavigation({
                 handleZoneContainerDrop(event, "primary");
               }}
             >
-              <button
-                aria-keyshortcuts="Control+`"
-                aria-label={t(navigationMessages.terminal)}
-                className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
-                onClick={openTerminals}
-                title={t(navigationMessages.terminalShortcut)}
-                type="button"
-              >
-                <RoomRailGlyph icon={ComputerTerminal01Icon} />
-                <span className="primary-navigation-label truncate">
-                  {t(navigationMessages.terminal)}
-                </span>
-              </button>
+              <TerminalRailButton
+                accountId={accountId}
+                roomId={roomId}
+                tenantId={tenant.id}
+                inert={inert}
+                onCloseMobile={onCloseMobile}
+              />
               {navZones.primaryItems.map((id) => renderRailItem(id, "primary"))}
               {navZones.temporaryActiveItem
                 ? renderRailItem(navZones.temporaryActiveItem, "primary", {
@@ -1569,17 +1533,6 @@ export function RoomNavigation({
               placement="right-start"
               trigger={null}
             />
-          ) : null}
-          {terminalOpen ? (
-            <Suspense fallback={null}>
-              <ProjectTerminalDialog
-                accountId={accountId}
-                key={JSON.stringify([accountId, tenant.id, roomId])}
-                tenantId={tenant.id}
-                roomId={roomId}
-                onClose={() => setTerminalOpen(false)}
-              />
-            </Suspense>
           ) : null}
           {customizerOpen ? (
             <Suspense fallback={null}>
@@ -1767,16 +1720,6 @@ function SidebarLeftVisibilityIcon({ open }: { open: boolean }) {
         data-testid="sidebar-left-visibility-fill"
       />
     </span>
-  );
-}
-
-function RoomRailGlyph({ icon }: { icon: IconSvgElement }) {
-  return (
-    <Icon
-      className="room-rail-glyph pointer-events-none size-5 shrink-0"
-      icon={icon}
-      size={20}
-    />
   );
 }
 
