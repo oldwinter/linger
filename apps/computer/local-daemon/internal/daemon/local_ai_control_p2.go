@@ -535,9 +535,6 @@ func (c *LocalAiController) executeLocalModelsHubSearch(ctx context.Context, raw
 		MetalWorkingSetBytes: metalWorkingSetBytes,
 		OMLXAvailable:        omlxAvailable,
 	}
-	if env != nil {
-		searchReq.HFEndpoint = strings.TrimSpace(env["HF_ENDPOINT"])
-	}
 
 	if searcher == nil {
 		searcher = localmodelspkg.SearchCustomHub
