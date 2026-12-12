@@ -1,6 +1,9 @@
 import { useId, useMemo, useState } from "react";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import { composerMessages } from "./composer.messages";
 import {
   buildDocumentSearchIndex,
   buildSkillSearchIndex,
@@ -38,7 +41,10 @@ export type AtPickerItem =
 export interface ComposerPickerInput {
   documentMentionsEnabled: boolean;
   draft: ComposerDraft;
+  mentionComputerLabels?: ReadonlyMap<string, string>;
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
+  mentionTokenMap?: ReadonlyMap<string, string>;
   onDocumentQueryChange?: (query: string | null) => void;
   skillOptions: MessageSkillOption[];
   slashCommands?: readonly ComposerSlashCommand[];
@@ -49,12 +55,16 @@ const EMPTY_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [];
 /** The `@` mention picker, Agent `/` Skill picker, and Room `/` command picker. */
 export function useComposerPicker({
   documentMentionsEnabled,
-  draft: { documentOptions, selectedMentionsRef },
+  draft: { documentOptions, selectedMentionsRef, selectedMentionTokensRef },
+  mentionComputerLabels,
+  mentionComputers,
   mentionOptions,
+  mentionTokenMap,
   onDocumentQueryChange,
   skillOptions,
   slashCommands = EMPTY_SLASH_COMMANDS,
 }: ComposerPickerInput) {
+  const t = useT();
   const [mentionQuery, setMentionQuery] = useState<MessageMentionQuery | null>(
     null,
   );
@@ -65,10 +75,50 @@ export function useComposerPicker({
     useState<MessageMentionQuery | null>(null);
   const mentionListId = useId();
   const hasNonEmptyMentionQuery = Boolean(mentionQuery?.query);
+  const thisComputerSearchLabel = t(composerMessages.thisComputer);
+  const mentionExtraSearchText = useMemo(() => {
+    if (
+      !mentionComputers?.size &&
+      !mentionComputerLabels?.size &&
+      !mentionTokenMap?.size
+    ) {
+      return undefined;
+    }
+    const map = new Map<string, string>();
+    for (const actor of mentionOptions) {
+      const parts: string[] = [];
+      const token = mentionTokenMap?.get(actor.id);
+      if (token) parts.push(token.slice(1));
+      const identity = mentionComputers?.get(actor.id);
+      if (identity) {
+        parts.push(identity.computer.displayName, identity.computer.shortLabel);
+        if (identity.computer.isThisComputer) {
+          parts.push(thisComputerSearchLabel);
+        }
+      } else {
+        const label = mentionComputerLabels?.get(actor.id);
+        if (label) parts.push(label);
+      }
+      if (parts.length > 0) {
+        map.set(actor.id, parts.join(" "));
+      }
+    }
+    return map.size > 0 ? map : undefined;
+  }, [
+    mentionComputerLabels,
+    mentionComputers,
+    mentionOptions,
+    mentionTokenMap,
+    thisComputerSearchLabel,
+  ]);
   const matchingRoomMentions = useMemo(() => {
     if (!mentionQuery || mentionTab === "docs") return EMPTY_ACTORS;
-    return findMessageMentionCandidates(mentionQuery, mentionOptions);
-  }, [mentionOptions, mentionQuery, mentionTab]);
+    return findMessageMentionCandidates(
+      mentionQuery,
+      mentionOptions,
+      mentionExtraSearchText,
+    );
+  }, [mentionExtraSearchText, mentionOptions, mentionQuery, mentionTab]);
   const needsDocumentSearchIndex =
     documentMentionsEnabled &&
     mentionTab !== "people" &&
@@ -193,7 +243,12 @@ export function useComposerPicker({
     applyMentionQuery(nextMentionQuery);
     const nextSkillQuery = nextMentionQuery
       ? null
-      : findMessageSkillQuery(nextBody, cursor, selectedMentionsRef.current);
+      : findMessageSkillQuery(
+          nextBody,
+          cursor,
+          selectedMentionsRef.current,
+          selectedMentionTokensRef.current,
+        );
     const validSkillQuery =
       nextSkillQuery &&
       skillOptions.some((skill) => skill.agent.id === nextSkillQuery.agent.id)

@@ -2228,6 +2228,8 @@
     "lengthCount": "{count} / {limit}",
     "listSeparator": "、",
     "localAgentStatusUnavailable": "暂时查不到这个 Agent 的状态。",
+    "mentionComputerLocal": "{computer} · 本机",
+    "mentionJoinsRoom": "自动加入",
     "mentionPicker": "提及成员或文档",
     "mentionTabAll": "全部",
     "mentionTabDocs": "文档",
@@ -2295,6 +2297,7 @@
     "skillToken": "Skill {token}",
     "skillsFor": "{name} 的 Skill",
     "skillsForAgent": "<agent>{name}</agent> 的 Skill",
+    "thisComputer": "本机",
     "unavailableMentionsRemove": {
       "other": "{names} 在这个 Room 中不可用。移除提及后即可发送。"
     },

@@ -27,6 +27,7 @@ import { createPortal } from "react-dom";
 
 import { Button } from "@/components/ui/button";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
@@ -73,6 +74,7 @@ export function RoomDocumentCommentsController({
   onCancelSelection,
   actorDirectory,
   error = false,
+  mentionComputers,
   mentionOptions,
   onOpenChange,
   onRetry,
@@ -87,6 +89,7 @@ export function RoomDocumentCommentsController({
   onCancelSelection?: () => void;
   actorDirectory?: TeamHubActorRef[];
   error?: boolean;
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
   onOpenChange?: (open: boolean) => void;
   onRetry?: () => void;
@@ -202,6 +205,7 @@ export function RoomDocumentCommentsController({
             actorDirectory={actorDirectory}
             composer={pendingComment || pendingSelection ? composer : undefined}
             pendingAnchor={pendingAnchor}
+            mentionComputers={mentionComputers}
             mentionOptions={mentionOptions}
             onSelectThread={(threadId) => {
               comments.selectThread(threadId, false);
@@ -240,12 +244,14 @@ export function RoomDocumentCommentsList({
   actorDirectory,
   composer,
   pendingAnchor,
+  mentionComputers,
   mentionOptions,
   onSelectThread,
   resolved,
   threadStore,
 }: {
   actorDirectory?: TeamHubActorRef[];
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
   composer?: ReactNode;
   pendingAnchor?: RoomDocumentCommentAnchor | null;
@@ -394,6 +400,7 @@ export function RoomDocumentCommentsList({
         actorDirectory={actorDirectory}
         anchorPosition={position?.from}
         key={thread.id}
+        mentionComputers={mentionComputers}
         mentionOptions={mentionOptions}
         onFocus={() => {
           onSelectThread(thread.id);

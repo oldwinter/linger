@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import type {
   TeamHubLocalComputerPage,
   TeamHubTenantAgent,
+  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
 import {
   buildAgentComputerMap,
   buildComputerDirectoryIndex,
   deriveShortComputerLabels,
+  mergeComputersWithAgentAvailability,
   normalizeComputerHostName,
 } from "./agent-computer-identity";
 
@@ -197,5 +199,64 @@ describe("agent-computer-identity", () => {
     expect(map.get("agent-remote")?.runtimeType).toBe("antigravity");
     expect(map.has("agent-unplaced")).toBe(false);
     expect(map.has("agent-removed-computer")).toBe(false);
+  });
+
+  it("merges owned Computers with remote teammates' Computers observed via agent availability", () => {
+    const owned = [makeComputer("c-alice", "Alice-MacBook-Pro", "online")];
+    const availability: TeamHubTenantAgentAvailabilitySnapshot[] = [
+      {
+        actor_id: "agent-alice",
+        availability: {
+          active_task_count: 0,
+          label: "Online",
+          status: "online",
+        },
+        local_runtime_status: {
+          computer_id: "c-alice",
+          computer_status: "online",
+          display_name: "Alice-MacBook-Pro",
+          runtime_type: "codex",
+          status: "ready",
+        },
+      },
+      {
+        actor_id: "agent-bob",
+        availability: {
+          active_task_count: 0,
+          label: "Online",
+          status: "online",
+        },
+        local_runtime_status: {
+          computer_id: "c-bob",
+          computer_status: "online",
+          display_name: "Bob-Linux-Rig",
+          runtime_type: "claude",
+          status: "ready",
+        },
+      },
+    ];
+
+    const merged = mergeComputersWithAgentAvailability(owned, availability);
+    expect(merged.map((computer) => computer.computer_id)).toEqual([
+      "c-alice",
+      "c-bob",
+    ]);
+
+    const directory = buildComputerDirectoryIndex(merged, "c-alice");
+    expect(directory.showMultiComputerUI).toBe(true);
+    expect(directory.byId.get("c-alice")?.isThisComputer).toBe(true);
+    expect(directory.byId.get("c-bob")?.isThisComputer).toBe(false);
+    expect(directory.byId.get("c-bob")?.online).toBe(true);
+
+    // Maps both directory-backed agents and availability-only remote agents.
+    const map = buildAgentComputerMap(
+      [makeAgent("agent-alice", "c-alice", "codex")],
+      directory,
+      availability,
+    );
+    expect(map.get("agent-alice")?.computer.isThisComputer).toBe(true);
+    expect(map.get("agent-bob")?.computer.computerId).toBe("c-bob");
+    expect(map.get("agent-bob")?.computer.isThisComputer).toBe(false);
+    expect(map.get("agent-bob")?.runtimeType).toBe("claude");
   });
 });

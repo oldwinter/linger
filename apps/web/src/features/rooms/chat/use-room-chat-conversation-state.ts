@@ -10,6 +10,7 @@ import type {
   TeamHubTenantAgent,
 } from "@/features/teamhub/teamhub-types";
 
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { useT } from "@/i18n/use-translation";
 import { readRoomComposerDraft } from "../room-drafts";
 import {
@@ -115,13 +116,22 @@ export function useRoomChatConversationState({
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
   )?.id;
-  const { agentAvailability, agentDirectory, mentionOptions } =
-    useRoomMentionOptions({
-      client,
-      currentActorId,
-      members,
-      tenantId,
-    });
+  const desktopComputer = useDesktopComputer();
+  const {
+    admittableAgentIds,
+    agentAvailability,
+    agentDirectory,
+    memberMentionOptions,
+    mentionOptions,
+  } = useRoomMentionOptions({
+    client,
+    currentActorId,
+    includeAdmittableAgents:
+      room.kind === "room" && !room.channel && room.participation !== "left",
+    members,
+    tenantId,
+    thisComputerId: desktopComputer?.status?.computerId,
+  });
   const { metadata: documentMetadata, loadingIds: loadingDocumentIds } =
     useDocumentCardMetadata(
       client,
@@ -545,6 +555,7 @@ export function useRoomChatConversationState({
     timeline.scrollToLatest();
   }, [activeVoiceSourceId, timeline]);
   return {
+    admittableAgentIds,
     agentAvailability,
     agentDirectory,
     agentStreaming,
@@ -565,6 +576,7 @@ export function useRoomChatConversationState({
     interactionMessages,
     interactions,
     linkedPresentedMessage,
+    memberMentionOptions,
     mentionOptions,
     onboarding,
     orderedMessages,

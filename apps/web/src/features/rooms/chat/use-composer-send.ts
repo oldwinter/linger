@@ -54,6 +54,7 @@ export function useComposerSend({
     resolvingDocumentLinksRef,
     selectedDocumentsRef,
     selectedMentionsRef,
+    selectedMentionTokensRef,
     selectedSkillsRef,
     setDocumentContexts,
     setMessageError,
@@ -99,7 +100,9 @@ export function useComposerSend({
     const {
       documentReferences,
       mentions,
+      mentionTokens,
       pendingAvailability,
+      selectedMentionTokens,
       skillReferences,
       unavailableMentions,
     } = resolveReferences(normalized);
@@ -108,7 +111,13 @@ export function useComposerSend({
       return;
     }
     if (unavailableMentions.length) {
-      setMessageError(unavailableMentionsError(unavailableMentions, "remove"));
+      setMessageError(
+        unavailableMentionsError(
+          unavailableMentions,
+          "remove",
+          selectedMentionTokens,
+        ),
+      );
       return;
     }
 
@@ -116,6 +125,7 @@ export function useComposerSend({
     const committedAttachments = selectedFiles;
     const attachmentIdempotencyKey = attachmentIntentKeyRef.current;
     const committedDocumentContexts = documentContexts;
+    const hasMentionTokens = Object.keys(mentionTokens).length > 0;
     try {
       const value: MessageComposition = {
         ...(attachmentIdempotencyKey && onStageAttachment
@@ -135,6 +145,7 @@ export function useComposerSend({
         body: normalized,
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
+        ...(hasMentionTokens ? { mentionTokens } : {}),
         ...(documentReferences.length
           ? {
               documentReferences: documentReferences.map(
@@ -161,6 +172,7 @@ export function useComposerSend({
         body: normalized,
         documentReferences,
         mentions,
+        ...(hasMentionTokens ? { mentionTokens } : {}),
         skillReferences,
       });
       // Selected material belongs to the one message it was sent with.
@@ -174,12 +186,14 @@ export function useComposerSend({
       applyMentionQuery(null);
       setSkillQuery(null);
       selectedMentionsRef.current = [];
+      selectedMentionTokensRef.current = {};
       selectedDocumentsRef.current = [];
       selectedSkillsRef.current = [];
       onDidSend?.(effectiveDeliveryMode);
     } catch (error) {
       setDocumentContexts(committedDocumentContexts);
       selectedMentionsRef.current = mentions;
+      selectedMentionTokensRef.current = mentionTokens;
       selectedDocumentsRef.current = documentReferences;
       selectedSkillsRef.current = skillReferences;
       updateBody(normalized, committedDocumentContexts);

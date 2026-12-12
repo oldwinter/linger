@@ -270,4 +270,169 @@ describe("useRoomMentionOptions", () => {
     unmount();
     queryClient.clear();
   });
+
+  it("includes ready eligible non-member local and remote Agents in collaboration Rooms with this computer ordered first", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const template = runtime.seed.tenantAgents[0]!;
+    const remoteReadyAgent: TeamHubActorRef = {
+      display_name: "Codex",
+      id: "actor-remote-codex",
+      kind: "agent",
+      tenant_id: tenantId,
+    };
+    const localReadyAgent: TeamHubActorRef = {
+      display_name: "Codex",
+      id: "actor-local-codex",
+      kind: "agent",
+      tenant_id: tenantId,
+    };
+    const otherPrivateAgent: TeamHubActorRef = {
+      display_name: "Maya Private",
+      id: "actor-maya-private",
+      kind: "agent",
+      tenant_id: tenantId,
+    };
+    const makeLocalAgent = (
+      actor: TeamHubActorRef,
+      computerId: string,
+      visibility: "sponsor" | "workspace",
+      creator: TeamHubActorRef,
+    ): TeamHubTenantAgent => ({
+      ...template,
+      actor: { ...template.actor, ...actor },
+      agent_management_id: `mgmt-${actor.id}`,
+      created_by: creator,
+      runtime: {
+        ...template.runtime,
+        placement: {
+          computer_id: computerId,
+          runtime_type: "codex",
+          type: "local",
+          workspace_grant_id: "grant-1",
+        },
+      },
+      visibility_scope: visibility,
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+      items: [
+        makeLocalAgent(remoteReadyAgent, "comp-remote", "workspace", maya),
+        makeLocalAgent(localReadyAgent, "comp-local", "sponsor", jenny),
+        makeLocalAgent(offlineLocalAgent, "comp-remote", "workspace", maya),
+        makeLocalAgent(otherPrivateAgent, "comp-remote", "sponsor", maya),
+      ],
+      page: { has_more: false },
+    }));
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agent-availability",
+      () => ({
+        items: [
+          {
+            actor_id: remoteReadyAgent.id,
+            availability: {
+              active_task_count: 0,
+              label: "Online",
+              status: "online",
+            },
+            local_runtime_status: {
+              computer_id: "comp-remote",
+              computer_status: "online",
+              display_name: "MacBook-Pro",
+              runtime_type: "codex",
+              status: "ready",
+            },
+          },
+          {
+            actor_id: localReadyAgent.id,
+            availability: {
+              active_task_count: 0,
+              label: "Online",
+              status: "online",
+            },
+            local_runtime_status: {
+              computer_id: "comp-local",
+              computer_status: "online",
+              display_name: "Mac-Mini",
+              runtime_type: "codex",
+              status: "ready",
+            },
+          },
+          {
+            actor_id: offlineLocalAgent.id,
+            availability: {
+              active_task_count: 0,
+              label: "Offline",
+              status: "offline",
+            },
+            local_runtime_status: {
+              computer_id: "comp-remote",
+              computer_status: "offline",
+              display_name: "MacBook-Pro",
+              runtime_type: "codex",
+              status: "error",
+            },
+          },
+          {
+            actor_id: otherPrivateAgent.id,
+            availability: {
+              active_task_count: 0,
+              label: "Online",
+              status: "online",
+            },
+            local_runtime_status: {
+              computer_id: "comp-remote",
+              computer_status: "online",
+              display_name: "MacBook-Pro",
+              runtime_type: "codex",
+              status: "ready",
+            },
+          },
+        ],
+        page: { has_more: false },
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const members = makeMembers([jenny, maya]);
+
+    const { result, unmount } = renderHook(
+      () =>
+        useRoomMentionOptions({
+          client: runtime.client,
+          currentActorId: jenny.id,
+          includeAdmittableAgents: true,
+          members,
+          tenantId,
+          thisComputerId: "comp-local",
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => {
+      expect(result.current.agentDirectory.isSuccess).toBe(true);
+      expect(result.current.agentAvailability.isSuccess).toBe(true);
+    });
+
+    // Existing member comes first, followed by local-computer agent, then remote agent.
+    expect(result.current.mentionOptions.map((actor) => actor.id)).toEqual([
+      maya.id,
+      localReadyAgent.id,
+      remoteReadyAgent.id,
+    ]);
+    expect(
+      result.current.memberMentionOptions.map((actor) => actor.id),
+    ).toEqual([maya.id]);
+    expect([...result.current.admittableAgentIds].sort()).toEqual([
+      localReadyAgent.id,
+      remoteReadyAgent.id,
+    ]);
+
+    unmount();
+    queryClient.clear();
+  });
 });

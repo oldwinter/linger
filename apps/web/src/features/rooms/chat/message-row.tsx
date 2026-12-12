@@ -196,6 +196,7 @@ export interface PendingRoomMessage {
   // Why this client could not finish the send; worded when it is shown.
   failure?: PendingMessageFailure;
   mentions: TeamHubActorRef[];
+  mentionTokens?: Record<string, string>;
   status: "failed" | "sending" | "unknown";
   voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
 }
@@ -1604,6 +1605,7 @@ export function PendingMessageRow({
                     authorKind="human"
                     body={body}
                     mentions={mentions}
+                    mentionTokens={message.mentionTokens}
                     onOpenActor={onOpenProfile}
                     onOpenUrl={onOpenUrl}
                   />

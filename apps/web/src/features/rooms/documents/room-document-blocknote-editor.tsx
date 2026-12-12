@@ -38,7 +38,12 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
 import { isImeComposition } from "@/lib/ime";
-import { roomMembersQueryOptions } from "../room-queries";
+import {
+  roomMembersQueryOptions,
+  tenantAgentAvailabilityQueryOptions,
+  tenantAgentsQueryOptions,
+} from "../room-queries";
+import { useAgentComputerIdentities } from "../use-agent-computer-identities";
 import {
   documentDetailPath,
   parseInternalRoomDocumentLink,
@@ -310,6 +315,29 @@ export function RoomDocumentBlockNoteEditor({
       ),
     [members.data, mentionOptions],
   );
+  const hasAgentMentionOptions = mentionOptions.some(
+    (actor) => actor.kind === "agent",
+  );
+  const tenantAgents = useQuery({
+    ...tenantAgentsQueryOptions(client, tenantId),
+    enabled: hasAgentMentionOptions,
+    retry: false,
+  });
+  const tenantAgentAvailability = useQuery({
+    ...tenantAgentAvailabilityQueryOptions(client, tenantId),
+    enabled: hasAgentMentionOptions,
+    retry: false,
+  });
+  const { agentComputers: commentMentionComputers } =
+    useAgentComputerIdentities({
+      agentAvailability: tenantAgentAvailability.data?.items,
+      agentDirectory: tenantAgents.data?.items,
+      client,
+      enabled: hasAgentMentionOptions,
+      tenantId,
+    });
+  const mentionComputers =
+    commentMentionComputers.size > 0 ? commentMentionComputers : undefined;
   const cursorRenderer = useMemo(
     () => createRoomDocumentCursorRenderer(),
     // A new Document session needs a fresh renderer for its awareness states.
@@ -633,6 +661,7 @@ export function RoomDocumentBlockNoteEditor({
                 ariaLabel={t(documentCommentsMessages.newSelectionComment)}
                 // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
                 autoFocus
+                mentionComputers={mentionComputers}
                 mentionOptions={mentionOptions}
                 onSubmit={async (composition) => {
                   await threadStore.createThread({
@@ -645,6 +674,7 @@ export function RoomDocumentBlockNoteEditor({
               />
             ) : (
               <RoomDocumentCommentComposer
+                mentionComputers={mentionComputers}
                 mentionDirectoryError={agentMentionCandidates.isError}
                 mentionDirectoryLoading={agentMentionCandidates.isPending}
                 mentionOptions={mentionOptions}
@@ -654,6 +684,7 @@ export function RoomDocumentBlockNoteEditor({
           actorDirectory={commentActors}
           commentsOpen={commentsOpen}
           error={threads.isError}
+          mentionComputers={mentionComputers}
           mentionOptions={mentionOptions}
           onCommentsOpenChange={onCommentsOpenChange}
           portalTarget={commentsPortalTarget}
@@ -758,6 +789,7 @@ function openInternalDocumentLink(
 type DocumentCommentsControlProps = Pick<
   Parameters<typeof RoomDocumentCommentsController>[0],
   | "actorDirectory"
+  | "mentionComputers"
   | "mentionOptions"
   | "portalTarget"
   | "threadStore"
@@ -780,6 +812,7 @@ function DocumentCommentsControl({
   actorDirectory,
   commentsOpen,
   error,
+  mentionComputers,
   mentionOptions,
   onCommentsOpenChange,
   portalTarget,
@@ -794,6 +827,7 @@ function DocumentCommentsControl({
       onCancelSelection={onCancelSelection}
       actorDirectory={actorDirectory}
       error={error}
+      mentionComputers={mentionComputers}
       mentionOptions={mentionOptions}
       onRetry={retry}
       portalTarget={portalTarget}

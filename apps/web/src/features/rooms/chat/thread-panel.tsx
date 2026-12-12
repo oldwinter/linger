@@ -87,8 +87,10 @@ import {
   roomQueryOptions,
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
+  tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
 } from "../room-queries";
+import { useAgentComputerIdentities } from "../use-agent-computer-identities";
 import {
   requestThreadComposerFocus,
   subscribeThreadComposerFocus,
@@ -170,6 +172,13 @@ function ThreadPanelContent({
     parentRoomId,
     mentionOptions,
   );
+  const { agentComputers: mentionComputers } = useAgentComputerIdentities({
+    agentAvailability: rowContext.agentAvailability,
+    agentDirectory: rowContext.agents,
+    client,
+    enabled: mentionOptions.some((actor) => actor.kind === "agent"),
+    tenantId,
+  });
   const navigation = useRoomChatNavigation(client, tenantId, parentRoomId);
   const { filePreviewError, previewMessageFile } = useMessageFilePreview(
     navigation.openMessageFile,
@@ -509,6 +518,7 @@ function ThreadPanelContent({
             composerRef.current.restoreDraft({
               body: pending.body,
               mentions: pending.mentions,
+              mentionTokens: pending.mentionTokens,
             });
             await conversation.delivery.cancelMessage(clientId);
           }}
@@ -589,7 +599,11 @@ function ThreadPanelContent({
           })}
           historyScope={draftScope}
           initialMentions={initialDraft.mentions}
+          initialMentionTokens={initialDraft.mentionTokens}
           initialValue={initialDraft.body}
+          mentionComputers={
+            mentionComputers.size > 0 ? mentionComputers : undefined
+          }
           mentionOptions={mentionOptions}
           onCancelAttachment={conversation.delivery.cancelAttachment}
           onDraftStateChange={(draft) => {
@@ -848,6 +862,9 @@ function useThreadRowContext(
     ?.items;
   const agents = useQuery(tenantAgentsQueryOptions(client, tenantId)).data
     ?.items;
+  const agentAvailability = useQuery(
+    tenantAgentAvailabilityQueryOptions(client, tenantId),
+  ).data?.items;
   const members = useQuery(roomMembersQueryOptions(client, tenantId, roomId))
     .data?.items;
   return useMemo(
@@ -858,6 +875,8 @@ function useThreadRowContext(
       actorKinds: Object.fromEntries(
         (actors ?? []).map((actor) => [actor.id, actor.kind]),
       ),
+      agentAvailability,
+      agents,
       memberIds: new Set((members ?? []).map((member) => member.actor.id)),
       mentionableIds: new Set(mentionOptions.map((actor) => actor.id)),
       ownerIds: new Set(
@@ -876,6 +895,6 @@ function useThreadRowContext(
         ),
       ),
     }),
-    [actors, agents, members, mentionOptions],
+    [actors, agentAvailability, agents, members, mentionOptions],
   );
 }

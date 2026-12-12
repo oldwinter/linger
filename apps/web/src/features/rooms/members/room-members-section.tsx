@@ -19,7 +19,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ModalDialog } from "@/components/ui/modal-dialog";
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { HighlightedText } from "@/features/search/search-highlight";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -42,8 +41,15 @@ import {
   tenantAgentsQueryOptions,
 } from "../room-queries";
 import { eligibleRoomAgents } from "../agent-admission";
+import {
+  ComputerToneDot,
+  formatAgentComputerTooltip,
+} from "../agent-computer-badge";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import { composerMessages } from "../chat/composer.messages";
 import { roomSettingsMessages as m } from "../room-settings.messages";
 import { roomSurfaceMessages } from "../room-surface.messages";
+import { useAgentComputerIdentities } from "../use-agent-computer-identities";
 import { ActorAvatar } from "./actor-avatar";
 import { agentInfoMessages } from "./agent-info.messages";
 import { availabilityLabel } from "./agent-availability-text";
@@ -138,17 +144,14 @@ export function RoomMembersSection({
     refetchOnMount: "always",
     retry: false,
   });
-  const localComputers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    retry: false,
+  const { agentComputers } = useAgentComputerIdentities({
+    agentAvailability: agentAvailability.data?.items,
+    agentDirectory: agentDirectory.data?.items,
+    client,
+    enabled:
+      memberItems.some((member) => member.actor.kind === "agent") || addOpen,
+    tenantId,
   });
-  const computerNameById = useMemo(() => {
-    const items = localComputers.data?.items ?? [];
-    if (items.length < 2) return undefined;
-    return new Map(
-      items.map((computer) => [computer.computer_id, computer.display_name]),
-    );
-  }, [localComputers.data?.items]);
   const availabilityByActorId = useMemo(
     () =>
       new Map(
@@ -283,11 +286,8 @@ export function RoomMembersSection({
             const agent = agentDirectory.data?.items.find(
               (candidate) => candidate.actor.id === member.actor.id,
             );
-            const agentPlacement = agent?.runtime?.placement;
-            const agentComputerName =
-              agentPlacement?.type === "local" && agentPlacement.computer_id
-                ? computerNameById?.get(agentPlacement.computer_id)
-                : undefined;
+            const agentComputer = agentComputers.get(member.actor.id);
+            const agentComputerName = agentComputer?.computer.displayName;
             const role = ROLE_LABELS[member.role];
             const status =
               member.actor.kind === "agent" && agent
@@ -412,6 +412,7 @@ export function RoomMembersSection({
       {addOpen ? (
         <AddMemberDialog
           addedCount={addedCount}
+          agentComputers={agentComputers}
           agentDirectoryError={agentDirectory.isError}
           agentDirectoryLoading={agentDirectory.isPending}
           actors={availableActors}
@@ -500,6 +501,7 @@ function RemoveMemberDialog({
 
 function AddMemberDialog({
   addedCount,
+  agentComputers,
   agentDirectoryError,
   agentDirectoryLoading,
   actors,
@@ -512,6 +514,7 @@ function AddMemberDialog({
   onRetryAgentDirectory,
 }: {
   addedCount: number;
+  agentComputers: ReadonlyMap<string, AgentComputerIdentity>;
   agentDirectoryError: boolean;
   agentDirectoryLoading: boolean;
   actors: TeamHubActor[];
@@ -526,14 +529,25 @@ function AddMemberDialog({
   const t = useT();
   const [searchQuery, setSearchQuery] = useState("");
   const needle = searchQuery.trim().toLowerCase();
+  const thisComputerLabel = t(composerMessages.thisComputer).toLowerCase();
   const filteredActors = useMemo(
     () =>
       needle
-        ? actors.filter((actor) =>
-            actorDisplayName(actor, t).toLowerCase().includes(needle),
-          )
+        ? actors.filter((actor) => {
+            if (actorDisplayName(actor, t).toLowerCase().includes(needle)) {
+              return true;
+            }
+            const identity = agentComputers.get(actor.id);
+            if (!identity) return false;
+            return (
+              identity.computer.displayName.toLowerCase().includes(needle) ||
+              identity.computer.shortLabel.toLowerCase().includes(needle) ||
+              (identity.computer.isThisComputer &&
+                thisComputerLabel.includes(needle))
+            );
+          })
         : actors,
-    [actors, needle, t],
+    [actors, agentComputers, needle, t, thisComputerLabel],
   );
   return (
     <ModalDialog
@@ -666,6 +680,30 @@ function AddMemberDialog({
                         : agentInfoMessages.agent,
                     )}
                   </span>
+                  {agentComputers.has(actor.id) ? (
+                    <>
+                      <span aria-hidden>·</span>
+                      <span
+                        className="inline-flex min-w-0 items-center gap-1 truncate"
+                        title={formatAgentComputerTooltip(
+                          agentComputers.get(actor.id)!,
+                          t,
+                        )}
+                      >
+                        <ComputerToneDot
+                          computer={agentComputers.get(actor.id)!.computer}
+                        />
+                        <span className="truncate">
+                          {agentComputers.get(actor.id)!.computer.isThisComputer
+                            ? t(composerMessages.mentionComputerLocal, {
+                                computer: agentComputers.get(actor.id)!.computer
+                                  .shortLabel,
+                              })
+                            : agentComputers.get(actor.id)!.computer.shortLabel}
+                        </span>
+                      </span>
+                    </>
+                  ) : null}
                   {availabilityByActorId.has(actor.id) ? (
                     <>
                       <span aria-hidden>·</span>

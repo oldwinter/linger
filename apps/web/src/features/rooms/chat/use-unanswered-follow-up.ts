@@ -113,10 +113,11 @@ export function useUnansweredFollowUp({
       if (live.current.selectedContextMessages.length > 0) return;
       const actor = options.find((item) => item.id === naming.actorId);
       if (!actor) return;
-      const token = formatMentionToken(actor);
-      offered.current = { messageId: naming.message.id, token };
       hold(naming.message);
       composerRef.current.insertMentionQuietly(actor);
+      const insertedToken =
+        readRoomComposerDraft(scope).body.trim() || formatMentionToken(actor);
+      offered.current = { messageId: naming.message.id, token: insertedToken };
     };
     timer = window.setTimeout(offer, Math.max(0, naming.dueAt - Date.now()));
     return () => window.clearTimeout(timer);

@@ -458,7 +458,7 @@ describe("Room Chat", () => {
     await waitFor(() => expect(router.state.location.state).toBeNull());
   });
 
-  it("does not offer Humans or Agents who are not Room members", async () => {
+  it("keeps non-member Humans out of @ while offering ready eligible Agents to join collaboration Rooms", async () => {
     const runtime = createTestTeamHubRuntime();
     acceptRoomCreation(runtime);
 
@@ -495,11 +495,18 @@ describe("Room Chat", () => {
     ).toBeVisible();
     expect(screen.queryByRole("option", { name: /Jenny Bin/ })).toBeNull();
     expect(screen.queryByRole("option", { name: /Maya Chen/ })).toBeNull();
+    const delegateOption = await screen.findByRole("option", {
+      name: /Jenny's Delegate/,
+    });
+    expect(delegateOption).toBeVisible();
+    expect(delegateOption).toHaveAttribute("data-joins-room", "true");
+    const codexOption = screen.getByRole("option", { name: /Codex/ });
+    expect(codexOption).toBeVisible();
+    expect(codexOption).toHaveAttribute("data-joins-room", "true");
+    // Unready/offline non-member Agents stay out of @.
     expect(
-      screen.queryByRole("option", { name: /Jenny's Delegate/ }),
+      screen.queryByRole("option", { name: /Offline Local Reviewer/ }),
     ).toBeNull();
-    expect(screen.queryByRole("option", { name: /Codex/ })).toBeNull();
-    expect(screen.queryByText("Adds to Room")).not.toBeInTheDocument();
   });
 
   it("keeps Room composition available when the Agent directory fails", async () => {
@@ -786,5 +793,207 @@ describe("Room Chat", () => {
 
     fireEvent.click(btwOption);
     expect(openBtwCabin).toHaveBeenCalledWith({});
+  });
+
+  it("targets both local and remote same-name Agents in a multiplayer collaboration Room", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomCreation(runtime);
+    const previousDesktop = (window as unknown as Record<string, unknown>)
+      .lingerDesktop;
+    (window as unknown as Record<string, unknown>).lingerDesktop = {
+      computer: {
+        getStatus: async () => ({
+          computerId: "computer-jenny-mac",
+          enrolled: true,
+        }),
+        onStatus: () => () => undefined,
+      },
+    };
+    try {
+      const room = await teamHubData(
+        runtime.client.api.POST("/v0/tenants/{tenantId}/rooms", {
+          params: { path: { tenantId: "tenant-northstar" } },
+          body: { name: "Mesh Sync Room" },
+        }),
+      );
+      const localCodex = runtime.seed.tenantAgents.find(
+        (agent) => agent.actor.id === "actor-codex",
+      )!;
+      const remoteCodexActor = {
+        ...localCodex.actor,
+        display_name: "Codex",
+        handle: "@codex-remote",
+        id: "actor-codex-remote",
+      };
+      const remoteCodex = {
+        ...localCodex,
+        actor: remoteCodexActor,
+        agent_management_id: "mgmt-codex-remote",
+        created_by: {
+          display_name: "Maya Chen",
+          id: "actor-maya",
+          kind: "human" as const,
+          tenant_id: "tenant-northstar",
+        },
+        runtime: {
+          ...localCodex.runtime,
+          placement: {
+            computer_id: "computer-maya-mbp",
+            runtime_type: "codex" as const,
+            type: "local" as const,
+            workspace_grant_id: "grant-maya",
+          },
+        },
+        visibility_scope: "workspace" as const,
+      };
+      // Only the local Codex is currently a Room member; remote Codex lives on Maya's computer.
+      const owner = runtime.seed.identity.actors[0]!;
+      runtime.seed.membersByRoom.get(room.id)?.push({
+        actor: localCodex.actor,
+        added_by: owner,
+        joined_at: "2026-07-23T10:00:00Z",
+        role: "member",
+        room_id: room.id,
+        updated_at: "2026-07-23T10:00:00Z",
+      });
+      // Owned local-computers has ONLY Jenny's Mac; Maya's MacBook arrives via agent-availability!
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/local-computers",
+        () => ({
+          items: [runtime.seed.localComputers[0]!],
+        }),
+      );
+      runtime.server.on("GET", "/v0/tenants/{tenantId}/agents", () => ({
+        items: [localCodex, remoteCodex],
+        page: { has_more: false },
+      }));
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agent-availability",
+        () => ({
+          items: [
+            {
+              actor_id: localCodex.actor.id,
+              availability: {
+                active_task_count: 0,
+                label: "Online",
+                status: "online",
+              },
+              local_runtime_status: {
+                computer_id: "computer-jenny-mac",
+                computer_status: "online",
+                display_name: "Jenny-Mac-Mini",
+                runtime_type: "codex",
+                status: "ready",
+              },
+            },
+            {
+              actor_id: remoteCodex.actor.id,
+              availability: {
+                active_task_count: 0,
+                label: "Online",
+                status: "online",
+              },
+              local_runtime_status: {
+                computer_id: "computer-maya-mbp",
+                computer_status: "online",
+                display_name: "Maya-MacBook-Pro",
+                runtime_type: "codex",
+                status: "ready",
+              },
+            },
+          ],
+          page: { has_more: false },
+        }),
+      );
+
+      let postedBody: Record<string, unknown> | undefined;
+      runtime.server.on(
+        "POST",
+        "/v0/rooms/{roomId}/messages",
+        ({ body, params }) => {
+          postedBody = body as Record<string, unknown>;
+          return {
+            attachments: [],
+            author: owner,
+            created_at: "2026-07-23T10:05:00Z",
+            id: "msg-multi-codex",
+            message_kind: "conversation",
+            raw_message: (body as { raw_message: string }).raw_message,
+            room_id: params.roomId,
+            room_seq: 1,
+            segments: (body as { segments: unknown[] }).segments,
+            tenant_id: "tenant-northstar",
+          };
+        },
+      );
+
+      await renderRoomChat(
+        runtime,
+        testQueryClient(),
+        `/t/tenant-northstar/rooms/${room.id}/chat`,
+      );
+
+      const editor =
+        await screen.findByLabelText<HTMLTextAreaElement>("Message Room");
+      fireEvent.change(editor, { target: { selectionStart: 1, value: "@" } });
+
+      await waitFor(() => {
+        expect(screen.getAllByRole("option", { name: /Codex/ })).toHaveLength(
+          2,
+        );
+      });
+      const codexOptions = screen.getAllByRole("option", { name: /Codex/ });
+      expect(codexOptions[0]).toHaveAttribute("data-computer-local", "true");
+      expect(codexOptions[0]).toHaveTextContent("This computer");
+      expect(codexOptions[1]).toHaveAttribute(
+        "data-computer-id",
+        "computer-maya-mbp",
+      );
+      expect(codexOptions[1]).toHaveAttribute("data-joins-room", "true");
+
+      // Pick local Codex, then search & pick remote Codex by computer name.
+      fireEvent.click(codexOptions[0]!);
+      const afterLocal = `${editor.value}and @Maya`;
+      fireEvent.change(editor, {
+        target: {
+          selectionStart: afterLocal.length,
+          value: afterLocal,
+        },
+      });
+      const remoteMatch = screen.getByRole("option", { name: /Codex/ });
+      expect(remoteMatch).toHaveAttribute(
+        "data-computer-id",
+        "computer-maya-mbp",
+      );
+      fireEvent.click(remoteMatch);
+
+      fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+      await waitFor(() => expect(postedBody).toBeDefined());
+
+      expect(postedBody?.segments).toEqual([
+        expect.objectContaining({
+          target: "actor-codex",
+          target_type: "agent",
+          type: "reference",
+        }),
+        { content: " and ", type: "text" },
+        expect.objectContaining({
+          target: "actor-codex-remote",
+          target_type: "agent",
+          type: "reference",
+        }),
+      ]);
+      const segments = postedBody?.segments as Array<{ content: string }>;
+      expect(segments[0]?.content).not.toBe(segments[2]?.content);
+    } finally {
+      if (previousDesktop === undefined) {
+        delete (window as unknown as Record<string, unknown>).lingerDesktop;
+      } else {
+        (window as unknown as Record<string, unknown>).lingerDesktop =
+          previousDesktop;
+      }
+    }
   });
 });
