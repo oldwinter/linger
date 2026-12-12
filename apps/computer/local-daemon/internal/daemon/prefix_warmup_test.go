@@ -305,6 +305,75 @@ func TestPrefixWarmupRunnerSelectsVariantAndCleansTempDir(t *testing.T) {
 	}
 }
 
+func TestPrefixWarmupRunnerHonorsDefaultTierCompactAbove128K(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/conn/static-prefixes/v1" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"version":                    1,
+			"marker":                     lingercontext.StaticPrefixEndMarker,
+			"default_tier":               "compact",
+			"minimal_max_context_tokens": 64 * 1024,
+			"compact_max_context_tokens": 128 * 1024,
+			"prefixes": map[string]any{
+				"meta":      map[string]any{"full": "META-FULL", "compact": "META-COMPACT", "minimal": "META-MINIMAL"},
+				"alter_ego": map[string]any{"full": "ALTER-FULL", "compact": "ALTER-COMPACT", "minimal": "ALTER-MINIMAL"},
+			},
+		})
+	}))
+	defer server.Close()
+
+	var recorded []string
+	runner := &PrefixWarmupRunner{
+		ContentURL: func() string { return server.URL + "/conn" },
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return lingercontext.ProviderInstallation{ExecutablePath: "/usr/local/bin/pi"}, true
+		},
+		ManagedMCPExtension: "/opt/tools/pi-mcp.mjs",
+		HTTPClient:          server.Client(),
+		RunWarmup: func(_ context.Context, _ native.Profile, _, instructionsFile, _ string, _ native.StrataPinSpec, _ json.RawMessage) error {
+			raw, err := os.ReadFile(instructionsFile)
+			if err != nil {
+				return err
+			}
+			recorded = append(recorded, string(raw))
+			return nil
+		},
+	}
+
+	// With default_tier="compact", a 256K model warms compact prefixes (matching real runs).
+	done, err := runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "model-256k",
+		PiModel:       "localmodels/model-256k",
+		Engine:        "polystrata",
+		ContextTokens: 256 * 1024,
+	})
+	if err != nil || !done || len(recorded) != 2 {
+		t.Fatalf("256K compact warmup = (%t, %v, len=%d)", done, err, len(recorded))
+	}
+	if !strings.HasPrefix(recorded[0], "META-COMPACT") || !strings.HasPrefix(recorded[1], "ALTER-COMPACT") {
+		t.Fatalf("expected compact prefixes for 256K with default_tier=compact, got %q and %q", recorded[0], recorded[1])
+	}
+
+	// <=64K still selects minimal prefixes.
+	recorded = nil
+	done, err = runner.Warmup(t.Context(), localmodels.PrefixWarmupTarget{
+		ModelID:       "model-64k",
+		PiModel:       "localmodels/model-64k",
+		Engine:        "polystrata",
+		ContextTokens: 64 * 1024,
+	})
+	if err != nil || !done || len(recorded) != 2 {
+		t.Fatalf("64K minimal warmup = (%t, %v, len=%d)", done, err, len(recorded))
+	}
+	if !strings.HasPrefix(recorded[0], "META-MINIMAL") || !strings.HasPrefix(recorded[1], "ALTER-MINIMAL") {
+		t.Fatalf("expected minimal prefixes for 64K, got %q and %q", recorded[0], recorded[1])
+	}
+}
+
 func TestPrefixWarmupRunnerSelectsMinimalVariantWithCompactFallback(t *testing.T) {
 	includeMinimal := true
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

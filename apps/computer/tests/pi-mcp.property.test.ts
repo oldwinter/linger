@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { beforeAll, describe, expect, it } from "vitest";
 
 interface PiMcpModule {
+  DEFER_EXTERNAL_MCP_BY_DEFAULT: boolean;
   DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW: number;
   resolveDeferExternalMcp: (opts?: {
     contextWindow?: unknown;
@@ -35,66 +36,99 @@ beforeAll(async () => {
 });
 
 describe("pi-mcp property regressions", () => {
-  // Commit 499eec1fe: pi-dynamic-external-mcp-deferral-js
-  it("resolveDeferExternalMcp matches <= 64K threshold for positive finite windows and falls back otherwise (499eec1fe)", () => {
-    expect(piMcp.DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW).toBe(64 * 1024);
-
-    // Positive finite context windows ignore fallback and match Go's shouldDeferExternalMCP.
-    const positiveFiniteArb = fc.oneof(
-      fc.integer({ min: 1, max: 1_000_000 }),
-      fc.constantFrom(
-        1,
-        65_535,
-        65_536,
-        65_537,
-        131_072,
-        262_144,
-        Number.MIN_VALUE,
-        65_536.0,
-        65_536.0001,
-      ),
-      fc.double({ min: Number.MIN_VALUE, max: 1e7, noNaN: true }),
-    );
-    const fallbackArb = fc.oneof(
-      fc.boolean(),
-      fc.constantFrom(undefined, null, 0, 1, "", "1", "0"),
+  // Universal external MCP deferral across all context windows (local and cloud),
+  // with explicit env/fallback opt-out preserved.
+  it("resolveDeferExternalMcp defers across all positive finite windows by default and honors explicit opt-out", () => {
+    expect(piMcp.DEFER_EXTERNAL_MCP_BY_DEFAULT).toBe(true);
+    expect(piMcp.DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW).toBe(
+      Number.POSITIVE_INFINITY,
     );
 
-    fc.assert(
-      fc.property(positiveFiniteArb, fallbackArb, (contextWindow, fallback) => {
-        const expected =
-          contextWindow <= piMcp.DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW;
-        expect(piMcp.resolveDeferExternalMcp({ contextWindow, fallback })).toBe(
-          expected,
-        );
-      }),
-    );
+    const prevEnv = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+    try {
+      delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
 
-    // Non-positive, NaN, +/-Infinity, or undefined context windows defer to Boolean(fallback).
-    const invalidWindowArb = fc.oneof(
-      fc.integer({ min: -1_000_000, max: 0 }),
-      fc.double({ max: 0, noNaN: true }),
-      fc.constantFrom(
-        undefined,
-        Number.NaN,
-        Number.POSITIVE_INFINITY,
-        Number.NEGATIVE_INFINITY,
-        0,
-        -0,
-      ),
-    );
+      // Positive finite context windows (local and cloud) always defer by default.
+      const positiveFiniteArb = fc.oneof(
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.constantFrom(
+          1,
+          65_535,
+          65_536,
+          65_537,
+          131_072,
+          200_000,
+          262_144,
+          1_000_000,
+          Number.MIN_VALUE,
+        ),
+        fc.double({ min: Number.MIN_VALUE, max: 1e7, noNaN: true }),
+      );
+      const fallbackArb = fc.oneof(
+        fc.boolean(),
+        fc.constantFrom(undefined, null, 0, 1, "", "1", "0"),
+      );
 
-    fc.assert(
-      fc.property(invalidWindowArb, fallbackArb, (contextWindow, fallback) => {
-        expect(piMcp.resolveDeferExternalMcp({ contextWindow, fallback })).toBe(
-          Boolean(fallback),
-        );
-      }),
-    );
+      fc.assert(
+        fc.property(
+          positiveFiniteArb,
+          fallbackArb,
+          (contextWindow, fallback) => {
+            expect(
+              piMcp.resolveDeferExternalMcp({ contextWindow, fallback }),
+            ).toBe(true);
+          },
+        ),
+      );
+
+      // Non-positive, NaN, +/-Infinity, or undefined windows honor explicit fallback,
+      // or default to DEFER_EXTERNAL_MCP_BY_DEFAULT when fallback is omitted.
+      const invalidWindowArb = fc.oneof(
+        fc.integer({ min: -1_000_000, max: 0 }),
+        fc.double({ max: 0, noNaN: true }),
+        fc.constantFrom(
+          undefined,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          Number.NEGATIVE_INFINITY,
+          0,
+          -0,
+        ),
+      );
+
+      fc.assert(
+        fc.property(
+          invalidWindowArb,
+          fallbackArb,
+          (contextWindow, fallback) => {
+            const expected =
+              fallback === undefined
+                ? piMcp.DEFER_EXTERNAL_MCP_BY_DEFAULT
+                : Boolean(fallback);
+            expect(
+              piMcp.resolveDeferExternalMcp({ contextWindow, fallback }),
+            ).toBe(expected);
+          },
+        ),
+      );
+
+      // Explicit env rollback ("0" / "false") disables deferral when fallback is omitted.
+      process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "0";
+      expect(piMcp.resolveDeferExternalMcp({ contextWindow: 200_000 })).toBe(
+        false,
+      );
+      expect(piMcp.resolveDeferExternalMcp()).toBe(false);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+      } else {
+        process.env.LINGER_PI_DEFER_EXTERNAL_MCP = prevEnv;
+      }
+    }
   });
 
-  // Commit 499eec1fe: pi-dynamic-external-mcp-deferral-js
-  it("managedServerExposure honors explicit deferred, preserves computer directness, and recomputes dynamically from env/contextWindow (499eec1fe)", () => {
+  // Universal deferral with explicit exposure: "direct" and exposure: "deferred" overrides.
+  it("managedServerExposure honors explicit deferred/direct overrides, preserves computer directness, and defers external servers by default", () => {
     const serverNameArb = fc.oneof(
       fc.constant("computer"),
       fc.constantFrom(
@@ -113,8 +147,15 @@ describe("pi-mcp property regressions", () => {
     );
     const contextWindowArb = fc.oneof(
       fc.constant(undefined),
-      fc.integer({ min: -1024, max: 300_000 }),
-      fc.constantFrom(0, 65_536, 65_537, Number.NaN, Number.POSITIVE_INFINITY),
+      fc.integer({ min: -1024, max: 1_000_000 }),
+      fc.constantFrom(
+        0,
+        65_536,
+        65_537,
+        200_000,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+      ),
     );
     const deferExternalArb = fc.oneof(
       fc.constant(undefined),
@@ -130,7 +171,7 @@ describe("pi-mcp property regressions", () => {
           exposureArb,
           contextWindowArb,
           deferExternalArb,
-          fc.constantFrom(undefined, "0", "1", "true"),
+          fc.constantFrom(undefined, "0", "1", "true", "false"),
           (name, exposure, contextWindow, deferExternal, envVal) => {
             if (envVal === undefined) {
               delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
@@ -151,6 +192,8 @@ describe("pi-mcp property regressions", () => {
 
             if (exposure === "deferred") {
               expect(actual).toBe("deferred");
+            } else if (exposure === "direct") {
+              expect(actual).toBe("direct");
             } else if (name === "computer") {
               expect(actual).toBe("direct");
             } else {

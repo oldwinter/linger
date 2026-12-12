@@ -39,6 +39,7 @@ type staticPrefixVariants struct {
 type staticPrefixBundle struct {
 	Version                 int    `json:"version"`
 	Marker                  string `json:"marker"`
+	DefaultTier             string `json:"default_tier,omitempty"`
 	MinimalMaxContextTokens int    `json:"minimal_max_context_tokens,omitempty"`
 	CompactMaxContextTokens int    `json:"compact_max_context_tokens"`
 	Prefixes                struct {
@@ -112,13 +113,14 @@ func (r *PrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.Pref
 		target.ContextTokens <= uint64(bundle.MinimalMaxContextTokens) &&
 		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != "" &&
 		strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != ""
-	useCompact := target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens)
+	useCompact := strings.EqualFold(strings.TrimSpace(bundle.DefaultTier), "compact") ||
+		(target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens))
 	metaPrefix := bundle.Prefixes.Meta.Full
 	alterEgoPrefix := bundle.Prefixes.AlterEgo.Full
 	if useMinimal {
 		metaPrefix = bundle.Prefixes.Meta.Minimal
 		alterEgoPrefix = bundle.Prefixes.AlterEgo.Minimal
-	} else if useCompact {
+	} else if useCompact && strings.TrimSpace(bundle.Prefixes.Meta.Compact) != "" && strings.TrimSpace(bundle.Prefixes.AlterEgo.Compact) != "" {
 		metaPrefix = bundle.Prefixes.Meta.Compact
 		alterEgoPrefix = bundle.Prefixes.AlterEgo.Compact
 	}

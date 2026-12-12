@@ -50,9 +50,14 @@ func TestPropertyPiDynamicExternalMCPDeferral_499eec1fe(t *testing.T) {
 			rapid.IntRange(65537, 2000000),
 		).Draw(rt, "context_window")
 
-		wantDefer := ctxWindow >= 1 && ctxWindow <= 65536
-		if got := shouldDeferExternalMCP(ctxWindow); got != wantDefer {
-			rt.Fatalf("shouldDeferExternalMCP(%d) = %v, want %v", ctxWindow, got, wantDefer)
+		// Universal external MCP deferral is enabled across all windows by default,
+		// while DisableMicroPrefix rolls back to the legacy <= 16K cutoff.
+		if got := shouldDeferExternalMCP(ctxWindow); !got {
+			rt.Fatalf("shouldDeferExternalMCP(%d) = %v, want true", ctxWindow, got)
+		}
+		wantRollback := ctxWindow >= 1 && ctxWindow <= piLegacyMinimalSkillsMaxContextWindow
+		if got := shouldDeferExternalMCPForSpec(RunSpec{DisableMicroPrefix: true}, ctxWindow); got != wantRollback {
+			rt.Fatalf("shouldDeferExternalMCPForSpec(rollback, %d) = %v, want %v", ctxWindow, got, wantRollback)
 		}
 
 		// Target map check: true iff at least one key != "computer" exists.

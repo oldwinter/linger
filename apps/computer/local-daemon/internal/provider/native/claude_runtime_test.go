@@ -515,7 +515,7 @@ func TestClaudeArgv(t *testing.T) {
 	if encoded, _ := json.Marshal(managed); string(encoded) != wantManaged {
 		t.Fatalf("managed = %s", encoded)
 	}
-	wantSettings := `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}`
+	wantSettings := `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1","ENABLE_TOOL_SEARCH":"true"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}`
 	if encoded, _ := json.Marshal(settings); string(encoded) != wantSettings {
 		t.Fatalf("settings = %s", encoded)
 	}
@@ -559,9 +559,92 @@ func TestClaudeSettingsFollowContextWindow(t *testing.T) {
 	if _, env := settingsFor(1000000); env["CLAUDE_CODE_DISABLE_1M_CONTEXT"] != nil {
 		t.Fatalf("1M settings env = %v", env)
 	}
-	if claudeSettings(0) != `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}` {
+	if claudeSettings(0) != `{"attribution":{"commit":"","pr":""},"autoCompactWindow":200000,"autoMemoryEnabled":false,"cleanupPeriodDays":36500,"disableAgentView":true,"disableBundledSkills":true,"disableRemoteControl":true,"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1","ENABLE_TOOL_SEARCH":"true"},"syncClaudeAiPlugins":false,"syncClaudeAiSkills":false}` {
 		t.Fatalf("unknown window settings = %s", claudeSettings(0))
 	}
+}
+
+func TestClaudeInitializeFrameUsesCompactSkillsIndexByDefault(t *testing.T) {
+	dir := t.TempDir()
+	writeSkill := func(name, desc string) {
+		t.Helper()
+		skillDir := filepath.Join(dir, ".agents", "skills", name)
+		if err := os.MkdirAll(skillDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := "---\nname: " + name + "\ndescription: " + desc + "\n---\n# Body\n"
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill("alpha-skill", "Analyze alpha artifacts and verify every detail thoroughly across large repositories")
+	writeSkill("secret-unauth", "Unauthorized skill that must never be advertised")
+
+	policy := &ClaudeToolPolicy{
+		SkillNames: []string{"alpha-skill", "inherited-user-skill"},
+	}
+	decode := func(raw []byte) (skills []string, systemPrompt string) {
+		t.Helper()
+		var parsed struct {
+			Request struct {
+				Skills       []string `json:"skills"`
+				SystemPrompt string   `json:"systemPrompt"`
+			} `json:"request"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed.Request.Skills, parsed.Request.SystemPrompt
+	}
+
+	// Default (including 200K/1M cloud models): workspace skills move to compact
+	// single-line <skills> index, while non-workspace inherited skills remain in initialize.skills.
+	skills, prompt := decode(claudeInitializeFrame(RunSpec{
+		Dir:           dir,
+		ContextWindow: 200_000,
+		SystemPrompt:  "StaticPrompt",
+		ClaudePolicy:  policy,
+	}))
+	if !slices.Equal(skills, []string{"inherited-user-skill"}) {
+		t.Fatalf("initialize skills = %v, want [inherited-user-skill]", skills)
+	}
+	if !strings.Contains(prompt, "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\nalpha-skill: Analyze alpha artifacts and verify every detail\n</skills>") {
+		t.Fatalf("compact skill index missing or malformed:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "secret-unauth") {
+		t.Fatalf("unauthorized skill leaked into compact index:\n%s", prompt)
+	}
+	if strings.Index(prompt, "StaticPrompt") >= strings.Index(prompt, "<skills>") {
+		t.Fatalf("compact skill index must follow static prompt:\n%s", prompt)
+	}
+
+	// DisableMicroPrefix rollback restores legacy full initialize.skills without inline index.
+	legacySkills, legacyPrompt := decode(claudeInitializeFrame(RunSpec{
+		Dir:                dir,
+		ContextWindow:      200_000,
+		SystemPrompt:       "StaticPrompt",
+		ClaudePolicy:       policy,
+		DisableMicroPrefix: true,
+	}))
+	if !slices.Equal(legacySkills, []string{"alpha-skill", "inherited-user-skill"}) {
+		t.Fatalf("rollback initialize skills = %v, want all authorized skills", legacySkills)
+	}
+	if strings.Contains(legacyPrompt, "<skills>") {
+		t.Fatalf("rollback prompt unexpectedly included inline <skills>:\n%s", legacyPrompt)
+	}
+
+	// ReadOnlySweep never advertises skills in initialize.skills or inline <skills>.
+	sweepSkills, sweepPrompt := decode(claudeInitializeFrame(RunSpec{
+		Dir:          dir,
+		SystemPrompt: "StaticPrompt",
+		ClaudePolicy: &ClaudeToolPolicy{SkillNames: policy.SkillNames, ReadOnlySweep: true},
+	}))
+	if len(sweepSkills) != 0 || strings.Contains(sweepPrompt, "<skills>") {
+		t.Fatalf("read_only_sweep leaked skills: skills=%v prompt=%s", sweepSkills, sweepPrompt)
+	}
+}
+
+func TestClaudeSettingsShapedArgvFollowsContextWindow(t *testing.T) {
 	// The settings are part of the argv a parked process keeps, so another
 	// window starts a new process.
 	shaped, _ := claudeBuildArgv(claudeQuietLogger(), claudeSpec(RunSpec{Model: "local", ContextWindow: 64896}))

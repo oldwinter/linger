@@ -24,6 +24,7 @@ import type {
   MaintenanceTrigger,
 } from "../agent-features/contracts.js";
 import { renderAcceptedNotification } from "../prompt/accepted-notification.js";
+import { DEFAULT_CLOUD_INSTRUCTION_TIER } from "../prompt/instruction-tier.js";
 import {
   type ActivatedContextRuntime,
   type ContextRuntimeActivator,
@@ -349,15 +350,15 @@ export class ContextExecutor<TRuntimeSettings> {
     this.#features = composed;
     this.#survivingIdleTimers = survivingIdleTimers;
     // Each activation renders the instructions again with the facts it
-    // reads; until one does, they are the full version with the connected
-    // app commands.
+    // reads; until one does, they use the default cloud tier with the
+    // connected app commands.
     this.#runtimeAgent = Object.freeze(
       snapshotConfiguration(
         instructedAgent(composed, this.#ghost.agent, this.record, {
           connectedApps: true,
           connectedAppKeys: [],
           connectableAppKeys: [],
-          instructionTier: "full",
+          instructionTier: DEFAULT_CLOUD_INSTRUCTION_TIER,
         }),
       ),
     );

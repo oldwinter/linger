@@ -11,15 +11,19 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// piCompactSkillsByDefault enables the compact single-line <skills> index
+// (and universal external MCP deferral) across all context windows — both local
+// and cloud models — so 25+ skills do not dump full frontmatter into every cold
+// turn. Agents load .agents/skills/<name>/SKILL.md on demand when a task
+// matches. Must stay equal to DEFER_EXTERNAL_MCP_BY_DEFAULT in
+// apps/computer/tools/pi-mcp.mjs.
+const piCompactSkillsByDefault = true
+
 // piMinimalSkillsMaxContextWindow matches MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW
-// in apps/node-services/src/agent/prompt/instruction-tier.ts: models at or below
-// this window (including 32K-64K local models on 24 GB Apple Silicon) omit Pi's
-// full-description --skill expansion and append a compact inline skill index
-// strictly after StaticPrefixEndMarker so warmup and real runs share an
-// identical static KV prefix. Keep both constants equal.
-// Note: disabling micro_prefix on the Local Computer Daemon reverts only this
-// local Pi skill-index cutoff to 16K; Agent Service's server-side minimal
-// prompt tier remains a static cross-service baseline.
+// in apps/node-services/src/agent/prompt/instruction-tier.ts (the 64K minimal
+// prompt tier threshold). Keep both constants equal.
+// Note: disabling micro_prefix on the Local Computer Daemon reverts only the
+// local compact skill-index / MCP deferral cutoff to 16K.
 const piMinimalSkillsMaxContextWindow = 64 * 1024
 const piLegacyMinimalSkillsMaxContextWindow = 16 * 1024
 
@@ -30,16 +34,15 @@ const (
 )
 
 func usesMinimalSkillIndex(spec RunSpec) bool {
-	limit := piMinimalSkillsMaxContextWindow
 	if spec.DisableMicroPrefix {
-		limit = piLegacyMinimalSkillsMaxContextWindow
+		return spec.ContextWindow > 0 && spec.ContextWindow <= piLegacyMinimalSkillsMaxContextWindow
 	}
-	return spec.ContextWindow > 0 && spec.ContextWindow <= limit
+	return piCompactSkillsByDefault || (spec.ContextWindow > 0 && spec.ContextWindow <= piMinimalSkillsMaxContextWindow)
 }
 
 // piEffectiveSystemPrompt returns spec.SystemPrompt with the compact skill
-// index appended at the end (after StaticPrefixEndMarker) for 16K-class models.
-// Keeping it after the marker preserves KV prefix alignment with warmup.
+// index appended at the end (after StaticPrefixEndMarker) so warmup and real
+// runs share an identical static KV prefix.
 func piEffectiveSystemPrompt(spec RunSpec) string {
 	if !usesMinimalSkillIndex(spec) {
 		return spec.SystemPrompt
@@ -55,18 +58,43 @@ func piEffectiveSystemPrompt(spec RunSpec) string {
 }
 
 func piMinimalSkillIndex(dir string) string {
+	index, _ := compactSkillIndexForAllowed(dir, nil)
+	return index
+}
+
+// compactSkillIndexForAllowed builds the single-line <skills> index from
+// <dir>/.agents/skills. When allowed is non-nil, only skills present in
+// allowed are included, and the returned map records which skill names were
+// materialized into the index.
+func compactSkillIndexForAllowed(dir string, allowed []string) (string, map[string]bool) {
 	if strings.TrimSpace(dir) == "" {
-		return ""
+		return "", nil
+	}
+	var allowedSet map[string]bool
+	if allowed != nil {
+		allowedSet = make(map[string]bool, len(allowed))
+		for _, name := range allowed {
+			if name != "" {
+				allowedSet[name] = true
+			}
+		}
+		if len(allowedSet) == 0 {
+			return "", nil
+		}
 	}
 	skillsDir := filepath.Join(dir, ".agents", "skills")
 	entries, err := os.ReadDir(skillsDir)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	var lines []string
+	indexed := map[string]bool{}
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		if allowedSet != nil && !allowedSet[name] {
 			continue
 		}
 		skillFile := filepath.Join(skillsDir, name, "SKILL.md")
@@ -74,6 +102,7 @@ func piMinimalSkillIndex(dir string) string {
 		if statErr != nil || info.IsDir() {
 			continue
 		}
+		indexed[name] = true
 		hint := piSkillHintFromMarkdown(skillFile)
 		if hint != "" {
 			lines = append(lines, name+": "+hint)
@@ -82,10 +111,10 @@ func piMinimalSkillIndex(dir string) string {
 		}
 	}
 	if len(lines) == 0 {
-		return ""
+		return "", nil
 	}
 	slices.Sort(lines)
-	return "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\n" + strings.Join(lines, "\n") + "\n</skills>"
+	return "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\n" + strings.Join(lines, "\n") + "\n</skills>", indexed
 }
 
 func piSkillHintFromMarkdown(skillFile string) string {

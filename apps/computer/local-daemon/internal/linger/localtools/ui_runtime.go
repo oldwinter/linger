@@ -185,7 +185,7 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		return err
 	}
 	u.engine = engine
-	server, err := openToolServerWithPauseGate(ctx, identity, unifiedUIToolsForOS(u.targetOS()), u.call, unifiedToolTimeout, u.pauseGate)
+	server, err := openToolServerWithPauseGate(ctx, identity, unifiedUIToolsForOSWithCompact(u.targetOS(), u.features.MicroPrefix), u.call, unifiedToolTimeout, u.pauseGate)
 	if err != nil {
 		return errors.Join(err, u.close())
 	}
@@ -208,10 +208,18 @@ func unifiedUITools() []tool {
 }
 
 func unifiedUIToolsForOS(goos string) []tool {
+	return unifiedUIToolsForOSWithCompact(goos, true)
+}
+
+func unifiedUIToolsForOSWithCompact(goos string, compact bool) []tool {
+	description := uiExecCompactDescription(goos)
+	if !compact {
+		description = uiExecDescription(goos)
+	}
 	return []tool{
 		{
 			Name:        "ui_exec",
-			Description: uiExecDescription(goos),
+			Description: description,
 			InputSchema: schema(map[string]any{
 				"code": map[string]any{"type": "string", "minLength": 1, "maxLength": 65536, "description": "Async JavaScript body. Put repeated decisions in a for loop: inspect v.text, stop on completion or ambiguity, derive values from that view, then assign each awaited action back to v. " +
 					"Return what you read, e.g. return v (or extracted data). Do not yield between known stages. Single-step tasks need no loop."},

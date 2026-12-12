@@ -3,10 +3,33 @@ import { codexAgentInstructions } from "../../src/agent/codex-agent-instructions
 import { STATIC_PREFIX_END_MARKER } from "../../src/agent/prompt/index.js";
 
 describe("Codex product instruction contract", () => {
-  it("replaces native base behavior with the complete product instruction block", () => {
+  it("defaults to compact execution responsibility and places static rules ahead of per-Agent base instructions", () => {
     const result = codexAgentInstructions({
       baseInstructions: "You are the assigned engineer.",
       developerInstructions: "Wait for approval before creating a Task.",
+    });
+    expect(result.developerInstructions).toBeUndefined();
+    expect(result.baseInstructions).toContain(
+      "A progress report or a promise to continue is not completion.",
+    );
+    expect(result.baseInstructions).toContain(
+      "Wait for approval before creating a Task.",
+    );
+    expect(result.baseInstructions).toContain("You are the assigned engineer.");
+    expect(
+      result.baseInstructions.indexOf(
+        "Wait for approval before creating a Task.",
+      ),
+    ).toBeLessThan(
+      result.baseInstructions.indexOf("You are the assigned engineer."),
+    );
+  });
+
+  it("supports explicit full tier with complete execution responsibility", () => {
+    const result = codexAgentInstructions({
+      baseInstructions: "You are the assigned engineer.",
+      developerInstructions: "Wait for approval before creating a Task.",
+      instructionTier: "full",
     });
     expect(result.developerInstructions).toBeUndefined();
     expect(result.baseInstructions).toContain("You are the assigned engineer.");

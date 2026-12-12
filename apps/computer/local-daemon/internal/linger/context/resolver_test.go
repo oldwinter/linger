@@ -585,6 +585,81 @@ func TestExecutionResolverPlacesStaticGuidesInCodexBaseInstructionsAndStripsMark
 	}
 }
 
+func TestExecutionResolverOrdersCodexStaticPrefixFirstWhenMarkerInDeveloperInstructions(t *testing.T) {
+	resolver := ExecutionResolver{
+		Providers: map[string]ProviderInstallation{
+			"codex": {Type: "codex", ExecutablePath: "/local/bin/codex", ModelGateway: true, APILink: true},
+		},
+		WorkspaceGrants: map[string]WorkspaceGrant{
+			"grant-local": {GrantID: "grant-local", TenantID: "tenant-acme", Path: "/local/workspace"},
+		},
+		Views: testContextViews{root: "/local/workspace"},
+		Registrations: map[string]RegistrationBinding{
+			"registration-codex": {RegistrationID: "registration-codex", TenantID: "tenant-acme", OwnerActorID: "actor-alice", ProviderType: "codex", Status: registration.StatusOnline},
+		},
+		ToolGuide: "StaticToolGuide",
+	}
+	cmd := protocol.Command{
+		TenantID: "tenant-acme", RegistrationID: "registration-codex", AssignmentRevision: 1,
+		WorkspaceGrantID: "grant-local", RuntimeType: "codex", HostAccess: "trusted",
+		ContextViewRef: json.RawMessage(`{"receipt_ref":"receipt-1"}`),
+	}
+	reqA := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"codex","model":"gpt-5"},
+		"session_options":{"thread_name":"Agent A","base_instructions":"Agent A Prompt","developer_instructions":"StaticCore\n\n` + StaticPrefixEndMarker + `\n\nDynamicA"},
+		"session":{"threadId":""},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	reqB := json.RawMessage(`{
+		"kind":"run.start",
+		"runtime":{"type":"codex","model":"gpt-5"},
+		"session_options":{"thread_name":"Agent B","base_instructions":"Agent B Prompt","developer_instructions":"StaticCore\n\n` + StaticPrefixEndMarker + `\n\nDynamicB"},
+		"session":{"threadId":""},
+		"input":{"type":"text","text":"Hi"}
+	}`)
+	specA, err := resolver.Resolve(context.Background(), cmd, reqA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specB, err := resolver.Resolve(context.Background(), cmd, reqB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedStaticPrefix := strings.Join([]string{
+		"StaticCore",
+		trustedHostServiceInstructions,
+		boundServiceInstructions(nil),
+		"StaticToolGuide",
+	}, "\n\n")
+	for _, item := range []struct {
+		name    string
+		spec    provider.OperationSpec
+		agent   string
+		dynamic string
+	}{
+		{"A", specA, "Agent A Prompt", "DynamicA"},
+		{"B", specB, "Agent B Prompt", "DynamicB"},
+	} {
+		if item.spec.DeveloperInstructions != nil {
+			t.Fatalf("Codex %s DeveloperInstructions = %q, want nil for static-first BaseInstructions", item.name, *item.spec.DeveloperInstructions)
+		}
+		if item.spec.BaseInstructions == nil {
+			t.Fatalf("Codex %s BaseInstructions = nil", item.name)
+		}
+		if strings.Contains(*item.spec.BaseInstructions, StaticPrefixEndMarker) || strings.Contains(item.spec.SystemPrompt, StaticPrefixEndMarker) {
+			t.Fatalf("Codex %s leaked StaticPrefixEndMarker: %q", item.name, *item.spec.BaseInstructions)
+		}
+		want := expectedStaticPrefix + "\n\n" + item.agent + "\n\n" + item.dynamic
+		if *item.spec.BaseInstructions != want {
+			t.Fatalf("Codex %s BaseInstructions =\n%q\nwant:\n%q", item.name, *item.spec.BaseInstructions, want)
+		}
+	}
+	if !strings.HasPrefix(*specA.BaseInstructions, expectedStaticPrefix+"\n\n") || !strings.HasPrefix(*specB.BaseInstructions, expectedStaticPrefix+"\n\n") {
+		t.Fatalf("Codex agents do not share identical static prefix")
+	}
+}
+
 func TestShellToolGuideAndWindowsStaticPrefixPlacement(t *testing.T) {
 	if got := shellToolGuide("pi", "windows", true, true); got != piWindowsDualShellGuide {
 		t.Fatalf("shellToolGuide(pi, windows, true, true) = %q", got)

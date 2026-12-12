@@ -322,6 +322,64 @@ func TestCodexResidentReuseAndRebind(t *testing.T) {
 	}
 }
 
+func TestCodexThreadStartOrdersStaticPrefixBeforePerAgentInstructionsAndStripsMarker(t *testing.T) {
+	t.Run("marker_in_developer_instructions", func(t *testing.T) {
+		fakeA := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
+		fakeB := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
+		baseA, devA := "Agent A custom prompt", "SharedStaticPrefix\n\n"+codexStaticPrefixEndMarker+"\n\nDynamicTailA"
+		baseB, devB := "Agent B custom prompt", "SharedStaticPrefix\n\n"+codexStaticPrefixEndMarker+"\n\nDynamicTailB"
+
+		specA := fakeA.spec()
+		specA.BaseInstructions = &baseA
+		specA.DeveloperInstructions = &devA
+		if out, _ := codexDrain(t, fakeA.runtime(nil), "hi", specA); out.Status != statusCompleted {
+			t.Fatalf("agent A outcome = %+v", out)
+		}
+		specB := fakeB.spec()
+		specB.BaseInstructions = &baseB
+		specB.DeveloperInstructions = &devB
+		if out, _ := codexDrain(t, fakeB.runtime(nil), "hi", specB); out.Status != statusCompleted {
+			t.Fatalf("agent B outcome = %+v", out)
+		}
+
+		paramsA := fakeA.requests("thread/start")[0]["params"].(map[string]any)
+		paramsB := fakeB.requests("thread/start")[0]["params"].(map[string]any)
+		gotBaseA, _ := paramsA["baseInstructions"].(string)
+		gotBaseB, _ := paramsB["baseInstructions"].(string)
+		if paramsA["developerInstructions"] != nil || paramsB["developerInstructions"] != nil {
+			t.Fatalf("expected nil developerInstructions, got A=%v B=%v", paramsA["developerInstructions"], paramsB["developerInstructions"])
+		}
+		if strings.Contains(gotBaseA, codexStaticPrefixEndMarker) || strings.Contains(gotBaseB, codexStaticPrefixEndMarker) {
+			t.Fatalf("StaticPrefixEndMarker leaked to Codex: A=%q B=%q", gotBaseA, gotBaseB)
+		}
+		if gotBaseA != "SharedStaticPrefix\n\nAgent A custom prompt\n\nDynamicTailA" {
+			t.Fatalf("agent A baseInstructions = %q", gotBaseA)
+		}
+		if gotBaseB != "SharedStaticPrefix\n\nAgent B custom prompt\n\nDynamicTailB" {
+			t.Fatalf("agent B baseInstructions = %q", gotBaseB)
+		}
+	})
+
+	t.Run("coexisting_base_and_developer_without_marker", func(t *testing.T) {
+		fake := newCodexFake(t, []codexFakeTurn{{Status: "completed", Items: []map[string]any{codexAgentMessage("m", "ok", nil)}}}, nil)
+		base, dev := "PerAgentPrompt", "SharedStaticDeveloperRules"
+		spec := fake.spec()
+		spec.BaseInstructions = &base
+		spec.DeveloperInstructions = &dev
+		if out, _ := codexDrain(t, fake.runtime(nil), "hi", spec); out.Status != statusCompleted {
+			t.Fatalf("outcome = %+v", out)
+		}
+		params := fake.requests("thread/start")[0]["params"].(map[string]any)
+		gotBase, _ := params["baseInstructions"].(string)
+		if gotBase != "SharedStaticDeveloperRules\n\nPerAgentPrompt" {
+			t.Fatalf("baseInstructions = %q, want static developer rules first", gotBase)
+		}
+		if params["developerInstructions"] != nil {
+			t.Fatalf("developerInstructions = %v, want nil", params["developerInstructions"])
+		}
+	})
+}
+
 func codexReused(events []Event) string {
 	for _, event := range events {
 		if event.Kind == EventStatus && event.ProcessReused != nil {

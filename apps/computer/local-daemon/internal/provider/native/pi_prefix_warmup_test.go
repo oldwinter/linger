@@ -283,7 +283,8 @@ func TestWarmupPiOMLXPrefix(t *testing.T) {
 		wantDeferExternal string
 	}{
 		{name: "64k_defers_external_mcp", contextWindow: 64 * 1024, wantDeferExternal: "1"},
-		{name: "128k_keeps_direct_external_mcp", contextWindow: 128 * 1024, wantDeferExternal: ""},
+		{name: "128k_defers_external_mcp", contextWindow: 128 * 1024, wantDeferExternal: "1"},
+		{name: "200k_defers_external_mcp", contextWindow: 200 * 1024, wantDeferExternal: "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workDir := filepath.Join(temp, "work-"+tc.name)

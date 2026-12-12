@@ -1,4 +1,7 @@
-import type { InstructionTier } from "./prompt/instruction-tier.js";
+import {
+  DEFAULT_CLOUD_INSTRUCTION_TIER,
+  type InstructionTier,
+} from "./prompt/instruction-tier.js";
 import { STATIC_PREFIX_END_MARKER } from "./prompt/prefix-boundary.js";
 
 /** Product Agent identity and platform policy replace Codex's native base prompt. */
@@ -7,7 +10,7 @@ export const codexAgentInstructions = (options: {
   readonly developerInstructions?: string;
   readonly instructionTier?: InstructionTier;
 }): { baseInstructions: string; developerInstructions: undefined } => {
-  const tier = options.instructionTier ?? "full";
+  const tier = options.instructionTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER;
   const responsibility =
     tier === "full"
       ? CODEX_EXECUTION_RESPONSIBILITY
@@ -34,9 +37,9 @@ export const codexAgentInstructions = (options: {
   }
   return {
     baseInstructions: [
-      options.baseInstructions?.trim(),
       responsibility,
       developer,
+      options.baseInstructions?.trim(),
     ]
       .filter(Boolean)
       .join("\n\n"),

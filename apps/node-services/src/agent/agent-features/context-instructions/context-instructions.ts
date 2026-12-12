@@ -27,6 +27,7 @@ import {
   PERSONALITY_SPEC_MINIMAL,
 } from "../../prompt/personality-spec.js";
 import {
+  PERSONAL_CONTEXT_METHOD_COMPACT,
   PERSONAL_CONTEXT_METHOD_STATIC,
   renderConnectedAppContextSources,
 } from "../../prompt/personal-context-method.js";
@@ -137,7 +138,9 @@ export function assembleExecutionContextDeveloperInstructions(
       staticParts.push(PERSONAL_KNOWLEDGE_AND_CONTEXT_MINIMAL);
     } else {
       staticParts.push(
-        PERSONAL_CONTEXT_METHOD_STATIC,
+        compact
+          ? PERSONAL_CONTEXT_METHOD_COMPACT
+          : PERSONAL_CONTEXT_METHOD_STATIC,
         compact ? PERSONAL_KNOWLEDGE_POLICY_COMPACT : PERSONAL_KNOWLEDGE_POLICY,
       );
     }

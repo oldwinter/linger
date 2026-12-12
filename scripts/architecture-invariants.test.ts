@@ -340,4 +340,79 @@ describe("repository architecture and parity invariants", () => {
       ),
     ).toHaveLength(1);
   });
+
+  it("keeps prompt tier, prefix marker, and universal lazy MCP/skills constants aligned between TS and Go", () => {
+    const instructionTierTs = readFileSync(
+      path.join(
+        repository,
+        "apps/node-services/src/agent/prompt/instruction-tier.ts",
+      ),
+      "utf8",
+    );
+    const prefixBoundaryTs = readFileSync(
+      path.join(
+        repository,
+        "apps/node-services/src/agent/prompt/prefix-boundary.ts",
+      ),
+      "utf8",
+    );
+    const piMcpMjs = readFileSync(
+      path.join(repository, "apps/computer/tools/pi-mcp.mjs"),
+      "utf8",
+    );
+    const piSkillsGo = readFileSync(
+      path.join(
+        repository,
+        "apps/computer/local-daemon/internal/provider/native/pi_skills.go",
+      ),
+      "utf8",
+    );
+    const resolverGo = readFileSync(
+      path.join(
+        repository,
+        "apps/computer/local-daemon/internal/linger/context/resolver.go",
+      ),
+      "utf8",
+    );
+    const codexConfigGo = readFileSync(
+      path.join(
+        repository,
+        "apps/computer/local-daemon/internal/provider/native/codex_home_config.go",
+      ),
+      "utf8",
+    );
+
+    const tsMinWindow =
+      /export const MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = (\d+)\s*\*\s*1024/.exec(
+        instructionTierTs,
+      )?.[1];
+    const goMinWindow =
+      /const piMinimalSkillsMaxContextWindow = (\d+)\s*\*\s*1024/.exec(
+        piSkillsGo,
+      )?.[1];
+    expect(tsMinWindow).toBeTruthy();
+    expect(tsMinWindow).toBe(goMinWindow);
+
+    const tsDeferByDefault =
+      /export const DEFER_EXTERNAL_MCP_BY_DEFAULT = (true|false);/.exec(
+        piMcpMjs,
+      )?.[1];
+    const goCompactSkillsByDefault =
+      /const piCompactSkillsByDefault = (true|false)/.exec(piSkillsGo)?.[1];
+    expect(tsDeferByDefault).toBe("true");
+    expect(goCompactSkillsByDefault).toBe(tsDeferByDefault);
+
+    const tsMarker = /export const STATIC_PREFIX_END_MARKER = "([^"]+)";/.exec(
+      prefixBoundaryTs,
+    )?.[1];
+    const resolverMarker = /const StaticPrefixEndMarker = "([^"]+)"/.exec(
+      resolverGo,
+    )?.[1];
+    const codexMarker = /const codexStaticPrefixEndMarker = "([^"]+)"/.exec(
+      codexConfigGo,
+    )?.[1];
+    expect(tsMarker).toBeTruthy();
+    expect(resolverMarker).toBe(tsMarker);
+    expect(codexMarker).toBe(tsMarker);
+  });
 });

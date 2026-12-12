@@ -39,22 +39,31 @@ delete process.env.LINGER_PI_STRATA_PIN;
 // extension load; cleared immediately so child processes never observe it.
 const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
 delete process.env.LINGER_PI_OMLX_WARMUP;
-// Constrained local-window threshold (<= 64K) that defers non-core external MCP
-// servers behind tool_search to keep token-0 tool declarations lean. Keep
-// LINGER_PI_DEFER_EXTERNAL_MCP readable instead of deleting it at startup so
-// resident Pi processes dynamically recompute deferral across model switches
-// (P1-9), preferring the active model's live contextWindow when available.
-export const DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW = 64 * 1024;
+// Universal external MCP deferral: all context windows (local and cloud)
+// defer non-core external MCP servers behind tool_search by default to keep
+// token-0 tool declarations lean. Keep LINGER_PI_DEFER_EXTERNAL_MCP readable
+// instead of deleting it at startup so resident Pi processes can honor
+// explicit opt-out ("0"/"false") or dynamic recomputation across model switches.
+export const DEFER_EXTERNAL_MCP_BY_DEFAULT = true;
+export const DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW = Number.POSITIVE_INFINITY;
 
-export function resolveDeferExternalMcp({
-  contextWindow,
-  fallback = process.env.LINGER_PI_DEFER_EXTERNAL_MCP === "1",
-} = {}) {
+export function resolveDeferExternalMcp({ contextWindow, fallback } = {}) {
+  const envRaw = process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
+  const envDisabled = envRaw === "0" || envRaw === "false";
+  if (fallback === undefined && envDisabled) {
+    return false;
+  }
   const numeric = Number(contextWindow);
   if (Number.isFinite(numeric) && numeric > 0) {
     return numeric <= DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW;
   }
-  return Boolean(fallback);
+  if (fallback !== undefined) {
+    return Boolean(fallback);
+  }
+  if (envRaw === "1" || envRaw === "true") {
+    return true;
+  }
+  return DEFER_EXTERNAL_MCP_BY_DEFAULT;
 }
 // Rollout toggles forwarded from the Daemon; consumed once at extension load
 // so child shells never inherit internal control variables.
@@ -250,21 +259,24 @@ export function registerWindowsBashTool(
 // discover ambient configuration or create another Agent execution loop.
 // Managed loopback MCP servers (including `computer`) default to direct
 // exposure so tool declarations stay identical across prefix warm-up and every
-// turn of a Run, while honoring explicit `exposure: "deferred"` entries.
-// On constrained local model windows (<= 64K), non-core external MCP servers
-// defer behind `tool_search` so token-0 schemas remain lean while staying
-// discoverable on demand.
+// turn of a Run, while honoring explicit `exposure: "deferred"` and
+// `exposure: "direct"` entries. Non-core external MCP servers defer behind
+// `tool_search` across all context windows by default so token-0 schemas
+// remain lean while staying discoverable on demand.
 export function managedServerExposure(
   name,
   { deferExternal, contextWindow, exposure } = {},
 ) {
+  if (exposure === "deferred") {
+    return "deferred";
+  }
+  if (exposure === "direct") {
+    return "direct";
+  }
   const effectiveDefer =
     deferExternal === undefined
       ? resolveDeferExternalMcp({ contextWindow })
       : Boolean(deferExternal);
-  if (exposure === "deferred") {
-    return "deferred";
-  }
   if (effectiveDefer && name !== "computer") {
     return "deferred";
   }

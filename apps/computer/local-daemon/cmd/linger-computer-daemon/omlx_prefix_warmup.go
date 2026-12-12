@@ -41,6 +41,7 @@ type omlxStaticPrefixVariants struct {
 type omlxStaticPrefixBundle struct {
 	Version                 int    `json:"version"`
 	Marker                  string `json:"marker"`
+	DefaultTier             string `json:"default_tier,omitempty"`
 	MinimalMaxContextTokens int    `json:"minimal_max_context_tokens,omitempty"`
 	CompactMaxContextTokens int    `json:"compact_max_context_tokens"`
 	Prefixes                struct {
@@ -97,7 +98,8 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 	useMinimal := bundle.MinimalMaxContextTokens > 0 && target.ContextTokens > 0 &&
 		target.ContextTokens <= uint64(bundle.MinimalMaxContextTokens) &&
 		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != ""
-	useCompact := target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens)
+	useCompact := strings.EqualFold(strings.TrimSpace(bundle.DefaultTier), "compact") ||
+		(target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens))
 	metaPrefix := bundle.Prefixes.Meta.Full
 	alterEgoPrefix := bundle.Prefixes.AlterEgo.Full
 	if useMinimal {
@@ -105,9 +107,11 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		if strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != "" {
 			alterEgoPrefix = bundle.Prefixes.AlterEgo.Minimal
 		}
-	} else if useCompact {
+	} else if useCompact && strings.TrimSpace(bundle.Prefixes.Meta.Compact) != "" {
 		metaPrefix = bundle.Prefixes.Meta.Compact
-		alterEgoPrefix = bundle.Prefixes.AlterEgo.Compact
+		if strings.TrimSpace(bundle.Prefixes.AlterEgo.Compact) != "" {
+			alterEgoPrefix = bundle.Prefixes.AlterEgo.Compact
+		}
 	}
 
 	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, false)
