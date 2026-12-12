@@ -56,6 +56,46 @@ describe("RunWakeDispatcher", () => {
     dispatcher.close();
   });
 
+  it("refreshes a repeated hint without hiding expired keys behind it", () => {
+    let now = 0;
+    const dispatcher = new RunWakeDispatcher({
+      claimContext: async () => false,
+      listWaitingContexts: async () => [],
+      now: () => now,
+    });
+    const other = { ...ref, roomId: "room-2" };
+    dispatcher.wake(key, "queued");
+    dispatcher.wake(encodeExecutionContextRef(other), "steered");
+    now = 20_000;
+    dispatcher.wake(key, "steered");
+    dispatcher.wake(key, "queued");
+    now = 40_000;
+    const expired = target();
+    dispatcher.registerTarget({ ...expired.value, ref: other });
+    expect(expired.kinds).toEqual([]);
+    const fresh = target();
+    dispatcher.registerTarget(fresh.value);
+    expect(fresh.kinds).toEqual(["queued", "steered"]);
+    dispatcher.close();
+  });
+
+  it("evicts the least recently refreshed key at capacity", () => {
+    const dispatcher = new RunWakeDispatcher({
+      claimContext: async () => false,
+      listWaitingContexts: async () => [],
+      now: () => 0,
+    });
+    dispatcher.wake(key, "queued");
+    for (let index = 0; index < 1023; index += 1)
+      dispatcher.wake(`other-${index}`, "queued");
+    dispatcher.wake(key, "queued");
+    dispatcher.wake("new", "queued");
+    const fresh = target();
+    dispatcher.registerTarget(fresh.value);
+    expect(fresh.kinds).toEqual(["queued"]);
+    dispatcher.close();
+  });
+
   it("drops early wakes after their time to live", () => {
     let now = 0;
     const dispatcher = new RunWakeDispatcher({

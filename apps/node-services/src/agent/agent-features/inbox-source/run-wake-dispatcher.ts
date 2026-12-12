@@ -184,16 +184,14 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
     const now = this.#now();
     this.#purgeEarlyWakes(now);
     const existing = this.#earlyWakes.get(contextKey);
-    if (existing) {
-      existing.kinds.add(kind);
-      return;
-    }
+    // Refresh the key's position as well as its TTL, retaining first-seen kind order.
+    if (existing) this.#earlyWakes.delete(contextKey);
     if (this.#earlyWakes.size >= EARLY_WAKE_MAX_KEYS) {
       const oldest = this.#earlyWakes.keys().next().value;
       if (oldest !== undefined) this.#earlyWakes.delete(oldest);
     }
     this.#earlyWakes.set(contextKey, {
-      kinds: new Set([kind]),
+      kinds: (existing?.kinds ?? new Set<RunWakeKind>()).add(kind),
       receivedAt: now,
     });
   }
@@ -206,7 +204,7 @@ export class RunWakeDispatcher implements RunWakeTargetRegistrar {
   }
 
   #purgeEarlyWakes(now: number): void {
-    // Map insertion order is first-hint order.
+    // Map insertion order is latest-hint order.
     for (const [key, wake] of this.#earlyWakes) {
       if (now - wake.receivedAt < EARLY_WAKE_TTL_MS) break;
       this.#earlyWakes.delete(key);
