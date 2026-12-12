@@ -161,7 +161,7 @@ export function HubSearchDrawer({
       size="xl"
       title={t(m.hubSearchTitle)}
     >
-      <div className="space-y-4" data-hub-search-drawer="">
+      <div className="space-y-4 px-5 py-4" data-hub-search-drawer="">
         {/* Search & Filter Toolbar */}
         <form className="space-y-2.5" onSubmit={handleSubmit}>
           <div className="flex flex-wrap items-center gap-2">
@@ -173,7 +173,7 @@ export function HubSearchDrawer({
               />
               <input
                 aria-label={t(m.hubSearchPlaceholder)}
-                className="h-8 w-full rounded-lg border border-border bg-card pr-3 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="h-8 w-full rounded-lg border border-border bg-card pr-3 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 maxLength={200}
                 onChange={(e) => setDraftQuery(e.target.value)}
                 placeholder={t(m.hubSearchPlaceholder)}
