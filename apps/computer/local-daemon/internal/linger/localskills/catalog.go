@@ -94,6 +94,7 @@ type outcomeError struct {
 type Options struct {
 	HomeDirectory string
 	CodexHome     string
+	PiAgentDir    string
 	CurrentUID    int
 	Now           func() time.Time
 }
@@ -111,6 +112,7 @@ type nativeSkill struct {
 type Catalog struct {
 	home       string
 	codexHome  string
+	piAgentDir string
 	currentUID int
 	now        func() time.Time
 }
@@ -126,7 +128,7 @@ func Open(options Options) (*Catalog, error) {
 	if options.CurrentUID < 0 {
 		options.CurrentUID = os.Getuid()
 	}
-	catalog := &Catalog{home: options.HomeDirectory, codexHome: options.CodexHome, currentUID: options.CurrentUID, now: options.Now}
+	catalog := &Catalog{home: options.HomeDirectory, codexHome: options.CodexHome, piAgentDir: options.PiAgentDir, currentUID: options.CurrentUID, now: options.Now}
 	if catalog.now == nil {
 		catalog.now = func() time.Time { return time.Now().UTC() }
 	}
@@ -180,11 +182,21 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 				}
 			}
 		}
+	default:
+		if native, err := workspace.DiscoverHarnessSkills(command.RuntimeType, c.home, c.piAgentDir); err == nil {
+			for _, skill := range native {
+				nativeByPath[filepath.Dir(skill.Path)] = nativeSkill{
+					Name: skill.Name, Description: skill.Description,
+					Path: skill.Path, Source: skill.Source, Enabled: skill.Enabled,
+				}
+			}
+		}
 	}
-	roots := skillRoots(c.home, command.RuntimeType)
+	roots := skillRoots(c.home, command.RuntimeType, c.piAgentDir)
 	if command.RuntimeType == "codex" && c.codexHome != "" {
 		roots = []string{filepath.Join(c.home, ".agents", "skills"), filepath.Join(c.codexHome, "skills")}
 	}
+	seenDirs := map[string]bool{}
 	for _, root := range roots {
 		directories, err := immediateDirectories(root)
 		if err != nil {
@@ -194,11 +206,17 @@ func (c *Catalog) scan(ctx context.Context, command Command) (scannedOutcome, er
 			if len(items) >= maxCandidates {
 				break
 			}
+			nativePath, evalErr := filepath.EvalSymlinks(source)
+			if evalErr == nil && nativePath != "" {
+				if seenDirs[nativePath] {
+					continue
+				}
+				seenDirs[nativePath] = true
+			}
 			item := inspectCandidate(root, source, c.currentUID)
 			if item == nil {
 				continue
 			}
-			nativePath, _ := filepath.EvalSymlinks(source)
 			if native, ok := nativeByPath[nativePath]; ok {
 				item.Name = native.Name
 				item.Description = native.Description
@@ -282,10 +300,19 @@ func validateCommand(command Command, now time.Time) error {
 		command.OwnerActorID == "" || command.ConnectionEpoch < 1 || command.ScanID == "" || !command.ExpiresAt.After(now) {
 		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill command identity is invalid"}
 	}
-	if command.RuntimeType != "codex" && command.RuntimeType != "claude" {
+	if !isSupportedLocalSkillRuntime(command.RuntimeType) {
 		return &catalogError{Code: "LOCAL_SKILL_COMMAND_INVALID", Message: "Local Skill Runtime type is invalid"}
 	}
 	return nil
+}
+
+func isSupportedLocalSkillRuntime(runtimeType string) bool {
+	switch runtimeType {
+	case "codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes":
+		return true
+	default:
+		return false
+	}
 }
 
 func identity(command Command) commandIdentity {

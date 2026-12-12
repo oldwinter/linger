@@ -1025,6 +1025,7 @@ function createSettingsRoute(): RouteObject {
       { lazy: lazySettingsRoute("general"), path: "general" },
       { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
       { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
+      { lazy: lazySettingsRoute("skills"), path: "skills" },
       { lazy: lazySettingsRoute("shortcuts"), path: "shortcuts" },
       { lazy: lazySettingsRoute("rule-changes"), path: "rule-changes/:ruleId" },
       {

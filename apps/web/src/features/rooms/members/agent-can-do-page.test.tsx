@@ -70,13 +70,9 @@ describe("What an agent can do", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Turn off Review Changes" }),
-    );
-    expect(
-      await screen.findByRole("button", { name: "Turn on Review Changes" }),
-    ).toBeVisible();
-    expect(screen.getByText("Off")).toBeVisible();
+    fireEvent.click(await screen.findByRole("button", { name: "Disable" }));
+    expect(await screen.findByRole("button", { name: "Enable" })).toBeVisible();
+    expect(screen.getByText("Disabled")).toBeVisible();
     expect(puts[0]).toMatchObject({
       enabled: false,
       expected_binding_version: 1,
@@ -135,13 +131,13 @@ describe("What an agent can do", () => {
     );
 
     expect(
-      await screen.findByRole("heading", { name: "Included by default" }),
+      await screen.findByRole("heading", { name: /Included by default/ }),
     ).toBeVisible();
-    expect(screen.getByText("TeamHub Basics")).toBeVisible();
+    expect(screen.getByText("/TeamHub Basics")).toBeVisible();
     expect(screen.getByText("Always on")).toBeVisible();
     expect(
       screen.getByText(
-        "No custom skills bound to this agent yet. Once a custom skill is bound, you can turn it on or off here.",
+        "No custom Skills bound yet. Upload a SKILL.md or add one from the Library.",
       ),
     ).toBeVisible();
   });

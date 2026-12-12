@@ -10,6 +10,7 @@ import {
   Mic01Icon,
   Shield01Icon,
   SmartPhone01Icon,
+  SparklesIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
@@ -209,6 +210,11 @@ export function SettingsLayout() {
               icon={<Icon icon={Idea01Icon} size={14} />}
               label={t(settingsMessages.myRules)}
               to="my-rules"
+            />
+            <SettingsLink
+              icon={<Icon icon={SparklesIcon} size={14} />}
+              label={t(settingsMessages.skills)}
+              to="skills"
             />
             <SettingsLink
               icon={<Icon icon={KeyboardIcon} size={14} />}

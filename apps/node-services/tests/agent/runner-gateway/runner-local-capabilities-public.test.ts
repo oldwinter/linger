@@ -7,6 +7,7 @@ import {
   authenticatedPrincipal,
   RecordingPeer,
 } from "./runner-gateway-fixtures.js";
+import { runtimeDiagnostics } from "./runtime-diagnostics-fixture.js";
 
 describe("RunnerGateway", () => {
   it("scans owner-scoped local Skills through the negotiated capability", async () => {
@@ -166,5 +167,126 @@ describe("RunnerGateway", () => {
 
     victimConn.disconnect();
     attackerConn.disconnect();
+  });
+
+  it("gates extended harness skill scans behind daemon version 0.79.0 while keeping codex compatible", async () => {
+    const gateway = createTestRunnerGateway({ heartbeatIntervalMs: 1_000 });
+    const oldPeer = new RecordingPeer();
+    const oldConn = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      {
+        ...hello(),
+        daemon_version: "0.78.0",
+        runtimes: ["codex", "claude", "pi", "antigravity"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "claude", "pi", "antigravity"],
+        }),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+      },
+      oldPeer,
+    );
+    const expiresAt = "2099-08-17T09:10:00.000Z";
+
+    await expect(
+      gateway.scanLocalSkills({
+        tenantId: "tenant-acme",
+        ownerActorId: "actor-alice",
+        computerId: "runner-local",
+        commandId: "skill-scan-agy-old",
+        scanId: "scan-agy-old",
+        runtimeType: "antigravity",
+        expiresAt,
+      }),
+    ).rejects.toThrow(/Upgrade Local Computer/i);
+
+    const codexOld = gateway.scanLocalSkills({
+      tenantId: "tenant-acme",
+      ownerActorId: "actor-alice",
+      computerId: "runner-local",
+      commandId: "skill-scan-codex-old",
+      scanId: "scan-codex-old",
+      runtimeType: "codex",
+      expiresAt,
+    });
+    const codexCmd = oldPeer.sent.at(-1);
+    if (codexCmd?.type !== "execute" || codexCmd?.kind !== "skills_scan") {
+      throw new Error("Expected codex capability.skills.scan on 0.78.0");
+    }
+    await oldConn.receive({
+      ...codexCmd,
+      type: "executed",
+      kind: "skills_scan",
+      outcome: "succeeded",
+      items: [],
+    });
+    await expect(codexOld).resolves.toMatchObject({
+      scanId: "scan-codex-old",
+      runtimeType: "codex",
+      items: [],
+    });
+    oldConn.disconnect();
+
+    const newPeer = new RecordingPeer();
+    const newConn = await gateway.acceptConnection(
+      authenticatedPrincipal(),
+      {
+        ...hello(),
+        daemon_version: "0.79.0",
+        runtimes: ["codex", "claude", "pi", "antigravity"],
+        runtime_diagnostics: runtimeDiagnostics({
+          ready: ["codex", "claude", "pi", "antigravity"],
+        }),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+      },
+      newPeer,
+    );
+    const agyNew = gateway.scanLocalSkills({
+      tenantId: "tenant-acme",
+      ownerActorId: "actor-alice",
+      computerId: "runner-local",
+      commandId: "skill-scan-agy-new",
+      scanId: "scan-agy-new",
+      runtimeType: "antigravity",
+      expiresAt,
+    });
+    const agyCmd = newPeer.sent.at(-1);
+    if (agyCmd?.type !== "execute" || agyCmd?.kind !== "skills_scan") {
+      throw new Error("Expected antigravity capability.skills.scan on 0.79.0");
+    }
+    expect(agyCmd.runtime_type).toBe("antigravity");
+    await newConn.receive({
+      ...agyCmd,
+      type: "executed",
+      kind: "skills_scan",
+      outcome: "succeeded",
+      items: [
+        {
+          candidate_ref: "candidate-agy",
+          native_source: "antigravity:~/.gemini/config/skills/verify",
+          native_enabled: true,
+          name: "verify",
+          description: "End-to-end verification skill",
+          package_sha256: "b".repeat(64),
+          file_count: 1,
+          size_bytes: 256,
+          normalizations: [],
+          risk_flags: [],
+          importability: "ready",
+        },
+      ],
+    });
+    await expect(agyNew).resolves.toMatchObject({
+      scanId: "scan-agy-new",
+      runtimeType: "antigravity",
+      items: [
+        {
+          candidateRef: "candidate-agy",
+          nativeSource: "antigravity:~/.gemini/config/skills/verify",
+          nativeEnabled: true,
+          name: "verify",
+        },
+      ],
+    });
+    newConn.disconnect();
   });
 });

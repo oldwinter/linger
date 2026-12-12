@@ -30,6 +30,7 @@ import {
   FIRST_BYOK_CONCURRENCY_COMPUTER_VERSION,
   FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
   FIRST_DOWNLOAD_SOURCE_COMPUTER_VERSION,
+  FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_MODEL_SOURCE_COMPUTER_VERSION,
   FIRST_RUNTIME_SETUP_COMPUTER_VERSION,
@@ -962,6 +963,18 @@ export class RunnerLocalCapabilities {
     if (!connection.hello.runtimes.includes(command.runtimeType)) {
       throw new LocalComputerCapabilityError(
         `Local Computer does not support Runtime "${command.runtimeType}"`,
+      );
+    }
+    if (
+      command.runtimeType !== "codex" &&
+      command.runtimeType !== "claude" &&
+      !isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION,
+      )
+    ) {
+      throw new LocalComputerCapabilityError(
+        `Upgrade Local Computer to scan "${command.runtimeType}" Skills`,
       );
     }
     const envelope = parseAgentToDaemonEnvelope({

@@ -3521,6 +3521,27 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/skill-manifests/{skillId}/versions/{manifestVersion}/content": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    /** Read the verified SKILL.md text and file index of one Skill Manifest version. */
+    get: operations["getSkillManifestContent"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/work-items": {
     parameters: {
       query?: never;
@@ -8631,7 +8652,15 @@ export interface components {
     };
     LocalSkillScanRequest: {
       /** @enum {string} */
-      runtime_type: "codex" | "claude";
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
     };
     LocalSkillCandidate: {
       native_source?: string;
@@ -8655,7 +8684,15 @@ export interface components {
       scan_id: components["schemas"]["Id"];
       computer_id: components["schemas"]["Id"];
       /** @enum {string} */
-      runtime_type: "codex" | "claude";
+      runtime_type:
+        | "codex"
+        | "claude"
+        | "pi"
+        | "antigravity"
+        | "gemini"
+        | "cursor"
+        | "opencode"
+        | "hermes";
       expires_at: components["schemas"]["Timestamp"];
       items: components["schemas"]["LocalSkillCandidate"][];
     };
@@ -13907,6 +13944,35 @@ export interface components {
     SkillManifestPage: {
       items: components["schemas"]["SkillManifest"][];
       page: components["schemas"]["PageMeta"];
+    };
+    SkillManifestFileEntry: {
+      path: string;
+      media_type: string;
+      /** Format: int64 */
+      size_bytes: number;
+      sha256: string;
+    };
+    SkillManifestContent: {
+      tenant_id: components["schemas"]["Id"];
+      skill_id: components["schemas"]["SkillIdentifier"];
+      manifest_version: components["schemas"]["ManifestVersion"];
+      name: string;
+      description: string;
+      package_name: string;
+      package_sha256: string;
+      /** @enum {string} */
+      access_scope: "platform" | "tenant" | "owner";
+      availability: components["schemas"]["SkillManifestAvailability"];
+      is_default: boolean;
+      file_count: number;
+      /** Format: int64 */
+      size_bytes: number;
+      config_schema: {
+        [key: string]: unknown;
+      };
+      /** @description Verified UTF-8 content of the package's root SKILL.md file. */
+      skill_md: string;
+      files: components["schemas"]["SkillManifestFileEntry"][];
     };
     WorkItemCreateRequest: {
       /** @description Direct creation accepts issue only; Tasks use the managed Task creation flow. */
@@ -23913,6 +23979,32 @@ export interface operations {
         };
       };
       401: components["responses"]["Unauthenticated"];
+    };
+  };
+  getSkillManifestContent: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        skillId: components["schemas"]["SkillIdentifier"];
+        manifestVersion: components["schemas"]["ManifestVersion"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Verified SKILL.md content and immutable package file metadata. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SkillManifestContent"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   listWorkItems: {

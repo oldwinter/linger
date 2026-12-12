@@ -70,6 +70,16 @@ func TestUploadAgentSkillPackageCreatesUpgradesAndRejectsDefaults(t *testing.T) 
 	if len(bindings.Items) != 1 || bindings.Items[0].Skill.ManifestVersion != "1.0.1" {
 		t.Fatalf("listed bindings: %+v", bindings)
 	}
+	contentPath := "/v0/tenants/" + acmeTenant + "/skill-manifests/" + created.Skill.SkillId + "/versions/1.0.1/content"
+	status, _, body = env.request(alice, http.MethodGet, contentPath, nil, "")
+	if status != 200 {
+		t.Fatalf("manifest content: %d %s", status, body)
+	}
+	var manifestContent httpapi.SkillManifestContent
+	decode(t, body, &manifestContent)
+	if manifestContent.Name != "sidebar-notes" || manifestContent.IsDefault || !bytes.Contains([]byte(manifestContent.SkillMd), []byte("Updated sidebar Skill.")) || len(manifestContent.Files) < 2 {
+		t.Fatalf("unexpected manifest content: %+v", manifestContent)
+	}
 }
 
 func (e *testEnv) uploadAgentSkillPackage(client *http.Client, path string, archive []byte, filename, key string) (int, http.Header, []byte) {

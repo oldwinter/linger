@@ -7,11 +7,18 @@ components:
       properties:
         runtime_type:
           type: string
-          enum: [codex, claude]
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
           x-enum-varnames:
             [
               LocalSkillScanRequestRuntimeCodex,
               LocalSkillScanRequestRuntimeClaude,
+              LocalSkillScanRequestRuntimePi,
+              LocalSkillScanRequestRuntimeAntigravity,
+              LocalSkillScanRequestRuntimeGemini,
+              LocalSkillScanRequestRuntimeCursor,
+              LocalSkillScanRequestRuntimeOpencode,
+              LocalSkillScanRequestRuntimeHermes,
             ]
     LocalSkillCandidate:
       type: object
@@ -97,9 +104,19 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         runtime_type:
           type: string
-          enum: [codex, claude]
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
           x-enum-varnames:
-            [LocalSkillScanRuntimeCodex, LocalSkillScanRuntimeClaude]
+            [
+              LocalSkillScanRuntimeCodex,
+              LocalSkillScanRuntimeClaude,
+              LocalSkillScanRuntimePi,
+              LocalSkillScanRuntimeAntigravity,
+              LocalSkillScanRuntimeGemini,
+              LocalSkillScanRuntimeCursor,
+              LocalSkillScanRuntimeOpencode,
+              LocalSkillScanRuntimeHermes,
+            ]
         expires_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         items:
@@ -118,11 +135,18 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         runtime_type:
           type: string
-          enum: [codex, claude]
+          enum:
+            [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
           x-enum-varnames:
             [
               LocalSkillScanCommandRuntimeCodex,
               LocalSkillScanCommandRuntimeClaude,
+              LocalSkillScanCommandRuntimePi,
+              LocalSkillScanCommandRuntimeAntigravity,
+              LocalSkillScanCommandRuntimeGemini,
+              LocalSkillScanCommandRuntimeCursor,
+              LocalSkillScanCommandRuntimeOpencode,
+              LocalSkillScanCommandRuntimeHermes,
             ]
         expires_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"

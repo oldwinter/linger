@@ -343,6 +343,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/rooms", nil, session, a.createRoom),
 		route(http.MethodGet, "/v0/tenants/:tenantId/side-chats", httpapi.ListTenantSideChatsParams{}, session, a.listTenantSideChats),
 		route(http.MethodGet, "/v0/tenants/:tenantId/skill-manifests", httpapi.ListSkillManifestsParams{}, session, a.listSkillManifests),
+		route(http.MethodGet, "/v0/tenants/:tenantId/skill-manifests/:skillId/versions/:manifestVersion/content", nil, session, a.getSkillManifestContent),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-media-policy", nil, session, a.getVoiceMediaPolicy),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-settings", nil, session, a.getVoiceSettings),
 		route(http.MethodPut, "/v0/tenants/:tenantId/voice-settings", nil, session, a.updateVoiceSettings),

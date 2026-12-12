@@ -9,6 +9,7 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   tabRoutines: "Routines",
   tabLookAround: "Look Around",
   tabConnectors: "Connectors",
+  tabSkills: "Skills",
   tabMemory: "Memory",
   routinesNeedRoom: "Open this Agent from a Room to see its routines there.",
   editAvatar: "Edit avatar",

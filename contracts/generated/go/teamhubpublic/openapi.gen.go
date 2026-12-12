@@ -4957,16 +4957,34 @@ func (e LocalSkillCandidateImportability) Valid() bool {
 
 // Defines values for LocalSkillScanRuntimeType.
 const (
-	LocalSkillScanRuntimeClaude LocalSkillScanRuntimeType = "claude"
-	LocalSkillScanRuntimeCodex  LocalSkillScanRuntimeType = "codex"
+	LocalSkillScanRuntimeAntigravity LocalSkillScanRuntimeType = "antigravity"
+	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
+	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
+	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
+	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
+	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
+	LocalSkillScanRuntimePi          LocalSkillScanRuntimeType = "pi"
 )
 
 // Valid indicates whether the value is a known member of the LocalSkillScanRuntimeType enum.
 func (e LocalSkillScanRuntimeType) Valid() bool {
 	switch e {
+	case LocalSkillScanRuntimeAntigravity:
+		return true
 	case LocalSkillScanRuntimeClaude:
 		return true
 	case LocalSkillScanRuntimeCodex:
+		return true
+	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeGemini:
+		return true
+	case LocalSkillScanRuntimeHermes:
+		return true
+	case LocalSkillScanRuntimeOpencode:
+		return true
+	case LocalSkillScanRuntimePi:
 		return true
 	default:
 		return false
@@ -4975,16 +4993,34 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 
 // Defines values for LocalSkillScanRequestRuntimeType.
 const (
-	LocalSkillScanRequestRuntimeClaude LocalSkillScanRequestRuntimeType = "claude"
-	LocalSkillScanRequestRuntimeCodex  LocalSkillScanRequestRuntimeType = "codex"
+	LocalSkillScanRequestRuntimeAntigravity LocalSkillScanRequestRuntimeType = "antigravity"
+	LocalSkillScanRequestRuntimeClaude      LocalSkillScanRequestRuntimeType = "claude"
+	LocalSkillScanRequestRuntimeCodex       LocalSkillScanRequestRuntimeType = "codex"
+	LocalSkillScanRequestRuntimeCursor      LocalSkillScanRequestRuntimeType = "cursor"
+	LocalSkillScanRequestRuntimeGemini      LocalSkillScanRequestRuntimeType = "gemini"
+	LocalSkillScanRequestRuntimeHermes      LocalSkillScanRequestRuntimeType = "hermes"
+	LocalSkillScanRequestRuntimeOpencode    LocalSkillScanRequestRuntimeType = "opencode"
+	LocalSkillScanRequestRuntimePi          LocalSkillScanRequestRuntimeType = "pi"
 )
 
 // Valid indicates whether the value is a known member of the LocalSkillScanRequestRuntimeType enum.
 func (e LocalSkillScanRequestRuntimeType) Valid() bool {
 	switch e {
+	case LocalSkillScanRequestRuntimeAntigravity:
+		return true
 	case LocalSkillScanRequestRuntimeClaude:
 		return true
 	case LocalSkillScanRequestRuntimeCodex:
+		return true
+	case LocalSkillScanRequestRuntimeCursor:
+		return true
+	case LocalSkillScanRequestRuntimeGemini:
+		return true
+	case LocalSkillScanRequestRuntimeHermes:
+		return true
+	case LocalSkillScanRequestRuntimeOpencode:
+		return true
+	case LocalSkillScanRequestRuntimePi:
 		return true
 	default:
 		return false
@@ -8126,6 +8162,27 @@ func (e SkillManifestAvailability) Valid() bool {
 	case SkillManifestAvailabilityActive:
 		return true
 	case SkillManifestAvailabilityDisabled:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SkillManifestContentAccessScope.
+const (
+	SkillManifestContentAccessScopeOwner    SkillManifestContentAccessScope = "owner"
+	SkillManifestContentAccessScopePlatform SkillManifestContentAccessScope = "platform"
+	SkillManifestContentAccessScopeTenant   SkillManifestContentAccessScope = "tenant"
+)
+
+// Valid indicates whether the value is a known member of the SkillManifestContentAccessScope enum.
+func (e SkillManifestContentAccessScope) Valid() bool {
+	switch e {
+	case SkillManifestContentAccessScopeOwner:
+		return true
+	case SkillManifestContentAccessScopePlatform:
+		return true
+	case SkillManifestContentAccessScopeTenant:
 		return true
 	default:
 		return false
@@ -19950,6 +20007,46 @@ type SkillManifestAccessScope string
 
 // SkillManifestAvailability Mutable Tenant-market availability kept outside the immutable Package payload. Disabled versions remain visible but cannot be selected for an enabled Binding or new Run Snapshot.
 type SkillManifestAvailability string
+
+// SkillManifestContent defines model for SkillManifestContent.
+type SkillManifestContent struct {
+	AccessScope SkillManifestContentAccessScope `json:"access_scope"`
+
+	// Availability Mutable Tenant-market availability kept outside the immutable Package payload. Disabled versions remain visible but cannot be selected for an enabled Binding or new Run Snapshot.
+	Availability SkillManifestAvailability `json:"availability"`
+	ConfigSchema map[string]interface{}    `json:"config_schema"`
+	Description  string                    `json:"description"`
+	FileCount    int                       `json:"file_count"`
+	Files        []SkillManifestFileEntry  `json:"files"`
+	IsDefault    bool                      `json:"is_default"`
+
+	// ManifestVersion Immutable strict Semantic Version for a Skill Manifest.
+	ManifestVersion ManifestVersion `json:"manifest_version"`
+	Name            string          `json:"name"`
+	PackageName     string          `json:"package_name"`
+	PackageSha256   string          `json:"package_sha256"`
+	SizeBytes       int64           `json:"size_bytes"`
+
+	// SkillId Stable, case-sensitive logical Skill identifier.
+	SkillId SkillIdentifier `json:"skill_id"`
+
+	// SkillMd Verified UTF-8 content of the package's root SKILL.md file.
+	SkillMd string `json:"skill_md"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+}
+
+// SkillManifestContentAccessScope defines model for SkillManifestContent.AccessScope.
+type SkillManifestContentAccessScope string
+
+// SkillManifestFileEntry defines model for SkillManifestFileEntry.
+type SkillManifestFileEntry struct {
+	MediaType string `json:"media_type"`
+	Path      string `json:"path"`
+	Sha256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
 
 // SkillManifestPage defines model for SkillManifestPage.
 type SkillManifestPage struct {

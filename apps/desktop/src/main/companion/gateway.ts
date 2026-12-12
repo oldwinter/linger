@@ -317,6 +317,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/routines/:/run"],
   ["GET", "/v0/tenants/:/actors"],
   ["GET", "/v0/tenants/:/skill-manifests"],
+  ["GET", "/v0/tenants/:/skill-manifests/:/versions/:/content"],
   ["GET", "/v0/tenants/:/me/pocket-notes"],
   ["PUT", "/v0/tenants/:/me/pocket-notes/today"],
   ["DELETE", "/v0/tenants/:/me/pocket-notes/:"],

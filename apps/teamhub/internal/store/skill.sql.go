@@ -87,6 +87,83 @@ func (q *Queries) CreateTenantSkill(ctx context.Context, arg CreateTenantSkillPa
 	return err
 }
 
+const getReadableSkillManifest = `-- name: GetReadableSkillManifest :one
+SELECT skill.skill_id,
+       manifest.manifest_version,
+       skill.name,
+       manifest.description,
+       manifest.config_schema,
+       manifest.content_hash,
+       manifest.file_count,
+       manifest.size_bytes,
+       manifest.files,
+       (cardinality(skill.default_agent_types)>0)::boolean AS is_default,
+       CASE WHEN manifest.state='active' THEN 'active' ELSE 'disabled' END AS availability,
+       skill.access_scope
+FROM skills skill
+JOIN skill_manifests manifest
+  ON manifest.skill_id=skill.skill_id
+ AND manifest.manifest_version=$1::text
+ AND manifest.package_state='sealed'
+ AND manifest.state IN ('active','disabled')
+WHERE skill.skill_id=$2::text
+  AND (
+      (skill.owner_kind='tenant' AND skill.tenant_id=$3::text
+       AND (skill.access_scope='tenant'
+            OR skill.owner_actor_id=$4::text))
+      OR (skill.owner_kind='platform' AND skill.tenant_id IS NULL)
+  )
+`
+
+type GetReadableSkillManifestParams struct {
+	ManifestVersion string `json:"manifest_version"`
+	SkillID         string `json:"skill_id"`
+	TenantID        string `json:"tenant_id"`
+	CallerActorID   string `json:"caller_actor_id"`
+}
+
+type GetReadableSkillManifestRow struct {
+	SkillID         string `json:"skill_id"`
+	ManifestVersion string `json:"manifest_version"`
+	Name            string `json:"name"`
+	Description     string `json:"description"`
+	ConfigSchema    []byte `json:"config_schema"`
+	ContentHash     []byte `json:"content_hash"`
+	FileCount       int32  `json:"file_count"`
+	SizeBytes       int64  `json:"size_bytes"`
+	Files           []byte `json:"files"`
+	IsDefault       bool   `json:"is_default"`
+	Availability    string `json:"availability"`
+	AccessScope     string `json:"access_scope"`
+}
+
+// Reads one sealed Skill Manifest version the caller may inspect in this Tenant,
+// including platform default Skills so Humans can review built-in SKILL.md files.
+func (q *Queries) GetReadableSkillManifest(ctx context.Context, arg GetReadableSkillManifestParams) (GetReadableSkillManifestRow, error) {
+	row := q.db.QueryRow(ctx, getReadableSkillManifest,
+		arg.ManifestVersion,
+		arg.SkillID,
+		arg.TenantID,
+		arg.CallerActorID,
+	)
+	var i GetReadableSkillManifestRow
+	err := row.Scan(
+		&i.SkillID,
+		&i.ManifestVersion,
+		&i.Name,
+		&i.Description,
+		&i.ConfigSchema,
+		&i.ContentHash,
+		&i.FileCount,
+		&i.SizeBytes,
+		&i.Files,
+		&i.IsDefault,
+		&i.Availability,
+		&i.AccessScope,
+	)
+	return i, err
+}
+
 const listBindableSkillManifests = `-- name: ListBindableSkillManifests :many
 SELECT skill.skill_id,
        manifest.manifest_version,

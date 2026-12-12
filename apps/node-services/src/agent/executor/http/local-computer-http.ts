@@ -2925,9 +2925,7 @@ const parseLocalSkillScanRequest = (value: unknown) => {
     ]) ||
     !isProtocolId(value.request_id) ||
     !isProtocolId(value.scan_id) ||
-    (value.runtime_type !== "codex" &&
-      value.runtime_type !== "claude" &&
-      value.runtime_type !== "pi") ||
+    !isSupportedLocalRuntimeType(value.runtime_type) ||
     !isTimestamp(value.expires_at)
   ) {
     throw new LocalComputerHttpError(
@@ -2936,11 +2934,11 @@ const parseLocalSkillScanRequest = (value: unknown) => {
       "Local Skill scan request is invalid",
     );
   }
-  return value as {
-    readonly request_id: string;
-    readonly scan_id: string;
-    readonly runtime_type: "codex" | "claude" | "pi";
-    readonly expires_at: string;
+  return {
+    request_id: value.request_id,
+    scan_id: value.scan_id,
+    runtime_type: value.runtime_type,
+    expires_at: value.expires_at,
   };
 };
 

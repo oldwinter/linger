@@ -10,6 +10,7 @@ export const settingsMessages = defineMessages("settings", {
   groupAiAndVoice: "AI & Voice",
   general: "General",
   myRules: "My Rules",
+  skills: "Skills",
   shortcuts: "Shortcuts",
   computers: "Computers",
   channels: "Channels",

@@ -1393,16 +1393,34 @@ func (e LocalSkillCandidateImportability) Valid() bool {
 
 // Defines values for LocalSkillScanRuntimeType.
 const (
-	LocalSkillScanRuntimeClaude LocalSkillScanRuntimeType = "claude"
-	LocalSkillScanRuntimeCodex  LocalSkillScanRuntimeType = "codex"
+	LocalSkillScanRuntimeAntigravity LocalSkillScanRuntimeType = "antigravity"
+	LocalSkillScanRuntimeClaude      LocalSkillScanRuntimeType = "claude"
+	LocalSkillScanRuntimeCodex       LocalSkillScanRuntimeType = "codex"
+	LocalSkillScanRuntimeCursor      LocalSkillScanRuntimeType = "cursor"
+	LocalSkillScanRuntimeGemini      LocalSkillScanRuntimeType = "gemini"
+	LocalSkillScanRuntimeHermes      LocalSkillScanRuntimeType = "hermes"
+	LocalSkillScanRuntimeOpencode    LocalSkillScanRuntimeType = "opencode"
+	LocalSkillScanRuntimePi          LocalSkillScanRuntimeType = "pi"
 )
 
 // Valid indicates whether the value is a known member of the LocalSkillScanRuntimeType enum.
 func (e LocalSkillScanRuntimeType) Valid() bool {
 	switch e {
+	case LocalSkillScanRuntimeAntigravity:
+		return true
 	case LocalSkillScanRuntimeClaude:
 		return true
 	case LocalSkillScanRuntimeCodex:
+		return true
+	case LocalSkillScanRuntimeCursor:
+		return true
+	case LocalSkillScanRuntimeGemini:
+		return true
+	case LocalSkillScanRuntimeHermes:
+		return true
+	case LocalSkillScanRuntimeOpencode:
+		return true
+	case LocalSkillScanRuntimePi:
 		return true
 	default:
 		return false
@@ -1411,16 +1429,34 @@ func (e LocalSkillScanRuntimeType) Valid() bool {
 
 // Defines values for LocalSkillScanCommandRequestRuntimeType.
 const (
-	LocalSkillScanCommandRuntimeClaude LocalSkillScanCommandRequestRuntimeType = "claude"
-	LocalSkillScanCommandRuntimeCodex  LocalSkillScanCommandRequestRuntimeType = "codex"
+	LocalSkillScanCommandRuntimeAntigravity LocalSkillScanCommandRequestRuntimeType = "antigravity"
+	LocalSkillScanCommandRuntimeClaude      LocalSkillScanCommandRequestRuntimeType = "claude"
+	LocalSkillScanCommandRuntimeCodex       LocalSkillScanCommandRequestRuntimeType = "codex"
+	LocalSkillScanCommandRuntimeCursor      LocalSkillScanCommandRequestRuntimeType = "cursor"
+	LocalSkillScanCommandRuntimeGemini      LocalSkillScanCommandRequestRuntimeType = "gemini"
+	LocalSkillScanCommandRuntimeHermes      LocalSkillScanCommandRequestRuntimeType = "hermes"
+	LocalSkillScanCommandRuntimeOpencode    LocalSkillScanCommandRequestRuntimeType = "opencode"
+	LocalSkillScanCommandRuntimePi          LocalSkillScanCommandRequestRuntimeType = "pi"
 )
 
 // Valid indicates whether the value is a known member of the LocalSkillScanCommandRequestRuntimeType enum.
 func (e LocalSkillScanCommandRequestRuntimeType) Valid() bool {
 	switch e {
+	case LocalSkillScanCommandRuntimeAntigravity:
+		return true
 	case LocalSkillScanCommandRuntimeClaude:
 		return true
 	case LocalSkillScanCommandRuntimeCodex:
+		return true
+	case LocalSkillScanCommandRuntimeCursor:
+		return true
+	case LocalSkillScanCommandRuntimeGemini:
+		return true
+	case LocalSkillScanCommandRuntimeHermes:
+		return true
+	case LocalSkillScanCommandRuntimeOpencode:
+		return true
+	case LocalSkillScanCommandRuntimePi:
 		return true
 	default:
 		return false
