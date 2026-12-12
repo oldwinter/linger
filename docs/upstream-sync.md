@@ -23,6 +23,10 @@ built-in skill immutability, and merge-commit ancestry.
    git fetch origin main && git fetch upstream main
    ```
 
+   The scorecard uses `upstream/main` for fork drift. Its JSON records both
+   commit IDs and the merge base. An unavailable baseline leaves metrics
+   unmeasured. Use `origin/main` for PR diffs and local check scope.
+
 3. Ensure the working tree is clean and the dedicated sync branch starts from
    the latest `origin/main` (fast-forward or reset cleanly onto `origin/main`
    before merging; never commit directly on `main`).
@@ -113,7 +117,9 @@ inventory on `oldwinter/linger` `main`:
   and `notifications.setBadgeCount` unread mention badge wiring in
   `apps/desktop/src/preload/index.ts`.
 - **Mobile Companion and Desktop LAN Companion Gateway**: Self-contained
-  Go/MyGo client under `mobile/` (see [mobile/README.md](../mobile/README.md))
+  Hybrid v2 client with shared Go core in `mobile/corebridge/`, C ABI in
+  `mobile/cmd/liblingercore/` and Jetpack Compose UI in `mobile/android/`
+  (see [mobile/README.md](../mobile/README.md))
   with live `System` / `Town Light` / `Town Dark` theme switching and bilingual
   `en` / `zh-Hans` ICU MessageFormat localization (`mobile/internal/i18n/locales/`),
   plus Desktop Companion Gateway (`apps/desktop/src/main/companion/`,
@@ -175,9 +181,10 @@ inventory on `oldwinter/linger` `main`:
     (`apps/desktop/src/i18n/locales/zh-CN.json`, including
     `mobile-companion.messages.ts`)
   - Mobile (when `mobile/` changes):
-    `cd mobile && go test -count=1 ./internal/i18n/... ./internal/shell/...`
-    (`mobile/internal/i18n/locales/{en,zh-Hans}.json`, `catalog_test.go`, and
-    `theme_i18n_test.go`)
+    `go -C mobile test -count=1 ./internal/i18n/... ./corebridge/...` checks
+    the Go catalogs and bridge. Run `bash mobile/scripts/check-hybrid-v2.sh`
+    for Android string parity across `values/` and `values-zh-rCN/` in
+    `mobile/android/app/src/main/res/`.
 - **Web initial JS bundle budget**: Whenever `apps/web/` changes, confirm the
   initial load graph stays within minified, gzip, and Brotli budgets:
 

@@ -16,6 +16,7 @@ import {
   collectScorecard,
   computeReworkRateFromGitLog,
   measureWebManifest,
+  measureGitDriftAndRework,
 } from "./collect-scorecard.mjs";
 import {
   EXIT_CODE_BLOCKED,
@@ -499,6 +500,91 @@ describe("evolution/schema.mjs", () => {
 });
 
 describe("evolution/collect-scorecard.mjs", () => {
+  it("keeps origin separate from upstream and records both tips and their merge base", () => {
+    const repoRoot = mkdtempSync(path.join(os.tmpdir(), "linger-drift-"));
+    const git = (...args) =>
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=Tester",
+          "-c",
+          "user.email=test@example.org",
+          ...args,
+        ],
+        { cwd: repoRoot, encoding: "utf8" },
+      ).trim();
+    const measure = () => measureGitDriftAndRework({ repoRoot });
+    try {
+      git("init", "-q");
+      writeFileSync(path.join(repoRoot, "a"), "base");
+      writeFileSync(path.join(repoRoot, "b"), "base");
+      git("add", ".");
+      git("commit", "-qm", "feat: base");
+      const base = git("rev-parse", "HEAD");
+      git("update-ref", "refs/remotes/origin/main", base);
+      const missing = measure();
+      assert.equal(missing.upstream_ref, "upstream/main");
+      assert.equal(missing.upstream_sha, null);
+      assert.equal(missing.fork_core_overlap_ratio, null);
+      assert.equal(missing.upstream_conflict_files, null);
+      assert.equal(missing.commits_analyzed, 1);
+      git("update-ref", "refs/remotes/upstream/main", base);
+      const same = measure();
+      assert.equal(same.upstream_sha, base);
+      assert.equal(same.merge_base_sha, base);
+      assert.equal(same.fork_core_overlap_ratio, 0);
+
+      const upstream = git(
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        base,
+        "-m",
+        "feat: upstream",
+      );
+      git("update-ref", "refs/remotes/upstream/main", upstream);
+      writeFileSync(path.join(repoRoot, "a"), "changed");
+      writeFileSync(path.join(repoRoot, "c"), "added");
+      git("add", ".");
+      git("commit", "-qm", "feat: fork");
+      git("update-ref", "refs/remotes/origin/main", "HEAD");
+      const fork = measure();
+      assert.equal(fork.commit_sha, git("rev-parse", "HEAD"));
+      assert.equal(fork.upstream_sha, upstream);
+      assert.equal(fork.merge_base_sha, base);
+      assert.equal(fork.fork_added_files, 1);
+      assert.equal(fork.fork_modified_upstream_files, 1);
+      assert.equal(fork.upstream_total_files, 2);
+      assert.equal(fork.fork_core_overlap_ratio, 0.5);
+      assert.equal(
+        measureGitDriftAndRework({ repoRoot, upstreamRef: "origin/main" })
+          .fork_core_overlap_ratio,
+        0,
+      );
+
+      const orphan = git("commit-tree", "HEAD^{tree}", "-m", "feat: unrelated");
+      git("update-ref", "refs/remotes/upstream/main", orphan);
+      const unrelated = measure();
+      assert.equal(unrelated.upstream_sha, orphan);
+      assert.equal(unrelated.merge_base_sha, null);
+      assert.equal(unrelated.fork_core_overlap_ratio, null);
+      assert.equal(unrelated.upstream_conflict_files, null);
+      const md = path.join(repoRoot, "scorecard.md");
+      const cli = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--repo-root",
+        repoRoot,
+        "--markdown-out",
+        md,
+      ]);
+      assert.equal(cli.status, 0, cli.stderr);
+      assert.match(readFileSync(md, "utf8"), /Fork drift: unavailable/);
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+
   it("computes rework rate from structured conventional commit log", () => {
     const sampleLog = [
       "__COMMIT__\x1fsha4\x1f1700003600\x1ffix(web): resolve race condition",

@@ -79,7 +79,7 @@ function splitNonEmptyLines(text) {
 
 export function measureGitDriftAndRework({
   repoRoot,
-  upstreamRef = "origin/main",
+  upstreamRef = "upstream/main",
   headRef = "HEAD",
   commitLimit = 200,
 }) {
@@ -88,6 +88,7 @@ export function measureGitDriftAndRework({
     short_sha: null,
     branch: null,
     upstream_ref: upstreamRef,
+    upstream_sha: null,
     merge_base_sha: null,
     upstream_conflict_files: null,
     fork_modified_upstream_files: null,
@@ -120,25 +121,40 @@ export function measureGitDriftAndRework({
     repoRoot,
   );
   if (upstreamShaRes.ok) {
-    const mergeBaseRes = tryGit(["merge-base", upstreamRef, headRef], repoRoot);
+    result.upstream_sha = upstreamShaRes.stdout.trim();
+    const mergeBaseRes = tryGit(
+      ["merge-base", result.upstream_sha, result.commit_sha],
+      repoRoot,
+    );
     if (mergeBaseRes.ok) {
       const mergeBase = mergeBaseRes.stdout.trim();
       result.merge_base_sha = mergeBase;
 
       const conflictCount = measureMergeTreeConflicts(
         repoRoot,
-        headRef,
-        upstreamRef,
-        mergeBase,
+        result.commit_sha,
+        result.upstream_sha,
       );
       result.upstream_conflict_files = conflictCount;
 
       const modifiedUpstreamRes = tryGit(
-        ["diff", "--diff-filter=MD", "--name-only", mergeBase, headRef],
+        [
+          "diff",
+          "--diff-filter=MD",
+          "--name-only",
+          mergeBase,
+          result.commit_sha,
+        ],
         repoRoot,
       );
       const addedForkRes = tryGit(
-        ["diff", "--diff-filter=A", "--name-only", mergeBase, headRef],
+        [
+          "diff",
+          "--diff-filter=A",
+          "--name-only",
+          mergeBase,
+          result.commit_sha,
+        ],
         repoRoot,
       );
       const totalUpstreamRes = tryGit(
@@ -154,7 +170,7 @@ export function measureGitDriftAndRework({
         result.fork_modified_upstream_files = modifiedCount;
         result.upstream_total_files = totalCount;
         result.fork_core_overlap_ratio =
-          totalCount > 0 ? round(modifiedCount / totalCount, 6) : 0;
+          totalCount > 0 ? round(modifiedCount / totalCount, 6) : null;
       }
       if (addedForkRes.ok) {
         result.fork_added_files = splitNonEmptyLines(
@@ -188,7 +204,7 @@ export function measureGitDriftAndRework({
   return result;
 }
 
-function measureMergeTreeConflicts(repoRoot, headRef, upstreamRef, mergeBase) {
+function measureMergeTreeConflicts(repoRoot, headRef, upstreamRef) {
   const mergeTreeRes = tryGit(
     ["merge-tree", "--write-tree", "--name-only", headRef, upstreamRef],
     repoRoot,
@@ -208,24 +224,8 @@ function measureMergeTreeConflicts(repoRoot, headRef, upstreamRef, mergeBase) {
     return conflicted.size;
   }
 
-  // Fallback for Git builds without `--write-tree`: count two-sided modified paths.
-  const headChanged = tryGit(
-    ["diff", "--name-only", mergeBase, headRef],
-    repoRoot,
-  );
-  const upstreamChanged = tryGit(
-    ["diff", "--name-only", mergeBase, upstreamRef],
-    repoRoot,
-  );
-  if (!headChanged.ok || !upstreamChanged.ok) {
-    return null;
-  }
-  const upstreamSet = new Set(splitNonEmptyLines(upstreamChanged.stdout));
-  let overlap = 0;
-  for (const file of splitNonEmptyLines(headChanged.stdout)) {
-    if (upstreamSet.has(file)) overlap += 1;
-  }
-  return overlap;
+  // Two edits to one file can merge cleanly. Only report measured conflicts.
+  return null;
 }
 
 export function computeReworkRateFromGitLog(rawLog) {
@@ -603,9 +603,14 @@ export function collectScorecard(options = {}) {
 
   const gitInfo = measureGitDriftAndRework({
     repoRoot,
-    upstreamRef: options.upstreamRef ?? "origin/main",
+    upstreamRef: options.upstreamRef ?? "upstream/main",
     headRef: options.headRef ?? "HEAD",
   });
+  if (gitInfo.fork_core_overlap_ratio === null) {
+    warnings.push(
+      "Fork drift: unavailable (missing upstream, no common history, or no measurable baseline).",
+    );
+  }
   const version = readDesktopVersion(repoRoot);
 
   const rawMetrics = {
@@ -718,7 +723,7 @@ export function collectScorecard(options = {}) {
     short_sha: gitInfo.short_sha,
     branch: gitInfo.branch,
     version,
-    upstream_ref: options.upstreamRef ?? "origin/main",
+    upstream_ref: gitInfo.upstream_ref,
     offline: Boolean(options.offline),
     collectors_used: collectorsUsed,
     git: gitInfo,
@@ -741,7 +746,7 @@ export function writeScorecardOutput(outPath, scorecard) {
 
 export function parseCollectArgs(argv) {
   const options = {
-    upstreamRef: "origin/main",
+    upstreamRef: "upstream/main",
     headRef: "HEAD",
     offline: false,
   };
@@ -839,7 +844,7 @@ function usageText() {
     "  --out <file>             Write JSON (.json) or append JSONL (.jsonl)",
     "  --markdown-out <file>    Write Markdown scorecard report",
     "  --policy <path>          Policy JSON path (default: evolution/policy.json)",
-    "  --upstream-ref <ref>     Upstream git ref (default: origin/main)",
+    "  --upstream-ref <ref>     Upstream git ref (default: upstream/main)",
     "  --head-ref <ref>         Head git ref (default: HEAD)",
     "  --dogfood <path>         Dogfooding telemetry JSON path",
     "  --ux <path>              UX judge report JSON path",
@@ -880,7 +885,17 @@ function main() {
     if (options.markdownOut) {
       const mdPath = path.resolve(options.markdownOut);
       mkdirSync(path.dirname(mdPath), { recursive: true });
-      writeFileSync(mdPath, renderScorecardMarkdown(scorecard), "utf8");
+      const git = scorecard.metadata.git;
+      const drift =
+        git.fork_core_overlap_ratio === null
+          ? "Fork drift: unavailable (no comparable upstream baseline)."
+          : `Fork drift: ${git.fork_modified_upstream_files}/${git.upstream_total_files} base files modified or deleted, ${git.fork_added_files ?? "unknown"} added.`;
+      const refs = `Fork \`${git.commit_sha ?? "unavailable"}\`, upstream \`${git.upstream_sha ?? "unavailable"}\`, merge base \`${git.merge_base_sha ?? "unavailable"}\`.`;
+      writeFileSync(
+        mdPath,
+        `${renderScorecardMarkdown(scorecard)}\n${drift}\n\n${refs}\n`,
+        "utf8",
+      );
     }
     process.stdout.write(`${JSON.stringify(scorecard, null, 2)}\n`);
   } catch (error) {

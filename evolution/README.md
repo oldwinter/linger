@@ -54,6 +54,12 @@ Any candidate that violates any evaluated hard invariant is immediately rejected
 
 ### 1. Collect Scorecard
 
+Refresh `upstream/main` from `simplexai-labs/linger` before measuring fork drift.
+The offline collector uses the local ref and reports unavailable metrics when
+there is no comparable upstream history. Keep `origin/main` as the PR diff base.
+The overlap ratio counts modified and deleted files against the common ancestor.
+Added files and merge conflicts are measured separately.
+
 ```bash
 # Offline git + local bundle scorecard
 node evolution/collect-scorecard.mjs \
@@ -65,7 +71,7 @@ node evolution/collect-scorecard.mjs \
 node evolution/collect-scorecard.mjs \
   --out /tmp/scorecards.jsonl \
   --markdown-out /tmp/scorecard.md \
-  --upstream-ref origin/main \
+  --upstream-ref upstream/main \
   --head-ref HEAD \
   --dogfood /tmp/dogfood-telemetry.json \
   --ux /tmp/ux-judge-report.json \
