@@ -803,14 +803,14 @@ class WorkController(
         _state.update { it.copy(routinesError = null, routineSaveError = null) }
     }
 
-    fun refreshRoutines() {
+    fun refreshRoutines(refresh: Boolean = false) {
         if (!gateway.isActive) {
             _state.update { it.copy(routinesLoading = false, routinesLoaded = true, routinesError = null) }
             return
         }
         _state.update { it.copy(routinesLoading = true, routinesError = null) }
         scope.launch(ioDispatcher) {
-            val resp = gateway.dispatch("work.routine.list", buildJsonObject {})
+            val resp = gateway.dispatch("work.routine.list", buildJsonObject { if (refresh) put("refresh", true) })
             if (resp.ok && resp.data != null) {
                 val decoded = runCatching {
                     CoreBridgeJson.decodeFromJsonElement<WorkRoutineListResultDto>(resp.data)

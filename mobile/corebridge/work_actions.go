@@ -1165,7 +1165,8 @@ func (r *Runtime) handleWorkCommentDelete(ctx context.Context, payload json.RawM
 
 func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
-		RoomID string `json:"room_id,omitempty"`
+		Refresh bool   `json:"refresh,omitempty"`
+		RoomID  string `json:"room_id,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -1207,49 +1208,13 @@ func (r *Runtime) handleWorkRoutineList(ctx context.Context, payload json.RawMes
 		return WorkRoutineListResultDTO{Items: nonNilSlice(items)}, "", nil
 	}
 
-	rooms := snap.Rooms
-	if len(rooms) == 0 && strings.TrimSpace(snap.TenantID) != "" {
-		if rp, err := client.ListRooms(ctx, snap.TenantID, 50, ""); err == nil {
-			rooms = rp.Items
+	if p.Refresh {
+		if err := r.store.RefreshRoutines(ctx); err != nil {
+			return nil, "", err
 		}
+		snap = r.store.Snapshot()
 	}
-	seen := map[string]api.Routine{}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, rm := range rooms {
-		if rm.ID == "" || rm.Kind == "thread" {
-			continue
-		}
-		wg.Add(1)
-		go func(roomID string) {
-			defer wg.Done()
-			rts, err := client.ListRoomRoutines(ctx, roomID)
-			if err != nil {
-				return
-			}
-			mu.Lock()
-			for _, rt := range rts {
-				seen[rt.ID] = rt
-			}
-			mu.Unlock()
-		}(rm.ID)
-	}
-	wg.Wait()
-
-	all := make([]api.Routine, 0, len(seen))
-	for _, rt := range seen {
-		all = append(all, rt)
-	}
-	sort.Slice(all, func(i, j int) bool {
-		if !all[i].UpdatedAt.Equal(all[j].UpdatedAt) {
-			return all[i].UpdatedAt.After(all[j].UpdatedAt)
-		}
-		return all[i].ID < all[j].ID
-	})
-	if cs := r.store.Cache(); cs != nil && len(all) > 0 {
-		_ = cs.UpsertRoutines(ctx, all)
-	}
-	return WorkRoutineListResultDTO{Items: nonNilSlice(all)}, "", nil
+	return WorkRoutineListResultDTO{Items: nonNilSlice(snap.Routines)}, "", nil
 }
 
 func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -1318,9 +1283,7 @@ func (r *Runtime) handleWorkRoutineCreate(ctx context.Context, payload json.RawM
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
-		_ = cs.UpsertRoutines(ctx, []api.Routine{saved})
-	}
+	r.store.ApplyRoutineChange(ctx, client, saved.ID, &saved)
 	r.coalescer.MarkDirty("work")
 	return map[string]any{"routine": saved}, "", nil
 }
@@ -1411,9 +1374,7 @@ func (r *Runtime) handleWorkRoutineUpdate(ctx context.Context, payload json.RawM
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
-		_ = cs.UpsertRoutines(ctx, []api.Routine{updated})
-	}
+	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
 	r.coalescer.MarkDirty("work")
 	return map[string]any{"routine": updated}, "", nil
 }
@@ -1454,9 +1415,7 @@ func (r *Runtime) handleWorkRoutineRunNow(ctx context.Context, payload json.RawM
 	if err != nil {
 		return nil, "", err
 	}
-	if cs := r.store.Cache(); cs != nil {
-		_ = cs.UpsertRoutines(ctx, []api.Routine{updated})
-	}
+	r.store.ApplyRoutineChange(ctx, client, updated.ID, &updated)
 	r.coalescer.MarkDirty("work")
 	return map[string]any{"routine": updated}, "", nil
 }
@@ -1504,6 +1463,7 @@ func (r *Runtime) handleWorkRoutineDelete(ctx context.Context, payload json.RawM
 	if err := client.DeleteRoutineWithRevision(ctx, routineID, rev); err != nil {
 		return nil, "", err
 	}
+	r.store.ApplyRoutineChange(ctx, client, routineID, nil)
 	r.coalescer.MarkDirty("work")
 	return map[string]any{"deleted": true, "routine_id": routineID}, "", nil
 }
