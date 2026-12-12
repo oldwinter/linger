@@ -21,6 +21,7 @@ import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import {
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
+  FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -35,6 +36,8 @@ import {
   type LocalDownloadSourceCommand,
   type LocalGoogleDirectCommand,
   type LocalGoogleDirectResult,
+  type LocalRoutinePrecheckCommand,
+  type LocalRoutinePrecheckResult,
   type LocalModelSourceCommand,
   type LocalAiControlCommand,
   type LocalLookAroundSweepCommand,
@@ -147,6 +150,7 @@ import { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import { RunnerLookAround } from "./runner-look-around.js";
 import { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
+import { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
 export type {
   AgentRunnerIdentity,
   AgentRunnerPlacement,
@@ -224,6 +228,7 @@ export class RunnerGateway
   readonly #lookAround: RunnerLookAround;
   readonly #antigravityVault: RunnerAntigravityVault;
   readonly #googleDirect: RunnerGoogleDirect;
+  readonly #routinePrecheck: RunnerRoutinePrecheck;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
     this.#context = context;
@@ -246,6 +251,7 @@ export class RunnerGateway
       localTts: () => this.#localTts,
       antigravityVault: () => this.#antigravityVault,
       googleDirect: () => this.#googleDirect,
+      routinePrecheck: () => this.#routinePrecheck,
       contextViewContent: () => this.contextViewContent,
     };
     this.#connections = new RunnerConnections(context, owners);
@@ -371,6 +377,22 @@ export class RunnerGateway
         isComputerVersionAtLeast(
           daemonVersion,
           FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
+        ),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+      createCapabilityError: (message) =>
+        new LocalComputerCapabilityError(message),
+    });
+    this.#routinePrecheck = new RunnerRoutinePrecheck({
+      createId: context.createId,
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      sendToCurrentRunner: (envelope) =>
+        this.#connections.sendToCurrentRunner(envelope),
+      supportsRoutinePrecheck: (daemonVersion) =>
+        isComputerVersionAtLeast(
+          daemonVersion,
+          FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
         ),
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
@@ -647,6 +669,12 @@ export class RunnerGateway
     command: LocalGoogleDirectCommand,
   ): Promise<LocalGoogleDirectResult> {
     return this.#googleDirect.execute(command);
+  }
+
+  async executeRoutinePrecheck(
+    command: LocalRoutinePrecheckCommand,
+  ): Promise<LocalRoutinePrecheckResult> {
+    return this.#routinePrecheck.execute(command);
   }
 
   async runLookAroundSweep(

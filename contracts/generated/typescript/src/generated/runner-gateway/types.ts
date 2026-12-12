@@ -28,6 +28,7 @@ export type AgentToDaemonEnvelope =
   | CapabilityAntigravityVault
   | CapabilityGoogleDirect
   | CapabilityRuntimeSetup
+  | CapabilityRoutinePrecheck
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -93,7 +94,8 @@ export type ServiceFeature =
   | "local_gateway_v1"
   | "model_invoke_delta"
   | "antigravity_model_source"
-  | "runner_draining";
+  | "runner_draining"
+  | "routine_precheck";
 export type JsonValue =
   | null
   | boolean
@@ -429,6 +431,16 @@ export type CapabilityRuntimeSetup = LocalSkillCommandIdentity & {
   method?: "browser" | "device";
   code?: string;
 };
+/**
+ * Runs one lexically validated read-only Routine precheck command inside the specified authorized WorkspaceGrant on the Local Computer Daemon.
+ */
+export type CapabilityRoutinePrecheck = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "routine_precheck";
+  workspace_grant_id: string;
+  command: string;
+  timeout_ms?: number;
+};
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -571,6 +583,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityGoogleDirectFailed
   | CapabilityRuntimeSetupSucceeded
   | CapabilityRuntimeSetupFailed
+  | CapabilityRoutinePrecheckSucceeded
+  | CapabilityRoutinePrecheckFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -1392,6 +1406,24 @@ export type CapabilityRuntimeSetupFailed = LocalSkillCommandIdentity & {
   action: "status" | "install" | "update" | "login" | "submit_code" | "cancel";
   error: AgentRunnerError;
   outcome: "failed";
+};
+/**
+ * Returns the bounded read-only Routine precheck execution result.
+ */
+export type CapabilityRoutinePrecheckSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "routine_precheck";
+  outcome: "succeeded";
+  result: RoutinePrecheckResult;
+};
+/**
+ * Reports why the Daemon could not evaluate the Routine precheck command.
+ */
+export type CapabilityRoutinePrecheckFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "routine_precheck";
+  outcome: "failed";
+  error: AgentRunnerError;
 };
 export type OperationPrepared = OperationIdentity & {
   type: "prepared";
@@ -4278,6 +4310,19 @@ export interface RuntimeSetupStatus {
 export interface RuntimeSetupProgress {
   completed: number;
   total?: number;
+}
+/**
+ * Outcome of executing a read-only Routine precheck command inside an authorized WorkspaceGrant on the Local Computer Daemon.
+ */
+export interface RoutinePrecheckResult {
+  passed: boolean;
+  exit_code: number;
+  output?: string;
+  truncated: boolean;
+  detail?: string;
+  rejected_by_policy?: boolean;
+  timed_out?: boolean;
+  duration_ms: NonNegativeInteger;
 }
 export interface NativeResumeMeasurement {
   duration_ms: NonNegativeInteger;

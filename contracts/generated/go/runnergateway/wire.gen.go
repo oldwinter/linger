@@ -76,6 +76,7 @@ const (
 	KindAntigravityVault   = "antigravity_vault"
 	KindGoogleDirect       = "google_direct"
 	KindRuntimeSetup       = "runtime_setup"
+	KindRoutinePrecheck    = "routine_precheck"
 	TargetOperation        = "operation"
 	TargetProvider         = "provider"
 	KindSessionCompact     = "session_compact"
@@ -128,6 +129,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilityAntigravityVault", Type: "execute", Match: map[string]string{"kind": "antigravity_vault"}},
 	{Name: "CapabilityGoogleDirect", Type: "execute", Match: map[string]string{"kind": "google_direct"}},
 	{Name: "CapabilityRuntimeSetup", Type: "execute", Match: map[string]string{"kind": "runtime_setup"}},
+	{Name: "CapabilityRoutinePrecheck", Type: "execute", Match: map[string]string{"kind": "routine_precheck"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompact", Type: "execute", Match: map[string]string{"kind": "session_compact"}},
@@ -194,6 +196,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilityGoogleDirectFailed", Type: "executed", Match: map[string]string{"kind": "google_direct", "outcome": "failed"}},
 	{Name: "CapabilityRuntimeSetupSucceeded", Type: "executed", Match: map[string]string{"kind": "runtime_setup", "outcome": "succeeded"}},
 	{Name: "CapabilityRuntimeSetupFailed", Type: "executed", Match: map[string]string{"kind": "runtime_setup", "outcome": "failed"}},
+	{Name: "CapabilityRoutinePrecheckSucceeded", Type: "executed", Match: map[string]string{"kind": "routine_precheck", "outcome": "succeeded"}},
+	{Name: "CapabilityRoutinePrecheckFailed", Type: "executed", Match: map[string]string{"kind": "routine_precheck", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepared", Type: "prepared", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompacted", Type: "executed", Match: map[string]string{"kind": "session_compact"}},
@@ -2057,6 +2061,102 @@ func (CapabilityRuntimeSetupFailed) FixedFields() map[string]string {
 // RequiredFields lists the keys a CapabilityRuntimeSetupFailed must carry.
 func (CapabilityRuntimeSetupFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "runtime", "action", "error", "outcome"}
+}
+
+// RoutinePrecheckResult mirrors the RoutinePrecheckResult schema shape.
+type RoutinePrecheckResult struct {
+	Passed           bool   `json:"passed"`
+	ExitCode         int64  `json:"exit_code"`
+	Output           string `json:"output,omitempty"`
+	Truncated        bool   `json:"truncated"`
+	Detail           string `json:"detail,omitempty"`
+	RejectedByPolicy *bool  `json:"rejected_by_policy,omitempty"`
+	TimedOut         *bool  `json:"timed_out,omitempty"`
+	DurationMs       uint64 `json:"duration_ms"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a RoutinePrecheckResult.
+func (RoutinePrecheckResult) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a RoutinePrecheckResult must carry.
+func (RoutinePrecheckResult) RequiredFields() []string {
+	return []string{"passed", "exit_code", "truncated", "duration_ms"}
+}
+
+// CapabilityRoutinePrecheck mirrors the CapabilityRoutinePrecheck schema shape.
+type CapabilityRoutinePrecheck struct {
+	ProtocolVersion  string  `json:"protocol_version"`
+	CommandID        string  `json:"command_id"`
+	RunnerID         string  `json:"runner_id"`
+	TenantID         string  `json:"tenant_id"`
+	OwnerActorID     string  `json:"owner_actor_id"`
+	ConnectionEpoch  uint64  `json:"connection_epoch"`
+	ExpiresAt        string  `json:"expires_at"`
+	Type             string  `json:"type"`
+	Kind             string  `json:"kind"`
+	WorkspaceGrantID string  `json:"workspace_grant_id"`
+	Command          string  `json:"command"`
+	TimeoutMs        *uint64 `json:"timeout_ms,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityRoutinePrecheck.
+func (CapabilityRoutinePrecheck) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "routine_precheck"}
+}
+
+// RequiredFields lists the keys a CapabilityRoutinePrecheck must carry.
+func (CapabilityRoutinePrecheck) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "workspace_grant_id", "command"}
+}
+
+// CapabilityRoutinePrecheckSucceeded mirrors the CapabilityRoutinePrecheckSucceeded schema shape.
+type CapabilityRoutinePrecheckSucceeded struct {
+	ProtocolVersion string                `json:"protocol_version"`
+	CommandID       string                `json:"command_id"`
+	RunnerID        string                `json:"runner_id"`
+	TenantID        string                `json:"tenant_id"`
+	OwnerActorID    string                `json:"owner_actor_id"`
+	ConnectionEpoch uint64                `json:"connection_epoch"`
+	ExpiresAt       string                `json:"expires_at"`
+	Type            string                `json:"type"`
+	Kind            string                `json:"kind"`
+	Outcome         string                `json:"outcome"`
+	Result          RoutinePrecheckResult `json:"result"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityRoutinePrecheckSucceeded.
+func (CapabilityRoutinePrecheckSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "routine_precheck", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilityRoutinePrecheckSucceeded must carry.
+func (CapabilityRoutinePrecheckSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "result"}
+}
+
+// CapabilityRoutinePrecheckFailed mirrors the CapabilityRoutinePrecheckFailed schema shape.
+type CapabilityRoutinePrecheckFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Kind            string           `json:"kind"`
+	Outcome         string           `json:"outcome"`
+	Error           AgentRunnerError `json:"error"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityRoutinePrecheckFailed.
+func (CapabilityRoutinePrecheckFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "routine_precheck", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilityRoutinePrecheckFailed must carry.
+func (CapabilityRoutinePrecheckFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "error"}
 }
 
 // ComputerPermissionStatusSubjectsItemPermissionsItem mirrors the ComputerPermissionStatusSubjectsItemPermissionsItem schema shape.

@@ -466,6 +466,16 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("runtime_setup.outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityRoutinePrecheck:
+		if !d.validConnectionEpoch(command.ConnectionEpoch) {
+			return errors.New("Routine precheck command uses a stale connection epoch")
+		}
+		// Routine prechecks are read-only host probes isolated from Operation slots.
+		go func() {
+			if err := d.handleRoutinePrecheckCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("routine_precheck.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {
@@ -525,6 +535,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
 	d.antigravityVault.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityVault))
 	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
+	d.routinePrecheck.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRoutinePrecheck))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
 	d.dynamicReasoningEfforts.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDynamicReasoningEfforts))
 	d.herdrCoreV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreV1))

@@ -909,6 +909,49 @@ paths:
           $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
       security:
         - agentManagementBearer: []
+  /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/routine-precheck:execute:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - $ref: "#/components/parameters/OwnerActorId"
+      - $ref: "#/components/parameters/ComputerId"
+    post:
+      summary: Execute one read-only Routine precheck command inside an authorized WorkspaceGrant on an owned Local Computer
+      operationId: executeLocalComputerRoutinePrecheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LocalComputerRoutinePrecheckRequest"
+      responses:
+        "200":
+          description: Bounded read-only Routine precheck result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalComputerRoutinePrecheckResult"
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "409":
+          $ref: ../components/common.yaml#/components/responses/Conflict
+        "502":
+          $ref: ../components/common.yaml#/components/responses/BadGateway
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+        "504":
+          description: Routine precheck timed out on the Local Computer.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/common.yaml#/components/schemas/ErrorResponse
+      security:
+        - agentManagementBearer: []
   /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/runtime-setup:
     parameters:
       - $ref: "#/components/parameters/TenantId"
@@ -4056,6 +4099,52 @@ components:
         warmup:
           type: boolean
           description: True when pre-warming a resident Live session without expecting user-facing speech or tool calls.
+    LocalComputerRoutinePrecheckRequest:
+      type: object
+      additionalProperties: false
+      required: [workspace_grant_id, command]
+      properties:
+        workspace_grant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        command:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        timeout_ms:
+          type: integer
+          minimum: 500
+          maximum: 30000
+        expires_at:
+          type: string
+          format: date-time
+    LocalComputerRoutinePrecheckResult:
+      type: object
+      additionalProperties: false
+      required: [passed, exit_code, truncated, duration_ms]
+      properties:
+        passed:
+          type: boolean
+        exit_code:
+          type: integer
+          minimum: -1
+          maximum: 255
+        output:
+          type: string
+          maxLength: 16384
+        truncated:
+          type: boolean
+        detail:
+          type: string
+          maxLength: 1024
+        rejected_by_policy:
+          type: boolean
+        timed_out:
+          type: boolean
+        duration_ms:
+          type: integer
+          minimum: 0
   responses:
     MemoryError:
       description: Memory internal request failed.

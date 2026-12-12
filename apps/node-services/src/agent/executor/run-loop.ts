@@ -307,6 +307,7 @@ interface LocalRunExecution {
   readonly recentMessages: RecentContextMessages | undefined;
   readonly profileUpdate: ProfileUpdate | undefined;
   readonly reasoningEffortOverride: string | undefined;
+  readonly modelOverride: string | undefined;
   readonly startedFreshSession: boolean;
   readonly priorAttemptInterrupted: boolean;
   hadPriorProgress: boolean;
@@ -1110,6 +1111,7 @@ export class RunLoop {
                 claimed.recentMessages,
                 claimed.profileUpdate,
                 claimed.reasoningEffortOverride,
+                claimed.modelOverride,
               );
             } catch (error) {
               this.#executionFailure = { error };
@@ -1179,6 +1181,7 @@ export class RunLoop {
     recentMessages?: RecentContextMessages,
     profileUpdate?: ProfileUpdate,
     reasoningEffortOverride?: string,
+    modelOverride?: string,
   ): Promise<void> {
     const { controller } = intent;
     let execution: LocalRunExecution | undefined;
@@ -1237,6 +1240,7 @@ export class RunLoop {
         recentMessages,
         profileUpdate,
         reasoningEffortOverride,
+        modelOverride,
         startedFreshSession: this.#firstSessionRun,
         priorAttemptInterrupted:
           this.#firstSessionRun &&
@@ -1582,6 +1586,9 @@ export class RunLoop {
       currentInputUtf8Bytes: Buffer.byteLength(input.text, "utf8"),
       initialMessageCount: messages.length,
       initialMessageIds: messages.map(({ messageId }) => messageId),
+      ...(execution.modelOverride
+        ? { modelOverride: execution.modelOverride }
+        : {}),
     });
     return input;
   }
@@ -1616,6 +1623,9 @@ export class RunLoop {
           ...(onQueueWait ? { onQueueWait } : {}),
           ...(execution.reasoningEffortOverride
             ? { reasoningEffortOverride: execution.reasoningEffortOverride }
+            : {}),
+          ...(execution.modelOverride
+            ? { modelOverride: execution.modelOverride }
             : {}),
           ...(this.#onRunBeforeStop
             ? {

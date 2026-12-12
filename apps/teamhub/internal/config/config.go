@@ -243,12 +243,18 @@ type LocalMediaConfig struct {
 
 // RoutinePrecheckConfig configures execution of Routine precheck_command probes.
 type RoutinePrecheckConfig struct {
-	// Enabled is TEAMHUB_ROUTINE_PRECHECK_ENABLED; unset or empty keeps
-	// precheck command execution off (fail-closed for multi-tenant deployments).
+	// Enabled is TEAMHUB_ROUTINE_PRECHECK_ENABLED; defaults to true so
+	// read-only precheck commands execute inside the target Agent's Local
+	// Computer Daemon WorkspaceGrant. Setting it to false disables precheck
+	// execution entirely.
 	Enabled bool
+	// ServerFallbackEnabled is TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK;
+	// defaults to false so arbitrary shell execution on the TeamHub server
+	// stays disabled unless explicitly opted in.
+	ServerFallbackEnabled bool
 	// Timeout is TEAMHUB_ROUTINE_PRECHECK_TIMEOUT; defaults to
 	// DefaultRoutinePrecheckTimeout (15s) and is capped at
-	// MaxRoutinePrecheckTimeout (60s).
+	// MaxRoutinePrecheckTimeout (60s; Daemon clamps to 30s).
 	Timeout time.Duration
 }
 
@@ -401,9 +407,12 @@ func Default() Config {
 			LiveKitAPIKey:      defaultLiveKitAPIKey,
 			LiveKitAPISecret:   defaultLiveKitAPISecret,
 		},
-		Mobile:          MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
-		RoomDocument:    defaultRoomDocumentConfig(),
-		RoutinePrecheck: RoutinePrecheckConfig{Timeout: DefaultRoutinePrecheckTimeout},
+		Mobile:       MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
+		RoomDocument: defaultRoomDocumentConfig(),
+		RoutinePrecheck: RoutinePrecheckConfig{
+			Enabled: true,
+			Timeout: DefaultRoutinePrecheckTimeout,
+		},
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
 			// only recovers a notification lost while River's LISTEN connection
@@ -665,8 +674,10 @@ func applyLocalSpeech(cfg *Config) error {
 	return nil
 }
 
-// applyRoutinePrecheck reads TEAMHUB_ROUTINE_PRECHECK_ENABLED and
-// TEAMHUB_ROUTINE_PRECHECK_TIMEOUT; unset keeps precheck execution off with
+// applyRoutinePrecheck reads TEAMHUB_ROUTINE_PRECHECK_ENABLED,
+// TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK, and
+// TEAMHUB_ROUTINE_PRECHECK_TIMEOUT; unset keeps Daemon-sandboxed precheck
+// enabled by default (with server-side shell fallback disabled) and
 // DefaultRoutinePrecheckTimeout.
 func applyRoutinePrecheck(cfg *Config) error {
 	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED")); value != "" {
@@ -675,6 +686,13 @@ func applyRoutinePrecheck(cfg *Config) error {
 			return errors.New("TEAMHUB_ROUTINE_PRECHECK_ENABLED must be true or false")
 		}
 		cfg.RoutinePrecheck.Enabled = enabled
+	}
+	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK")); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("TEAMHUB_ROUTINE_PRECHECK_SERVER_FALLBACK must be true or false")
+		}
+		cfg.RoutinePrecheck.ServerFallbackEnabled = enabled
 	}
 	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT")); value != "" {
 		timeout, err := time.ParseDuration(value)

@@ -59,11 +59,17 @@ import {
   type LocalGoogleDirectCommand,
   type LocalGoogleDirectResult,
 } from "./runner-google-direct.js";
+import {
+  LocalRoutinePrecheckError,
+  type LocalRoutinePrecheckCommand,
+  type LocalRoutinePrecheckResult,
+} from "./runner-routine-precheck.js";
 
 export {
   LocalAntigravityVaultError,
   LocalGoogleDirectError,
   LocalLookAroundSweepError,
+  LocalRoutinePrecheckError,
   type LocalAntigravityVaultAction,
   type LocalAntigravityVaultCommand,
   type LocalAntigravityVaultResult,
@@ -72,6 +78,8 @@ export {
   type LocalGoogleDirectResult,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
+  type LocalRoutinePrecheckCommand,
+  type LocalRoutinePrecheckResult,
 };
 
 export { isSupportedLocalRuntimeType, type LocalRuntimeType };
@@ -235,6 +243,11 @@ export const FIRST_RUNTIME_SETUP_COMPUTER_VERSION = "0.79.0";
 // reject unknown `runtime_type` values on `skills_scan`, so extended runtimes
 // are refused before sending to them.
 export const FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION = "0.79.0";
+
+// The first release that understands the `routine_precheck` welcome feature and
+// runs read-only `execute:routine_precheck` commands inside authorized
+// WorkspaceGrants on the Local Computer Daemon.
+export const FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION = "0.80.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -426,6 +439,10 @@ export interface LocalComputerManagement {
   executeGoogleDirect?(
     command: LocalGoogleDirectCommand,
   ): Promise<LocalGoogleDirectResult>;
+
+  executeRoutinePrecheck?(
+    command: LocalRoutinePrecheckCommand,
+  ): Promise<LocalRoutinePrecheckResult>;
 
   runLookAroundSweep?(
     command: LocalLookAroundSweepCommand,
@@ -1016,6 +1033,31 @@ export const findRuntimeModel = (
   modelId: string,
 ): LocalRuntimeModelDefinition | undefined =>
   findRuntimeModelMatch(catalog[runtimeType], runtimeType, modelId);
+
+/**
+ * Resolves a per-Run Routine `model_override` against the Computer's offered
+ * models for `runtimeType`, supporting exact catalog IDs, provider runtime
+ * model IDs, and case-insensitive structured ID matches.
+ */
+export const findRuntimeModelOverride = (
+  catalog: LocalRuntimeModelCatalog,
+  runtimeType: LocalRuntimeType,
+  modelOverride: string,
+): LocalRuntimeModelDefinition | undefined => {
+  const trimmed = modelOverride.trim();
+  if (trimmed.length === 0) return undefined;
+  const direct = findRuntimeModel(catalog, runtimeType, trimmed);
+  if (direct) return direct;
+  const offered = catalog[runtimeType] ?? [];
+  const exactRuntime = offered.find((entry) => entry.runtimeModel === trimmed);
+  if (exactRuntime) return exactRuntime;
+  const lower = trimmed.toLowerCase();
+  return offered.find(
+    (entry) =>
+      entry.id.toLowerCase() === lower ||
+      entry.runtimeModel?.toLowerCase() === lower,
+  );
+};
 
 /** Claude reports no context window. On the signed-in account a model runs
  * with Anthropic's standard window unless its id selects the 1M one. */

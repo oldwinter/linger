@@ -2611,6 +2611,8 @@ export interface components {
       recent_messages?: components["schemas"]["AgentLocalRunRecentMessages"];
       /** @description Optional per-Side-Chat reasoning effort override read atomically when this Local Run was claimed. Omitted when using the Agent's primary effort. */
       reasoning_effort_override?: components["schemas"]["AgentReasoningEffort"];
+      /** @description Optional per-Run model or tier override from a fired Routine, read atomically when this Local Run was claimed. Omitted when using the Agent's configured model. */
+      model_override?: string;
     };
     ClaimAgentLocalRunResult: {
       claimed: boolean;

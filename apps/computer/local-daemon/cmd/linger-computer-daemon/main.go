@@ -889,6 +889,7 @@ func run(args []string) (resultErr error) {
 		Runtimes:           runtimes,
 		EnabledRuntimes:    computer.EnabledRuntimes,
 		RuntimeDiagnostics: diagnostics, WorkspaceGrants: encodedGrants,
+		WorkspaceGrantRoots: workspaceGrants,
 		StateDirectory:      computer.StateDirectory,
 		RuntimeHomeRoot:     filepath.Join(computer.StateDirectory, "runtime-homes"),
 		AntigravityHome:     antigravityHome,

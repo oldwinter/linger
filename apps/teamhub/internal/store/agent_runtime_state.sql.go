@@ -3124,6 +3124,49 @@ func (q *Queries) ListMaterializableAgentRuntimeRegistrationsAfter(ctx context.C
 	return items, nil
 }
 
+const listMessagesRoutineModelOverrides = `-- name: ListMessagesRoutineModelOverrides :many
+SELECT m.id AS message_id,
+       coalesce(m.fired_routine_id, '')::text AS fired_routine_id,
+       coalesce(rr.model_override, '')::text AS model_override
+FROM messages m
+LEFT JOIN room_reminders rr
+  ON rr.id = m.fired_routine_id
+ AND rr.tenant_id = m.tenant_id
+WHERE m.tenant_id = $1::text
+  AND m.id = ANY($2::text[])
+`
+
+type ListMessagesRoutineModelOverridesParams struct {
+	TenantID   string   `json:"tenant_id"`
+	MessageIds []string `json:"message_ids"`
+}
+
+type ListMessagesRoutineModelOverridesRow struct {
+	MessageID      string `json:"message_id"`
+	FiredRoutineID string `json:"fired_routine_id"`
+	ModelOverride  string `json:"model_override"`
+}
+
+func (q *Queries) ListMessagesRoutineModelOverrides(ctx context.Context, arg ListMessagesRoutineModelOverridesParams) ([]ListMessagesRoutineModelOverridesRow, error) {
+	rows, err := q.db.Query(ctx, listMessagesRoutineModelOverrides, arg.TenantID, arg.MessageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMessagesRoutineModelOverridesRow{}
+	for rows.Next() {
+		var i ListMessagesRoutineModelOverridesRow
+		if err := rows.Scan(&i.MessageID, &i.FiredRoutineID, &i.ModelOverride); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnedLocalComputers = `-- name: ListOwnedLocalComputers :many
 SELECT computer_id, display_name, status, credential_generation, active_operations, runtime_inventory, workspace_grants, runtime_diagnostics, last_seen_at, removed_at, created_at, updated_at, daemon_id, daemon_public_key, daemon_identity_version, platform, daemon_version, recommended_version, owner_tenant_id, owner_actor_id
 FROM runtime_local_computers
