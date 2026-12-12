@@ -100,7 +100,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = wi.tenant_id
@@ -462,6 +463,22 @@ terminal_counts AS (
      AND snooze.address = alert.address
     WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
       AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
+),
+tracking_item_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)::bigint AS active_tracking_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > sqlc.arg(now)::timestamptz)::bigint AS snoozed_tracking_items
+    FROM memory_index.tracking_items ti
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = ti.tenant_id
+     AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+     AND snooze.item_kind = 'tracking_item'
+     AND snooze.item_id = ti.id
+    WHERE ti.tenant_id = sqlc.arg(tenant_id)::text
+      AND ti.owner_actor_id = sqlc.arg(caller_actor_id)::text
+      AND ti.status = 'open'
+      AND ti.due_at IS NOT NULL
+      AND ti.due_at <= sqlc.arg(due_before)::timestamptz
 )
 SELECT
     decision_counts.active_decisions,
@@ -469,8 +486,10 @@ SELECT
     work_item_counts.active_work_items,
     work_item_counts.snoozed_work_items,
     terminal_counts.active_terminals,
-    terminal_counts.snoozed_terminals
-FROM decision_counts, work_item_counts, terminal_counts;
+    terminal_counts.snoozed_terminals,
+    tracking_item_counts.active_tracking_items,
+    tracking_item_counts.snoozed_tracking_items
+FROM decision_counts, work_item_counts, terminal_counts, tracking_item_counts;
 
 -- name: GetInboxDecisionAccess :one
 SELECT decision.id,
@@ -584,3 +603,42 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND actor_id = sqlc.arg(actor_id)::text
   AND item_kind = sqlc.arg(item_kind)::text
   AND item_id = sqlc.arg(item_id)::text;
+
+-- name: ListDueTrackingItemsForHuman :many
+-- Lists overdue and due-soon open Tracking Items owned by the signed-in Human
+-- in this Tenant, joined with per-Human inbox snooze state.
+SELECT ti.id,
+       ti.kind,
+       ti.content,
+       ti.due_at,
+       ti.due_text,
+       ti.source_ref,
+       ti.created_at,
+       ti.updated_at,
+       snooze.snoozed_until
+FROM memory_index.tracking_items ti
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = ti.tenant_id
+ AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+ AND snooze.item_kind = 'tracking_item'
+ AND snooze.item_id = ti.id
+WHERE ti.tenant_id = sqlc.arg(tenant_id)::text
+  AND ti.owner_actor_id = sqlc.arg(caller_actor_id)::text
+  AND ti.status = 'open'
+  AND ti.due_at IS NOT NULL
+  AND ti.due_at <= sqlc.arg(due_before)::timestamptz
+  AND (
+      sqlc.arg(include_snoozed)::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz
+  )
+ORDER BY ti.due_at ASC, ti.id ASC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: CheckInboxTrackingItemAccess :one
+SELECT ti.id
+FROM memory_index.tracking_items ti
+WHERE ti.tenant_id = sqlc.arg(tenant_id)::text
+  AND ti.owner_actor_id = sqlc.arg(caller_actor_id)::text
+  AND ti.id = sqlc.arg(tracking_item_id)::text
+  AND ti.status = 'open';

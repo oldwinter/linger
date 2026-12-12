@@ -2567,6 +2567,91 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/work-items": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Create an issue Work Item in the current Room, optionally nested under a parent with deliverables */
+    post: operations["createAgentCliWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/work-items/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List Work Items visible to the current Agent */
+    post: operations["listAgentCliWorkItems"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/work-items/get": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Get one Work Item visible to the current Agent including hierarchy and deliverables */
+    post: operations["getAgentCliWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/work-items/updates": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Update metadata, parent link, or structured deliverables on an assigned Work Item */
+    post: operations["updateAgentCliWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/work-items/transitions": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Transition an assigned Work Item's state with transactional Close Guard protection */
+    post: operations["transitionAgentCliWorkItem"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3006,6 +3091,7 @@ export interface components {
       | "profile_module_empty"
       | "payload_too_large"
       | "task_finish_conflict"
+      | "work_item_has_open_work"
       | "task_limit_reached"
       | "connection_not_found"
       | "connection_not_active"
@@ -3052,6 +3138,12 @@ export interface components {
       /** @description Effective Skill names the calling Agent can delegate. */
       available_skills?: string[];
       retry_after_seconds?: number;
+      /** @description Pending or authorizing decision IDs blocking a Work Item close. */
+      blocking_decision_ids?: string[];
+      /** @description Unresolved child Work Item IDs blocking a Work Item close. */
+      blocking_child_work_item_ids?: string[];
+      /** @description Active delegated Task execution status blocking a Work Item close. */
+      active_task_status?: string;
     };
     /** @description Safe error detail returned by the TeamHub Agent API. */
     AgentApiError: {
@@ -4468,11 +4560,24 @@ export interface components {
       title: string;
       questions: components["schemas"]["AgentAskUserQuestion"][];
     };
+    /** @enum {string} */
+    AgentAskUserLintTipRule:
+      | "prose_choices"
+      | "no_question"
+      | "long_question"
+      | "long_context"
+      | "jargon";
+    AgentAskUserLintTip: {
+      rule: components["schemas"]["AgentAskUserLintTipRule"];
+      message: string;
+    };
     AgentAskUserResponse: {
       interaction_id: components["schemas"]["Id"];
       message_id: components["schemas"]["Id"];
       /** @enum {string} */
       status: "pending";
+      /** @description Non-blocking phrasing tips from the 5-rule Ask Linter for future question cards. */
+      advice_tips?: components["schemas"]["AgentAskUserLintTip"][];
     };
     /** @description Infrastructure-owned active Run provenance plus one complete teamMD collaboration protocol document. TeamHub parses and validates the content, stores it as the owning Room's team.md, which Agents read through teamhub room protocol, and notifies every declared participant except the publishing Agent, including a separately appointed Orchestrator. TeamHub rejects the whole submission when any rule fails. */
     AgentCreateTeamMdRequest: {
@@ -6106,6 +6211,154 @@ export interface components {
       format: components["schemas"]["RoomJuryVerdictFormat"];
       verdict_card: components["schemas"]["JuryVerdictCard"];
       duplicate_request: boolean;
+    };
+    /** @enum {string} */
+    WorkItemPriority: "low" | "medium" | "high" | "urgent";
+    /** @enum {string} */
+    WorkItemDeliverableKind:
+      | "pr"
+      | "commit"
+      | "document"
+      | "report"
+      | "url"
+      | "artifact"
+      | "file"
+      | "other";
+    WorkItemDeliverable: {
+      kind: components["schemas"]["WorkItemDeliverableKind"];
+      label: string;
+      /** @description Optional URL, file path, commit SHA, or structured reference for the deliverable. */
+      ref?: string;
+      /** @description Optional concise summary of what this deliverable provides. */
+      summary?: string;
+    };
+    AgentCliWorkItemCreateRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      title: string;
+      /** @default  */
+      description: string;
+      priority?: components["schemas"]["WorkItemPriority"];
+      parent_work_item_id?: components["schemas"]["Id"];
+      assignee_actor_ids?: components["schemas"]["Id"][];
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+    };
+    /** @enum {string} */
+    WorkItemKind: "issue" | "task";
+    /** @enum {string} */
+    ActorKind: "human" | "agent";
+    /** @description Agent-visible collaboration identity. TeamHub retains and validates Tenant scope internally. */
+    AgentActorRef: {
+      id: components["schemas"]["Id"];
+      kind: components["schemas"]["ActorKind"];
+      display_name: string;
+    };
+    /** @enum {string} */
+    WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
+    WorkItemHierarchyRef: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+    };
+    AgentWorkItemAssignment: {
+      actor: components["schemas"]["AgentActorRef"];
+      assigned_by: components["schemas"]["AgentActorRef"];
+      assigned_at: components["schemas"]["Timestamp"];
+    };
+    AgentWorkItemAccessGrant: {
+      actor: components["schemas"]["AgentActorRef"];
+      granted_by: components["schemas"]["AgentActorRef"];
+      granted_at: components["schemas"]["Timestamp"];
+    };
+    AgentWorkItem: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      kind: components["schemas"]["WorkItemKind"];
+      title: string;
+      description: string;
+      referenced_actors: components["schemas"]["AgentActorRef"][];
+      priority: components["schemas"]["WorkItemPriority"];
+      state: components["schemas"]["WorkItemState"];
+      wait_reason?: string;
+      wake_source?: string;
+      snoozed_until?: components["schemas"]["Timestamp"];
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+      parent_work_item_id?: components["schemas"]["Id"];
+      parent_work_item?: components["schemas"]["WorkItemHierarchyRef"];
+      child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+      waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+      /** Format: int64 */
+      version: number;
+      created_by: components["schemas"]["AgentActorRef"];
+      updated_by: components["schemas"]["AgentActorRef"];
+      assignees: components["schemas"]["AgentWorkItemAssignment"][];
+      explicit_access_grants: components["schemas"]["AgentWorkItemAccessGrant"][];
+      origin_room_id?: components["schemas"]["Id"];
+      origin_message_id?: components["schemas"]["Id"];
+      work_room_id?: components["schemas"]["Id"];
+      archived_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    AgentCliWorkItemResponse: {
+      work_item: components["schemas"]["AgentWorkItem"];
+      replayed: boolean;
+    };
+    AgentCliWorkItemListRequest: {
+      state?: components["schemas"]["WorkItemState"];
+      kind?: components["schemas"]["WorkItemKind"];
+      parent_work_item_id?: components["schemas"]["Id"];
+      include_archived?: boolean;
+      cursor?: string;
+      /** @default 50 */
+      limit: number;
+    };
+    /** @description Opaque pagination cursor. Clients must not parse or modify it. */
+    Cursor: string;
+    PageMeta: {
+      /** @description Omitted when there is no next page. */
+      next_cursor?: components["schemas"]["Cursor"];
+      has_more: boolean;
+    };
+    AgentCliWorkItemListResponse: {
+      items: components["schemas"]["AgentWorkItem"][];
+      page: components["schemas"]["PageMeta"];
+    };
+    AgentCliWorkItemGetRequest: {
+      work_item_id: components["schemas"]["Id"];
+    };
+    AgentCliWorkItemUpdateRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      work_item_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      expected_version: number;
+      title?: string;
+      description?: string;
+      priority?: components["schemas"]["WorkItemPriority"];
+      wait_reason?: string;
+      wake_source?: string;
+      parent_work_item_id?: components["schemas"]["Id"];
+      clear_parent?: boolean;
+      external_links?: components["schemas"]["WorkItemExternalLink"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+    };
+    AgentCliWorkItemTransitionRequest: {
+      invocation_id: components["schemas"]["AgentInvocationId"];
+      work_item_id: components["schemas"]["Id"];
+      /** Format: int64 */
+      expected_version: number;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+      wait_reason?: string;
+      wake_source?: string;
+      force?: boolean;
+      force_reason?: string;
     };
   };
   responses: {
@@ -10983,6 +11236,158 @@ export interface operations {
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
       422: components["responses"]["UnprocessableEntity"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentCliWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCliWorkItemCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Work Item created (or idempotently replayed). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliWorkItemResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentCliWorkItems: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCliWorkItemListRequest"];
+      };
+    };
+    responses: {
+      /** @description Page of visible Work Items. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliWorkItemListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  getAgentCliWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCliWorkItemGetRequest"];
+      };
+    };
+    responses: {
+      /** @description Work Item detail. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliWorkItemResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  updateAgentCliWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCliWorkItemUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Work Item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliWorkItemResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  transitionAgentCliWorkItem: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCliWorkItemTransitionRequest"];
+      };
+    };
+    responses: {
+      /** @description Transitioned Work Item. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliWorkItemResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

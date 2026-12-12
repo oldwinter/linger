@@ -167,6 +167,7 @@ type App struct {
 	loginFailures                  *loginFailures
 	localSessionNonces             *localidentity.NonceCache
 	workItems                      *workitem.Service
+	waitingWatchdog                *workitem.WaitingWatchdog
 	reminders                      *reminder.Service
 	antigravityAccountsCaller      antigravityaccounts.Caller
 	taskExecutions                 *taskexecution.Service
@@ -689,6 +690,19 @@ func (a *App) registerAgentAuthorization() *agentauth.Service {
 
 func (a *App) registerTasks() {
 	a.workItems = workitem.New(a.pool)
+	a.waitingWatchdog = workitem.NewWaitingWatchdog(a.pool, workitem.WaitingWatchdogOptions{
+		Logger: a.logger,
+		WakeFn: func(ctx context.Context, tx pgx.Tx, wake workitem.WaitingWatchdogWake) error {
+			return reminder.EnqueueTx(ctx, tx, reminder.Wake{
+				Source:   reminder.SourceReview,
+				TenantID: wake.TenantID,
+				RoomID:   wake.RoomID,
+				Author:   wake.Author,
+				Agent:    wake.Agent,
+				Body:     wake.Body,
+			})
+		},
+	})
 	taskExecutionService := taskexecution.New(a.pool)
 	taskExecutionService.SetLogger(a.logger)
 	if a.reminders != nil {

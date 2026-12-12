@@ -12448,6 +12448,32 @@ export interface components {
     };
     /** @enum {string} */
     WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
+    WorkItemHierarchyRef: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+    };
+    /** @enum {string} */
+    WorkItemDeliverableKind:
+      | "pr"
+      | "commit"
+      | "document"
+      | "report"
+      | "url"
+      | "artifact"
+      | "file"
+      | "other";
+    WorkItemDeliverable: {
+      kind: components["schemas"]["WorkItemDeliverableKind"];
+      label: string;
+      /** @description Optional URL, file path, commit SHA, or structured reference for the deliverable. */
+      ref?: string;
+      /** @description Optional concise summary of what this deliverable provides. */
+      summary?: string;
+    };
     WorkItemAssignment: {
       actor: components["schemas"]["ActorRef"];
       assigned_by: components["schemas"]["ActorRef"];
@@ -12525,6 +12551,16 @@ export interface components {
       snoozed_until?: components["schemas"]["Timestamp"];
       /** @description Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item. */
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      /** @description Optional same-Tenant parent Work Item ID when this Work Item is a sub-item. */
+      parent_work_item_id?: components["schemas"]["Id"];
+      /** @description Summary of the parent Work Item when parent_work_item_id is set. */
+      parent_work_item?: components["schemas"]["WorkItemHierarchyRef"];
+      /** @description Active non-archived child Work Items parented to this Work Item. */
+      child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
+      /** @description Structured deliverables produced by or attached to this Work Item. */
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+      /** @description Timestamp when the 72-hour stranded-waiting watchdog last surfaced this Work Item. */
+      waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
       /** @description Present only while state is resolved. */
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
@@ -12589,15 +12625,37 @@ export interface components {
       snoozed_until?: components["schemas"]["Timestamp"];
       snoozed: boolean;
     };
+    /** @enum {string} */
+    NeedsYouInboxTrackingItemKind: "todo" | "question" | "meeting";
+    /** @description An overdue or due-soon open Tracking Item owned by the signed-in Human, unified into the Needs You inbox alongside pending decisions and blocked terminals. */
+    NeedsYouInboxTrackingItem: {
+      id: components["schemas"]["Id"];
+      kind: components["schemas"]["NeedsYouInboxTrackingItemKind"];
+      content: string;
+      due_at: components["schemas"]["Timestamp"];
+      due_text?: string;
+      source_ref: string;
+      overdue: boolean;
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      snoozed_until?: components["schemas"]["Timestamp"];
+      snoozed: boolean;
+    };
     NeedsYouInboxResponse: {
       generated_at: components["schemas"]["Timestamp"];
       counts: components["schemas"]["NeedsYouInboxCounts"];
       decisions: components["schemas"]["NeedsYouInboxDecisionItem"][];
       waiting_work_items: components["schemas"]["NeedsYouInboxWorkItemEntry"][];
       herdr_terminals: components["schemas"]["NeedsYouInboxHerdrTerminalItem"][];
+      /** @description Overdue or due-soon open Tracking Items owned by the signed-in Human. */
+      due_tracking_items?: components["schemas"]["NeedsYouInboxTrackingItem"][];
     };
     /** @enum {string} */
-    NeedsYouInboxItemKind: "decision" | "work_item" | "herdr_terminal";
+    NeedsYouInboxItemKind:
+      | "decision"
+      | "work_item"
+      | "herdr_terminal"
+      | "tracking_item";
     NeedsYouInboxSnoozeRequest: {
       item_kind: components["schemas"]["NeedsYouInboxItemKind"];
       item_id: string;
@@ -15109,7 +15167,10 @@ export interface components {
       origin_room_id?: components["schemas"]["Id"];
       /** @description Optional Personal Goal ID owned by the creator to link this Work Item to. */
       goal_id?: components["schemas"]["Id"];
+      /** @description Optional same-Tenant parent Work Item ID to nest this Work Item under. */
+      parent_work_item_id?: components["schemas"]["Id"];
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
     };
     UnifiedDocumentActor: components["schemas"]["ActorRef"];
     /** @enum {string} */
@@ -16149,6 +16210,12 @@ export interface components {
       goal_id?: components["schemas"]["Id"];
       /** @description When true, removes any linked Personal Goal from this Work Item. */
       clear_goal?: boolean;
+      /** @description Links this Work Item under a same-Tenant parent Work Item (cycles are rejected). */
+      parent_work_item_id?: components["schemas"]["Id"];
+      /** @description When true, detaches this Work Item from its parent Work Item. */
+      clear_parent?: boolean;
+      /** @description Replaces the Work Item's structured deliverables list. */
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
     };
     WorkItemTransitionRequest: {
       /** Format: int64 */
@@ -16160,6 +16227,10 @@ export interface components {
       wake_source?: string;
       /** @description Accepted only when entering resolved; reopening clears it. */
       resolution?: components["schemas"]["WorkItemResolution"];
+      /** @description When true while transitioning to resolved, overrides the Close Guard blocking on open decisions, unresolved children, or active task execution. Requires non-empty force_reason. */
+      force?: boolean;
+      /** @description Required audit reason when force is true; recorded on the Work Item transition activity and comment history. */
+      force_reason?: string;
     };
     /** @description Room-authorized public Task activities. Unfinished Runs are independent of history pagination; both lists may contain the same Run. History is newest first by Run creation. A Task without a work Room omits work_room_id. */
     TaskRuntimePresentationRunPage: {
@@ -16363,7 +16434,8 @@ export interface components {
       | "work_room_created"
       | "execution_control_requested"
       | "task_recovery_decision"
-      | "mandate_recorded";
+      | "mandate_recorded"
+      | "waiting_watchdog_notified";
     WorkItemActivity: {
       id: components["schemas"]["Id"];
       work_item_id: components["schemas"]["Id"];

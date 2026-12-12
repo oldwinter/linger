@@ -14,7 +14,8 @@ RETURNING id,tenant_id,number,kind,title,description,priority,state,resolution,v
           task_control_requested_at,task_control_payload,
           task_execution_updated_at,task_next_reconcile_at,task_worker_id,
           task_lease_token_hash,task_lease_generation,task_lease_expires_at, quiet,
-          wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id;
+          wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id,
+          parent_work_item_id,deliverables_json,waiting_watchdog_notified_at;
 
 -- name: CreateMessageCard :exec
 INSERT INTO message_cards(
@@ -46,7 +47,8 @@ SELECT id,tenant_id,number,kind,title,description,priority,state,resolution,vers
        task_control_requested_at,task_control_payload,
        task_execution_updated_at,task_next_reconcile_at,task_worker_id,
        task_lease_token_hash,task_lease_generation,task_lease_expires_at, quiet,
-       wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id
+       wait_reason,wake_source,snoozed_until,external_links,external_taint,goal_id,
+       parent_work_item_id,deliverables_json,waiting_watchdog_notified_at
 FROM work_items
 WHERE id=$1;
 

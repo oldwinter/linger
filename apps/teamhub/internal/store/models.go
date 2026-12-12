@@ -2950,6 +2950,9 @@ type WorkItem struct {
 	ExternalLinks                 []byte             `json:"external_links"`
 	ExternalTaint                 []byte             `json:"external_taint"`
 	GoalID                        pgtype.Text        `json:"goal_id"`
+	ParentWorkItemID              pgtype.Text        `json:"parent_work_item_id"`
+	DeliverablesJson              []byte             `json:"deliverables_json"`
+	WaitingWatchdogNotifiedAt     pgtype.Timestamptz `json:"waiting_watchdog_notified_at"`
 }
 
 type WorkItemAccessGrant struct {

@@ -4330,6 +4330,32 @@ export interface components {
     };
     /** @enum {string} */
     WorkItemResolution: "completed" | "failed" | "not_planned" | "duplicate";
+    WorkItemHierarchyRef: {
+      id: components["schemas"]["Id"];
+      /** Format: int64 */
+      number: number;
+      title: string;
+      state: components["schemas"]["WorkItemState"];
+      resolution?: components["schemas"]["WorkItemResolution"];
+    };
+    /** @enum {string} */
+    WorkItemDeliverableKind:
+      | "pr"
+      | "commit"
+      | "document"
+      | "report"
+      | "url"
+      | "artifact"
+      | "file"
+      | "other";
+    WorkItemDeliverable: {
+      kind: components["schemas"]["WorkItemDeliverableKind"];
+      label: string;
+      /** @description Optional URL, file path, commit SHA, or structured reference for the deliverable. */
+      ref?: string;
+      /** @description Optional concise summary of what this deliverable provides. */
+      summary?: string;
+    };
     AgentWorkItemAssignment: {
       actor: components["schemas"]["AgentActorRef"];
       assigned_by: components["schemas"]["AgentActorRef"];
@@ -4354,6 +4380,11 @@ export interface components {
       wake_source?: string;
       snoozed_until?: components["schemas"]["Timestamp"];
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      parent_work_item_id?: components["schemas"]["Id"];
+      parent_work_item?: components["schemas"]["WorkItemHierarchyRef"];
+      child_work_items?: components["schemas"]["WorkItemHierarchyRef"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
+      waiting_watchdog_notified_at?: components["schemas"]["Timestamp"];
       resolution?: components["schemas"]["WorkItemResolution"];
       /** Format: int64 */
       version: number;
@@ -4393,7 +4424,10 @@ export interface components {
       /** @description Initial assignees. When present, origin_room_id is required and every assignee must be a current member of that Origin Room in the rebound Agent's Tenant. */
       assignee_actor_ids?: components["schemas"]["Id"][];
       origin_room_id?: components["schemas"]["Id"];
+      /** @description Optional same-Tenant parent Work Item ID to nest this Work Item under. */
+      parent_work_item_id?: components["schemas"]["Id"];
       external_links?: components["schemas"]["WorkItemExternalLink"][];
+      deliverables?: components["schemas"]["WorkItemDeliverable"][];
     };
     /** @description Managed Task identity derived from the current frozen participant snapshot. It is not a projection of mutable Work Item Assignment or access relations. */
     AgentParticipantTaskResolution: {
@@ -4412,6 +4446,10 @@ export interface components {
       wake_source?: string;
       /** @description Accepted only when entering resolved; reopening clears it. */
       resolution?: components["schemas"]["WorkItemResolution"];
+      /** @description When true while transitioning to resolved, overrides the Close Guard blocking on open decisions, unresolved children, or active task execution. Requires non-empty force_reason. */
+      force?: boolean;
+      /** @description Required audit reason when force is true; recorded on the Work Item transition activity and comment history. */
+      force_reason?: string;
     };
     WorkItemCommentTextSegment: {
       /**

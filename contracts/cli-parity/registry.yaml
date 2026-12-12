@@ -3388,16 +3388,22 @@ operations:
     path: /v0/tenants/{tenantId}/work-items
     operation_id: listWorkItems
     domain: work-items
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Work Items UI workflow endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - work-item
+      - list
+    server_action: work_item_list
   - method: POST
     path: /v0/tenants/{tenantId}/work-items
     operation_id: createWorkItem
     domain: work-items
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Work Items UI workflow endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - work-item
+      - create
+    server_action: work_item_create
   - method: GET
     path: /v0/url-preview/framing
     operation_id: getUrlPreviewFraming
@@ -3552,16 +3558,22 @@ operations:
     path: /v0/work-items/{workItemId}
     operation_id: getWorkItem
     domain: work-items
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Work Items UI workflow endpoint.
+    status: mapped
+    tier: A
+    mapped_cli:
+      - work-item
+      - get
+    server_action: work_item_get
   - method: PATCH
     path: /v0/work-items/{workItemId}
     operation_id: updateWorkItem
     domain: work-items
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Work Items UI workflow endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - work-item
+      - update
+    server_action: work_item_update
   - method: DELETE
     path: /v0/work-items/{workItemId}/access-grants/{actorId}
     operation_id: deleteWorkItemAccessGrant
@@ -3670,9 +3682,12 @@ operations:
     path: /v0/work-items/{workItemId}/transitions
     operation_id: transitionWorkItem
     domain: work-items
-    status: exempt
-    exemption_reason: ui_workflow_only
-    notes: Human Work Items UI workflow endpoint.
+    status: mapped
+    tier: B
+    mapped_cli:
+      - work-item
+      - close
+    server_action: work_item_transition
   - method: POST
     path: /v0/work-items/{workItemId}/unarchive
     operation_id: unarchiveWorkItem

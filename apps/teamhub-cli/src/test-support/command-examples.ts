@@ -515,6 +515,35 @@ export const commandExamples: Record<string, string[]> = {
     "--reason",
     "Superseded by SSO",
   ],
+  work_item_list: ["--state", "open"],
+  work_item_get: ["wi_example_1"],
+  work_item_create: [
+    "--title",
+    "Verify migration rollback",
+    "--parent",
+    "wi_parent_1",
+    "--deliverables",
+    '[{"kind":"pr","label":"PR #848","ref":"https://github.com/oldwinter/linger/pull/848"}]',
+  ],
+  work_item_update: [
+    "wi_example_1",
+    "--version",
+    "1",
+    "--parent",
+    "wi_parent_1",
+    "--deliverables",
+    '[{"kind":"report","label":"Audit","ref":"docs/audit.md"}]',
+  ],
+  work_item_transition: [
+    "wi_example_1",
+    "--version",
+    "2",
+    "--resolution",
+    "completed",
+    "--force",
+    "--reason",
+    "Verified manually",
+  ],
 };
 
 export const fileExamples = [
@@ -606,4 +635,108 @@ export function memoryForgetMockPayload(body: {
     },
     total_affected: 5,
   };
+}
+
+export function agentWorkItemMockPayload(
+  overrides?: Partial<{
+    id: string;
+    state: "open" | "in_progress" | "waiting" | "resolved";
+    resolution?: "completed" | "failed" | "not_planned" | "duplicate";
+    version: number;
+  }>,
+) {
+  const actor = {
+    id: "actor_agent_1",
+    kind: "agent" as const,
+    display_name: "Codex",
+  };
+  return {
+    id: overrides?.id ?? "wi_example_1",
+    number: 42,
+    kind: "issue" as const,
+    title: "Verify migration rollback",
+    description: "",
+    referenced_actors: [],
+    priority: "medium" as const,
+    state: overrides?.state ?? "open",
+    ...(overrides?.resolution ? { resolution: overrides.resolution } : {}),
+    version: overrides?.version ?? 1,
+    created_by: actor,
+    updated_by: actor,
+    assignees: [
+      {
+        actor,
+        assigned_by: actor,
+        assigned_at: "2026-12-12T10:00:00Z",
+      },
+    ],
+    explicit_access_grants: [],
+    parent_work_item_id: "wi_parent_1",
+    parent_work_item: {
+      id: "wi_parent_1",
+      number: 40,
+      title: "Phase 3A rollout",
+      state: "in_progress" as const,
+    },
+    child_work_items: [],
+    external_links: [],
+    deliverables: [
+      {
+        kind: "pr" as const,
+        label: "PR #848",
+        ref: "https://github.com/oldwinter/linger/pull/848",
+      },
+    ],
+    origin_room_id: "room_one",
+    created_at: "2026-12-12T10:00:00Z",
+    updated_at: "2026-12-12T10:05:00Z",
+  };
+}
+
+export async function optionalAgentDomainMockResponse(
+  endpoint: string,
+  request: Request,
+): Promise<Response | undefined> {
+  if (endpoint === "/api/agent/v1/memory/forget") {
+    const body = (await request.json()) as {
+      fact: string;
+      scope?: "all" | "user" | "agent" | "knowledge";
+    };
+    return Response.json(memoryForgetMockPayload(body));
+  }
+  if (endpoint === "/api/agent/v1/work-items") {
+    return Response.json({
+      work_item: agentWorkItemMockPayload(),
+      replayed: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/work-items/query") {
+    return Response.json({
+      items: [agentWorkItemMockPayload()],
+      page: { has_more: false },
+    });
+  }
+  if (endpoint === "/api/agent/v1/work-items/get") {
+    return Response.json({
+      work_item: agentWorkItemMockPayload(),
+      replayed: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/work-items/updates") {
+    return Response.json({
+      work_item: agentWorkItemMockPayload({ version: 2 }),
+      replayed: false,
+    });
+  }
+  if (endpoint === "/api/agent/v1/work-items/transitions") {
+    return Response.json({
+      work_item: agentWorkItemMockPayload({
+        state: "resolved",
+        resolution: "completed",
+        version: 3,
+      }),
+      replayed: false,
+    });
+  }
+  return undefined;
 }

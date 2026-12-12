@@ -1712,6 +1712,16 @@ paths:
     $ref: "../paths/agent-jury.yaml#/debates"
   /api/agent/v1/rooms/jury-verdicts:
     $ref: "../paths/agent-jury.yaml#/roomVerdicts"
+  /api/agent/v1/work-items:
+    $ref: "../paths/agent-work-items.yaml#/create"
+  /api/agent/v1/work-items/query:
+    $ref: "../paths/agent-work-items.yaml#/query"
+  /api/agent/v1/work-items/get:
+    $ref: "../paths/agent-work-items.yaml#/get"
+  /api/agent/v1/work-items/updates:
+    $ref: "../paths/agent-work-items.yaml#/updates"
+  /api/agent/v1/work-items/transitions:
+    $ref: "../paths/agent-work-items.yaml#/transitions"
 components:
   schemas:
     AgentMessageCommitMetadata:

@@ -1,0 +1,169 @@
+create:
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentCliWorkItem
+    summary: Create an issue Work Item in the current Room, optionally nested under a parent with deliverables
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemCreateRequest"
+    responses:
+      "200":
+        description: Work Item created (or idempotently replayed).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+query:
+  post:
+    tags: [Agent Business API]
+    operationId: listAgentCliWorkItems
+    summary: List Work Items visible to the current Agent
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemListRequest"
+    responses:
+      "200":
+        description: Page of visible Work Items.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+get:
+  post:
+    tags: [Agent Business API]
+    operationId: getAgentCliWorkItem
+    summary: Get one Work Item visible to the current Agent including hierarchy and deliverables
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemGetRequest"
+    responses:
+      "200":
+        description: Work Item detail.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+updates:
+  post:
+    tags: [Agent Business API]
+    operationId: updateAgentCliWorkItem
+    summary: Update metadata, parent link, or structured deliverables on an assigned Work Item
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemUpdateRequest"
+    responses:
+      "200":
+        description: Updated Work Item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+transitions:
+  post:
+    tags: [Agent Business API]
+    operationId: transitionAgentCliWorkItem
+    summary: Transition an assigned Work Item's state with transactional Close Guard protection
+    security:
+      - agentBearer: []
+    x-deadline-ms: 10000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemTransitionRequest"
+    responses:
+      "200":
+        description: Transitioned Work Item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-work-items.yaml#/components/schemas/AgentCliWorkItemResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

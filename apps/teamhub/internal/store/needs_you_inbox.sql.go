@@ -49,6 +49,28 @@ func (q *Queries) CheckInboxHerdrTerminalAccess(ctx context.Context, arg CheckIn
 	return i, err
 }
 
+const checkInboxTrackingItemAccess = `-- name: CheckInboxTrackingItemAccess :one
+SELECT ti.id
+FROM memory_index.tracking_items ti
+WHERE ti.tenant_id = $1::text
+  AND ti.owner_actor_id = $2::text
+  AND ti.id = $3::text
+  AND ti.status = 'open'
+`
+
+type CheckInboxTrackingItemAccessParams struct {
+	TenantID       string `json:"tenant_id"`
+	CallerActorID  string `json:"caller_actor_id"`
+	TrackingItemID string `json:"tracking_item_id"`
+}
+
+func (q *Queries) CheckInboxTrackingItemAccess(ctx context.Context, arg CheckInboxTrackingItemAccessParams) (string, error) {
+	row := q.db.QueryRow(ctx, checkInboxTrackingItemAccess, arg.TenantID, arg.CallerActorID, arg.TrackingItemID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
 const checkInboxWorkItemAccess = `-- name: CheckInboxWorkItemAccess :one
 SELECT wi.id
 FROM work_items wi
@@ -251,6 +273,22 @@ terminal_counts AS (
      AND snooze.address = alert.address
     WHERE alert.tenant_id = $3::text
       AND alert.owner_actor_id = $2::text
+),
+tracking_item_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= $1::timestamptz)::bigint AS active_tracking_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > $1::timestamptz)::bigint AS snoozed_tracking_items
+    FROM memory_index.tracking_items ti
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = ti.tenant_id
+     AND snooze.actor_id = $2::text
+     AND snooze.item_kind = 'tracking_item'
+     AND snooze.item_id = ti.id
+    WHERE ti.tenant_id = $3::text
+      AND ti.owner_actor_id = $2::text
+      AND ti.status = 'open'
+      AND ti.due_at IS NOT NULL
+      AND ti.due_at <= $4::timestamptz
 )
 SELECT
     decision_counts.active_decisions,
@@ -258,30 +296,40 @@ SELECT
     work_item_counts.active_work_items,
     work_item_counts.snoozed_work_items,
     terminal_counts.active_terminals,
-    terminal_counts.snoozed_terminals
-FROM decision_counts, work_item_counts, terminal_counts
+    terminal_counts.snoozed_terminals,
+    tracking_item_counts.active_tracking_items,
+    tracking_item_counts.snoozed_tracking_items
+FROM decision_counts, work_item_counts, terminal_counts, tracking_item_counts
 `
 
 type CountNeedsYouInboxForHumanParams struct {
 	Now           pgtype.Timestamptz `json:"now"`
 	CallerActorID string             `json:"caller_actor_id"`
 	TenantID      string             `json:"tenant_id"`
+	DueBefore     pgtype.Timestamptz `json:"due_before"`
 }
 
 type CountNeedsYouInboxForHumanRow struct {
-	ActiveDecisions  int64 `json:"active_decisions"`
-	SnoozedDecisions int64 `json:"snoozed_decisions"`
-	ActiveWorkItems  int64 `json:"active_work_items"`
-	SnoozedWorkItems int64 `json:"snoozed_work_items"`
-	ActiveTerminals  int64 `json:"active_terminals"`
-	SnoozedTerminals int64 `json:"snoozed_terminals"`
+	ActiveDecisions      int64 `json:"active_decisions"`
+	SnoozedDecisions     int64 `json:"snoozed_decisions"`
+	ActiveWorkItems      int64 `json:"active_work_items"`
+	SnoozedWorkItems     int64 `json:"snoozed_work_items"`
+	ActiveTerminals      int64 `json:"active_terminals"`
+	SnoozedTerminals     int64 `json:"snoozed_terminals"`
+	ActiveTrackingItems  int64 `json:"active_tracking_items"`
+	SnoozedTrackingItems int64 `json:"snoozed_tracking_items"`
 }
 
 // Counts active and snoozed inbox items for one Human in one Tenant without
 // truncating counts at the SQL page limit. Uses single-pass conditional
 // aggregation (FILTER) per category instead of duplicate active/snoozed scans.
 func (q *Queries) CountNeedsYouInboxForHuman(ctx context.Context, arg CountNeedsYouInboxForHumanParams) (CountNeedsYouInboxForHumanRow, error) {
-	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman, arg.Now, arg.CallerActorID, arg.TenantID)
+	row := q.db.QueryRow(ctx, countNeedsYouInboxForHuman,
+		arg.Now,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.DueBefore,
+	)
 	var i CountNeedsYouInboxForHumanRow
 	err := row.Scan(
 		&i.ActiveDecisions,
@@ -290,6 +338,8 @@ func (q *Queries) CountNeedsYouInboxForHuman(ctx context.Context, arg CountNeeds
 		&i.SnoozedWorkItems,
 		&i.ActiveTerminals,
 		&i.SnoozedTerminals,
+		&i.ActiveTrackingItems,
+		&i.SnoozedTrackingItems,
 	)
 	return i, err
 }
@@ -380,6 +430,96 @@ func (q *Queries) GetInboxDecisionAccess(ctx context.Context, arg GetInboxDecisi
 	var i GetInboxDecisionAccessRow
 	err := row.Scan(&i.ID, &i.CanDecide)
 	return i, err
+}
+
+const listDueTrackingItemsForHuman = `-- name: ListDueTrackingItemsForHuman :many
+SELECT ti.id,
+       ti.kind,
+       ti.content,
+       ti.due_at,
+       ti.due_text,
+       ti.source_ref,
+       ti.created_at,
+       ti.updated_at,
+       snooze.snoozed_until
+FROM memory_index.tracking_items ti
+LEFT JOIN needs_you_inbox_snoozes snooze
+  ON snooze.tenant_id = ti.tenant_id
+ AND snooze.actor_id = $1::text
+ AND snooze.item_kind = 'tracking_item'
+ AND snooze.item_id = ti.id
+WHERE ti.tenant_id = $2::text
+  AND ti.owner_actor_id = $1::text
+  AND ti.status = 'open'
+  AND ti.due_at IS NOT NULL
+  AND ti.due_at <= $3::timestamptz
+  AND (
+      $4::boolean
+      OR snooze.snoozed_until IS NULL
+      OR snooze.snoozed_until <= $5::timestamptz
+  )
+ORDER BY ti.due_at ASC, ti.id ASC
+LIMIT $6::int
+`
+
+type ListDueTrackingItemsForHumanParams struct {
+	CallerActorID  string             `json:"caller_actor_id"`
+	TenantID       string             `json:"tenant_id"`
+	DueBefore      pgtype.Timestamptz `json:"due_before"`
+	IncludeSnoozed bool               `json:"include_snoozed"`
+	Now            pgtype.Timestamptz `json:"now"`
+	PageLimit      int32              `json:"page_limit"`
+}
+
+type ListDueTrackingItemsForHumanRow struct {
+	ID           string             `json:"id"`
+	Kind         string             `json:"kind"`
+	Content      string             `json:"content"`
+	DueAt        pgtype.Timestamptz `json:"due_at"`
+	DueText      pgtype.Text        `json:"due_text"`
+	SourceRef    string             `json:"source_ref"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	SnoozedUntil pgtype.Timestamptz `json:"snoozed_until"`
+}
+
+// Lists overdue and due-soon open Tracking Items owned by the signed-in Human
+// in this Tenant, joined with per-Human inbox snooze state.
+func (q *Queries) ListDueTrackingItemsForHuman(ctx context.Context, arg ListDueTrackingItemsForHumanParams) ([]ListDueTrackingItemsForHumanRow, error) {
+	rows, err := q.db.Query(ctx, listDueTrackingItemsForHuman,
+		arg.CallerActorID,
+		arg.TenantID,
+		arg.DueBefore,
+		arg.IncludeSnoozed,
+		arg.Now,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDueTrackingItemsForHumanRow{}
+	for rows.Next() {
+		var i ListDueTrackingItemsForHumanRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Content,
+			&i.DueAt,
+			&i.DueText,
+			&i.SourceRef,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.SnoozedUntil,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listHerdrCoreTerminalAlertsForHuman = `-- name: ListHerdrCoreTerminalAlertsForHuman :many
@@ -799,7 +939,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = wi.tenant_id
@@ -921,6 +1062,9 @@ type ListWaitingWorkItemsForHumanRow struct {
 	ExternalLinks                 []byte             `json:"external_links"`
 	ExternalTaint                 []byte             `json:"external_taint"`
 	GoalID                        pgtype.Text        `json:"goal_id"`
+	ParentWorkItemID              pgtype.Text        `json:"parent_work_item_id"`
+	DeliverablesJson              []byte             `json:"deliverables_json"`
+	WaitingWatchdogNotifiedAt     pgtype.Timestamptz `json:"waiting_watchdog_notified_at"`
 }
 
 // Lists non-archived Work Items in waiting state or delegated Tasks waiting for
@@ -984,6 +1128,9 @@ func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWait
 			&i.ExternalLinks,
 			&i.ExternalTaint,
 			&i.GoalID,
+			&i.ParentWorkItemID,
+			&i.DeliverablesJson,
+			&i.WaitingWatchdogNotifiedAt,
 		); err != nil {
 			return nil, err
 		}

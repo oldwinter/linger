@@ -47,6 +47,10 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 	if err != nil {
 		return nil, err
 	}
+	parentRefs, childRefs, err := loadHierarchySummaries(ctx, queries, records[0].TenantID, records, workItemIDs)
+	if err != nil {
+		return nil, err
+	}
 	goalTitles := map[string]string{}
 	if len(goalIDSet) > 0 {
 		goalIDs := make([]string, 0, len(goalIDSet))
@@ -120,8 +124,10 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 			ID: record.ID, TenantID: record.TenantID, Number: record.Number, Kind: record.Kind,
 			Title: record.Title, Description: record.Description, Priority: record.Priority,
 			State: record.State, Version: record.Version,
-			ExternalLinks: DecodeExternalLinks(record.ExternalLinks),
-			CreatedBy:     actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
+			ExternalLinks:  DecodeExternalLinks(record.ExternalLinks),
+			Deliverables:   DecodeDeliverables(record.DeliverablesJson),
+			ChildWorkItems: nonNilHierarchyRefs(childRefs[record.ID]),
+			CreatedBy:      actorMap[record.CreatedByActorID], UpdatedBy: actorMap[record.UpdatedByActorID],
 			ReferencedActors:     nonNilActors(referenceMap[record.ID]),
 			Assignees:            nonNilAssignments(assignmentMap[record.ID]),
 			ExplicitAccessGrants: nonNilAccessGrants(grantMap[record.ID]),
@@ -140,6 +146,17 @@ func loadItemsForViewer(ctx context.Context, queries *store.Queries, records []s
 		if record.SnoozedUntil.Valid {
 			snoozedAt := record.SnoozedUntil.Time
 			item.SnoozedUntil = &snoozedAt
+		}
+		if record.ParentWorkItemID.Valid && record.ParentWorkItemID.String != "" {
+			parentID := record.ParentWorkItemID.String
+			item.ParentWorkItemID = &parentID
+			if ref, ok := parentRefs[parentID]; ok {
+				item.ParentWorkItem = ref
+			}
+		}
+		if record.WaitingWatchdogNotifiedAt.Valid {
+			notifiedAt := record.WaitingWatchdogNotifiedAt.Time
+			item.WaitingWatchdogNotifiedAt = &notifiedAt
 		}
 		if record.ArchivedAt.Valid {
 			item.ArchivedAt = &record.ArchivedAt.Time

@@ -655,6 +655,12 @@ export type TeamHubWorkItemExternalLink =
   components["schemas"]["WorkItemExternalLink"];
 export type TeamHubWorkItemExternalLinkKind =
   components["schemas"]["WorkItemExternalLinkKind"];
+export type TeamHubWorkItemDeliverable =
+  components["schemas"]["WorkItemDeliverable"];
+export type TeamHubWorkItemDeliverableKind =
+  components["schemas"]["WorkItemDeliverableKind"];
+export type TeamHubWorkItemHierarchyRef =
+  components["schemas"]["WorkItemHierarchyRef"];
 export type TeamHubNeedsYouInbox =
   components["schemas"]["NeedsYouInboxResponse"];
 export type TeamHubNeedsYouCounts =
@@ -665,6 +671,8 @@ export type TeamHubNeedsYouWorkItemEntry =
   components["schemas"]["NeedsYouInboxWorkItemEntry"];
 export type TeamHubNeedsYouHerdrTerminalItem =
   components["schemas"]["NeedsYouInboxHerdrTerminalItem"];
+export type TeamHubNeedsYouTrackingItem =
+  components["schemas"]["NeedsYouInboxTrackingItem"];
 export type TeamHubNeedsYouItemKind =
   components["schemas"]["NeedsYouInboxItemKind"];
 export type TeamHubNeedsYouSnoozeResponse =

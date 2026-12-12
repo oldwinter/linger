@@ -145,6 +145,7 @@ function makeDecision(
 }
 
 function setupRuntime(options?: {
+  blockCloseWithOpenWork?: boolean;
   decisions?: TeamHubNeedsYouDecisionItem[];
   items?: TeamHubWorkItem[];
   lookAroundEnabled?: boolean;
@@ -309,9 +310,42 @@ function setupRuntime(options?: {
     "/v0/work-items/{workItemId}/transitions",
     ({ body, params }) => {
       const payload = body as {
+        force?: boolean;
+        force_reason?: string;
         resolution?: TeamHubWorkItem["resolution"];
         state: TeamHubWorkItem["state"];
       };
+      if (
+        options?.blockCloseWithOpenWork &&
+        payload.state === "resolved" &&
+        !payload.force
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "WORK_ITEM_HAS_OPEN_WORK",
+              details: [
+                {
+                  code: "pending_decision",
+                  field: "decisions",
+                  reason: "dec-1",
+                },
+                {
+                  code: "open_child_work_item",
+                  field: "children",
+                  reason: "#78 Verify child task [in_progress] (wi-child)",
+                },
+              ],
+              message: "work item has open work blocking close",
+              request_id: "req-close-guard",
+            },
+          }),
+          {
+            headers: { "Content-Type": "application/json" },
+            status: 409,
+          },
+        );
+      }
       spies.transitions.push({ id: params.workItemId, ...payload });
       const idx = state.items.findIndex(
         (item) => item.id === params.workItemId,
@@ -836,5 +870,128 @@ describe("AgentTaskSidebarPanel", () => {
         { enabled: false, id: "routine-morning" },
       ]),
     );
+  });
+
+  it("displays parent/child hierarchy, deliverables, and handles Close Guard force-close with reason", async () => {
+    const parent = makeItem({
+      child_work_items: [
+        {
+          id: "wi-child",
+          number: 78,
+          state: "in_progress",
+          title: "Verify child task",
+        },
+        {
+          id: "wi-child-done",
+          number: 79,
+          resolution: "completed",
+          state: "resolved",
+          title: "Shipped subtask",
+        },
+      ],
+      deliverables: [
+        {
+          kind: "pr",
+          label: "PR #850",
+          ref: "https://github.com/oldwinter/linger/pull/850",
+          summary: "Main rollout PR",
+        },
+        {
+          kind: "report",
+          label: "Audit report",
+          ref: "docs/audit.md",
+        },
+      ],
+      id: "wi-parent",
+      number: 77,
+      state: "in_progress",
+      title: "Coordinate Phase 3A",
+    });
+    const child = makeItem({
+      id: "wi-child",
+      number: 78,
+      parent_work_item: {
+        id: "wi-parent",
+        number: 77,
+        state: "in_progress",
+        title: "Coordinate Phase 3A",
+      },
+      parent_work_item_id: "wi-parent",
+      state: "in_progress",
+      title: "Verify child task",
+    });
+
+    const { runtime, spies } = setupRuntime({
+      blockCloseWithOpenWork: true,
+      decisions: [],
+      items: [parent, child],
+    });
+    renderPanel(runtime);
+
+    const parentRow = await screen.findByTestId("agent-task-row-wi-parent");
+    fireEvent.click(within(parentRow).getByRole("button", { name: /#77/ }));
+    const detail = await screen.findByTestId("agent-task-item-detail");
+
+    // Hierarchy and deliverables render cleanly.
+    const hierarchy = within(detail).getByTestId(
+      "agent-task-hierarchy-section",
+    );
+    expect(within(hierarchy).getByText("1 / 2 done")).toBeVisible();
+    expect(within(hierarchy).getByText("Verify child task")).toBeVisible();
+
+    const deliverables = within(detail).getByTestId(
+      "agent-task-deliverables-section",
+    );
+    expect(within(deliverables).getByText("PR #850")).toBeVisible();
+    expect(within(deliverables).getByText("docs/audit.md")).toBeVisible();
+
+    // Clicking Close triggers WORK_ITEM_HAS_OPEN_WORK Close Guard banner.
+    fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+    const banner = await within(detail).findByTestId("close-guard-banner");
+    expect(banner).toHaveTextContent("Open work is blocking close");
+    expect(banner).toHaveTextContent("Pending decision (dec-1)");
+    expect(banner).toHaveTextContent("#78 Verify child task");
+
+    // Expand Force close with reason form and submit.
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Force close with reason" }),
+    );
+    const confirmBtn = within(banner).getByRole("button", {
+      name: "Confirm force close",
+    });
+    expect(confirmBtn).toBeDisabled();
+    fireEvent.change(within(banner).getByLabelText("Force close reason"), {
+      target: { value: "Verified out of band" },
+    });
+    expect(confirmBtn).toBeEnabled();
+    fireEvent.click(confirmBtn);
+
+    await waitFor(() =>
+      expect(spies.transitions).toContainEqual(
+        expect.objectContaining({
+          force: true,
+          force_reason: "Verified out of band",
+          id: "wi-parent",
+          resolution: "completed",
+          state: "resolved",
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(within(detail).queryByTestId("close-guard-banner")).toBeNull(),
+    );
+
+    // Click child sub-item to navigate to child detail and confirm parent link.
+    fireEvent.click(
+      within(
+        within(detail).getByTestId("agent-task-hierarchy-section"),
+      ).getByRole("button", { name: /Verify child task/ }),
+    );
+    await waitFor(() => expect(within(detail).getByText("#78")).toBeVisible());
+    expect(
+      within(
+        within(detail).getByTestId("agent-task-hierarchy-section"),
+      ).getByRole("button", { name: /Coordinate Phase 3A/ }),
+    ).toBeVisible();
   });
 });
