@@ -351,6 +351,20 @@ export function RoomTaskSidebarImpl({
         );
         onActiveMessageChange?.(null);
       }}
+      onOpenAgentSettings={(actorId, initialSubTab) => {
+        const actor = actors.items.find(
+          (candidate) => candidate.id === actorId,
+        );
+        setTabState(
+          openPanelTab(scope, {
+            actorId,
+            agentInfoTab: initialSubTab ?? "basic",
+            kind: "agentInfo",
+            title: actor?.display_name ?? "",
+          }),
+        );
+        onActiveMessageChange?.(null);
+      }}
       onOpenProfile={onOpenProfile}
       onOpenRoomSettings={onOpenRoomSettings}
       onRestoreClosed={() => {
@@ -401,6 +415,16 @@ function openPanelCreationChoice(
       kind: "agentInfo",
       actorId: directPeer.id,
       title: directPeer.display_name,
+    });
+  }
+  if (choice === "agentTasks") {
+    return openPanelTab(scope, {
+      kind: "agentTasks",
+      actorId: directPeer?.kind === "agent" ? directPeer.id : undefined,
+      title:
+        directPeer?.kind === "agent"
+          ? directPeer.display_name
+          : PANEL_COLLECTION_TAB_TITLES.agentTasks,
     });
   }
   return openPanelTab(scope, {

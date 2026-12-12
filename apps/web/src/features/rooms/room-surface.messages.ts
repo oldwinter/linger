@@ -28,6 +28,8 @@ export const roomSurfaceMessages = defineMessages("chat", {
   sidebar: "Sidebar",
   showSidebar: "Show sidebar",
   hideSidebar: "Hide sidebar",
+  showTaskPanel: "Open task sidebar",
+  hideTaskPanel: "Close task sidebar",
   loadingPanelSidebar: "Loading panel sidebar",
   loadingSidebar: "Loading sidebar...",
   loggingOut: "Logging out",

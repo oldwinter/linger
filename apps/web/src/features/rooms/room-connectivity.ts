@@ -11,10 +11,14 @@ import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runt
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import type { SearchRoomScope } from "@/features/search/room-search-scope";
 
-import type { PanelTabKind } from "./task-sidebar/panel-tab-types";
+import type {
+  PanelAgentInfoSubTab,
+  PanelTabKind,
+} from "./task-sidebar/panel-tab-types";
 
 export interface OpenPanelTabInput {
   kind: PanelTabKind;
+  agentInfoTab?: PanelAgentInfoSubTab;
   activityRunStatusId?: string;
   activityRunId?: string;
   activityRoomId?: string;

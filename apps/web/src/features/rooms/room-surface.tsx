@@ -8,6 +8,7 @@ import {
 import {
   Archive02Icon,
   ArchiveRestoreIcon,
+  CheckListIcon,
   Clock01Icon,
   Delete02Icon,
   FileAddIcon,
@@ -114,7 +115,14 @@ import {
   panelTabKey,
   type PanelTabScope,
 } from "./task-sidebar/panel-tab-types";
-import { readPanelSidebarWidth } from "./task-sidebar/panel-width";
+import {
+  readAgentTaskSidebarPinned,
+  writeAgentTaskSidebarPinned,
+} from "./task-sidebar/agent-task-sidebar/agent-task-sidebar-storage";
+import {
+  PANEL_SIDEBAR_OVERLAY_BREAKPOINT,
+  readPanelSidebarWidth,
+} from "./task-sidebar/panel-width";
 import { AuthenticatedRouteLoading } from "./route-loading-surface";
 import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
@@ -628,6 +636,76 @@ function RoomSurfaceContent({
     roomSurfaceRef,
   });
 
+  const taskPanelAgentPeer =
+    room.kind === "direct" && room.direct_peer?.kind === "agent"
+      ? room.direct_peer
+      : undefined;
+  const taskPanelTabId = taskPanelAgentPeer
+    ? panelTabKey("agentTasks", { actorId: taskPanelAgentPeer.id })
+    : panelTabKey("agentTasks", {});
+  const taskPanelOpen = panelOpen && activePanelTabId === taskPanelTabId;
+
+  const handleClosePanel = useCallback(() => {
+    if (taskPanelOpen) {
+      writeAgentTaskSidebarPinned(identity.account.id, false);
+    }
+    closePanel();
+  }, [closePanel, identity.account.id, taskPanelOpen]);
+
+  const toggleTaskPanel = useCallback(() => {
+    if (taskPanelOpen) {
+      writeAgentTaskSidebarPinned(identity.account.id, false);
+      closePanel();
+      return;
+    }
+    writeAgentTaskSidebarPinned(identity.account.id, true);
+    openPanelTabFromRoom({
+      kind: "agentTasks",
+      actorId: taskPanelAgentPeer?.id,
+      title:
+        taskPanelAgentPeer?.display_name ??
+        PANEL_COLLECTION_TAB_TITLES.agentTasks,
+    });
+  }, [
+    closePanel,
+    identity.account.id,
+    openPanelTabFromRoom,
+    taskPanelAgentPeer?.display_name,
+    taskPanelAgentPeer?.id,
+    taskPanelOpen,
+  ]);
+
+  const autoRestoreTaskPanelRef = useRef<string | null>(null);
+  useEffect(() => {
+    const scopeKey = `${identity.account.id}:${tenantId}:${roomId}`;
+    if (autoRestoreTaskPanelRef.current === scopeKey) return;
+    autoRestoreTaskPanelRef.current = scopeKey;
+    if (searchParams.has("profile") || searchParams.has("thread")) return;
+    if (!readAgentTaskSidebarPinned(identity.account.id)) return;
+    if (
+      typeof window !== "undefined" &&
+      window.innerWidth > 0 &&
+      window.innerWidth < PANEL_SIDEBAR_OVERLAY_BREAKPOINT
+    ) {
+      return;
+    }
+    openPanelTab({
+      kind: "agentTasks",
+      actorId: taskPanelAgentPeer?.id,
+      title:
+        taskPanelAgentPeer?.display_name ??
+        PANEL_COLLECTION_TAB_TITLES.agentTasks,
+    });
+  }, [
+    identity.account.id,
+    openPanelTab,
+    roomId,
+    searchParams,
+    taskPanelAgentPeer?.display_name,
+    taskPanelAgentPeer?.id,
+    tenantId,
+  ]);
+
   // A canvas or Agent-delivered previewable file arriving while the Room is
   // open opens in the panel at once.
   function openDeliveredMessageFile(message: TeamHubMessage) {
@@ -802,6 +880,7 @@ function RoomSurfaceContent({
                   })
                 }
                 onTogglePanel={togglePanel}
+                onToggleTaskPanel={toggleTaskPanel}
                 onStatusChange={setRealtimeStatus}
                 canCreateSideChat={canCreateSideChat}
                 creatingSideChat={createSideChatMutation.isPending}
@@ -809,6 +888,7 @@ function RoomSurfaceContent({
                 canDeleteDeletedAgentRoom={canDeleteDeletedAgentRoom}
                 activePanelTabId={activePanelTabId}
                 panelOpen={panelOpen}
+                taskPanelOpen={taskPanelOpen}
                 room={presentationRoom}
                 roomId={roomId}
                 tenantId={tenantId}
@@ -884,7 +964,7 @@ function RoomSurfaceContent({
                   messagePresentations={messagePresentations}
                   onActiveMessageChange={onActiveMessageChange}
                   onActiveTabChange={setReportedActiveTabId}
-                  onCollapse={closePanel}
+                  onCollapse={handleClosePanel}
                   onThreadTabClosed={clearThreadSearchParams}
                   onExitAnimationEnd={onPanelExitAnimationEnd}
                   onOpenProfile={openProfile}
@@ -1117,8 +1197,10 @@ function RoomHeader({
   onOpenSearch,
   onOpenSettings,
   onTogglePanel,
+  onToggleTaskPanel,
   onStatusChange,
   panelOpen,
+  taskPanelOpen,
   room,
   roomId,
   tenantId,
@@ -1148,8 +1230,10 @@ function RoomHeader({
   onOpenSearch?: (room: SearchRoomScope) => void;
   onOpenSettings: () => void;
   onTogglePanel: () => void;
+  onToggleTaskPanel: () => void;
   onStatusChange: (status: RoomRealtimeStatus) => void;
   panelOpen: boolean;
+  taskPanelOpen: boolean;
   room: TeamHubRoom;
   roomId: string;
   tenantId: string;
@@ -1441,6 +1525,30 @@ function RoomHeader({
           roomName={room.name}
           tenantId={tenantId}
         />
+        <Button
+          aria-label={t(
+            taskPanelOpen
+              ? roomSurfaceMessages.hideTaskPanel
+              : roomSurfaceMessages.showTaskPanel,
+          )}
+          aria-pressed={taskPanelOpen}
+          className={cn(
+            "!rounded-lg border-0",
+            taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
+          )}
+          data-testid="room-header-task-sidebar-toggle"
+          data-voice-close={taskPanelOpen ? "true" : undefined}
+          onClick={onToggleTaskPanel}
+          size="compactIcon"
+          title={t(
+            taskPanelOpen
+              ? roomSurfaceMessages.hideTaskPanel
+              : roomSurfaceMessages.showTaskPanel,
+          )}
+          tone="ghost"
+        >
+          <Icon className="shrink-0" icon={CheckListIcon} size={16} />
+        </Button>
         {!compact && canDeleteDeletedAgentRoom ? (
           <Button
             data-voice-risk="never"

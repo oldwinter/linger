@@ -44,6 +44,7 @@ export function useRoomPanelSidebar({
           : panelTabTitle(input.anchorMessageId ?? ""));
       persistOpenPanelTab(scope, {
         kind: input.kind,
+        agentInfoTab: input.agentInfoTab,
         activityRunStatusId: input.activityRunStatusId,
         activityRunId: input.activityRunId,
         activityRoomId: input.activityRoomId,

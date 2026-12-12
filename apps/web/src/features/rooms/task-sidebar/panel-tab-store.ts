@@ -2,6 +2,7 @@ import {
   PANEL_CLOSED_STACK_CAP,
   PANEL_TAB_CAP,
   panelTabKey,
+  type PanelAgentInfoSubTab,
   type PanelTab,
   type PanelTabKind,
   type PanelTabScope,
@@ -48,6 +49,7 @@ export function openPanelTab(
   scope: PanelTabScope,
   input: {
     kind: PanelTabKind;
+    agentInfoTab?: PanelAgentInfoSubTab;
     activityRunStatusId?: string;
     activityRunId?: string;
     activityRoomId?: string;
@@ -65,7 +67,9 @@ export function openPanelTab(
   const state = readPanelTabState(scope);
   const now = Date.now();
   const ownedByAgent =
-    input.kind === "agentInfo" || input.kind === "agentActivity";
+    input.kind === "agentInfo" ||
+    input.kind === "agentActivity" ||
+    (input.kind === "agentTasks" && Boolean(input.actorId));
   const id = panelTabKey(input.kind, {
     actorId: input.actorId,
     anchorMessageId: input.anchorMessageId,
@@ -80,6 +84,10 @@ export function openPanelTab(
   if (existing) {
     state.tabs[id] = {
       ...existing,
+      agentInfoTab:
+        input.kind === "agentInfo"
+          ? (input.agentInfoTab ?? existing.agentInfoTab)
+          : undefined,
       activityRoomId: storesActivity
         ? (input.activityRoomId ??
           (preserveActivity ? existing.activityRoomId : undefined))
@@ -114,6 +122,7 @@ export function openPanelTab(
     const tab: PanelTab = {
       id,
       kind: input.kind,
+      agentInfoTab: input.kind === "agentInfo" ? input.agentInfoTab : undefined,
       activityRunId: storesActivity ? input.activityRunId : undefined,
       activityRoomId: storesActivity ? input.activityRoomId : undefined,
       activityRunStatusId: storesActivity

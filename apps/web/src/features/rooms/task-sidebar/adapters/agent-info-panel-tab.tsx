@@ -12,6 +12,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { AgentProfileContent } from "../../members/actor-profile";
+import type { AgentInfoTab } from "../../members/agent-info-content";
 import { agentInfoMessages } from "../../members/agent-info.messages";
 import { useRoomMessageRunStatuses } from "../../runtime-status/use-room-message-run-statuses";
 import { sidePanelMessages } from "../side-panel.messages";
@@ -23,11 +24,13 @@ import {
 export function AgentInfoPanelTab({
   actor,
   hidden,
+  initialTab,
   roomId,
   tenantId,
 }: {
   actor?: TeamHubActor;
   hidden: boolean;
+  initialTab?: AgentInfoTab;
   roomId: string;
   tenantId: string;
 }) {
@@ -43,6 +46,7 @@ export function AgentInfoPanelTab({
       {actor ? (
         <AgentProfileContent
           actor={actor}
+          initialTab={initialTab}
           roomId={roomId}
           tenantId={tenantId}
         />

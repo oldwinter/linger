@@ -1123,7 +1123,7 @@ describe("TaskSidebar", () => {
       within(launcher)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Files", "Routines", "Collaboration", "Terminals"]);
+    ).toEqual(["Tasks", "Files", "Routines", "Collaboration", "Terminals"]);
     expect(screen.queryByRole("button", { name: "Thread" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Room info" })).toBeNull();
     expect(screen.queryByText("Suggestion")).toBeNull();
@@ -1138,6 +1138,8 @@ describe("TaskSidebar", () => {
       within(documents).getByText("Browse files shared in this conversation"),
     ).toBeVisible();
 
+    fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
+    expect(onCreate).toHaveBeenCalledWith("agentTasks");
     fireEvent.click(documents);
     expect(onCreate).toHaveBeenCalledWith("file");
     fireEvent.click(screen.getByRole("button", { name: "Routines" }));
@@ -1448,8 +1450,9 @@ describe("TaskSidebar", () => {
     const add = screen.getByRole("button", { name: "Add panel view" });
     add.focus();
     fireEvent.click(add);
+    const tasks = screen.getByRole("menuitem", { name: "Tasks" });
+    await waitFor(() => expect(tasks).toHaveFocus());
     const documents = screen.getByRole("menuitem", { name: "Files" });
-    await waitFor(() => expect(documents).toHaveFocus());
     fireEvent.click(documents);
     expect(onCreate).toHaveBeenCalledWith("file");
     expect(screen.queryByRole("menu", { name: "Add panel view" })).toBeNull();
