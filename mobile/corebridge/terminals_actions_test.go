@@ -306,6 +306,14 @@ func (h *fakeHerdrHarness) serveWSAttach(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return
 		}
+		if op == 0x1 {
+			var frame herdr.ControlFrame
+			if json.Unmarshal(payload, &frame) == nil && frame.Type == "mode" && frame.Observe != nil {
+				ack, _ := json.Marshal(map[string]any{"type": "attached", "observe": *frame.Observe})
+				writeTestWSFrame(rw, 0x1, ack)
+				_ = rw.Flush()
+			}
+		}
 		if op == 0x2 {
 			h.mu.Lock()
 			h.wsInputs = append(h.wsInputs, string(payload))
@@ -508,6 +516,12 @@ func TestTerminalsActionsHTTPAndWebSocketAttach(t *testing.T) {
 		t.Fatalf("expected ANSI-stripped WS event, got %q", ev.Text)
 	}
 
+	for _, observe := range []bool{true, false} {
+		changed, modeCode, result := dispatchTerminalsTest[TerminalAttachStateDTO](t, rt, "terminals.attach.mode", map[string]any{"address": "local/t1", "computer_id": attStart.ComputerID, "observe": observe})
+		if !changed || result.Observe != observe {
+			t.Fatalf("mode acknowledgement: %s %+v", modeCode, result)
+		}
+	}
 	// 4. terminals.sendPrompt and terminals.sendKeys route binary frames over active interactive WS.
 	ok, code, sendRes := dispatchTerminalsTest[TerminalActionResultDTO](t, rt, "terminals.sendPrompt", map[string]any{
 		"address": "local/t1",
@@ -669,6 +683,7 @@ func TestTerminalsDemoModeEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected demo read: ok=%v %+v", ok, readRes)
 	}
 	ok, _, attRes := dispatchTerminalsTest[TerminalAttachStateDTO](t, rt, "terminals.attach.start", map[string]any{
+		"observe":     true,
 		"address":     "local/codex-mobile",
 		"computer_id": "comp_studio_mac",
 	})
@@ -679,6 +694,23 @@ func TestTerminalsDemoModeEndToEnd(t *testing.T) {
 		return e.Address == "local/codex-mobile" && e.Kind == "output"
 	})
 
+	if !attRes.Observe {
+		t.Fatal("demo must honor observe-only attach")
+	}
+	target := map[string]any{"address": "local/codex-mobile", "computer_id": "comp_studio_mac", "observe": false}
+	for _, action := range []string{"terminals.sendKeys", "terminals.sendPrompt", "terminals.interrupt", "terminals.kill"} {
+		blocked, code, _ := dispatchTerminalsTest[TerminalActionResultDTO](t, rt, action, map[string]any{"address": "local/codex-mobile", "computer_id": "comp_studio_mac", "text": "test", "keys": []string{"y"}})
+		if blocked || code != "OBSERVE_ONLY" {
+			t.Fatalf("%s did not reject observer: %v %s", action, blocked, code)
+		}
+	}
+	for _, observe := range []bool{false, true, false} {
+		target["observe"] = observe
+		accepted, _, state := dispatchTerminalsTest[TerminalAttachStateDTO](t, rt, "terminals.attach.mode", target)
+		if !accepted || state.Observe != observe {
+			t.Fatalf("mode failed: %+v", state)
+		}
+	}
 	ok, _, keyRes := dispatchTerminalsTest[TerminalActionResultDTO](t, rt, "terminals.sendKeys", map[string]any{
 		"address":     "local/codex-mobile",
 		"computer_id": "comp_studio_mac",

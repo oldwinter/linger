@@ -315,10 +315,10 @@ class TerminalsModelsTest {
                             ),
                         )
                     }
-                    "terminals.attach.start" -> ActionResponseDto(
+                    "terminals.attach.start", "terminals.attach.mode" -> ActionResponseDto(
                         ok = true,
                         data = CoreBridgeJson.parseToJsonElement(
-                            """{"address":"local/t1","computer_id":"comp_1","active":true,"mode":"websocket"}""",
+                            """{"address":"local/t1","computer_id":"comp_1","active":true,"mode":"websocket","observe":${payload?.jsonObject?.get("observe")}}""",
                         ),
                     )
                     "terminals.attach.stop" -> ActionResponseDto(
@@ -366,6 +366,18 @@ class TerminalsModelsTest {
             assertEquals("line1\nline2", controller.detail.value.output)
             assertTrue(controller.detail.value.attachActive)
             assertEquals("websocket", controller.detail.value.attachMode)
+
+            assertTrue(controller.detail.value.observe)
+            controller.sendKeys(listOf("y"))
+            controller.sendPrompt("blocked")
+            controller.interrupt()
+            controller.kill()
+            assertFalse(dispatched.any { it.first in listOf("terminals.sendKeys", "terminals.sendPrompt", "terminals.interrupt", "terminals.kill") })
+            controller.toggleControl()
+            assertTrue(controller.detail.value.canControl)
+            controller.toggleControl()
+            assertFalse(controller.detail.value.canControl)
+            controller.toggleControl()
 
             // 3. Streamed output & status events update detail cleanly.
             controller.handleAttachEvent(

@@ -123,4 +123,7 @@
     <string name="terminals_err_read">Unable to read terminal output</string>
     <string name="terminals_err_action">Terminal action failed</string>
     <string name="terminals_err_launch">Failed to launch terminal</string>
+    <string name="terminals_take_control">Observe only · Take over</string>
+    <string name="terminals_release_control">Release control</string>
+    <string name="terminals_mode_failed">Unable to switch terminal control. Reconnect and try again.</string>
 </resources>

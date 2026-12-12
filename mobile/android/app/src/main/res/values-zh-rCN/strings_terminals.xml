@@ -123,4 +123,7 @@
     <string name="terminals_err_read">无法读取终端输出</string>
     <string name="terminals_err_action">终端操作失败</string>
     <string name="terminals_err_launch">启动终端失败</string>
+    <string name="terminals_take_control">正在旁观 · 接管终端</string>
+    <string name="terminals_release_control">释放控制权</string>
+    <string name="terminals_mode_failed">无法切换终端控制状态，请重新连接后再试。</string>
 </resources>
