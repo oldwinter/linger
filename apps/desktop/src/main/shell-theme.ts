@@ -15,9 +15,9 @@ export const LIGHT_SHELL_COLORS: ShellColors = {
 };
 
 export const DARK_SHELL_COLORS: ShellColors = {
-  canvas: "#161614",
-  content: "#161614",
-  titleBarSymbol: "#e8e7e2",
+  canvas: "#07080a",
+  content: "#07080a",
+  titleBarSymbol: "#f5f5f7",
 };
 
 export function shellColors(dark: boolean): ShellColors {

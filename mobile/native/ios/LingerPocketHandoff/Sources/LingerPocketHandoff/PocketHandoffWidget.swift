@@ -32,7 +32,7 @@ public struct PocketRGBColor: Equatable, Hashable, Sendable {
     }
 }
 
-/// Town Light (`#F5F4F0`) and Town Dark (`#141413`) semantic token palette shared
+/// Town Light (`#F5F4F0`) and Town Dark (`#07080A`) semantic token palette shared
 /// between WidgetKit Live Activity views and cross-platform Swift unit tests.
 public struct PocketHandoffThemePalette: Equatable, Sendable {
     public let isDark: Bool
@@ -63,16 +63,16 @@ public struct PocketHandoffThemePalette: Equatable, Sendable {
 
     public static let townDark = PocketHandoffThemePalette(
         isDark: true,
-        background: PocketRGBColor(hex: "#141413"),
-        surface: PocketRGBColor(hex: "#1B1A19"),
-        border: PocketRGBColor(hex: "#2F2E2B"),
-        textPrimary: PocketRGBColor(hex: "#F3F2EE"),
-        textMuted: PocketRGBColor(hex: "#9E9C96"),
-        brand: PocketRGBColor(hex: "#336BE8"),
-        riskNone: PocketRGBColor(hex: "#74AEFF"),
-        riskLow: PocketRGBColor(hex: "#3ECF8E"),
-        riskMedium: PocketRGBColor(hex: "#F0B44C"),
-        riskHigh: PocketRGBColor(hex: "#F26D65")
+        background: PocketRGBColor(hex: "#07080A"),
+        surface: PocketRGBColor(hex: "#121316"),
+        border: PocketRGBColor(hex: "#2A2C32"),
+        textPrimary: PocketRGBColor(hex: "#F5F5F7"),
+        textMuted: PocketRGBColor(hex: "#A6AAB4"),
+        brand: PocketRGBColor(hex: "#FF6363"),
+        riskNone: PocketRGBColor(hex: "#86BAFF"),
+        riskLow: PocketRGBColor(hex: "#5ED9AC"),
+        riskMedium: PocketRGBColor(hex: "#F5BD66"),
+        riskHigh: PocketRGBColor(hex: "#FF8585")
     )
 
     /// Returns the semantic color token for a risk tier (green low, amber medium, red high).
@@ -176,6 +176,7 @@ public struct PocketHandoffLockScreenView: View {
             palette: palette
         )
         let accent = Color(pocketRGB: model.riskAccent)
+        let onAccent = palette.isDark ? Color(pocketRGB: palette.background) : Color.white
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -226,7 +227,7 @@ public struct PocketHandoffLockScreenView: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .foregroundStyle(model.requiresFullDiffReview ? Color.white : accent)
+                    .foregroundStyle(model.requiresFullDiffReview ? onAccent : accent)
                     .background(
                         model.requiresFullDiffReview
                             ? accent
@@ -268,7 +269,7 @@ private struct PocketHandoffExpandedBottomView: View {
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .foregroundStyle(model.requiresFullDiffReview ? Color.white : accent)
+                        .foregroundStyle(model.requiresFullDiffReview ? Color(pocketRGB: PocketHandoffThemePalette.townDark.background) : accent)
                         .background(
                             model.requiresFullDiffReview ? accent : accent.opacity(0.22),
                             in: Capsule()

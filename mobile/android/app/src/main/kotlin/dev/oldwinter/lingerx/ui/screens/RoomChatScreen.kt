@@ -192,8 +192,8 @@ internal fun insertMentionIntoDraft(
 
 /**
  * Locked Hybrid v2 Room Chat screen (Arm A — pure Desktop Town faithful):
- * Flush chat canvas (#FFFFFF / #161614), grouped consecutive same-author messages with
- * 32dp .webp avatars, borderless uniform 12dp peer bubbles, warm ink own bubbles with
+ * Flush chat canvas (#FFFFFF / #07080A), grouped consecutive same-author messages with
+ * 32dp .webp avatars, borderless uniform 12dp peer bubbles, outgoing bubbles with
  * @mention tint and long-press copy, collapsible inline approval row with localized outcome
  * badges and 44dp action targets, Room Options and Attach/Reference bottom sheets, and
  * Desktop minimal floating composer with AnimatedContent voice/send transition.

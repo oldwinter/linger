@@ -410,7 +410,7 @@ struct PocketHandoffTests {
         let light = PocketHandoffThemePalette.townLight
         let dark = PocketHandoffThemePalette.townDark
         #expect(light.background.hex == "#F5F4F0")
-        #expect(dark.background.hex == "#141413")
+        #expect(dark.background.hex == "#07080A")
         #expect(light.riskColor(for: .low) == light.riskLow)
         #expect(light.riskColor(for: .medium) == light.riskMedium)
         #expect(light.riskColor(for: .high) == light.riskHigh)

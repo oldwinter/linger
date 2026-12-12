@@ -229,8 +229,8 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(lightFg).toBe("#ffffff");
     expect(contrastRatio(lightBg, lightFg)).toBeGreaterThanOrEqual(4.5);
 
-    expect(darkBg).toBe("#ff7a66");
-    expect(darkFg).toBe("#161614");
+    expect(darkBg).toBe("#ff8585");
+    expect(darkFg).toBe("#07080a");
     expect(contrastRatio(darkBg, darkFg)).toBeGreaterThanOrEqual(7.0);
   });
 
