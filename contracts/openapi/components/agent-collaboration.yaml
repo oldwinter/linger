@@ -2028,6 +2028,8 @@ components:
         tracking_item_id:
           type: string
           description: Tracking Item this Routine serves, when it serves one.
+        watch_pr:
+          $ref: "#/components/schemas/AgentWatchPrState"
         revision:
           type: integer
           format: int64
@@ -2189,3 +2191,127 @@ components:
           const: true
         routine_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    AgentWatchPrState:
+      type: object
+      additionalProperties: false
+      required: [pr_subject, attempt, max_attempts, awaiting_push]
+      properties:
+        pr_subject:
+          type: string
+          minLength: 1
+          maxLength: 512
+        attempt:
+          type: integer
+          minimum: 0
+          maximum: 3
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 3
+        last_head_sha:
+          type: string
+          minLength: 7
+          maxLength: 40
+        awaiting_push:
+          type: boolean
+        paused_reason:
+          type: string
+          enum:
+            - merged
+            - closed
+            - ready_to_merge
+            - needs_owner
+            - stopped
+            - deadline_reached
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    AgentWatchPrRoutineRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - invocation_id
+        - pr
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        pr:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: GitHub PR reference (owner/repo#n or full github.com pull request URL).
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        instruction:
+          type: string
+          minLength: 1
+          maxLength: 50000
+        mention_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Agent actor woken on PR events; defaults to self.
+        model_override:
+          type: string
+          minLength: 1
+          maxLength: 128
+        for_duration:
+          type: string
+          minLength: 2
+          maxLength: 32
+          description: Relative watch horizon (for example 2h, 30m, or 1d; default 2h, max 7d). Mutually exclusive with by.
+        by:
+          type: string
+          format: date-time
+          description: Explicit RFC 3339 fallback deadline (at most 7 days ahead). Mutually exclusive with for_duration.
+        timezone:
+          type: string
+          minLength: 1
+          maxLength: 255
+        max_attempts:
+          type: integer
+          minimum: 1
+          maximum: 3
+          description: Maximum bounded automated repair attempts (default 2, max 3).
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        head_sha:
+          type: string
+          minLength: 7
+          maxLength: 40
+          pattern: "^[0-9a-fA-F]{7,40}$"
+    AgentStopWatchPrRoutineRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - invocation_id
+        - pr
+      properties:
+        invocation_id:
+          $ref: "#/components/schemas/AgentInvocationId"
+        pr:
+          type: string
+          minLength: 1
+          maxLength: 512
+        mention_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    AgentStopWatchPrRoutineResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - stopped
+        - pr_subject
+      properties:
+        stopped:
+          type: boolean
+        pr_subject:
+          type: string
+          minLength: 1
+          maxLength: 512
+        routine_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        routine:
+          $ref: "#/components/schemas/AgentRoutine"

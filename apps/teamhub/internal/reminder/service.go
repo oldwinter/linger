@@ -367,7 +367,15 @@ func (s *Service) applyUpdateTx(
 		value.Name = normalized.name
 	}
 	if input.Instruction != nil {
-		value.Instruction = normalized.instruction
+		if existingState, ok := ParseWatchPRState(current.Instruction); ok {
+			encoded, encErr := EncodeWatchPRInstruction(normalized.instruction, existingState)
+			if encErr != nil {
+				return Result{}, encErr
+			}
+			value.Instruction = encoded
+		} else {
+			value.Instruction = normalized.instruction
+		}
 	}
 	if input.Cadence != nil {
 		value.Cadence = normalized.cadence

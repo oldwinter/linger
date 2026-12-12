@@ -185,6 +185,21 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 		fireStatus = "deadline_triggered"
 		fireDetail = "deadline reached without matching event"
 		extraContext = "[Once-wait deadline reached without matching event]\n"
+		if watchState, ok := ParseWatchPRState(record.Instruction); ok {
+			watchState.PausedReason = WatchPRPausedDeadlineReached
+			watchState.AwaitingPush = false
+			if updatedInstruction, encErr := EncodeWatchPRInstruction(record.Instruction, watchState); encErr == nil {
+				if err := queries.UpdateRoomReminderInstruction(ctx, store.UpdateRoomReminderInstructionParams{
+					ID:          record.ID,
+					Instruction: updatedInstruction,
+				}); err != nil {
+					return ScheduleResult{}, false, err
+				}
+				record.Instruction = updatedInstruction
+			}
+			fireDetail = "watch-pr deadline reached without terminal PR event"
+			extraContext = FormatWatchPRDeadlineContext(watchState, now)
+		}
 	}
 	if precheckOutput != "" {
 		extraContext += formatPrecheckOutputContext(precheckOutput)
@@ -310,8 +325,12 @@ func deliverReminder(ctx context.Context, tx pgx.Tx, queries *store.Queries, rec
 	return deliverReminderWithExtra(ctx, tx, queries, record, queue, "", false, "")
 }
 
+func loadReminderCreator(ctx context.Context, queries *store.Queries, record store.RoomReminder) (store.Actor, error) {
+	return queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
+}
+
 func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Queries, record store.RoomReminder, queue bool, extraContext string, externalTrigger bool, webhookEndpointID string) (int64, string, bool, error) {
-	creator, err := queries.GetActor(ctx, store.GetActorParams{ID: record.CreatedByActorID, TenantID: record.TenantID})
+	creator, err := loadReminderCreator(ctx, queries, record)
 	if err != nil {
 		return 0, "", false, err
 	}
@@ -377,7 +396,7 @@ func deliverReminderWithExtra(ctx context.Context, tx pgx.Tx, queries *store.Que
 func firedRoutineOrigin(record store.RoomReminder) *messagecreation.FiredRoutine {
 	return &messagecreation.FiredRoutine{
 		ID:          record.ID,
-		Instruction: strings.TrimSpace(record.Instruction),
+		Instruction: strings.TrimSpace(StripWatchPRState(record.Instruction)),
 	}
 }
 
@@ -385,7 +404,7 @@ func firedRoutineOrigin(record store.RoomReminder) *messagecreation.FiredRoutine
 // if any, then the Routine's own instruction. Model overrides are carried as a
 // structured field on ClaimedLocalRun instead of prompt prose.
 func wakeInstruction(record store.RoomReminder) string {
-	return trackingNote(record) + record.Instruction
+	return trackingNote(record) + StripWatchPRState(record.Instruction)
 }
 
 // trackingNote names the Tracking Item a Routine serves and how to carry out

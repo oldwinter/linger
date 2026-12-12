@@ -962,6 +962,81 @@ func (q *Queries) ListActiveQuotaResetOnceWaitReminders(ctx context.Context, arg
 	return items, nil
 }
 
+const listActiveWatchPRRemindersInRoom = `-- name: ListActiveWatchPRRemindersInRoom :many
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
+FROM room_reminders reminder
+WHERE reminder.tenant_id = $1::text
+  AND reminder.room_id = $2::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = 'github'
+  AND lower(reminder.wait_event_key) = lower($3::text)
+ORDER BY reminder.created_at ASC, reminder.id ASC
+FOR UPDATE OF reminder
+`
+
+type ListActiveWatchPRRemindersInRoomParams struct {
+	TenantID     string `json:"tenant_id"`
+	RoomID       string `json:"room_id"`
+	WaitEventKey string `json:"wait_event_key"`
+}
+
+// Locks active GitHub once_wait Routines in one Room for a canonical PR key
+// so watch-pr upsert deduplication and stop operations stay atomic.
+func (q *Queries) ListActiveWatchPRRemindersInRoom(ctx context.Context, arg ListActiveWatchPRRemindersInRoomParams) ([]RoomReminder, error) {
+	rows, err := q.db.Query(ctx, listActiveWatchPRRemindersInRoom, arg.TenantID, arg.RoomID, arg.WaitEventKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RoomReminder{}
+	for rows.Next() {
+		var i RoomReminder
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.CreatedByActorID,
+			&i.Instruction,
+			&i.MentionActorID,
+			&i.CadenceKind,
+			&i.Timezone,
+			&i.Hour,
+			&i.Minute,
+			&i.Enabled,
+			&i.NextRunAt,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Name,
+			&i.Weekdays,
+			&i.TemplateAgentActorID,
+			&i.TemplateRoutineKey,
+			&i.Trigger,
+			&i.RunAt,
+			&i.TrackingItemID,
+			&i.TrackingPurpose,
+			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEnabledRoomRemindersForRestore = `-- name: ListEnabledRoomRemindersForRestore :many
 SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 FROM room_reminders
@@ -1150,6 +1225,51 @@ func (q *Queries) ListOverdueRoomReminderOccurrences(ctx context.Context) ([]Lis
 	for rows.Next() {
 		var i ListOverdueRoomReminderOccurrencesRow
 		if err := rows.Scan(&i.ID, &i.NextRunAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerGitHubConnectionIdentities = `-- name: ListOwnerGitHubConnectionIdentities :many
+SELECT coalesce(conn.remote_user_id, '')::text AS remote_user_id,
+       coalesce(conn.identity_label, '')::text AS identity_label
+FROM actors owner_actor
+JOIN external_connections conn
+  ON conn.account_id = owner_actor.account_id
+WHERE owner_actor.id = $1::text
+  AND owner_actor.tenant_id = $2::text
+  AND owner_actor.kind = 'human'
+  AND lower(conn.provider) = 'github'
+  AND conn.status = 'active'
+`
+
+type ListOwnerGitHubConnectionIdentitiesParams struct {
+	OwnerActorID string `json:"owner_actor_id"`
+	TenantID     string `json:"tenant_id"`
+}
+
+type ListOwnerGitHubConnectionIdentitiesRow struct {
+	RemoteUserID  string `json:"remote_user_id"`
+	IdentityLabel string `json:"identity_label"`
+}
+
+// Read-only lookup of active GitHub external_connections belonging to one
+// Human Actor's account so watch-pr can verify Owner GitHub identity.
+func (q *Queries) ListOwnerGitHubConnectionIdentities(ctx context.Context, arg ListOwnerGitHubConnectionIdentitiesParams) ([]ListOwnerGitHubConnectionIdentitiesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerGitHubConnectionIdentities, arg.OwnerActorID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerGitHubConnectionIdentitiesRow{}
+	for rows.Next() {
+		var i ListOwnerGitHubConnectionIdentitiesRow
+		if err := rows.Scan(&i.RemoteUserID, &i.IdentityLabel); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1575,6 +1695,96 @@ func (q *Queries) RecordRoomReminderFireOutcome(ctx context.Context, arg RecordR
 	return err
 }
 
+const replaceWatchPRReminder = `-- name: ReplaceWatchPRReminder :one
+UPDATE room_reminders
+SET name = $1::text,
+    instruction = $2::text,
+    mention_actor_id = $3::text,
+    timezone = $4::text,
+    run_at = $5::timestamptz,
+    next_run_at = $6::timestamptz,
+    model_override = $7::text,
+    wait_event_kinds = $8::text[],
+    enabled = true,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = $9::text
+  AND tenant_id = $10::text
+  AND room_id = $11::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
+`
+
+type ReplaceWatchPRReminderParams struct {
+	Name           string             `json:"name"`
+	Instruction    string             `json:"instruction"`
+	MentionActorID pgtype.Text        `json:"mention_actor_id"`
+	Timezone       string             `json:"timezone"`
+	RunAt          pgtype.Timestamptz `json:"run_at"`
+	NextRunAt      pgtype.Timestamptz `json:"next_run_at"`
+	ModelOverride  pgtype.Text        `json:"model_override"`
+	WaitEventKinds []string           `json:"wait_event_kinds"`
+	ID             string             `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	RoomID         string             `json:"room_id"`
+}
+
+// Atomically replaces an existing active composite watch-pr Routine in place
+// without stacking duplicate watches.
+func (q *Queries) ReplaceWatchPRReminder(ctx context.Context, arg ReplaceWatchPRReminderParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, replaceWatchPRReminder,
+		arg.Name,
+		arg.Instruction,
+		arg.MentionActorID,
+		arg.Timezone,
+		arg.RunAt,
+		arg.NextRunAt,
+		arg.ModelOverride,
+		arg.WaitEventKinds,
+		arg.ID,
+		arg.TenantID,
+		arg.RoomID,
+	)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
+	return i, err
+}
+
 const rescheduleOnceWaitReminder = `-- name: RescheduleOnceWaitReminder :one
 UPDATE room_reminders
 SET instruction = $1::text,
@@ -1728,6 +1938,82 @@ func (q *Queries) ResolveReminderHumanRoomAuthority(ctx context.Context, arg Res
 	return i, err
 }
 
+const stopWatchPRReminder = `-- name: StopWatchPRReminder :one
+UPDATE room_reminders
+SET instruction = $1::text,
+    enabled = false,
+    next_run_at = NULL,
+    last_fire_status = 'skipped_closed',
+    last_fire_at = $2::timestamptz,
+    last_fire_detail = $3::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = $4::text
+  AND tenant_id = $5::text
+  AND room_id = $6::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
+`
+
+type StopWatchPRReminderParams struct {
+	Instruction string             `json:"instruction"`
+	StoppedAt   pgtype.Timestamptz `json:"stopped_at"`
+	Detail      string             `json:"detail"`
+	ID          string             `json:"id"`
+	TenantID    string             `json:"tenant_id"`
+	RoomID      string             `json:"room_id"`
+}
+
+// Atomically stops an active composite watch-pr Routine inside a Room write.
+func (q *Queries) StopWatchPRReminder(ctx context.Context, arg StopWatchPRReminderParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, stopWatchPRReminder,
+		arg.Instruction,
+		arg.StoppedAt,
+		arg.Detail,
+		arg.ID,
+		arg.TenantID,
+		arg.RoomID,
+	)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
+	return i, err
+}
+
 const updateRoomReminder = `-- name: UpdateRoomReminder :one
 UPDATE room_reminders
 SET name=$1,
@@ -1810,6 +2096,124 @@ func (q *Queries) UpdateRoomReminder(ctx context.Context, arg UpdateRoomReminder
 		arg.TenantID,
 		arg.RoomID,
 		arg.ExpectedRevision,
+	)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
+	return i, err
+}
+
+const updateRoomReminderInstruction = `-- name: UpdateRoomReminderInstruction :exec
+UPDATE room_reminders
+SET instruction = $1::text,
+    updated_at = clock_timestamp()
+WHERE id = $2::text
+`
+
+type UpdateRoomReminderInstructionParams struct {
+	Instruction string `json:"instruction"`
+	ID          string `json:"id"`
+}
+
+// Updates the persisted instruction of a Routine after a deadline transition
+// so watch-pr terminal state stays synchronized with disabled status.
+func (q *Queries) UpdateRoomReminderInstruction(ctx context.Context, arg UpdateRoomReminderInstructionParams) error {
+	_, err := q.db.Exec(ctx, updateRoomReminderInstruction, arg.Instruction, arg.ID)
+	return err
+}
+
+const updateWatchPRReminderOnEvent = `-- name: UpdateWatchPRReminderOnEvent :one
+UPDATE room_reminders
+SET instruction = $1::text,
+    enabled = $2::boolean,
+    next_run_at = CASE WHEN $2::boolean THEN next_run_at ELSE NULL END,
+    last_fire_status = $3::text,
+    last_fire_at = $4::timestamptz,
+    last_fire_detail = $5::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = $6::text
+  AND tenant_id = $7::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+  AND lower(wait_event_source) = 'github'
+  AND lower(wait_event_key) = lower($8::text)
+  AND EXISTS (
+      SELECT 1
+      FROM rooms room
+      WHERE room.id = room_reminders.room_id
+        AND room.tenant_id = room_reminders.tenant_id
+        AND room.deleted_at IS NULL
+        AND room.archived_at IS NULL
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = room_reminders.room_id
+        AND member.tenant_id = room_reminders.tenant_id
+        AND member.actor_id = $9::text
+  )
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
+`
+
+type UpdateWatchPRReminderOnEventParams struct {
+	Instruction    string             `json:"instruction"`
+	Enabled        bool               `json:"enabled"`
+	LastFireStatus string             `json:"last_fire_status"`
+	LastFireAt     pgtype.Timestamptz `json:"last_fire_at"`
+	LastFireDetail string             `json:"last_fire_detail"`
+	ID             string             `json:"id"`
+	TenantID       string             `json:"tenant_id"`
+	WaitEventKey   string             `json:"wait_event_key"`
+	OwnerActorID   string             `json:"owner_actor_id"`
+}
+
+// Atomically persists a watch-pr state transition only while the Routine,
+// Room, owner membership, and canonical GitHub PR subject all still match.
+func (q *Queries) UpdateWatchPRReminderOnEvent(ctx context.Context, arg UpdateWatchPRReminderOnEventParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, updateWatchPRReminderOnEvent,
+		arg.Instruction,
+		arg.Enabled,
+		arg.LastFireStatus,
+		arg.LastFireAt,
+		arg.LastFireDetail,
+		arg.ID,
+		arg.TenantID,
+		arg.WaitEventKey,
+		arg.OwnerActorID,
 	)
 	var i RoomReminder
 	err := row.Scan(

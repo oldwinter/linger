@@ -24,6 +24,7 @@ import {
 import { routesByToolName } from "./business-routes.js";
 import type { TeamHubConfig } from "./config.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
+import { maybeRespondRoutineEndpoint } from "./test-support/routine-openapi-mock.js";
 import {
   commandExamples,
   personalProfileDocument,
@@ -526,19 +527,8 @@ async function respond(request: Request): Promise<Response> {
       });
     }
   }
-  if (endpoint.includes("/routines")) {
-    const routine = {
-      id: "routine_one",
-      name: "Review",
-      instruction: "Review the report",
-      schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" },
-      enabled: !endpoint.endsWith("/pause"),
-      revision: 1,
-    };
-    return Response.json(
-      endpoint.endsWith("/query") ? { routines: [routine] } : { routine },
-    );
-  }
+  const routineResponse = maybeRespondRoutineEndpoint(endpoint);
+  if (routineResponse) return routineResponse;
   if (endpoint.endsWith("/documents"))
     return Response.json({
       document_id: "document_one",

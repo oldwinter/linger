@@ -16,8 +16,8 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 	t.Parallel()
 
 	all := AllActionPolicies()
-	if len(all) != 132 {
-		t.Fatalf("expected 132 actions (91 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items) in policy table, got %d", len(all))
+	if len(all) != 134 {
+		t.Fatalf("expected 134 actions (91 legacy + 31 Wave 1A+ + 3 Wave 1B jury + 1 memory forget + 1 bind external thread + 5 Phase 3A work items + 2 watch-pr) in policy table, got %d", len(all))
 	}
 	if policy, ok := LookupActionPolicy("bind_external_thread"); !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite || !policy.ExternalChannelWrite {
 		t.Fatalf("unexpected bind_external_thread policy: ok=%v policy=%+v", ok, policy)
@@ -32,6 +32,11 @@ func TestActionPolicyTableInvariantsAndDefensiveCopy(t *testing.T) {
 		policy, ok := LookupActionPolicy(writeAction)
 		if !ok || policy.Tier != ActionTierLegacy || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || !policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
 			t.Fatalf("unexpected write policy for %q: ok=%v policy=%+v", writeAction, ok, policy)
+		}
+	}
+	for _, watchAction := range []string{"watch_pr_routine", "stop_watch_pr_routine"} {
+		if policy, ok := LookupActionPolicy(watchAction); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {
+			t.Fatalf("unexpected %s policy: ok=%v policy=%+v", watchAction, ok, policy)
 		}
 	}
 	if policy, ok := LookupActionPolicy("forget_memory"); !ok || policy.Tier != ActionTierB || policy.ReadOnlySweepAllowed || policy.TaskContextAllowed || policy.ExternalNonOwnerAllowed || policy.GeneralAgentAllowed || !policy.Stage1SensitiveWrite {

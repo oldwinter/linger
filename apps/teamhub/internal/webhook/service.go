@@ -709,6 +709,18 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}, nil
 	}
 
+	if fast.WatchPRSwallowed > 0 {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "watch_pr_swallowed"); err != nil {
+			return ReceiveResult{}, err
+		}
+		return ReceiveResult{
+			DeliveryID: deliveryID,
+			Status:     "filtered_out",
+			EventType:  parsed.EventType,
+			SubjectKey: parsed.SubjectKey,
+		}, nil
+	}
+
 	if fast.SkippedNonHumanEnded > 0 {
 		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "subscription_skipped_non_human_ended"); err != nil {
 			return ReceiveResult{}, err

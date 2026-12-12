@@ -1,5 +1,4 @@
-import { operationHeaders, teamHubData } from "./http-client.js";
-import { agentOperationInvocationId } from "./business-routes.js";
+import { teamHubData } from "./http-client.js";
 import { loadAgentCommandSchema } from "./command-schema-loader.js";
 import type {
   CommandArguments,
@@ -47,6 +46,7 @@ import { accountIdentityText, displayText } from "./display-text.js";
 import { computerPermissionCommandDefinitions } from "./computer-permission-commands.js";
 import { herdrCommandDefinitions } from "./herdr-commands.js";
 import { herdrCoreCommandDefinitions } from "./herdr-core-commands.js";
+import { routineWatchPrCommandDefinitions } from "./routine-watch-pr-commands.js";
 
 type Json = Record<string, unknown>;
 const singleLineText = (value: unknown): string =>
@@ -2154,165 +2154,6 @@ const routineUpdate = definition(
   },
 );
 
-const defaultWatchPrEventKinds = [
-  "check_suite",
-  "check_run",
-  "pull_request_review",
-  "issue_comment",
-  "pull_request",
-];
-
-function normalizePullRequestRef(raw: string): string {
-  const trimmed = raw.trim();
-  const urlMatch =
-    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(?:pull|issues)\/([1-9]\d*)(?:[/?#].*)?$/iu.exec(
-      trimmed,
-    );
-  if (urlMatch) {
-    return `${urlMatch[1]!.toLowerCase()}/${urlMatch[2]!.toLowerCase()}#${urlMatch[3]!}`;
-  }
-  const shortMatch = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/u.exec(
-    trimmed,
-  );
-  if (shortMatch) {
-    return `${shortMatch[1]!.toLowerCase()}/${shortMatch[2]!.toLowerCase()}#${shortMatch[3]!}`;
-  }
-  throw invalidFlag(
-    "<pr>",
-    "invalid_format",
-    `expected owner/repo#number or a GitHub pull request URL; got ${echo(raw)}.`,
-  );
-}
-
-const routineWatchPr: CommandDefinition = {
-  command: ["routine", "watch-pr"],
-  toolName: "watch_pr_routine",
-  description:
-    "Create a one-shot once_wait Routine watching a GitHub PR for CI/review events or a fallback deadline.",
-  readOnly: false,
-  schema: true,
-  operationId: true,
-  defaultTarget: "room-or-task",
-  usage: [
-    "teamhub routine watch-pr <owner/repo#number|github-pr-url> [--hours 1-168 | --by <rfc3339>] [--model <override>] [--name <name>] [--content <instruction>]",
-  ],
-  arguments: [
-    "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
-  ],
-  options: {
-    "--name": flag(
-      "Optional Routine name; defaults to Watch PR <owner/repo#n>.",
-    ),
-    ...bodyOptions,
-    "--by": flag(
-      "Explicit fallback deadline in RFC 3339 with offset; mutually exclusive with --hours.",
-    ),
-    "--hours": flag(
-      "Hours from now for the fallback deadline (1-168, default 2).",
-    ),
-    "--kind": flag(
-      "GitHub event kind to wake on; repeat to override the default CI/review kinds.",
-      true,
-    ),
-    "--model": flag("Optional model or tier override when the Routine fires."),
-    "--mention-actor-id": flag(
-      "Agent Actor ID to mention on wake; defaults to self.",
-    ),
-    "--timezone": flag("Optional IANA timezone for display."),
-  },
-  examples: [
-    "teamhub routine watch-pr oldwinter/linger#42 --hours 2",
-    "teamhub routine watch-pr https://github.com/oldwinter/linger/pull/42 --by 2026-12-05T18:00:00Z --model fast",
-  ],
-  inputSchema: {
-    type: "object",
-    properties: {
-      name: { type: "string", minLength: 1, maxLength: 120 },
-      instruction: { type: "string", minLength: 1, maxLength: 50000 },
-      mention_actor_id: { type: "string" },
-      model_override: { type: "string", minLength: 1, maxLength: 128 },
-      schedule: {
-        type: "object",
-        properties: {
-          kind: { const: "once_wait" },
-          wait_event_source: { const: "github" },
-          wait_event_key: { type: "string" },
-          wait_event_kinds: { type: "array", items: { type: "string" } },
-          run_at: { type: "string", format: "date-time" },
-          timezone: { type: "string" },
-        },
-        required: ["kind", "wait_event_source", "wait_event_key", "run_at"],
-        additionalProperties: false,
-      },
-    },
-    required: ["name", "instruction", "schedule"],
-    additionalProperties: false,
-  },
-  outputSchema: {
-    type: "object",
-    properties: { routine: { type: "object" } },
-    required: ["routine"],
-  },
-  normalize: async (args, reader) => {
-    assertPositionals(args, 1);
-    const prKey = normalizePullRequestRef(args.positionals[0]!);
-    const by = option(args, "--by");
-    const hoursRaw = option(args, "--hours");
-    if (by !== undefined && hoursRaw !== undefined) {
-      throw conflictingFlags(["--by", "--hours"]);
-    }
-    let runAt: string;
-    if (by !== undefined) {
-      if (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(by) || Number.isNaN(Date.parse(by))) {
-        throw invalidFlag(
-          "--by",
-          "invalid_format",
-          `expected RFC 3339 timestamp with offset; got ${echo(by)}.`,
-        );
-      }
-      runAt = by;
-    } else {
-      const hours = integer(hoursRaw, "--hours", 1, 168) ?? 2;
-      runAt = new Date(Date.now() + hours * 3_600_000).toISOString();
-    }
-    const kinds = values(args, "--kind");
-    const customBody = await markdownBodySource(args, reader, false);
-    const name = (option(args, "--name") ?? `Watch PR ${prKey}`).trim();
-    const instruction =
-      customBody ??
-      `Check GitHub PR ${prKey} status (CI checks and review comments). If checks fail or review requests changes, apply at most 2 bounded fix rounds and push updates; otherwise summarize the final status.`;
-    const mention = option(args, "--mention-actor-id") ?? "self";
-    const timezone = option(args, "--timezone");
-    const model = option(args, "--model");
-    const input: Json = {
-      name,
-      instruction,
-      mention_actor_id: mention,
-      ...optional("model_override", model),
-      schedule: {
-        kind: "once_wait",
-        wait_event_source: "github",
-        wait_event_key: prKey,
-        wait_event_kinds: kinds.length ? [...kinds] : defaultWatchPrEventKinds,
-        run_at: runAt,
-        ...optional("timezone", timezone),
-      },
-    };
-    return { input: await validate("create_routine", input) };
-  },
-  execute: async (input, context) =>
-    await teamHubData(
-      context.client.api.POST("/api/agent/v1/routines", {
-        body: {
-          ...input,
-          invocation_id: agentOperationInvocationId(context.operationId!),
-        } as never,
-        headers: operationHeaders(context.operationId),
-      }),
-    ),
-  render: (result) => renderBusinessResult("routine watch-pr", result),
-};
-
 const itemFlag = (args: CommandArguments): string => {
   if (option(args, "--item-file") !== undefined) return "--item-file";
   if (option(args, "--item") === undefined)
@@ -2557,5 +2398,5 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   taskUpdate,
   ...routines,
   routineUpdate,
-  routineWatchPr,
+  ...routineWatchPrCommandDefinitions,
 ];

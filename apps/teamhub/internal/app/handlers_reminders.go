@@ -224,7 +224,7 @@ func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
 func reminderModel(value reminder.Reminder) httpapi.Routine {
 	model := httpapi.Routine{
 		Id: value.ID, RoomId: value.RoomID,
-		CreatedByActorId: value.CreatedByActorID, Name: value.Name, Instruction: value.Instruction,
+		CreatedByActorId: value.CreatedByActorID, Name: value.Name, Instruction: reminder.StripWatchPRState(value.Instruction),
 		Enabled: value.Enabled, Revision: value.Revision, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 	}
 	if value.Listener != nil {
@@ -260,6 +260,7 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 	if value.NextRunAt != nil {
 		model.NextRunAt = value.NextRunAt
 	}
+	model.WatchPr = routineWatchPrStateModel(value.WatchPR)
 	return model
 }
 
@@ -322,6 +323,8 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine cron expression must be a valid 5-field cron expression")
 	case errors.Is(err, reminder.ErrWaitEventInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine once_wait schedule requires a valid event source, event key, and future deadline")
+	case errors.Is(err, reminder.ErrWatchPRInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Watch-PR requires a valid GitHub PR reference (owner/repo#n or URL), max_attempts 1-3, and a future horizon up to 7 days")
 	case errors.Is(err, reminder.ErrModelOverrideInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine model override is invalid")
 	case errors.Is(err, reminder.ErrPrecheckInvalid):

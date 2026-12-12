@@ -34,6 +34,8 @@ var (
 	ErrCronInvalid = fmt.Errorf("%w: cron", ErrInvalid)
 	// ErrWaitEventInvalid is a malformed once_wait event specification.
 	ErrWaitEventInvalid = fmt.Errorf("%w: once_wait", ErrInvalid)
+	// ErrWatchPRInvalid is a malformed composite watch-pr specification.
+	ErrWatchPRInvalid = fmt.Errorf("%w: watch_pr", ErrInvalid)
 	// ErrModelOverrideInvalid is an invalid model_override identifier.
 	ErrModelOverrideInvalid = fmt.Errorf("%w: model_override", ErrInvalid)
 	// ErrPrecheckInvalid is an invalid precheck_command specification.
@@ -112,26 +114,27 @@ type PrecheckRunner func(ctx context.Context, routine Reminder) (PrecheckResult,
 // Reminder is a Routine: it runs on Cadence, or, as an app listener, it has
 // Listener instead.
 type Reminder struct {
-	ID               string     `json:"id"`
-	TenantID         string     `json:"-"`
-	RoomID           string     `json:"room_id"`
-	CreatedByActorID string     `json:"created_by_actor_id"`
-	Name             string     `json:"name"`
-	Instruction      string     `json:"instruction"`
-	MentionActorID   *string    `json:"mention_actor_id,omitempty"`
-	Cadence          Cadence    `json:"cadence"`
-	Listener         *Listener  `json:"listener,omitempty"`
-	ModelOverride    *string    `json:"model_override,omitempty"`
-	PrecheckCommand  *string    `json:"precheck_command,omitempty"`
-	LastFireStatus   *string    `json:"last_fire_status,omitempty"`
-	LastFireAt       *time.Time `json:"last_fire_at,omitempty"`
-	LastFireDetail   string     `json:"last_fire_detail,omitempty"`
-	Enabled          bool       `json:"enabled"`
-	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
-	TrackingItemID   *string    `json:"tracking_item_id,omitempty"`
-	Revision         int64      `json:"revision"`
-	CreatedAt        time.Time  `json:"created_at"`
-	UpdatedAt        time.Time  `json:"updated_at"`
+	ID               string        `json:"id"`
+	TenantID         string        `json:"-"`
+	RoomID           string        `json:"room_id"`
+	CreatedByActorID string        `json:"created_by_actor_id"`
+	Name             string        `json:"name"`
+	Instruction      string        `json:"instruction"`
+	MentionActorID   *string       `json:"mention_actor_id,omitempty"`
+	Cadence          Cadence       `json:"cadence"`
+	Listener         *Listener     `json:"listener,omitempty"`
+	ModelOverride    *string       `json:"model_override,omitempty"`
+	PrecheckCommand  *string       `json:"precheck_command,omitempty"`
+	LastFireStatus   *string       `json:"last_fire_status,omitempty"`
+	LastFireAt       *time.Time    `json:"last_fire_at,omitempty"`
+	LastFireDetail   string        `json:"last_fire_detail,omitempty"`
+	Enabled          bool          `json:"enabled"`
+	NextRunAt        *time.Time    `json:"next_run_at,omitempty"`
+	TrackingItemID   *string       `json:"tracking_item_id,omitempty"`
+	WatchPR          *WatchPRState `json:"watch_pr,omitempty"`
+	Revision         int64         `json:"revision"`
+	CreatedAt        time.Time     `json:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at"`
 }
 
 // Listener names the connected app an app listener Routine listens to.

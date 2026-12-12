@@ -231,6 +231,59 @@ const targetAgentIdSchema = teamHubIdSchema.describe(
   "Optional active General Agent Actor ID owned by your Sponsor; targets Routines in that Agent's Direct Room.",
 );
 
+const watchPrStateSchema = z
+  .object({
+    pr_subject: z
+      .string()
+      .min(1)
+      .max(512)
+      .describe("Canonical lowercase GitHub PR subject (owner/repo#number)."),
+    attempt: z
+      .number()
+      .int()
+      .min(0)
+      .max(3)
+      .describe("Number of bounded repair attempts dispatched so far."),
+    max_attempts: z
+      .number()
+      .int()
+      .min(1)
+      .max(3)
+      .describe(
+        "Maximum automated repair attempts before escalating to Owner.",
+      ),
+    last_head_sha: z
+      .string()
+      .min(7)
+      .max(40)
+      .optional()
+      .describe("Most recently observed PR head commit SHA."),
+    awaiting_push: z
+      .boolean()
+      .describe(
+        "Whether stale CI events are suppressed until a pr_pushed with a new head_sha arrives.",
+      ),
+    paused_reason: z
+      .enum([
+        "merged",
+        "closed",
+        "ready_to_merge",
+        "needs_owner",
+        "stopped",
+        "deadline_reached",
+      ])
+      .optional()
+      .describe("Terminal or paused reason once the PR watch stops."),
+    work_item_id: teamHubIdSchema
+      .optional()
+      .describe("Optional Work Item ID linked to this PR watch."),
+    task_id: teamHubIdSchema
+      .optional()
+      .describe("Optional Task ID linked to this PR watch."),
+  })
+  .strict()
+  .describe("Structured state of a composite watch-pr Routine.");
+
 export const routineSchema = z
   .object({
     id: teamHubIdSchema.describe("Stable Routine id."),
@@ -288,6 +341,7 @@ export const routineSchema = z
       .string()
       .optional()
       .describe("Tracking Item this Routine serves, when it serves one."),
+    watch_pr: watchPrStateSchema.optional(),
     revision: z
       .number()
       .int()

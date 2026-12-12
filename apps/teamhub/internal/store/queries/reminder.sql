@@ -448,3 +448,114 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND enabled
   AND wait_event_source = 'quota_reset'
   AND wait_event_key = lower(btrim(sqlc.arg(task_id)::text));
+
+-- name: ListActiveWatchPRRemindersInRoom :many
+-- Locks active GitHub once_wait Routines in one Room for a canonical PR key
+-- so watch-pr upsert deduplication and stop operations stay atomic.
+SELECT reminder.*
+FROM room_reminders reminder
+WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.room_id = sqlc.arg(room_id)::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = 'github'
+  AND lower(reminder.wait_event_key) = lower(sqlc.arg(wait_event_key)::text)
+ORDER BY reminder.created_at ASC, reminder.id ASC
+FOR UPDATE OF reminder;
+
+-- name: ReplaceWatchPRReminder :one
+-- Atomically replaces an existing active composite watch-pr Routine in place
+-- without stacking duplicate watches.
+UPDATE room_reminders
+SET name = sqlc.arg(name)::text,
+    instruction = sqlc.arg(instruction)::text,
+    mention_actor_id = sqlc.narg(mention_actor_id)::text,
+    timezone = sqlc.arg(timezone)::text,
+    run_at = sqlc.arg(run_at)::timestamptz,
+    next_run_at = sqlc.arg(next_run_at)::timestamptz,
+    model_override = sqlc.narg(model_override)::text,
+    wait_event_kinds = sqlc.arg(wait_event_kinds)::text[],
+    enabled = true,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+RETURNING *;
+
+-- name: StopWatchPRReminder :one
+-- Atomically stops an active composite watch-pr Routine inside a Room write.
+UPDATE room_reminders
+SET instruction = sqlc.arg(instruction)::text,
+    enabled = false,
+    next_run_at = NULL,
+    last_fire_status = 'skipped_closed',
+    last_fire_at = sqlc.arg(stopped_at)::timestamptz,
+    last_fire_detail = sqlc.arg(detail)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+RETURNING *;
+
+-- name: UpdateWatchPRReminderOnEvent :one
+-- Atomically persists a watch-pr state transition only while the Routine,
+-- Room, owner membership, and canonical GitHub PR subject all still match.
+UPDATE room_reminders
+SET instruction = sqlc.arg(instruction)::text,
+    enabled = sqlc.arg(enabled)::boolean,
+    next_run_at = CASE WHEN sqlc.arg(enabled)::boolean THEN next_run_at ELSE NULL END,
+    last_fire_status = sqlc.arg(last_fire_status)::text,
+    last_fire_at = sqlc.arg(last_fire_at)::timestamptz,
+    last_fire_detail = sqlc.arg(last_fire_detail)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND cadence_kind = 'once_wait'
+  AND enabled
+  AND lower(wait_event_source) = 'github'
+  AND lower(wait_event_key) = lower(sqlc.arg(wait_event_key)::text)
+  AND EXISTS (
+      SELECT 1
+      FROM rooms room
+      WHERE room.id = room_reminders.room_id
+        AND room.tenant_id = room_reminders.tenant_id
+        AND room.deleted_at IS NULL
+        AND room.archived_at IS NULL
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = room_reminders.room_id
+        AND member.tenant_id = room_reminders.tenant_id
+        AND member.actor_id = sqlc.arg(owner_actor_id)::text
+  )
+RETURNING *;
+
+-- name: UpdateRoomReminderInstruction :exec
+-- Updates the persisted instruction of a Routine after a deadline transition
+-- so watch-pr terminal state stays synchronized with disabled status.
+UPDATE room_reminders
+SET instruction = sqlc.arg(instruction)::text,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text;
+
+-- name: ListOwnerGitHubConnectionIdentities :many
+-- Read-only lookup of active GitHub external_connections belonging to one
+-- Human Actor's account so watch-pr can verify Owner GitHub identity.
+SELECT coalesce(conn.remote_user_id, '')::text AS remote_user_id,
+       coalesce(conn.identity_label, '')::text AS identity_label
+FROM actors owner_actor
+JOIN external_connections conn
+  ON conn.account_id = owner_actor.account_id
+WHERE owner_actor.id = sqlc.arg(owner_actor_id)::text
+  AND owner_actor.tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor.kind = 'human'
+  AND lower(conn.provider) = 'github'
+  AND conn.status = 'active';

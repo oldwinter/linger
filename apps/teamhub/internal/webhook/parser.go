@@ -99,6 +99,28 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 	}
 	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
 
+	headSHA := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "pull_request.head.sha"),
+		stringAt(doc, "check_run.head_sha"),
+		stringAt(doc, "check_suite.head_sha"),
+		stringAt(doc, "workflow_run.head_sha"),
+		stringAt(doc, "sha"),
+		stringAt(doc, "comment.commit_id"),
+	), maxMetadataRunes)
+	ciConclusion := sanitizeLine(firstNonEmptyString(
+		stringAt(doc, "check_run.conclusion"),
+		stringAt(doc, "check_suite.conclusion"),
+		stringAt(doc, "workflow_run.conclusion"),
+		stringAt(doc, "state"),
+	), maxMetadataRunes)
+	reviewState := sanitizeLine(stringAt(doc, "review.state"), maxMetadataRunes)
+	mergeableState := sanitizeLine(stringAt(doc, "pull_request.mergeable_state"), maxMetadataRunes)
+	prMerged := boolAt(doc, "pull_request.merged")
+	commentBody := firstNonEmptyString(stringAt(doc, "comment.body"), stringAt(doc, "review.body"))
+	if utf8.RuneCountInString(commentBody) > maxExcerptRunes {
+		commentBody = string([]rune(commentBody)[:maxExcerptRunes])
+	}
+
 	if owner != "" && repo != "" && number > 0 {
 		event, err := proactive.GitHubEvent(proactive.GitHubEventInput{
 			WebhookEndpointID: endpoint.ID,
@@ -108,7 +130,14 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, 
 			Repo:              repo,
 			Number:            number,
 			EventType:         ghEvent,
+			Action:            action,
 			CommentID:         commentID,
+			HeadSHA:           headSHA,
+			Conclusion:        ciConclusion,
+			ReviewState:       reviewState,
+			Merged:            prMerged,
+			MergeableState:    mergeableState,
+			CommentBody:       commentBody,
 			State:             state,
 			Summary:           fenced,
 			Actor:             actor,
@@ -442,6 +471,15 @@ func classifyLinearWebhookActor(doc map[string]any) *proactive.EventActor {
 	}
 	actor.Kind = proactive.EventActorUnknown
 	return actor
+}
+
+func boolAt(doc map[string]any, path string) bool {
+	val, ok := LookupPath(doc, path)
+	if !ok || val == nil {
+		return false
+	}
+	b, ok := val.(bool)
+	return ok && b
 }
 
 func stringAt(doc map[string]any, path string) string {

@@ -267,12 +267,56 @@ describe("webhook CLI commands", () => {
 
   it("supports routine create with --cron, --model, --precheck and routine watch-pr", async () => {
     const { root, env } = await setupRoom("room");
-    const bodies: Record<string, unknown>[] = [];
-    const fetchMock = vi.fn<typeof fetch>(async (_input, init) => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
       const parsed = JSON.parse(
         typeof init?.body === "string" ? init.body : "{}",
       ) as Record<string, unknown>;
-      bodies.push(parsed);
+      calls.push({ url, body: parsed });
+      if (url.endsWith("/api/agent/v1/routines/watch-pr")) {
+        return Response.json({
+          routine: {
+            id: "routine_watch_77",
+            name: `Watch PR ${String(parsed.pr)}`,
+            instruction: `Watch GitHub PR ${String(parsed.pr)}`,
+            schedule: {
+              kind: "once_wait",
+              wait_event_source: "github",
+              wait_event_key: parsed.pr,
+              wait_event_kinds: [
+                "ci_failed",
+                "ci_finished",
+                "ci_passed",
+                "comment",
+                "pr_closed",
+                "pr_conflicted",
+                "pr_merged",
+                "pr_pushed",
+                "review",
+                "review_comment",
+              ],
+              run_at: parsed.by ?? "2026-12-30T18:00:00Z",
+              timezone: "UTC",
+            },
+            watch_pr: {
+              pr_subject: parsed.pr,
+              attempt: 0,
+              max_attempts: parsed.max_attempts ?? 2,
+              awaiting_push: false,
+            },
+            mention_actor_id: parsed.mention_actor_id,
+            model_override: parsed.model_override,
+            enabled: true,
+            revision: 1,
+          },
+        });
+      }
       return Response.json({
         routine: {
           id: "routine_new",
@@ -319,7 +363,7 @@ describe("webhook CLI commands", () => {
     expect(cronOut).toContain("cron */15 9-18 * * 1-5 (Asia/Shanghai)");
     expect(cronOut).toContain("Model override: fast");
     expect(cronOut).toContain("Precheck command: gh pr checks --failed");
-    expect(bodies[0]?.schedule).toEqual({
+    expect(calls[0]?.body.schedule).toEqual({
       kind: "cron",
       cron_expression: "*/15 9-18 * * 1-5",
       timezone: "Asia/Shanghai",
@@ -350,20 +394,12 @@ describe("webhook CLI commands", () => {
     expect(watchOut).toContain(
       "once_wait github oldwinter/linger#77 by 2026-12-30T18:00:00Z",
     );
-    expect(bodies[1]?.schedule).toEqual({
-      kind: "once_wait",
-      wait_event_source: "github",
-      wait_event_key: "oldwinter/linger#77",
-      wait_event_kinds: [
-        "check_suite",
-        "check_run",
-        "pull_request_review",
-        "issue_comment",
-        "pull_request",
-      ],
-      run_at: "2026-12-30T18:00:00Z",
-    });
-    expect(bodies[1]?.mention_actor_id).toBe("self");
-    expect(bodies[1]?.model_override).toBe("pro");
+    expect(watchOut).toContain("PR: oldwinter/linger#77");
+    expect(watchOut).toContain("Attempts: 0/2");
+    expect(calls[1]?.url).toContain("/api/agent/v1/routines/watch-pr");
+    expect(calls[1]?.body.pr).toBe("oldwinter/linger#77");
+    expect(calls[1]?.body.by).toBe("2026-12-30T18:00:00Z");
+    expect(calls[1]?.body.mention_actor_id).toBe("self");
+    expect(calls[1]?.body.model_override).toBe("pro");
   });
 });

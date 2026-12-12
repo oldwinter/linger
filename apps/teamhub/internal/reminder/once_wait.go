@@ -26,15 +26,23 @@ type OnceWaitEvent struct {
 	EventKind         string
 	Summary           string
 	WebhookEndpointID string
+	// WatchPR carries structured GitHub PR lifecycle metadata when Source is
+	// "github", enabling composite watch-pr routines to run the push-gated
+	// repair state machine and external reviewer guard.
+	WatchPR *WatchPREvent
 }
 
-// OnceWaitTriggerResult records one once_wait Routine fired and archived by an
-// incoming event.
+// OnceWaitTriggerResult records one once_wait Routine fired (or handled by a
+// composite watch-pr state transition) on an incoming event.
 type OnceWaitTriggerResult struct {
-	RoutineID string
-	RoomID    string
-	MessageID string
-	RoomSeq   int64
+	RoutineID            string
+	RoomID               string
+	MessageID            string
+	RoomSeq              int64
+	WatchPRAction        string
+	Classification       string
+	CanTriggerCodeChange bool
+	Swallowed            bool
 }
 
 func normalizeOnceWaitEvent(event OnceWaitEvent) (source, key, eventKind string) {
@@ -50,9 +58,17 @@ func normalizeOnceWaitEvent(event OnceWaitEvent) (source, key, eventKind string)
 // event, a concurrent Routine edit, and the deadline timer can never race or
 // fire the same Routine twice.
 func (s *Service) TriggerOnceWait(ctx context.Context, event OnceWaitEvent) ([]OnceWaitTriggerResult, error) {
+	dispatched, err := s.TriggerOnceWaitDetailed(ctx, event)
+	return dispatched.Triggered, err
+}
+
+// TriggerOnceWaitDetailed matches active once_wait Routines (including
+// composite watch-pr Routines) and reports both woken deliveries and
+// state-machine events swallowed without waking an Agent.
+func (s *Service) TriggerOnceWaitDetailed(ctx context.Context, event OnceWaitEvent) (OnceWaitDispatchResult, error) {
 	source, key, eventKind := normalizeOnceWaitEvent(event)
 	if strings.TrimSpace(event.TenantID) == "" || strings.TrimSpace(event.OwnerActorID) == "" || source == "" || key == "" {
-		return nil, nil
+		return OnceWaitDispatchResult{}, nil
 	}
 	candidates, err := store.New(s.pool).ListMatchingOnceWaitReminders(ctx, store.ListMatchingOnceWaitRemindersParams{
 		TenantID:        event.TenantID,
@@ -61,17 +77,39 @@ func (s *Service) TriggerOnceWait(ctx context.Context, event OnceWaitEvent) ([]O
 		WaitEventKey:    key,
 	})
 	if err != nil {
-		return nil, err
+		return OnceWaitDispatchResult{}, err
 	}
 	if len(candidates) == 0 {
-		return nil, nil
+		return OnceWaitDispatchResult{}, nil
 	}
-	results := make([]OnceWaitTriggerResult, 0, len(candidates))
+	out := OnceWaitDispatchResult{
+		Triggered: make([]OnceWaitTriggerResult, 0, len(candidates)),
+	}
 	var errs []error
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
+		}
+		if _, isWatchPR := ParseWatchPRState(candidate.Instruction); isWatchPR && source == "github" {
+			watchEv := watchPREventFromOnceWait(event, key, eventKind)
+			if !matchesWaitEventKind(candidate.WaitEventKinds, watchEv.EventKind) {
+				continue
+			}
+			res, handled, woken, err := s.fireWatchPRByEvent(ctx, candidate.ID, event, watchEv)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if handled {
+				out.HandledCount++
+				if woken {
+					out.Triggered = append(out.Triggered, res)
+				} else {
+					out.SwallowedCount++
+				}
+			}
+			continue
 		}
 		if !matchesWaitEventKind(candidate.WaitEventKinds, eventKind) {
 			continue
@@ -82,10 +120,36 @@ func (s *Service) TriggerOnceWait(ctx context.Context, event OnceWaitEvent) ([]O
 			continue
 		}
 		if ok {
-			results = append(results, triggered)
+			out.HandledCount++
+			out.Triggered = append(out.Triggered, triggered)
 		}
 	}
-	return results, errors.Join(errs...)
+	return out, errors.Join(errs...)
+}
+
+func watchPREventFromOnceWait(event OnceWaitEvent, key, eventKind string) WatchPREvent {
+	if event.WatchPR != nil {
+		watchEv := *event.WatchPR
+		if strings.TrimSpace(watchEv.PRSubject) == "" {
+			watchEv.PRSubject = key
+		}
+		if strings.TrimSpace(watchEv.EventKind) == "" {
+			watchEv.EventKind = eventKind
+		}
+		if watchEv.Summary == "" {
+			watchEv.Summary = event.Summary
+		}
+		if watchEv.WebhookEndpoint == "" {
+			watchEv.WebhookEndpoint = event.WebhookEndpointID
+		}
+		return watchEv
+	}
+	return WatchPREvent{
+		PRSubject:       key,
+		EventKind:       eventKind,
+		Summary:         event.Summary,
+		WebhookEndpoint: event.WebhookEndpointID,
+	}
 }
 
 func matchesWaitEventKind(allowed []string, eventKind string) bool {
@@ -104,6 +168,13 @@ func matchesWaitEventKind(allowed []string, eventKind string) bool {
 	return false
 }
 
+func lockOnceWait(ctx context.Context, queries *store.Queries, id, tenantID string) (store.RoomReminder, error) {
+	return queries.LockActiveOnceWaitReminder(ctx, store.LockActiveOnceWaitReminderParams{
+		ID:       id,
+		TenantID: tenantID,
+	})
+}
+
 func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, event OnceWaitEvent) (OnceWaitTriggerResult, bool, error) {
 	source, key, eventKind := normalizeOnceWaitEvent(event)
 	tx, err := s.pool.Begin(ctx)
@@ -112,10 +183,7 @@ func (s *Service) fireOnceWaitByEvent(ctx context.Context, routineID string, eve
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
-	record, err := queries.LockActiveOnceWaitReminder(ctx, store.LockActiveOnceWaitReminderParams{
-		ID:       routineID,
-		TenantID: event.TenantID,
-	})
+	record, err := lockOnceWait(ctx, queries, routineID, event.TenantID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OnceWaitTriggerResult{}, false, nil
 	}

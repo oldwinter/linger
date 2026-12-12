@@ -51,11 +51,18 @@ type SubscriptionKey struct {
 // GitHubRef identifies one GitHub issue or pull request carried on a proactive
 // Event.
 type GitHubRef struct {
-	Owner     string `json:"owner"`
-	Repo      string `json:"repo"`
-	Number    int64  `json:"number"`
-	EventType string `json:"event_type,omitempty"`
-	CommentID string `json:"comment_id,omitempty"`
+	Owner          string `json:"owner"`
+	Repo           string `json:"repo"`
+	Number         int64  `json:"number"`
+	EventType      string `json:"event_type,omitempty"`
+	Action         string `json:"action,omitempty"`
+	CommentID      string `json:"comment_id,omitempty"`
+	HeadSHA        string `json:"head_sha,omitempty"`
+	Conclusion     string `json:"conclusion,omitempty"`
+	ReviewState    string `json:"review_state,omitempty"`
+	Merged         bool   `json:"merged,omitempty"`
+	MergeableState string `json:"mergeable_state,omitempty"`
+	CommentBody    string `json:"comment_body,omitempty"`
 }
 
 // LinearRef identifies one Linear issue carried on a proactive Event.
@@ -342,7 +349,7 @@ func normalizeHerdrCoreFromParts(computerID, externalID string) (SubscriptionKey
 func NormalizeGitHubIssueKey(owner, repo string, number int64) (SubscriptionKey, error) {
 	normOwner := strings.ToLower(strings.TrimSpace(owner))
 	normRepo := strings.ToLower(strings.TrimSpace(repo))
-	if !validGitHubOwner(normOwner) || !validGitHubRepo(normRepo) || number < 1 {
+	if !reminder.IsValidGitHubOwner(normOwner) || !reminder.IsValidGitHubRepo(normRepo) || number < 1 {
 		return SubscriptionKey{}, ErrInvalidSubscriptionKey
 	}
 	normalized := normOwner + "/" + normRepo + "#" + strconv.FormatInt(number, 10)
@@ -362,26 +369,11 @@ func NormalizeGitHubSubscriptionKey(raw string) (SubscriptionKey, error) {
 	if trimmed == "" || hasControlOrSpace(trimmed) {
 		return SubscriptionKey{}, ErrInvalidSubscriptionKey
 	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		parsed, err := url.Parse(trimmed)
-		if err != nil {
+	if pathPart, isURL, ok := reminder.ParseGitHubURLPath(trimmed); isURL {
+		if !ok {
 			return SubscriptionKey{}, ErrInvalidSubscriptionKey
 		}
-		host := strings.ToLower(parsed.Hostname())
-		if host != "github.com" && host != "www.github.com" {
-			return SubscriptionKey{}, ErrInvalidSubscriptionKey
-		}
-		return parseGitHubPath(strings.TrimPrefix(parsed.Path, "/"))
-	}
-	for _, hostPrefix := range []string{"github.com/", "www.github.com/"} {
-		if strings.HasPrefix(lower, hostPrefix) {
-			pathPart := trimmed[len(hostPrefix):]
-			if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
-				pathPart = pathPart[:idx]
-			}
-			return parseGitHubPath(pathPart)
-		}
+		return parseGitHubPath(pathPart)
 	}
 	// Shorthand "owner/repo#number".
 	if repoPart, numPart, found := strings.Cut(trimmed, "#"); found {
@@ -437,32 +429,6 @@ func parsePositiveGitHubNumber(raw string) (int64, error) {
 		return 0, ErrInvalidSubscriptionKey
 	}
 	return number, nil
-}
-
-func validGitHubOwner(owner string) bool {
-	if len(owner) == 0 || len(owner) > 39 || owner[0] == '-' || owner[len(owner)-1] == '-' {
-		return false
-	}
-	for i := 0; i < len(owner); i++ {
-		c := owner[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func validGitHubRepo(repo string) bool {
-	if len(repo) == 0 || len(repo) > 100 || repo == "." || repo == ".." {
-		return false
-	}
-	for i := 0; i < len(repo); i++ {
-		c := repo[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 func isNonNegativeInt(raw string) bool {
@@ -632,7 +598,14 @@ type GitHubEventInput struct {
 	Repo              string
 	Number            int64
 	EventType         string
+	Action            string
 	CommentID         string
+	HeadSHA           string
+	Conclusion        string
+	ReviewState       string
+	Merged            bool
+	MergeableState    string
+	CommentBody       string
 	State             string
 	Summary           string
 	Urgent            bool
@@ -667,11 +640,18 @@ func GitHubEvent(input GitHubEventInput) (Event, error) {
 		Urgent:            input.Urgent,
 		Actor:             input.Actor,
 		GitHub: &GitHubRef{
-			Owner:     strings.ToLower(strings.TrimSpace(input.Owner)),
-			Repo:      strings.ToLower(strings.TrimSpace(input.Repo)),
-			Number:    input.Number,
-			EventType: kind,
-			CommentID: strings.TrimSpace(input.CommentID),
+			Owner:          strings.ToLower(strings.TrimSpace(input.Owner)),
+			Repo:           strings.ToLower(strings.TrimSpace(input.Repo)),
+			Number:         input.Number,
+			EventType:      kind,
+			Action:         strings.ToLower(strings.TrimSpace(input.Action)),
+			CommentID:      strings.TrimSpace(input.CommentID),
+			HeadSHA:        strings.ToLower(strings.TrimSpace(input.HeadSHA)),
+			Conclusion:     strings.ToLower(strings.TrimSpace(input.Conclusion)),
+			ReviewState:    strings.ToLower(strings.TrimSpace(input.ReviewState)),
+			Merged:         input.Merged,
+			MergeableState: strings.ToLower(strings.TrimSpace(input.MergeableState)),
+			CommentBody:    strings.TrimSpace(input.CommentBody),
 		},
 	}, nil
 }
