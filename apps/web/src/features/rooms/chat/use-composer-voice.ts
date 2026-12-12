@@ -5,7 +5,7 @@ import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 import { composerMessages } from "./composer.messages";
 import type { MessageComposition } from "./message-composer";
-import { formatMentionToken } from "./message-mentions";
+import { lookupMentionToken } from "./message-mentions";
 import {
   type ComposerDraft,
   type ComposerReferences,
@@ -128,6 +128,9 @@ export function useComposerVoiceTurn({
       body: [prefix, text].filter(Boolean).join("\n"),
       files: [],
       mentions: [...references.mentions],
+      ...(Object.keys(references.mentionTokens).length > 0
+        ? { mentionTokens: { ...references.mentionTokens } }
+        : {}),
       documentReferences: references.documentReferences.map((item) => ({
         ...item,
       })),
@@ -146,7 +149,11 @@ export function useComposerVoiceTurn({
           throw new Error(translate(composerMessages.referencesLoadingReview));
         if (references.unavailableMentions.length)
           throw new Error(
-            unavailableMentionsError(references.unavailableMentions, "review"),
+            unavailableMentionsError(
+              references.unavailableMentions,
+              "review",
+              references.selectedMentionTokens,
+            ),
           );
         snapshot ??= withVoiceMaterials(
           {
@@ -237,7 +244,9 @@ export function useComposerVoiceTurn({
     voiceModeEmpty:
       isReferenceOnlyDraft(body, [
         ...currentReferences.documentReferences.map((ref) => ref.token),
-        ...currentReferences.mentions.map(formatMentionToken),
+        ...currentReferences.mentions.map((actor) =>
+          lookupMentionToken(actor, currentReferences.mentionTokens),
+        ),
       ]) &&
       !selectedFileCount &&
       !currentReferences.skillReferences.length &&

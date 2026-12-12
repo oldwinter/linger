@@ -368,6 +368,119 @@ func TestFirstMentionAdmissionRollsBackWhenMessageFails(t *testing.T) {
 	}
 }
 
+func TestMultiComputerDisambiguatedMentionsAdmitAndTargetDistinctAgents(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env := newRoomMembershipEnv(t)
+	alice := env.login("alice", alicePassword)
+	seedPeerHumanActor(t, env.pool)
+
+	seedOwnedFixtureComputer(t, env.pool, "computer_mention_mini", acmeTenant, "actor_acme_alice")
+	seedOwnedFixtureComputer(t, env.pool, "computer_mention_mbp", acmeTenant, "actor_acme_bob")
+
+	const localCodexID = "actor_codex_mini"
+	const remoteCodexID = "actor_codex_mbp"
+	for _, agent := range []struct {
+		id         string
+		handle     string
+		mgmtID     string
+		ownerID    string
+		computerID string
+		visibility string
+	}{
+		{localCodexID, "codex-mini", "mgmt_codex_mini", "actor_acme_alice", "computer_mention_mini", "workspace"},
+		{remoteCodexID, "codex-mbp", "mgmt_codex_mbp", "actor_acme_bob", "computer_mention_mbp", "workspace"},
+	} {
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO actors(id,tenant_id,kind,display_name,handle)
+			VALUES($1,$2,'agent','Codex',$3)
+		`, agent.id, acmeTenant, agent.handle); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.pool.Exec(t.Context(), `
+			INSERT INTO agent_registrations(
+				actor_id,tenant_id,agent_management_id,status,description,instructions,
+				runtime_model,created_by_actor_id,visibility_scope,agent_type,
+				computer_id,local_runtime_type,workspace_grant_id
+			) VALUES($1,$2,$3,'active','Same-name Codex agent','Help cleanly',
+				'codex-default',$4,$5,'general',$6,'codex','grant_files')
+		`, agent.id, acmeTenant, agent.mgmtID, agent.ownerID, agent.visibility, agent.computerID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	roomID := createPrivateRoom(t, env, alice, "Multi-computer mentions "+suffix, "multi-computer-room-"+suffix)
+	// Add only the local machine's Codex upfront; the remote machine's Codex is admitted on first mention.
+	if status, body := putRoomMember(t, env, alice, roomID, localCodexID, "member"); status != http.StatusOK {
+		t.Fatalf("add local codex status=%d body=%s", status, body)
+	}
+
+	postMessage := func(idempotencyKey string, raw string, segments []map[string]any) string {
+		t.Helper()
+		status, _, body := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/messages", map[string]any{
+			"raw_message": raw,
+			"segments":    segments,
+		}, idempotencyKey)
+		if status != http.StatusCreated {
+			t.Fatalf("post %s status=%d body=%s", idempotencyKey, status, body)
+		}
+		var created struct {
+			ID string `json:"id"`
+		}
+		decode(t, body, &created)
+		return created.ID
+	}
+
+	checkDisposition := func(agentID, messageID, wantDisposition string, wantMentioned bool) {
+		t.Helper()
+		var gotDisposition string
+		var gotMentioned bool
+		if err := env.pool.QueryRow(t.Context(), `
+			SELECT disposition, mentioned
+			FROM agent_inbox_message_disposition($1,$2,NULL,'room:'||$3,$4)
+		`, acmeTenant, agentID, roomID, messageID).Scan(&gotDisposition, &gotMentioned); err != nil {
+			t.Fatalf("disposition for %s on %s: %v", agentID, messageID, err)
+		}
+		if gotDisposition != wantDisposition || gotMentioned != wantMentioned {
+			t.Fatalf("agent=%s msg=%s got=(%s,%v) want=(%s,%v)", agentID, messageID, gotDisposition, gotMentioned, wantDisposition, wantMentioned)
+		}
+	}
+
+	// 1. Target only the local machine's Codex: remote Codex is neither admitted nor notified.
+	localOnlyMsgID := postMessage("mc-local-only-"+suffix, "@Codex (Mac-Mini) run local check", []map[string]any{
+		{"type": "reference", "content": "@Codex (Mac-Mini)", "target": localCodexID, "target_type": "agent"},
+		{"type": "text", "content": " run local check"},
+	})
+	if got := countRows(t, env, "SELECT count(*) FROM active_room_members WHERE room_id=$1 AND actor_id=$2", roomID, remoteCodexID); got != 0 {
+		t.Fatalf("remote codex must not be admitted yet, got=%d", got)
+	}
+	checkDisposition(localCodexID, localOnlyMsgID, "notify", true)
+
+	// 2. Target only the remote machine's Codex: atomically admits remote Codex and skips local Codex.
+	remoteOnlyMsgID := postMessage("mc-remote-only-"+suffix, "@Codex (MacBook-Pro) run remote check", []map[string]any{
+		{"type": "reference", "content": "@Codex (MacBook-Pro)", "target": remoteCodexID, "target_type": "agent"},
+		{"type": "text", "content": " run remote check"},
+	})
+	if got := countRows(t, env, "SELECT count(*) FROM active_room_members WHERE room_id=$1 AND actor_id=$2", roomID, remoteCodexID); got != 1 {
+		t.Fatalf("remote codex should be atomically admitted, got=%d", got)
+	}
+	checkDisposition(remoteCodexID, remoteOnlyMsgID, "notify", true)
+	checkDisposition(localCodexID, remoteOnlyMsgID, "skip", false)
+
+	// 3. Target BOTH same-name agents in one message: notifies both strictly by actor ID.
+	bothMsgID := postMessage("mc-both-"+suffix, "@Codex (Mac-Mini) and @Codex (MacBook-Pro) compare", []map[string]any{
+		{"type": "reference", "content": "@Codex (Mac-Mini)", "target": localCodexID, "target_type": "agent"},
+		{"type": "text", "content": " and "},
+		{"type": "reference", "content": "@Codex (MacBook-Pro)", "target": remoteCodexID, "target_type": "agent"},
+		{"type": "text", "content": " compare"},
+	})
+	if got := countRows(t, env, "SELECT cardinality(mentioned_actor_ids) FROM messages WHERE id=$1", bothMsgID); got != 2 {
+		t.Fatalf("both message mention count=%d want=2", got)
+	}
+	checkDisposition(localCodexID, bothMsgID, "notify", true)
+	checkDisposition(remoteCodexID, bothMsgID, "notify", true)
+}
+
 type roomListItem struct {
 	ID                 string          `json:"id"`
 	Kind               string          `json:"kind"`

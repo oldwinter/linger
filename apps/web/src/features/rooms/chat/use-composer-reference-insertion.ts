@@ -9,12 +9,17 @@ import {
   type MessageSkillOption,
   replaceComposerToken,
 } from "./message-composer-references";
-import { formatMentionToken, replaceMessageMention } from "./message-mentions";
+import {
+  formatMentionToken,
+  lookupMentionToken,
+  replaceMessageMention,
+} from "./message-mentions";
 import type { ComposerDraft } from "./use-composer-draft";
 import type { AtPickerItem, ComposerPicker } from "./use-composer-picker";
 
 export interface ComposerReferenceInsertionInput {
   draft: ComposerDraft;
+  mentionTokenMap?: ReadonlyMap<string, string>;
   picker: ComposerPicker;
   resolveDocumentLink?: MessageComposerProps["resolveDocumentLink"];
   skillOptions: MessageSkillOption[];
@@ -31,6 +36,7 @@ export function useComposerReferenceInsertion({
     resolvingDocumentLinksRef,
     selectedDocumentsRef,
     selectedMentionsRef,
+    selectedMentionTokensRef,
     selectedSkillsRef,
     setMessageError,
     setResolvedDocumentOptions,
@@ -38,6 +44,7 @@ export function useComposerReferenceInsertion({
     textareaRef,
     updateBody,
   },
+  mentionTokenMap,
   picker: {
     applyMentionQuery,
     closePicker,
@@ -49,19 +56,38 @@ export function useComposerReferenceInsertion({
   resolveDocumentLink,
   skillOptions,
 }: ComposerReferenceInsertionInput) {
+  function resolveInsertionMentionToken(actor: TeamHubActorRef) {
+    const pinned = selectedMentionTokensRef.current[actor.id];
+    if (pinned && body.includes(pinned)) {
+      return pinned;
+    }
+    return lookupMentionToken(actor, mentionTokenMap);
+  }
+
+  function recordSelectedMention(actor: TeamHubActorRef, token: string) {
+    if (!selectedMentionsRef.current.some((item) => item.id === actor.id)) {
+      selectedMentionsRef.current = [...selectedMentionsRef.current, actor];
+    }
+    if (token !== formatMentionToken(actor)) {
+      selectedMentionTokensRef.current = {
+        ...selectedMentionTokensRef.current,
+        [actor.id]: token,
+      };
+    }
+  }
+
   function insertMention(actor: TeamHubActorRef) {
     if (!mentionQuery) {
       return;
     }
 
-    const next = replaceMessageMention(body, mentionQuery, actor);
+    const token = resolveInsertionMentionToken(actor);
+    const next = replaceMessageMention(body, mentionQuery, actor, token);
     pendingCaretRef.current = next.cursor;
     selectedDocumentsRef.current = selectedDocumentsRef.current.filter(
-      (item) => item.token !== formatMentionToken(actor),
+      (item) => item.token !== token,
     );
-    if (!selectedMentionsRef.current.some((item) => item.id === actor.id)) {
-      selectedMentionsRef.current = [...selectedMentionsRef.current, actor];
-    }
+    recordSelectedMention(actor, token);
     updateBody(next.body);
     closePicker();
     setMentionSelection(0);
@@ -138,7 +164,8 @@ export function useComposerReferenceInsertion({
       document,
     ]);
     selectedMentionsRef.current = selectedMentionsRef.current.filter(
-      (actor) => formatMentionToken(actor) !== token,
+      (actor) =>
+        lookupMentionToken(actor, selectedMentionTokensRef.current) !== token,
     );
     selectedDocumentsRef.current = [
       ...selectedDocumentsRef.current.filter((item) => item.token !== token),
@@ -182,15 +209,13 @@ export function useComposerReferenceInsertion({
     const after = body.slice(textarea?.selectionEnd ?? cursor);
     const prefix = before.length > 0 && !/\s$/.test(before) ? " " : "";
     const suffix = after.length === 0 || !/^\s/.test(after) ? " " : "";
-    const token = formatMentionToken(actor);
+    const token = resolveInsertionMentionToken(actor);
     const nextBody = `${before}${prefix}${token}${suffix}${after}`;
     const caret = before.length + prefix.length + token.length + suffix.length;
     // A follow-up placed while the reader is elsewhere must not take focus.
     if (options?.focus !== false || document.activeElement === textarea)
       pendingCaretRef.current = caret;
-    if (!selectedMentionsRef.current.some((item) => item.id === actor.id)) {
-      selectedMentionsRef.current = [...selectedMentionsRef.current, actor];
-    }
+    recordSelectedMention(actor, token);
     updateBody(nextBody);
     applyMentionQuery(null);
     setSkillQuery(null);

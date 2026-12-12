@@ -212,6 +212,7 @@ export function RoomChatTimelineSection({
       composerRef.current.restoreDraft({
         body: pending.body,
         mentions: pending.mentions,
+        mentionTokens: pending.mentionTokens,
       });
       if (pending.contextMessages.length) {
         holdReply(pending.contextMessages[0]!);

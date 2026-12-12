@@ -42,12 +42,14 @@ export interface TeamHubStructuredMessageContent {
 export function createTeamHubMessageContent({
   files,
   mentions,
+  mentionTokens,
   documentReferences = [],
   skillReferences = [],
   text,
 }: {
   files: TeamHubMessageFileReference[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Readonly<Record<string, string>>;
   documentReferences?: TeamHubMessageDocumentReference[];
   skillReferences?: TeamHubMessageSkillReference[];
   text: string;
@@ -66,6 +68,7 @@ export function createTeamHubMessageContent({
     safeMentions,
     safeDocumentReferences,
     safeSkillReferences,
+    mentionTokens,
   );
 
   for (const file of safeFiles) {
@@ -166,6 +169,17 @@ export function teamHubMentionTokenAliases(actor: TeamHubActorRef) {
   return token === legacyToken ? [token] : [token, legacyToken];
 }
 
+export function teamHubActorMentionTokens(
+  actor: TeamHubActorRef,
+  mentionTokens?: Readonly<Record<string, string>>,
+): string[] {
+  const customToken = mentionTokens?.[actor.id]?.trim();
+  if (customToken) {
+    return [customToken];
+  }
+  return teamHubMentionTokenAliases(actor);
+}
+
 export function findTeamHubMessageTokenMatches(
   text: string,
   tokens: Iterable<string> | null | undefined,
@@ -190,7 +204,7 @@ export function findTeamHubMessageTokenMatches(
   // an unspaced script; the same predicate answers for the picker, so the two
   // cannot drift apart. A word ending in a combining mark counts as that word.
   const matcher = new RegExp(
-    `(?:${candidates.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_-])`,
+    candidates.map(tokenBoundaryPattern).join("|"),
     "gu",
   );
   return [...text.matchAll(matcher)]
@@ -206,11 +220,12 @@ function textSegments(
   mentions: TeamHubActorRef[],
   documentReferences: TeamHubMessageDocumentReference[],
   skillReferences: TeamHubMessageSkillReference[],
+  mentionTokens?: Readonly<Record<string, string>>,
 ) {
   const segmentsByToken = new Map<string, TeamHubMessageSegment>();
   const skillSegmentsByToken = new Map<string, TeamHubMessageSegment[]>();
   for (const actor of mentions) {
-    for (const token of teamHubMentionTokenAliases(actor)) {
+    for (const token of teamHubActorMentionTokens(actor, mentionTokens)) {
       const existing = segmentsByToken.get(token);
       if (
         existing?.type === "reference" &&
@@ -254,10 +269,7 @@ function textSegments(
     return text ? [{ content: text, type: "text" as const }] : [];
   }
 
-  const matcher = new RegExp(
-    `(?:${tokens.map(escapeRegExp).join("|")})(?![\\p{L}\\p{N}_-])`,
-    "gu",
-  );
+  const matcher = new RegExp(tokens.map(tokenBoundaryPattern).join("|"), "gu");
   const segments: TeamHubMessageSegment[] = [];
   let cursor = 0;
 
@@ -401,6 +413,13 @@ function hasExactKeys(value: Record<string, unknown>, expected: string[]) {
     }
   }
   return true;
+}
+
+function tokenBoundaryPattern(token: string) {
+  const escaped = escapeRegExp(token);
+  return /[\p{L}\p{N}_-]$/u.test(token)
+    ? `(?:${escaped})(?![\\p{L}\\p{N}_-])`
+    : `(?:${escaped})`;
 }
 
 function escapeRegExp(value: string) {

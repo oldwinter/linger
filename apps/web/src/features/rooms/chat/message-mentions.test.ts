@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 
 import {
+  activeSkillReferences,
   buildDocumentSearchIndex,
   buildDocumentTokenMap,
   buildSkillSearchIndex,
   buildSkillTokenMap,
   findDocumentCandidates,
+  findMessageSkillQuery,
   findSkillCandidates,
   formatDocumentToken,
   formatSkillToken,
@@ -17,6 +19,8 @@ import {
 } from "./message-composer-references";
 import {
   activeMessageMentions,
+  buildMentionTokenMap,
+  findMessageMentionCandidates,
   findMessageMentionQuery,
   omitDepartedMentions,
 } from "./message-mentions";
@@ -286,5 +290,138 @@ describe("precomputed document and skill token maps", () => {
       "doc-0498",
     ]);
     expect(allMatches).toHaveLength(500);
+  });
+});
+
+describe("multi-computer mention disambiguation and search", () => {
+  const codexMini: TeamHubActorRef = {
+    display_name: "Codex",
+    id: "actor-codex-mini",
+    kind: "agent",
+    tenant_id: "tenant-1",
+  };
+  const codexLaptop: TeamHubActorRef = {
+    display_name: "Codex",
+    id: "actor-codex-mbp",
+    kind: "agent",
+    tenant_id: "tenant-1",
+  };
+  const reviewerLaptop: TeamHubActorRef = {
+    display_name: "Reviewer",
+    id: "actor-reviewer-mbp",
+    kind: "agent",
+    tenant_id: "tenant-1",
+  };
+
+  it("keeps unique mentions plain while disambiguating same-name Agents by host computer", () => {
+    const tokenMap = buildMentionTokenMap(
+      [codexMini, codexLaptop, reviewerLaptop],
+      new Map([
+        [codexMini.id, "Mac-Mini"],
+        [codexLaptop.id, "MacBook-Pro"],
+        [reviewerLaptop.id, "MacBook-Pro"],
+      ]),
+    );
+
+    expect(tokenMap.get(codexMini.id)).toBe("@Codex (Mac-Mini)");
+    expect(tokenMap.get(codexLaptop.id)).toBe("@Codex (MacBook-Pro)");
+    expect(tokenMap.get(reviewerLaptop.id)).toBe("@Reviewer");
+  });
+
+  it("adds deterministic numeric suffixes when colliding Agents share a computer or lack labels", () => {
+    const sameHost = buildMentionTokenMap(
+      [codexLaptop, codexMini],
+      new Map([
+        [codexMini.id, "Mac-Mini"],
+        [codexLaptop.id, "Mac-Mini"],
+      ]),
+    );
+    expect(sameHost.get(codexLaptop.id)).toBe("@Codex (Mac-Mini)");
+    expect(sameHost.get(codexMini.id)).toBe("@Codex (Mac-Mini 2)");
+
+    const noLabels = buildMentionTokenMap([codexLaptop, codexMini]);
+    expect(noLabels.get(codexLaptop.id)).toBe("@Codex (1)");
+    expect(noLabels.get(codexMini.id)).toBe("@Codex (2)");
+  });
+
+  it("matches candidates by computer label and local-machine search text", () => {
+    const extraSearch = new Map([
+      [codexMini.id, "Mac-Mini This computer"],
+      [codexLaptop.id, "MacBook-Pro"],
+    ]);
+
+    expect(
+      findMessageMentionCandidates(
+        { end: 8, query: "MacBook", start: 0 },
+        [codexMini, codexLaptop],
+        extraSearch,
+      ).map((actor) => actor.id),
+    ).toEqual([codexLaptop.id]);
+
+    expect(
+      findMessageMentionCandidates(
+        { end: 5, query: "this", start: 0 },
+        [codexMini, codexLaptop],
+        extraSearch,
+      ).map((actor) => actor.id),
+    ).toEqual([codexMini.id]);
+  });
+
+  it("tracks, omits, and binds /skills independently for same-name Agents on different computers", () => {
+    const mentionTokens = {
+      [codexMini.id]: "@Codex (Mac-Mini)",
+      [codexLaptop.id]: "@Codex (MacBook-Pro)",
+    };
+
+    const body =
+      "@Codex (Mac-Mini)\u5e2e\u6211\u770b\u4e0b and @Codex (MacBook-Pro) /deploy";
+    expect(
+      activeMessageMentions(body, [codexMini, codexLaptop], mentionTokens).map(
+        (actor) => actor.id,
+      ),
+    ).toEqual([codexMini.id, codexLaptop.id]);
+
+    const skillQuery = findMessageSkillQuery(
+      "@Codex (Mac-Mini) check then @Codex (MacBook-Pro) /dep",
+      "@Codex (Mac-Mini) check then @Codex (MacBook-Pro) /dep".length,
+      [codexMini, codexLaptop],
+      mentionTokens,
+    );
+    expect(skillQuery?.agent.id).toBe(codexLaptop.id);
+
+    const activeSkills = activeSkillReferences(
+      "@Codex (Mac-Mini) /deploy and @Codex (MacBook-Pro) /deploy",
+      [
+        {
+          manifestVersion: "1.0.0",
+          skillId: "skill-mini-deploy",
+          target: codexMini.id,
+          token: "/deploy",
+        },
+        {
+          manifestVersion: "1.0.0",
+          skillId: "skill-mbp-deploy",
+          target: codexLaptop.id,
+          token: "/deploy",
+        },
+      ],
+      [codexMini, codexLaptop],
+      mentionTokens,
+    );
+    expect(activeSkills.map((skill) => skill.target)).toEqual([
+      codexMini.id,
+      codexLaptop.id,
+    ]);
+
+    // Removing only the laptop agent lifts only its disambiguated token.
+    const omitted = omitDepartedMentions(
+      "Ask @Codex (Mac-Mini) and @Codex (MacBook-Pro) to sync",
+      [codexMini, codexLaptop],
+      new Set([codexMini.id]),
+      54,
+      mentionTokens,
+    );
+    expect(omitted.body).toBe("Ask @Codex (Mac-Mini) and to sync");
+    expect(omitted.mentions).toEqual([codexMini]);
   });
 });

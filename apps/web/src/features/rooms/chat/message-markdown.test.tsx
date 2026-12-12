@@ -1175,4 +1175,76 @@ describe("Message Markdown", () => {
       "open http://example.com/inside，なかみ",
     );
   });
+
+  it("renders disambiguated multi-computer Agent mentions from segments and pending mentionTokens", () => {
+    const localCodex = {
+      display_name: "Codex",
+      id: "actor-codex-mini",
+      kind: "agent" as const,
+      tenant_id: "tenant-northstar",
+    };
+    const remoteCodex = {
+      display_name: "Codex",
+      id: "actor-codex-mbp",
+      kind: "agent" as const,
+      tenant_id: "tenant-northstar",
+    };
+    const onOpenActor = vi.fn();
+
+    const { rerender } = render(
+      <MessageMarkdown
+        authorKind="human"
+        body="@Codex (Mac-Mini) and @Codex (MacBook-Pro) compare"
+        mentions={[localCodex, remoteCodex]}
+        onOpenActor={onOpenActor}
+        segments={[
+          {
+            content: "@Codex (Mac-Mini)",
+            target: localCodex.id,
+            target_type: "agent",
+            type: "reference",
+          },
+          { content: " and ", type: "text" },
+          {
+            content: "@Codex (MacBook-Pro)",
+            target: remoteCodex.id,
+            target_type: "agent",
+            type: "reference",
+          },
+          { content: " compare", type: "text" },
+        ]}
+      />,
+    );
+
+    const miniButton = screen.getByRole("button", {
+      name: "@Codex (Mac-Mini)",
+    });
+    const mbpButton = screen.getByRole("button", {
+      name: "@Codex (MacBook-Pro)",
+    });
+    expect(miniButton).toHaveTextContent("Codex(Mac-Mini)");
+    expect(mbpButton).toHaveTextContent("Codex(MacBook-Pro)");
+    fireEvent.click(mbpButton);
+    expect(onOpenActor).toHaveBeenCalledWith(remoteCodex.id);
+
+    // Pending rows without segments still resolve both via mentionTokens.
+    rerender(
+      <MessageMarkdown
+        authorKind="human"
+        body="@Codex (Mac-Mini) and @Codex (MacBook-Pro) compare"
+        mentions={[localCodex, remoteCodex]}
+        mentionTokens={{
+          [localCodex.id]: "@Codex (Mac-Mini)",
+          [remoteCodex.id]: "@Codex (MacBook-Pro)",
+        }}
+        onOpenActor={onOpenActor}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "@Codex (Mac-Mini)" }),
+    ).toHaveTextContent("Codex(Mac-Mini)");
+    expect(
+      screen.getByRole("button", { name: "@Codex (MacBook-Pro)" }),
+    ).toHaveTextContent("Codex(MacBook-Pro)");
+  });
 });

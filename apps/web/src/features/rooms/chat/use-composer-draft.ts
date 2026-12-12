@@ -18,6 +18,7 @@ import {
 import {
   activeMessageMentions,
   formatMentionToken,
+  lookupMentionToken,
   omitDepartedMentions,
 } from "./message-mentions";
 import type { ComposerVoiceState } from "./use-composer-voice";
@@ -25,12 +26,14 @@ import type { ComposerVoiceState } from "./use-composer-voice";
 export const TEAMHUB_MESSAGE_MAX_LENGTH = 50_000;
 
 export interface ComposerDraftInput {
+  admittableAgentIds?: ReadonlySet<string>;
   agentOptionsReady?: boolean;
   catalogDocumentOptions: MessageDocumentOption[];
   documentOptionsReady?: boolean;
   initialDocumentContexts: RoomComposerDocumentContext[];
   initialDocumentReferences: RoomComposerDocumentReference[];
   initialMentions: TeamHubActorRef[];
+  initialMentionTokens?: Readonly<Record<string, string>>;
   initialSkillReferences: TeamHubMessageSkillReference[];
   initialValue: string;
   mentionOptions: TeamHubActorRef[];
@@ -46,12 +49,14 @@ export interface ComposerDraftInput {
  * submission flags every other composer hook reads.
  */
 export function useComposerDraft({
+  admittableAgentIds,
   agentOptionsReady,
   catalogDocumentOptions,
   documentOptionsReady,
   initialDocumentContexts,
   initialDocumentReferences,
   initialMentions,
+  initialMentionTokens,
   initialSkillReferences,
   initialValue,
   mentionOptions,
@@ -87,9 +92,21 @@ export function useComposerDraft({
   const [resolvingDocumentLinks, setResolvingDocumentLinks] = useState(0);
   const resolvingDocumentLinksRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
-  const selectedMentionsRef = useLazyRef(() =>
-    activeMessageMentions(initialValue, initialMentions),
+  const selectedMentionTokensRef = useLazyRef<Record<string, string>>(() =>
+    initialMentionTokens ? { ...initialMentionTokens } : {},
   );
+  const selectedMentionsRef = useLazyRef(() => {
+    const active = activeMessageMentions(
+      initialValue,
+      initialMentions,
+      selectedMentionTokensRef.current,
+    );
+    selectedMentionTokensRef.current = filterMentionTokensForActors(
+      active,
+      selectedMentionTokensRef.current,
+    );
+    return active;
+  });
   const selectedDocumentsRef = useLazyRef(() =>
     activeDocumentReferences(initialValue, initialDocumentReferences),
   );
@@ -98,6 +115,7 @@ export function useComposerDraft({
       initialValue,
       initialSkillReferences,
       selectedMentionsRef.current,
+      selectedMentionTokensRef.current,
     ),
   );
   const highlightContentRef = useRef<HTMLDivElement>(null);
@@ -109,13 +127,18 @@ export function useComposerDraft({
     : undefined;
   useEffect(() => {
     if (!roomMemberIds || voiceMode.entered || submitting) return;
+    const allowedIds =
+      admittableAgentIds && admittableAgentIds.size > 0
+        ? new Set([...roomMemberIds, ...admittableAgentIds])
+        : roomMemberIds;
     const current = bodyRef.current;
     const caret = textareaRef.current?.selectionStart ?? current.length;
     const next = omitDepartedMentions(
       current,
       selectedMentionsRef.current,
-      roomMemberIds,
+      allowedIds,
       caret,
+      selectedMentionTokensRef.current,
     );
     if (next.body === current) return;
     pendingCaretRef.current = next.caret;
@@ -136,11 +159,16 @@ export function useComposerDraft({
         ? messageLengthError()
         : null,
     );
-    const { documentReferences, selectedMentions, skillReferences } =
-      resolveReferences(nextBody, nextDocumentOptions);
+    const {
+      documentReferences,
+      selectedMentions,
+      selectedMentionTokens,
+      skillReferences,
+    } = resolveReferences(nextBody, nextDocumentOptions);
     // Unavailable mentions stay selected so a later send still blocks on them
     // instead of silently sending the token as plain text.
     selectedMentionsRef.current = selectedMentions;
+    selectedMentionTokensRef.current = selectedMentionTokens;
     selectedDocumentsRef.current = documentReferences;
     selectedSkillsRef.current = skillReferences;
     onDraftStateChange?.({
@@ -151,6 +179,9 @@ export function useComposerDraft({
       body: nextBody,
       documentReferences,
       mentions: selectedMentions,
+      ...(Object.keys(selectedMentionTokens).length > 0
+        ? { mentionTokens: selectedMentionTokens }
+        : {}),
       skillReferences,
     });
   }
@@ -167,6 +198,7 @@ export function useComposerDraft({
       documentReferences: selectedDocumentsRef.current,
       mentionOptions,
       mentions: selectedMentionsRef.current,
+      mentionTokens: selectedMentionTokensRef.current,
       skillOptions,
       skillReferences: selectedSkillsRef.current,
     });
@@ -188,6 +220,7 @@ export function useComposerDraft({
     resolvingDocumentLinksRef,
     selectedDocumentsRef,
     selectedMentionsRef,
+    selectedMentionTokensRef,
     selectedSkillsRef,
     setDocumentContexts,
     setMessageError,
@@ -217,6 +250,7 @@ export function messageLengthError() {
 export function unavailableMentionsError(
   mentions: TeamHubActorRef[],
   nextStep: "remove" | "review",
+  mentionTokens?: Readonly<Record<string, string>>,
 ) {
   return translate(
     nextStep === "remove"
@@ -225,7 +259,7 @@ export function unavailableMentionsError(
     {
       count: mentions.length,
       names: mentions
-        .map(formatMentionToken)
+        .map((actor) => lookupMentionToken(actor, mentionTokens))
         .join(translate(composerMessages.listSeparator)),
     },
   );
@@ -255,6 +289,7 @@ function resolveAvailableComposerReferences({
   documentReferences,
   mentionOptions,
   mentions,
+  mentionTokens,
   skillOptions,
   skillReferences,
 }: {
@@ -265,11 +300,16 @@ function resolveAvailableComposerReferences({
   documentReferences: RoomComposerDocumentReference[];
   mentionOptions: TeamHubActorRef[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Readonly<Record<string, string>>;
   skillOptions: MessageSkillOption[];
   skillReferences: TeamHubMessageSkillReference[];
 }) {
   let pendingAvailability = false;
-  const activeMentions = activeMessageMentions(body, mentions);
+  const activeMentions = activeMessageMentions(body, mentions, mentionTokens);
+  const selectedMentionTokens = filterMentionTokensForActors(
+    activeMentions,
+    mentionTokens,
+  );
   const unavailableMentions: TeamHubActorRef[] = [];
   const availableMentions = activeMentions.filter((mention) => {
     // Identity is the actor, not its display name: a rename after the pick
@@ -283,6 +323,10 @@ function resolveAvailableComposerReferences({
     if (agentOptionsReady === true) unavailableMentions.push(mention);
     return agentOptionsReady !== true;
   });
+  const availableMentionTokens = filterMentionTokensForActors(
+    availableMentions,
+    selectedMentionTokens,
+  );
 
   const activeDocuments = activeDocumentReferences(body, documentReferences);
   const availableDocuments = activeDocuments.filter((reference) => {
@@ -295,6 +339,7 @@ function resolveAvailableComposerReferences({
     body,
     skillReferences,
     availableMentions,
+    availableMentionTokens,
   );
   const availableSkills = activeSkills.filter((reference) => {
     const current = skillOptions.some(
@@ -311,9 +356,26 @@ function resolveAvailableComposerReferences({
   return {
     documentReferences: availableDocuments,
     mentions: availableMentions,
+    mentionTokens: availableMentionTokens,
     pendingAvailability,
     selectedMentions: activeMentions,
+    selectedMentionTokens,
     skillReferences: availableSkills,
     unavailableMentions,
   };
+}
+
+function filterMentionTokensForActors(
+  actors: readonly TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  if (!mentionTokens || actors.length === 0) return {};
+  const filtered: Record<string, string> = {};
+  for (const actor of actors) {
+    const token = mentionTokens[actor.id]?.trim();
+    if (token && token !== formatMentionToken(actor)) {
+      filtered[actor.id] = token;
+    }
+  }
+  return filtered;
 }

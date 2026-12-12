@@ -10,6 +10,7 @@ import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { MessageMarkdown } from "../chat/message-markdown";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 import { ActorAvatar } from "../members/actor-avatar";
 
 import {
@@ -23,12 +24,14 @@ import { documentCommentsMessages as m } from "./document-comments.messages";
 export function RoomDocumentCommentRow({
   actors,
   comment,
+  mentionComputers,
   mentionOptions,
   threadId,
   threadStore,
 }: {
   actors: Map<string, TeamHubActorRef>;
   comment: CommentData;
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
   threadId: string;
   threadStore: TeamHubDocumentThreadStore;
@@ -81,7 +84,9 @@ export function RoomDocumentCommentRow({
               // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
               autoFocus
               initialMentions={composition.mentions}
+              initialMentionTokens={composition.mentionTokens}
               initialValue={composition.body}
+              mentionComputers={mentionComputers}
               mentionOptions={mentionOptions}
               onCancel={() => setEditing(false)}
               onSubmit={(next) => save(commentBodyFromComposition(next))}
@@ -95,6 +100,7 @@ export function RoomDocumentCommentRow({
               authorKind={actor?.kind ?? "human"}
               body={composition?.body ?? ""}
               mentions={composition?.mentions}
+              mentionTokens={composition?.mentionTokens}
             />
           </div>
         )}

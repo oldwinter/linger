@@ -44,6 +44,7 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -56,7 +57,7 @@ import { cn } from "@/lib/cn";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import {
   findTeamHubMessageTokenMatches,
-  teamHubMentionTokenAliases,
+  teamHubActorMentionTokens,
 } from "@/features/teamhub/teamhub-message-content";
 import type { TeamHubCompositionAttachmentInput } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
@@ -91,11 +92,17 @@ const VoiceModeControls = lazy(async () => ({
 
 import { ActorAvatar } from "../members/actor-avatar";
 import {
+  AvatarComputerSignet,
+  ComputerToneDot,
+  formatAgentComputerTooltip,
+} from "../agent-computer-badge";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import {
   ComposerAgentPeek,
   useComposerPeek,
   type ComposerPeekAgent,
 } from "./composer-agent-peek";
-import { formatMentionToken } from "./message-mentions";
+import { buildMentionTokenMap, formatMentionToken } from "./message-mentions";
 import {
   lookupSkillToken,
   type ComposerSlashCommand,
@@ -154,6 +161,7 @@ export interface MessageComposition {
   documentReferences?: TeamHubMessageDocumentReference[];
   files: File[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Record<string, string>;
   skillReferences?: TeamHubMessageSkillReference[];
   /** Runs once the server message is appended to the Room message query. */
   onCommitted?: (messageId: string) => void;
@@ -187,6 +195,7 @@ export interface MessageComposerDraft {
   body: string;
   documentReferences: RoomComposerDocumentReference[];
   mentions: TeamHubActorRef[];
+  mentionTokens?: Record<string, string>;
   skillReferences: TeamHubMessageSkillReference[];
 }
 
@@ -200,7 +209,11 @@ export interface MessageComposerHandle {
   insertMentionQuietly: (actor: TeamHubActorRef) => void;
   focus: (options?: FocusOptions) => void;
   replaceBody: (body: string) => void;
-  restoreDraft: (draft: { body: string; mentions?: TeamHubActorRef[] }) => void;
+  restoreDraft: (draft: {
+    body: string;
+    mentions?: TeamHubActorRef[];
+    mentionTokens?: Readonly<Record<string, string>>;
+  }) => void;
   stageQuoteReply: (reply: StagedQuoteReply) => void;
 }
 
@@ -208,6 +221,8 @@ export interface MessageComposerProps {
   voiceModeTarget?: VoiceModeTarget;
   isVoiceDraftCurrent?: (expectedText: string) => boolean;
   ariaLabel?: string;
+  /** Non-member eligible Agents that TeamHub admits automatically when mentioned. */
+  admittableAgentIds?: ReadonlySet<string>;
   agentOptionsReady?: boolean;
   /** Shows the Queue (default) / Steer delivery-mode toggle while an Agent runs. */
   agentWorking?: boolean;
@@ -224,9 +239,12 @@ export interface MessageComposerProps {
   initialDocumentReferences?: RoomComposerDocumentReference[];
   initialDocumentContexts?: RoomComposerDocumentContext[];
   initialMentions?: TeamHubActorRef[];
+  initialMentionTokens?: Readonly<Record<string, string>>;
   initialSkillReferences?: TeamHubMessageSkillReference[];
   initialValue?: string;
   mentionOptions?: TeamHubActorRef[];
+  /** Multi-computer identity keyed by Agent actor ID when multiple computers are connected. */
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   /** Host computer display names keyed by Agent actor ID when multiple computers are connected. */
   mentionComputerLabels?: ReadonlyMap<string, string>;
   onDraftStateChange?: (draft: MessageComposerDraft) => void;
@@ -336,6 +354,7 @@ const EMPTY_CONTEXT_MESSAGES: TeamHubMessage[] = [];
 
 function useMessageComposer(
   {
+    admittableAgentIds,
     agentOptionsReady,
     agentWorking = false,
     ariaLabel,
@@ -351,9 +370,11 @@ function useMessageComposer(
     initialDocumentReferences = EMPTY_DOCUMENT_REFERENCES,
     initialDocumentContexts = EMPTY_DOCUMENT_CONTEXTS,
     initialMentions = EMPTY_MENTION_OPTIONS,
+    initialMentionTokens,
     initialSkillReferences = EMPTY_SKILL_REFERENCES,
     initialValue = "",
     mentionComputerLabels,
+    mentionComputers,
     mentionOptions = EMPTY_MENTION_OPTIONS,
     onCancelAttachment,
     roomMemberIds,
@@ -378,17 +399,40 @@ function useMessageComposer(
   ref: ForwardedRef<MessageComposerHandle>,
 ) {
   const t = useT();
+  const mentionQualifiers = useMemo(() => {
+    if (!mentionComputers?.size && !mentionComputerLabels?.size) {
+      return undefined;
+    }
+    const qualifiers = new Map<string, string>();
+    if (mentionComputerLabels) {
+      for (const [actorId, label] of mentionComputerLabels) {
+        if (label) qualifiers.set(actorId, label);
+      }
+    }
+    if (mentionComputers) {
+      for (const [actorId, identity] of mentionComputers) {
+        qualifiers.set(actorId, identity.computer.shortLabel);
+      }
+    }
+    return qualifiers.size > 0 ? qualifiers : undefined;
+  }, [mentionComputerLabels, mentionComputers]);
+  const mentionTokenMap = useMemo(
+    () => buildMentionTokenMap(mentionOptions, mentionQualifiers),
+    [mentionOptions, mentionQualifiers],
+  );
   // Sub-hooks run in this order so their effects keep the order the composer
   // relies on: material sync, attachment cleanup, handle and layout, then the
   // Voice Mode session binding.
   const voice = useComposerVoiceState(voiceModeTarget);
   const draft = useComposerDraft({
+    admittableAgentIds,
     agentOptionsReady,
     catalogDocumentOptions,
     documentOptionsReady,
     initialDocumentContexts,
     initialDocumentReferences,
     initialMentions,
+    initialMentionTokens,
     initialSkillReferences,
     initialValue,
     mentionOptions,
@@ -409,13 +453,17 @@ function useMessageComposer(
   const picker = useComposerPicker({
     documentMentionsEnabled,
     draft,
+    mentionComputerLabels,
+    mentionComputers,
     mentionOptions,
+    mentionTokenMap,
     onDocumentQueryChange,
     skillOptions,
     slashCommands,
   });
   const insertion = useComposerReferenceInsertion({
     draft,
+    mentionTokenMap,
     picker,
     resolveDocumentLink,
     skillOptions,
@@ -547,14 +595,17 @@ function useMessageComposer(
     insertSkill: insertion.insertSkill,
     isComposing: draft.isComposing,
     lengthStatusId: draft.lengthStatusId,
+    admittableAgentIds,
     matchingSkills: picker.matchingSkills,
     matchingSlashCommands: picker.matchingSlashCommands,
     mentionComputerLabels,
+    mentionComputers,
     mentionListId: picker.mentionListId,
     mentionOptionsCount: mentionOptions.length,
     mentionQuery: picker.mentionQuery,
     mentionTab: picker.mentionTab,
     mentions: currentReferences.mentions,
+    mentionTokens: currentReferences.mentionTokens,
     messageError: draft.messageError,
     onLoadMoreDocuments,
     onOpenDocumentContext,
@@ -763,6 +814,7 @@ function MessageComposerView({
 function ComposerPickerMenus({
   controller: {
     activeMentionIndex,
+    admittableAgentIds,
     atPickerItems,
     availableMentionTabs,
     insertAtPickerItem,
@@ -770,6 +822,7 @@ function ComposerPickerMenus({
     matchingSkills,
     matchingSlashCommands,
     mentionComputerLabels,
+    mentionComputers,
     mentionListId,
     mentionQuery,
     mentionTab,
@@ -791,7 +844,9 @@ function ComposerPickerMenus({
       {mentionQuery ? (
         <MentionMenu
           activeIndex={activeMentionIndex}
+          admittableAgentIds={admittableAgentIds}
           computerLabels={mentionComputerLabels}
+          computers={mentionComputers}
           items={atPickerItems}
           listId={mentionListId}
           onReachEnd={mentionTab === "people" ? undefined : onLoadMoreDocuments}
@@ -855,6 +910,7 @@ function ComposerEditor({
     mentionOptionsCount,
     mentionQuery,
     mentions,
+    mentionTokens,
     messageError,
     placeholder,
     skillOptions,
@@ -932,9 +988,14 @@ function ComposerEditor({
             event.target.selectionStart ?? event.target.value.length,
           );
         }}
-        onCompositionEnd={() => {
+        onCompositionEnd={(event) => {
           isComposing.current = false;
           setComposition(null);
+          updateMentionQuery(
+            event.currentTarget.value,
+            event.currentTarget.selectionStart ??
+              event.currentTarget.value.length,
+          );
         }}
         onCompositionStart={() => {
           isComposing.current = true;
@@ -984,6 +1045,7 @@ function ComposerEditor({
         documentReferences={documentReferences}
         highlightContentRef={highlightContentRef}
         mentions={mentions}
+        mentionTokens={mentionTokens}
         skillOptions={skillOptions}
         skillReferences={skillReferences}
       />
@@ -1271,6 +1333,7 @@ function ComposerHighlight({
   documentReferences,
   highlightContentRef,
   mentions,
+  mentionTokens,
   skillOptions,
   skillReferences,
 }: {
@@ -1280,12 +1343,14 @@ function ComposerHighlight({
   documentReferences: RoomComposerDocumentReference[];
   highlightContentRef: RefObject<HTMLDivElement | null>;
   mentions: TeamHubActorRef[];
+  mentionTokens?: Readonly<Record<string, string>>;
   skillOptions: MessageSkillOption[];
   skillReferences: TeamHubMessageSkillReference[];
 }) {
   const references = findComposerReferenceMatches(
     body,
     mentions,
+    mentionTokens,
     documentReferences,
     documentOptions,
     skillReferences,
@@ -1393,6 +1458,7 @@ function ComposerHighlight({
 function findComposerReferenceMatches(
   body: string,
   mentions: TeamHubActorRef[],
+  mentionTokens: Readonly<Record<string, string>> | undefined,
   documentReferences: RoomComposerDocumentReference[],
   documentOptions: MessageDocumentOption[],
   skillReferences: TeamHubMessageSkillReference[],
@@ -1407,7 +1473,9 @@ function findComposerReferenceMatches(
   }
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
-      teamHubMentionTokenAliases(actor).map((token) => [token, actor] as const),
+      teamHubActorMentionTokens(actor, mentionTokens).map(
+        (token) => [token, actor] as const,
+      ),
     ),
   );
   const documentsByToken = new Map<string, MessageDocumentOption>();
@@ -2160,7 +2228,9 @@ function computeMentionWindow({
 
 function MentionMenu({
   activeIndex,
+  admittableAgentIds,
   computerLabels,
+  computers,
   items,
   listId,
   onReachEnd,
@@ -2172,7 +2242,9 @@ function MentionMenu({
   tabs,
 }: {
   activeIndex: number;
+  admittableAgentIds?: ReadonlySet<string>;
   computerLabels?: ReadonlyMap<string, string>;
+  computers?: ReadonlyMap<string, AgentComputerIdentity>;
   items: AtPickerItem[];
   listId: string;
   /** Called when the list is scrolled near its end. */
@@ -2462,6 +2534,11 @@ function MentionMenu({
                   return (
                     <MentionOption
                       active={index === activeIndex}
+                      computerIdentity={
+                        item.kind === "actor"
+                          ? computers?.get(item.actor.id)
+                          : undefined
+                      }
                       computerLabel={
                         item.kind === "actor"
                           ? computerLabels?.get(item.actor.id)
@@ -2470,6 +2547,10 @@ function MentionMenu({
                       id={`${listId}-${index}`}
                       index={index}
                       item={item}
+                      joinsRoom={
+                        item.kind === "actor" &&
+                        Boolean(admittableAgentIds?.has(item.actor.id))
+                      }
                       key={
                         item.kind === "actor"
                           ? `actor-${item.actor.id}`
@@ -2488,6 +2569,11 @@ function MentionMenu({
               items.map((item, index) => (
                 <MentionOption
                   active={index === activeIndex}
+                  computerIdentity={
+                    item.kind === "actor"
+                      ? computers?.get(item.actor.id)
+                      : undefined
+                  }
                   computerLabel={
                     item.kind === "actor"
                       ? computerLabels?.get(item.actor.id)
@@ -2496,6 +2582,10 @@ function MentionMenu({
                   id={`${listId}-${index}`}
                   index={index}
                   item={item}
+                  joinsRoom={
+                    item.kind === "actor" &&
+                    Boolean(admittableAgentIds?.has(item.actor.id))
+                  }
                   key={
                     item.kind === "actor"
                       ? `actor-${item.actor.id}`
@@ -2525,10 +2615,12 @@ function MentionMenu({
 
 const MentionOption = memo(function MentionOption({
   active,
+  computerIdentity,
   computerLabel,
   id,
   index,
   item,
+  joinsRoom = false,
   onSelect,
   onSelectionChange,
   posInSet,
@@ -2536,10 +2628,12 @@ const MentionOption = memo(function MentionOption({
   virtualizedTop,
 }: {
   active: boolean;
+  computerIdentity?: AgentComputerIdentity;
   computerLabel?: string;
   id: string;
   index: number;
   item: AtPickerItem;
+  joinsRoom?: boolean;
   onSelect: (item: AtPickerItem) => void;
   onSelectionChange: (index: number) => void;
   posInSet?: number;
@@ -2549,6 +2643,9 @@ const MentionOption = memo(function MentionOption({
   const translation = useTranslation();
   const { t } = translation;
   const disabled = false;
+  const computerTooltip = computerIdentity
+    ? formatAgentComputerTooltip(computerIdentity, t)
+    : undefined;
   return (
     <button
       aria-disabled={disabled || undefined}
@@ -2558,6 +2655,11 @@ const MentionOption = memo(function MentionOption({
       className={`flex h-[44px] w-full items-center gap-2 rounded-md px-2 text-left ${
         active ? "bg-app-selected" : "hover:bg-app-hover"
       } ${disabled ? "cursor-not-allowed opacity-55" : ""}`}
+      data-computer-id={computerIdentity?.computer.computerId}
+      data-computer-local={
+        computerIdentity?.computer.isThisComputer ? "true" : undefined
+      }
+      data-joins-room={joinsRoom ? "true" : undefined}
       disabled={disabled}
       id={id}
       onClick={() => (disabled ? undefined : onSelect(item))}
@@ -2578,12 +2680,23 @@ const MentionOption = memo(function MentionOption({
       type="button"
     >
       {item.kind === "actor" ? (
-        <ActorAvatar
-          actorId={item.actor.id}
-          kind={item.actor.kind}
-          name={item.actor.display_name}
-          size="xs"
-        />
+        <span className="relative inline-flex shrink-0">
+          <ActorAvatar
+            actorId={item.actor.id}
+            kind={item.actor.kind}
+            name={item.actor.display_name}
+            size="xs"
+          />
+          {computerIdentity ? (
+            <AvatarComputerSignet
+              active={active}
+              cutoutClassName={
+                active ? "border-app-selected" : "border-popover"
+              }
+              identity={computerIdentity}
+            />
+          ) : null}
+        </span>
       ) : (
         <span className="grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted">
           <Icon icon={File01Icon} size={16} />
@@ -2593,23 +2706,54 @@ const MentionOption = memo(function MentionOption({
         <span className="block truncate text-sm font-medium">
           {item.kind === "actor" ? item.actor.display_name : item.document.name}
         </span>
-        <span className="block truncate text-[12px] text-app-subtle">
-          {item.kind === "actor"
-            ? item.actor.kind === "agent"
-              ? (computerLabel ?? t(composerMessages.agent))
-              : formatMentionToken(item.actor)
-            : documentUpdatedLabel(item.document.updatedAt, translation)}
-        </span>
-      </span>
-      <span className="shrink-0 text-[10px] font-medium text-app-muted">
-        {t(
-          item.kind === "document"
-            ? composerMessages.doc
-            : item.actor.kind === "agent"
-              ? composerMessages.agent
-              : composerMessages.person,
+        {item.kind === "actor" &&
+        item.actor.kind === "agent" &&
+        computerIdentity ? (
+          <span
+            className="flex min-w-0 items-center gap-1.5 text-[12px] text-app-subtle"
+            title={computerTooltip}
+          >
+            <ComputerToneDot computer={computerIdentity.computer} />
+            <span className="truncate">
+              {computerIdentity.computer.isThisComputer
+                ? t(composerMessages.mentionComputerLocal, {
+                    computer: computerIdentity.computer.shortLabel,
+                  })
+                : computerIdentity.computer.shortLabel}
+            </span>
+          </span>
+        ) : (
+          <span className="block truncate text-[12px] text-app-subtle">
+            {item.kind === "actor"
+              ? item.actor.kind === "agent"
+                ? (computerLabel ?? t(composerMessages.agent))
+                : formatMentionToken(item.actor)
+              : documentUpdatedLabel(item.document.updatedAt, translation)}
+          </span>
         )}
       </span>
+      {item.kind === "actor" && item.actor.kind === "agent" && joinsRoom ? (
+        <span
+          className={cn(
+            "shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium text-app-muted",
+            active
+              ? "border-border bg-popover/85"
+              : "border-transparent bg-app-surface-soft",
+          )}
+        >
+          {t(composerMessages.mentionJoinsRoom)}
+        </span>
+      ) : (
+        <span className="shrink-0 text-[10px] font-medium text-app-muted">
+          {t(
+            item.kind === "document"
+              ? composerMessages.doc
+              : item.actor.kind === "agent"
+                ? composerMessages.agent
+                : composerMessages.person,
+          )}
+        </span>
+      )}
     </button>
   );
 });

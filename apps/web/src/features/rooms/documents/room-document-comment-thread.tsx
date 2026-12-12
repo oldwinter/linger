@@ -13,6 +13,7 @@ import { formatDateTime } from "@/lib/date-format";
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 
 import { documentCommentsMessages as m } from "./document-comments.messages";
 
@@ -26,6 +27,7 @@ import {
 
 export function RoomDocumentCommentThread({
   anchorPosition,
+  mentionComputers,
   mentionOptions,
   actorDirectory = mentionOptions,
   onFocus,
@@ -37,6 +39,7 @@ export function RoomDocumentCommentThread({
 }: {
   actorDirectory?: TeamHubActorRef[];
   anchorPosition?: number;
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
   onFocus: () => void;
   orphaned: boolean;
@@ -144,6 +147,7 @@ export function RoomDocumentCommentThread({
             actors={actors}
             comment={comment}
             key={comment.id}
+            mentionComputers={mentionComputers}
             mentionOptions={mentionOptions}
             threadId={thread.id}
             threadStore={threadStore}
@@ -221,6 +225,7 @@ export function RoomDocumentCommentThread({
       ) : null}
       {!thread.resolved && threadStore.auth.canAddComment(thread) ? (
         <RoomDocumentCommentReplyComposer
+          mentionComputers={mentionComputers}
           mentionOptions={mentionOptions}
           threadId={thread.id}
           threadStore={threadStore}

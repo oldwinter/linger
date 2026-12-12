@@ -40,6 +40,7 @@ export interface RoomMessageSender {
     documentReferences?: TeamHubMessageDocumentReference[];
     idempotencyKey: string;
     mentions: TeamHubActorRef[];
+    mentionTokens?: Readonly<Record<string, string>>;
     skillReferences?: TeamHubMessageSkillReference[];
     contextMessageIds?: string[];
     voiceLiveTurn?: TeamHubVoiceLiveTurnMarker;
@@ -215,6 +216,7 @@ function createRoomMessageSender(client: RoomMessageClient): RoomMessageSender {
         ? createTeamHubMessageContent({
             files: [],
             mentions: input.mentions,
+            mentionTokens: input.mentionTokens,
             documentReferences: input.documentReferences,
             skillReferences: input.skillReferences,
             text: input.body,

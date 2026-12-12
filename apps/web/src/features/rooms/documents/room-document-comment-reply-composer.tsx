@@ -1,5 +1,6 @@
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 
 import { commentBodyFromComposition } from "./room-document-comment-body";
 import { DocumentMentionMessageComposer } from "./room-document-comment-composer";
@@ -7,10 +8,12 @@ import type { TeamHubDocumentThreadStore } from "./room-document-comments";
 import { documentCommentsMessages as m } from "./document-comments.messages";
 
 export function RoomDocumentCommentReplyComposer({
+  mentionComputers,
   mentionOptions,
   threadId,
   threadStore,
 }: {
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionOptions: TeamHubActorRef[];
   threadId: string;
   threadStore: TeamHubDocumentThreadStore;
@@ -20,6 +23,7 @@ export function RoomDocumentCommentReplyComposer({
     <div className="room-document-comment-reply">
       <DocumentMentionMessageComposer
         ariaLabel={t(m.replyToComment)}
+        mentionComputers={mentionComputers}
         mentionOptions={mentionOptions}
         onSubmit={async (composition) => {
           await threadStore.addComment({

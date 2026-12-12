@@ -241,6 +241,7 @@ export function useRoomMessageDelivery({
         documentReferences: sending.documentReferences,
         idempotencyKey: sending.idempotencyKey,
         mentions: sending.mentions,
+        mentionTokens: sending.mentionTokens,
         skillReferences: sending.skillReferences,
         contextMessageIds: sending.contextMessages.map((message) => message.id),
         onAttachmentProgress: (clientId, progress) => {
@@ -410,6 +411,9 @@ export function useRoomMessageDelivery({
         value.attachmentIdempotencyKey ??
         createTeamHubIdempotencyKey(),
       mentions: value.mentions,
+      ...(value.mentionTokens && Object.keys(value.mentionTokens).length > 0
+        ? { mentionTokens: value.mentionTokens }
+        : {}),
       scope: outboxScope,
       documentReferences: value.documentReferences ?? [],
       skillReferences: value.skillReferences ?? [],

@@ -3,6 +3,7 @@ import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import {
   findTeamHubMessageTokenMatches,
   formatTeamHubMentionToken,
+  teamHubActorMentionTokens,
   teamHubMentionTokenAliases,
 } from "@/features/teamhub/teamhub-message-content";
 
@@ -14,6 +15,106 @@ export interface MessageMentionQuery {
 
 export function formatMentionToken(actor: TeamHubActorRef) {
   return formatTeamHubMentionToken(actor);
+}
+
+export function lookupMentionToken(
+  actor: TeamHubActorRef,
+  mentionTokens?:
+    | Readonly<Record<string, string>>
+    | ReadonlyMap<string, string>,
+): string {
+  const custom = isReadonlyStringMap(mentionTokens)
+    ? mentionTokens.get(actor.id)
+    : mentionTokens?.[actor.id];
+  const trimmed = custom?.trim();
+  return trimmed || formatMentionToken(actor);
+}
+
+function isReadonlyStringMap(
+  value:
+    | Readonly<Record<string, string>>
+    | ReadonlyMap<string, string>
+    | undefined,
+): value is ReadonlyMap<string, string> {
+  return value instanceof Map;
+}
+
+/**
+ * Builds deterministic, collision-free mention tokens for the current picker
+ * options. Actors with a unique base token keep `@Name`; actors that collide
+ * on their base token or legacy alias receive `@Name (Qualifier)` (using their
+ * host Computer short label when available) with a deterministic numeric suffix
+ * if a qualifier itself collides.
+ */
+export function buildMentionTokenMap(
+  options: readonly TeamHubActorRef[],
+  qualifiers?: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  const tokens = new Map<string, string>();
+  if (options.length === 0) return tokens;
+
+  const uniqueOptions: TeamHubActorRef[] = [];
+  const seenIds = new Set<string>();
+  for (const actor of options) {
+    if (!actor?.id || seenIds.has(actor.id)) continue;
+    seenIds.add(actor.id);
+    uniqueOptions.push(actor);
+  }
+
+  const aliasOwners = new Map<string, Set<string>>();
+  for (const actor of uniqueOptions) {
+    for (const alias of teamHubMentionTokenAliases(actor)) {
+      let owners = aliasOwners.get(alias);
+      if (!owners) {
+        owners = new Set<string>();
+        aliasOwners.set(alias, owners);
+      }
+      owners.add(actor.id);
+    }
+  }
+
+  const usedTokens = new Set<string>();
+  const colliding: TeamHubActorRef[] = [];
+  for (const actor of uniqueOptions) {
+    const aliases = teamHubMentionTokenAliases(actor);
+    const hasCollision = aliases.some(
+      (alias) => (aliasOwners.get(alias)?.size ?? 0) > 1,
+    );
+    if (!hasCollision) {
+      const base = formatMentionToken(actor);
+      tokens.set(actor.id, base);
+      usedTokens.add(base);
+    } else {
+      colliding.push(actor);
+    }
+  }
+
+  if (colliding.length === 0) return tokens;
+
+  // Deterministic tie-breaking by actor ID ensures the same actors receive the
+  // same disambiguated tokens regardless of API/list ordering.
+  const orderedColliding = [...colliding].sort((left, right) =>
+    left.id.localeCompare(right.id),
+  );
+  for (const actor of orderedColliding) {
+    const base = formatMentionToken(actor);
+    const qualifier = sanitizeMentionQualifier(qualifiers?.get(actor.id));
+    let candidate = qualifier ? `${base} (${qualifier})` : `${base} (1)`;
+    if (!qualifier || usedTokens.has(candidate)) {
+      let suffix = qualifier ? 2 : 1;
+      while (true) {
+        candidate = qualifier
+          ? `${base} (${qualifier} ${suffix})`
+          : `${base} (${suffix})`;
+        if (!usedTokens.has(candidate)) break;
+        suffix += 1;
+      }
+    }
+    tokens.set(actor.id, candidate);
+    usedTokens.add(candidate);
+  }
+
+  return tokens;
 }
 
 export function findMessageMentionQuery(
@@ -38,6 +139,7 @@ export function findMessageMentionQuery(
 export function findMessageMentionCandidates(
   query: MessageMentionQuery | null,
   options: readonly TeamHubActorRef[],
+  extraSearchTextByActorId?: ReadonlyMap<string, string>,
 ) {
   if (!query || options.length === 0) {
     return [];
@@ -47,19 +149,25 @@ export function findMessageMentionCandidates(
   if (!normalizedQuery) {
     return [...options];
   }
-  return options.filter((actor) =>
-    mentionSearchText(actor).includes(normalizedQuery),
-  );
+  return options.filter((actor) => {
+    const baseText = mentionSearchText(actor);
+    if (baseText.includes(normalizedQuery)) return true;
+    const extra = extraSearchTextByActorId?.get(actor.id);
+    return Boolean(
+      extra && extra.toLocaleLowerCase().includes(normalizedQuery),
+    );
+  });
 }
 
 export function replaceMessageMention(
   body: string,
   query: MessageMentionQuery,
   actor: TeamHubActorRef,
+  token = formatMentionToken(actor),
 ) {
   const suffix = body.slice(query.end);
   const separator = !suffix || !/^[\s.,!?;:()[\]{}]/.test(suffix) ? " " : "";
-  const replacement = `${formatMentionToken(actor)}${separator}`;
+  const replacement = `${token}${separator}`;
   return {
     body: `${body.slice(0, query.start)}${replacement}${suffix}`,
     cursor: query.start + replacement.length,
@@ -76,6 +184,7 @@ export function omitDepartedMentions(
   mentions: readonly TeamHubActorRef[],
   memberIds: ReadonlySet<string>,
   caret = body.length,
+  mentionTokens?: Readonly<Record<string, string>>,
 ): { body: string; caret: number; mentions: TeamHubActorRef[] } {
   const departed = mentions.filter((actor) => !memberIds.has(actor.id));
   if (departed.length === 0) {
@@ -83,7 +192,9 @@ export function omitDepartedMentions(
   }
   const matches = findTeamHubMessageTokenMatches(
     body,
-    departed.flatMap((actor) => teamHubMentionTokenAliases(actor)),
+    departed.flatMap((actor) =>
+      teamHubActorMentionTokens(actor, mentionTokens),
+    ),
   );
   let next = body;
   let cursor = caret;
@@ -135,13 +246,16 @@ function tidyJoin(body: string, at: number) {
 export function activeMessageMentions(
   body: string,
   mentions: TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
 ) {
   if (mentions.length === 0) {
     return [];
   }
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
-      teamHubMentionTokenAliases(actor).map((token) => [token, actor] as const),
+      teamHubActorMentionTokens(actor, mentionTokens).map(
+        (token) => [token, actor] as const,
+      ),
     ),
   );
   const orderedActors: TeamHubActorRef[] = [];
@@ -164,4 +278,9 @@ export function activeMessageMentions(
 
 function mentionSearchText(actor: TeamHubActorRef) {
   return formatMentionToken(actor).slice(1).toLocaleLowerCase();
+}
+
+function sanitizeMentionQualifier(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.replace(/[()]/g, "").replace(/\s+/g, " ").trim();
 }

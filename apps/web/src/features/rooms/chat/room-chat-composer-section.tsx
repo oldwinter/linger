@@ -1,5 +1,4 @@
 import { BubbleChatLockIcon, JudgeIcon } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
@@ -12,7 +11,6 @@ import {
   type ComponentProps,
 } from "react";
 
-import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
 import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
@@ -29,6 +27,7 @@ import { RoomArchivedBanner } from "../room-archived-banner";
 import { useRoomOutletContext } from "../room-connectivity";
 import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { roomDocumentsQueryKey, roomMessagesQueryKey } from "../room-queries";
+import { useAgentComputerIdentities } from "../use-agent-computer-identities";
 import { btwCabinShortcutLabel } from "../side-chat/btw-side-cabin-shortcut";
 import { btwSideCabinMessages } from "../side-chat/btw-side-cabin.messages";
 import { ChatComposerNotice, ChatNoticeRetryButton } from "./chat-notice-bar";
@@ -141,6 +140,7 @@ export function RoomChatComposerSection({
     tenantId,
   } = data;
   const {
+    admittableAgentIds,
     agentAvailability,
     agentDirectory,
     agentStreaming,
@@ -153,6 +153,7 @@ export function RoomChatComposerSection({
     draftScope,
     initialDraft,
     interactions,
+    memberMentionOptions,
     mentionOptions,
     orderedMessages,
     reserveDockSlot,
@@ -300,40 +301,22 @@ export function RoomChatComposerSection({
   const agentRegistrations = new Map(
     (agentDirectory.data?.items ?? []).map((agent) => [agent.actor.id, agent]),
   );
-  const localComputers = useQuery({
-    ...localComputersQueryOptions(client, tenantId),
-    enabled: members.items.some((member) => member.actor.kind === "agent"),
-    retry: false,
+  const { agentComputers: mentionComputers } = useAgentComputerIdentities({
+    agentAvailability: agentAvailability.data?.items,
+    agentDirectory: agentDirectory.data?.items,
+    client,
+    enabled:
+      mentionOptions.some((actor) => actor.kind === "agent") ||
+      members.items.some((member) => member.actor.kind === "agent"),
+    tenantId,
   });
-  const mentionComputerLabels = useMemo(() => {
-    const computerItems = localComputers.data?.items ?? [];
-    if (computerItems.length < 2) return undefined;
-    const computerNames = new Map(
-      computerItems.map((computer) => [
-        computer.computer_id,
-        computer.display_name,
-      ]),
-    );
-    const labels = new Map<string, string>();
-    for (const agent of agentDirectory.data?.items ?? []) {
-      const placement = agent?.runtime?.placement;
-      if (placement?.type !== "local" || !placement.computer_id) {
-        continue;
-      }
-      const computerName = computerNames.get(placement.computer_id);
-      if (computerName && agent.actor?.id) {
-        labels.set(agent.actor.id, computerName);
-      }
-    }
-    return labels.size > 0 ? labels : undefined;
-  }, [agentDirectory.data?.items, localComputers.data?.items]);
   const hasAgentMembers = shouldWarnNoAgentMention({
     agentDirectoryReady: agentDirectory.isSuccess,
     direct: room.kind === "direct",
     memberAgentTypes: members.items
       .filter((member) => member.actor.kind === "agent")
       .map((member) => agentRegistrations.get(member.actor.id)?.agent_type),
-    mentionOptionKinds: mentionOptions.map((actor) => actor.kind),
+    mentionOptionKinds: memberMentionOptions.map((actor) => actor.kind),
   });
   const [dismissedDocsErrorKey, setDismissedDocsErrorKey] = useState<
     number | undefined
@@ -552,11 +535,12 @@ export function RoomChatComposerSection({
     }
     const targetAgent =
       (latestStopped
-        ? mentionOptions.find(
+        ? memberMentionOptions.find(
             (actor) =>
               actor.kind === "agent" && actor.id === latestStopped.agent.id,
           )
-        : undefined) ?? mentionOptions.find((actor) => actor.kind === "agent");
+        : undefined) ??
+      memberMentionOptions.find((actor) => actor.kind === "agent");
     if (targetAgent) {
       await sendMessage({
         body: `@${targetAgent.display_name} ${basePrompt}`,
@@ -573,7 +557,7 @@ export function RoomChatComposerSection({
   }, [
     agentStreaming.runStatuses,
     dock,
-    mentionOptions,
+    memberMentionOptions,
     room.kind,
     sendMessage,
   ]);
@@ -733,6 +717,7 @@ export function RoomChatComposerSection({
         />
       ) : null}
       <MessageComposer
+        admittableAgentIds={admittableAgentIds}
         agentPeek={agentPeek}
         agentOptionsReady={agentDirectory.isSuccess}
         agentWorking={agentWorking}
@@ -747,9 +732,12 @@ export function RoomChatComposerSection({
         initialDocumentContexts={initialDraft.documentContexts}
         initialDocumentReferences={initialDraft.documentReferences}
         initialMentions={initialDraft.mentions}
+        initialMentionTokens={initialDraft.mentionTokens}
         initialSkillReferences={initialDraft.skillReferences}
         initialValue={initialDraft.body}
-        mentionComputerLabels={mentionComputerLabels}
+        mentionComputers={
+          mentionComputers.size > 0 ? mentionComputers : undefined
+        }
         mentionOptions={mentionOptions}
         onDocumentQueryChange={onDocumentQueryChange}
         onLoadMoreDocuments={onLoadMoreDocuments}

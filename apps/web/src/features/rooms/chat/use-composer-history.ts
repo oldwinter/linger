@@ -42,6 +42,9 @@ export function useComposerHistory({ draft, scope }: ComposerHistoryInput) {
 
   function show(entry: RoomComposerHistoryEntry) {
     draft.selectedMentionsRef.current = entry.mentions;
+    draft.selectedMentionTokensRef.current = entry.mentionTokens
+      ? { ...entry.mentionTokens }
+      : {};
     draft.selectedDocumentsRef.current = entry.documentReferences;
     draft.selectedSkillsRef.current = entry.skillReferences;
     draft.pendingCaretRef.current = entry.body.length;

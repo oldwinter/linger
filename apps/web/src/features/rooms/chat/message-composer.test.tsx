@@ -3166,6 +3166,164 @@ describe("MessageComposer history", () => {
     expect(screen.getByText("MacBook Pro")).toBeVisible();
   });
 
+  it("disambiguates, searches, highlights, sends, and recalls same-name Agents on local and remote computers", async () => {
+    const onSend = vi.fn();
+    const localCodex = {
+      display_name: "Codex",
+      id: "agent-codex-local",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    const remoteCodex = {
+      display_name: "Codex",
+      id: "agent-codex-remote",
+      kind: "agent" as const,
+      tenant_id: "tenant-1",
+    };
+    const mentionComputers = new Map([
+      [
+        localCodex.id,
+        {
+          computer: {
+            computerId: "comp-local",
+            displayName: "cdddeMac-Mini",
+            isThisComputer: true,
+            monogram: "M",
+            online: true,
+            shortLabel: "Mac-Mini",
+            tone: "local" as const,
+          },
+          runtimeType: "codex" as const,
+        },
+      ],
+      [
+        remoteCodex.id,
+        {
+          computer: {
+            computerId: "comp-remote",
+            displayName: "cdddeMacBook-Pro",
+            isThisComputer: false,
+            monogram: "P",
+            online: true,
+            shortLabel: "MacBook-Pro",
+            tone: "rain" as const,
+          },
+          runtimeType: "codex" as const,
+        },
+      ],
+    ]);
+    const scope = {
+      accountId: "account-multi",
+      roomId: "room-multi-codex",
+      tenantId: "tenant-1",
+    };
+
+    const { container, rerender } = render(
+      <MessageComposer
+        admittableAgentIds={new Set([remoteCodex.id])}
+        historyScope={scope}
+        mentionComputers={mentionComputers}
+        mentionOptions={[localCodex, remoteCodex]}
+        onSend={onSend}
+        roomMemberIds={new Set([localCodex.id])}
+      />,
+    );
+
+    const editor = screen.getByRole<HTMLTextAreaElement>("textbox");
+    fireEvent.change(editor, {
+      target: { value: "@", selectionStart: 1, selectionEnd: 1 },
+    });
+
+    const options = screen.getAllByRole("option");
+    expect(options).toHaveLength(2);
+    expect(options[0]).toHaveAttribute("data-computer-local", "true");
+    expect(options[0]).toHaveTextContent("Mac-Mini · This computer");
+    expect(options[1]).toHaveAttribute("data-computer-id", "comp-remote");
+    expect(options[1]).toHaveAttribute("data-joins-room", "true");
+    expect(options[1]).toHaveTextContent("MacBook-Pro");
+    expect(options[1]).toHaveTextContent("Joins room");
+
+    // Search by local computer label ("This") filters to the local machine's Agent.
+    fireEvent.change(editor, {
+      target: { value: "@This", selectionStart: 5, selectionEnd: 5 },
+    });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option")).toHaveAttribute(
+      "data-computer-local",
+      "true",
+    );
+    fireEvent.click(screen.getByRole("option"));
+    expect(editor).toHaveValue("@Codex (Mac-Mini) ");
+
+    // Search by remote computer name ("MacBook") filters to the remote Agent.
+    const secondDraft = "@Codex (Mac-Mini) and @MacBook";
+    fireEvent.change(editor, {
+      target: {
+        value: secondDraft,
+        selectionStart: secondDraft.length,
+        selectionEnd: secondDraft.length,
+      },
+    });
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(screen.getByRole("option")).toHaveAttribute(
+      "data-computer-id",
+      "comp-remote",
+    );
+    fireEvent.click(screen.getByRole("option"));
+    expect(editor).toHaveValue("@Codex (Mac-Mini) and @Codex (MacBook-Pro) ");
+
+    // Highlight layer resolves both distinct actor IDs without collapsing.
+    const highlighted = Array.from(
+      container.querySelectorAll('[data-reference-kind="actor"]'),
+    ).map((node) => node.getAttribute("data-reference-id"));
+    expect(highlighted).toEqual([localCodex.id, remoteCodex.id]);
+
+    // Room membership change keeps admittable remote Agent intact in the draft.
+    rerender(
+      <MessageComposer
+        admittableAgentIds={new Set([remoteCodex.id])}
+        historyScope={scope}
+        mentionComputers={mentionComputers}
+        mentionOptions={[localCodex, remoteCodex]}
+        onSend={onSend}
+        roomMemberIds={new Set([localCodex.id, "actor-human-other"])}
+      />,
+    );
+    expect(editor).toHaveValue("@Codex (Mac-Mini) and @Codex (MacBook-Pro) ");
+
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "Enter" });
+    });
+
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "@Codex (Mac-Mini) and @Codex (MacBook-Pro)",
+      files: [],
+      mentions: [localCodex, remoteCodex],
+      mentionTokens: {
+        [localCodex.id]: "@Codex (Mac-Mini)",
+        [remoteCodex.id]: "@Codex (MacBook-Pro)",
+      },
+    });
+
+    // History recall restores both disambiguated mentions and their tokens.
+    fireEvent.keyDown(editor, { key: "ArrowUp" });
+    expect(editor).toHaveValue("@Codex (Mac-Mini) and @Codex (MacBook-Pro)");
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "Enter" });
+    });
+    expect(onSend).toHaveBeenCalledTimes(2);
+    expect(onSend).toHaveBeenLastCalledWith({
+      body: "@Codex (Mac-Mini) and @Codex (MacBook-Pro)",
+      files: [],
+      mentions: [localCodex, remoteCodex],
+      mentionTokens: {
+        [localCodex.id]: "@Codex (Mac-Mini)",
+        [remoteCodex.id]: "@Codex (MacBook-Pro)",
+      },
+    });
+  });
+
   it("submits directly as steer on Cmd+Shift+Enter or Alt+Enter while an Agent is working", async () => {
     const onSend = vi.fn();
     render(<MessageComposer agentWorking onSend={onSend} />);

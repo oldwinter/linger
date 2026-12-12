@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 
 import type { TeamHubActorRef } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
 import {
   MessageComposer,
   type MessageComposition,
@@ -18,7 +19,9 @@ interface DocumentMentionComposerProps {
   ariaLabel?: string;
   autoFocus?: boolean;
   initialMentions?: TeamHubActorRef[];
+  initialMentionTokens?: Readonly<Record<string, string>>;
   initialValue?: string;
+  mentionComputers?: ReadonlyMap<string, AgentComputerIdentity>;
   mentionDirectoryError?: boolean;
   mentionDirectoryLoading?: boolean;
   mentionOptions: TeamHubActorRef[];
@@ -54,7 +57,9 @@ export function DocumentMentionMessageComposer({
   ariaLabel,
   autoFocus = false,
   initialMentions,
+  initialMentionTokens,
   initialValue,
+  mentionComputers,
   mentionDirectoryError = false,
   mentionDirectoryLoading = false,
   mentionOptions,
@@ -101,7 +106,9 @@ export function DocumentMentionMessageComposer({
         ref={composerRef}
         documentMentionsEnabled={false}
         initialMentions={initialMentions}
+        initialMentionTokens={initialMentionTokens}
         initialValue={initialValue}
+        mentionComputers={mentionComputers}
         mentionOptions={mentionOptions}
         onCancel={onCancel}
         onDraftStateChange={draft.onDraftStateChange}

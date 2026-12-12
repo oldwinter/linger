@@ -2,6 +2,7 @@ import type {
   TeamHubLocalComputerPage,
   TeamHubLocalRuntimeType,
   TeamHubTenantAgent,
+  TeamHubTenantAgentAvailabilitySnapshot,
 } from "@/features/teamhub/teamhub-types";
 
 export type LocalComputerSummary = TeamHubLocalComputerPage["items"][number];
@@ -325,12 +326,46 @@ export function buildComputerDirectoryIndex(
 }
 
 /**
+ * Merges the current user's owned Computers with Computers observed through
+ * visible Agents' availability snapshots (for example, another teammate's
+ * Computer in a multiplayer Space or Room).
+ */
+export function mergeComputersWithAgentAvailability(
+  ownedComputers: readonly LocalComputerSummary[],
+  availabilityItems: readonly TeamHubTenantAgentAvailabilitySnapshot[],
+): LocalComputerSummary[] {
+  const merged = new Map<string, LocalComputerSummary>();
+  for (const computer of ownedComputers) {
+    if (!computer?.computer_id) continue;
+    merged.set(computer.computer_id, computer);
+  }
+  for (const snapshot of availabilityItems) {
+    const runtime = snapshot?.local_runtime_status;
+    const computerId = runtime?.computer_id?.trim();
+    if (!computerId || merged.has(computerId)) continue;
+    const displayName = runtime?.display_name?.trim() || computerId;
+    const status = runtime?.computer_status === "online" ? "online" : "offline";
+    merged.set(computerId, {
+      active_operations: 0,
+      computer_id: computerId,
+      display_name: displayName,
+      runtimes: [],
+      status,
+      upgrade_required: false,
+      workspace_grants: [],
+    });
+  }
+  return [...merged.values()];
+}
+
+/**
  * Maps each tenant Agent's actor id to its placed Computer identity when
  * multi-computer UI is active and the placement points to a known Computer.
  */
 export function buildAgentComputerMap(
   agents: readonly TeamHubTenantAgent[],
   directory: ComputerDirectoryIndex,
+  availabilityItems?: readonly TeamHubTenantAgentAvailabilitySnapshot[],
 ): ReadonlyMap<string, AgentComputerIdentity> {
   const result = new Map<string, AgentComputerIdentity>();
   if (!directory.showMultiComputerUI) return result;
@@ -346,5 +381,18 @@ export function buildAgentComputerMap(
       runtimeType: placement.runtime_type,
     });
   }
+
+  for (const snapshot of availabilityItems ?? []) {
+    const actorId = snapshot?.actor_id;
+    const runtime = snapshot?.local_runtime_status;
+    if (!actorId || result.has(actorId) || !runtime?.computer_id) continue;
+    const computer = directory.byId.get(runtime.computer_id);
+    if (!computer) continue;
+    result.set(actorId, {
+      computer,
+      runtimeType: runtime.runtime_type,
+    });
+  }
+
   return result;
 }

@@ -11,7 +11,8 @@ export function composeDirectRoomMessage(
   composition: MessageComposition,
   peer: TeamHubActorRef,
 ): MessageComposition {
-  const token = formatTeamHubMentionToken(peer);
+  const token =
+    composition.mentionTokens?.[peer.id] ?? formatTeamHubMentionToken(peer);
   return {
     ...composition,
     body: composition.body ? `${token} ${composition.body}` : token,

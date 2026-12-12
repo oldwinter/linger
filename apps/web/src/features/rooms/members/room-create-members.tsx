@@ -15,11 +15,18 @@ import { useT } from "@/i18n/use-translation";
 
 import { eligibleRoomAgents } from "../agent-admission";
 import {
+  ComputerToneDot,
+  formatAgentComputerTooltip,
+} from "../agent-computer-badge";
+import { composerMessages } from "../chat/composer.messages";
+import {
   teamHubIdentityQueryOptions,
   tenantActorsQueryOptions,
+  tenantAgentAvailabilityQueryOptions,
   tenantAgentsQueryOptions,
 } from "../room-queries";
 import { roomSettingsMessages as m } from "../room-settings.messages";
+import { useAgentComputerIdentities } from "../use-agent-computer-identities";
 import { ActorAvatar } from "./actor-avatar";
 import { agentInfoMessages } from "./agent-info.messages";
 
@@ -55,6 +62,18 @@ export function RoomCreateMembers({
     enabled: open,
     retry: false,
   });
+  const agentAvailability = useQuery({
+    ...tenantAgentAvailabilityQueryOptions(client, tenantId),
+    enabled: open,
+    retry: false,
+  });
+  const { agentComputers } = useAgentComputerIdentities({
+    agentAvailability: agentAvailability.data?.items,
+    agentDirectory: agents.data?.items,
+    client,
+    enabled: open,
+    tenantId,
+  });
   const queries = [identity, actors, agents];
   const loading = queries.some((query) => query.isPending);
   const failed = queries.some((query) => query.isError);
@@ -74,11 +93,26 @@ export function RoomCreateMembers({
     human: [],
     agent: [],
   };
+  const needle = search.trim().toLocaleLowerCase();
+  const thisComputerLabel = t(
+    composerMessages.thisComputer,
+  ).toLocaleLowerCase();
   for (const actor of candidates) {
+    const identity = agentComputers.get(actor.id);
+    const searchCandidates = [
+      actor.display_name,
+      actorDisplayName(actor, t),
+      ...(identity
+        ? [
+            identity.computer.displayName,
+            identity.computer.shortLabel,
+            ...(identity.computer.isThisComputer ? [thisComputerLabel] : []),
+          ]
+        : []),
+    ];
     if (
-      [actor.display_name, actorDisplayName(actor, t)].some((name) =>
-        name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()),
-      )
+      !needle ||
+      searchCandidates.some((name) => name.toLocaleLowerCase().includes(needle))
     ) {
       matches[actor.kind].push(actor);
     }
@@ -291,6 +325,8 @@ export function RoomCreateMembers({
                   const checked = selected.some(
                     (member) => member.id === actor.id,
                   );
+                  const computerIdentity =
+                    kind === "agent" ? agentComputers.get(actor.id) : undefined;
                   return (
                     <button
                       aria-pressed={checked}
@@ -309,8 +345,31 @@ export function RoomCreateMembers({
                         name={actor.display_name}
                         size="micro"
                       />
-                      <span className="min-w-0 flex-1 truncate">
-                        {actorDisplayName(actor, t)}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">
+                          {actorDisplayName(actor, t)}
+                        </span>
+                        {computerIdentity ? (
+                          <span
+                            className="flex min-w-0 items-center gap-1 text-2xs text-muted-foreground"
+                            title={formatAgentComputerTooltip(
+                              computerIdentity,
+                              t,
+                            )}
+                          >
+                            <ComputerToneDot
+                              computer={computerIdentity.computer}
+                            />
+                            <span className="truncate">
+                              {computerIdentity.computer.isThisComputer
+                                ? t(composerMessages.mentionComputerLocal, {
+                                    computer:
+                                      computerIdentity.computer.shortLabel,
+                                  })
+                                : computerIdentity.computer.shortLabel}
+                            </span>
+                          </span>
+                        ) : null}
                       </span>
                       {checked ? <Icon icon={Tick02Icon} size={14} /> : null}
                     </button>

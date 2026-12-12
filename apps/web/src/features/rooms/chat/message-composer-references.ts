@@ -2,7 +2,7 @@ import type { IconSvgElement } from "@/components/ui/icon";
 import { startsMentionToken } from "@/features/teamhub/mention-boundary";
 import {
   findTeamHubMessageTokenMatches,
-  teamHubMentionTokenAliases,
+  teamHubActorMentionTokens,
   type TeamHubMessageDocumentReference,
   type TeamHubMessageSkillReference,
 } from "@/features/teamhub/teamhub-message-content";
@@ -232,6 +232,7 @@ export function findMessageSkillQuery(
   body: string,
   cursor: number,
   mentions: TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
 ): MessageSkillQuery | null {
   const boundedCursor = Math.max(0, Math.min(cursor, body.length));
   const beforeCursor = body.slice(0, boundedCursor);
@@ -241,7 +242,11 @@ export function findMessageSkillQuery(
   if (!match || !startsMentionToken(beforeCursor, match.index!)) return null;
   const query = match[1] ?? "";
   const start = match.index!;
-  const agent = findNearestMentionedAgent(body.slice(0, start), mentions);
+  const agent = findNearestMentionedAgent(
+    body.slice(0, start),
+    mentions,
+    mentionTokens,
+  );
   if (!agent) return null;
   return {
     agent,
@@ -332,11 +337,14 @@ export function activeSkillReferences(
   body: string,
   references: TeamHubMessageSkillReference[],
   mentions: TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
 ) {
   if (references.length === 0 || mentions.length === 0) return [];
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
-      teamHubMentionTokenAliases(actor).map((token) => [token, actor] as const),
+      teamHubActorMentionTokens(actor, mentionTokens).map(
+        (token) => [token, actor] as const,
+      ),
     ),
   );
   const referencesByTargetAndToken = new Map(
@@ -388,10 +396,16 @@ function activeTokenReferences<T extends { token: string }>(
   return ordered;
 }
 
-function findNearestMentionedAgent(body: string, mentions: TeamHubActorRef[]) {
+function findNearestMentionedAgent(
+  body: string,
+  mentions: TeamHubActorRef[],
+  mentionTokens?: Readonly<Record<string, string>>,
+) {
   const actorsByToken = new Map(
     mentions.flatMap((actor) =>
-      teamHubMentionTokenAliases(actor).map((token) => [token, actor] as const),
+      teamHubActorMentionTokens(actor, mentionTokens).map(
+        (token) => [token, actor] as const,
+      ),
     ),
   );
   let nearestActor: TeamHubActorRef | null = null;

@@ -40,6 +40,25 @@ const TAG_TONE_CLASS = {
   sun: "border-sun-500/30 bg-sun-500/12 text-sun-700",
 } satisfies Record<ComputerPaletteTone, string>;
 
+/** Small status-and-tone dot matching the sidebar Computer identity palette. */
+export function ComputerToneDot({
+  computer,
+}: {
+  computer: Pick<ComputerBadgeIdentity, "online" | "tone">;
+}) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "size-1.5 shrink-0 rounded-full",
+        computer.online
+          ? DOT_TONE_CLASS[computer.tone]
+          : "border-[1.25px] border-app-muted bg-transparent",
+      )}
+    />
+  );
+}
+
 export function formatAgentComputerTooltip(
   identity: AgentComputerIdentity,
   t: Translate,
