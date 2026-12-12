@@ -207,7 +207,14 @@ export class RoomDocumentSaveTracker {
   };
 
   #refresh(): void {
-    const next = this.#deriveSnapshot();
+    const saved = !this.#readOnly && this.#saved();
+    if (saved) {
+      // The durable head covers this replica even if the provider's pending
+      // count has not caught up yet. Losing sync cannot undo that ACK.
+      this.#unacknowledgedLocalChanges = false;
+      this.#unsyncedChanges = 0;
+    }
+    const next = this.#deriveSnapshot(saved);
     if (sameSnapshot(this.#snapshot, next)) {
       return;
     }
@@ -225,7 +232,7 @@ export class RoomDocumentSaveTracker {
     }
   };
 
-  #deriveSnapshot(): RoomDocumentSaveSnapshot {
+  #deriveSnapshot(saved: boolean): RoomDocumentSaveSnapshot {
     const durableSequence = this.#durableHead?.persisted_seq;
     const canEdit =
       !this.#authenticationFailed &&
@@ -267,7 +274,6 @@ export class RoomDocumentSaveTracker {
       }
       return { ...shared, status: "Connecting" };
     }
-    const saved = this.#saved();
     const hasPendingLocalChanges =
       !saved && (this.#unacknowledgedLocalChanges || this.#unsyncedChanges > 0);
     if (!this.#connectionObserved) {

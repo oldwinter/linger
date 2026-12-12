@@ -61,6 +61,38 @@ describe("Room Document save tracker", () => {
     });
   });
 
+  it("does not resurrect acknowledged edits on disconnect or a remote update", () => {
+    const document = new Y.Doc();
+    const tracker = createTracker(document);
+    tracker.markLocalHydrated();
+    tracker.markRemoteHydrated();
+    tracker.setConnected(true);
+    tracker.acceptDurableAck(envelope(document, 1));
+    document.getText("content").insert(0, "typed");
+    tracker.acceptDurableAck(envelope(document, 2));
+    expect(tracker.getSnapshot().status).toBe("Saved");
+
+    tracker.setConnected(false);
+    expect(tracker.getSnapshot().status).toBe("Offline");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+    tracker.setConnected(true);
+    tracker.markRemoteHydrated();
+    const remote = new Y.Doc();
+    remote.getText("content").insert(0, "remote");
+    Y.applyUpdate(document, Y.encodeStateAsUpdate(remote));
+    expect(tracker.getSnapshot().status).toBe("Synced");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(false);
+
+    const beforeDelete = envelope(document, 3);
+    document.getText("content").delete(0, 1);
+    tracker.setUnsyncedChanges(0);
+    tracker.acceptDurableAck(beforeDelete);
+    tracker.setConnected(false);
+    expect(tracker.getSnapshot().status).toBe("Offline pending");
+    expect(tracker.hasUnsavedLocalChanges()).toBe(true);
+    tracker.destroy();
+  });
+
   it("uses an authenticated durable ACK instead of comparing replica encodings", () => {
     const document = new Y.Doc({ gc: true });
     document.getText("content").insert(0, "durable");
