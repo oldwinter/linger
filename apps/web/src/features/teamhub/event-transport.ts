@@ -87,6 +87,7 @@ interface StreamHandle {
   // The current connection finished its replay.
   ready: boolean;
   roomIds: ReadonlySet<string>;
+  subscribers: WeakSet<RoomEntry>;
 }
 
 export function createTeamHubEventTransport(
@@ -145,6 +146,8 @@ export function createTeamHubEventTransport(
     const event = parseRoomEvent(data);
     if (!handle.roomIds.has(event.room_id)) return;
     for (const entry of [...(rooms.get(event.room_id) ?? [])]) {
+      // Later subscribers must replay from their own cursor on the successor.
+      if (!handle.subscribers.has(entry)) continue;
       const cursor = entry.input.getLastAppliedRoomSeq();
       if (event.room_seq <= cursor) continue;
       if (event.room_seq !== cursor + 1) {
@@ -203,7 +206,9 @@ export function createTeamHubEventTransport(
     connection.resetBackoff();
     waiting = undefined;
     for (const roomId of handle.roomIds) {
-      for (const entry of rooms.get(roomId) ?? []) entry.caughtUp = true;
+      for (const entry of rooms.get(roomId) ?? []) {
+        if (handle.subscribers.has(entry)) entry.caughtUp = true;
+      }
     }
     publishStatus();
     if (!covered) signal({ type: "stream.resync" });
@@ -219,12 +224,17 @@ export function createTeamHubEventTransport(
       if (previous) previous.covering = undefined;
       previous?.close();
     }
+    const subscribers = new WeakSet<RoomEntry>();
+    for (const roomId of roomIds) {
+      for (const entry of rooms.get(roomId) ?? []) subscribers.add(entry);
+    }
     const handle: StreamHandle = {
       close: () => undefined,
       covering,
       lost: false,
       ready: false,
       roomIds,
+      subscribers,
     };
     current = handle;
     const enqueue = (
