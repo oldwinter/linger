@@ -279,11 +279,49 @@ const webhookEndpointSchema = {
   ],
 };
 
-function renderEndpoint(endpoint: Json, secret?: unknown): string {
+export const WEBHOOK_SECRET_UI_ONLY_HINT =
+  "hidden — copy from the Webhook card in Linger UI";
+
+const WEBHOOK_REDACTED_URL_KEYS = [
+  "callback_url",
+  "ingest_url",
+  "webhook_url",
+  "url",
+] as const;
+
+function redactWebhookEndpoint(endpoint: Json): Json {
+  const redacted: Json = {
+    ...endpoint,
+    ingest_path: WEBHOOK_SECRET_UI_ONLY_HINT,
+  };
+  for (const key of WEBHOOK_REDACTED_URL_KEYS) {
+    if (key in redacted) {
+      redacted[key] = WEBHOOK_SECRET_UI_ONLY_HINT;
+    }
+  }
+  return redacted;
+}
+
+function redactWebhookWithSecret(result: Json): Json {
+  const rawEndpoint = result.endpoint;
+  const endpoint =
+    rawEndpoint &&
+    typeof rawEndpoint === "object" &&
+    !Array.isArray(rawEndpoint)
+      ? redactWebhookEndpoint(rawEndpoint as Json)
+      : rawEndpoint;
+  return {
+    ...result,
+    endpoint,
+    secret: WEBHOOK_SECRET_UI_ONLY_HINT,
+  };
+}
+
+function renderEndpoint(endpoint: Json, includeSecretHint = false): string {
   const lines = [
     `Webhook: ${line(endpoint.name)} (${line(endpoint.id)})`,
     `Adapter: ${line(endpoint.adapter)}`,
-    `Ingest path: ${line(endpoint.ingest_path)}`,
+    `Callback URL: ${WEBHOOK_SECRET_UI_ONLY_HINT}`,
     `Enabled: ${String(endpoint.enabled)}`,
     `Rate limit: ${String(endpoint.rate_limit_per_hour)}/hour`,
     `Secret epoch: ${String(endpoint.secret_epoch)}`,
@@ -301,8 +339,8 @@ function renderEndpoint(endpoint: Json, secret?: unknown): string {
   ) {
     lines.push(`Filters: ${JSON.stringify(filters)}`);
   }
-  if (typeof secret === "string" && secret) {
-    lines.push(`Signing secret (shown once): ${secret}`);
+  if (includeSecretHint) {
+    lines.push(`Signing secret: ${WEBHOOK_SECRET_UI_ONLY_HINT}`);
   }
   return lines.join("\n");
 }
@@ -333,7 +371,7 @@ const webhookCreate: CommandDefinition = {
   readOnly: false,
   unavailableInTask: webhookUnavailableInTask,
   description:
-    "Create an inbound webhook endpoint and mint its signing secret (shown once).",
+    "Create an inbound webhook endpoint (callback URL and signing secret stay hidden from CLI output; copy them from the Webhook card in Linger UI).",
   usage: [
     "teamhub webhook create --name <name> --adapter <standard|github|sentry|linear|pagerduty|stripe> [flags]",
   ],
@@ -418,7 +456,8 @@ const webhookCreate: CommandDefinition = {
         body: input as never,
       }),
     ),
-  render: (result) => renderEndpoint(result.endpoint as Json, result.secret),
+  project: (result) => redactWebhookWithSecret(result),
+  render: (result) => renderEndpoint(result.endpoint as Json, true),
 };
 
 const webhookList: CommandDefinition = {
@@ -457,20 +496,26 @@ const webhookList: CommandDefinition = {
         body: input as never,
       }),
     ),
+  project: (result) => ({
+    ...result,
+    items: Array.isArray(result.items)
+      ? result.items.map((item) => redactWebhookEndpoint(item as Json))
+      : [],
+  }),
   render: (result) => {
     const items = (result.items as Json[] | undefined) ?? [];
     if (!items.length) return "No webhook endpoints.";
     return [
       `${items.length} webhook${items.length === 1 ? "" : "s"}`,
+      `Callback URL: ${WEBHOOK_SECRET_UI_ONLY_HINT}`,
       "",
-      "ID  ADAPTER  ENABLED  RATE/HR  INGEST PATH  NAME",
+      "ID  ADAPTER  ENABLED  RATE/HR  NAME",
       ...items.map((item) =>
         [
           line(item.id),
           line(item.adapter),
           String(item.enabled),
           String(item.rate_limit_per_hour),
-          line(item.ingest_path),
           line(item.name),
         ].join("  "),
       ),
@@ -508,6 +553,7 @@ const webhookGet: CommandDefinition = {
         body: input as never,
       }),
     ),
+  project: (result) => redactWebhookEndpoint(result),
   render: (result) => renderEndpoint(result),
 };
 
@@ -610,6 +656,7 @@ const webhookUpdate: CommandDefinition = {
         body: input as never,
       }),
     ),
+  project: (result) => redactWebhookEndpoint(result),
   render: (result) => renderEndpoint(result),
 };
 
@@ -620,7 +667,7 @@ const webhookRotateSecret: CommandDefinition = {
   readOnly: false,
   unavailableInTask: webhookUnavailableInTask,
   description:
-    "Rotate the signing secret of an inbound webhook endpoint and return the new secret once.",
+    "Rotate the signing secret of an inbound webhook endpoint (new secret stays hidden from CLI output; copy it from the Webhook card in Linger UI).",
   usage: ["teamhub webhook rotate-secret <hook-id>"],
   arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
   options: {},
@@ -650,7 +697,8 @@ const webhookRotateSecret: CommandDefinition = {
         body: input as never,
       }),
     ),
-  render: (result) => renderEndpoint(result.endpoint as Json, result.secret),
+  project: (result) => redactWebhookWithSecret(result),
+  render: (result) => renderEndpoint(result.endpoint as Json, true),
 };
 
 const webhookDeliveries: CommandDefinition = {

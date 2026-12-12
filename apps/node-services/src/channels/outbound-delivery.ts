@@ -16,6 +16,10 @@ import type {
   SendOutcome,
 } from "./adapter.js";
 import {
+  extractHtmlPageAttachments,
+  type HtmlPageAttachment,
+} from "./html-page-attachment.js";
+import {
   isMarkdownFile,
   readableDocumentFilename,
 } from "./pending-card-codec.js";
@@ -278,6 +282,7 @@ export async function deliverChannelEvent(
 
   const caps = runner.adapter.capabilities;
   const chunks: string[] = [];
+  let htmlAttachments: readonly HtmlPageAttachment[] = [];
   let nextPendingCard: PendingCardState | undefined;
   const card = event.card as DecisionCardLike | undefined;
 
@@ -285,14 +290,24 @@ export async function deliverChannelEvent(
     event.raw_message?.trim() &&
     !(card && isCardPlaceholderMessage(event.raw_message, card))
   ) {
-    chunks.push(
-      ...(runner.adapter.formatText
-        ? channelChunks(
-            runner.adapter.formatText(event.raw_message),
-            caps.maxTextChars,
-          )
-        : channelText(event.raw_message, caps.maxTextChars)),
-    );
+    let outboundText = event.raw_message;
+    if (runner.adapter.sendMedia) {
+      const extracted = extractHtmlPageAttachments(event.raw_message);
+      if (extracted.extracted) {
+        outboundText = extracted.text;
+        htmlAttachments = extracted.attachments;
+      }
+    }
+    if (outboundText.trim()) {
+      chunks.push(
+        ...(runner.adapter.formatText
+          ? channelChunks(
+              runner.adapter.formatText(outboundText),
+              caps.maxTextChars,
+            )
+          : channelText(outboundText, caps.maxTextChars)),
+      );
+    }
   }
 
   if (card) {
@@ -311,15 +326,12 @@ export async function deliverChannelEvent(
   }
 
   const documents = event.documents ?? [];
-  if (
-    chunks.length === 0 &&
-    documents.length === 0 &&
-    event.has_html_fragment
-  ) {
+  const hasTrailingMedia = documents.length > 0 || htmlAttachments.length > 0;
+  if (chunks.length === 0 && !hasTrailingMedia && event.has_html_fragment) {
     chunks.push("Interactive content is available in Linger.");
   }
 
-  if (chunks.length === 0 && documents.length === 0) {
+  if (chunks.length === 0 && !hasTrailingMedia) {
     const ok = await ctx.teamHub.reportStatus(runner.bindingId, {
       outbound_room_id: eventRoomId,
       outbound_room_seq: event.room_seq,
@@ -395,7 +407,7 @@ export async function deliverChannelEvent(
   let cardPersisted = false;
   if (nextPendingCard && runner.roomId === eventRoomId) {
     runner.pendingCard = nextPendingCard;
-    if (documents.length > 0) {
+    if (hasTrailingMedia) {
       const cardReport = {
         touch_outbound: true,
         pending_card: nextPendingCard as unknown as Record<string, unknown>,
@@ -426,6 +438,58 @@ export async function deliverChannelEvent(
           nextPendingCard,
         );
       }
+    }
+  }
+
+  for (const attachment of htmlAttachments) {
+    if (runner.roomId !== eventRoomId) return false;
+    const outcome = await sendMediaWithRetry(runner, {
+      filename: attachment.filename,
+      mediaType: attachment.mediaType,
+      bytes: attachment.bytes,
+      roomSeq: event.room_seq,
+      ...(event.message_id ? { teamHubMessageId: event.message_id } : {}),
+    });
+    if (outcome.ok) {
+      mergeAdapterStatePatch(outcome.adapterStatePatch);
+      continue;
+    }
+    ctx.logger.log("warn", "channels.outbound_html_attachment_send_failed", {
+      binding_id: runner.bindingId,
+      filename: attachment.filename,
+      error_code: outcome.errorCode,
+    });
+    if (
+      outcome.runtimeStatus === "cooldown" ||
+      outcome.runtimeStatus === "conflict"
+    ) {
+      await reportSendFailure(
+        ctx,
+        runner.bindingId,
+        outcome,
+        adapterStatePatch,
+      );
+      return false;
+    }
+    const fallback = await sendTextWithRetry(
+      runner,
+      `Open Linger to view HTML page: ${attachment.filename}`,
+      event.room_seq,
+      event.message_id,
+    );
+    if (fallback.ok) {
+      mergeAdapterStatePatch(fallback.adapterStatePatch);
+    } else if (
+      fallback.runtimeStatus === "cooldown" ||
+      fallback.runtimeStatus === "conflict"
+    ) {
+      await reportSendFailure(
+        ctx,
+        runner.bindingId,
+        fallback,
+        adapterStatePatch,
+      );
+      return false;
     }
   }
 

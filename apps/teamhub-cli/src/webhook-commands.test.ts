@@ -4,7 +4,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "./cli.js";
 import { writeCliConfig } from "./test-support/cli-config.js";
-import { parseWhereRule } from "./webhook-commands.js";
+import {
+  parseWhereRule,
+  WEBHOOK_SECRET_UI_ONLY_HINT,
+} from "./webhook-commands.js";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -78,10 +81,32 @@ describe("webhook CLI commands", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("creates a webhook endpoint and renders its one-time signing secret", async () => {
+  it("creates a webhook endpoint without printing its secret URL or signing secret to Agent CLI", async () => {
     const { root, env } = await setupRoom("room");
     let stdout = "";
+    let jsonStdout = "";
     let capturedBody: Record<string, unknown> | undefined;
+    const rawIngestPath = "/hooks/v1/wh_0123456789abcdef0123456789abcdef";
+    const rawSecret = "whsec_secret_once";
+    const endpointFixture = {
+      id: "wh_0123456789abcdef0123456789abcdef",
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human",
+      name: "GitHub PRs",
+      ingest_path: rawIngestPath,
+      adapter: "github",
+      secret_epoch: 1,
+      filters: {
+        where: [{ path: "action", op: "in", values: ["opened", "submitted"] }],
+        pick: ["action", "pull_request.number"],
+        subject_from: "repository.full_name",
+      },
+      rate_limit_per_hour: 120,
+      enabled: true,
+      created_by_actor_id: "actor_agent",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-01T00:00:00Z",
+    };
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       const url =
         typeof input === "string"
@@ -95,62 +120,40 @@ describe("webhook CLI commands", () => {
       ) as Record<string, unknown>;
       return Response.json(
         {
-          endpoint: {
-            id: "wh_0123456789abcdef0123456789abcdef",
-            tenant_id: "tenant_one",
-            owner_actor_id: "actor_human",
-            name: "GitHub PRs",
-            ingest_path: "/hooks/v1/wh_0123456789abcdef0123456789abcdef",
-            adapter: "github",
-            secret_epoch: 1,
-            filters: {
-              where: [
-                { path: "action", op: "in", values: ["opened", "submitted"] },
-              ],
-              pick: ["action", "pull_request.number"],
-              subject_from: "repository.full_name",
-            },
-            rate_limit_per_hour: 120,
-            enabled: true,
-            created_by_actor_id: "actor_agent",
-            created_at: "2026-12-01T00:00:00Z",
-            updated_at: "2026-12-01T00:00:00Z",
-          },
-          secret: "whsec_secret_once",
+          endpoint: endpointFixture,
+          secret: rawSecret,
         },
         { status: 201 },
       );
     });
 
-    const code = await runCli(
-      [
-        "webhook",
-        "create",
-        "--name",
-        "GitHub PRs",
-        "--adapter",
-        "github",
-        "--rate-limit",
-        "120",
-        "--where",
-        "action:in:opened,submitted",
-        "--pick",
-        "action",
-        "--pick",
-        "pull_request.number",
-        "--subject-from",
-        "repository.full_name",
-      ],
-      {
-        cwd: root,
-        env,
-        fetch: fetchMock,
-        stdout: (chunk) => {
-          stdout += chunk;
-        },
-        stderr: () => {},
+    const createArgs = [
+      "webhook",
+      "create",
+      "--name",
+      "GitHub PRs",
+      "--adapter",
+      "github",
+      "--rate-limit",
+      "120",
+      "--where",
+      "action:in:opened,submitted",
+      "--pick",
+      "action",
+      "--pick",
+      "pull_request.number",
+      "--subject-from",
+      "repository.full_name",
+    ];
+    const code = await runCli(createArgs, {
+      cwd: root,
+      env,
+      fetch: fetchMock,
+      stdout: (chunk) => {
+        stdout += chunk;
       },
-    );
+      stderr: () => {},
+    });
     expect(code).toBe(0);
     expect(capturedBody).toEqual({
       name: "GitHub PRs",
@@ -162,8 +165,104 @@ describe("webhook CLI commands", () => {
         subject_from: "repository.full_name",
       },
     });
-    expect(stdout).toContain("Signing secret (shown once): whsec_secret_once");
-    expect(stdout).toContain("/hooks/v1/wh_0123456789abcdef0123456789abcdef");
+    expect(stdout).toContain(
+      "Webhook: GitHub PRs (wh_0123456789abcdef0123456789abcdef)",
+    );
+    expect(stdout).toContain(`Callback URL: ${WEBHOOK_SECRET_UI_ONLY_HINT}`);
+    expect(stdout).toContain(`Signing secret: ${WEBHOOK_SECRET_UI_ONLY_HINT}`);
+    expect(stdout).not.toContain(rawSecret);
+    expect(stdout).not.toContain(rawIngestPath);
+
+    const jsonCode = await runCli([...createArgs, "--json"], {
+      cwd: root,
+      env,
+      fetch: fetchMock,
+      stdout: (chunk) => {
+        jsonStdout += chunk;
+      },
+      stderr: () => {},
+    });
+    expect(jsonCode).toBe(0);
+    expect(jsonStdout).not.toContain(rawSecret);
+    expect(jsonStdout).not.toContain(rawIngestPath);
+    const parsed = JSON.parse(jsonStdout) as {
+      endpoint: Record<string, unknown>;
+      secret: string;
+    };
+    expect(parsed.endpoint.id).toBe(endpointFixture.id);
+    expect(parsed.endpoint.name).toBe("GitHub PRs");
+    expect(parsed.endpoint.ingest_path).toBe(WEBHOOK_SECRET_UI_ONLY_HINT);
+    expect(parsed.secret).toBe(WEBHOOK_SECRET_UI_ONLY_HINT);
+  });
+
+  it("redacts webhook ingress URLs and rotated secrets across list, get, update, and rotate-secret in text and JSON modes", async () => {
+    const { root, env } = await setupRoom("room");
+    const rawIngestPath = "/hooks/v1/wh_abcdef0123456789abcdef0123456789";
+    const rawRotatedSecret = "whsec_rotated_secret_never_print";
+    const endpoint = {
+      id: "wh_abcdef0123456789abcdef0123456789",
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human",
+      name: "Linear Triage",
+      ingest_path: rawIngestPath,
+      adapter: "linear",
+      secret_epoch: 2,
+      filters: {},
+      rate_limit_per_hour: 200,
+      enabled: true,
+      created_by_actor_id: "actor_agent",
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-02T00:00:00Z",
+    };
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/webhooks/query")) {
+        return Response.json({ items: [endpoint] });
+      }
+      if (url.endsWith("/webhooks/rotate-secret")) {
+        return Response.json({
+          endpoint: { ...endpoint, secret_epoch: 3 },
+          secret: rawRotatedSecret,
+        });
+      }
+      return Response.json(endpoint);
+    });
+
+    const cases: readonly (readonly string[])[] = [
+      ["webhook", "list"],
+      ["webhook", "list", "--json"],
+      ["webhook", "get", endpoint.id],
+      ["webhook", "get", endpoint.id, "--json"],
+      ["webhook", "update", endpoint.id, "--name", "Linear Triage"],
+      ["webhook", "update", endpoint.id, "--name", "Linear Triage", "--json"],
+      ["webhook", "rotate-secret", endpoint.id],
+      ["webhook", "rotate-secret", endpoint.id, "--json"],
+    ];
+
+    for (const argv of cases) {
+      let out = "";
+      const code = await runCli(argv, {
+        cwd: root,
+        env,
+        fetch: fetchMock,
+        stdout: (chunk) => {
+          out += chunk;
+        },
+        stderr: () => {},
+      });
+      expect(code, argv.join(" ")).toBe(0);
+      expect(out, argv.join(" ")).toContain(endpoint.id);
+      expect(out, argv.join(" ")).toContain("Linear Triage");
+      expect(out, argv.join(" ")).toContain(WEBHOOK_SECRET_UI_ONLY_HINT);
+      expect(out, argv.join(" ")).not.toContain(rawIngestPath);
+      expect(out, argv.join(" ")).not.toContain(rawRotatedSecret);
+    }
   });
 
   it("supports routine create with --cron, --model, --precheck and routine watch-pr", async () => {

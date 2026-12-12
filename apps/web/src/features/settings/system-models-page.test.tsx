@@ -1,18 +1,23 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setThemePreference } from "@/app/theme";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubApplySystemModelRoutePresetRequest,
   TeamHubLocalComputerPage,
+  TeamHubSystemModelRouteItem,
   TeamHubSystemModelRouteList,
+  TeamHubSystemWorkloadKind,
   TeamHubUpdateSystemModelRouteRequest,
 } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
+import { TOKEN_SAVING_BACKGROUND_WORKLOADS } from "./system-model-routes-queries";
 import { SystemModelsPage } from "./system-models-page";
 
 const computersFixture: TeamHubLocalComputerPage = {
@@ -142,21 +147,160 @@ function routesFixture(): TeamHubSystemModelRouteList {
   };
 }
 
+function privacyRouterOverviewFixture(referenceModelId = "claude-sonnet-4-6") {
+  const monthSaved = referenceModelId === "gpt-5.4" ? 19.25 : 14.8;
+  return {
+    computer_id: "comp_studio",
+    glossary: [],
+    pending_decisions: [],
+    policy: {
+      block_categories: [],
+      local_classifier_enabled: false,
+      max_high_risk_before_block: 1,
+      mode: "standard",
+    },
+    pricing_models: [
+      {
+        displayName: "Claude Sonnet 4.6",
+        inputUsdPerMillion: 3,
+        modelId: "claude-sonnet-4-6",
+        outputUsdPerMillion: 15,
+      },
+      {
+        displayName: "GPT-5.4",
+        inputUsdPerMillion: 5,
+        modelId: "gpt-5.4",
+        outputUsdPerMillion: 20,
+      },
+    ],
+    savings: {
+      local_offload_ratio_pct: 78,
+      monthKey: "2026-12",
+      month_cloud_spent_usd: 4.15,
+      month_saved_usd: monthSaved,
+      per_task: [
+        {
+          cloudCalls: 2,
+          cloudInputTokens: 12_000,
+          cloudOutputTokens: 2_000,
+          cloudSpentUsd: 1.15,
+          escalatedCalls: 0,
+          localCalls: 42,
+          localInputTokens: 680_000,
+          localOutputTokens: 95_000,
+          savedUsd: 9.4,
+          taskKind: "background_memory",
+        },
+        {
+          cloudCalls: 1,
+          cloudInputTokens: 8_000,
+          cloudOutputTokens: 1_500,
+          cloudSpentUsd: 0.75,
+          escalatedCalls: 0,
+          localCalls: 18,
+          localInputTokens: 320_000,
+          localOutputTokens: 45_000,
+          savedUsd: 5.4,
+          taskKind: "wiki_refresh",
+        },
+      ],
+      referenceModelId,
+      total_cloud_calls: 12,
+      total_escalated_calls: 1,
+      total_local_calls: 60,
+      total_saved_tokens: 1_140_000,
+      updated_at: "2026-12-12T10:00:00Z",
+    },
+    session_audit: {
+      allowed_count: 10,
+      blocked_count: 0,
+      entity_counts: {},
+      last_activity: "2026-12-12T10:00:00Z",
+      pseudonymized_count: 2,
+      session_id: "sess_1",
+      total_masked: 2,
+      total_rehydrated: 2,
+      total_requests: 12,
+    },
+  };
+}
+
+function allTenRoutesFixture(): TeamHubSystemModelRouteList {
+  const anotherMe = {
+    agent_actor_id: "actor_another_me",
+    computer_id: "comp_studio",
+    computer_name: "Mac Studio",
+    local_runtime_type: "antigravity" as const,
+    runtime_model: "gemini-4-neon",
+  };
+  const allKinds: readonly TeamHubSystemWorkloadKind[] = [
+    "wiki",
+    "wiki_lint",
+    "memory",
+    "agent_memory",
+    "profile_insight",
+    "voice",
+    "approval",
+    "look_around",
+    "triage",
+    "routine_default",
+  ];
+  return {
+    another_me: anotherMe,
+    items: allKinds.map((workload_kind) => ({
+      effective: {
+        computer_id: anotherMe.computer_id,
+        computer_name: anotherMe.computer_name,
+        local_runtime_type: anotherMe.local_runtime_type,
+        runtime_model: anotherMe.runtime_model,
+        source: "another_me" as const,
+      },
+      mode: "follow_another_me" as const,
+      workload_kind,
+    })),
+  };
+}
+
 function renderSystemModelsPage(
   onPut?: (
     workloadKind: string,
     body: TeamHubUpdateSystemModelRouteRequest,
   ) => unknown,
+  options?: {
+    readonly computers?: TeamHubLocalComputerPage;
+    readonly onPreset?: (
+      body: TeamHubApplySystemModelRoutePresetRequest,
+    ) => unknown;
+    readonly onReferenceModel?: (modelId: string) => unknown;
+    readonly routes?: TeamHubSystemModelRouteList;
+  },
 ) {
   const runtime = createTestTeamHubRuntime();
   runtime.server.on(
     "GET",
     "/v0/tenants/{tenantId}/local-computers",
-    () => computersFixture,
+    () => options?.computers ?? computersFixture,
   );
-  runtime.server.on("GET", "/v0/tenants/{tenantId}/system-model-routes", () =>
-    routesFixture(),
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/system-model-routes",
+    () => options?.routes ?? routesFixture(),
   );
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router",
+    () => privacyRouterOverviewFixture(),
+  );
+  if (options?.onReferenceModel) {
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model",
+      ({ body }) => {
+        const modelId = (body as { model_id: string }).model_id;
+        return options.onReferenceModel!(modelId);
+      },
+    );
+  }
   if (onPut) {
     runtime.server.on(
       "PUT",
@@ -166,6 +310,14 @@ function renderSystemModelsPage(
           params.workloadKind ?? "",
           body as TeamHubUpdateSystemModelRouteRequest,
         ),
+    );
+  }
+  if (options?.onPreset) {
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/system-model-routes/preset",
+      ({ body }) =>
+        options.onPreset!(body as TeamHubApplySystemModelRoutePresetRequest),
     );
   }
   const queryClient = new QueryClient({
@@ -197,6 +349,10 @@ async function selectOption(label: string, optionName: string) {
 }
 
 describe("SystemModelsPage", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   it("lists all six system workloads, displays Another Me default and fallback state, and saves a custom Wiki route", async () => {
     const putSpy = vi.fn(
       (workloadKind: string, body: TeamHubUpdateSystemModelRouteRequest) => ({
@@ -248,12 +404,23 @@ describe("SystemModelsPage", () => {
         name: "Background models",
       }),
     ).toBeVisible();
-    expect(await screen.findByText("Wiki compiler")).toBeVisible();
-    expect(screen.getByText("Wiki nightly lint")).toBeVisible();
-    expect(screen.getByText("Personal Memory")).toBeVisible();
-    expect(screen.getByText("Profile & insights")).toBeVisible();
-    expect(screen.getByText("Voice & meeting notes")).toBeVisible();
-    expect(screen.getByText("Permission review")).toBeVisible();
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    expect(within(workloadsRegion).getByText("Wiki compiler")).toBeVisible();
+    expect(
+      within(workloadsRegion).getByText("Wiki nightly lint"),
+    ).toBeVisible();
+    expect(within(workloadsRegion).getByText("Personal Memory")).toBeVisible();
+    expect(
+      within(workloadsRegion).getByText("Profile & insights"),
+    ).toBeVisible();
+    expect(
+      within(workloadsRegion).getByText("Voice & meeting notes"),
+    ).toBeVisible();
+    expect(
+      within(workloadsRegion).getByText("Permission review"),
+    ).toBeVisible();
 
     // Default target summary card shows the shared Another Me route once.
     const defaultSection = screen.getByRole("region", {
@@ -266,7 +433,7 @@ describe("SystemModelsPage", () => {
     ).toBeVisible();
 
     // Inherited rows omit the redundant badge and repeated Active target line.
-    const wikiCard = screen
+    const wikiCard = within(workloadsRegion)
       .getByText("Wiki compiler")
       .closest("article") as HTMLElement;
     expect(within(wikiCard).queryByText("Following Another Me")).toBeNull();
@@ -277,7 +444,7 @@ describe("SystemModelsPage", () => {
     expect(wikiCard).not.toHaveClass("bg-muted/20");
 
     // Fallback state on Profile & insights is surfaced clearly with explicit target and accent tint.
-    const profileCard = screen
+    const profileCard = within(workloadsRegion)
       .getByText("Profile & insights")
       .closest("article") as HTMLElement;
     expect(profileCard).toHaveClass("bg-muted/20");
@@ -377,9 +544,12 @@ describe("SystemModelsPage", () => {
 
     renderSystemModelsPage(putSpy);
 
-    const profileCard = (await screen.findByText("Profile & insights")).closest(
-      "article",
-    ) as HTMLElement;
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    const profileCard = within(workloadsRegion)
+      .getByText("Profile & insights")
+      .closest("article") as HTMLElement;
     const modeSelect = within(profileCard).getByRole("combobox", {
       name: "Routing mode for Profile & insights",
     });
@@ -464,9 +634,12 @@ describe("SystemModelsPage", () => {
       </QueryClientProvider>,
     );
 
-    const profileCard = (await screen.findByText("Profile & insights")).closest(
-      "article",
-    ) as HTMLElement;
+    const workloadsRegion = await screen.findByRole("region", {
+      name: "System & background workers",
+    });
+    const profileCard = within(workloadsRegion)
+      .getByText("Profile & insights")
+      .closest("article") as HTMLElement;
     expect(within(profileCard).getByText("Active target:")).toBeVisible();
 
     for (const labelText of [
@@ -524,9 +697,12 @@ describe("SystemModelsPage", () => {
         </QueryClientProvider>,
       );
 
-      const zhCard = (
-        await screen.findByText(zhCN.systemModels.workloadProfileInsightTitle)
-      ).closest("article") as HTMLElement;
+      const zhWorkloadsRegion = await screen.findByRole("region", {
+        name: zhCN.systemModels.workloadsHeading,
+      });
+      const zhCard = within(zhWorkloadsRegion)
+        .getByText(zhCN.systemModels.workloadProfileInsightTitle)
+        .closest("article") as HTMLElement;
       expect(
         within(zhCard).getByText(zhCN.systemModels.effectiveTargetLabel),
       ).toBeVisible();
@@ -553,8 +729,224 @@ describe("SystemModelsPage", () => {
         "E2E Computer\uff08\u79bb\u7ebf\uff09",
       );
       expect(computerSelect.textContent).not.toContain(" \uff08");
+      // Offline computer renders calm SavingsLedger offline hint in zh-CN.
+      expect(
+        screen.getByText(zhCN.systemModels.savingsOfflineHint),
+      ).toBeVisible();
     } finally {
       resetLanguageForTest();
     }
+  });
+
+  it("applies the 1-click token-saving preset, resets to follow Another Me, handles errors, and surfaces live SavingsLedger telemetry", async () => {
+    const computersWithLocalPi: TeamHubLocalComputerPage = {
+      items: [
+        {
+          ...computersFixture.items[0]!,
+          runtimes: [
+            {
+              models: [
+                {
+                  id: "localmodels/qwen3-8b-omlx",
+                  is_default: true,
+                  label: "Qwen3 8B (oMLX)",
+                },
+              ],
+              status: "ready",
+              type: "pi",
+            },
+            ...computersFixture.items[0]!.runtimes,
+          ],
+        },
+      ],
+    };
+
+    let currentRoutes = allTenRoutesFixture();
+    let failNextPreset = false;
+    const presetSpy = vi.fn(
+      (body: TeamHubApplySystemModelRoutePresetRequest) => {
+        if (failNextPreset) {
+          failNextPreset = false;
+          return new Response(
+            JSON.stringify({
+              error: { code: "INTERNAL", message: "preset failed" },
+            }),
+            {
+              headers: { "content-type": "application/json" },
+              status: 500,
+            },
+          );
+        }
+        const workloads =
+          body.preset === "follow_another_me"
+            ? currentRoutes.items.map((item) => item.workload_kind)
+            : (body.workloads ?? [...TOKEN_SAVING_BACKGROUND_WORKLOADS]);
+        const affectedSet = new Set(workloads);
+        const nextItems: TeamHubSystemModelRouteItem[] =
+          currentRoutes.items.map((item) => {
+            if (!affectedSet.has(item.workload_kind)) return item;
+            if (body.preset === "follow_another_me") {
+              return {
+                effective: {
+                  computer_id: "comp_studio",
+                  computer_name: "Mac Studio",
+                  local_runtime_type: "antigravity",
+                  runtime_model: "gemini-4-neon",
+                  source: "another_me",
+                },
+                mode: "follow_another_me",
+                updated_at: "2026-12-12T10:15:00Z",
+                workload_kind: item.workload_kind,
+              };
+            }
+            return {
+              configured: {
+                computer_id: body.computer_id!,
+                local_runtime_type: body.local_runtime_type!,
+                ...(body.runtime_model
+                  ? { runtime_model: body.runtime_model }
+                  : {}),
+              },
+              effective: {
+                computer_id: body.computer_id!,
+                computer_name: "Mac Studio",
+                local_runtime_type: body.local_runtime_type!,
+                ...(body.runtime_model
+                  ? { runtime_model: body.runtime_model }
+                  : {}),
+                source: "custom",
+              },
+              mode: "custom",
+              updated_at: "2026-12-12T10:10:00Z",
+              workload_kind: item.workload_kind,
+            };
+          });
+        currentRoutes = { ...currentRoutes, items: nextItems };
+        return {
+          preset: body.preset,
+          routes: currentRoutes,
+          updated_workloads: workloads,
+        };
+      },
+    );
+
+    const referenceModelSpy = vi.fn(
+      (modelId: string) => privacyRouterOverviewFixture(modelId).savings,
+    );
+
+    setThemePreference("dark");
+    renderSystemModelsPage(undefined, {
+      computers: computersWithLocalPi,
+      onPreset: presetSpy,
+      onReferenceModel: referenceModelSpy,
+      routes: currentRoutes,
+    });
+
+    const presetCard = await screen.findByRole("region", {
+      name: "Token-saving preset",
+    });
+    expect(presetCard).toBeVisible();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    // All 9 background workloads are listed clearly; voice is excluded.
+    const workloadsList = presetCard.querySelector(
+      "[data-preset-workloads-list]",
+    ) as HTMLElement;
+    expect(workloadsList.querySelectorAll("li")).toHaveLength(9);
+    for (const kind of TOKEN_SAVING_BACKGROUND_WORKLOADS) {
+      expect(
+        workloadsList.querySelector(`[data-preset-workload="${kind}"]`),
+      ).not.toBeNull();
+    }
+    expect(
+      workloadsList.querySelector('[data-preset-workload="voice"]'),
+    ).toBeNull();
+
+    // Defaults smartly to ready Pi runtime with local oMLX model.
+    expect(
+      within(presetCard).getByRole("combobox", {
+        name: "Runtime for token-saving preset",
+      }),
+    ).toHaveValue("pi");
+    expect(
+      within(presetCard).getByRole("combobox", {
+        name: "Target model for token-saving preset",
+      }),
+    ).toHaveValue("localmodels/qwen3-8b-omlx");
+
+    // Reset button is disabled while everything already follows Another Me.
+    const resetBtn = within(presetCard).getByTestId(
+      "reset-token-saving-preset-btn",
+    );
+    expect(resetBtn).toBeDisabled();
+
+    // Apply preset -> POST /system-model-routes/preset with local Pi oMLX target.
+    fireEvent.click(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    );
+
+    expect(
+      await within(presetCard).findByText(
+        /Routed 9 background workloads to Mac Studio · Pi · localmodels\/qwen3-8b-omlx\./u,
+      ),
+    ).toBeVisible();
+    expect(presetSpy).toHaveBeenCalledWith({
+      computer_id: "comp_studio",
+      local_runtime_type: "pi",
+      preset: "token_saving",
+      runtime_model: "localmodels/qwen3-8b-omlx",
+      workloads: [...TOKEN_SAVING_BACKGROUND_WORKLOADS],
+    });
+    expect(within(presetCard).getByText("Preset active")).toBeVisible();
+    expect(resetBtn).toBeEnabled();
+
+    // Switch to a low-cost cloud model (Codex + GPT-5.4 Mini), simulate error first, then succeed.
+    await selectOption("Runtime for token-saving preset", "Codex");
+    await selectOption("Target model for token-saving preset", "GPT-5.4 Mini");
+    failNextPreset = true;
+    fireEvent.click(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    );
+    expect(await within(presetCard).findByRole("alert")).toHaveTextContent(
+      "Couldn't apply the token-saving preset. Check the selected Computer and try again.",
+    );
+
+    fireEvent.click(
+      within(presetCard).getByTestId("apply-token-saving-preset-btn"),
+    );
+    expect(
+      await within(presetCard).findByText(
+        /Routed 9 background workloads to Mac Studio · Codex · gpt-5\.4-mini\./u,
+      ),
+    ).toBeVisible();
+
+    // Reset back to Follow Another Me in one click.
+    fireEvent.click(resetBtn);
+    expect(
+      await within(presetCard).findByText(
+        "Reset 10 workloads to follow Another Me.",
+      ),
+    ).toBeVisible();
+    expect(presetSpy).toHaveBeenLastCalledWith({
+      preset: "follow_another_me",
+    });
+    expect(resetBtn).toBeDisabled();
+
+    // SavingsLedger impact surface renders live savings and updates on reference model switch.
+    const savingsSection = screen.getByRole("region", {
+      name: "Background cost savings",
+    });
+    expect(await within(savingsSection).findByText("$14.80")).toBeVisible();
+    expect(within(savingsSection).getByText("Local 78%")).toBeVisible();
+    expect(within(savingsSection).getByText("Background memory")).toBeVisible();
+    expect(within(savingsSection).getByText("Wiki refresh")).toBeVisible();
+
+    await selectOption("Select reference cloud pricing model", "GPT-5.4");
+    await vi.waitFor(() =>
+      expect(referenceModelSpy).toHaveBeenCalledWith("gpt-5.4"),
+    );
+
+    setThemePreference("light");
+    expect(document.documentElement.dataset.theme).toBe("light");
   });
 });

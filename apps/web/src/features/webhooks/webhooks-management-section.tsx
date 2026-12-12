@@ -5,6 +5,7 @@ import {
   ClipboardCopyIcon,
   Delete02Icon,
   Key01Icon,
+  LockIcon,
   PencilEdit01Icon,
   RefreshIcon,
   RotateClockwiseIcon,
@@ -764,15 +765,33 @@ export function WebhooksManagementSection({
                   </label>
                 </div>
 
-                {/* Callback URL bar */}
+                {/* Callback URL bar (owner-only copy surface; never printed to Agent CLI) */}
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-2.5 py-1.5">
                   <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
                     {t(m.callbackUrlLabel)}
+                  </span>
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded border border-border/80 bg-card px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                    data-testid={`webhook-ui-only-badge-${endpoint.id}`}
+                  >
+                    <Icon icon={LockIcon} size={10} />
+                    <span>{t(m.callbackUrlUiOnlyBadge)}</span>
                   </span>
                   <code className="min-w-0 flex-1 truncate font-mono text-xs text-foreground select-all">
                     {callbackUrl}
                   </code>
                   <Button
+                    aria-label={
+                      copiedTarget === urlCopyKey
+                        ? t(m.copiedUrlFor, { name: endpoint.name })
+                        : t(m.copyUrlFor, { name: endpoint.name })
+                    }
+                    className={
+                      copiedTarget === urlCopyKey
+                        ? "border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]"
+                        : undefined
+                    }
+                    data-copied={copiedTarget === urlCopyKey ? "true" : "false"}
                     data-testid={`webhook-copy-url-${endpoint.id}`}
                     onClick={() =>
                       void copyWithFeedback(urlCopyKey, callbackUrl)
@@ -795,6 +814,11 @@ export function WebhooksManagementSection({
                         : t(m.copyUrl)}
                     </span>
                   </Button>
+                  <span className="sr-only" role="status">
+                    {copiedTarget === urlCopyKey
+                      ? t(m.copiedUrlFor, { name: endpoint.name })
+                      : ""}
+                  </span>
                 </div>
 
                 {/* Active declarative routing rules preview with quick-remove */}

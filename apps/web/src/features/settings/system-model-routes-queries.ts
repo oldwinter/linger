@@ -9,12 +9,27 @@ import { runtimeLabels } from "@/features/rooms/members/agent-move-target";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubApplySystemModelRoutePresetRequest,
+  TeamHubApplySystemModelRoutePresetResponse,
   TeamHubSystemModelRouteEffective,
   TeamHubSystemModelRouteItem,
   TeamHubSystemModelRouteList,
   TeamHubSystemWorkloadKind,
   TeamHubUpdateSystemModelRouteRequest,
 } from "@/features/teamhub/teamhub-types";
+
+export const TOKEN_SAVING_BACKGROUND_WORKLOADS: readonly TeamHubSystemWorkloadKind[] =
+  [
+    "agent_memory",
+    "memory",
+    "wiki",
+    "wiki_lint",
+    "profile_insight",
+    "approval",
+    "look_around",
+    "triage",
+    "routine_default",
+  ] as const;
 
 export function systemModelRoutesQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "system-model-routes"] as const;
@@ -73,6 +88,28 @@ export function useUpdateSystemModelRoute(tenantId: string) {
           };
         },
       );
+    },
+  });
+}
+
+export function useApplySystemModelRoutePreset(tenantId: string) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: TeamHubApplySystemModelRoutePresetRequest) =>
+      client.applySystemModelRoutePreset(tenantId, input),
+    onSuccess: (response: TeamHubApplySystemModelRoutePresetResponse) => {
+      if (response.routes) {
+        queryClient.setQueryData<TeamHubSystemModelRouteList>(
+          systemModelRoutesQueryKey(tenantId),
+          {
+            ...response.routes,
+            items: Array.isArray(response.routes.items)
+              ? response.routes.items
+              : [],
+          },
+        );
+      }
     },
   });
 }

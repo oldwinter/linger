@@ -175,6 +175,7 @@ const agentClientMethods = [
   "listTenantLocalComputers",
   "listSystemModelRoutes",
   "putSystemModelRoute",
+  "applySystemModelRoutePreset",
 ] as const satisfies ReadonlyArray<keyof TeamHubAgentClient>;
 
 const documentTransferClientMethods = [

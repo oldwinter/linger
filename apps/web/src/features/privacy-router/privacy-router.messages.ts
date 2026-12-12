@@ -159,6 +159,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   savingsCloudSegment: "Cloud",
   savingsWorkloadLocalPct: "{pct}% local",
   savingsWorkloadShareLabel: "Local offload proportion",
+  savingsPresetLink: "Configure token-saving preset",
   tokenUnit: "tokens",
 
   // Live Dry-Run Redaction Tester
