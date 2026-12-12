@@ -54,7 +54,7 @@ export const networkMessages = defineMessages("networkActivity", {
   source: "Source",
   sent: "Sent",
   received: "Received",
-  requestCount: "{count} requests",
+  requestCount: "Requests · {count}",
   target: "Destination",
   type: "Data category",
   result: "Result",

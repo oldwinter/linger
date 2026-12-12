@@ -9470,7 +9470,7 @@
     "measured": "应用层读写",
     "estimate": "传输估算或记录不全",
     "nextHop": "后续未知",
-    "room": "房间 {id}",
+    "room": "Room {id}",
     "run": "轮次 {id}",
     "view": "查看本轮",
     "viewAll": "查看全部活动",
