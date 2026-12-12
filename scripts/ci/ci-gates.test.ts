@@ -131,6 +131,23 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     expect(fmtStep).toBeDefined();
   });
 
+  it("runs the full mobile race suite once inside the Hybrid v2 checks", () => {
+    const runs = (mobileCi.jobs["mobile-go-test"]?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(
+      runs.match(/bash mobile\/scripts\/check-hybrid-v2.sh --all-go/g),
+    ).toHaveLength(1);
+    expect(runs).not.toContain("go test -race");
+    const hybrid = readText("mobile/scripts/check-hybrid-v2.sh");
+    expect(hybrid).toContain(
+      "go vet ./corebridge/... ./cmd/liblingercore/... ./internal/qrscan/...",
+    );
+    expect(hybrid).toContain("go test -race -p 2 -count=1 ./...");
+    expect(hybrid).toContain("go test -race -count=1");
+    expect(hybrid).toContain("CGO_ENABLED=1 go build -buildmode=c-shared");
+  });
+
   it("wires check (voice-runtime) in CI and check action", () => {
     expect(ci.jobs.changes?.outputs?.["voice-runtime"]).toBe(
       "${{ steps.filter.outputs['voice-runtime'] }}",

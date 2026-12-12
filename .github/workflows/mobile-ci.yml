@@ -115,14 +115,11 @@ jobs:
       - name: Go vet
         working-directory: mobile
         run: make vet
-      - name: Go test with race detector
-        working-directory: mobile
-        run: go test -race -p 2 -count=1 ./...
-      - name: Verify Mobile Hybrid v2 corebridge isolation, race tests & asset parity
+      - name: Verify Mobile Hybrid v2 corebridge isolation, full Go race suite & asset parity
         run: |
           bash -n mobile/scripts/build-android-core.sh
           bash -n mobile/scripts/check-hybrid-v2.sh
-          bash mobile/scripts/check-hybrid-v2.sh
+          bash mobile/scripts/check-hybrid-v2.sh --all-go
       - name: Populate full mobile Go module cache and prune stale build entries
         if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
         working-directory: mobile
