@@ -209,9 +209,15 @@ func (c *Client) SendVoiceCaptureQuestionTask(ctx context.Context, captureID, qu
 	return out, err
 }
 
-func (c *Client) ListVoiceTranscriptEvents(ctx context.Context, sessionID string) (VoiceTranscriptEventPage, error) {
+func (c *Client) ListVoiceTranscriptEvents(ctx context.Context, sessionID, afterUpdatedAt, afterID string) (VoiceTranscriptEventPage, error) {
+	q := url.Values{}
+	if afterUpdatedAt != "" && afterID != "" {
+		q.Set("after_updated_at", afterUpdatedAt)
+		q.Set("after_id", afterID)
+	}
 	var out VoiceTranscriptEventPage
-	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/voice-sessions/%s/transcript-events", url.PathEscape(sessionID)), nil, &out)
+	path := fmt.Sprintf("/v0/voice-sessions/%s/transcript-events", url.PathEscape(sessionID))
+	err := c.DoJSON(ctx, http.MethodGet, path+BuildQuery(q), nil, &out)
 	return out, err
 }
 
