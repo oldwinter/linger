@@ -20,13 +20,20 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { ModalDialog } from "@/components/ui/modal-dialog";
+import {
+  canResumeShell,
+  terminalIdentity,
+  isPlainLaunch,
+  readPreference,
+  writePreference,
+} from "./terminal-project";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
@@ -87,6 +94,8 @@ export interface HerdrCoreWorkbenchProps {
   readonly client?: HerdrCoreClient;
   readonly teamHubApi?: TeamHubApi;
   readonly onSendToRoomChat?: (text: string) => boolean;
+  readonly projectKey?: string;
+  readonly directOpen?: boolean;
   readonly className?: string;
 }
 
@@ -104,6 +113,8 @@ export function HerdrCoreWorkbench({
   teamHubApi,
   onSendToRoomChat,
   className,
+  projectKey,
+  directOpen = false,
 }: HerdrCoreWorkbenchProps) {
   const t = useT();
   const queryClient = useQueryClient();
@@ -151,6 +162,13 @@ export function HerdrCoreWorkbench({
     ],
   );
 
+  const [owned, setOwned] = useState(() =>
+    readPreference(projectKey && projectKey + ".owner"),
+  );
+  const [granted, setGranted] = useState<string | null>(null);
+  const [projectCwd, setProjectCwd] = useState(
+    () => readPreference(projectKey && projectKey + ".cwd") ?? "",
+  );
   const [filters, setFilters] = useState<TerminalFilterCriteria>({
     machine: "all",
     roomId,
@@ -184,6 +202,15 @@ export function HerdrCoreWorkbench({
       setInternalFullscreen((prev) => !prev);
     }
   };
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (dialog.open) dialog.close?.();
+    if (internalFullscreen && dialog.showModal) dialog.showModal();
+    else dialog.setAttribute("open", "");
+  }, [internalFullscreen]);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
@@ -270,7 +297,8 @@ export function HerdrCoreWorkbench({
     },
   });
 
-  const isAvailable = Boolean(statusQuery.data?.available);
+  const isAvailable =
+    !statusQuery.isError && Boolean(statusQuery.data?.available);
 
   const terminalsQuery = useQuery({
     queryKey: [
@@ -338,14 +366,76 @@ export function HerdrCoreWorkbench({
 
   const activeAddress =
     selectedAddress &&
-    allTerminals.some((term) => term.address === selectedAddress)
+    filteredTerminals.some((term) => term.address === selectedAddress)
       ? selectedAddress
       : (orderedFlat[0]?.terminal.address ?? null);
 
   const selectedTerminal = activeAddress
-    ? (allTerminals.find((term) => term.address === activeAddress) ?? null)
+    ? (filteredTerminals.find((term) => term.address === activeAddress) ?? null)
     : null;
 
+  const coreId = statusQuery.data?.core_id;
+  const selectedId = selectedTerminal
+    ? terminalIdentity(coreId, selectedTerminal)
+    : null;
+  const canWrite = Boolean(
+    selectedId &&
+    (selectedId === granted ||
+      (selectedId === owned &&
+        selectedTerminal &&
+        canResumeShell(selectedTerminal))),
+  );
+  function changeWrite(enabled: boolean) {
+    setGranted(enabled ? selectedId : null);
+    if (!enabled && selectedId === owned) {
+      setOwned(null);
+      writePreference(projectKey && projectKey + ".owner", "");
+    }
+  }
+  useEffect(() => {
+    setGranted(null);
+  }, [selectedId, computerId, viewMode]);
+  useLayoutEffect(() => {
+    if (narrowPane === "detail" && viewMode === "interactive") {
+      contentRef.current
+        ?.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea")
+        ?.focus();
+    }
+  }, [narrowPane, isFullscreen, viewMode]);
+  const opened = useRef(false);
+  useEffect(() => {
+    if (
+      !directOpen ||
+      opened.current ||
+      !isAvailable ||
+      !terminalsQuery.isFetchedAfterMount ||
+      terminalsQuery.isError ||
+      (isDesktopLocalComputer && desktopApi && !desktopBridge)
+    )
+      return;
+    opened.current = true;
+    const existing = filteredTerminals.find(
+      (term) => terminalIdentity(coreId, term) === owned,
+    );
+    if (existing) {
+      setSelectedAddress(existing.address);
+      setNarrowPane("detail");
+      setViewMode("interactive");
+    } else if (!owned) {
+      setLaunchOpen(true);
+    }
+  }, [
+    coreId,
+    desktopApi,
+    desktopBridge,
+    directOpen,
+    filteredTerminals,
+    isAvailable,
+    isDesktopLocalComputer,
+    owned,
+    terminalsQuery.isError,
+    terminalsQuery.isFetchedAfterMount,
+  ]);
   const refreshAll = useCallback(() => {
     void queryClient.invalidateQueries({
       queryKey: ["herdr-core", "status", computerId],
@@ -354,6 +444,28 @@ export function HerdrCoreWorkbench({
       queryKey: ["herdr-core", "terminals", computerId],
     });
   }, [computerId, queryClient]);
+
+  async function recheck() {
+    const epoch = targetEpochRef.current;
+    if (isDesktopLocalComputer && desktopApi && !providedClient) {
+      try {
+        const next = await desktopApi.getBridge();
+        if (!isEpochCurrent(epoch)) return;
+        setDesktopBridge((prev) =>
+          prev?.baseUrl === next.baseUrl &&
+          prev?.token === next.token &&
+          prev?.detection.installed === next.detection.installed &&
+          prev?.detection.running === next.detection.running
+            ? prev
+            : next,
+        );
+      } catch {
+        if (!isEpochCurrent(epoch)) return;
+        setStartError(t(m.offlineBody));
+      }
+    }
+    refreshAll();
+  }
 
   async function handleStartLocalCore() {
     if (!desktopApi) return;
@@ -394,6 +506,25 @@ export function HerdrCoreWorkbench({
         setFilters((prev) => ({ ...prev, roomOnly: false }));
       }
       if (created.terminal?.address) {
+        const term = created.terminal;
+        const plain = isPlainLaunch(request) && canResumeShell(term);
+        const cwd = term.labels?.["linger.worktree"] || request.cwd || term.cwd;
+        if (plain) {
+          const id = terminalIdentity(coreId, term);
+          setOwned(id);
+          setProjectCwd(cwd);
+          writePreference(projectKey && projectKey + ".cwd", cwd);
+          if (coreId && term.created_ms && term.pid)
+            writePreference(projectKey && projectKey + ".owner", id);
+        }
+        setViewMode(plain ? "interactive" : "light");
+        setFilters((prev) => ({
+          ...prev,
+          search: "",
+          status: "all",
+          machine: "all",
+          workItemId: request.labels?.["linger.work_item"] ?? "",
+        }));
         setSelectedAddress(created.terminal.address);
         setNarrowPane("detail");
       }
@@ -413,7 +544,12 @@ export function HerdrCoreWorkbench({
     terminal: HerdrCoreTerminal,
     keys: readonly string[],
   ) {
-    if (quickKeyBusyAddress !== null) return;
+    if (
+      !canWrite ||
+      terminal !== selectedTerminal ||
+      quickKeyBusyAddress !== null
+    )
+      return;
     const epoch = targetEpochRef.current;
     setQuickKeyBusyAddress(terminal.address);
     setActionError(null);
@@ -535,6 +671,7 @@ export function HerdrCoreWorkbench({
         className,
       )}
       data-fullscreen={isFullscreen ? "true" : undefined}
+      ref={contentRef}
       data-testid="herdr-core-workbench"
       data-transport={client.transportMode}
     >
@@ -593,7 +730,7 @@ export function HerdrCoreWorkbench({
           <Button
             aria-label={t(m.refresh)}
             loading={statusQuery.isFetching || terminalsQuery.isFetching}
-            onClick={refreshAll}
+            onClick={() => void recheck()}
             size="compactIcon"
             title={t(m.refresh)}
             tone="ghost"
@@ -694,16 +831,14 @@ export function HerdrCoreWorkbench({
                 : statusError?.kind === "offline"
                   ? t(m.offlineBody)
                   : isNotInstalled
-                    ? desktopBridge?.detection.installHint ||
-                      t(m.notInstalledBody)
-                    : desktopBridge?.detection.installHint ||
-                      t(m.unavailableBody)}
+                    ? t(m.notInstalledBody)
+                    : t(m.unavailableBody)}
             </p>
           </div>
           {isNotInstalled ? (
             <Button
               loading={statusQuery.isFetching}
-              onClick={refreshAll}
+              onClick={() => void recheck()}
               tone="secondary"
             >
               <Icon icon={RefreshIcon} size={14} />
@@ -783,6 +918,7 @@ export function HerdrCoreWorkbench({
                 setFilters((prev) => ({ ...prev, ...patch }))
               }
               onGroupBySpaceChange={setGroupBySpace}
+              writableAddress={canWrite ? selectedTerminal?.address : undefined}
               onQuickKeys={handleQuickKeys}
               onSelect={(address) => {
                 setSelectedAddress(address);
@@ -978,7 +1114,9 @@ export function HerdrCoreWorkbench({
                       client={client}
                       initialCols={selectedTerminal.cols || 100}
                       initialRows={selectedTerminal.rows || 30}
-                      key={selectedTerminal.address}
+                      key={selectedId}
+                      interactive={canWrite}
+                      onModeChange={changeWrite}
                       onStatusMessage={(msg) => {
                         if (msg.type === "status" || msg.type === "closed") {
                           refreshAll();
@@ -989,7 +1127,9 @@ export function HerdrCoreWorkbench({
                 ) : (
                   <TerminalLightView
                     client={client}
-                    key={selectedTerminal.address}
+                    key={selectedId}
+                    canWrite={canWrite}
+                    onToggleWrite={() => changeWrite(!canWrite)}
                     onRefreshList={refreshAll}
                     terminal={selectedTerminal}
                   />
@@ -1006,7 +1146,7 @@ export function HerdrCoreWorkbench({
 
       {launchOpen ? (
         <LaunchTerminalDialog
-          defaultCwd={selectedCwd}
+          defaultCwd={projectCwd || (directOpen ? "" : selectedCwd)}
           defaultMachine={filters.machine}
           defaultRoomId={roomId}
           defaultWorkItemId={filters.workItemId}
@@ -1024,18 +1164,26 @@ export function HerdrCoreWorkbench({
     </div>
   );
 
-  if (!onToggleFullscreen && internalFullscreen) {
-    return (
-      <ModalDialog
-        ariaLabel={t(m.workbenchTitle)}
-        className="flex h-[calc(100dvh-24px)] !max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none flex-col overflow-hidden p-0"
-        closeOnBackdrop
-        onClose={() => setInternalFullscreen(false)}
-      >
-        {workbenchContent}
-      </ModalDialog>
-    );
-  }
-
-  return workbenchContent;
+  if (onToggleFullscreen) return workbenchContent;
+  // Keep the same subtree in the browser top layer. Moving children into a
+  // portal here destroys the attach and demotes its next connection.
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label={t(m.workbenchTitle)}
+      role={internalFullscreen ? "dialog" : "group"}
+      className={cn(
+        "border-0 p-0 text-foreground",
+        internalFullscreen
+          ? "fixed inset-0 m-auto h-[calc(100dvh-24px)] max-h-none w-[calc(100vw-24px)] max-w-none rounded-xl backdrop:bg-black/40"
+          : "static m-0 h-full max-h-none w-full max-w-none",
+      )}
+      onCancel={(event) => {
+        event.preventDefault();
+        setInternalFullscreen(false);
+      }}
+    >
+      {workbenchContent}
+    </dialog>
+  );
 }

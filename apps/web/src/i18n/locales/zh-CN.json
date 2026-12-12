@@ -6735,6 +6735,8 @@
     "whatThisChangesNext": "查看启用后的变化"
   },
   "navigation": {
+    "terminal": "终端",
+    "terminalShortcut": "项目终端（Ctrl + `）",
     "actionCenter": "实时中心",
     "actionCenterNeedsYouAndRunning": "实时中心（{count} 项待处理，{running} 个运行中）",
     "actionCenterRunning": "实时中心（{count} 个运行中）",

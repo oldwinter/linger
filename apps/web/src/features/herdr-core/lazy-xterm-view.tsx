@@ -53,6 +53,9 @@ interface FitAddonLike {
 export interface LazyXtermViewProps {
   readonly client: HerdrCoreClient;
   readonly address: string;
+  readonly interactive?: boolean;
+  readonly focused?: boolean;
+  readonly onModeChange?: (interactive: boolean) => void;
   readonly initialCols?: number;
   readonly initialRows?: number;
   readonly history?: number;
@@ -76,6 +79,9 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 export function LazyXtermView({
   client,
   address,
+  interactive = false,
+  focused = true,
+  onModeChange,
   initialCols = 100,
   initialRows = 30,
   history = 200,
@@ -87,7 +93,12 @@ export function LazyXtermView({
   const wsRef = useRef<WebSocket | null>(null);
   const termRef = useRef<XtermLike | null>(null);
   const fitRef = useRef<FitAddonLike | null>(null);
-  const observeRef = useRef(true);
+  const observeRef = useRef(!interactive);
+  const focusRef = useRef(focused);
+  useEffect(() => {
+    focusRef.current = focused;
+    if (focused && !observeRef.current) termRef.current?.focus();
+  }, [focused]);
   const dragDepthRef = useRef(0);
   const initialSizeRef = useRef({ cols: initialCols, rows: initialRows });
   const onStatusRef = useRef(onStatusMessage);
@@ -100,7 +111,7 @@ export function LazyXtermView({
     initialSizeRef.current = { cols: initialCols, rows: initialRows };
   }, [initialCols, initialRows]);
 
-  const [observe, setObserve] = useState(true);
+  const [observe, setObserve] = useState(!interactive);
   const [phase, setPhase] = useState<ConnectionPhase>("connecting");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -120,6 +131,7 @@ export function LazyXtermView({
     const nextObserve = !observeRef.current;
     observeRef.current = nextObserve;
     setObserve(nextObserve);
+    onModeChange?.(!nextObserve);
     setObserveNudge(false);
     setErrorText(null);
     const fit = fitRef.current;
@@ -140,7 +152,7 @@ export function LazyXtermView({
       sendControl({ type: "focus", focused: true });
       term?.focus();
     }
-  }, [sendControl]);
+  }, [sendControl, onModeChange]);
 
   const uploadFile = useCallback(
     async (file: File) => {
@@ -177,7 +189,7 @@ export function LazyXtermView({
   );
 
   const pasteLandedPath = useCallback(() => {
-    if (!landedFile) return;
+    if (!landedFile || observeRef.current) return;
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN && !observeRef.current) {
       ws.send(new TextEncoder().encode(landedFile.path));
@@ -221,6 +233,7 @@ export function LazyXtermView({
         termRef,
         fitRef,
         observeRef,
+        focusRef,
         onStatusRef,
         setObserve,
         setPhase,
@@ -448,6 +461,7 @@ export function LazyXtermView({
             </Button>
             <Button
               data-voice-risk="confirm"
+              disabled={observe}
               onClick={pasteLandedPath}
               size="compact"
               tone="primary"
@@ -515,6 +529,7 @@ interface StartXtermAttachSessionOptions {
   readonly wsRef: RefObject<WebSocket | null>;
   readonly termRef: RefObject<XtermLike | null>;
   readonly fitRef: RefObject<FitAddonLike | null>;
+  readonly focusRef: RefObject<boolean>;
   readonly observeRef: RefObject<boolean>;
   readonly onStatusRef: RefObject<
     ((message: HerdrCoreAttachServerMessage) => void) | undefined
@@ -540,6 +555,7 @@ function startXtermAttachSession(
     termRef,
     fitRef,
     observeRef,
+    focusRef,
     onStatusRef,
     setObserve,
     setPhase,
@@ -568,8 +584,7 @@ function startXtermAttachSession(
   let lastSentCols = 0;
   let lastSentRows = 0;
 
-  observeRef.current = true;
-  setObserve(true);
+  setObserve(observeRef.current);
   setPhase("connecting");
   setErrorText(null);
 
@@ -637,6 +652,7 @@ function startXtermAttachSession(
         if (typeof parsed.observe === "boolean") {
           observeRef.current = parsed.observe;
           setObserve(parsed.observe);
+          if (!parsed.observe && focusRef.current) term?.focus();
         }
         if (
           typeof parsed.cols === "number" &&
@@ -730,7 +746,11 @@ function startXtermAttachSession(
       if (hostRef.current) {
         instance.open(hostRef.current);
         try {
-          fit.fit();
+          if (
+            hostRef.current.clientWidth > 0 &&
+            hostRef.current.clientHeight > 0
+          )
+            fit.fit();
         } catch {
           // Container may not have layout metrics yet (e.g. hidden or jsdom).
         }
@@ -821,6 +841,7 @@ function startXtermAttachSession(
           if (resizeTimer !== null) window.clearTimeout(resizeTimer);
           resizeTimer = window.setTimeout(() => {
             if (disposed || !fitAddon || !term) return;
+            if (!hostEl?.clientWidth || !hostEl.clientHeight) return;
             const prevCols = term.cols;
             const prevRows = term.rows;
             try {

@@ -39,6 +39,7 @@ import type {
   HerdrCoreTerminal,
 } from "./types";
 
+const xtermFits = vi.hoisted(() => vi.fn());
 const xtermWrites = vi.hoisted(() => [] as (Uint8Array | string)[]);
 const xtermResizes = vi.hoisted(
   () => [] as { readonly cols: number; readonly rows: number }[],
@@ -94,7 +95,7 @@ vi.mock("@xterm/xterm", () => {
 
 vi.mock("@xterm/addon-fit", () => ({
   FitAddon: class MockFitAddon {
-    fit() {}
+    fit = xtermFits;
   },
 }));
 
@@ -595,6 +596,115 @@ describe("HerdrCoreWorkbench UI", () => {
     return client;
   }
 
+  it("re-probes the desktop bridge on Check again without a remount", async () => {
+    let installed = false;
+    const getBridge = vi.fn(async () => ({
+      running: true,
+      baseUrl: "http://127.0.0.1:49999",
+      wsBaseUrl: "ws://127.0.0.1:49999",
+      token: "fixture",
+      detection: { installed, running: false },
+    }));
+    defineGlobalProperty(window, "lingerDesktop", {
+      configurable: true,
+      value: { herdrCore: { getBridge } },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ available: false, version: installed ? "1" : null }),
+    );
+    renderWithQuery(
+      <HerdrCoreWorkbench computerId="comp-1" isDesktopLocalComputer />,
+    );
+    const button = await screen.findByRole("button", { name: "Check again" });
+    installed = true;
+    fireEvent.click(button);
+    expect(
+      await screen.findByRole("button", { name: "Start herdr-core" }),
+    ).toBeVisible();
+    expect(getBridge).toHaveBeenCalledTimes(2);
+  });
+
+  it("revokes light and pinned input when a filter excludes the selected target", async () => {
+    const client = createMockClient();
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        computerId="comp-1"
+        client={client}
+        initialAddress="t1"
+      />,
+    );
+    await screen.findByText(/Output for t1/);
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Yes — reviewer" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: "builder" },
+    });
+    expect(await screen.findByText(/Output for vps\/t2/)).toBeVisible();
+    expect(screen.queryByText(/Output for t1/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Send" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Kill" })).toBeNull();
+    expect(client.sendKeys).not.toHaveBeenCalled();
+  });
+
+  it("keeps one interactive attach across ten fullscreen round trips", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    const client = createMockClient();
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        computerId="comp-1"
+        client={client}
+        initialAddress="t1"
+      />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Live PTY" }));
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    act(() => ws.emitOpen());
+    fireEvent.click(screen.getByTestId("herdr-take-over-toggle"));
+    for (let i = 0; i < 20; i++)
+      fireEvent.click(screen.getByTestId("herdr-toggle-fullscreen"));
+    expect(ws.readyState).toBe(FakeWebSocket.OPEN);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("skips fitting a hidden host even after a queued resize", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+    let notify: (() => void) | undefined;
+    const OriginalObserver = globalThis.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: () => void) {
+          notify = cb;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      render(<LazyXtermView address="t1" client={createMockClient()} />);
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      act(() => ws.emitOpen());
+      fireEvent.click(screen.getByTestId("herdr-take-over-toggle"));
+      const before = xtermFits.mock.calls.length;
+      vi.useFakeTimers();
+      notify?.();
+      screen.getByTestId("herdr-xterm-view").style.display = "none";
+      await act(() => vi.advanceTimersByTimeAsync(150));
+      expect(xtermFits).toHaveBeenCalledTimes(before);
+    } finally {
+      vi.unstubAllGlobals();
+      expect(globalThis.ResizeObserver).toBe(OriginalObserver);
+    }
+  });
   it("renders Light Mode tree, transcript, quick keys, prompt send, herdr-app sync, and Launch Dialog with focus restore", async () => {
     const client = createMockClient();
     renderWithQuery(
@@ -612,6 +722,7 @@ describe("HerdrCoreWorkbench UI", () => {
     );
     expect(screen.getByText("1 sub-agent")).toBeVisible();
 
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     // Pinned blocked attention strip supports immediate 1-click approval.
     fireEvent.click(screen.getByRole("button", { name: "Yes — reviewer" }));
     await waitFor(() =>
@@ -781,6 +892,7 @@ describe("HerdrCoreWorkbench UI", () => {
     fireEvent.click(jumpBtn);
     expect(transcript.scrollTop).toBe(1_000);
 
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     // 409 conflict surfaces a clear stale-turn notice.
     fireEvent.change(
       screen.getByPlaceholderText(/Reply to reviewer's blocked prompt/),
@@ -1475,6 +1587,7 @@ describe("herdr-core clipboard and reduced-motion hardening", () => {
       "Copy failed",
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     // Light view landed file copy-path button reports Copy failed on rejection and succeeds on fallback.
     const lightView = screen.getByTestId("herdr-light-view");
     const uploadInput = lightView.querySelector(
@@ -1672,6 +1785,7 @@ describe("herdr-core clipboard and reduced-motion hardening", () => {
 
     expect(await screen.findByText("comp1 output")).toBeVisible();
 
+    fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
     // Quick-key rejection is caught and surfaced in a dismissible alert banner.
     fireEvent.click(screen.getByRole("button", { name: "Yes — builder" }));
     const alert = await screen.findByRole("alert");

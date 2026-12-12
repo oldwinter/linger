@@ -54,6 +54,7 @@ interface TerminalSidebarListProps {
   readonly onFiltersChange: (patch: Partial<TerminalFilterCriteria>) => void;
   readonly onGroupBySpaceChange: (value: boolean) => void;
   readonly onSelect: (address: string) => void;
+  readonly writableAddress?: string;
   readonly onQuickKeys?: (
     terminal: HerdrCoreTerminal,
     keys: readonly string[],
@@ -96,6 +97,7 @@ export function TerminalSidebarList({
   onGroupBySpaceChange,
   onSelect,
   onQuickKeys,
+  writableAddress,
   onSyncToSpace,
 }: TerminalSidebarListProps) {
   const t = useT();
@@ -387,7 +389,7 @@ export function TerminalSidebarList({
                       {term.status.msg}
                     </p>
                   ) : null}
-                  {onQuickKeys ? (
+                  {onQuickKeys && writableAddress === term.address ? (
                     <div className="flex flex-wrap items-center gap-1 pt-0.5">
                       <Button
                         aria-label={`${t(m.approveYes)} — ${terminalDisplayName(term)}`}

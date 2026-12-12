@@ -1,0 +1,65 @@
+import type { HerdrCoreLaunchRequest, HerdrCoreTerminal } from "./types";
+
+export function terminalIdentity(
+  coreId: string | null | undefined,
+  terminal: HerdrCoreTerminal,
+) {
+  return JSON.stringify([
+    coreId,
+    terminal.address,
+    terminal.created_ms,
+    terminal.pid,
+  ]);
+}
+
+// Only a receipt from our own launch can authorize direct input. Locality,
+// Room membership, labels and a shell-like title alone are never proof.
+export function isPlainLaunch(request: HerdrCoreLaunchRequest) {
+  return !(
+    request.argv ||
+    request.line ||
+    request.template ||
+    request.task ||
+    request.on ||
+    request.parent ||
+    request.labels?.["herdr.space"]
+  );
+}
+
+export function canResumeShell(terminal: HerdrCoreTerminal) {
+  const labels = terminal.labels ?? {};
+  return (
+    terminal.state === "live" &&
+    !terminal.address.includes("/") &&
+    !terminal.template &&
+    !terminal.parent &&
+    !labels["linger.agent"] &&
+    !labels["linger.origin"] &&
+    !labels["herdr.space"] &&
+    !terminal.status?.app &&
+    !terminal.reported
+  );
+}
+
+export function readPreference(key: string | undefined) {
+  try {
+    return key ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+export function writePreference(key: string | undefined, value: string) {
+  try {
+    if (key) localStorage.setItem(key, value);
+  } catch {
+    /* Storage may be disabled. */
+  }
+}
+
+export function terminalProjectScope(
+  accountId: string,
+  tenantId: string,
+  roomId?: string,
+) {
+  return "linger.terminals.v1." + JSON.stringify([accountId, tenantId, roomId]);
+}
