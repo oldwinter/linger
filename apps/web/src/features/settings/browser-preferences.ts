@@ -38,6 +38,10 @@ import {
   hasGlobalSearchHistory,
 } from "@/features/search/global-search-recent";
 import {
+  clearAllRecentSkills,
+  hasRecentSkills,
+} from "@/features/skills/skill-recent-storage";
+import {
   clearAllRecentWikiPages,
   hasRecentWikiPages,
 } from "@/features/wiki/recent-wiki-pages";
@@ -135,5 +139,11 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRecentWikiPages,
     label: "Recently opened Wiki pages",
     module: "features/wiki/recent-wiki-pages.ts",
+  },
+  {
+    clear: clearAllRecentSkills,
+    hasAnything: hasRecentSkills,
+    label: "Recently used Skills",
+    module: "features/skills/skill-recent-storage.ts",
   },
 ];

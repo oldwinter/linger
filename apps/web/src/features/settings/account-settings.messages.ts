@@ -182,6 +182,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefMeetingResume: "Meeting listening positions",
   prefMeetingPlaybackSpeed: "Meeting playback speed",
   prefRecentWikiPages: "Recently opened Wiki pages",
+  prefRecentSkills: "Recently used Skills",
 
   // Desktop notifications
   desktopNotifications: "Desktop notifications",
