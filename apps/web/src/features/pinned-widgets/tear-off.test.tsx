@@ -38,7 +38,7 @@ describe("commute measurements", () => {
   });
 });
 
-function mount(slowPreview?: Promise<string>) {
+function mount(slowPreview?: Promise<string>, resume = false) {
   const runtime = createTestTeamHubRuntime();
   const tenantId = runtime.seed.tenant.id;
   const speech = vi.fn();
@@ -72,6 +72,12 @@ function mount(slowPreview?: Promise<string>) {
         const req = body as { audio_index?: number; preview?: typeof settings };
         if (req.audio_index !== undefined) {
           speech(req);
+          if (resume && (req.audio_index === 0 || speech.mock.calls.length > 2))
+            return {
+              outline: ["First", "Second"],
+              outline_id: "content",
+              audio_base64: "AAAA",
+            };
           return teamHubErrorResponse(
             503,
             "LOCAL_TTS_UNAVAILABLE",
@@ -83,7 +89,10 @@ function mount(slowPreview?: Promise<string>) {
           req.preview?.seconds === 45 && slowPreview
             ? await slowPreview
             : "Finished verification";
-        return { outline: [text], outline_id: "content" };
+        return {
+          outline: resume ? ["First", "Second"] : [text],
+          outline_id: "content",
+        };
       },
     );
   const view = render(
@@ -153,5 +162,16 @@ it("keeps the latest preview when a previous request finishes late", async () =>
     "60",
   );
   expect(speech).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+it("resumes a failed chapter without repeating successful synthesis", async () => {
+  const { speech, view } = mount(undefined, true);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Generate audio" }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await screen.findByRole("button", { name: /Play.*1 \/ 2/ });
+  expect(speech.mock.calls.map(([req]) => req.audio_index)).toEqual([0, 1, 1]);
   view.unmount();
 });

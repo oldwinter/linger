@@ -125,6 +125,12 @@ export const DEFAULT_ROUTE_UPSTREAM_HEADER_TIMEOUTS: readonly UpstreamHeaderTime
     },
     {
       method: "POST",
+      pattern: "/v0/tenants/:/pinned-widgets/:/briefing",
+      // Voice Companion allows 30s for one local speech request.
+      timeoutMs: 35_000,
+    },
+    {
+      method: "POST",
       pattern: "/v0/tenants/:/agents/package-preview-chat",
       timeoutMs: PACKAGE_PREVIEW_UPSTREAM_HEADER_TIMEOUT_MS,
     },

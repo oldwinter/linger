@@ -2005,7 +2005,6 @@ describe("CompanionGateway end-to-end", () => {
       ["GET", "/v0/tenants/ten_1/pinned-widgets"],
       ["POST", "/v0/tenants/ten_1/pinned-widgets"],
       ["PATCH", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
-      ["POST", "/v0/tenants/ten_1/pinned-widgets/pw_1/briefing"],
       ["DELETE", "/v0/tenants/ten_1/pinned-widgets/pw_1"],
       ["POST", "/v0/tenants/ten_1/agents/package-preview-chat"],
       ["GET", "/v0/tenants/ten_1/life-alchemy/overview"],

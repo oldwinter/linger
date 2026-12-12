@@ -976,16 +976,11 @@ describe("Room Message timeline cards", () => {
 
     expect(onMentionAuthor).toHaveBeenCalledWith(message.author);
     expect(authorButton.firstElementChild?.tagName).toBe("svg");
+    const drag = "Drag out or press to open a commute briefing";
     expect(
       screen.getAllByRole("tooltip").map((tooltip) => tooltip.textContent),
-    ).toEqual([
-      "Drag out or press to open a commute briefing",
-      "Reply to message",
-      "Copy message",
-    ]);
-    fireEvent.click(
-      screen.getByRole("button", { name: "More message actions" }),
-    );
+    ).toEqual([drag, "Reply to message", "Copy message"]);
+    openMessageActions();
     expect(
       screen.queryByRole("menuitem", { name: "Reply to message" }),
     ).toBeNull();
@@ -1003,16 +998,13 @@ describe("Room Message timeline cards", () => {
     expect(
       screen.getByRole("button", { name: "Reply to message" }),
     ).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("button", { name: "More message actions" }),
-    );
+    openMessageActions();
     const labels = screen
       .getAllByRole("menuitem")
       .map((item) => item.textContent);
-    expect(
-      labels.slice(labels.indexOf(translate(chatMessages.replyWithQuote))),
-    ).toEqual([
-      translate(chatMessages.replyWithQuote),
+    const quote = translate(chatMessages.replyWithQuote);
+    expect(labels.slice(labels.indexOf(quote))).toEqual([
+      quote,
       "Reply to thread",
       "Tear off a commute briefing",
     ]);
@@ -1039,9 +1031,7 @@ describe("Room Message timeline cards", () => {
     expect(
       screen.getByRole("button", { name: "Reply to message" }),
     ).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("button", { name: "More message actions" }),
-    );
+    openMessageActions();
 
     expect(
       screen.queryByRole("menuitem", {
@@ -1146,9 +1136,7 @@ describe("Room Message timeline cards", () => {
       ...ordinaryAgentMessage(),
       created_at: "2026-11-14T09:12:00",
     });
-    fireEvent.click(
-      screen.getByRole("button", { name: "More message actions" }),
-    );
+    openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
@@ -1178,9 +1166,7 @@ describe("Room Message timeline cards", () => {
     });
     document.execCommand = vi.fn(() => false);
     renderTimeline(ordinaryAgentMessage());
-    fireEvent.click(
-      screen.getByRole("button", { name: "More message actions" }),
-    );
+    openMessageActions();
     fireEvent.click(
       screen.getByRole("menuitem", {
         name: translate(chatMessages.copyAsQuote),
@@ -5047,6 +5033,10 @@ describe("Agent reply arrival", () => {
     expect(messageRow(humanAfterOpen)).not.toHaveAttribute("data-entering");
   });
 });
+
+function openMessageActions() {
+  fireEvent.click(screen.getByRole("button", { name: "More message actions" }));
+}
 
 function renderTimeline(
   message: TeamHubMessage | TeamHubMessage[],

@@ -402,6 +402,14 @@ func (c *Client) RenderPinnedBriefing(ctx context.Context, tenantID, widgetID st
 		return out, errors.New("api: missing briefing reference")
 	}
 	path := fmt.Sprintf("/v0/tenants/%s/pinned-widgets/%s/briefing", url.PathEscape(tenantID), url.PathEscape(widgetID))
+	if req.AudioIndex != nil {
+		// Use the same pinned transport, with the chapter deadline instead
+		// of the ordinary 20s HTTP timeout. Previews retain the normal limit.
+		ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		defer cancel()
+		err := c.doJSON(ctx, c.sseHTTP, http.MethodPost, path, req, nil, &out)
+		return out, err
+	}
 	err := c.DoJSON(ctx, http.MethodPost, path, req, &out)
 	return out, err
 }

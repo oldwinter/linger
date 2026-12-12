@@ -30,6 +30,7 @@ import {
   VoiceCompanionError,
 } from "./loopback.js";
 import {
+  DJ_EVENT_KINDS,
   composeBotFmDjDropText,
   detectTextLocale,
   type BotFmDjEventKind,
@@ -261,19 +262,6 @@ const transcribeAudioBodySchema = z.object({
   language: z.string().trim().min(1).max(32).optional(),
   mime_type: z.string().trim().min(1).max(128).optional(),
 });
-
-const DJ_EVENT_KINDS: readonly [BotFmDjEventKind, ...BotFmDjEventKind[]] = [
-  "idle",
-  "working",
-  "look_around",
-  "needs_you",
-  "error",
-  "waiting_quota",
-  "done",
-  "milestone",
-  "briefing_ack",
-  "briefing_excerpt",
-];
 
 const djSpeakBodySchema = z.object({
   event_kind: z.enum(DJ_EVENT_KINDS),

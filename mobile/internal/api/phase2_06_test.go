@@ -483,3 +483,29 @@ func TestPinnedBriefingConfirmationAndRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPinnedBriefingAudioHonorsCallerDeadlineWithoutShortHTTPTimeout(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"outline":["Done"],"outline_id":"hash","audio_base64":"YWJj"}`))
+	}))
+	t.Cleanup(srv.Close)
+	cl, err := api.NewClient(api.ClientConfig{BaseURL: srv.URL, Mode: api.AuthModeCompanion, AllowPlainHTTP: true, Timeout: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	index := 0
+	req := api.RenderBriefingRequest{ExpectedUpdatedAt: "2026-12-12T08:01:00Z", OutlineID: "hash", AudioIndex: &index}
+	if out, err := cl.RenderPinnedBriefing(context.Background(), "ten", "card", req); err != nil || out.AudioBase64 == "" {
+		t.Fatal(out, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cl.RenderPinnedBriefing(ctx, "ten", "card", req); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled speech: %v", err)
+	}
+	req.AudioIndex = nil
+	if _, err := cl.RenderPinnedBriefing(context.Background(), "ten", "card", req); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("preview timeout: %v", err)
+	}
+}

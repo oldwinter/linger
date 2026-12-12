@@ -6,17 +6,20 @@ export interface SanitizeNegativePersonaOptions {
   readonly locale?: NegativePersonaLocale;
 }
 
-export type BotFmDjEventKind =
-  | "idle"
-  | "working"
-  | "look_around"
-  | "needs_you"
-  | "error"
-  | "waiting_quota"
-  | "done"
-  | "milestone"
-  | "briefing_excerpt"
-  | "briefing_ack";
+export const DJ_EVENT_KINDS = [
+  "idle",
+  "working",
+  "look_around",
+  "needs_you",
+  "error",
+  "waiting_quota",
+  "done",
+  "milestone",
+  "briefing_ack",
+  "briefing_excerpt",
+] as const;
+
+export type BotFmDjEventKind = (typeof DJ_EVENT_KINDS)[number];
 
 export interface ComposeBotFmDjDropInput {
   readonly eventKind: BotFmDjEventKind;

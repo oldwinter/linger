@@ -541,6 +541,7 @@ function Speech({ card, outline }: { card: Card; outline: Outline }) {
   const audio = useRef<HTMLAudioElement>(null);
   const run = useRef<AbortController | null>(null);
   const [clips, setClips] = useState<string[]>([]);
+  const pending = useRef<string[]>([]);
   const [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -577,9 +578,10 @@ function Speech({ card, outline }: { card: Card; outline: Outline }) {
     setFailure(false);
     setIndex(0);
     setClips([]);
-    const next: string[] = [];
+    const next = pending.current;
+    pending.current = [];
     try {
-      for (let i = 0; i < outline.outline.length; i++) {
+      for (let i = next.length; i < outline.outline.length; i++) {
         setProgress(i + 1);
         const result = await renderBriefing(
           client,
@@ -594,8 +596,16 @@ function Speech({ card, outline }: { card: Card; outline: Outline }) {
       setProgress(0);
       setClips(next);
       run.current = null;
-    } catch {
-      if (!request.signal.aborted) failed();
+    } catch (error) {
+      if (request.signal.aborted) return;
+      // Only a speech outage can resume this outline. Each subsequent chapter
+      // and playback still require a fresh Room and revision check.
+      if (
+        error instanceof TeamHubError &&
+        error.code === "LOCAL_TTS_UNAVAILABLE"
+      )
+        pending.current = next;
+      failed();
     }
   }
   async function play(chapter: number) {
