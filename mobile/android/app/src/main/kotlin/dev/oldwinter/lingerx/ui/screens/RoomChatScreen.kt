@@ -46,6 +46,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -53,6 +54,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,9 +77,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
+import dev.oldwinter.lingerx.core.AdvancedAction
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
 import dev.oldwinter.lingerx.core.ContextGaugeMapper
+import dev.oldwinter.lingerx.core.ContextOccupancyTone
 import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
@@ -95,12 +99,14 @@ import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
+import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SkillManifestDto
 import dev.oldwinter.lingerx.core.SkillPickerLogic
 import dev.oldwinter.lingerx.core.isComposerSendEnabled
 import dev.oldwinter.lingerx.core.parseJurySlashTopic
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
+import dev.oldwinter.lingerx.ui.components.ChatStatus
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.DesktopMinimalComposer
@@ -109,11 +115,14 @@ import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
 import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
 import dev.oldwinter.lingerx.ui.components.JuryRunnerSheet
 import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
+import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
+import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
+import dev.oldwinter.lingerx.ui.components.StatusAction
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAvatars
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
@@ -231,6 +240,7 @@ fun RoomChatScreen(
     onOpenInspector: () -> Unit = {},
     showBackButton: Boolean = true,
     replayCore: CoreScopeDto? = null,
+    scopedDraft: MutableState<String>? = null,
 ) {
     val replay = rememberReplay(replayCore, detail)
     val colors = TownTheme.colors
@@ -244,7 +254,10 @@ fun RoomChatScreen(
     val fallbackActionsFlow = remember { MutableStateFlow(ChatActionsUiState()) }
     val chatActionsState by (chatActions?.uiState ?: fallbackActionsFlow).collectAsState()
 
-    var draft by remember(detail.roomId) { mutableStateOf(detail.draft) }
+    val modes = LocalModes.current
+    val simple = modes?.session?.simple == true
+    val draftState: MutableState<String> = scopedDraft ?: remember(detail.roomId) { mutableStateOf(detail.draft) }
+    var draft by draftState
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showSkillPicker by remember { mutableStateOf(false) }
@@ -290,7 +303,7 @@ fun RoomChatScreen(
     val rejoinedToastFmt = stringResource(R.string.participation_rejoined_toast)
     val undoLabel = stringResource(R.string.common_undo)
     val pinNotLoadedToast = stringResource(R.string.room_admin_pins_not_loaded_toast)
-    var consumedFocusId by remember(detail.roomId) { mutableStateOf<String?>(null) }
+    var consumedFocusId by rememberSaveable(detail.roomId) { mutableStateOf<String?>(null) }
 
     val isNearBottom by remember(listState) {
         derivedStateOf {
@@ -304,9 +317,9 @@ fun RoomChatScreen(
             }
         }
     }
-    var hasInitialScrolled by remember(detail.roomId) { mutableStateOf(false) }
-    var lastSeenMessageCount by remember(detail.roomId) { mutableIntStateOf(0) }
-    var lastMessageId by remember(detail.roomId) { mutableStateOf<String?>(null) }
+    var hasInitialScrolled by rememberSaveable(detail.roomId) { mutableStateOf(false) }
+    var lastSeenMessageCount by rememberSaveable(detail.roomId) { mutableIntStateOf(0) }
+    var lastMessageId by rememberSaveable(detail.roomId) { mutableStateOf<String?>(null) }
     var forceScrollOnNextMessage by remember(detail.roomId) { mutableStateOf(false) }
     var unseenBelowCount by remember(detail.roomId) { mutableIntStateOf(0) }
 
@@ -448,7 +461,7 @@ fun RoomChatScreen(
         if (!isComposerSendEnabled(toSend, roomUploads)) return
         val uploadIds = chatActions?.takeReadyUploadIds(detail.roomId).orEmpty()
         if (toSend.isEmpty() && uploadIds.isEmpty()) return
-        draft = ""
+        if (scopedDraft == null) draft = ""
         forceScrollOnNextMessage = true
         unseenBelowCount = 0
         if (detail.messages.isNotEmpty()) {
@@ -537,14 +550,18 @@ fun RoomChatScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = stringResource(R.string.chat_members_count, memberCount),
+                            text = if (simple) {
+                                room?.directPeer?.displayName?.takeIf { it != room.name }
+                                    ?: room?.memberPreview?.singleOrNull { it.kind == "agent" }?.displayName
+                                    ?: stringResource(R.string.chat_members_count, memberCount)
+                            } else stringResource(R.string.chat_members_count, memberCount),
                             style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                             color = colors.inkMuted,
                             maxLines = 1,
                         )
                     }
                 }
-                TownCompactIconButton(
+                if (!simple) TownCompactIconButton(
                     iconRes = R.drawable.ic_town_waveform,
                     contentDescription = stringResource(R.string.chat_voice_a11y),
                     onClick = {
@@ -562,6 +579,7 @@ fun RoomChatScreen(
                 )
             }
             TownHairline(color = colors.borderHairline)
+            ChatStatus(contextTelemetryItems) { showContextSheet = true }
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
                     parentRoomName = resolvedParentName,
@@ -570,7 +588,7 @@ fun RoomChatScreen(
             }
             RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
 
-            if (replay != null) ReplayEntry(replay, detail, currentActorId)
+            if (replay != null && (!simple || replay.active)) ReplayEntry(replay, detail, currentActorId)
 
             // Message stream or quiet empty-room state (proportionally bounded for foldables)
             BoxWithConstraints(
@@ -918,6 +936,11 @@ fun RoomChatScreen(
                     )
                 }
 
+                if (composerContextGauge?.tone == ContextOccupancyTone.BAD) {
+                    Row(Modifier.padding(horizontal = 12.dp)) {
+                        StatusAction(stringResource(R.string.mode_context_warn)) { showContextSheet = true }
+                    }
+                }
                 // Desktop-minimal floating composer (16dp radius, single animated voice/send circle)
                 DesktopMinimalComposer(
                     draft = draft,
@@ -930,7 +953,7 @@ fun RoomChatScreen(
                     onOpenAttach = { showAttachSheet = true },
                     onStartVoice = onStartVoice,
                     onSend = { sendCurrentDraft() },
-                    contextGauge = composerContextGauge,
+                    contextGauge = if (simple) null else composerContextGauge,
                     onOpenContextSheet = { showContextSheet = true },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -977,7 +1000,7 @@ fun RoomChatScreen(
         }
     }
 
-    if (showContextSheet && contextTelemetryItems.isNotEmpty()) {
+    if (showContextSheet) {
         RoomContextSheet(
             roomName = room?.name,
             items = contextTelemetryItems,
@@ -988,6 +1011,9 @@ fun RoomChatScreen(
 
     if (showOptionsSheet) {
         RoomOptionsSheet(
+            replayEntry = {
+                if (simple && replay != null && !replay.active) ReplayEntry(replay, detail, currentActorId)
+            },
             room = room,
             actorAvatars = detail.actorAvatars,
             onDismiss = { showOptionsSheet = false },
@@ -1188,7 +1214,7 @@ fun RoomChatScreen(
             onContextChange = { juryController.setContextNote(it) },
             onHybridChange = { juryController.setHybridMode(it) },
             onTogglePreset = { juryController.togglePreset(it) },
-            onRunDebate = { reqErr, longErr, minErr -> juryController.runDebate(reqErr, longErr, minErr) },
+            onRunDebate = { reqErr, longErr, minErr -> juryController.runDebate(reqErr, longErr, minErr, modes?.begin?.invoke(AdvancedAction.JURY)) },
             onPostVerdict = {
                 juryController.postVerdict(detail.roomId) {
                     showJurySheet = false
@@ -1221,6 +1247,7 @@ fun RoomChatScreen(
 
 @Composable
 private fun RoomOptionsSheet(
+    replayEntry: @Composable () -> Unit,
     room: RoomListItemDto?,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     onDismiss: () -> Unit,
@@ -1246,7 +1273,25 @@ private fun RoomOptionsSheet(
         title = stringResource(R.string.chat_options_title),
         subtitle = room?.name?.takeIf { it.isNotBlank() },
         contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
+        scrollable = true,
     ) {
+        val modes = LocalModes.current
+        ModeMenuRow(onDismiss)
+        replayEntry()
+        if (modes != null) {
+            TownSheetActionRow(R.drawable.ic_town_live, stringResource(R.string.mode_live), {
+                onDismiss()
+                modes.tool(RootTab.LIVE)
+            })
+            TownSheetActionRow(R.drawable.ic_town_work, stringResource(R.string.mode_work), {
+                onDismiss()
+                modes.tool(RootTab.WORK)
+            })
+            TownSheetActionRow(R.drawable.ic_town_more, stringResource(R.string.tab_more), {
+                onDismiss()
+                modes.tool(RootTab.MORE)
+            })
+        }
         if (members.isNotEmpty()) {
             Text(
                 text = stringResource(R.string.chat_options_members),

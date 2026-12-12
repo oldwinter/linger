@@ -134,6 +134,7 @@ class WorkController(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val pocketDebounceMs: Long = 650L,
     private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
+    private val beginRoutine: () -> ActionReceipt? = { null },
 ) {
     private val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
@@ -845,6 +846,7 @@ class WorkController(
         successToast: String,
         onSuccess: () -> Unit = {},
     ) {
+        if (_state.value.routineSaveBusy) return
         val cadence = RoutineCadenceCodec.buildCadence(draft)
         val cleanName = draft.name.trim()
         val cleanInstr = draft.instruction.trim()
@@ -887,6 +889,7 @@ class WorkController(
         }
 
         _state.update { it.copy(routineSaveBusy = true, routineSaveError = null) }
+        val receipt = beginRoutine()
         scope.launch(ioDispatcher) {
             val cadenceEl = CoreBridgeJson.encodeToJsonElement(cadence)
             val resp = if (draft.isEditing) {
@@ -915,6 +918,7 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
             if (resp.ok && saved != null) {
+                receipt?.success()
                 _state.update { prev ->
                     prev.copy(
                         routines = upsertRoutine(prev.routines, saved, prepend = !draft.isEditing),
@@ -959,6 +963,7 @@ class WorkController(
                 routinesError = null,
             )
         }
+        val receipt = beginRoutine()
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.routine.update",
@@ -972,6 +977,7 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
             if (resp.ok && updated != null) {
+                receipt?.success()
                 _state.update { prev ->
                     prev.copy(routines = upsertRoutine(prev.routines, updated), routineBusyId = null)
                 }
@@ -1003,6 +1009,7 @@ class WorkController(
         }
 
         _state.update { it.copy(routineRunBusyId = rt.id, routinesError = null) }
+        val receipt = beginRoutine()
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.routine.runNow",
@@ -1012,6 +1019,7 @@ class WorkController(
                 runCatching { CoreBridgeJson.decodeFromJsonElement<WorkRoutineMutationResultDto>(it).routine }.getOrNull()
             }
             if (resp.ok) {
+                receipt?.success()
                 _state.update { prev ->
                     val nextRoutines = if (updated != null) upsertRoutine(prev.routines, updated) else prev.routines
                     prev.copy(routines = nextRoutines, routineRunBusyId = null)
@@ -1026,6 +1034,7 @@ class WorkController(
     }
 
     fun deleteRoutine(rt: RoutineRecordDto, deletedToast: String) {
+        if (_state.value.routineBusyId != null) return
         if (!gateway.isActive) {
             _state.update { prev ->
                 prev.copy(routines = prev.routines.filterNot { it.id == rt.id })
@@ -1035,6 +1044,7 @@ class WorkController(
         }
 
         _state.update { it.copy(routineBusyId = rt.id, routinesError = null) }
+        val receipt = beginRoutine()
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.routine.delete",
@@ -1044,6 +1054,7 @@ class WorkController(
                 },
             )
             if (resp.ok) {
+                receipt?.success()
                 _state.update { prev ->
                     prev.copy(
                         routines = prev.routines.filterNot { it.id == rt.id },

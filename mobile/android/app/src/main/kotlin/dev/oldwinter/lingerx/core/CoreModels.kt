@@ -177,6 +177,8 @@ data class HostProfileDto(
     @SerialName("allow_plain_http") val allowPlainHttp: Boolean = false,
     @SerialName("desktop_version") val desktopVersion: String? = null,
     @SerialName("account_email") val accountEmail: String? = null,
+    @SerialName("account_id") val accountId: String? = null,
+    @SerialName("tenant_id") val tenantId: String? = null,
     @SerialName("last_rtt_ms") val lastRttMs: Int = 0,
 )
 
@@ -256,7 +258,11 @@ data class CoreScopeDto(
 @Serializable
 data class CurrentIdentityDto(
     val actors: List<ActorDto> = emptyList(),
+    val account: AccountRefDto? = null,
 )
+
+@Serializable
+data class AccountRefDto(val id: String = "")
 
 @Serializable
 data class ActorRefDto(

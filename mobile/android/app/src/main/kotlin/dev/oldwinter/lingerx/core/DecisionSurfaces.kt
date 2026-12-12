@@ -493,7 +493,7 @@ class JuryRunnerController(
         }
     }
 
-    fun runDebate(topicRequiredErr: String, topicTooLongErr: String, minJurorsErr: String) {
+    fun runDebate(topicRequiredErr: String, topicTooLongErr: String, minJurorsErr: String, receipt: ActionReceipt? = null) {
         val cur = _state.value
         if (cur.running || cur.posting) return
         val topic = cur.topic.trim()
@@ -560,6 +560,7 @@ class JuryRunnerController(
                         CoreBridgeJson.decodeFromJsonElement(LocalArenaDebateResponseDto.serializer(), data)
                     }.getOrNull()
                     if (decoded != null && decoded.verdictCard.schemaVersion == 1) {
+                        receipt?.success()
                         pendingIdempotencyKey = randomHexToken("mob-jury-", 12)
                         _state.update { it.copy(running = false, previewCard = decoded.verdictCard, error = null) }
                         return@withContext

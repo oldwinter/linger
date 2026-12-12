@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mode_title">Interface mode</string>
+    <string name="mode_local">Applies to this account on this phone. Connections and permissions stay the same.</string>
+    <string name="mode_simple">Simple</string>
+    <string name="mode_simple_hint">Focus on chats. Find tools in More.</string>
+    <string name="mode_expert">Expert</string>
+    <string name="mode_expert_hint">Keep Live, Work, Library and room filters in reach.</string>
+    <string name="mode_current">Default</string>
+    <string name="mode_preview">Preview Expert mode</string>
+    <string name="mode_previewing">Preview</string>
+    <string name="mode_return">Back to Simple</string>
+    <string name="mode_default">Set as default</string>
+    <string name="mode_stay">Stay in Simple</string>
+    <string name="mode_explore">Explore the full workspace</string>
+    <string name="mode_why_routine">Keep routines and tasks one tap away with the Work tab.</string>
+    <string name="mode_why_terminal">Reach terminals and running tasks from the Live tab.</string>
+    <string name="mode_why_jury">Use the Live tab to find agents and track their work.</string>
+    <string name="mode_chats">Chats</string>
+    <string name="mode_live">Runs and approvals</string>
+    <string name="mode_work">Tasks and routines</string>
+    <string name="mode_pending">%1$d pending</string>
+    <string name="mode_target_unknown">Computer unknown</string>
+    <string name="mode_route_unknown">Route unknown</string>
+    <string name="mode_inference_unknown">Inference unknown</string>
+    <string name="mode_inference_local">Local inference</string>
+    <string name="mode_inference_cloud">Cloud inference</string>
+    <string name="mode_inference_mixed">Local and cloud</string>
+    <string name="mode_network_hint">The connection shows how your phone reaches the computer. Tools may still use the network when inference is local. Tool traffic is unknown here.</string>
+    <string name="mode_context_warn">Context nearly full. Earlier details may be summarized. View usage</string>
+</resources>

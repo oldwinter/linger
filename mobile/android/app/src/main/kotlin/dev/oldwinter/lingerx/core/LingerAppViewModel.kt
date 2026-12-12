@@ -11,8 +11,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.oldwinter.lingerx.BuildConfig
 import dev.oldwinter.lingerx.R
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -141,6 +144,28 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     private val _uiState = MutableStateFlow(LingerUiState(route = AppRoute.Connect))
     val uiState: StateFlow<LingerUiState> = _uiState.asStateFlow()
 
+    val modes = InterfaceModeStore(application)
+    private val draftStorage by lazy { KeystoreSecretStore(application) }
+    private val drafts = ScopedDrafts(
+        scope = viewModelScope,
+        read = { draftStorage.get(it)?.decodeToString() },
+        write = { key, text ->
+            if (text.isEmpty()) draftStorage.delete(key) else draftStorage.set(key, text.encodeToByteArray())
+        },
+    )
+
+    fun beginAction(action: AdvancedAction): ActionReceipt? {
+        val session = modes.current ?: return null
+        val core = uiState.value.core
+        val account = core.modeAccount() ?: return null
+        if (core.demoMode || !core.isConnected || !session.simple || core.draftTarget(account) != session.target) return null
+        return ActionReceipt {
+            viewModelScope.launch {
+                if (modes.current === session) session.completed(action)
+            }
+        }
+    }
+
     // Raw snapshot.changed dirty scopes for screen-scoped controllers (Run Watch).
     private val _dirtyScopes = MutableSharedFlow<List<String>>(
         extraBufferCapacity = 16,
@@ -190,8 +215,25 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     /** Wave 2 chat actions: uploads, reactions, pins, forward, threads, attachment share. */
-    val chatActions = ChatActionsController(
-        scope = viewModelScope,
+    private var chatTarget: String? = null
+    private var chatScope: CoroutineScope? = null
+    private var chatController: ChatActionsController? = null
+
+    val chatActions: ChatActionsController
+        get() {
+            val target = modes.current?.target
+            chatController?.takeIf { target == chatTarget }?.let { return it }
+            chatScope?.cancel()
+            chatTarget = target
+            val scope = CoroutineScope(
+                viewModelScope.coroutineContext + SupervisorJob(viewModelScope.coroutineContext[Job]),
+            )
+            chatScope = scope
+            return createChatController(scope).also { chatController = it }
+        }
+
+    private fun createChatController(scope: CoroutineScope) = ChatActionsController(
+        scope = scope,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         refreshScopes = { scopes -> refreshScopes(scopes) },
     )
@@ -227,6 +269,13 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     /** Wave 4 herdr-core Terminals controller (TerminalsController.kt). */
     val terminals = TerminalsController(
+        dispatch = { type, payload ->
+            val blocked = (payload as? JsonObject)?.get("if_blocked") == JsonPrimitive(true)
+            val receipt = if (terminalAction(type, blocked)) beginAction(AdvancedAction.TERMINAL) else null
+            CoreBridge.dispatch(type, payload).also { result ->
+                if (receipt != null && result.confirmsTerminalAction(type)) receipt.success()
+            }
+        },
         scope = viewModelScope,
         isNativeCoreActive = { _uiState.value.nativeCoreActive },
         refreshLiveScope = {
@@ -382,6 +431,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 // Route cleanly based on whether a saved host / demo session exists (#620).
                 // Stay on Connect while awaiting desktop approval of a Noise_XK 6-digit Relay code.
                 val booted = _uiState.value
+                modes.migrate(booted.settingsScope.hosts)
                 val awaitingRelayApproval = booted.core.relayPendingCode.isNotBlank()
                 val hasSavedOrActiveHost = !awaitingRelayApproval && (
                     booted.core.demoMode ||
@@ -625,9 +675,26 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
 
     // --- Navigation ---
 
+    private var toolReturn: Pair<String, AppRoute.RoomChat>? = null
+
+    fun openTool(tab: RootTab) {
+        val room = uiState.value.route as? AppRoute.RoomChat
+        val session = modes.current
+        if (room != null && session != null) toolReturn = session.target to room
+        selectTab(tab)
+    }
+
     fun selectTab(tab: RootTab) {
-        _uiState.update { it.copy(route = AppRoute.Main(tab)) }
         dispatchAsync("lifecycle.setActiveTab", buildJsonObject { put("tab", tab.index) })
+        if (tab == RootTab.ROOMS) {
+            val back = toolReturn?.takeIf { it.first == modes.current?.target }?.second
+            toolReturn = null
+            if (back != null) {
+                openRoom(back.roomId, back.parentRoomId, back.parentRoomName)
+                return
+            }
+        }
+        _uiState.update { it.copy(route = AppRoute.Main(tab)) }
     }
 
     fun openConnect(returnTo: AppRoute? = null) {
@@ -650,6 +717,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         parentRoomName: String? = null,
         focusMessageId: String? = null,
     ) {
+        toolReturn = null
         val state = _uiState.value
         val activeVoiceRoute = state.route as? AppRoute.Voice
         val preservedMinimized = if (activeVoiceRoute != null && state.activeVoiceSession != null) {
@@ -1240,7 +1308,16 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun draftId(roomId: String): String? {
+        val state = uiState.value
+        if (!state.nativeCoreActive || state.core.demoMode || isLocalDemoRoom(roomId)) return null
+        return modes.current?.let { draftKey(it.target, roomId) }
+    }
+
+    fun roomDraft(roomId: String) = draftId(roomId)?.let(drafts::open)
+
     fun setDraft(roomId: String, text: String) {
+        draftId(roomId)?.let { drafts.edit(it, text) }
         roomDetailsCache[roomId]?.let { cached ->
             roomDetailsCache[roomId] = cached.copy(draft = text)
         }
@@ -1257,8 +1334,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         })
     }
 
-    fun sendMessage(roomId: String, text: String, uploadIds: List<String> = emptyList(),
-        observe: ((ActionResponseDto) -> Unit)? = null) {
+    fun sendMessage(
+        roomId: String,
+        text: String,
+        uploadIds: List<String> = emptyList(),
+        observe: ((ActionResponseDto) -> Unit)? = null,
+    ) {
         val trimmed = text.trim()
         val cleanUploads = uploadIds.map { it.trim() }.filter { it.isNotEmpty() }
         if (trimmed.isEmpty() && cleanUploads.isEmpty()) return
@@ -1338,6 +1419,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             }
             return
         }
+        val onResult = draftId(roomId)?.let(drafts::sending)
         dispatchAsync("rooms.sendMessage", buildJsonObject {
             if (observe != null) put("observe_delivery", true)
             put("room_id", roomId)
@@ -1345,7 +1427,10 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             if (cleanUploads.isNotEmpty()) {
                 put("upload_ids", buildJsonArray { cleanUploads.forEach { add(JsonPrimitive(it)) } })
             }
-        }, scopes = listOf("rooms", "room:$roomId"), observe = observe)
+        }, scopes = listOf("rooms", "room:$roomId")) { result ->
+            onResult?.invoke(result)
+            observe?.invoke(result)
+        }
     }
 
     fun decideCard(roomId: String, decisionId: String, decision: String, expectedVersion: Long = 1L) {
@@ -1857,6 +1942,9 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun clearPerHostCaches() {
+        toolReturn = null
+        chatScope?.cancel()
+        chatController = null
         voiceController.disconnect()
         docs.clearCaches()
         wikiMemory.reset()
