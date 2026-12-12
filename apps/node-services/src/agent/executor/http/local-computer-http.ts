@@ -1,7 +1,6 @@
 import { type Context, Hono } from "hono";
 import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-internal/server";
 import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
-import { RuntimeExecutionError } from "../provider.js";
 import {
   isManagedSetupRuntime,
   isSupportedLocalRuntimeType,
@@ -11,13 +10,11 @@ import {
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
-  LocalComputerPlacementError,
   LocalBrowserConnectionError,
   LocalComputerPermissionError,
   LocalDownloadSourceError,
   LocalAntigravityVaultError,
   LocalGoogleDirectError,
-  LocalLookAroundSweepError,
   LocalModelSourceError,
   LocalRoutinePrecheckError,
   LocalRuntimeSetupError,
@@ -48,10 +45,9 @@ import {
   type LocalSpeechActionCommand,
 } from "../../runner-gateway/runner-local-speech.js";
 import {
-  DEFAULT_LOOK_AROUND_MAX_DURATION_SEC,
-  MAX_LOOK_AROUND_MAX_DURATION_SEC,
-  MIN_LOOK_AROUND_MAX_DURATION_SEC,
-} from "../../runner-gateway/runner-look-around.js";
+  handleLocalComputerLookAroundProbe,
+  handleLocalComputerLookAroundRun,
+} from "./local-computer-look-around-http.js";
 import {
   MAX_ROUTINE_PRECHECK_COMMAND_LENGTH,
   MAX_ROUTINE_PRECHECK_TIMEOUT_MS,
@@ -78,12 +74,12 @@ type LocalComputerHttpStatus =
   | 405
   | 409
   | 410
+  | 429
   | 501
   | 502
   | 503
   | 504;
 const LOCAL_ASR_MAX_BODY_BYTES = 4 * 1024 * 1024;
-const LOOK_AROUND_MAX_BODY_BYTES = 256 * 1024;
 
 export class LocalComputerHttpError extends Error {
   constructor(
@@ -157,6 +153,7 @@ export interface LocalComputerRouteHandlers {
   executeLocalComputerRoutinePrecheck(
     context: Context,
   ): Promise<Response> | Response;
+  probeLocalComputerLookAround(context: Context): Promise<Response> | Response;
   runLocalComputerLookAround(context: Context): Promise<Response> | Response;
 }
 
@@ -1034,48 +1031,34 @@ export const createLocalComputerRouteHandlers = (options: {
       throw routinePrecheckRequestError(error);
     }
   },
-  runLocalComputerLookAround: async (context) => {
-    const available = requireLocalComputerManagement(
-      options.localComputerManagement,
-    );
-    if (!available.runLookAroundSweep) {
-      throw new LocalComputerHttpError(
-        503,
-        "LOOK_AROUND_UNAVAILABLE",
-        "Look Around dispatch is unavailable",
-      );
-    }
-    const body = parseLookAroundSweepRequest(
-      await options.readJsonBody(context, LOOK_AROUND_MAX_BODY_BYTES),
-    );
-    try {
-      const result = await available.runLookAroundSweep({
-        tenantId: options.pathId(context, "tenantId"),
-        ownerActorId: options.pathId(context, "ownerActorId"),
-        computerId: options.pathId(context, "computerId"),
-        agentId: body.agent_id,
-        runId: body.run_id,
-        runtimeType: body.runtime_type,
-        modelId: body.model_id,
-        ...(body.reasoning_effort
-          ? { reasoningEffort: body.reasoning_effort }
-          : {}),
-        workspaceGrantId: body.workspace_grant_id,
-        assignmentRevision: body.assignment_revision,
-        policyMode: body.policy_mode,
-        prompt: body.prompt,
-        maxDurationSec: body.max_duration_sec,
-        signal: context.req.raw.signal,
-      });
-      return writeJson(context, 200, {
-        run_id: result.runId,
-        operation_id: result.operationId,
-        final_response: result.finalResponse,
-      });
-    } catch (error) {
-      throw lookAroundSweepRequestError(error);
-    }
-  },
+  probeLocalComputerLookAround: (context) =>
+    handleLocalComputerLookAroundProbe(
+      {
+        localComputerManagement: options.localComputerManagement,
+        readJsonBody: options.readJsonBody,
+        pathId: options.pathId,
+        createHttpError: (status, code, message) =>
+          new LocalComputerHttpError(status, code, message),
+        isHttpError: (error) => error instanceof LocalComputerHttpError,
+        requireManagement: requireLocalComputerManagement,
+        writeJson,
+      },
+      context,
+    ),
+  runLocalComputerLookAround: (context) =>
+    handleLocalComputerLookAroundRun(
+      {
+        localComputerManagement: options.localComputerManagement,
+        readJsonBody: options.readJsonBody,
+        pathId: options.pathId,
+        createHttpError: (status, code, message) =>
+          new LocalComputerHttpError(status, code, message),
+        isHttpError: (error) => error instanceof LocalComputerHttpError,
+        requireManagement: requireLocalComputerManagement,
+        writeJson,
+      },
+      context,
+    ),
 });
 
 const requireModelSourceManagement = (
@@ -1878,141 +1861,15 @@ export function registerLocalComputerGoogleDirectRoutes(
   app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 
-const parseLookAroundSweepRequest = (value: unknown) => {
-  if (
-    !isRecord(value) ||
-    Object.keys(value).some(
-      (key) =>
-        ![
-          "run_id",
-          "agent_id",
-          "runtime_type",
-          "model_id",
-          "reasoning_effort",
-          "workspace_grant_id",
-          "assignment_revision",
-          "policy_mode",
-          "prompt",
-          "max_duration_sec",
-        ].includes(key),
-    )
-  ) {
-    throw new LocalComputerHttpError(
-      400,
-      "LOOK_AROUND_INVALID_REQUEST",
-      "Look Around sweep request is invalid",
-    );
-  }
-  if (value.policy_mode !== "read_only_sweep") {
-    throw new LocalComputerHttpError(
-      400,
-      "LOOK_AROUND_POLICY_MODE_INVALID",
-      'Look Around sweeps require policy_mode "read_only_sweep"',
-    );
-  }
-  if (
-    !isProtocolId(value.run_id) ||
-    !isProtocolId(value.agent_id) ||
-    typeof value.runtime_type !== "string" ||
-    !isSupportedLocalRuntimeType(value.runtime_type) ||
-    typeof value.model_id !== "string" ||
-    value.model_id.trim().length === 0 ||
-    value.model_id.length > 256 ||
-    (value.reasoning_effort !== undefined &&
-      (typeof value.reasoning_effort !== "string" ||
-        value.reasoning_effort.length > 64)) ||
-    typeof value.workspace_grant_id !== "string" ||
-    value.workspace_grant_id.trim().length === 0 ||
-    value.workspace_grant_id.length > 128 ||
-    !Number.isInteger(value.assignment_revision) ||
-    (value.assignment_revision as number) < 0 ||
-    typeof value.prompt !== "string" ||
-    value.prompt.trim().length === 0 ||
-    value.prompt.length > 200_000 ||
-    (value.max_duration_sec !== undefined &&
-      (!Number.isInteger(value.max_duration_sec) ||
-        (value.max_duration_sec as number) < MIN_LOOK_AROUND_MAX_DURATION_SEC ||
-        (value.max_duration_sec as number) > MAX_LOOK_AROUND_MAX_DURATION_SEC))
-  ) {
-    throw new LocalComputerHttpError(
-      400,
-      "LOOK_AROUND_INVALID_REQUEST",
-      "Look Around sweep request fields are invalid",
-    );
-  }
-  return {
-    run_id: value.run_id,
-    agent_id: value.agent_id,
-    runtime_type: value.runtime_type,
-    model_id: value.model_id.trim(),
-    ...(typeof value.reasoning_effort === "string" &&
-    value.reasoning_effort.trim().length > 0
-      ? { reasoning_effort: value.reasoning_effort.trim() }
-      : {}),
-    workspace_grant_id: value.workspace_grant_id.trim(),
-    assignment_revision: value.assignment_revision as number,
-    policy_mode: "read_only_sweep" as const,
-    prompt: value.prompt,
-    max_duration_sec:
-      typeof value.max_duration_sec === "number"
-        ? value.max_duration_sec
-        : DEFAULT_LOOK_AROUND_MAX_DURATION_SEC,
-  };
-};
-
-const lookAroundSweepRequestError = (error: unknown): Error => {
-  if (error instanceof LocalComputerHttpError) return error;
-  if (error instanceof LocalComputerOfflineError) {
-    return new LocalComputerHttpError(
-      503,
-      "LOCAL_COMPUTER_OFFLINE",
-      "Local Computer is offline",
-    );
-  }
-  if (error instanceof LocalComputerNotFoundError) {
-    return new LocalComputerHttpError(
-      404,
-      "LOCAL_COMPUTER_NOT_FOUND",
-      "Local Computer was not found",
-    );
-  }
-  if (error instanceof LocalComputerCapabilityError) {
-    return new LocalComputerHttpError(
-      409,
-      "LOOK_AROUND_UNSUPPORTED",
-      error.message,
-    );
-  }
-  if (error instanceof LocalComputerPlacementError) {
-    return new LocalComputerHttpError(
-      409,
-      "LOCAL_COMPUTER_PLACEMENT_ERROR",
-      error.message,
-    );
-  }
-  if (error instanceof LocalLookAroundSweepError) {
-    if (error.code === "LOOK_AROUND_POLICY_MODE_INVALID") {
-      return new LocalComputerHttpError(400, error.code, error.message);
-    }
-    if (error.code === "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
-      return new LocalComputerHttpError(409, error.code, error.message);
-    }
-    if (error.code === "LOOK_AROUND_TIMEOUT") {
-      return new LocalComputerHttpError(504, error.code, error.message);
-    }
-    return new LocalComputerHttpError(502, error.code, error.message);
-  }
-  if (error instanceof RuntimeExecutionError) {
-    return new LocalComputerHttpError(
-      502,
-      "LOOK_AROUND_EXECUTION_FAILED",
-      error.message,
-    );
-  }
-  return error instanceof Error
-    ? error
-    : new Error("Look Around sweep execution failed");
-};
+export function registerLocalComputerLookAroundProbeRoutes(
+  app: Hono,
+  handlers: Pick<LocalComputerRouteHandlers, "probeLocalComputerLookAround">,
+): void {
+  const path =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/look-around:probe";
+  app.post(path, handlers.probeLocalComputerLookAround);
+  app.all(path, (context) => methodNotAllowed(context, "POST"));
+}
 
 export function registerLocalComputerLookAroundRoutes(
   app: Hono,

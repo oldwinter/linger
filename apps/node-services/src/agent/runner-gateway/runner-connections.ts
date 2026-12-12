@@ -45,6 +45,7 @@ import {
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
+  FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -84,6 +85,8 @@ import {
 import { isAntigravityVaultOutcome } from "./runner-antigravity-vault.js";
 import { isGoogleDirectOutcome } from "./runner-google-direct.js";
 import { isRoutinePrecheckOutcome } from "./runner-routine-precheck.js";
+import { isLookAroundProbeOutcome } from "./runner-look-around-probe.js";
+import { buildWelcomeServiceFeatures } from "./runner-service-features.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -144,6 +147,7 @@ export class RunnerConnections {
       | "antigravityVault"
       | "googleDirect"
       | "routinePrecheck"
+      | "lookAroundProbe"
       | "operations"
       | "preparation"
       | "queue"
@@ -567,123 +571,67 @@ export class RunnerConnections {
             ),
           }
         : {}),
-      ...(isComputerVersionAtLeast(
-        connection.hello.daemon_version,
-        FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
-      )
-        ? {
-            service_features: [
-              "local_models",
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
-              )
-                ? (["byok_endpoint"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_MODELS_DIAGNOSTICS_COMPUTER_VERSION,
-              )
-                ? (["local_models_diagnostics"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_MODEL_INVOKE_OUTCOMES_COMPUTER_VERSION,
-              )
-                ? (["model_invoke_outcomes"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_MODELS_ENGINE_COMPUTER_VERSION,
-              )
-                ? (["local_models_engine"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_MODELS_CONCURRENCY_PROBE_COMPUTER_VERSION,
-              )
-                ? (["local_models_concurrency_probe"] as const)
-                : []),
-              ...(this.context.options.localSpeech &&
-              isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_VOICE_ASR_COMPUTER_VERSION,
-              )
-                ? (["local_voice_asr"] as const)
-                : []),
-              ...(this.context.options.localSpeech &&
-              isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
-              )
-                ? (["local_voice_tts"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
-              )
-                ? (["local_ai_control"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
-              )
-                ? (["antigravity_vault"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
-              )
-                ? (["google_direct"] as const)
-                : []),
-              ...(isComputerVersionAtLeast(
-                connection.hello.daemon_version,
-                FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
-              )
-                ? (["routine_precheck"] as const)
-                : []),
-              // A Computer ignores a feature it does not know, so these
-              // need no release gate.
-              "local_model_unavailable",
-              "model_gateway_unavailable",
-              "byok_authentication_failed",
-              "local_models_external_holders",
-              "local_models_storage",
-              "runtime_failure_detail",
-              "operation_background_wait",
-              "dynamic_reasoning_efforts",
-              "herdr_core_v1",
-              "herdr_core_stream",
-              "runtime_available_version",
-              "antigravity_history",
-              "antigravity_usage_provider",
-              "herdr_core_status_kind",
-              "pi_usage_provider",
-              "model_invoke_usage_details",
-              "session_compact_usage",
-              "local_models_admission_v2",
-              "local_model_loading_status",
-              "prestart_runtime_stages",
-              "browser_pairing",
-              "direct_pi_model_source",
-              "local_models_catalog_v2",
-              "local_models_best_for_tier",
-              "local_models_download_source",
-              "quota_limit_metadata",
-              "local_models_forward_compat",
-              "local_speech_forward_compat",
-              "windows_git_bash",
-              "local_models_kit_update",
-              "local_models_kit_current_engines",
-              "local_models_engine_upgrade",
-              "byok_concurrency",
-              "local_gateway_v1",
-              "model_invoke_delta",
-              "antigravity_model_source",
-              "runner_draining",
-            ],
-          }
-        : {}),
+      ...(() => {
+        const localSpeech = Boolean(this.context.options.localSpeech);
+        const features = buildWelcomeServiceFeatures(
+          connection.hello.daemon_version,
+          FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
+          isComputerVersionAtLeast,
+          [
+            {
+              feature: "byok_endpoint",
+              minVersion: FIRST_BYOK_ENDPOINT_COMPUTER_VERSION,
+            },
+            {
+              feature: "local_models_diagnostics",
+              minVersion: FIRST_LOCAL_MODELS_DIAGNOSTICS_COMPUTER_VERSION,
+            },
+            {
+              feature: "model_invoke_outcomes",
+              minVersion: FIRST_MODEL_INVOKE_OUTCOMES_COMPUTER_VERSION,
+            },
+            {
+              feature: "local_models_engine",
+              minVersion: FIRST_LOCAL_MODELS_ENGINE_COMPUTER_VERSION,
+            },
+            {
+              feature: "local_models_concurrency_probe",
+              minVersion: FIRST_LOCAL_MODELS_CONCURRENCY_PROBE_COMPUTER_VERSION,
+            },
+            {
+              feature: "local_voice_asr",
+              minVersion: FIRST_LOCAL_VOICE_ASR_COMPUTER_VERSION,
+              enabled: localSpeech,
+            },
+            {
+              feature: "local_voice_tts",
+              minVersion: FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
+              enabled: localSpeech,
+            },
+            {
+              feature: "local_ai_control",
+              minVersion: FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
+            },
+            {
+              feature: "antigravity_vault",
+              minVersion: FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
+            },
+            {
+              feature: "google_direct",
+              minVersion: FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
+            },
+            {
+              feature: "routine_precheck",
+              minVersion: FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
+            },
+            {
+              feature: "look_around_probe",
+              minVersion: FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
+            },
+          ],
+        );
+        return features ? { service_features: features } : {};
+      })(),
     };
   }
 
@@ -1076,6 +1024,10 @@ export class RunnerConnections {
     }
     if (isRoutinePrecheckOutcome(envelope)) {
       this.owners.routinePrecheck().receiveOutcome(connection, envelope);
+      return;
+    }
+    if (isLookAroundProbeOutcome(envelope)) {
+      this.owners.lookAroundProbe().receiveOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "prepared" && envelope.target === "provider") {
@@ -1476,6 +1428,7 @@ export class RunnerConnections {
     this.owners.antigravityVault().disconnected(connection);
     this.owners.googleDirect().disconnected(connection);
     this.owners.routinePrecheck().disconnected(connection);
+    this.owners.lookAroundProbe().disconnected(connection);
     this.owners.computerTools().disconnected(connection);
     this.owners.herdrCore().disconnected(connection);
     this.owners.debug().rejectWaitersForConnection(connection);

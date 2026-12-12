@@ -23,6 +23,7 @@ import {
   FIRST_ANTIGRAVITY_VAULT_COMPUTER_VERSION,
   FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
+  FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
@@ -39,6 +40,8 @@ import {
   type LocalGoogleDirectResult,
   type LocalRoutinePrecheckCommand,
   type LocalRoutinePrecheckResult,
+  type LocalLookAroundProbeCommand,
+  type LocalLookAroundProbeResult,
   type LocalModelSourceCommand,
   type LocalAiControlCommand,
   type LocalLookAroundSweepCommand,
@@ -152,6 +155,7 @@ import { RunnerLookAround } from "./runner-look-around.js";
 import { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import { RunnerGoogleDirect } from "./runner-google-direct.js";
 import { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
+import { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
 export type {
   AgentRunnerIdentity,
   AgentRunnerPlacement,
@@ -230,6 +234,7 @@ export class RunnerGateway
   readonly #antigravityVault: RunnerAntigravityVault;
   readonly #googleDirect: RunnerGoogleDirect;
   readonly #routinePrecheck: RunnerRoutinePrecheck;
+  readonly #lookAroundProbe: RunnerLookAroundProbe;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
     this.#context = context;
@@ -253,6 +258,7 @@ export class RunnerGateway
       antigravityVault: () => this.#antigravityVault,
       googleDirect: () => this.#googleDirect,
       routinePrecheck: () => this.#routinePrecheck,
+      lookAroundProbe: () => this.#lookAroundProbe,
       contextViewContent: () => this.contextViewContent,
     };
     this.#connections = new RunnerConnections(context, owners);
@@ -394,6 +400,22 @@ export class RunnerGateway
         isComputerVersionAtLeast(
           daemonVersion,
           FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
+        ),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+      createCapabilityError: (message) =>
+        new LocalComputerCapabilityError(message),
+    });
+    this.#lookAroundProbe = new RunnerLookAroundProbe({
+      createId: context.createId,
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      sendToCurrentRunner: (envelope) =>
+        this.#connections.sendToCurrentRunner(envelope),
+      supportsLookAroundProbe: (daemonVersion) =>
+        isComputerVersionAtLeast(
+          daemonVersion,
+          FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
         ),
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
@@ -676,6 +698,12 @@ export class RunnerGateway
     command: LocalRoutinePrecheckCommand,
   ): Promise<LocalRoutinePrecheckResult> {
     return this.#routinePrecheck.execute(command);
+  }
+
+  async probeLookAround(
+    command: LocalLookAroundProbeCommand,
+  ): Promise<LocalLookAroundProbeResult> {
+    return this.#lookAroundProbe.probe(command);
   }
 
   async runLookAroundSweep(

@@ -117,7 +117,7 @@ type QuotaWaitSignal struct {
 // LookAroundSignal captures the current Look Around sweep state for an Agent.
 type LookAroundSignal struct {
 	AgentActorID        string
-	LastStatus          string // idle, queued, running, succeeded, failed, auto_disabled
+	LastStatus          string // idle, queued, running, succeeded, skipped_unchanged, skipped_asleep, failed, auto_disabled
 	LastRunAt           *time.Time
 	ConsecutiveFailures int
 	UpdatedAt           time.Time

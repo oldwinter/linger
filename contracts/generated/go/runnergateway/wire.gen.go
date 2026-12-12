@@ -77,6 +77,7 @@ const (
 	KindGoogleDirect       = "google_direct"
 	KindRuntimeSetup       = "runtime_setup"
 	KindRoutinePrecheck    = "routine_precheck"
+	KindLookAroundProbe    = "look_around_probe"
 	TargetOperation        = "operation"
 	TargetProvider         = "provider"
 	KindSessionCompact     = "session_compact"
@@ -130,6 +131,7 @@ var AgentToDaemonMessages = []Message{
 	{Name: "CapabilityGoogleDirect", Type: "execute", Match: map[string]string{"kind": "google_direct"}},
 	{Name: "CapabilityRuntimeSetup", Type: "execute", Match: map[string]string{"kind": "runtime_setup"}},
 	{Name: "CapabilityRoutinePrecheck", Type: "execute", Match: map[string]string{"kind": "routine_precheck"}},
+	{Name: "CapabilityLookAroundProbe", Type: "execute", Match: map[string]string{"kind": "look_around_probe"}},
 	{Name: "OperationPrepare", Type: "prepare", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepare", Type: "prepare", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompact", Type: "execute", Match: map[string]string{"kind": "session_compact"}},
@@ -198,6 +200,8 @@ var DaemonToAgentMessages = []Message{
 	{Name: "CapabilityRuntimeSetupFailed", Type: "executed", Match: map[string]string{"kind": "runtime_setup", "outcome": "failed"}},
 	{Name: "CapabilityRoutinePrecheckSucceeded", Type: "executed", Match: map[string]string{"kind": "routine_precheck", "outcome": "succeeded"}},
 	{Name: "CapabilityRoutinePrecheckFailed", Type: "executed", Match: map[string]string{"kind": "routine_precheck", "outcome": "failed"}},
+	{Name: "CapabilityLookAroundProbeSucceeded", Type: "executed", Match: map[string]string{"kind": "look_around_probe", "outcome": "succeeded"}},
+	{Name: "CapabilityLookAroundProbeFailed", Type: "executed", Match: map[string]string{"kind": "look_around_probe", "outcome": "failed"}},
 	{Name: "OperationPrepared", Type: "prepared", Match: map[string]string{"target": "operation"}},
 	{Name: "ProviderPrepared", Type: "prepared", Match: map[string]string{"target": "provider"}},
 	{Name: "SessionCompacted", Type: "executed", Match: map[string]string{"kind": "session_compact"}},
@@ -2201,6 +2205,103 @@ func (CapabilityRoutinePrecheckFailed) FixedFields() map[string]string {
 
 // RequiredFields lists the keys a CapabilityRoutinePrecheckFailed must carry.
 func (CapabilityRoutinePrecheckFailed) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "error"}
+}
+
+// LookAroundProbeResult mirrors the LookAroundProbeResult schema shape.
+type LookAroundProbeResult struct {
+	Awake                bool   `json:"awake"`
+	WakeReason           string `json:"wake_reason,omitempty"`
+	WorkspaceFingerprint string `json:"workspace_fingerprint"`
+	RepoCount            uint64 `json:"repo_count"`
+	GhDigestIncluded     *bool  `json:"gh_digest_included,omitempty"`
+	Detail               string `json:"detail,omitempty"`
+	DurationMs           uint64 `json:"duration_ms"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a LookAroundProbeResult.
+func (LookAroundProbeResult) FixedFields() map[string]string { return nil }
+
+// RequiredFields lists the keys a LookAroundProbeResult must carry.
+func (LookAroundProbeResult) RequiredFields() []string {
+	return []string{"awake", "workspace_fingerprint", "repo_count", "duration_ms"}
+}
+
+// CapabilityLookAroundProbe mirrors the CapabilityLookAroundProbe schema shape.
+type CapabilityLookAroundProbe struct {
+	ProtocolVersion  string   `json:"protocol_version"`
+	CommandID        string   `json:"command_id"`
+	RunnerID         string   `json:"runner_id"`
+	TenantID         string   `json:"tenant_id"`
+	OwnerActorID     string   `json:"owner_actor_id"`
+	ConnectionEpoch  uint64   `json:"connection_epoch"`
+	ExpiresAt        string   `json:"expires_at"`
+	Type             string   `json:"type"`
+	Kind             string   `json:"kind"`
+	WorkspaceGrantID string   `json:"workspace_grant_id"`
+	ScopeRepos       []string `json:"scope_repos,omitempty"`
+	CheckWake        *bool    `json:"check_wake,omitempty"`
+	IncludeGh        *bool    `json:"include_gh,omitempty"`
+	TimeoutMs        *uint64  `json:"timeout_ms,omitempty"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLookAroundProbe.
+func (CapabilityLookAroundProbe) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "execute", "kind": "look_around_probe"}
+}
+
+// RequiredFields lists the keys a CapabilityLookAroundProbe must carry.
+func (CapabilityLookAroundProbe) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "workspace_grant_id"}
+}
+
+// CapabilityLookAroundProbeSucceeded mirrors the CapabilityLookAroundProbeSucceeded schema shape.
+type CapabilityLookAroundProbeSucceeded struct {
+	ProtocolVersion string                `json:"protocol_version"`
+	CommandID       string                `json:"command_id"`
+	RunnerID        string                `json:"runner_id"`
+	TenantID        string                `json:"tenant_id"`
+	OwnerActorID    string                `json:"owner_actor_id"`
+	ConnectionEpoch uint64                `json:"connection_epoch"`
+	ExpiresAt       string                `json:"expires_at"`
+	Type            string                `json:"type"`
+	Kind            string                `json:"kind"`
+	Outcome         string                `json:"outcome"`
+	Result          LookAroundProbeResult `json:"result"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLookAroundProbeSucceeded.
+func (CapabilityLookAroundProbeSucceeded) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "look_around_probe", "outcome": "succeeded"}
+}
+
+// RequiredFields lists the keys a CapabilityLookAroundProbeSucceeded must carry.
+func (CapabilityLookAroundProbeSucceeded) RequiredFields() []string {
+	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "result"}
+}
+
+// CapabilityLookAroundProbeFailed mirrors the CapabilityLookAroundProbeFailed schema shape.
+type CapabilityLookAroundProbeFailed struct {
+	ProtocolVersion string           `json:"protocol_version"`
+	CommandID       string           `json:"command_id"`
+	RunnerID        string           `json:"runner_id"`
+	TenantID        string           `json:"tenant_id"`
+	OwnerActorID    string           `json:"owner_actor_id"`
+	ConnectionEpoch uint64           `json:"connection_epoch"`
+	ExpiresAt       string           `json:"expires_at"`
+	Type            string           `json:"type"`
+	Kind            string           `json:"kind"`
+	Outcome         string           `json:"outcome"`
+	Error           AgentRunnerError `json:"error"`
+}
+
+// FixedFields lists the keys whose value the schema fixes for a CapabilityLookAroundProbeFailed.
+func (CapabilityLookAroundProbeFailed) FixedFields() map[string]string {
+	return map[string]string{"protocol_version": "2", "type": "executed", "kind": "look_around_probe", "outcome": "failed"}
+}
+
+// RequiredFields lists the keys a CapabilityLookAroundProbeFailed must carry.
+func (CapabilityLookAroundProbeFailed) RequiredFields() []string {
 	return []string{"protocol_version", "command_id", "runner_id", "tenant_id", "owner_actor_id", "connection_epoch", "expires_at", "type", "kind", "outcome", "error"}
 }
 

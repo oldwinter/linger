@@ -27,6 +27,8 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+type gatewayStream = transport.Stream
+
 // SelfUpdater receives the Gateway signals that drive a Computer self-upgrade.
 type SelfUpdater interface {
 	WelcomeAccepted(ctx context.Context, target *protocol.TargetRelease)
@@ -370,7 +372,11 @@ type Daemon struct {
 	runnerDraining atomic.Bool
 	// routinePrecheck holds whether the current Agent Service declared
 	// serviceFeatureRoutinePrecheck in its welcome.
-	routinePrecheck     atomic.Bool
+	routinePrecheck atomic.Bool
+	// lookAroundProbe holds whether the current Agent Service declared
+	// serviceFeatureLookAroundProbe in its welcome.
+	lookAroundProbe     atomic.Bool
+	lookAroundWakeCheck wakeCheckFunc
 	workspaceGrantRoots map[string]lingercontext.WorkspaceGrant
 	// authorityRevision counts, under admissionMu, the commands that can change
 	// what an accepted Operation may start with: Registration snapshots, Agent

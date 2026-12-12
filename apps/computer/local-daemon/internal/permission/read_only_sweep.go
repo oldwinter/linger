@@ -2,11 +2,13 @@ package permission
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 // PolicyMode selects the hard local enforcement mode applied by Reviewer.
@@ -23,8 +25,33 @@ const (
 	EnvPolicyMode = "LINGER_POLICY_MODE"
 	// ReadOnlySweepBlockedPrefix prefixes denial messages returned under
 	// PolicyModeReadOnlySweep so runtimes and logs can recognize hard blocks.
-	ReadOnlySweepBlockedPrefix = "READ_ONLY_SWEEP_BLOCKED: "
+	ReadOnlySweepBlockedPrefix   = "READ_ONLY_SWEEP_BLOCKED: "
+	maxReadOnlySweepCommandBytes = 8192
 )
+
+// ValidateStrictLexicalText verifies that a shell command string is non-empty,
+// within maxBytes, and free of null bytes, newlines, line separators, Unicode
+// smart quotes, and control characters. Shared by both read_only_sweep and
+// Routine precheck lexical sandboxes.
+func ValidateStrictLexicalText(raw string, maxBytes int) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("empty shell command")
+	}
+	if maxBytes > 0 && len(raw) > maxBytes {
+		return fmt.Errorf("shell command exceeds %d bytes", maxBytes)
+	}
+	for _, r := range raw {
+		switch {
+		case r == '\n' || r == '\r' || r == '\x00' || r == '\u2028' || r == '\u2029':
+			return errors.New("multiline commands, heredocs, and null bytes are forbidden")
+		case r == '\u2018' || r == '\u2019' || r == '\u201c' || r == '\u201d':
+			return errors.New("smart quotes are forbidden")
+		case r != ' ' && r != '\t' && (r < 0x20 || r == 0x7f || unicode.IsControl(r)):
+			return errors.New("control characters are forbidden")
+		}
+	}
+	return nil
+}
 
 // ParsePolicyMode validates and canonicalizes a wire policy mode value.
 // An empty string defaults to PolicyModeDefault; unknown values are rejected.
@@ -184,7 +211,7 @@ func EvaluateReadOnlySweep(request Request, workspace string) Verdict {
 	}
 	if readOnlySweepShellTools[tool] {
 		command := extractSweepCommand(request.Action)
-		ok, reason := EvaluateReadOnlySweepCommand(command)
+		ok, reason := evaluateReadOnlySweepCommandInWorkspace(command, workspace)
 		if ok {
 			return Verdict{Decision: Allow}
 		}
@@ -307,6 +334,10 @@ func extractSweepCommand(action Action) string {
 // reports whether it is permitted under PolicyModeReadOnlySweep. When denied,
 // reason explains the exact policy violation.
 func EvaluateReadOnlySweepCommand(command string) (bool, string) {
+	return evaluateReadOnlySweepCommandInWorkspace(command, "")
+}
+
+func evaluateReadOnlySweepCommandInWorkspace(command, workspace string) (bool, string) {
 	words, reason := parseSweepCommand(command)
 	if reason != "" {
 		return false, reason
@@ -315,7 +346,7 @@ func EvaluateReadOnlySweepCommand(command string) (bool, string) {
 	args := words[1:]
 	switch program {
 	case "git":
-		return validateReadOnlyGit(args)
+		return validateReadOnlyGitInWorkspace(args, workspace)
 	case "gh":
 		return validateReadOnlyGH(args)
 	case "teamhub":
@@ -327,13 +358,11 @@ func EvaluateReadOnlySweepCommand(command string) (bool, string) {
 
 // parseSweepCommand parses a single simple command while hard-blocking shell
 // metacharacters, command chaining, pipes, redirections, subshells, command
-// substitution, environment assignments, newlines, and path-qualified binaries.
+// substitution, unsafe double quotes, environment assignments, newlines,
+// control characters, smart quotes, and path-qualified binaries.
 func parseSweepCommand(command string) ([]string, string) {
-	if strings.TrimSpace(command) == "" {
-		return nil, "empty shell command"
-	}
-	if strings.ContainsAny(command, "\x00\n\r") {
-		return nil, "multiline commands, heredocs, and null bytes are forbidden"
+	if err := ValidateStrictLexicalText(command, maxReadOnlySweepCommandBytes); err != nil {
+		return nil, err.Error()
 	}
 
 	var words []string
@@ -358,7 +387,11 @@ func parseSweepCommand(command string) ([]string, string) {
 				if closing < 0 {
 					return nil, "unterminated single quote"
 				}
-				word.WriteString(command[i+1 : i+1+closing])
+				segment := command[i+1 : i+1+closing]
+				if strings.Contains(segment, "$(") || strings.ContainsRune(segment, '`') {
+					return nil, "command substitution is forbidden"
+				}
+				word.WriteString(segment)
 				i += closing + 2
 				hasContent = true
 			case c == '"':
@@ -367,7 +400,7 @@ func parseSweepCommand(command string) ([]string, string) {
 					return nil, "unterminated double quote"
 				}
 				segment := command[i+1 : i+1+closing]
-				if strings.ContainsAny(segment, "$`\\!") {
+				if strings.ContainsAny(segment, "$`\\!%") {
 					return nil, "expansion and escape characters inside double quotes are forbidden"
 				}
 				word.WriteString(segment)
@@ -377,12 +410,19 @@ func parseSweepCommand(command string) ([]string, string) {
 				return nil, "shell chaining and pipes are forbidden"
 			case c == '>' || c == '<':
 				return nil, "shell redirections are forbidden"
-			case c == '$' || c == '`':
+			case c == '$' || c == '`' || c == '%':
 				return nil, "command substitution and variable expansion are forbidden"
 			case c == '(' || c == ')' || c == '{' || c == '}':
 				return nil, "subshells and command groups are forbidden"
 			case c == '\\' || c == '!' || c == '#' || c == '*' || c == '?' || c == '[' || c == ']':
 				return nil, "shell metacharacters and expansions are forbidden"
+			case c == '@':
+				if !hasContent {
+					return nil, "leading @ splatting is forbidden"
+				}
+				word.WriteByte(c)
+				i++
+				hasContent = true
 			case c == '~':
 				if !hasContent || strings.HasSuffix(word.String(), "=") {
 					return nil, "tilde home expansion is forbidden"
@@ -433,8 +473,12 @@ func ValidateReadOnlyTeamHub(args []string) (bool, string) {
 
 // validateReadOnlyGit permits only safe read-only git subcommands and rejects
 // configuration injection, arbitrary command execution, output redirection flags,
-// and all repository mutations.
+// protected workspace path reads, and all repository mutations.
 func validateReadOnlyGit(args []string) (bool, string) {
+	return validateReadOnlyGitInWorkspace(args, "")
+}
+
+func validateReadOnlyGitInWorkspace(args []string, workspace string) (bool, string) {
 	if len(args) == 0 {
 		return false, "git requires an allowlisted read-only subcommand"
 	}
@@ -447,6 +491,9 @@ func validateReadOnlyGit(args []string) (bool, string) {
 		case flag == "-C":
 			if idx+1 >= len(args) || strings.TrimSpace(args[idx+1]) == "" || strings.HasPrefix(args[idx+1], "-") {
 				return false, "git -C requires a repository directory path"
+			}
+			if isSweepProtectedPath(args[idx+1], workspace) {
+				return false, fmt.Sprintf("git -C protected path %q is forbidden in read_only_sweep mode", args[idx+1])
 			}
 			idx += 2
 		default:
@@ -461,6 +508,9 @@ func validateReadOnlyGit(args []string) (bool, string) {
 
 	for _, arg := range subArgs {
 		if reason := checkBannedGitArg(arg); reason != "" {
+			return false, reason
+		}
+		if reason := checkGitProtectedOperand(arg, workspace); reason != "" {
 			return false, reason
 		}
 	}
@@ -488,6 +538,7 @@ func validateReadOnlyGit(args []string) (bool, string) {
 
 func checkBannedGitArg(arg string) string {
 	bannedPrefixes := []string{
+		"--config",
 		"--config-env",
 		"--exec-path",
 		"--exec",
@@ -500,17 +551,33 @@ func checkBannedGitArg(arg string) string {
 		"--upload-pack",
 		"--receive-pack",
 		"--output",
+		"--orderfile",
+		"--exclude-from",
 	}
 	for _, prefix := range bannedPrefixes {
 		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
 			return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 		}
 	}
-	if arg == "-c" || strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--") && len(arg) > 2 && arg != "-color" {
+	if arg == "-c" || (strings.HasPrefix(arg, "-c") && !strings.HasPrefix(arg, "--") && len(arg) > 2 && arg != "-color") {
 		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
 	}
-	if arg == "-o" || strings.HasPrefix(arg, "-o=") {
+	if arg == "-o" || arg == "-O" || ((strings.HasPrefix(arg, "-o") || strings.HasPrefix(arg, "-O")) && !strings.HasPrefix(arg, "--")) {
 		return fmt.Sprintf("git flag %q is forbidden in read_only_sweep mode", arg)
+	}
+	return ""
+}
+
+func checkGitProtectedOperand(arg, workspace string) string {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return ""
+	}
+	if isSweepProtectedPath(arg, workspace) {
+		return fmt.Sprintf("git access to protected path %q is forbidden in read_only_sweep mode", arg)
+	}
+	// Guard rev:path object specs (for example HEAD:.env or main:.ssh/id_rsa).
+	if _, pathPart, ok := strings.Cut(arg, ":"); ok && pathPart != "" && isSweepProtectedPath(pathPart, workspace) {
+		return fmt.Sprintf("git access to protected path %q is forbidden in read_only_sweep mode", pathPart)
 	}
 	return ""
 }
@@ -688,11 +755,12 @@ func validateReadOnlyGH(args []string) (bool, string) {
 			}
 			continue
 		}
-		if name == "-f" || name == "-F" || name == "--field" || name == "--raw-field" || name == "--input" {
+		if name == "-f" || name == "-F" || name == "--field" || name == "--raw-field" || name == "--input" ||
+			name == "--output" || name == "--dir" || name == "--clobber" || name == "--download" || name == "-D" {
 			return false, fmt.Sprintf("gh mutating flag %q is forbidden in read_only_sweep mode", arg)
 		}
 		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
-			if strings.ContainsAny(arg[1:], "fFXw") {
+			if strings.ContainsAny(arg[1:], "fFXwD") {
 				return false, fmt.Sprintf("gh flag %q is forbidden in read_only_sweep mode", arg)
 			}
 		}
@@ -823,11 +891,11 @@ func validateReadOnlyTeamHub(args []string) (bool, string) {
 		return false, fmt.Sprintf("teamhub subcommand %q is not in the read_only_sweep allowlist", strings.Join(args[:min(len(args), 3)], " "))
 	}
 	rest := args[len(matched):]
-	if slices.Equal(matched, []string{"docs", "get"}) {
-		for _, arg := range rest {
-			if arg == "-o" || arg == "--output" || strings.HasPrefix(arg, "--output=") {
-				return false, "teamhub docs get file output flags are forbidden in read_only_sweep mode"
-			}
+	for _, arg := range rest {
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "-o", "--output", "--file", "--message-file", "--prompt-file", "--requirement-file":
+			return false, fmt.Sprintf("teamhub file I/O flag %q is forbidden in read_only_sweep mode", arg)
 		}
 	}
 	return true, ""

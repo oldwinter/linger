@@ -248,6 +248,7 @@ type AgentLookAroundConfig struct {
 	UpdatedByActorID         pgtype.Text        `json:"updated_by_actor_id"`
 	CreatedAt                pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	LastFingerprint          string             `json:"last_fingerprint"`
 }
 
 type AgentMcpServer struct {

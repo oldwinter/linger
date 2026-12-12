@@ -17057,7 +17057,9 @@ export interface components {
       | "running"
       | "succeeded"
       | "failed"
-      | "auto_disabled";
+      | "auto_disabled"
+      | "skipped_unchanged"
+      | "skipped_asleep";
     /** @description Proactive read-only Look Around sweep configuration and runtime health for one Agent. */
     AgentLookAroundConfig: {
       agent_actor_id: components["schemas"]["Id"];

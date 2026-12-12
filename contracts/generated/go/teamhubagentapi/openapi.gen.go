@@ -2107,12 +2107,14 @@ func (e LookAroundCadencePreset) Valid() bool {
 
 // Defines values for LookAroundLastStatus.
 const (
-	LookAroundLastStatusAutoDisabled LookAroundLastStatus = "auto_disabled"
-	LookAroundLastStatusFailed       LookAroundLastStatus = "failed"
-	LookAroundLastStatusIdle         LookAroundLastStatus = "idle"
-	LookAroundLastStatusQueued       LookAroundLastStatus = "queued"
-	LookAroundLastStatusRunning      LookAroundLastStatus = "running"
-	LookAroundLastStatusSucceeded    LookAroundLastStatus = "succeeded"
+	LookAroundLastStatusAutoDisabled     LookAroundLastStatus = "auto_disabled"
+	LookAroundLastStatusFailed           LookAroundLastStatus = "failed"
+	LookAroundLastStatusIdle             LookAroundLastStatus = "idle"
+	LookAroundLastStatusQueued           LookAroundLastStatus = "queued"
+	LookAroundLastStatusRunning          LookAroundLastStatus = "running"
+	LookAroundLastStatusSkippedAsleep    LookAroundLastStatus = "skipped_asleep"
+	LookAroundLastStatusSkippedUnchanged LookAroundLastStatus = "skipped_unchanged"
+	LookAroundLastStatusSucceeded        LookAroundLastStatus = "succeeded"
 )
 
 // Valid indicates whether the value is a known member of the LookAroundLastStatus enum.
@@ -2127,6 +2129,10 @@ func (e LookAroundLastStatus) Valid() bool {
 	case LookAroundLastStatusQueued:
 		return true
 	case LookAroundLastStatusRunning:
+		return true
+	case LookAroundLastStatusSkippedAsleep:
+		return true
+	case LookAroundLastStatusSkippedUnchanged:
 		return true
 	case LookAroundLastStatusSucceeded:
 		return true

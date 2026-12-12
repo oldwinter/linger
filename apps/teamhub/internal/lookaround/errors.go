@@ -16,4 +16,7 @@ var (
 	// ErrComputerOffline indicates the Agent's bound Local Computer is offline
 	// or unavailable for a Look Around sweep.
 	ErrComputerOffline = errors.New("bound local computer is offline")
+	// ErrQuotaLimited indicates the sweep hit a transient provider quota or rate
+	// limit and should cool down without incrementing consecutive_failures.
+	ErrQuotaLimited = errors.New("look around sweep quota or rate limited")
 )

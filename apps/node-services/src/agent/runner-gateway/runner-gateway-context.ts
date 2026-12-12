@@ -67,6 +67,7 @@ import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import type { RunnerAntigravityVault } from "./runner-antigravity-vault.js";
 import type { RunnerGoogleDirect } from "./runner-google-direct.js";
 import type { RunnerRoutinePrecheck } from "./runner-routine-precheck.js";
+import type { RunnerLookAroundProbe } from "./runner-look-around-probe.js";
 
 export type AgentCliCredentialOutcome =
   | AgentCliCredentialStored
@@ -466,6 +467,7 @@ export interface RunnerGatewayControllers {
   readonly antigravityVault: () => RunnerAntigravityVault;
   readonly googleDirect: () => RunnerGoogleDirect;
   readonly routinePrecheck: () => RunnerRoutinePrecheck;
+  readonly lookAroundProbe: () => RunnerLookAroundProbe;
   readonly contextViewContent: () => ContextViewContent | undefined;
 }
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;

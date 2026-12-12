@@ -713,6 +713,8 @@
     "statusLabel": "最近巡检",
     "statusQueued": "已排队",
     "statusRunning": "运行中",
+    "statusSkippedAsleep": "休眠已跳过",
+    "statusSkippedUnchanged": "无变更已跳过",
     "statusSucceeded": "成功",
     "suggestionStatusDismissed": "已忽略",
     "suggestionStatusOpen": "待处理",

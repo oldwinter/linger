@@ -64,10 +64,16 @@ import {
   type LocalRoutinePrecheckCommand,
   type LocalRoutinePrecheckResult,
 } from "./runner-routine-precheck.js";
+import {
+  LocalLookAroundProbeError,
+  type LocalLookAroundProbeCommand,
+  type LocalLookAroundProbeResult,
+} from "./runner-look-around-probe.js";
 
 export {
   LocalAntigravityVaultError,
   LocalGoogleDirectError,
+  LocalLookAroundProbeError,
   LocalLookAroundSweepError,
   LocalRoutinePrecheckError,
   type LocalAntigravityVaultAction,
@@ -76,6 +82,8 @@ export {
   type LocalGoogleDirectAction,
   type LocalGoogleDirectCommand,
   type LocalGoogleDirectResult,
+  type LocalLookAroundProbeCommand,
+  type LocalLookAroundProbeResult,
   type LocalLookAroundSweepCommand,
   type LocalLookAroundSweepResult,
   type LocalRoutinePrecheckCommand,
@@ -248,6 +256,11 @@ export const FIRST_EXTENDED_LOCAL_SKILLS_SCAN_COMPUTER_VERSION = "0.79.0";
 // runs read-only `execute:routine_precheck` commands inside authorized
 // WorkspaceGrants on the Local Computer Daemon.
 export const FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION = "0.80.0";
+
+// The first release that understands the `look_around_probe` welcome feature
+// and runs Stage-0 read-only `execute:look_around_probe` fingerprint and wake
+// probes inside authorized WorkspaceGrants on the Local Computer Daemon.
+export const FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION = "0.81.0";
 
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
@@ -443,6 +456,10 @@ export interface LocalComputerManagement {
   executeRoutinePrecheck?(
     command: LocalRoutinePrecheckCommand,
   ): Promise<LocalRoutinePrecheckResult>;
+
+  probeLookAround?(
+    command: LocalLookAroundProbeCommand,
+  ): Promise<LocalLookAroundProbeResult>;
 
   runLookAroundSweep?(
     command: LocalLookAroundSweepCommand,

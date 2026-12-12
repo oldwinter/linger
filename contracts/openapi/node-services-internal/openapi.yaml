@@ -952,6 +952,49 @@ paths:
                 $ref: ../components/common.yaml#/components/schemas/ErrorResponse
       security:
         - agentManagementBearer: []
+  /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/look-around:probe:
+    parameters:
+      - $ref: "#/components/parameters/TenantId"
+      - $ref: "#/components/parameters/OwnerActorId"
+      - $ref: "#/components/parameters/ComputerId"
+    post:
+      summary: Compute a deterministic Stage-0 Look Around workspace fingerprint and host wake status on an owned Local Computer
+      operationId: probeLocalComputerLookAround
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LocalComputerLookAroundProbeRequest"
+      responses:
+        "200":
+          description: Deterministic Stage-0 Look Around probe result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalComputerLookAroundProbeResult"
+        "400":
+          $ref: ../components/common.yaml#/components/responses/BadRequest
+        "401":
+          $ref: ../components/common.yaml#/components/responses/Unauthenticated
+        "403":
+          $ref: ../components/common.yaml#/components/responses/Forbidden
+        "404":
+          $ref: ../components/common.yaml#/components/responses/NotFound
+        "409":
+          $ref: ../components/common.yaml#/components/responses/Conflict
+        "502":
+          $ref: ../components/common.yaml#/components/responses/BadGateway
+        "503":
+          $ref: ../components/common.yaml#/components/responses/ServiceUnavailable
+        "504":
+          description: Look Around probe timed out on the Local Computer.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/common.yaml#/components/schemas/ErrorResponse
+      security:
+        - agentManagementBearer: []
   /v1/tenants/{tenantId}/owners/{ownerActorId}/local-computers/{computerId}/runtime-setup:
     parameters:
       - $ref: "#/components/parameters/TenantId"
@@ -4144,6 +4187,57 @@ components:
           type: boolean
         timed_out:
           type: boolean
+        duration_ms:
+          type: integer
+          minimum: 0
+    LocalComputerLookAroundProbeRequest:
+      type: object
+      additionalProperties: false
+      required: [workspace_grant_id]
+      properties:
+        workspace_grant_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        scope_repos:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 200
+        check_wake:
+          type: boolean
+        include_gh:
+          type: boolean
+        timeout_ms:
+          type: integer
+          minimum: 500
+          maximum: 15000
+        expires_at:
+          type: string
+          format: date-time
+    LocalComputerLookAroundProbeResult:
+      type: object
+      additionalProperties: false
+      required: [awake, workspace_fingerprint, repo_count, duration_ms]
+      properties:
+        awake:
+          type: boolean
+        wake_reason:
+          type: string
+          maxLength: 128
+        workspace_fingerprint:
+          type: string
+          maxLength: 128
+        repo_count:
+          type: integer
+          minimum: 0
+        gh_digest_included:
+          type: boolean
+        detail:
+          type: string
+          maxLength: 512
         duration_ms:
           type: integer
           minimum: 0

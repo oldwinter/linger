@@ -40,6 +40,8 @@ type fakeLookAroundStore struct {
 	configs           map[string]store.AgentLookAroundConfig
 	activeSuggestions map[string]int32
 	dismissedKeys     map[string][]string
+	suggestions       []store.AgentSuggestion
+	watermarks        map[string]store.GetAgentLookAroundTeamHubWatermarkRow
 	riverJobs         []fakeRiverJob
 	enqueuedJobs      []RunArgs
 
@@ -53,6 +55,7 @@ func newFakeLookAroundStore() *fakeLookAroundStore {
 		configs:           map[string]store.AgentLookAroundConfig{},
 		activeSuggestions: map[string]int32{},
 		dismissedKeys:     map[string][]string{},
+		watermarks:        map[string]store.GetAgentLookAroundTeamHubWatermarkRow{},
 	}
 }
 
@@ -120,9 +123,10 @@ func (f *fakeLookAroundStore) newService(runner SweepRunner, logger *slog.Logger
 		}
 		f.mu.Lock()
 		tx := &fakeLookAroundTx{
-			parent:          f,
-			stagedConfigs:   cloneConfigMap(f.configs),
-			stagedRiverJobs: append([]fakeRiverJob(nil), f.riverJobs...),
+			parent:            f,
+			stagedConfigs:     cloneConfigMap(f.configs),
+			stagedSuggestions: append([]store.AgentSuggestion(nil), f.suggestions...),
+			stagedRiverJobs:   append([]fakeRiverJob(nil), f.riverJobs...),
 		}
 		return tx, nil
 	}
@@ -148,11 +152,12 @@ func cloneConfigMap(src map[string]store.AgentLookAroundConfig) map[string]store
 }
 
 type fakeLookAroundTx struct {
-	parent          *fakeLookAroundStore
-	stagedConfigs   map[string]store.AgentLookAroundConfig
-	stagedRiverJobs []fakeRiverJob
-	stagedEnqueued  []RunArgs
-	done            bool
+	parent            *fakeLookAroundStore
+	stagedConfigs     map[string]store.AgentLookAroundConfig
+	stagedSuggestions []store.AgentSuggestion
+	stagedRiverJobs   []fakeRiverJob
+	stagedEnqueued    []RunArgs
+	done              bool
 }
 
 func (tx *fakeLookAroundTx) finish() {
@@ -172,6 +177,7 @@ func (tx *fakeLookAroundTx) Commit(ctx context.Context) error {
 		return err
 	}
 	tx.parent.configs = tx.stagedConfigs
+	tx.parent.suggestions = tx.stagedSuggestions
 	tx.parent.riverJobs = tx.stagedRiverJobs
 	tx.parent.enqueuedJobs = append(tx.parent.enqueuedJobs, tx.stagedEnqueued...)
 	return nil
@@ -296,6 +302,46 @@ func (tx *fakeLookAroundTx) Query(_ context.Context, sql string, args ...any) (p
 		for _, k := range keys {
 			rows = append(rows, []any{k})
 		}
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID == tenantID && s.AgentActorID == agentID && s.Status == "dismissed" {
+				rows = append(rows, []any{s.DedupeKey})
+			}
+		}
+		return &fakeRows{rows: rows}, nil
+	case "ListAgentSuggestionFeedbackWindow":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		openSince := args[2].(pgtype.Timestamptz).Time.UTC()
+		promotedSince := args[3].(pgtype.Timestamptz).Time.UTC()
+		dismissedSince := args[4].(pgtype.Timestamptz).Time.UTC()
+		rows := make([][]any, 0)
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID != tenantID || s.AgentActorID != agentID {
+				continue
+			}
+			updatedAt := s.UpdatedAt.Time.UTC()
+			include := (s.Status == "open" && !updatedAt.Before(openSince)) ||
+				(s.Status == "promoted" && !updatedAt.Before(promotedSince)) ||
+				(s.Status == "dismissed" && !updatedAt.Before(dismissedSince))
+			if !include {
+				continue
+			}
+			rows = append(rows, []any{s.Status, s.Title, s.Category, s.Priority, s.DedupeKey, s.SourceUrl, s.UpdatedAt})
+		}
+		return &fakeRows{rows: rows}, nil
+	case "ListAgentSuggestionsForCanonicalDedupe":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		dismissedSince := args[2].(pgtype.Timestamptz).Time.UTC()
+		rows := make([][]any, 0)
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID != tenantID || s.AgentActorID != agentID {
+				continue
+			}
+			if s.Status == "open" || s.Status == "snoozed" || (s.Status == "dismissed" && !s.UpdatedAt.Time.UTC().Before(dismissedSince)) {
+				rows = append(rows, []any{s.ID, s.Status, s.Title, s.DedupeKey, s.SourceUrl, s.UpdatedAt})
+			}
+		}
 		return &fakeRows{rows: rows}, nil
 	default:
 		return nil, fmt.Errorf("unexpected Query %q", sqlQueryName(sql))
@@ -327,7 +373,104 @@ func (tx *fakeLookAroundTx) QueryRow(_ context.Context, sql string, args ...any)
 	case "CountActiveAgentSuggestions":
 		tenantID := args[0].(string)
 		agentID := args[1].(string)
-		return fakeRow{values: []any{tx.parent.activeSuggestions[configKey(tenantID, agentID)]}}
+		count := tx.parent.activeSuggestions[configKey(tenantID, agentID)]
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID == tenantID && s.AgentActorID == agentID && s.Status == "open" {
+				count++
+			}
+		}
+		return fakeRow{values: []any{count}}
+	case "CountAgentSuggestionsCreatedSince":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		since := args[2].(pgtype.Timestamptz).Time.UTC()
+		var count int32
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID == tenantID && s.AgentActorID == agentID && !s.CreatedAt.Time.UTC().Before(since) {
+				count++
+			}
+		}
+		return fakeRow{values: []any{count}}
+	case "HasDismissedAgentSuggestionDedupeKey":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		dedupeKey := args[2].(string)
+		for _, k := range tx.parent.dismissedKeys[configKey(tenantID, agentID)] {
+			if k == dedupeKey {
+				return fakeRow{values: []any{true}}
+			}
+		}
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID == tenantID && s.AgentActorID == agentID && s.Status == "dismissed" && s.DedupeKey == dedupeKey {
+				return fakeRow{values: []any{true}}
+			}
+		}
+		return fakeRow{values: []any{false}}
+	case "FindActiveAgentSuggestionByDedupeKey":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		dedupeKey := args[2].(string)
+		for _, s := range tx.stagedSuggestions {
+			if s.TenantID == tenantID && s.AgentActorID == agentID && s.DedupeKey == dedupeKey && (s.Status == "open" || s.Status == "snoozed") {
+				return fakeRow{values: suggestionRowValues(s)}
+			}
+		}
+		return fakeRow{err: pgx.ErrNoRows}
+	case "RefreshAgentSuggestion":
+		title := args[0].(string)
+		summary := args[1].(string)
+		rationale := args[2].(string)
+		category := args[3].(string)
+		priority := args[4].(string)
+		sourceURL := args[5].(pgtype.Text)
+		id := args[6].(string)
+		tenantID := args[7].(string)
+		for i := range tx.stagedSuggestions {
+			if tx.stagedSuggestions[i].ID == id && tx.stagedSuggestions[i].TenantID == tenantID {
+				tx.stagedSuggestions[i].Title = title
+				tx.stagedSuggestions[i].Summary = summary
+				tx.stagedSuggestions[i].Rationale = rationale
+				tx.stagedSuggestions[i].Category = category
+				tx.stagedSuggestions[i].Priority = priority
+				tx.stagedSuggestions[i].SourceUrl = sourceURL
+				tx.stagedSuggestions[i].UpdatedAt = pgtype.Timestamptz{Time: time.Now().UTC(), Valid: true}
+				return fakeRow{values: suggestionRowValues(tx.stagedSuggestions[i])}
+			}
+		}
+		return fakeRow{err: pgx.ErrNoRows}
+	case "InsertAgentSuggestion":
+		now := time.Now().UTC()
+		s := store.AgentSuggestion{
+			ID:           args[0].(string),
+			TenantID:     args[1].(string),
+			AgentActorID: args[2].(string),
+			Title:        args[3].(string),
+			Summary:      args[4].(string),
+			Rationale:    args[5].(string),
+			Category:     args[6].(string),
+			Priority:     args[7].(string),
+			DedupeKey:    args[8].(string),
+			SourceUrl:    args[9].(pgtype.Text),
+			Status:       "open",
+			CreatedAt:    pgtype.Timestamptz{Time: now, Valid: true},
+			UpdatedAt:    pgtype.Timestamptz{Time: now, Valid: true},
+		}
+		tx.stagedSuggestions = append(tx.stagedSuggestions, s)
+		return fakeRow{values: suggestionRowValues(s)}
+	case "GetAgentLookAroundTeamHubWatermark":
+		tenantID := args[0].(string)
+		agentID := args[1].(string)
+		wm := tx.parent.watermarks[configKey(tenantID, agentID)]
+		return fakeRow{values: []any{
+			wm.LatestMessageAt,
+			wm.RoomMessageCount,
+			wm.OpenWorkItemsCount,
+			wm.LatestWorkItemAt,
+			wm.PendingDecisionsCount,
+			wm.LatestDecisionAt,
+			wm.OpenSuggestionsCount,
+			wm.LatestSuggestionAt,
+		}}
 	case "UpsertAgentLookAroundConfig":
 		if remaining := tx.parent.failUpsertRemaining.Load(); remaining > 0 {
 			tx.parent.failUpsertRemaining.Add(-1)
@@ -361,6 +504,7 @@ func (tx *fakeLookAroundTx) QueryRow(_ context.Context, sql string, args ...any)
 			LastStatus:               args[19].(string),
 			LastError:                args[20].(string),
 			UpdatedByActorID:         args[21].(pgtype.Text),
+			LastFingerprint:          args[22].(string),
 			CreatedAt:                pgtype.Timestamptz{Time: now, Valid: true},
 			UpdatedAt:                pgtype.Timestamptz{Time: now, Valid: true},
 		}
@@ -368,6 +512,26 @@ func (tx *fakeLookAroundTx) QueryRow(_ context.Context, sql string, args ...any)
 		return fakeRow{values: configRowValues(cfg)}
 	default:
 		return fakeRow{err: fmt.Errorf("unexpected QueryRow %q", sqlQueryName(sql))}
+	}
+}
+
+func suggestionRowValues(s store.AgentSuggestion) []any {
+	return []any{
+		s.ID,
+		s.TenantID,
+		s.AgentActorID,
+		s.Title,
+		s.Summary,
+		s.Rationale,
+		s.Category,
+		s.Priority,
+		s.DedupeKey,
+		s.SourceUrl,
+		s.Status,
+		s.SnoozedUntil,
+		s.PromotedWorkItemID,
+		s.CreatedAt,
+		s.UpdatedAt,
 	}
 }
 
@@ -397,6 +561,7 @@ func configRowValues(cfg store.AgentLookAroundConfig) []any {
 		cfg.UpdatedByActorID,
 		cfg.CreatedAt,
 		cfg.UpdatedAt,
+		cfg.LastFingerprint,
 	}
 }
 

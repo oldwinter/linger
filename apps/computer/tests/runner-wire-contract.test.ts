@@ -281,6 +281,16 @@ const agentFrames = [
   },
   {
     type: "execute",
+    kind: "look_around_probe",
+    ...localCapability,
+    workspace_grant_id: "grant-1",
+    scope_repos: ["oldwinter/linger"],
+    check_wake: true,
+    include_gh: false,
+    timeout_ms: 10_000,
+  },
+  {
+    type: "execute",
     kind: "runtime_setup",
     ...localCapability,
     runtime: "codex",

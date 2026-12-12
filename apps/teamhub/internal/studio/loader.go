@@ -1674,7 +1674,7 @@ WHERE tenant_id = $1
 		if err := cfgRows.Scan(&agentActorID, &lastRunAt, &lastStatus); err != nil {
 			return nil, err
 		}
-		if !lastRunAt.Valid || lastStatus == "failed" || lastStatus == "auto_disabled" {
+		if !lastRunAt.Valid || lastStatus == "failed" || lastStatus == "auto_disabled" || lastStatus == "skipped_unchanged" || lastStatus == "skipped_asleep" {
 			continue
 		}
 		ts := lastRunAt.Time.UTC()

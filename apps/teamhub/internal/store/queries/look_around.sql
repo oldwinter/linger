@@ -39,7 +39,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at
+       created_at, updated_at, last_fingerprint
 FROM agent_look_around_configs
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text;
@@ -50,7 +50,7 @@ SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekd
        max_active_suggestions, featured_suggestions_limit, consecutive_failures,
        auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
        next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-       created_at, updated_at
+       created_at, updated_at, last_fingerprint
 FROM agent_look_around_configs
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
@@ -62,7 +62,7 @@ INSERT INTO agent_look_around_configs (
     active_hours_start, active_hours_end, timezone, max_duration_sec,
     max_active_suggestions, featured_suggestions_limit, consecutive_failures,
     auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
-    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id
+    next_run_at, last_run_at, last_status, last_error, updated_by_actor_id, last_fingerprint
 )
 VALUES (
     sqlc.arg(agent_actor_id)::text,
@@ -86,7 +86,8 @@ VALUES (
     sqlc.narg(last_run_at)::timestamptz,
     sqlc.arg(last_status)::text,
     sqlc.arg(last_error)::text,
-    sqlc.narg(updated_by_actor_id)::text
+    sqlc.narg(updated_by_actor_id)::text,
+    sqlc.arg(last_fingerprint)::text
 )
 ON CONFLICT (agent_actor_id) DO UPDATE SET
     enabled = EXCLUDED.enabled,
@@ -109,13 +110,14 @@ ON CONFLICT (agent_actor_id) DO UPDATE SET
     last_status = EXCLUDED.last_status,
     last_error = EXCLUDED.last_error,
     updated_by_actor_id = EXCLUDED.updated_by_actor_id,
+    last_fingerprint = EXCLUDED.last_fingerprint,
     updated_at = clock_timestamp()
 RETURNING agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
           active_hours_start, active_hours_end, timezone, max_duration_sec,
           max_active_suggestions, featured_suggestions_limit, consecutive_failures,
           auto_disabled_at, auto_disabled_reason, scope_repos_json, scope_channels_json,
           next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
-          created_at, updated_at;
+          created_at, updated_at, last_fingerprint;
 
 -- name: ReclaimExpiredRunningAgentLookAroundConfigs :execrows
 UPDATE agent_look_around_configs
@@ -147,7 +149,7 @@ SELECT c.agent_actor_id, c.tenant_id, c.enabled, c.cadence_preset, c.interval_ho
        c.max_active_suggestions, c.featured_suggestions_limit, c.consecutive_failures,
        c.auto_disabled_at, c.auto_disabled_reason, c.scope_repos_json, c.scope_channels_json,
        c.next_run_at, c.last_run_at, c.last_status, c.last_error, c.updated_by_actor_id,
-       c.created_at, c.updated_at
+       c.created_at, c.updated_at, c.last_fingerprint
 FROM agent_look_around_configs c
 JOIN agent_registrations r
   ON r.actor_id = c.agent_actor_id
@@ -412,3 +414,123 @@ WHERE id = sqlc.arg(id)::text
 RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
           dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
           created_at, updated_at;
+
+-- name: GetAgentLookAroundTeamHubWatermark :one
+-- Lightweight zero-LLM TeamHub watermark for Stage-0 sweep fingerprint comparison.
+SELECT
+    coalesce((
+        SELECT max(m.created_at)
+        FROM messages m
+        JOIN room_members rm
+          ON rm.room_id = m.room_id
+         AND rm.tenant_id = m.tenant_id
+        WHERE rm.tenant_id = sqlc.arg(tenant_id)::text
+          AND rm.actor_id = sqlc.arg(agent_actor_id)::text
+          AND m.tenant_id = sqlc.arg(tenant_id)::text
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_message_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM messages m
+        JOIN room_members rm
+          ON rm.room_id = m.room_id
+         AND rm.tenant_id = m.tenant_id
+        WHERE rm.tenant_id = sqlc.arg(tenant_id)::text
+          AND rm.actor_id = sqlc.arg(agent_actor_id)::text
+          AND m.tenant_id = sqlc.arg(tenant_id)::text
+    ), 0)::bigint AS room_message_count,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM work_items wi
+        WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+    ), 0)::bigint AS open_work_items_count,
+    coalesce((
+        SELECT max(wi.updated_at)
+        FROM work_items wi
+        WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+          AND wi.archived_at IS NULL
+          AND wi.state <> 'resolved'
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_work_item_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM decisions d
+        WHERE d.tenant_id = sqlc.arg(tenant_id)::text
+          AND d.status = 'pending'
+    ), 0)::bigint AS pending_decisions_count,
+    coalesce((
+        SELECT max(d.created_at)
+        FROM decisions d
+        WHERE d.tenant_id = sqlc.arg(tenant_id)::text
+          AND d.status = 'pending'
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_decision_at,
+    coalesce((
+        SELECT count(*)::bigint
+        FROM agent_suggestions s
+        WHERE s.tenant_id = sqlc.arg(tenant_id)::text
+          AND s.agent_actor_id = sqlc.arg(agent_actor_id)::text
+          AND s.status = 'open'
+    ), 0)::bigint AS open_suggestions_count,
+    coalesce((
+        SELECT max(s.updated_at)
+        FROM agent_suggestions s
+        WHERE s.tenant_id = sqlc.arg(tenant_id)::text
+          AND s.agent_actor_id = sqlc.arg(agent_actor_id)::text
+    ), TIMESTAMPTZ 'epoch')::timestamptz AS latest_suggestion_at;
+
+-- name: ListAgentSuggestionFeedbackWindow :many
+-- Returns bounded 3-window Look Around feedback (3d open, 14d promoted, 30d dismissed)
+-- for Stage-1 sweep prompt conditioning.
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+      AND status = 'open'
+      AND updated_at >= sqlc.arg(open_since)::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 20
+)
+UNION ALL
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+      AND status = 'promoted'
+      AND updated_at >= sqlc.arg(promoted_since)::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 15
+)
+UNION ALL
+(
+    SELECT status, title, category, priority, dedupe_key, source_url, updated_at
+    FROM agent_suggestions
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+      AND status = 'dismissed'
+      AND updated_at >= sqlc.arg(dismissed_since)::timestamptz
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 50
+);
+
+-- name: CountAgentSuggestionsCreatedSince :one
+SELECT count(*)::integer
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND created_at >= sqlc.arg(since)::timestamptz;
+
+-- name: ListAgentSuggestionsForCanonicalDedupe :many
+-- Bounded scan of open, snoozed, and recently dismissed suggestions so canonical
+-- URL/title deduplication catches duplicates even across differing explicit keys.
+SELECT id, status, title, dedupe_key, source_url, updated_at
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND (
+      status IN ('open', 'snoozed')
+      OR (status = 'dismissed' AND updated_at >= sqlc.arg(dismissed_since)::timestamptz)
+  )
+ORDER BY updated_at DESC, id DESC
+LIMIT 200;
