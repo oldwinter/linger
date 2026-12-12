@@ -122,7 +122,9 @@ export function HtmlFragmentFrame({
 
   function syncTheme() {
     // A script-only sandbox has an opaque origin. Only send public style tokens.
-    frameRef.current?.contentWindow?.postMessage(
+    const target = frameRef.current?.contentWindow;
+    if (typeof target?.postMessage !== "function") return;
+    target.postMessage(
       { type: htmlFragmentThemeMessageType, theme: currentFragmentTheme() },
       "*",
     );
