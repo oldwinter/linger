@@ -615,6 +615,35 @@ describe("Message Markdown", () => {
     expect(container.querySelector("p")?.textContent).toBe("See @Alice @Bob");
   });
 
+  it("only links the selected Document segment alongside identical literals", () => {
+    const doc = {
+      type: "document" as const,
+      document_id: "doc",
+      content: "@plan",
+      presentation: "inline" as const,
+    };
+    const segments: TeamHubMessageSegment[] = [
+      { type: "text", content: "email@plan @plan (" },
+      doc,
+      { type: "text", content: ") @planner" },
+    ];
+    const { container } = render(
+      <MessageMarkdown
+        authorKind="human"
+        segments={segments}
+        body="email@plan @plan (@plan) @planner"
+        documentReferences={[doc]}
+        onOpenDocument={vi.fn()}
+      />,
+    );
+    expect(
+      container.querySelectorAll('[data-reference-kind="document"]'),
+    ).toHaveLength(1);
+    expect(container.querySelector("p")?.firstChild?.textContent).toBe(
+      "email@plan @plan (",
+    );
+  });
+
   it("renders a structured Document mention with its authorized display title", () => {
     const onOpenDocument = vi.fn();
     const document = {
