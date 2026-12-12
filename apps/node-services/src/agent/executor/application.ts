@@ -329,7 +329,9 @@ export interface ContextAgentManagerApplication {
   /** Active turn-level Agent Memory guardrail when Agent Memory services are enabled. */
   readonly agentMemoryTurnGuard?: MemoryTurnGuard;
   closeRuntimeHosts(): Promise<void>;
-  refreshRuntimeState(): Promise<void>;
+  refreshRuntimeState(
+    retryKeys?: readonly string[],
+  ): Promise<readonly string[]>;
   /**
    * Applies a Context change hint: a held Context refreshes; an unheld one
    * binds only when it is a Room Meta Context that never ran.
@@ -852,13 +854,14 @@ export const createAgentManagerApplication = (
         signal,
       });
     },
-    refreshRuntimeState: async () => {
-      if (!runtimeStateContextStore) return;
-      await runtimeStateContextStore.refreshAvailableContexts();
-      const records = await runtimeStateContextStore.list();
-      for (const record of records) {
+    refreshRuntimeState: async (retryKeys) => {
+      if (!runtimeStateContextStore) return [];
+      const { refreshed, failedKeys } =
+        await runtimeStateContextStore.refreshAvailableContexts(retryKeys);
+      for (const record of refreshed) {
         agentManager.scheduleContextPreparation(record.ref);
       }
+      return failedKeys;
     },
     startRuntimeState: async (signal) => {
       const startup = await runtimeStateContextStore?.start(signal);

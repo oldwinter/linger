@@ -30,6 +30,11 @@ const UNHELD_RECORD_LIMIT = 64;
  */
 type BindMode = "work" | "ensure" | "changed";
 
+interface ContextRefreshResult {
+  readonly refreshed: readonly ExecutionContextRecord[];
+  readonly failedKeys: readonly string[];
+}
+
 export interface TeamHubContextReconciliationSummary {
   readonly examinedCount: number;
   readonly existingCount: number;
@@ -80,7 +85,7 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   >();
   #started = false;
   #starting: Promise<TeamHubContextStoreStartup> | null = null;
-  #refreshing: Promise<void> | null = null;
+  #refreshing: Promise<ContextRefreshResult> | null = null;
   readonly #startupAbort = new AbortController();
   #closed = false;
 
@@ -296,30 +301,56 @@ export class TeamHubExecutionContextStore implements ExecutionContextStore {
   }
 
   /**
-   * Re-reads every held Context after change hints may have been lost.
+   * Re-reads held Contexts after lost hints, or just the previous failures.
    */
-  refreshAvailableContexts(): Promise<void> {
+  refreshAvailableContexts(
+    retryKeys?: readonly string[],
+  ): Promise<ContextRefreshResult> {
     this.#assertOpen();
     if (!this.#started) {
       throw new Error("TeamHub Execution Context store has not started");
     }
     if (this.#refreshing) return this.#refreshing;
-    const refresh = this.#refreshHeld().finally(() => {
-      if (this.#refreshing === refresh) this.#refreshing = null;
-    });
+    const refresh = this.#refreshHeld(retryKeys ?? [...this.#held]).finally(
+      () => {
+        if (this.#refreshing === refresh) this.#refreshing = null;
+      },
+    );
     this.#refreshing = refresh;
     return refresh;
   }
 
-  async #refreshHeld(): Promise<void> {
-    const keys = [...this.#held];
+  async #refreshHeld(keys: readonly string[]): Promise<ContextRefreshResult> {
+    const refreshedKeys: string[] = [];
+    const failedKeys: string[] = [];
+    const logger = createAgentLogger({ component: "runtime-state" });
     for (let offset = 0; offset < keys.length; offset += REFRESH_CONCURRENCY) {
-      await Promise.all(
-        keys
-          .slice(offset, offset + REFRESH_CONCURRENCY)
-          .map((key) => this.claimByKey(key, true, "changed")),
+      if (this.#closed) break;
+      const batch = keys
+        .slice(offset, offset + REFRESH_CONCURRENCY)
+        .filter((key) => this.#held.has(key));
+      const results = await Promise.allSettled(
+        batch.map((key) => this.claimByKey(key, true, "changed")),
       );
+      for (const [index, result] of results.entries()) {
+        const contextKey = batch[index]!;
+        if (result.status === "rejected") {
+          failedKeys.push(contextKey);
+          logger.log("warn", "contexts.refresh_failed", {
+            contextKey,
+            error: result.reason,
+          });
+        } else if (result.value) {
+          refreshedKeys.push(contextKey);
+        }
+      }
     }
+    // Earlier batches can be released or replaced while later reads settle.
+    const refreshed = refreshedKeys.flatMap((key) => {
+      const record = this.#held.has(key) && this.#records.get(key);
+      return record ? [record] : [];
+    });
+    return { refreshed, failedKeys };
   }
 
   /**
