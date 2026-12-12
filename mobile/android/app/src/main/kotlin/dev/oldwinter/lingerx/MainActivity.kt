@@ -1382,6 +1382,7 @@ private fun RenderRoomChatDestination(
         )
     RoomChatScreen(
         detail = detail,
+        replayCore = state.core.takeIf { state.nativeCoreActive && state.roomsScope.rooms.any { it.id == roomId && !it.isLeft } },
         onBack = { viewModel.navigateBack() },
         onStartVoice = { viewModel.openVoice(roomId) },
         onDraftChange = { viewModel.setDraft(roomId, it) },

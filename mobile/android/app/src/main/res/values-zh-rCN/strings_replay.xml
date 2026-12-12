@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="replay_title">刚才那一下</string>
+    <string name="replay_consent">把当前房间用作单人测试。断网后点一次发送，再恢复网络。仅在本机内存保留 5 分钟、最多 64 个事件，记录网络变化、发送和自己可见消息的时间、类型与替代编号。离开房间即清空。不存正文，不录屏。</string>
+    <string name="replay_start">在本测试房间开启记录</string>
+    <string name="replay_empty">记录已关闭，暂无记录。</string>
+    <string name="replay_online">已联网 · %1$d</string>
+    <string name="replay_offline">已断网 · %1$d</string>
+    <string name="replay_stop">关闭并清空</string>
+    <string name="replay_clear">清空</string>
+    <string name="replay_unavailable">无法观察网络变化，请检查权限后重试。</string>
+    <string name="replay_insufficient">事件不足，尚无完整的「断网 → 发送一次 → 重连」。</string>
+    <string name="replay_window">第 %1$d 毫秒断网 → +%2$d 毫秒发送 → +%3$d 毫秒重连 · 自己新增 %4$d 条</string>
+    <string name="replay_expect">复验这段 · 预期只收到一条</string>
+    <string name="replay_failed">本次操作失败，请重试。</string>
+    <string name="replay_missing">未观察到回执，未复现重复送达。请在桌面端自己上一条消息下查看。</string>
+    <string name="replay_single">只出现一条，基线未复现重复送达。</string>
+    <string name="replay_multiple">出现多条，请先排除其他设备同时发送的情况。</string>
+    <string name="replay_result">手机端 %1$s · 逐帧条数 %2$s · 候选尚未运行</string>
+    <string name="replay_unbound">无可关联的消息，此实例仅供本地自进化流程使用。</string>
+    <string name="replay_export">准备修复请求</string>
+    <string name="replay_confirm">保存脱敏事件、预期和基线，供自进化流程读取。可在桌面端关联消息下打开。清空记录后文件仍保留，不会自动提交。</string>
+    <string name="replay_save">保存实例</string>
+    <string name="replay_saved">实例已保存，尚未应用修复。</string>
+</resources>

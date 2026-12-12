@@ -97,6 +97,7 @@ import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
 import { sideChatMessages } from "../side-chat/side-chat.messages";
+import { ReplayEntry } from "../instant-replay/replay-entry";
 import { MessageBubble } from "./message-bubble";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
@@ -1054,6 +1055,24 @@ function ConversationMessageRow({
         {message.author.kind === "agent" &&
         message.message_kind === "conversation" ? (
           <AgentMessageAirlockReceiptSlot messageId={message.id} />
+        ) : null}
+        {isOwn &&
+        onOpenThread &&
+        tenantId === message.tenant_id &&
+        message.author.kind === "human" &&
+        message.message_kind === "conversation" ? (
+          <ReplayEntry
+            key={JSON.stringify([
+              tenantId,
+              message.room_id,
+              message.author.id,
+              message.id,
+            ])}
+            tenant={tenantId}
+            room={message.room_id}
+            actor={message.author.id}
+            message={message.id}
+          />
         ) : null}
         {onOpenThread && message.thread && message.thread.reply_count > 0 ? (
           <ThreadReplyPreview

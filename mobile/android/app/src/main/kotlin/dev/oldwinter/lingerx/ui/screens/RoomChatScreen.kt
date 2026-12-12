@@ -87,6 +87,7 @@ import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.MailCanvasController
 import dev.oldwinter.lingerx.core.MailCanvasDetector
 import dev.oldwinter.lingerx.core.MessageAttachmentDto
+import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.MessageDto
 import dev.oldwinter.lingerx.core.MessageReactionDto
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
@@ -227,7 +228,9 @@ fun RoomChatScreen(
     focusMessageId: String? = null,
     onOpenInspector: () -> Unit = {},
     showBackButton: Boolean = true,
+    replayCore: CoreScopeDto? = null,
 ) {
+    val replay = rememberReplay(replayCore, detail)
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
@@ -451,6 +454,9 @@ fun RoomChatScreen(
                 listState.animateScrollToItem(detail.messages.lastIndex)
             }
         }
+        if (replay?.active == true) {
+            replay.send(maxOf(room?.latestRoomSeq ?: 0L, detail.messages.maxOfOrNull { it.roomSeq ?: 0L } ?: 0L))
+        }
         if (onSendMessageWithUploads != null) {
             onSendMessageWithUploads(toSend, uploadIds)
         } else {
@@ -561,6 +567,8 @@ fun RoomChatScreen(
                 )
             }
             RunWatchChatBanner(runs = detail.runStatuses, onOpenRunWatch = onOpenRunWatch)
+
+            if (replay != null) ReplayEntry(replay, detail, currentActorId)
 
             // Message stream or quiet empty-room state (proportionally bounded for foldables)
             BoxWithConstraints(
