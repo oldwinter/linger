@@ -187,6 +187,7 @@ export default function TearOffCard({
           tone="ghost"
           size="compactIcon"
           aria-label={t(commonMessages.close)}
+          data-voice-close
           onClick={closeTearOff}
         >
           <Icon icon={Cancel01Icon} size={17} />
@@ -474,6 +475,7 @@ function Editor({ card, rooms }: { card: Card; rooms: Rooms }) {
           tone="ghost"
           size="compact"
           disabled={busy || !!stale}
+          data-voice-risk="never"
           onClick={() => (confirm ? void commit(true) : setConfirm(true))}
         >
           {t(confirm ? m.confirm : m.remove)}

@@ -978,7 +978,11 @@ describe("Room Message timeline cards", () => {
     expect(authorButton.firstElementChild?.tagName).toBe("svg");
     expect(
       screen.getAllByRole("tooltip").map((tooltip) => tooltip.textContent),
-    ).toEqual(["Reply to message", "Copy message"]);
+    ).toEqual([
+      "Drag out or press to open a commute briefing",
+      "Reply to message",
+      "Copy message",
+    ]);
     fireEvent.click(
       screen.getByRole("button", { name: "More message actions" }),
     );
@@ -1007,7 +1011,11 @@ describe("Room Message timeline cards", () => {
       .map((item) => item.textContent);
     expect(
       labels.slice(labels.indexOf(translate(chatMessages.replyWithQuote))),
-    ).toEqual([translate(chatMessages.replyWithQuote), "Reply to thread"]);
+    ).toEqual([
+      translate(chatMessages.replyWithQuote),
+      "Reply to thread",
+      "Tear off a commute briefing",
+    ]);
 
     fireEvent.click(
       screen.getByRole("menuitem", {
@@ -4613,6 +4621,7 @@ describe("Room Message timeline cards", () => {
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
     ).toEqual([
+      "Drag out or press to open a commute briefing",
       "Add reaction",
       "Reply to message",
       "Copy message",
@@ -4632,6 +4641,7 @@ describe("Room Message timeline cards", () => {
       translate(chatMessages.copyAsQuote),
       "Forward message",
       "Reply to thread",
+      "Tear off a commute briefing",
     ]);
   });
 

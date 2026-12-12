@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// ErrConflict means the saved card or confirmed outline has changed.
 var ErrConflict = errors.New("pinned briefing changed")
 
 // Briefing holds only a rolling range and source references. Old clients
