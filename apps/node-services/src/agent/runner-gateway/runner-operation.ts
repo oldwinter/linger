@@ -3,7 +3,6 @@ import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
 import { logAgentEvent } from "../observability/agent-log.js";
-import type { LocalReasoningEffort } from "./local-computer-management.js";
 import {
   formatRuntimeFailureDiagnostics,
   RuntimeExecutionError,
@@ -265,7 +264,7 @@ export const DEFAULT_STOPPED_TASK_GRACE_MS = 45_000;
 export class RunnerOperationState {
   readonly start: OperationStart;
   readonly runKind: RunKind | undefined;
-  readonly reasoningEffort: LocalReasoningEffort | undefined;
+  readonly reasoningEffort: RuntimeConfig["reasoning_effort"];
   readonly #events = new AsyncValueQueue<RunEvent>();
   readonly #outcome = deferred<OperationResult>();
   readonly #pendingInputs = new Map<string, PendingInput>();
