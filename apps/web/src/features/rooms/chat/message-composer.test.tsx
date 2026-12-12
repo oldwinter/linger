@@ -1778,37 +1778,6 @@ describe("MessageComposer", () => {
     ).toBeVisible();
   });
 
-  it("degrades unavailable restored Document references to plain text", () => {
-    const onSend = vi.fn();
-    render(
-      <MessageComposer
-        agentOptionsReady
-        documentOptionsReady
-        initialDocumentReferences={[
-          {
-            documentId: "document-deleted",
-            token: "@Deleted_plan",
-          },
-        ]}
-        initialValue="inspect @Deleted_plan"
-        onOpenDocument={vi.fn()}
-        onSend={onSend}
-      />,
-    );
-    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
-
-    expect(
-      screen.queryByRole("button", { name: /Open Deleted plan/i }),
-    ).not.toBeInTheDocument();
-    fireEvent.keyDown(editor, { key: "Enter" });
-
-    expect(onSend).toHaveBeenCalledWith({
-      body: "inspect @Deleted_plan",
-      files: [],
-      mentions: [],
-    });
-  });
-
   it("keeps a mention whose Agent is renamed after the pick", () => {
     const onSend = vi.fn();
     const picked = {

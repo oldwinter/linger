@@ -105,7 +105,10 @@ export function useComposerSend({
       selectedMentionTokens,
       skillReferences,
       unavailableMentions,
+      unresolvedDocuments,
     } = resolveReferences(normalized);
+    // The per-Document notice tracks retries and clears when resolution succeeds.
+    if (unresolvedDocuments.length) return;
     if (pendingAvailability) {
       setMessageError(translate(composerMessages.referencesLoadingRetry));
       return;
@@ -146,16 +149,7 @@ export function useComposerSend({
         files: committedAttachments.map((attachment) => attachment.file),
         mentions,
         ...(hasMentionTokens ? { mentionTokens } : {}),
-        ...(documentReferences.length
-          ? {
-              documentReferences: documentReferences.map(
-                ({ documentId, token }) => ({
-                  documentId,
-                  token,
-                }),
-              ),
-            }
-          : {}),
+        ...(documentReferences.length ? { documentReferences } : {}),
         ...(skillReferences.length ? { skillReferences } : {}),
       };
       const materials =

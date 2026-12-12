@@ -1,12 +1,13 @@
 import {
   type InfiniteData,
-  keepPreviousData,
   useInfiniteQuery,
+  useQueries,
   useQuery,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type {
   TeamHubDocument,
@@ -51,12 +52,16 @@ const COMPOSER_DOCUMENT_SEARCH_LIMIT = 20;
  * full catalog on TeamHub so matches outside that page stay reachable.
  */
 export function useComposerDocumentOptions({
+  accountId,
   client,
   draftDocumentIds,
+  roomId,
   roomDocuments,
   tenantId,
 }: {
+  accountId: string;
   client: TeamHubClient;
+  roomId: string;
   /** Document IDs a restored draft already references, kept selectable. */
   draftDocumentIds: string[];
   roomDocuments: TeamHubDocument[];
@@ -79,7 +84,7 @@ export function useComposerDocumentOptions({
     TeamHubDocumentPage,
     Error,
     InfiniteData<TeamHubDocumentPage>,
-    readonly ["teamhub", string, "shareable-documents"],
+    readonly ["teamhub", string, "shareable-documents", string],
     string | undefined
   >({
     enabled: documentQuery !== null,
@@ -98,13 +103,16 @@ export function useComposerDocumentOptions({
           },
         }),
       ),
-    queryKey: ["teamhub", tenantId, "shareable-documents"] as const,
+    queryKey: ["teamhub", tenantId, "shareable-documents", accountId] as const,
     ...roomCatalogRetry,
     staleTime: 10_000,
   });
   const searchedDocuments = useQuery({
     enabled: searchTerm.length >= COMPOSER_DOCUMENT_SEARCH_MIN_LENGTH,
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, query) =>
+      query?.queryKey[1] === tenantId && query.queryKey[3] === accountId
+        ? previous
+        : undefined,
     queryFn: () =>
       teamHubData(
         client.api.GET("/v0/library/documents/search", {
@@ -117,33 +125,54 @@ export function useComposerDocumentOptions({
           },
         }),
       ),
-    queryKey: ["teamhub", tenantId, "shareable-document-search", searchTerm],
+    queryKey: [
+      "teamhub",
+      tenantId,
+      "shareable-document-search",
+      accountId,
+      searchTerm,
+    ],
     ...roomCatalogRetry,
     staleTime: 10_000,
   });
 
-  const draftDocuments = useQuery({
-    enabled: draftDocumentIds.length > 0,
-    queryFn: async () => {
-      const documents = await Promise.all(
-        draftDocumentIds.map((documentId) =>
-          teamHubData(
-            client.api.GET("/v0/documents/{documentId}", {
-              params: { path: { documentId } },
-            }),
-          ).catch(() => null),
-        ),
-      );
-      return documents.filter((document) => document !== null);
-    },
-    queryKey: [
-      "teamhub",
-      tenantId,
-      "composer-draft-documents",
-      [...draftDocumentIds].sort(),
-    ],
-    retry: false,
-    staleTime: Infinity,
+  // Resolve each saved ID independently. A retry must not re-request a denied
+  // Document or discard a successful sibling.
+  const ids = [...new Set(draftDocumentIds)];
+  const draftDocuments = useQueries({
+    queries: ids.map((documentId) => ({
+      queryKey: [
+        "teamhub",
+        tenantId,
+        "composer-draft-documents",
+        accountId,
+        roomId,
+        documentId,
+      ],
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const document = await teamHubData(
+          client.api.GET("/v0/documents/{documentId}", {
+            params: { path: { documentId } },
+            signal,
+          }),
+        );
+        if (document?.id !== documentId || document.tenant_id !== tenantId)
+          throw new Error("Document does not match the restored draft.");
+        return document;
+      },
+      retry: false,
+      refetchOnReconnect: false,
+      refetchOnWindowFocus: false,
+      staleTime: 10_000,
+    })),
+    combine: (results) =>
+      results.map(({ data, error, isPending, isFetching, refetch }, index) => ({
+        documentId: ids[index]!,
+        document: data,
+        pending: isPending || isFetching,
+        error,
+        refetch,
+      })),
   });
 
   const documents = useMemo(() => {
@@ -158,24 +187,41 @@ export function useComposerDocumentOptions({
     }
     // A restored draft keeps whatever it already referenced, so reopening a Room
     // never silently drops a Document the message still names.
-    for (const document of draftDocuments.data ?? []) {
-      if (document.tenant_id === tenantId) catalog.set(document.id, document);
+    for (const { document, error } of draftDocuments) {
+      if (document && !error) catalog.set(document.id, document);
     }
     // Room Documents win: they already carry the Room Binding the Composer needs.
     for (const document of roomDocuments) catalog.set(document.id, document);
     return [...catalog.values()];
   }, [
-    draftDocuments.data,
+    draftDocuments,
     roomDocuments,
     searchedDocuments.data?.items,
     shareableDocuments.data?.pages,
     tenantId,
   ]);
 
+  const draftDocumentIssues = new Map<string, DraftDocumentIssue>();
+  for (const { documentId, pending, error, refetch } of draftDocuments) {
+    if (pending) {
+      draftDocumentIssues.set(documentId, { kind: "loading" });
+    } else if (error) {
+      draftDocumentIssues.set(
+        documentId,
+        error instanceof TeamHubError &&
+          (error.status === 403 || error.status === 404)
+          ? { kind: "unavailable" }
+          : {
+              kind: "failed",
+              retry: () => void refetch({ cancelRefetch: false }),
+            },
+      );
+    }
+  }
+
   return {
     documents,
-    /** True until every Document a restored draft may reference is known. */
-    documentsPending: draftDocumentIds.length > 0 && draftDocuments.isPending,
+    draftDocumentIssues,
     onDocumentQueryChange: useCallback(
       (query: string | null) => setDocumentQuery(query),
       [],
@@ -191,3 +237,7 @@ export function useComposerDocumentOptions({
     shareableDocuments,
   };
 }
+
+export type DraftDocumentIssue =
+  | { kind: "loading" | "unavailable" }
+  | { kind: "failed"; retry: () => void };

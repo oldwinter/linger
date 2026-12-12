@@ -78,6 +78,8 @@ async function setup(error: Error, recover = true) {
         tenantId: "tenant-northstar",
       });
       const docs = useComposerDocumentOptions({
+        accountId: "account",
+        roomId: "room",
         client: runtime.client,
         draftDocumentIds: [],
         roomDocuments: [],

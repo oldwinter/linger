@@ -17,7 +17,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
-import { writeRoomComposerDraft } from "../room-drafts";
+import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import * as documentRoutePreload from "../documents/document-route-preload";
 import { roomMessageSender } from "./room-message-sender";
 import { browserRoomMessageOutbox } from "./room-message-outbox";
@@ -591,6 +591,83 @@ describe("Room Chat", () => {
       ).not.toBeNull(),
     );
   });
+
+  it.each([503, 403, 404])(
+    "keeps the draft and gates delivery after a %i Document lookup",
+    async (status) => {
+      const runtime = createTestTeamHubRuntime();
+      const doc = seedNativeDocument(runtime, "draft-off-page");
+      const scope = {
+        accountId: runtime.seed.identity.account.id,
+        roomId: "room-all",
+        tenantId: "tenant-northstar",
+      };
+      const reference = { documentId: doc.id, token: "@plan" };
+      writeRoomComposerDraft(scope, {
+        body: "inspect @plan",
+        documentContexts: [],
+        documentReferences: [reference],
+        mentions: [],
+        skillReferences: [],
+      });
+      const lookup = vi
+        .fn()
+        .mockReturnValueOnce(teamHubErrorResponse(status, "LOOKUP_FAILED"))
+        .mockReturnValue(doc);
+      runtime.server.on("GET", "/v0/documents/{documentId}", lookup);
+      const posts = () =>
+        runtime.server.requestsTo("POST", "/v0/rooms/{roomId}/messages");
+      await renderRoomChat(runtime, testQueryClient());
+      const editor = await screen.findByLabelText("Message Room");
+      await waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+      fireEvent.change(editor, { target: { value: "inspect @plan now" } });
+      fireEvent.keyDown(editor, { key: "Enter" });
+      expect(readRoomComposerDraft(scope).documentReferences).toEqual([
+        reference,
+      ]);
+      expect(posts()).toHaveLength(0);
+      const remove = await screen.findByRole("button", {
+        name: "Remove @plan",
+      });
+      if (status === 503) {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        await waitFor(() => expect(remove).not.toBeInTheDocument());
+        await waitFor(() =>
+          expect(
+            document.querySelector('[data-reference-id="' + doc.id + '"]'),
+          ).not.toBeNull(),
+        );
+        expect(lookup).toHaveBeenCalledTimes(2);
+      } else {
+        expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+        fireEvent.click(remove);
+        expect(readRoomComposerDraft(scope).documentReferences).toEqual([]);
+        expect(lookup).toHaveBeenCalledOnce();
+      }
+      expect(posts()).toHaveLength(0);
+      fireEvent.keyDown(editor, { key: "Enter" });
+      await waitFor(() => expect(posts()).toHaveLength(1));
+      await waitFor(() => expect(editor).toHaveValue(""));
+      expect(posts()).toHaveLength(1);
+      expect(await posts()[0]!.json()).toMatchObject(
+        status === 503
+          ? {
+              raw_message: "inspect @plan now",
+              segments: [
+                { type: "text", content: "inspect " },
+                {
+                  type: "document",
+                  document_id: doc.id,
+                  content: "@plan",
+                  presentation: "inline",
+                },
+                { type: "text", content: " now" },
+              ],
+            }
+          : { segments: [{ type: "text", content: "inspect  now" }] },
+      );
+    },
+  );
 
   it("keeps a restored draft Document reference outside the loaded page", async () => {
     const runtime = createTestTeamHubRuntime();

@@ -24,6 +24,8 @@ export interface TeamHubMessageFileReference {
 
 export interface TeamHubMessageDocumentReference {
   documentId: string;
+  /** Zero-based among boundary-valid matches. Older drafts select the first. */
+  occurrence?: number;
   token: string;
 }
 
@@ -207,12 +209,29 @@ export function findTeamHubMessageTokenMatches(
     candidates.map(tokenBoundaryPattern).join("|"),
     "gu",
   );
+  const counts = new Map<string, number>();
   return [...text.matchAll(matcher)]
     .filter((match) => startsMentionToken(text, match.index))
-    .map((match) => ({
-      index: match.index,
-      token: match[0],
-    }));
+    .map((match) => {
+      const token = match[0];
+      const occurrence = counts.get(token) ?? 0;
+      counts.set(token, occurrence + 1);
+      return {
+        index: match.index,
+        token,
+        ...(occurrence ? { occurrence } : {}),
+      };
+    });
+}
+
+export function documentReferenceKey({
+  token,
+  occurrence = 0,
+}: {
+  token: string;
+  occurrence?: number;
+}) {
+  return `${occurrence}\0${token}`;
 }
 
 function textSegments(
@@ -242,8 +261,14 @@ function textSegments(
       });
     }
   }
+  const documentsByOccurrence = new Map<string, TeamHubMessageSegment>();
   for (const document of documentReferences) {
-    registerToken(segmentsByToken, document.token, {
+    if (segmentsByToken.has(document.token)) {
+      throw new Error(
+        `Message token ${document.token} matches more than one reference.`,
+      );
+    }
+    registerToken(documentsByOccurrence, documentReferenceKey(document), {
       content: document.token,
       document_id: document.documentId,
       presentation: "inline",
@@ -263,22 +288,20 @@ function textSegments(
     skillSegmentsByToken.set(skill.token, queued);
   }
   const tokens = [
-    ...new Set([...segmentsByToken.keys(), ...skillSegmentsByToken.keys()]),
-  ].sort((left, right) => right.length - left.length);
-  if (!tokens.length || !text) {
-    return text ? [{ content: text, type: "text" as const }] : [];
-  }
-
-  const matcher = new RegExp(tokens.map(tokenBoundaryPattern).join("|"), "gu");
+    ...segmentsByToken.keys(),
+    ...documentReferences.map(({ token }) => token),
+    ...skillSegmentsByToken.keys(),
+  ];
   const segments: TeamHubMessageSegment[] = [];
   let cursor = 0;
 
-  for (const match of text.matchAll(matcher)) {
-    const index = match.index;
-    const token = match[0];
+  for (const match of findTeamHubMessageTokenMatches(text, tokens)) {
+    const { index, token } = match;
     const queuedSkills = skillSegmentsByToken.get(token);
     const structuredSegment =
-      segmentsByToken.get(token) ?? queuedSkills?.shift();
+      segmentsByToken.get(token) ??
+      documentsByOccurrence.get(documentReferenceKey(match)) ??
+      queuedSkills?.shift();
     if (!structuredSegment) {
       continue;
     }
@@ -286,15 +309,6 @@ function textSegments(
       segments.push({ content: text.slice(cursor, index), type: "text" });
     }
     segments.push(structuredSegment);
-    if (
-      structuredSegment.type === "file" ||
-      structuredSegment.type === "document"
-    ) {
-      segmentsByToken.delete(token);
-    }
-    if (queuedSkills && queuedSkills.length === 0) {
-      skillSegmentsByToken.delete(token);
-    }
     cursor = index + token.length;
   }
   if (cursor < text.length) {

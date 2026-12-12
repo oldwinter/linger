@@ -145,7 +145,7 @@ export function RoomChatComposerSection({
   const { openBtwCabin, reportMainRunSteerable } = useRoomOutletContext();
   const {
     client,
-    documentsPending,
+    draftDocumentIssues,
     members,
     navigate,
     navigation,
@@ -818,7 +818,9 @@ export function RoomChatComposerSection({
         autoFocus={focusComposerOnEntry}
         directAgent={directAgentPeer}
         documentOptions={boundDocumentOptions}
-        documentOptionsReady={roomDocuments.isSuccess && !documentsPending}
+        documentOptionsReady={roomDocuments.isSuccess}
+        draftDocumentIssues={draftDocumentIssues}
+        key={draftScope.accountId}
         hasAgentMembers={hasAgentMembers}
         historyScope={draftScope}
         initialDocumentContexts={initialDraft.documentContexts}
