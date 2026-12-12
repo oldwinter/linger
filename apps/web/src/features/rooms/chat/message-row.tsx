@@ -1370,7 +1370,11 @@ function ConversationMessageActions({
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
       {!hasCardPayload && rawMessage ? (
-        <TearOffHandle onOpen={tearOff} />
+        <TearOffHandle
+          label={t(tearOffMessages.drag)}
+          releaseLabel={t(tearOffMessages.release)}
+          onOpen={tearOff}
+        />
       ) : null}
       {onToggleReaction ? (
         <MessageActionButton

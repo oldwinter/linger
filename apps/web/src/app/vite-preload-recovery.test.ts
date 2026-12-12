@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   installVitePreloadRecovery,
+  withLocalPreloadRetry,
   withVitePreloadRecoverySuppressed,
 } from "./vite-preload-recovery";
 
@@ -12,9 +13,75 @@ describe("Vite preload recovery", () => {
   );
 
   afterEach(() => {
+    vi.useRealTimers();
     if (originalNavigator) {
       Object.defineProperty(globalThis, "navigator", originalNavigator);
     }
+  });
+  it("preserves global recovery across consecutive local failures and a successful retry", async () => {
+    vi.useFakeTimers();
+    const eventTarget = new EventTarget();
+    const reload = vi.fn();
+    const storage = createStorage();
+    const stop = installVitePreloadRecovery({
+      buildId: "local",
+      eventTarget,
+      reload,
+      storage,
+    });
+    for (let i = 0; i < 2; i++) {
+      const failure = createPreloadError("module unavailable");
+      await expect(
+        withLocalPreloadRetry(async () => {
+          eventTarget.dispatchEvent(failure);
+          expect(failure.defaultPrevented).toBe(false);
+          throw failure.payload;
+        }),
+      ).rejects.toBe(failure.payload);
+      await vi.runAllTimersAsync();
+    }
+    await expect(withLocalPreloadRetry(async () => "loaded")).resolves.toBe(
+      "loaded",
+    );
+    expect(reload).not.toHaveBeenCalled();
+    expect(storage.length).toBe(0);
+    eventTarget.dispatchEvent(createPreloadError("module unavailable"));
+    expect(reload).toHaveBeenCalledOnce();
+    stop();
+  });
+
+  it("recovers an unrelated import even when its error text matches a pending local import", async () => {
+    vi.useFakeTimers();
+    const eventTarget = new EventTarget();
+    const reload = vi.fn();
+    const storage = createStorage();
+    const stop = installVitePreloadRecovery({
+      buildId: "concurrent",
+      eventTarget,
+      reload,
+      storage,
+    });
+    const first = createPreloadError("module unavailable");
+    const other = createPreloadError("module unavailable");
+    let finish!: () => void;
+    const pending = withLocalPreloadRetry(
+      () =>
+        new Promise<void>((_, reject) => {
+          finish = () => {
+            eventTarget.dispatchEvent(first);
+            reject(first.payload);
+          };
+        }),
+    );
+    eventTarget.dispatchEvent(other);
+    await vi.runAllTimersAsync();
+    expect(reload).toHaveBeenCalledOnce();
+    finish();
+    await expect(pending).rejects.toBe(first.payload);
+    await vi.runAllTimersAsync();
+    expect(first.defaultPrevented).toBe(false);
+    expect(reload).toHaveBeenCalledOnce();
+    stop();
   });
   it("reloads once when the current build loses a lazy chunk", () => {
     const eventTarget = new EventTarget();

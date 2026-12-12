@@ -1,13 +1,40 @@
 import { useEffect } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
+import { withLocalPreloadRetry } from "@/app/vite-preload-recovery";
 import { Button } from "@/components/ui/button";
 import { commonMessages } from "@/i18n/common.messages";
-import { createPortal } from "react-dom";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { mirrorStyles } from "@/features/rooms/chat/voice-mode/voice-pip";
 import { useT } from "@/i18n/use-translation";
 import { closeTearOff, useTearOff } from "./tear-off";
 import { tearOffMessages as m } from "./tear-off-entry.messages";
+
+let failedImports = 0;
+
+async function loadEditor() {
+  try {
+    const editor = await withLocalPreloadRetry(() => {
+      // Rejected imports can be cached for the lifetime of the document.
+      // On retry use only the build's own hashed entry, with a fresh URL.
+      const file = document.head.querySelector<HTMLMetaElement>(
+        'meta[name="linger-commute-editor"]',
+      )?.content;
+      if (!failedImports || !file) return import("./tear-off-card");
+      if (!/^assets\/tear-off-card-[\w-]+\.js$/.test(file))
+        throw new Error("Invalid editor asset");
+      const url = new URL("/" + file, location.origin);
+      url.searchParams.set("retry", String(failedImports));
+      return import(/* @vite-ignore */ url.href) as Promise<
+        typeof import("./tear-off-card")
+      >;
+    });
+    return editor.default;
+  } catch (error) {
+    failedImports++;
+    throw error;
+  }
+}
 
 export function TearOffHost({
   tenantId,
@@ -26,7 +53,7 @@ export function TearOffHost({
   }, [popup]);
   const editor = useQuery({
     queryKey: ["tear-off-editor"],
-    queryFn: async () => (await import("./tear-off-card")).default,
+    queryFn: loadEditor,
     enabled: active?.source.tenantId === tenantId,
     staleTime: Infinity,
     retry: false,
@@ -47,7 +74,7 @@ export function TearOffHost({
       <Button onClick={() => void editor.refetch()}>
         {t(commonMessages.retry)}
       </Button>
-      <Button tone="ghost" onClick={closeTearOff}>
+      <Button tone="ghost" data-voice-close onClick={closeTearOff}>
         {t(commonMessages.close)}
       </Button>
     </div>

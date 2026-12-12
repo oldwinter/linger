@@ -3,11 +3,16 @@ import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
-import { useT } from "@/i18n/use-translation";
 
-export function TearOffHandle({ onOpen }: { onOpen: () => void }) {
-  const t = useT();
+export function TearOffHandle({
+  label,
+  releaseLabel,
+  onOpen,
+}: {
+  label: string;
+  releaseLabel: string;
+  onOpen: () => void;
+}) {
   const start = useRef<{ x: number; y: number } | null>(null);
   const [position, setPosition] = useState<{ x: number; y: number } | null>(
     null,
@@ -18,7 +23,7 @@ export function TearOffHandle({ onOpen }: { onOpen: () => void }) {
       <Button
         tone="ghost"
         size="compactIcon"
-        aria-label={t(tearOffMessages.drag)}
+        aria-label={label}
         className="message-inline-action-button touch-none cursor-grab text-muted-foreground active:cursor-grabbing"
         onPointerDown={(event) => {
           if (event.button !== 0 || !event.isPrimary) return;
@@ -67,13 +72,13 @@ export function TearOffHandle({ onOpen }: { onOpen: () => void }) {
             }}
           >
             <Icon icon={DragDropVerticalIcon} size={16} />
-            {t(tearOffMessages.release)}
+            {releaseLabel}
           </span>,
           document.body,
         )
       ) : (
         <span className="message-action-tooltip" role="tooltip">
-          {t(tearOffMessages.drag)}
+          {label}
         </span>
       )}
     </span>
