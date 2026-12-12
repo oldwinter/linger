@@ -1,3 +1,4 @@
+import { QueuePositionUpdates } from "./queue-position-updates.js";
 import { randomUUID } from "node:crypto";
 import type { AgentLogger } from "../observability/agent-log.js";
 import { localComputerRunFailure } from "../runner-gateway/local-computer-management.js";
@@ -1315,8 +1316,6 @@ export class RunLoop {
     replyDelivery: ReplyDelivery,
   ): Promise<void> {
     const { controller, runId, attemptCount } = execution;
-    let providerReady = false;
-    let latestQueueAhead: number | undefined;
     const openStatusPromise =
       execution.runtimeStatus !== null
         ? Promise.resolve(execution.runtimeStatus)
@@ -1332,22 +1331,7 @@ export class RunLoop {
 
     const sessionBeforeStart = runtimeSessionIdentity(this.#runtimeSession);
     const providerStartAt = performance.now();
-    const run = await this.#startProviderRun(execution, input, (queueAhead) => {
-      if (providerReady || queueAhead === latestQueueAhead) return;
-      latestQueueAhead = queueAhead;
-      void openStatusPromise.then(async (session) => {
-        if (!session || providerReady || latestQueueAhead !== queueAhead)
-          return;
-        try {
-          await session.publish([
-            { type: "status.changed", status: "queued", queueAhead },
-          ]);
-        } catch {
-          // Queue position updates while waiting are advisory.
-        }
-      });
-    });
-    providerReady = true;
+    const run = await this.#startProviderRun(execution, input);
     execution.run = run;
     const providerReadyAt = performance.now();
     this.#logProviderReady(execution, run, providerStartAt, providerReadyAt);
@@ -1421,7 +1405,6 @@ export class RunLoop {
         const recoveryRun = await this.#startProviderRun(
           execution,
           recoveryInput,
-          undefined,
           true,
         );
         execution.run = recoveryRun;
@@ -1578,7 +1561,6 @@ export class RunLoop {
   async #startProviderRun(
     execution: LocalRunExecution,
     input: AgentInput,
-    onQueueWait?: (queueAhead: number) => void,
     toolFreeContinuation = false,
   ): Promise<AgentRun> {
     const { controller } = execution;
@@ -1589,6 +1571,15 @@ export class RunLoop {
     const admissionWaitStartedAt = Date.now();
     for (;;) {
       execution.intent.preemption.signal.throwIfAborted();
+      const positions = toolFreeContinuation
+        ? undefined
+        : new QueuePositionUpdates((queueAhead) =>
+            this.#queuePreStartUpdate(execution, {
+              type: "status.changed",
+              status: "queued",
+              queueAhead,
+            }),
+          );
       try {
         const run = await this.#provider.startRun(this.#runtimeSession, input, {
           signal: controller.signal,
@@ -1600,9 +1591,11 @@ export class RunLoop {
           runKind: execution.kind,
           priority: execution.intent.priority,
           preemptSignal: execution.intent.preemption.signal,
-          onPreStartStatus: (event) =>
-            this.#publishPreStartStatus(execution, event),
-          ...(onQueueWait ? { onQueueWait } : {}),
+          onPreStartStatus: (event) => {
+            positions?.discardIntermediate();
+            this.#publishPreStartStatus(execution, event);
+          },
+          ...(positions ? { onQueueWait: positions.report } : {}),
           ...(execution.reasoningEffortOverride
             ? { reasoningEffortOverride: execution.reasoningEffortOverride }
             : {}),
@@ -1655,8 +1648,10 @@ export class RunLoop {
               }
             : {}),
         });
+        positions?.close();
         return run;
       } catch (error) {
+        positions?.close();
         const remaining =
           MAX_RUNTIME_ADMISSION_WAIT_MS - (Date.now() - admissionWaitStartedAt);
         if (
@@ -2133,7 +2128,7 @@ export class RunLoop {
       this.#finishStartupActivity(execution, "succeeded");
       const id = `startup-${randomUUID()}`;
       execution.startupActivity = { id, title };
-      this.#queuePreStartUpdate(execution, {
+      void this.#queuePreStartUpdate(execution, {
         type: "activity.started",
         kind: "recovery",
         activityId: id,
@@ -2142,7 +2137,7 @@ export class RunLoop {
       return;
     }
     this.#finishStartupActivity(execution, "succeeded");
-    this.#queuePreStartUpdate(execution, {
+    void this.#queuePreStartUpdate(execution, {
       type: "status.changed",
       status: event.status,
       ...(stage === "loading_local_model" ? { stage } : {}),
@@ -2159,7 +2154,7 @@ export class RunLoop {
     const phase = execution.startupActivity;
     if (!phase) return;
     delete execution.startupActivity;
-    this.#queuePreStartUpdate(execution, {
+    void this.#queuePreStartUpdate(execution, {
       type: "activity.finished",
       activityId: phase.id,
       outcome,
@@ -2169,13 +2164,18 @@ export class RunLoop {
   #queuePreStartUpdate(
     execution: LocalRunExecution,
     update: RuntimeStatusUpdate,
-  ): void {
+  ): Promise<void> {
     const session = execution.runtimeStatus ?? execution.runtimeStatusOpening;
     const prior = execution.preStartStatusPublish ?? Promise.resolve();
     execution.preStartStatusPublish = prior
       .then(async () => {
         const statusSession = await session;
         if (execution.upstreamCanceled) return;
+        // Queue hints are advisory and never trigger revocation recovery.
+        if ("queueAhead" in update) {
+          await statusSession?.publish([update]);
+          return;
+        }
         try {
           await statusSession?.publish(
             [update],
@@ -2194,6 +2194,7 @@ export class RunLoop {
           error,
         });
       });
+    return execution.preStartStatusPublish;
   }
 
   #openRuntimeStatus(
