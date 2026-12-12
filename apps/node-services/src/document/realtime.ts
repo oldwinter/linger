@@ -154,7 +154,6 @@ export function createDocumentRealtimeServer(
   >();
   const completingInitialSyncFrames = new WeakSet<object>();
   const documentLoadLeases = new Map<string, { release(): void }>();
-  const residentDocumentLeases = new Map<string, { release(): void }>();
 
   const releaseOrphanedDurability = (
     documentId: string,
@@ -288,11 +287,13 @@ export function createDocumentRealtimeServer(
       if (pendingEntry !== undefined && pendingEntry.state === "pending") {
         pendingEntry.state = "loading";
       }
-      let residentLease: { release(): void } | undefined;
       let loadLease: { release(): void } | undefined;
       try {
-        residentLease = admission.reserveResidentDocument(payload.documentName);
-        residentDocumentLeases.set(payload.documentName, residentLease);
+        const residentLease = admission.reserveResidentDocument(
+          payload.documentName,
+        );
+        // Both failed loads and normal unloads destroy this exact instance.
+        payload.document.once("destroy", residentLease.release);
         loadLease = await ordering.acquireSessionLoad(
           payload.documentName,
           documentLoadDeadlineMs,
@@ -305,10 +306,6 @@ export function createDocumentRealtimeServer(
         loadingResidentDocuments.delete(payload.documentName);
         documentLoadLeases.delete(payload.documentName);
         loadLease?.release();
-        if (residentLease !== undefined) {
-          residentDocumentLeases.delete(payload.documentName);
-          residentLease.release();
-        }
         payload.document.destroy();
         if (pendingEntry !== undefined) {
           releasePendingOpen(pendingEntry, { ignoreLoadingMap: true });
@@ -547,8 +544,6 @@ export function createDocumentRealtimeServer(
     async afterUnloadDocument(payload) {
       loadingResidentDocuments.delete(payload.documentName);
       durability.releaseDocument(payload.documentName);
-      residentDocumentLeases.get(payload.documentName)?.release();
-      residentDocumentLeases.delete(payload.documentName);
     },
   });
   return Object.assign(server, {
