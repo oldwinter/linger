@@ -211,7 +211,7 @@ node evolution/telemetry/dogfood-metrics.mjs \
 # 2. Append today's scorecard to the persistent local ledger
 node evolution/collect-scorecard.mjs \
   --offline \
-  --upstream-ref origin/main \
+  --upstream-ref upstream/main \
   --dogfood "$OUT/dogfood-telemetry.json" \
   --out "$HOME/.lingerx/evolution/scorecard-history.jsonl" \
   --markdown-out "$OUT/scorecard.md"

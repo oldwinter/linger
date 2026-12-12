@@ -139,7 +139,7 @@ node .agents/skills/runner-operation-lifecycle/scripts/check.mjs
 
 # Composite scorecard (JSON/JSONL + Markdown)
 node evolution/collect-scorecard.mjs \
-  --offline --upstream-ref origin/main --head-ref HEAD \
+  --offline --upstream-ref upstream/main --head-ref HEAD \
   --dogfood "$OUT/dogfood-telemetry.json" \
   --ux "$OUT/ux-judge-report.json" \
   --out "$OUT/scorecard-candidate.json" \
