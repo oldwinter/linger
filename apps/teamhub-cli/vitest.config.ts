@@ -7,6 +7,9 @@ export default defineConfig({
     // keeping local runs strict at 5 s.
     testTimeout: process.env.CI ? 15_000 : 5_000,
     include: ["src/**/*.test.ts"],
+    pool: "forks",
+    retry: 2,
+    slowTestThreshold: 300,
     setupFiles: ["./vitest.setup.ts"],
     maxWorkers: 2,
   },

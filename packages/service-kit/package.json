@@ -67,6 +67,16 @@
       "linger-production": "./dist/node.js",
       "default": "./src/node.ts"
     },
+    "./request-id": {
+      "types": "./src/request-id.ts",
+      "linger-production": "./dist/request-id.js",
+      "default": "./src/request-id.ts"
+    },
+    "./request-log": {
+      "types": "./src/request-log.ts",
+      "linger-production": "./dist/request-log.js",
+      "default": "./src/request-log.ts"
+    },
     "./prompt-fence": {
       "types": "./src/prompt-fence.ts",
       "linger-production": "./dist/prompt-fence.js",

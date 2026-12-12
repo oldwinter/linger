@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":dependencyDashboard"],
+  "minimumReleaseAge": "7 days",
+  "labels": ["dependencies"],
+  "prConcurrentLimit": 2,
+  "packageRules": [
+    {
+      "description": "Group sibling module bumps so version drift is reviewed together.",
+      "matchManagers": ["npm", "gomod", "gradle"],
+      "groupName": "all {{manager}} minor and patch",
+      "groupSlug": "{{manager}}-minor-patch",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"]
+    },
+    {
+      "description": "Keep the known Go toolchain split visible instead of silently converging it.",
+      "matchManagers": ["gomod"],
+      "matchDepNames": ["go"],
+      "groupName": "go toolchain",
+      "dependencyDashboardApproval": true
+    }
+  ]
+}

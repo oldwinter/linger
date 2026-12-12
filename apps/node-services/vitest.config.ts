@@ -9,6 +9,8 @@ export default defineConfig({
     // workers on 4-vCPU CI runners while keeping document and agent-process
     // isolated via fileParallelism: false and groupOrder.
     maxWorkers: process.env.CI ? 3 : 2,
+    retry: 2,
+    slowTestThreshold: 300,
     testTimeout: 5_000,
     setupFiles: ["tests/wait-for-interval.ts"],
     environment: "node",

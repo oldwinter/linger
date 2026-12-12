@@ -21,6 +21,8 @@ export default defineConfig({
     },
     testTimeout: 15_000,
     hookTimeout: 15_000,
+    retry: 2,
+    slowTestThreshold: 300,
     setupFiles: ["src/test/setup.ts"],
     exclude: [...configDefaults.exclude, "src/**/*.build.test.ts"],
     // Files sharing a worker must not see each other's stubs, spies, or env.

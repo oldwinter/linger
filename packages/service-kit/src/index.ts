@@ -1,4 +1,23 @@
-// Isomorphic helpers: no `node:` imports, so the Web app can use this entry.
+// Isomorphic helpers: no `node:` or sibling relative imports, so both the Web
+// app and direct Node type-stripping callers can load this entry.
+
+export const REQUEST_ID_HEADER = "x-request-id";
+
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
+
+export interface RequestLogEvent {
+  readonly requestId: string;
+  readonly method: string;
+  readonly path: string;
+  readonly status: number;
+  readonly durationMs: number;
+}
+
+/** Keeps a caller-supplied request id when it is safe to log and correlate. */
+export function acceptRequestId(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? "";
+  return REQUEST_ID_PATTERN.test(trimmed) ? trimmed : undefined;
+}
 
 /** A plain object or class instance; arrays and null are rejected. */
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
