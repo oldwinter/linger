@@ -118,3 +118,51 @@ func TestBriefingRevokedDuringReadDropsAllLines(t *testing.T) {
 		t.Fatal(lines, err)
 	}
 }
+
+func TestBriefingUpdateAndDeleteShareVersion(t *testing.T) {
+	t.Parallel()
+	s, q := newTestService()
+	ctx := context.Background()
+	q.allowSource("tenant", "owner", "room", "msg")
+	w, err := s.Create(ctx, "tenant", "owner", CreateInput{
+		SourceRoomID: "room", SourceMessageID: "msg", Title: "Commute", HTMLFragment: "<div></div>",
+		Summary: &Summary{Briefing: &Briefing{Days: 7, Seconds: 45, RoomIDs: []string{"room"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Delete(ctx, "tenant", "owner", w.ID, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unversioned delete: %v", err)
+	}
+	if err := s.Delete(ctx, "tenant", "other", w.ID, &w.UpdatedAt); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-owner delete: %v", err)
+	}
+	if err := s.Delete(ctx, "other", "owner", w.ID, &w.UpdatedAt); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant delete: %v", err)
+	}
+	start := make(chan struct{})
+	updated, deleted := make(chan error, 1), make(chan error, 1)
+	title := "On the train"
+	go func() {
+		<-start
+		_, err := s.Update(ctx, "tenant", "owner", w.ID, UpdateInput{Title: &title, ExpectedUpdatedAt: &w.UpdatedAt})
+		updated <- err
+	}()
+	go func() {
+		<-start
+		deleted <- s.Delete(ctx, "tenant", "owner", w.ID, &w.UpdatedAt)
+	}()
+	close(start)
+	updateErr, deleteErr := <-updated, <-deleted
+	result, err := s.List(ctx, "tenant", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updateErr == nil && errors.Is(deleteErr, ErrConflict) && len(result.Items) == 1 && result.Items[0].Title == title {
+		return
+	}
+	if deleteErr == nil && errors.Is(updateErr, ErrNotFound) && len(result.Items) == 0 {
+		return
+	}
+	t.Fatalf("update=%v delete=%v remaining=%+v", updateErr, deleteErr, result.Items)
+}

@@ -3,7 +3,8 @@ package app
 import (
 	"errors"
 	"net/http"
-	"time"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/pinnedwidget"
@@ -113,16 +114,16 @@ func (a *App) deletePinnedWidget(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var expected *time.Time
-	if value, ok := c.GetQuery("expected_updated_at"); ok {
-		t, err := time.Parse(time.RFC3339Nano, value)
-		if err != nil {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid card version")
-			return
-		}
-		expected = &t
+	params := contractParams[httpapi.DeletePinnedWidgetParams](c)
+	// The binder accepts date-only values and uses the first repeated value.
+	// A malformed query must never become an unconditional legacy deletion.
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	values := query["expected_updated_at"]
+	if err != nil || len(values) > 1 || (len(values) == 1 && (params.ExpectedUpdatedAt == nil || !strings.Contains(values[0], "T"))) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid card version")
+		return
 	}
-	err := a.pinnedWidgets.Delete(c.Request.Context(), tenantID, ownerID, c.Param("widgetId"), expected)
+	err = a.pinnedWidgets.Delete(c.Request.Context(), tenantID, ownerID, c.Param("widgetId"), params.ExpectedUpdatedAt)
 	if a.writePinnedWidgetError(c, "delete pinned widget", err) {
 		return
 	}
