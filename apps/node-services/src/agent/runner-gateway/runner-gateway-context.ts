@@ -42,6 +42,7 @@ import {
   type LocalRuntimeModelCatalog,
 } from "./local-computer-management.js";
 import type { LocalComputerRegistry } from "./local-computer-registry.js";
+import type { EstimatedContextBreakdown } from "./estimated-context-breakdown.js";
 import type { RunnerCliCredentials } from "./runner-cli-credentials.js";
 import type { RunnerConnections } from "./runner-connections.js";
 import type { RunnerDebugInspection } from "./runner-debug-inspection.js";
@@ -204,6 +205,7 @@ export interface RunnerRunOperationRecord {
   /** The Runtime turn the Operation started, once the Daemon reported it. */
   readonly turnId?: string;
   readonly usage?: readonly Record<string, unknown>[];
+  readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
 }
 
 export interface RunnerModelInvokeUsageEvent {
@@ -212,6 +214,7 @@ export interface RunnerModelInvokeUsageEvent {
   readonly model?: string;
   readonly outcome: ModelInvoked["outcome"];
   readonly usage: NonNullable<ModelInvoked["usage"]>;
+  readonly tenantId?: string;
 }
 
 export interface RunnerSessionCompactUsageEvent {
@@ -220,6 +223,7 @@ export interface RunnerSessionCompactUsageEvent {
   readonly model?: string;
   readonly usage?: RunTokenCounts;
   readonly usageEntries?: readonly SessionCompactedUsageEntry[];
+  readonly tenantId?: string;
 }
 
 export interface RunnerGatewayOptions {

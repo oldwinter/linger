@@ -68,6 +68,7 @@ export type ServiceFeature =
   | "antigravity_usage_provider"
   | "herdr_core_status_kind"
   | "pi_usage_provider"
+  | "byor_usage_provider"
   | "model_invoke_usage_details"
   | "session_compact_usage"
   | "local_voice_asr"
@@ -1930,7 +1931,16 @@ export type RunUsage = [
     output: NonNegativeInteger;
     reasoning?: NonNegativeInteger;
     model: string;
-    provider: "openai" | "anthropic" | "antigravity" | "pi" | "unknown";
+    provider:
+      | "openai"
+      | "anthropic"
+      | "antigravity"
+      | "pi"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes"
+      | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
   },
@@ -1941,7 +1951,16 @@ export type RunUsage = [
     output: NonNegativeInteger;
     reasoning?: NonNegativeInteger;
     model: string;
-    provider: "openai" | "anthropic" | "antigravity" | "pi" | "unknown";
+    provider:
+      | "openai"
+      | "anthropic"
+      | "antigravity"
+      | "pi"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes"
+      | "unknown";
     last?: RunTokenCounts1;
     compaction_count?: NonNegativeInteger;
   }[],

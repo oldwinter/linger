@@ -331,7 +331,7 @@ WHERE run_id=$4::text
   AND context_key=$5::text
   AND status='queued'
   AND agent_document_run_claimable(agent_local_runs.run_id,agent_local_runs.context_key)
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
 `
 
 type ClaimAgentLocalRunParams struct {
@@ -376,6 +376,7 @@ func (q *Queries) ClaimAgentLocalRun(ctx context.Context, arg ClaimAgentLocalRun
 		&i.ContextID,
 		&i.PolicyMode,
 		&i.ExternalTaint,
+		&i.EstimatedContextBreakdown,
 	)
 	return i, err
 }
@@ -516,7 +517,7 @@ SELECT
     )
 FROM agent_execution_contexts ctx
 WHERE ctx.context_key = $2::text
-RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint
+RETURNING run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
 `
 
 type CreateAgentLocalRunParams struct {
@@ -552,6 +553,7 @@ func (q *Queries) CreateAgentLocalRun(ctx context.Context, arg CreateAgentLocalR
 		&i.ContextID,
 		&i.PolicyMode,
 		&i.ExternalTaint,
+		&i.EstimatedContextBreakdown,
 	)
 	return i, err
 }
@@ -834,7 +836,7 @@ func (q *Queries) GetAgentExecutionContextRuntimeEventCount(ctx context.Context,
 }
 
 const getAgentLocalRun = `-- name: GetAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown
 FROM agent_local_runs
 WHERE context_key=$1::text
   AND run_id=$2::text
@@ -873,6 +875,7 @@ func (q *Queries) GetAgentLocalRun(ctx context.Context, arg GetAgentLocalRunPara
 		&i.ContextID,
 		&i.PolicyMode,
 		&i.ExternalTaint,
+		&i.EstimatedContextBreakdown,
 	)
 	return i, err
 }
@@ -1775,7 +1778,7 @@ func (q *Queries) GetRoomRunStatusForAccount(ctx context.Context, arg GetRoomRun
 }
 
 const getRunningAgentLocalRun = `-- name: GetRunningAgentLocalRun :one
-SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint FROM agent_local_runs
+SELECT run_id, context_key, status, terminal, created_at, updated_at, started_at, finished_at, attempt_count, cancellation_requested, epoch, claim_id, claim_configuration_revision, usage, status_room_id, claim_profile_revision, turn_ids, visibility_kind, queue_ahead, visibility_title, context_kind, context_id, policy_mode, external_taint, estimated_context_breakdown FROM agent_local_runs
 WHERE context_key=$1::text AND status='running'
 LIMIT 1
 `
@@ -1808,6 +1811,7 @@ func (q *Queries) GetRunningAgentLocalRun(ctx context.Context, contextKey string
 		&i.ContextID,
 		&i.PolicyMode,
 		&i.ExternalTaint,
+		&i.EstimatedContextBreakdown,
 	)
 	return i, err
 }
@@ -2707,28 +2711,33 @@ SELECT run.context_key,
        run.run_id,
        run.status,
        run.usage,
+       run.estimated_context_breakdown,
        run.created_at,
        run.finished_at,
        run.updated_at
 FROM agent_local_runs run
 WHERE run.context_key = ANY($1::text[])
-  AND run.usage IS NOT NULL
-  AND run.usage <> '{}'::jsonb
+  AND (
+      (run.usage IS NOT NULL AND run.usage <> '{}'::jsonb)
+      OR run.estimated_context_breakdown IS NOT NULL
+  )
 ORDER BY run.context_key, run.created_at, run.run_id
 `
 
 type ListAgentLocalRunUsagesByContextKeysRow struct {
-	ContextKey string             `json:"context_key"`
-	RunID      string             `json:"run_id"`
-	Status     string             `json:"status"`
-	Usage      []byte             `json:"usage"`
-	CreatedAt  pgtype.Timestamptz `json:"created_at"`
-	FinishedAt pgtype.Timestamptz `json:"finished_at"`
-	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+	ContextKey                string             `json:"context_key"`
+	RunID                     string             `json:"run_id"`
+	Status                    string             `json:"status"`
+	Usage                     []byte             `json:"usage"`
+	EstimatedContextBreakdown []byte             `json:"estimated_context_breakdown"`
+	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
+	FinishedAt                pgtype.Timestamptz `json:"finished_at"`
+	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`
 }
 
-// Persisted non-empty usage payloads for the given Execution Contexts, oldest
-// first so callers can aggregate cumulative session usage and take the latest turn.
+// Persisted non-empty usage or estimated context breakdown payloads for the
+// given Execution Contexts, oldest first so callers can aggregate cumulative
+// session usage and take the latest turn.
 func (q *Queries) ListAgentLocalRunUsagesByContextKeys(ctx context.Context, contextKeys []string) ([]ListAgentLocalRunUsagesByContextKeysRow, error) {
 	rows, err := q.db.Query(ctx, listAgentLocalRunUsagesByContextKeys, contextKeys)
 	if err != nil {
@@ -2743,6 +2752,7 @@ func (q *Queries) ListAgentLocalRunUsagesByContextKeys(ctx context.Context, cont
 			&i.RunID,
 			&i.Status,
 			&i.Usage,
+			&i.EstimatedContextBreakdown,
 			&i.CreatedAt,
 			&i.FinishedAt,
 			&i.UpdatedAt,
@@ -3963,6 +3973,445 @@ func (q *Queries) ListTaskContextMetadata(ctx context.Context, taskIds []string)
 	return items, nil
 }
 
+const listTenantUsageAgentAvgDurationForAccount = `-- name: ListTenantUsageAgentAvgDurationForAccount :many
+SELECT context.agent_actor_id,
+       coalesce(
+           round(
+               avg(
+                   greatest(
+                       0,
+                       extract(epoch FROM (run.finished_at - coalesce(run.started_at, run.created_at))) * 1000
+                   )
+               )
+           )::bigint,
+           0::bigint
+       )::bigint AS avg_duration_ms
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = $2::text
+  AND run.finished_at IS NOT NULL
+  AND run.created_at >= $3::timestamptz
+  AND ($4::text = '' OR context.agent_actor_id = $4::text)
+  AND (
+      $5::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = $5::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+GROUP BY context.agent_actor_id
+`
+
+type ListTenantUsageAgentAvgDurationForAccountParams struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RoomID       string             `json:"room_id"`
+}
+
+type ListTenantUsageAgentAvgDurationForAccountRow struct {
+	AgentActorID  string `json:"agent_actor_id"`
+	AvgDurationMs int64  `json:"avg_duration_ms"`
+}
+
+// Per-agent average duration in milliseconds across visible finished runs.
+func (q *Queries) ListTenantUsageAgentAvgDurationForAccount(ctx context.Context, arg ListTenantUsageAgentAvgDurationForAccountParams) ([]ListTenantUsageAgentAvgDurationForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageAgentAvgDurationForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.Since,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageAgentAvgDurationForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageAgentAvgDurationForAccountRow
+		if err := rows.Scan(&i.AgentActorID, &i.AvgDurationMs); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantUsageBucketsForAccount = `-- name: ListTenantUsageBucketsForAccount :many
+SELECT bucket.bucket_day,
+       bucket.agent_actor_id,
+       coalesce(agent_actor.display_name, '')::text AS agent_display_name,
+       bucket.room_id,
+       bucket.workload_kind,
+       bucket.provider,
+       bucket.model,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       bucket.input_tokens,
+       bucket.cache_read_tokens,
+       bucket.cache_write_tokens,
+       bucket.output_tokens,
+       bucket.reasoning_tokens,
+       bucket.local_tokens,
+       bucket.cloud_tokens,
+       bucket.run_count,
+       bucket.succeeded_count,
+       bucket.failed_count,
+       bucket.canceled_count,
+       bucket.compaction_count,
+       bucket.estimated_cost_microusd
+FROM agent_usage_buckets bucket
+JOIN actors caller
+  ON caller.tenant_id = bucket.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+LEFT JOIN actors agent_actor
+  ON agent_actor.id = bucket.agent_actor_id
+ AND agent_actor.tenant_id = bucket.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = bucket.agent_actor_id
+ AND registration.tenant_id = bucket.tenant_id
+ AND registration.status = 'active'
+WHERE bucket.tenant_id = $2::text
+  AND bucket.bucket_day >= $3::date
+  AND ($4::text = '' OR bucket.agent_actor_id = $4::text)
+  AND ($5::text = '' OR bucket.room_id = $5::text)
+  AND (
+      (
+          bucket.agent_actor_id = ''
+          AND $4::text = ''
+          AND $5::text = ''
+      )
+      OR registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          bucket.room_id <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(bucket.room_id)
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY bucket.bucket_day ASC, bucket.agent_actor_id, bucket.provider, bucket.model
+`
+
+type ListTenantUsageBucketsForAccountParams struct {
+	AccountID    string      `json:"account_id"`
+	TenantID     string      `json:"tenant_id"`
+	SinceDay     pgtype.Date `json:"since_day"`
+	AgentActorID string      `json:"agent_actor_id"`
+	RoomID       string      `json:"room_id"`
+}
+
+type ListTenantUsageBucketsForAccountRow struct {
+	BucketDay             pgtype.Date `json:"bucket_day"`
+	AgentActorID          string      `json:"agent_actor_id"`
+	AgentDisplayName      string      `json:"agent_display_name"`
+	RoomID                string      `json:"room_id"`
+	WorkloadKind          string      `json:"workload_kind"`
+	Provider              string      `json:"provider"`
+	Model                 string      `json:"model"`
+	RuntimeType           string      `json:"runtime_type"`
+	RuntimeModel          string      `json:"runtime_model"`
+	InputTokens           int64       `json:"input_tokens"`
+	CacheReadTokens       int64       `json:"cache_read_tokens"`
+	CacheWriteTokens      int64       `json:"cache_write_tokens"`
+	OutputTokens          int64       `json:"output_tokens"`
+	ReasoningTokens       int64       `json:"reasoning_tokens"`
+	LocalTokens           int64       `json:"local_tokens"`
+	CloudTokens           int64       `json:"cloud_tokens"`
+	RunCount              int64       `json:"run_count"`
+	SucceededCount        int64       `json:"succeeded_count"`
+	FailedCount           int64       `json:"failed_count"`
+	CanceledCount         int64       `json:"canceled_count"`
+	CompactionCount       int64       `json:"compaction_count"`
+	EstimatedCostMicrousd int64       `json:"estimated_cost_microusd"`
+}
+
+// Fast daily rollup query against agent_usage_buckets for 7d/30d/90d tenant
+// usage analytics with strict tenant and account visibility isolation.
+func (q *Queries) ListTenantUsageBucketsForAccount(ctx context.Context, arg ListTenantUsageBucketsForAccountParams) ([]ListTenantUsageBucketsForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageBucketsForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.SinceDay,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageBucketsForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageBucketsForAccountRow
+		if err := rows.Scan(
+			&i.BucketDay,
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.RoomID,
+			&i.WorkloadKind,
+			&i.Provider,
+			&i.Model,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.InputTokens,
+			&i.CacheReadTokens,
+			&i.CacheWriteTokens,
+			&i.OutputTokens,
+			&i.ReasoningTokens,
+			&i.LocalTokens,
+			&i.CloudTokens,
+			&i.RunCount,
+			&i.SucceededCount,
+			&i.FailedCount,
+			&i.CanceledCount,
+			&i.CompactionCount,
+			&i.EstimatedCostMicrousd,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantUsageFailureCodesForAccount = `-- name: ListTenantUsageFailureCodesForAccount :many
+SELECT coalesce(NULLIF(btrim(run.terminal->'failure'->>'code'), ''), 'unknown_error')::text AS failure_code,
+       count(*)::bigint AS failure_count
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = $2::text
+  AND run.status = 'failed'
+  AND run.created_at >= $3::timestamptz
+  AND ($4::text = '' OR context.agent_actor_id = $4::text)
+  AND (
+      $5::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = $5::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+GROUP BY 1
+ORDER BY failure_count DESC, failure_code ASC
+`
+
+type ListTenantUsageFailureCodesForAccountParams struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RoomID       string             `json:"room_id"`
+}
+
+type ListTenantUsageFailureCodesForAccountRow struct {
+	FailureCode  string `json:"failure_code"`
+	FailureCount int64  `json:"failure_count"`
+}
+
+// Aggregated failure-code counts over visible failed runs in the window.
+func (q *Queries) ListTenantUsageFailureCodesForAccount(ctx context.Context, arg ListTenantUsageFailureCodesForAccountParams) ([]ListTenantUsageFailureCodesForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageFailureCodesForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.Since,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageFailureCodesForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageFailureCodesForAccountRow
+		if err := rows.Scan(&i.FailureCode, &i.FailureCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listTenantUsageRecentRunsForAccount = `-- name: ListTenantUsageRecentRunsForAccount :many
+SELECT run.run_id,
+       context.agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status,
+       run.usage,
+       run.terminal,
+       run.created_at,
+       run.started_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN actors agent_actor
+  ON agent_actor.id = context.agent_actor_id
+ AND agent_actor.tenant_id = context.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = $2::text
+  AND run.created_at >= $3::timestamptz
+  AND ($4::text = '' OR context.agent_actor_id = $4::text)
+  AND (
+      $5::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = $5::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY run.created_at DESC, run.run_id DESC
+LIMIT 10
+`
+
+type ListTenantUsageRecentRunsForAccountParams struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	AgentActorID string             `json:"agent_actor_id"`
+	RoomID       string             `json:"room_id"`
+}
+
+type ListTenantUsageRecentRunsForAccountRow struct {
+	RunID            string             `json:"run_id"`
+	AgentActorID     string             `json:"agent_actor_id"`
+	AgentDisplayName string             `json:"agent_display_name"`
+	EffectiveRoomID  string             `json:"effective_room_id"`
+	RuntimeType      string             `json:"runtime_type"`
+	RuntimeModel     string             `json:"runtime_model"`
+	Status           string             `json:"status"`
+	Usage            []byte             `json:"usage"`
+	Terminal         []byte             `json:"terminal"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	FinishedAt       pgtype.Timestamptz `json:"finished_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Latest 10 visible Agent Local Runs within the requested window for recent-run
+// sparklines and diagnostics without scanning full history.
+func (q *Queries) ListTenantUsageRecentRunsForAccount(ctx context.Context, arg ListTenantUsageRecentRunsForAccountParams) ([]ListTenantUsageRecentRunsForAccountRow, error) {
+	rows, err := q.db.Query(ctx, listTenantUsageRecentRunsForAccount,
+		arg.AccountID,
+		arg.TenantID,
+		arg.Since,
+		arg.AgentActorID,
+		arg.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTenantUsageRecentRunsForAccountRow{}
+	for rows.Next() {
+		var i ListTenantUsageRecentRunsForAccountRow
+		if err := rows.Scan(
+			&i.RunID,
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.EffectiveRoomID,
+			&i.RuntimeType,
+			&i.RuntimeModel,
+			&i.Status,
+			&i.Usage,
+			&i.Terminal,
+			&i.CreatedAt,
+			&i.StartedAt,
+			&i.FinishedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTenantUsageRunsForAccount = `-- name: ListTenantUsageRunsForAccount :many
 SELECT run.run_id,
        context.agent_actor_id,
@@ -4596,7 +5045,7 @@ func (q *Queries) LockMetaContextsForRoomMemberships(ctx context.Context, arg Lo
 }
 
 const lockNextQueuedAgentLocalRun = `-- name: LockNextQueuedAgentLocalRun :one
-SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids, run.visibility_kind, run.queue_ahead, run.visibility_title, run.context_kind, run.context_id, run.policy_mode, run.external_taint
+SELECT run.run_id, run.context_key, run.status, run.terminal, run.created_at, run.updated_at, run.started_at, run.finished_at, run.attempt_count, run.cancellation_requested, run.epoch, run.claim_id, run.claim_configuration_revision, run.usage, run.status_room_id, run.claim_profile_revision, run.turn_ids, run.visibility_kind, run.queue_ahead, run.visibility_title, run.context_kind, run.context_id, run.policy_mode, run.external_taint, run.estimated_context_breakdown
 FROM agent_local_runs run
 WHERE run.context_key=$1::text AND run.status='queued'
   AND agent_document_run_claimable(run.run_id,run.context_key)
@@ -4634,6 +5083,7 @@ func (q *Queries) LockNextQueuedAgentLocalRun(ctx context.Context, contextKey st
 		&i.ContextID,
 		&i.PolicyMode,
 		&i.ExternalTaint,
+		&i.EstimatedContextBreakdown,
 	)
 	return i, err
 }

@@ -269,7 +269,7 @@ tenantUsageSummary:
       - name: range
         in: query
         required: false
-        description: Time window to aggregate (7d or 30d; defaults to 7d).
+        description: Time window to aggregate (7d, 30d, or 90d; defaults to 7d).
         schema:
           $ref: "../components/room-run-control.yaml#/components/schemas/TenantUsageSummaryRange"
       - name: agent_actor_id

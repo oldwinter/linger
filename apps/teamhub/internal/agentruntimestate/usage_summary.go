@@ -12,65 +12,6 @@ import (
 
 const maxTenantUsageRecentRuns = 10
 
-// modelPricingRates holds per-million-token USD rates for cloud cost estimation
-// and local-inference counterfactual savings calculation.
-type modelPricingRates struct {
-	inputPerMillion      float64
-	cacheReadPerMillion  float64
-	cacheWritePerMillion float64
-	outputPerMillion     float64
-}
-
-// Baseline counterfactual rate (Claude Sonnet class) used when estimating USD
-// saved by local inference runs.
-var defaultLocalCounterfactualPricing = modelPricingRates{
-	inputPerMillion:      3.00,
-	cacheReadPerMillion:  0.30,
-	cacheWritePerMillion: 3.75,
-	outputPerMillion:     15.00,
-}
-
-func pricingForUsageModel(provider, model string) modelPricingRates {
-	lowerModel := strings.ToLower(strings.TrimSpace(model))
-	lowerProvider := strings.ToLower(strings.TrimSpace(provider))
-	switch {
-	case strings.Contains(lowerModel, "opus"):
-		return modelPricingRates{inputPerMillion: 15.0, cacheReadPerMillion: 1.5, cacheWritePerMillion: 18.75, outputPerMillion: 75.0}
-	case strings.Contains(lowerModel, "haiku"):
-		return modelPricingRates{inputPerMillion: 0.80, cacheReadPerMillion: 0.08, cacheWritePerMillion: 1.0, outputPerMillion: 4.0}
-	case strings.Contains(lowerModel, "sonnet") || lowerProvider == "anthropic":
-		return defaultLocalCounterfactualPricing
-	case strings.Contains(lowerModel, "gpt-5-mini") || strings.Contains(lowerModel, "gpt-4.1-mini") || strings.Contains(lowerModel, "gpt-4o-mini"):
-		return modelPricingRates{inputPerMillion: 0.40, cacheReadPerMillion: 0.10, cacheWritePerMillion: 0.40, outputPerMillion: 1.60}
-	case strings.Contains(lowerModel, "gpt-5") || strings.Contains(lowerModel, "codex") || strings.Contains(lowerModel, "o3") || strings.Contains(lowerModel, "o4"):
-		return modelPricingRates{inputPerMillion: 1.25, cacheReadPerMillion: 0.125, cacheWritePerMillion: 1.25, outputPerMillion: 10.0}
-	case strings.Contains(lowerModel, "gpt-4.1") || strings.Contains(lowerModel, "gpt-4o") || lowerProvider == "openai":
-		return modelPricingRates{inputPerMillion: 2.00, cacheReadPerMillion: 0.50, cacheWritePerMillion: 2.00, outputPerMillion: 8.00}
-	case strings.Contains(lowerModel, "gemini") && strings.Contains(lowerModel, "flash"):
-		return modelPricingRates{inputPerMillion: 0.30, cacheReadPerMillion: 0.075, cacheWritePerMillion: 0.30, outputPerMillion: 2.50}
-	case strings.Contains(lowerModel, "gemini") || lowerProvider == "antigravity":
-		return modelPricingRates{inputPerMillion: 1.25, cacheReadPerMillion: 0.31, cacheWritePerMillion: 1.25, outputPerMillion: 10.0}
-	case strings.Contains(lowerModel, "deepseek"):
-		return modelPricingRates{inputPerMillion: 0.55, cacheReadPerMillion: 0.14, cacheWritePerMillion: 0.55, outputPerMillion: 2.19}
-	case strings.Contains(lowerModel, "qwen"):
-		return modelPricingRates{inputPerMillion: 0.40, cacheReadPerMillion: 0.10, cacheWritePerMillion: 0.40, outputPerMillion: 1.60}
-	default:
-		return defaultLocalCounterfactualPricing
-	}
-}
-
-func estimateTokenCostUSD(rates modelPricingRates, input, cacheRead, cacheWrite, output int64) float64 {
-	const perMillion = 1_000_000.0
-	cost := (float64(max(input, 0))*rates.inputPerMillion +
-		float64(max(cacheRead, 0))*rates.cacheReadPerMillion +
-		float64(max(cacheWrite, 0))*rates.cacheWritePerMillion +
-		float64(max(output, 0))*rates.outputPerMillion) / perMillion
-	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
-		return 0
-	}
-	return cost
-}
-
 func roundFourDecimals(value float64) float64 {
 	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
 		return 0
@@ -104,6 +45,57 @@ type TenantUsageSummaryInput struct {
 	Runs     []TenantUsageRunRow
 }
 
+// TenantUsageBucketRow carries one daily agent_usage_buckets rollup row visible
+// to the requesting Account.
+type TenantUsageBucketRow struct {
+	BucketDay             pgtype.Date
+	AgentActorID          string
+	AgentDisplayName      string
+	RoomID                string
+	WorkloadKind          string
+	Provider              string
+	Model                 string
+	RuntimeType           string
+	RuntimeModel          string
+	InputTokens           int64
+	CacheReadTokens       int64
+	CacheWriteTokens      int64
+	OutputTokens          int64
+	ReasoningTokens       int64
+	LocalTokens           int64
+	CloudTokens           int64
+	RunCount              int64
+	SucceededCount        int64
+	FailedCount           int64
+	CanceledCount         int64
+	CompactionCount       int64
+	EstimatedCostMicrousd int64
+}
+
+// TenantUsageFailureCodeRow carries one aggregated failure-code count for a window.
+type TenantUsageFailureCodeRow struct {
+	Code  string
+	Count int64
+}
+
+// TenantUsageAgentDurationRow carries one per-agent average run duration in ms.
+type TenantUsageAgentDurationRow struct {
+	AgentActorID  string
+	AvgDurationMs int64
+}
+
+// TenantUsageBucketSummaryInput holds durable rollup inputs for
+// BuildTenantUsageSummaryFromBuckets.
+type TenantUsageBucketSummaryInput struct {
+	TenantID       string
+	Range          httpapi.TenantUsageSummaryRange
+	Now            time.Time
+	Buckets        []TenantUsageBucketRow
+	RecentRuns     []TenantUsageRunRow
+	FailureCodes   []TenantUsageFailureCodeRow
+	AgentDurations []TenantUsageAgentDurationRow
+}
+
 type usageAgentAcc struct {
 	agentActorID     string
 	agentDisplayName string
@@ -117,33 +109,246 @@ type usageAgentAcc struct {
 	failedRuns       int64
 	durationSumMs    int64
 	durationCount    int64
+	avgDurationMs    int64
 	cloudCostUSD     float64
 	localSavingsUSD  float64
 }
 
 type usageModelAcc struct {
-	provider        string
-	model           string
-	isLocal         bool
-	totalTokens     int64
-	cacheReadTokens int64
-	promptTokens    int64
-	runs            int64
-	cloudCostUSD    float64
-	localSavingsUSD float64
+	provider             string
+	model                string
+	isLocal              bool
+	totalTokens          int64
+	cachedInputTokens    int64
+	uncachedInputTokens  int64
+	outputTokens         int64
+	cacheReadTokens      int64
+	promptTokens         int64
+	runs                 int64
+	cloudCostUSD         float64
+	cloudCachedCostUSD   float64
+	cloudUncachedCostUSD float64
+	localSavingsUSD      float64
+	pricingEstimated     bool
+}
+
+// NormalizeTenantUsageRange normalizes a TenantUsageSummaryRange value,
+// defaulting unrecognized inputs to 7d.
+func NormalizeTenantUsageRange(r httpapi.TenantUsageSummaryRange) httpapi.TenantUsageSummaryRange {
+	switch r {
+	case httpapi.TenantUsageSummaryRange30d, httpapi.TenantUsageSummaryRange90d:
+		return r
+	default:
+		return httpapi.TenantUsageSummaryRange7d
+	}
 }
 
 // TenantUsageRangeDays converts a TenantUsageSummaryRange enum into calendar days.
 func TenantUsageRangeDays(r httpapi.TenantUsageSummaryRange) int {
-	if r == httpapi.TenantUsageSummaryRange30d {
+	switch r {
+	case httpapi.TenantUsageSummaryRange90d:
+		return 90
+	case httpapi.TenantUsageSummaryRange30d:
 		return 30
+	default:
+		return 7
 	}
-	return 7
 }
 
 // StartOfUTCDay returns the UTC midnight boundary for the given timestamp.
 func StartOfUTCDay(now time.Time) time.Time {
 	return now.UTC().Truncate(24 * time.Hour)
+}
+
+func initDailyBuckets(now time.Time, rangeVal httpapi.TenantUsageSummaryRange) ([]httpapi.TenantUsageDailyBucket, map[string]int) {
+	days := TenantUsageRangeDays(rangeVal)
+	todayStart := StartOfUTCDay(now)
+	firstDay := todayStart.AddDate(0, 0, -(days - 1))
+	daily := make([]httpapi.TenantUsageDailyBucket, days)
+	dailyIndex := make(map[string]int, days)
+	for i := 0; i < days; i++ {
+		dayKey := firstDay.AddDate(0, 0, i).Format("2006-01-02")
+		daily[i] = httpapi.TenantUsageDailyBucket{Date: dayKey}
+		dailyIndex[dayKey] = i
+	}
+	return daily, dailyIndex
+}
+
+// BuildTenantUsageSummaryFromBuckets projects daily agent_usage_buckets rows
+// plus lightweight recent-run, failure-code, and duration metadata into a
+// TenantUsageSummary across 7d, 30d, or 90d.
+func BuildTenantUsageSummaryFromBuckets(input TenantUsageBucketSummaryInput) httpapi.TenantUsageSummary {
+	now := input.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	rangeVal := NormalizeTenantUsageRange(input.Range)
+	daily, dailyIndex := initDailyBuckets(now, rangeVal)
+
+	avgDurationByAgent := make(map[string]int64, len(input.AgentDurations))
+	for _, row := range input.AgentDurations {
+		if row.AgentActorID != "" && row.AvgDurationMs > 0 {
+			avgDurationByAgent[row.AgentActorID] = row.AvgDurationMs
+		}
+	}
+
+	var (
+		kpi              httpapi.TenantUsageKpiSummary
+		totalPrompt      int64
+		totalCloudCost   float64
+		totalLocalSaving float64
+	)
+	agentAccs := make(map[string]*usageAgentAcc)
+	modelAccs := make(map[string]*usageModelAcc)
+
+	for _, b := range input.Buckets {
+		inTok := max(b.InputTokens, 0)
+		cacheRead := max(b.CacheReadTokens, 0)
+		cacheWrite := max(b.CacheWriteTokens, 0)
+		outTok := max(b.OutputTokens, 0)
+		promptTok := inTok + cacheRead + cacheWrite
+		entryTotal := promptTok + outTok
+		compactions := max(b.CompactionCount, 0)
+		runs := max(b.RunCount, 0)
+		succeeded := max(b.SucceededCount, 0)
+		failed := max(b.FailedCount, 0)
+		canceled := max(b.CanceledCount, 0)
+
+		providerName := strings.TrimSpace(b.Provider)
+		if providerName == "" {
+			providerName = "unknown"
+		}
+		modelName := strings.TrimSpace(b.Model)
+		if modelName == "" {
+			modelName = "unknown"
+		}
+		isLocal := b.LocalTokens > 0 && b.CloudTokens == 0
+		if b.LocalTokens == 0 && b.CloudTokens == 0 {
+			isLocal = isUsageEntryLocal(providerName, modelName, b.RuntimeType, b.RuntimeModel)
+		}
+
+		var cloudCost, cloudCachedCost, cloudUncachedCost, localSaving float64
+		pricingEstimated := false
+		if isLocal {
+			localSaving = estimateTokenCostUSD(defaultLocalCounterfactualPricing, inTok, cacheRead, cacheWrite, outTok)
+		} else {
+			match := ResolveCloudPricing(providerName, modelName)
+			pricingEstimated = !match.Matched
+			cloudCost, cloudCachedCost, cloudUncachedCost = estimateTokenCostBreakdownUSD(match.Rates, inTok, cacheRead, cacheWrite, outTok)
+			if b.EstimatedCostMicrousd > 0 && cloudCost == 0 {
+				cloudCost = float64(b.EstimatedCostMicrousd) / 1_000_000.0
+				cloudUncachedCost = cloudCost
+			}
+		}
+
+		kpi.TotalRuns += runs
+		kpi.SucceededRuns += succeeded
+		kpi.FailedRuns += failed
+		kpi.CanceledRuns += canceled
+		kpi.TotalTokens += entryTotal
+		kpi.CacheReadTokens += cacheRead
+		kpi.CompactionCount += compactions
+		totalPrompt += promptTok
+		if isLocal {
+			kpi.LocalTokens += entryTotal
+			totalLocalSaving += localSaving
+		} else {
+			kpi.CloudTokens += entryTotal
+			totalCloudCost += cloudCost
+		}
+
+		if b.BucketDay.Valid {
+			dayKey := b.BucketDay.Time.UTC().Format("2006-01-02")
+			if dayIdx, ok := dailyIndex[dayKey]; ok {
+				daily[dayIdx].Runs += runs
+				daily[dayIdx].Failures += failed
+				daily[dayIdx].Compactions += compactions
+				daily[dayIdx].OutputTokens += outTok
+				if isLocal {
+					daily[dayIdx].LocalTokens += promptTok
+				} else {
+					daily[dayIdx].CloudCachedTokens += cacheRead
+					daily[dayIdx].CloudUncachedTokens += inTok + cacheWrite
+				}
+			}
+		}
+
+		if agentID := strings.TrimSpace(b.AgentActorID); agentID != "" {
+			agentAcc, ok := agentAccs[agentID]
+			if !ok {
+				agentAcc = &usageAgentAcc{
+					agentActorID:     agentID,
+					agentDisplayName: strings.TrimSpace(b.AgentDisplayName),
+					avgDurationMs:    avgDurationByAgent[agentID],
+				}
+				agentAccs[agentID] = agentAcc
+			}
+			agentAcc.runs += runs
+			agentAcc.failedRuns += failed
+			agentAcc.totalTokens += entryTotal
+			agentAcc.cacheReadTokens += cacheRead
+			agentAcc.promptTokens += promptTok
+			agentAcc.compactions += compactions
+			if isLocal {
+				agentAcc.localTokens += entryTotal
+				agentAcc.localSavingsUSD += localSaving
+			} else {
+				agentAcc.cloudTokens += entryTotal
+				agentAcc.cloudCostUSD += cloudCost
+			}
+		}
+
+		modelKey := providerName + "\x00" + modelName
+		modelAcc, exists := modelAccs[modelKey]
+		if !exists {
+			modelAcc = &usageModelAcc{
+				provider:         providerName,
+				model:            modelName,
+				isLocal:          isLocal,
+				pricingEstimated: pricingEstimated,
+			}
+			modelAccs[modelKey] = modelAcc
+		}
+		modelAcc.totalTokens += entryTotal
+		modelAcc.cachedInputTokens += cacheRead
+		modelAcc.uncachedInputTokens += inTok + cacheWrite
+		modelAcc.outputTokens += outTok
+		modelAcc.cacheReadTokens += cacheRead
+		modelAcc.promptTokens += promptTok
+		modelAcc.runs += runs
+		modelAcc.cloudCostUSD += cloudCost
+		modelAcc.cloudCachedCostUSD += cloudCachedCost
+		modelAcc.cloudUncachedCostUSD += cloudUncachedCost
+		modelAcc.localSavingsUSD += localSaving
+		modelAcc.pricingEstimated = modelAcc.pricingEstimated || pricingEstimated
+	}
+
+	if totalPrompt > 0 {
+		kpi.CacheHitPct = roundOneDecimal(clampFloat64((float64(kpi.CacheReadTokens)/float64(totalPrompt))*100, 0, 100))
+	}
+	kpi.EstimatedCloudCostUsd = roundFourDecimals(totalCloudCost)
+	kpi.LocalSavingsUsd = roundFourDecimals(totalLocalSaving)
+
+	byFailureCode := make([]httpapi.TenantUsageFailureCodeCount, 0, len(input.FailureCodes))
+	for _, row := range input.FailureCodes {
+		code := strings.TrimSpace(row.Code)
+		if code == "" || row.Count <= 0 {
+			continue
+		}
+		byFailureCode = append(byFailureCode, httpapi.TenantUsageFailureCodeCount{
+			Code:  code,
+			Count: row.Count,
+		})
+	}
+	sort.Slice(byFailureCode, func(i, j int) bool {
+		if byFailureCode[i].Count != byFailureCode[j].Count {
+			return byFailureCode[i].Count > byFailureCode[j].Count
+		}
+		return byFailureCode[i].Code < byFailureCode[j].Code
+	})
+
+	recentRuns := buildRecentRuns(input.RecentRuns, now)
+	return finalizeTenantUsageSummary(input.TenantID, rangeVal, now, kpi, daily, agentAccs, modelAccs, byFailureCode, recentRuns)
 }
 
 // BuildTenantUsageSummary aggregates tenant-scoped run rows into KPI totals,
@@ -154,21 +359,8 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	rangeVal := input.Range
-	if rangeVal != httpapi.TenantUsageSummaryRange30d {
-		rangeVal = httpapi.TenantUsageSummaryRange7d
-	}
-	days := TenantUsageRangeDays(rangeVal)
-	todayStart := StartOfUTCDay(now)
-	firstDay := todayStart.AddDate(0, 0, -(days - 1))
-
-	daily := make([]httpapi.TenantUsageDailyBucket, days)
-	dailyIndex := make(map[string]int, days)
-	for i := 0; i < days; i++ {
-		dayKey := firstDay.AddDate(0, 0, i).Format("2006-01-02")
-		daily[i] = httpapi.TenantUsageDailyBucket{Date: dayKey}
-		dailyIndex[dayKey] = i
-	}
+	rangeVal := NormalizeTenantUsageRange(input.Range)
+	daily, dailyIndex := initDailyBuckets(now, rangeVal)
 
 	var (
 		kpi              httpapi.TenantUsageKpiSummary
@@ -266,11 +458,14 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 				}
 				isLocal := isUsageEntryLocal(providerName, modelName, run.RuntimeType, run.RuntimeModel)
 
-				var cloudCost, localSaving float64
+				var cloudCost, cloudCachedCost, cloudUncachedCost, localSaving float64
+				pricingEstimated := false
 				if isLocal {
 					localSaving = estimateTokenCostUSD(defaultLocalCounterfactualPricing, inTok, cacheRead, cacheWrite, outTok)
 				} else {
-					cloudCost = estimateTokenCostUSD(pricingForUsageModel(providerName, modelName), inTok, cacheRead, cacheWrite, outTok)
+					match := ResolveCloudPricing(providerName, modelName)
+					pricingEstimated = !match.Matched
+					cloudCost, cloudCachedCost, cloudUncachedCost = estimateTokenCostBreakdownUSD(match.Rates, inTok, cacheRead, cacheWrite, outTok)
 				}
 
 				kpi.TotalTokens += entryTotal
@@ -312,17 +507,24 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 				modelAcc, exists := modelAccs[modelKey]
 				if !exists {
 					modelAcc = &usageModelAcc{
-						provider: providerName,
-						model:    modelName,
-						isLocal:  isLocal,
+						provider:         providerName,
+						model:            modelName,
+						isLocal:          isLocal,
+						pricingEstimated: pricingEstimated,
 					}
 					modelAccs[modelKey] = modelAcc
 				}
 				modelAcc.totalTokens += entryTotal
+				modelAcc.cachedInputTokens += cacheRead
+				modelAcc.uncachedInputTokens += inTok + cacheWrite
+				modelAcc.outputTokens += outTok
 				modelAcc.cacheReadTokens += cacheRead
 				modelAcc.promptTokens += promptTok
 				modelAcc.cloudCostUSD += cloudCost
+				modelAcc.cloudCachedCostUSD += cloudCachedCost
+				modelAcc.cloudUncachedCostUSD += cloudUncachedCost
 				modelAcc.localSavingsUSD += localSaving
+				modelAcc.pricingEstimated = modelAcc.pricingEstimated || pricingEstimated
 				if _, counted := seenModelsInRun[modelKey]; !counted {
 					seenModelsInRun[modelKey] = struct{}{}
 					modelAcc.runs++
@@ -331,23 +533,7 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		}
 
 		if len(recentRuns) < maxTenantUsageRecentRuns {
-			recent := httpapi.TenantUsageRecentRun{
-				RunId:        run.RunID,
-				AgentActorId: run.AgentActorID,
-				Status:       mapRecentRunStatus(run.Status),
-				PromptTokens: runPromptTokens,
-				OutputTokens: runOutputTokens,
-				DurationMs:   durationMs,
-				CreatedAt:    runTS,
-			}
-			if roomID := strings.TrimSpace(run.EffectiveRoomID); roomID != "" {
-				recent.RoomId = &roomID
-			}
-			if failureCode != "" {
-				fc := failureCode
-				recent.FailureCode = &fc
-			}
-			recentRuns = append(recentRuns, recent)
+			recentRuns = append(recentRuns, toRecentRun(run, runTS, durationMs, runPromptTokens, runOutputTokens, failureCode))
 		}
 	}
 
@@ -357,6 +543,87 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 	kpi.EstimatedCloudCostUsd = roundFourDecimals(totalCloudCost)
 	kpi.LocalSavingsUsd = roundFourDecimals(totalLocalSaving)
 
+	byFailureCode := make([]httpapi.TenantUsageFailureCodeCount, 0, len(failureCounts))
+	for code, count := range failureCounts {
+		byFailureCode = append(byFailureCode, httpapi.TenantUsageFailureCodeCount{
+			Code:  code,
+			Count: count,
+		})
+	}
+	sort.Slice(byFailureCode, func(i, j int) bool {
+		if byFailureCode[i].Count != byFailureCode[j].Count {
+			return byFailureCode[i].Count > byFailureCode[j].Count
+		}
+		return byFailureCode[i].Code < byFailureCode[j].Code
+	})
+
+	return finalizeTenantUsageSummary(input.TenantID, rangeVal, now, kpi, daily, agentAccs, modelAccs, byFailureCode, recentRuns)
+}
+
+func buildRecentRuns(rows []TenantUsageRunRow, now time.Time) []httpapi.TenantUsageRecentRun {
+	limit := min(len(rows), maxTenantUsageRecentRuns)
+	recentRuns := make([]httpapi.TenantUsageRecentRun, 0, limit)
+	for i := 0; i < limit; i++ {
+		run := rows[i]
+		runTS := runRowTimestamp(run, now)
+		durationMs := runRowDurationMs(run)
+		var failureCode string
+		if run.Status == "failed" {
+			if failure := ExtractPublicRuntimeFailure(run.Terminal); failure != nil && strings.TrimSpace(failure.Code) != "" {
+				failureCode = strings.TrimSpace(failure.Code)
+			} else {
+				failureCode = "unknown_error"
+			}
+		}
+		var promptTokens, outputTokens int64
+		byOp := decodeRunUsageMap(run.Usage)
+		for _, opID := range sortedUsageKeys(byOp) {
+			for _, entry := range byOp[opID] {
+				promptTokens += max(entry.Input, 0) + max(entry.CacheRead, 0) + max(entry.CacheWrite, 0)
+				outputTokens += max(entry.Output, 0)
+			}
+		}
+		recentRuns = append(recentRuns, toRecentRun(run, runTS, durationMs, promptTokens, outputTokens, failureCode))
+	}
+	return recentRuns
+}
+
+func toRecentRun(
+	run TenantUsageRunRow,
+	runTS time.Time,
+	durationMs, promptTokens, outputTokens int64,
+	failureCode string,
+) httpapi.TenantUsageRecentRun {
+	recent := httpapi.TenantUsageRecentRun{
+		RunId:        run.RunID,
+		AgentActorId: run.AgentActorID,
+		Status:       mapRecentRunStatus(run.Status),
+		PromptTokens: promptTokens,
+		OutputTokens: outputTokens,
+		DurationMs:   durationMs,
+		CreatedAt:    runTS,
+	}
+	if roomID := strings.TrimSpace(run.EffectiveRoomID); roomID != "" {
+		recent.RoomId = &roomID
+	}
+	if failureCode != "" {
+		fc := failureCode
+		recent.FailureCode = &fc
+	}
+	return recent
+}
+
+func finalizeTenantUsageSummary(
+	tenantID string,
+	rangeVal httpapi.TenantUsageSummaryRange,
+	now time.Time,
+	kpi httpapi.TenantUsageKpiSummary,
+	daily []httpapi.TenantUsageDailyBucket,
+	agentAccs map[string]*usageAgentAcc,
+	modelAccs map[string]*usageModelAcc,
+	byFailureCode []httpapi.TenantUsageFailureCodeCount,
+	recentRuns []httpapi.TenantUsageRecentRun,
+) httpapi.TenantUsageSummary {
 	byAgent := make([]httpapi.TenantUsageAgentBreakdown, 0, len(agentAccs))
 	for _, acc := range agentAccs {
 		var cacheHitPct, localSharePct float64
@@ -366,8 +633,8 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		if acc.totalTokens > 0 {
 			localSharePct = roundOneDecimal(clampFloat64((float64(acc.localTokens)/float64(acc.totalTokens))*100, 0, 100))
 		}
-		var avgDurationMs int64
-		if acc.durationCount > 0 {
+		avgDurationMs := acc.avgDurationMs
+		if avgDurationMs == 0 && acc.durationCount > 0 {
 			avgDurationMs = acc.durationSumMs / acc.durationCount
 		}
 		name := acc.agentDisplayName
@@ -406,16 +673,31 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		if acc.promptTokens > 0 {
 			cacheHitPct = roundOneDecimal(clampFloat64((float64(acc.cacheReadTokens)/float64(acc.promptTokens))*100, 0, 100))
 		}
-		byModel = append(byModel, httpapi.TenantUsageModelBreakdown{
-			Provider:              acc.provider,
-			Model:                 acc.model,
-			IsLocal:               acc.isLocal,
-			TotalTokens:           acc.totalTokens,
-			CacheHitPct:           cacheHitPct,
-			Runs:                  acc.runs,
-			EstimatedCloudCostUsd: roundFourDecimals(acc.cloudCostUSD),
-			LocalSavingsUsd:       roundFourDecimals(acc.localSavingsUSD),
-		})
+		cachedIn := acc.cachedInputTokens
+		uncachedIn := acc.uncachedInputTokens
+		outTok := acc.outputTokens
+		cachedCost := roundFourDecimals(acc.cloudCachedCostUSD)
+		uncachedCost := roundFourDecimals(acc.cloudUncachedCostUSD)
+		row := httpapi.TenantUsageModelBreakdown{
+			Provider:                 acc.provider,
+			Model:                    acc.model,
+			IsLocal:                  acc.isLocal,
+			TotalTokens:              acc.totalTokens,
+			CacheHitPct:              cacheHitPct,
+			Runs:                     acc.runs,
+			EstimatedCloudCostUsd:    roundFourDecimals(acc.cloudCostUSD),
+			LocalSavingsUsd:          roundFourDecimals(acc.localSavingsUSD),
+			CachedInputTokens:        &cachedIn,
+			UncachedInputTokens:      &uncachedIn,
+			OutputTokens:             &outTok,
+			EstimatedCachedCostUsd:   &cachedCost,
+			EstimatedUncachedCostUsd: &uncachedCost,
+		}
+		if !acc.isLocal && acc.pricingEstimated {
+			estimated := true
+			row.PricingEstimated = &estimated
+		}
+		byModel = append(byModel, row)
 	}
 	sort.Slice(byModel, func(i, j int) bool {
 		if byModel[i].TotalTokens != byModel[j].TotalTokens {
@@ -430,29 +712,17 @@ func BuildTenantUsageSummary(input TenantUsageSummaryInput) httpapi.TenantUsageS
 		return byModel[i].Model < byModel[j].Model
 	})
 
-	byFailureCode := make([]httpapi.TenantUsageFailureCodeCount, 0, len(failureCounts))
-	for code, count := range failureCounts {
-		byFailureCode = append(byFailureCode, httpapi.TenantUsageFailureCodeCount{
-			Code:  code,
-			Count: count,
-		})
-	}
-	sort.Slice(byFailureCode, func(i, j int) bool {
-		if byFailureCode[i].Count != byFailureCode[j].Count {
-			return byFailureCode[i].Count > byFailureCode[j].Count
-		}
-		return byFailureCode[i].Code < byFailureCode[j].Code
-	})
-
+	catalogVersion := CloudPricingCatalogVersion
 	summary := httpapi.TenantUsageSummary{
-		TenantId:      input.TenantID,
-		Range:         rangeVal,
-		GeneratedAt:   now,
-		Kpi:           kpi,
-		Daily:         daily,
-		ByAgent:       byAgent,
-		ByModel:       byModel,
-		ByFailureCode: byFailureCode,
+		TenantId:              tenantID,
+		Range:                 rangeVal,
+		GeneratedAt:           now,
+		Kpi:                   kpi,
+		Daily:                 daily,
+		ByAgent:               byAgent,
+		ByModel:               byModel,
+		ByFailureCode:         byFailureCode,
+		PricingCatalogVersion: &catalogVersion,
 	}
 	if len(recentRuns) > 0 {
 		summary.RecentRuns = &recentRuns

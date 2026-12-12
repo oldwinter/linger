@@ -621,6 +621,7 @@ describe("RunnerGateway session compaction", () => {
           runtimeType: "claude",
           outcome: "compacted",
           model: "claude-opus-4-6",
+          tenantId: "tenant-acme",
           usage: { input: 100, cache_read: 300, cache_write: 20, output: 40 },
           usageEntries: [
             {
@@ -643,12 +644,14 @@ describe("RunnerGateway session compaction", () => {
           runtimeType: "claude",
           outcome: "nothing_to_compact",
           model: "claude-opus-4-6",
+          tenantId: "tenant-acme",
           usage: { input: 15, cache_read: 40, cache_write: 0, output: 5 },
         },
         {
           runtimeType: "claude",
           outcome: "failed",
           model: "claude-opus-4-6",
+          tenantId: "tenant-acme",
           usage: { input: 25, cache_read: 60, cache_write: 0, output: 8 },
         },
       ]);

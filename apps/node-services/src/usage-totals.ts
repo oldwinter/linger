@@ -22,6 +22,10 @@ export type UsageProviderName =
   | "anthropic"
   | "antigravity"
   | "pi"
+  | "gemini"
+  | "cursor"
+  | "opencode"
+  | "hermes"
   | "unknown";
 
 export interface UsageTotalsTokenCounts {
@@ -43,6 +47,10 @@ export interface StandaloneUsageTotalsRecorder {
     body: {
       readonly runtime_type: UsageLocalRuntimeType;
       readonly usage: Record<string, unknown>[];
+      readonly tenant_id?: string;
+      readonly agent_actor_id?: string;
+      readonly room_id?: string;
+      readonly workload_kind?: string;
     },
     signal?: AbortSignal,
   ): Promise<unknown>;
@@ -67,7 +75,7 @@ export function usageProviderForRuntime(
     case "cursor":
     case "opencode":
     case "hermes":
-      return "unknown";
+      return runtimeType;
   }
 }
 
@@ -95,6 +103,9 @@ export interface CompactionUsageInput {
 
 export interface SessionCompactUsageReport extends CompactionUsageInput {
   readonly runtimeType: UsageLocalRuntimeType;
+  readonly tenantId?: string;
+  readonly agentActorId?: string;
+  readonly roomId?: string;
 }
 
 /**
@@ -297,6 +308,10 @@ export function reportStandaloneUsageTotals(options: {
   readonly runtimeType: UsageLocalRuntimeType;
   readonly entry?: UsageTotalsEntry;
   readonly entries?: readonly UsageTotalsEntry[];
+  readonly tenantId?: string;
+  readonly agentActorId?: string;
+  readonly roomId?: string;
+  readonly workloadKind?: string;
   readonly logFields?: Readonly<Record<string, unknown>>;
 }): void {
   const usageEntries =
@@ -319,6 +334,14 @@ export function reportStandaloneUsageTotals(options: {
         {
           runtime_type: options.runtimeType,
           usage: usageEntries.map((entry) => ({ ...entry })),
+          ...(options.tenantId ? { tenant_id: options.tenantId } : {}),
+          ...(options.agentActorId
+            ? { agent_actor_id: options.agentActorId }
+            : {}),
+          ...(options.roomId ? { room_id: options.roomId } : {}),
+          ...(options.workloadKind
+            ? { workload_kind: options.workloadKind }
+            : {}),
         },
         AbortSignal.timeout(STANDALONE_USAGE_REPORT_TIMEOUT_MS),
       )
@@ -366,6 +389,10 @@ export function createTeamHubSessionCompactUsageReporter(options: {
       failureEvent: "runtime.compaction_usage_report_failed",
       runtimeType: report.runtimeType,
       entries,
+      ...(report.tenantId ? { tenantId: report.tenantId } : {}),
+      ...(report.agentActorId ? { agentActorId: report.agentActorId } : {}),
+      ...(report.roomId ? { roomId: report.roomId } : {}),
+      ...(report.tenantId ? { workloadKind: "compaction" } : {}),
       logFields: { outcome: report.outcome },
     });
   };

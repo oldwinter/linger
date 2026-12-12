@@ -33,6 +33,7 @@ const SESSION_COMPACT_REPLY_GRACE_MS = 30_000;
 interface InFlightCompaction {
   readonly runnerId: string;
   readonly connectionEpoch: number;
+  readonly tenantId?: string;
   readonly runtimeType: SessionCompact["runtime_type"];
   readonly executionContextKey: string;
   readonly fallbackModel?: string;
@@ -152,7 +153,7 @@ export class RunnerSessionCompaction {
         "Invalid session compaction command",
       );
     }
-    const outcome = this.#wait(command, options);
+    const outcome = this.#wait(command, target, options);
     try {
       await connections.sendToCurrentRunner(command);
     } catch (error) {
@@ -187,6 +188,7 @@ export class RunnerSessionCompaction {
           runtimeType: entry.runtimeType,
           outcome: envelope.outcome,
           ...(model ? { model } : {}),
+          ...(entry.tenantId ? { tenantId: entry.tenantId } : {}),
           ...(envelope.usage !== undefined ? { usage: envelope.usage } : {}),
           ...(envelope.usage_entries !== undefined &&
           envelope.usage_entries.length > 0
@@ -215,6 +217,7 @@ export class RunnerSessionCompaction {
 
   #wait(
     command: SessionCompact,
+    target: RunnerSessionCompactTarget,
     options: RunnerSessionCompactOptions,
   ): Promise<SessionCompacted> {
     return new Promise<SessionCompacted>((resolve, reject) => {
@@ -241,6 +244,7 @@ export class RunnerSessionCompaction {
       this.#inFlight.set(command.compact_id, {
         runnerId: command.runner_id,
         connectionEpoch: command.connection_epoch,
+        ...(target.tenantId ? { tenantId: target.tenantId } : {}),
         runtimeType: command.runtime_type,
         executionContextKey: command.execution_context_key,
         ...(options.fallbackModel !== undefined

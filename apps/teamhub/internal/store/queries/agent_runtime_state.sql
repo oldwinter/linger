@@ -2088,19 +2088,23 @@ WHERE room.id = sqlc.arg(room_id)::text
 ORDER BY agent_member.joined_at, agent_actor.id;
 
 -- name: ListAgentLocalRunUsagesByContextKeys :many
--- Persisted non-empty usage payloads for the given Execution Contexts, oldest
--- first so callers can aggregate cumulative session usage and take the latest turn.
+-- Persisted non-empty usage or estimated context breakdown payloads for the
+-- given Execution Contexts, oldest first so callers can aggregate cumulative
+-- session usage and take the latest turn.
 SELECT run.context_key,
        run.run_id,
        run.status,
        run.usage,
+       run.estimated_context_breakdown,
        run.created_at,
        run.finished_at,
        run.updated_at
 FROM agent_local_runs run
 WHERE run.context_key = ANY(sqlc.arg(context_keys)::text[])
-  AND run.usage IS NOT NULL
-  AND run.usage <> '{}'::jsonb
+  AND (
+      (run.usage IS NOT NULL AND run.usage <> '{}'::jsonb)
+      OR run.estimated_context_breakdown IS NOT NULL
+  )
 ORDER BY run.context_key, run.created_at, run.run_id;
 
 -- name: ListMessagesRoutineModelOverrides :many
@@ -2180,3 +2184,214 @@ WHERE context.tenant_id = sqlc.arg(tenant_id)::text
   )
 ORDER BY run.created_at DESC, run.run_id DESC
 LIMIT 5000;
+
+-- name: ListTenantUsageBucketsForAccount :many
+-- Fast daily rollup query against agent_usage_buckets for 7d/30d/90d tenant
+-- usage analytics with strict tenant and account visibility isolation.
+SELECT bucket.bucket_day,
+       bucket.agent_actor_id,
+       coalesce(agent_actor.display_name, '')::text AS agent_display_name,
+       bucket.room_id,
+       bucket.workload_kind,
+       bucket.provider,
+       bucket.model,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       bucket.input_tokens,
+       bucket.cache_read_tokens,
+       bucket.cache_write_tokens,
+       bucket.output_tokens,
+       bucket.reasoning_tokens,
+       bucket.local_tokens,
+       bucket.cloud_tokens,
+       bucket.run_count,
+       bucket.succeeded_count,
+       bucket.failed_count,
+       bucket.canceled_count,
+       bucket.compaction_count,
+       bucket.estimated_cost_microusd
+FROM agent_usage_buckets bucket
+JOIN actors caller
+  ON caller.tenant_id = bucket.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+LEFT JOIN actors agent_actor
+  ON agent_actor.id = bucket.agent_actor_id
+ AND agent_actor.tenant_id = bucket.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = bucket.agent_actor_id
+ AND registration.tenant_id = bucket.tenant_id
+ AND registration.status = 'active'
+WHERE bucket.tenant_id = sqlc.arg(tenant_id)::text
+  AND bucket.bucket_day >= sqlc.arg(since_day)::date
+  AND (sqlc.arg(agent_actor_id)::text = '' OR bucket.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+  AND (sqlc.arg(room_id)::text = '' OR bucket.room_id = sqlc.arg(room_id)::text)
+  AND (
+      (
+          bucket.agent_actor_id = ''
+          AND sqlc.arg(agent_actor_id)::text = ''
+          AND sqlc.arg(room_id)::text = ''
+      )
+      OR registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          bucket.room_id <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(bucket.room_id)
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY bucket.bucket_day ASC, bucket.agent_actor_id, bucket.provider, bucket.model;
+
+-- name: ListTenantUsageRecentRunsForAccount :many
+-- Latest 10 visible Agent Local Runs within the requested window for recent-run
+-- sparklines and diagnostics without scanning full history.
+SELECT run.run_id,
+       context.agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       run.status,
+       run.usage,
+       run.terminal,
+       run.created_at,
+       run.started_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN actors agent_actor
+  ON agent_actor.id = context.agent_actor_id
+ AND agent_actor.tenant_id = context.tenant_id
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.created_at >= sqlc.arg(since)::timestamptz
+  AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+  AND (
+      sqlc.arg(room_id)::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+ORDER BY run.created_at DESC, run.run_id DESC
+LIMIT 10;
+
+-- name: ListTenantUsageFailureCodesForAccount :many
+-- Aggregated failure-code counts over visible failed runs in the window.
+SELECT coalesce(NULLIF(btrim(run.terminal->'failure'->>'code'), ''), 'unknown_error')::text AS failure_code,
+       count(*)::bigint AS failure_count
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.status = 'failed'
+  AND run.created_at >= sqlc.arg(since)::timestamptz
+  AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+  AND (
+      sqlc.arg(room_id)::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+GROUP BY 1
+ORDER BY failure_count DESC, failure_code ASC;
+
+-- name: ListTenantUsageAgentAvgDurationForAccount :many
+-- Per-agent average duration in milliseconds across visible finished runs.
+SELECT context.agent_actor_id,
+       coalesce(
+           round(
+               avg(
+                   greatest(
+                       0,
+                       extract(epoch FROM (run.finished_at - coalesce(run.started_at, run.created_at))) * 1000
+                   )
+               )
+           )::bigint,
+           0::bigint
+       )::bigint AS avg_duration_ms
+FROM agent_local_runs run
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+JOIN actors caller
+  ON caller.tenant_id = context.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = context.agent_actor_id
+ AND registration.tenant_id = context.tenant_id
+ AND registration.status = 'active'
+WHERE context.tenant_id = sqlc.arg(tenant_id)::text
+  AND run.finished_at IS NOT NULL
+  AND run.created_at >= sqlc.arg(since)::timestamptz
+  AND (sqlc.arg(agent_actor_id)::text = '' OR context.agent_actor_id = sqlc.arg(agent_actor_id)::text)
+  AND (
+      sqlc.arg(room_id)::text = ''
+      OR coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = sqlc.arg(room_id)::text
+  )
+  AND (
+      registration.visibility_scope = 'workspace'
+      OR registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (
+          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
+          AND EXISTS (
+              SELECT 1
+              FROM active_room_members caller_member
+              WHERE caller_member.room_id = collaboration_membership_room_id(
+                  coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''))
+              )
+                AND caller_member.actor_id = caller.id
+          )
+      )
+  )
+GROUP BY context.agent_actor_id;

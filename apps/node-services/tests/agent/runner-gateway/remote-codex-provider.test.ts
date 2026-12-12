@@ -1919,6 +1919,7 @@ describe("RemoteCodexProvider session compaction", () => {
           runnerId: "runner-local",
           agentId: "agent-reviewer",
           executionContextKey: contextScope.executionContextKey,
+          tenantId: "tenant-acme",
         },
         options: {
           runtimeType: "claude",
@@ -2020,6 +2021,7 @@ describe("RemoteCodexProvider session compaction", () => {
           runnerId: "runner-local",
           agentId: "agent-reviewer",
           executionContextKey: contextScope.executionContextKey,
+          tenantId: "tenant-acme",
         },
         options: {
           runtimeType: "pi",
@@ -2033,6 +2035,7 @@ describe("RemoteCodexProvider session compaction", () => {
           runnerId: "runner-local",
           agentId: "agent-reviewer",
           executionContextKey: contextScope.executionContextKey,
+          tenantId: "tenant-acme",
         },
         options: {
           runtimeType: "antigravity",

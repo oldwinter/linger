@@ -63,6 +63,12 @@ import type {
   RunnerOperationTarget,
 } from "./runner-gateway.js";
 import { RunnerOperationError } from "./runner-gateway.js";
+import {
+  computeEstimatedContextBreakdown,
+  type ContextViewByteSummary,
+  type EstimatedContextBreakdown,
+  type EstimatedContextSkillSource,
+} from "./estimated-context-breakdown.js";
 import type { RunnerSessionCompactOutcome } from "./runner-operation.js";
 import type { AgentLogger } from "../observability/agent-log.js";
 
@@ -148,6 +154,8 @@ export interface RemoteContextRunResourceResolver {
     signal?: AbortSignal,
   ): Promise<T>;
   currentContextViewRef(): ContextViewRef;
+  currentContextViewByteSummary?(): ContextViewByteSummary | undefined;
+  mountedSkills?(): readonly EstimatedContextSkillSource[];
   resolve(
     context: ProviderRunContext,
     signal?: AbortSignal,
@@ -303,6 +311,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
           runnerId: this.#target.runnerId,
           agentId: this.#target.agentId,
           executionContextKey: this.#target.executionContextKey,
+          tenantId: this.#target.tenantId,
         },
         {
           runtimeType,
@@ -557,11 +566,26 @@ export class RemoteRuntimeProvider implements AgentProvider {
         signal,
       });
       this.#prepareReasoningEffortOverride = spec.reasoningEffortOverride;
+      const sessionOptions = this.#requireSessionOptions();
+      const contextViewBytes =
+        this.#contextRunResources.currentContextViewByteSummary?.();
+      const mountedSkills = this.#contextRunResources.mountedSkills?.();
+      const estimatedContextBreakdown =
+        contextViewBytes !== undefined || mountedSkills !== undefined
+          ? computeEstimatedContextBreakdown({
+              baseInstructions: sessionOptions.base_instructions,
+              developerInstructions: sessionOptions.developer_instructions,
+              ...(contextViewBytes ? { contextViewBytes } : {}),
+              ...(mountedSkills ? { skills: mountedSkills } : {}),
+              mcpServers: runStartContext.run_resources.mcp_servers,
+              inputText: input.text,
+            })
+          : undefined;
       operation = await this.#start(
         {
           kind: "run.start",
           runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
-          session_options: this.#requireSessionOptions(),
+          session_options: sessionOptions,
           session: mutableSession,
           ...(spec.previousSession
             ? {
@@ -578,6 +602,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         signal,
         spec.runContext.executionEpoch,
         spec,
+        estimatedContextBreakdown,
       );
       if (spec.runContext.cancellationRequested) {
         await this.#cancel(operation, "Durable user cancellation");
@@ -886,6 +911,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       | "onQueueWait"
       | "modelOverride"
     > = {},
+    estimatedContextBreakdown?: EstimatedContextBreakdown,
   ): Promise<RunnerOperation> {
     if (this.#closePromise) {
       throw new Error("Remote Codex provider is closed");
@@ -913,6 +939,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         request,
         ...(modelOverride ? { modelOverride } : {}),
         ...(permit ? { capacityPermit: permit } : {}),
+        ...(estimatedContextBreakdown ? { estimatedContextBreakdown } : {}),
       });
       this.#track(operation);
       return operation;

@@ -126,3 +126,42 @@ func TestFilterLocalRunUsageAcceptsPiAndCompactionZeroTokenEntry(t *testing.T) {
 		}
 	})
 }
+
+func TestFilterLocalRunUsageAcceptsBYORProvidersAndLegacyUnknown(t *testing.T) {
+	t.Parallel()
+
+	for _, runtimeType := range []string{"gemini", "cursor", "opencode", "hermes"} {
+		t.Run(runtimeType, func(t *testing.T) {
+			raw := json.RawMessage(`[
+				{"provider":"` + runtimeType + `","model":"model-a","input":100,"cache_read":20,"cache_write":5,"output":40,"reasoning":10},
+				{"provider":"unknown","model":"model-b","input":15,"cache_read":0,"cache_write":0,"output":5},
+				{"provider":"openai","model":"model-bad","input":10,"cache_read":0,"cache_write":0,"output":5}
+			]`)
+			usages, rejected := filterLocalRunUsage(raw, runtimeType)
+			if len(usages) != 2 || len(rejected) != 1 || rejected[0].model != "model-bad" {
+				t.Fatalf("runtime=%s usages=%+v rejected=%+v", runtimeType, usages, rejected)
+			}
+		})
+	}
+}
+
+func TestParseEstimatedContextBreakdownValidation(t *testing.T) {
+	t.Parallel()
+
+	valid := []byte(`{"system_instructions_tokens":100,"memory_tokens":50,"skills_tokens":25,"mcp_tools_tokens":75,"history_and_inbox_tokens":150,"total_estimated_tokens":400,"method":"char_estimate_v1","estimated":true}`)
+	parsed, ok := parseEstimatedContextBreakdown(valid)
+	if !ok || parsed == nil || parsed.TotalEstimatedTokens != 400 || !parsed.Estimated {
+		t.Fatalf("expected valid estimated breakdown, got parsed=%+v ok=%v", parsed, ok)
+	}
+
+	for _, bad := range []string{
+		`{"system_instructions_tokens":100,"memory_tokens":50,"skills_tokens":25,"mcp_tools_tokens":75,"history_and_inbox_tokens":150,"total_estimated_tokens":999,"method":"char_estimate_v1","estimated":true}`,
+		`{"system_instructions_tokens":100,"memory_tokens":50,"skills_tokens":25,"mcp_tools_tokens":75,"history_and_inbox_tokens":150,"total_estimated_tokens":400,"method":"char_estimate_v1","estimated":false}`,
+		`{"system_instructions_tokens":100,"memory_tokens":50,"skills_tokens":25,"mcp_tools_tokens":75,"history_and_inbox_tokens":150,"total_estimated_tokens":400,"method":"unknown","estimated":true}`,
+		`{"system_instructions_tokens":-1,"memory_tokens":0,"skills_tokens":0,"mcp_tools_tokens":0,"history_and_inbox_tokens":0,"total_estimated_tokens":-1,"method":"char_estimate_v1","estimated":true}`,
+	} {
+		if _, ok := parseEstimatedContextBreakdown([]byte(bad)); ok {
+			t.Fatalf("expected invalid breakdown to be rejected: %s", bad)
+		}
+	}
+}

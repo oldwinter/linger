@@ -199,3 +199,33 @@ func TestPiCompactionThresholdTokensBands(t *testing.T) {
 		t.Fatalf("non-Pi threshold = %d, want 0", got)
 	}
 }
+
+func TestBuildRoomAgentContextTelemetryKeepsEstimatedBreakdownSeparateFromOccupancy(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	est := []byte(`{"system_instructions_tokens":1500,"memory_tokens":600,"skills_tokens":300,"mcp_tools_tokens":450,"history_and_inbox_tokens":1150,"total_estimated_tokens":4000,"method":"char_estimate_v1","estimated":true}`)
+
+	// BYOR runtime with no provider-reported usage MUST remain unavailable even
+	// when estimated_context_breakdown is present.
+	byor := BuildRoomAgentContextTelemetry(RoomAgentContextTelemetryInput{
+		AgentActorID: "agent_gemini",
+		RuntimeType:  "gemini",
+		RuntimeModel: "gemini-2.5-pro",
+		HasContext:   true,
+		HasSession:   true,
+		Runs: []RoomContextRunUsageRow{{
+			RunID:                     "run_byor_est",
+			Status:                    "succeeded",
+			EstimatedContextBreakdown: est,
+			CreatedAt:                 pgtype.Timestamptz{Time: now, Valid: true},
+		}},
+	})
+	if byor.Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable {
+		t.Fatalf("BYOR availability = %q, want unavailable (must never mix estimate into occupancy)", byor.Availability)
+	}
+	if byor.LastUsage != nil {
+		t.Fatalf("expected nil LastUsage when provider emitted none, got %+v", byor.LastUsage)
+	}
+	if byor.EstimatedContextBreakdown == nil || byor.EstimatedContextBreakdown.TotalEstimatedTokens != 4000 || !byor.EstimatedContextBreakdown.Estimated {
+		t.Fatalf("expected estimated_context_breakdown preserved on BYOR, got %+v", byor.EstimatedContextBreakdown)
+	}
+}

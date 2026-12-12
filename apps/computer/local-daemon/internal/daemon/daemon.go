@@ -355,6 +355,9 @@ type Daemon struct {
 	// piUsageProvider holds whether the current Agent Service declared
 	// serviceFeaturePiUsageProvider in its welcome.
 	piUsageProvider atomic.Bool
+	// byorUsageProvider holds whether the current Agent Service declared
+	// serviceFeatureBYORUsageProvider in its welcome.
+	byorUsageProvider atomic.Bool
 	// modelInvokeUsageDetails holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeUsageDetails in its welcome.
 	modelInvokeUsageDetails atomic.Bool

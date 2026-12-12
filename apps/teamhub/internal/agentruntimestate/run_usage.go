@@ -8,13 +8,17 @@ import (
 	"log/slog"
 	"regexp"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 var runUsageModelPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
+// RunTokenCounts holds non-negative token counters for a single step or run aggregate.
 type RunTokenCounts struct {
 	Input      int64  `json:"input"`
 	CacheRead  int64  `json:"cache_read"`
@@ -22,12 +26,62 @@ type RunTokenCounts struct {
 	Output     int64  `json:"output"`
 	Reasoning  *int64 `json:"reasoning,omitempty"`
 }
+
+// RunUsage holds cumulative and optional last-turn token counts for one model in a Runner Operation.
 type RunUsage struct {
 	RunTokenCounts
 	Model           string          `json:"model"`
 	Provider        string          `json:"provider"`
 	Last            *RunTokenCounts `json:"last,omitempty"`
 	CompactionCount *int64          `json:"compaction_count,omitempty"`
+}
+
+// EstimatedContextBreakdown captures a pre-send byte/token estimate across
+// semantic prompt sources, strictly separate from provider-reported billing counts.
+type EstimatedContextBreakdown struct {
+	SystemInstructionsTokens int64  `json:"system_instructions_tokens"`
+	MemoryTokens             int64  `json:"memory_tokens"`
+	SkillsTokens             int64  `json:"skills_tokens"`
+	McpToolsTokens           int64  `json:"mcp_tools_tokens"`
+	HistoryAndInboxTokens    int64  `json:"history_and_inbox_tokens"`
+	TotalEstimatedTokens     int64  `json:"total_estimated_tokens"`
+	Method                   string `json:"method"`
+	Estimated                bool   `json:"estimated"`
+}
+
+func validEstimatedContextBreakdown(value EstimatedContextBreakdown) bool {
+	if value.Method != "char_estimate_v1" || !value.Estimated {
+		return false
+	}
+	for _, count := range []int64{
+		value.SystemInstructionsTokens,
+		value.MemoryTokens,
+		value.SkillsTokens,
+		value.McpToolsTokens,
+		value.HistoryAndInboxTokens,
+		value.TotalEstimatedTokens,
+	} {
+		if count < 0 || count > 9007199254740991 {
+			return false
+		}
+	}
+	sum := value.SystemInstructionsTokens +
+		value.MemoryTokens +
+		value.SkillsTokens +
+		value.McpToolsTokens +
+		value.HistoryAndInboxTokens
+	return value.TotalEstimatedTokens == sum
+}
+
+func parseEstimatedContextBreakdown(raw []byte) (*EstimatedContextBreakdown, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var breakdown EstimatedContextBreakdown
+	if strictJSON(raw, &breakdown) != nil || !validEstimatedContextBreakdown(breakdown) {
+		return nil, false
+	}
+	return &breakdown, true
 }
 
 func validTokenCounts(value RunTokenCounts) bool {
@@ -64,9 +118,248 @@ func addUsageTotals(ctx context.Context, queries *store.Queries, usages []RunUsa
 	return nil
 }
 
+func workloadKindFromContextKind(contextKind string) string {
+	switch strings.TrimSpace(contextKind) {
+	case "meta":
+		return "chat"
+	case "alter_ego":
+		return "task"
+	case "document":
+		return "document"
+	default:
+		return "run"
+	}
+}
+
+func normalizeBucketWorkloadKind(raw, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 64 {
+		return fallback
+	}
+	return trimmed
+}
+
+func utcDatePG(ts time.Time) pgtype.Date {
+	utc := ts.UTC()
+	return pgtype.Date{
+		Time:  time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC),
+		Valid: true,
+	}
+}
+
+func canonicalProviderForRuntime(runtimeType string) string {
+	switch strings.TrimSpace(runtimeType) {
+	case "codex":
+		return "openai"
+	case "claude":
+		return "anthropic"
+	case "antigravity", "pi", "gemini", "cursor", "opencode", "hermes":
+		return strings.TrimSpace(runtimeType)
+	default:
+		return "unknown"
+	}
+}
+
+func addRunUsageBuckets(ctx context.Context, queries *store.Queries, runID string, usages []RunUsage) error {
+	scope, err := queries.GetAgentLocalRunUsageBucketScope(ctx, runID)
+	if isNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	bucketTS := time.Now().UTC()
+	if scope.CreatedAt.Valid {
+		bucketTS = scope.CreatedAt.Time.UTC()
+	}
+	bucketDay := utcDatePG(bucketTS)
+	workloadKind := workloadKindFromContextKind(scope.ContextKind)
+	for _, usage := range usages {
+		inTok := max(usage.Input, 0)
+		cacheRead := max(usage.CacheRead, 0)
+		cacheWrite := max(usage.CacheWrite, 0)
+		outTok := max(usage.Output, 0)
+		var reasoning, compactions int64
+		if usage.Reasoning != nil {
+			reasoning = max(*usage.Reasoning, 0)
+		}
+		if usage.CompactionCount != nil {
+			compactions = max(*usage.CompactionCount, 0)
+		}
+		totalTokens := inTok + cacheRead + cacheWrite + outTok
+		isLocal := isUsageEntryLocal(usage.Provider, usage.Model, scope.RuntimeType, scope.RuntimeModel)
+		var localTokens, cloudTokens, costMicroUSD int64
+		if isLocal {
+			localTokens = totalTokens
+		} else {
+			cloudTokens = totalTokens
+			costMicroUSD = estimateTokenCostMicroUSD(pricingForUsageModel(usage.Provider, usage.Model), inTok, cacheRead, cacheWrite, outTok)
+		}
+		if err := queries.UpsertAgentUsageBucket(ctx, store.UpsertAgentUsageBucketParams{
+			TenantID:              scope.TenantID,
+			BucketDay:             bucketDay,
+			AgentActorID:          scope.AgentActorID,
+			RoomID:                scope.EffectiveRoomID,
+			WorkloadKind:          workloadKind,
+			Provider:              usage.Provider,
+			Model:                 usage.Model,
+			InputTokens:           inTok,
+			CacheReadTokens:       cacheRead,
+			CacheWriteTokens:      cacheWrite,
+			OutputTokens:          outTok,
+			ReasoningTokens:       reasoning,
+			LocalTokens:           localTokens,
+			CloudTokens:           cloudTokens,
+			RunCount:              0,
+			SucceededCount:        0,
+			FailedCount:           0,
+			CanceledCount:         0,
+			CompactionCount:       compactions,
+			EstimatedCostMicrousd: costMicroUSD,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordTerminalRunBucket(ctx context.Context, queries *store.Queries, runID, status string) error {
+	scope, err := queries.GetAgentLocalRunUsageBucketScope(ctx, runID)
+	if isNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	bucketTS := time.Now().UTC()
+	if scope.CreatedAt.Valid {
+		bucketTS = scope.CreatedAt.Time.UTC()
+	}
+	provider := canonicalProviderForRuntime(scope.RuntimeType)
+	model := strings.TrimSpace(scope.RuntimeModel)
+	if byOp := decodeRunUsageMap(scope.Usage); len(byOp) > 0 {
+		for _, opID := range sortedUsageKeys(byOp) {
+			if len(byOp[opID]) > 0 {
+				first := byOp[opID][0]
+				if trimmed := strings.TrimSpace(first.Provider); trimmed != "" {
+					provider = trimmed
+				}
+				if trimmed := strings.TrimSpace(first.Model); trimmed != "" {
+					model = trimmed
+				}
+				break
+			}
+		}
+	}
+	if provider == "" {
+		provider = "unknown"
+	}
+	if model == "" {
+		model = "unknown"
+	}
+	if len(provider) > 64 {
+		provider = provider[:64]
+	}
+	if len(model) > 128 {
+		model = model[:128]
+	}
+	var succeededCount, failedCount, canceledCount int64
+	switch status {
+	case "succeeded":
+		succeededCount = 1
+	case "failed":
+		failedCount = 1
+	case "canceled":
+		canceledCount = 1
+	}
+	return queries.UpsertAgentUsageBucket(ctx, store.UpsertAgentUsageBucketParams{
+		TenantID:              scope.TenantID,
+		BucketDay:             utcDatePG(bucketTS),
+		AgentActorID:          scope.AgentActorID,
+		RoomID:                scope.EffectiveRoomID,
+		WorkloadKind:          workloadKindFromContextKind(scope.ContextKind),
+		Provider:              provider,
+		Model:                 model,
+		RunCount:              1,
+		SucceededCount:        succeededCount,
+		FailedCount:           failedCount,
+		CanceledCount:         canceledCount,
+		EstimatedCostMicrousd: 0,
+	})
+}
+
+func addStandaloneUsageBuckets(ctx context.Context, queries *store.Queries, input RecordUsageTotalsInput, usages []RunUsage) error {
+	bucketDay := utcDatePG(time.Now().UTC())
+	tenantID := strings.TrimSpace(input.TenantID)
+	if len(tenantID) > 256 {
+		tenantID = tenantID[:256]
+	}
+	agentActorID := strings.TrimSpace(input.AgentActorID)
+	if len(agentActorID) > 256 {
+		agentActorID = agentActorID[:256]
+	}
+	roomID := strings.TrimSpace(input.RoomID)
+	if len(roomID) > 256 {
+		roomID = roomID[:256]
+	}
+	workloadKind := normalizeBucketWorkloadKind(input.WorkloadKind, "standalone")
+	for index, usage := range usages {
+		inTok := max(usage.Input, 0)
+		cacheRead := max(usage.CacheRead, 0)
+		cacheWrite := max(usage.CacheWrite, 0)
+		outTok := max(usage.Output, 0)
+		var reasoning, compactions int64
+		if usage.Reasoning != nil {
+			reasoning = max(*usage.Reasoning, 0)
+		}
+		if usage.CompactionCount != nil {
+			compactions = max(*usage.CompactionCount, 0)
+		}
+		totalTokens := inTok + cacheRead + cacheWrite + outTok
+		isLocal := isUsageEntryLocal(usage.Provider, usage.Model, input.RuntimeType, usage.Model)
+		var localTokens, cloudTokens, costMicroUSD int64
+		if isLocal {
+			localTokens = totalTokens
+		} else {
+			cloudTokens = totalTokens
+			costMicroUSD = estimateTokenCostMicroUSD(pricingForUsageModel(usage.Provider, usage.Model), inTok, cacheRead, cacheWrite, outTok)
+		}
+		var runCount, succeededCount int64
+		if index == 0 {
+			runCount = 1
+			succeededCount = 1
+		}
+		if err := queries.UpsertAgentUsageBucket(ctx, store.UpsertAgentUsageBucketParams{
+			TenantID:              tenantID,
+			BucketDay:             bucketDay,
+			AgentActorID:          agentActorID,
+			RoomID:                roomID,
+			WorkloadKind:          workloadKind,
+			Provider:              usage.Provider,
+			Model:                 usage.Model,
+			InputTokens:           inTok,
+			CacheReadTokens:       cacheRead,
+			CacheWriteTokens:      cacheWrite,
+			OutputTokens:          outTok,
+			ReasoningTokens:       reasoning,
+			LocalTokens:           localTokens,
+			CloudTokens:           cloudTokens,
+			RunCount:              runCount,
+			SucceededCount:        succeededCount,
+			FailedCount:           0,
+			CanceledCount:         0,
+			CompactionCount:       compactions,
+			EstimatedCostMicrousd: costMicroUSD,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // recordRunUsage writes one Runner Operation's usage onto its Run and adds it
-// to the totals once; the caller owns the transaction, so the
-// Run's usage and the totals always commit together.
+// to both agent_usage_totals and daily agent_usage_buckets once; the caller
+// owns the transaction, so the Run's usage and rollups always commit together.
 func recordRunUsage(ctx context.Context, queries *store.Queries, runID, operationID string, usages []RunUsage) error {
 	raw, err := canonicalJSON(usages)
 	if err != nil {
@@ -78,7 +371,10 @@ func recordRunUsage(ctx context.Context, queries *store.Queries, runID, operatio
 	if err != nil || recorded == 0 {
 		return err
 	}
-	return addUsageTotals(ctx, queries, usages)
+	if err := addUsageTotals(ctx, queries, usages); err != nil {
+		return err
+	}
+	return addRunUsageBuckets(ctx, queries, runID, usages)
 }
 
 const (
@@ -102,7 +398,7 @@ func validRunUsageProvider(runtimeType, provider string) bool {
 	case "pi":
 		return provider == "pi" || provider == "unknown"
 	case "gemini", "cursor", "opencode", "hermes":
-		return provider == "unknown"
+		return provider == runtimeType || provider == "unknown"
 	default:
 		return provider == "unknown"
 	}
@@ -156,13 +452,14 @@ func filterLocalRunUsage(raw json.RawMessage, runtimeType string) ([]RunUsage, [
 // Runtime turn it started, empty until the Runtime reports one. Usage is the
 // array its terminal reported; nil records the Operation as it starts.
 type RecordRunOperationInput struct {
-	ContextKey  string
-	Epoch       string
-	RunID       string
-	OperationID string
-	RuntimeType string
-	TurnID      string
-	Usage       json.RawMessage
+	ContextKey                string
+	Epoch                     string
+	RunID                     string
+	OperationID               string
+	RuntimeType               string
+	TurnID                    string
+	Usage                     json.RawMessage
+	EstimatedContextBreakdown json.RawMessage
 }
 
 func filterAndWarnRunUsage(ctx context.Context, raw json.RawMessage, runtimeType string, extraAttrs ...any) []RunUsage {
@@ -209,6 +506,24 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 				return false, err
 			}
 		}
+		if len(input.EstimatedContextBreakdown) > 0 {
+			if parsed, ok := parseEstimatedContextBreakdown(input.EstimatedContextBreakdown); ok {
+				if canonical, encErr := canonicalJSON(parsed); encErr == nil {
+					if _, err := queries.RecordAgentLocalRunEstimatedContextBreakdown(ctx, store.RecordAgentLocalRunEstimatedContextBreakdownParams{
+						EstimatedContextBreakdown: canonical,
+						RunID:                     input.RunID,
+					}); err != nil {
+						return false, err
+					}
+				}
+			} else {
+				slog.WarnContext(ctx, "agent run estimated context breakdown rejected",
+					"event", "agent_run_estimated_breakdown_rejected",
+					"operation_id", input.OperationID,
+					"run_id", input.RunID,
+				)
+			}
+		}
 		if len(input.Usage) == 0 {
 			return true, nil
 		}
@@ -222,14 +537,19 @@ func (s *Service) RecordRunOperation(ctx context.Context, input RecordRunOperati
 }
 
 // RecordUsageTotalsInput carries standalone Runtime usage (background model
-// calls, failed invocations, or idle compactions) to add to agent_usage_totals.
+// calls, failed invocations, or idle compactions) to add to agent_usage_totals
+// and daily agent_usage_buckets rollups.
 type RecordUsageTotalsInput struct {
-	RuntimeType string
-	Usage       json.RawMessage
+	RuntimeType  string
+	Usage        json.RawMessage
+	TenantID     string
+	AgentActorID string
+	RoomID       string
+	WorkloadKind string
 }
 
-// RecordUsageTotals adds validated usage entries directly to
-// agent_usage_totals without requiring a Local Run or Operation row.
+// RecordUsageTotals adds validated usage entries directly to agent_usage_totals
+// and agent_usage_buckets in the same transaction without requiring a Local Run.
 func (s *Service) RecordUsageTotals(ctx context.Context, input RecordUsageTotalsInput) error {
 	if !IsSupportedLocalRuntimeType(input.RuntimeType) || len(input.Usage) == 0 {
 		return ErrInvalid
@@ -239,7 +559,10 @@ func (s *Service) RecordUsageTotals(ctx context.Context, input RecordUsageTotals
 		return nil
 	}
 	_, err := executeTx(ctx, s, func(ctx context.Context, _ pgx.Tx, queries *store.Queries) (bool, error) {
-		return true, addUsageTotals(ctx, queries, usages)
+		if err := addUsageTotals(ctx, queries, usages); err != nil {
+			return false, err
+		}
+		return true, addStandaloneUsageBuckets(ctx, queries, input, usages)
 	})
 	return err
 }

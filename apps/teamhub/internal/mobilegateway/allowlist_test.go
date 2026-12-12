@@ -60,6 +60,9 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/local-arena/debates"},
 		{"POST", "/v0/local-arena/debates/stream"},
 		{"POST", "/v0/rooms/room_1/jury-verdicts"},
+		// Room context occupancy and tenant usage telemetry read-only routes.
+		{"GET", "/v0/rooms/room_1/context-telemetry"},
+		{"GET", "/v0/tenants/tenant_1/usage-summary"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -94,6 +97,8 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"POST", "/v0/local-arena/guard"},
 		{"GET", "/v0/rooms/room_1/jury-verdicts"},
 		{"POST", "/v0/rooms/room_1/jury-verdicts/extra"},
+		{"POST", "/v0/rooms/room_1/context-telemetry"},
+		{"POST", "/v0/tenants/ten_1/usage-summary"},
 		{"POST", "/v0/local-arena/battles"},
 		{"POST", "/v0/local-arena/battles/battle_1/vote"},
 		{"GET", "/v0/local-arena/scoreboard"},

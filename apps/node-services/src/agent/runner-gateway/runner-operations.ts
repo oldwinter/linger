@@ -459,8 +459,12 @@ export class RunnerOperations {
     const usage = operation.terminal ? operation.usage : undefined;
     if (operation.terminal && !usage) return;
     // The turn goes with run.started and usage goes alone, so a TeamHub
-    // that rejects the turn field during a rolling deploy still lands usage.
+    // that rejects optional fields during a rolling deploy still lands usage.
     const turnId = operation.terminal ? undefined : operation.turnId;
+    const estimatedContextBreakdown =
+      operation.terminal || turnId !== undefined
+        ? undefined
+        : operation.estimatedContextBreakdown;
     void record({
       contextKey: operation.start.execution_context_key,
       epoch,
@@ -473,6 +477,7 @@ export class RunnerOperations {
         : {}),
       ...(turnId ? { turnId } : {}),
       ...(usage ? { usage } : {}),
+      ...(estimatedContextBreakdown ? { estimatedContextBreakdown } : {}),
     }).catch((error: unknown) =>
       logAgentEvent("warn", "runner.operation.record_failed", {
         operationId: operation.start.operation_id,

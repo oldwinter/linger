@@ -216,4 +216,84 @@ func TestBuildRoomAgentContextTelemetryAppliesPersistedUsageUpdatedKV(t *testing
 	}
 }
 
+func TestBuildTenantUsageSummaryFromBuckets90dAndExpandedPricing(t *testing.T) {
+	now := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	day85Ago := time.Date(2026, 9, 18, 0, 0, 0, 0, time.UTC)
+	dayToday := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+
+	summary := BuildTenantUsageSummaryFromBuckets(TenantUsageBucketSummaryInput{
+		TenantID: "tenant_90d",
+		Range:    httpapi.TenantUsageSummaryRange90d,
+		Now:      now,
+		Buckets: []TenantUsageBucketRow{
+			{
+				BucketDay:        pgtype.Date{Time: day85Ago, Valid: true},
+				AgentActorID:     "agent_1",
+				AgentDisplayName: "Researcher",
+				RoomID:           "room_1",
+				WorkloadKind:     "chat",
+				Provider:         "deepseek",
+				Model:            "deepseek-reasoner",
+				InputTokens:      1_000_000,
+				CacheReadTokens:  1_000_000,
+				CacheWriteTokens: 0,
+				OutputTokens:     500_000,
+				CloudTokens:      2_500_000,
+				RunCount:         5,
+				SucceededCount:   4,
+				FailedCount:      1,
+				CompactionCount:  1,
+			},
+			{
+				BucketDay:        pgtype.Date{Time: dayToday, Valid: true},
+				AgentActorID:     "",
+				RoomID:           "",
+				WorkloadKind:     "wiki",
+				Provider:         "unknown",
+				Model:            "custom-mystery-llm",
+				InputTokens:      100_000,
+				CacheReadTokens:  0,
+				CacheWriteTokens: 0,
+				OutputTokens:     50_000,
+				CloudTokens:      150_000,
+				RunCount:         1,
+				SucceededCount:   1,
+			},
+		},
+		FailureCodes: []TenantUsageFailureCodeRow{{Code: "timeout", Count: 1}},
+		AgentDurations: []TenantUsageAgentDurationRow{
+			{AgentActorID: "agent_1", AvgDurationMs: 2500},
+		},
+	})
+
+	if summary.Range != httpapi.TenantUsageSummaryRange90d || len(summary.Daily) != 90 {
+		t.Fatalf("range=%q len(daily)=%d, want 90d/90", summary.Range, len(summary.Daily))
+	}
+	if summary.PricingCatalogVersion == nil || *summary.PricingCatalogVersion != CloudPricingCatalogVersion {
+		t.Fatalf("pricing_catalog_version = %v, want %s", summary.PricingCatalogVersion, CloudPricingCatalogVersion)
+	}
+	if summary.Kpi.TotalRuns != 6 || summary.Kpi.SucceededRuns != 5 || summary.Kpi.FailedRuns != 1 {
+		t.Fatalf("unexpected KPI runs: %+v", summary.Kpi)
+	}
+	if len(summary.ByAgent) != 1 || summary.ByAgent[0].AgentActorId != "agent_1" || summary.ByAgent[0].AvgDurationMs != 2500 {
+		t.Fatalf("expected only named agent in ByAgent, got %+v", summary.ByAgent)
+	}
+	if len(summary.ByModel) != 2 {
+		t.Fatalf("expected 2 models in ByModel, got %+v", summary.ByModel)
+	}
+	// DeepSeek Reasoner should match catalog (PricingEstimated nil/false) with explicit cached/uncached cost split.
+	ds := summary.ByModel[0]
+	if ds.Model != "deepseek-reasoner" || ds.PricingEstimated != nil {
+		t.Fatalf("expected explicit catalog match for deepseek-reasoner, got %+v", ds)
+	}
+	if ds.EstimatedCachedCostUsd == nil || *ds.EstimatedCachedCostUsd != 0.14 {
+		t.Fatalf("deepseek cached cost = %v, want 0.14", ds.EstimatedCachedCostUsd)
+	}
+	// Unknown model should be flagged PricingEstimated=true.
+	mystery := summary.ByModel[1]
+	if mystery.Model != "custom-mystery-llm" || mystery.PricingEstimated == nil || !*mystery.PricingEstimated {
+		t.Fatalf("expected PricingEstimated=true for custom-mystery-llm, got %+v", mystery)
+	}
+}
+
 func int64Ptr(v int64) *int64 { return &v }

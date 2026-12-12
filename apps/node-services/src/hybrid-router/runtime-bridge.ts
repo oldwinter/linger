@@ -168,7 +168,14 @@ function toTokenUsageRecord(params: {
     ...(params.entry.cache_read > 0
       ? { cachedInputTokens: params.entry.cache_read }
       : {}),
-    ...(executedOn === "local" ? { localModelId: params.entry.model } : {}),
+    ...(params.entry.cache_write > 0
+      ? { cacheWriteTokens: params.entry.cache_write }
+      : {}),
+    ...(executedOn === "local"
+      ? { localModelId: params.entry.model }
+      : params.entry.model
+        ? { referenceCloudModelId: params.entry.model }
+        : {}),
     timestamp: params.timestamp,
   };
 }
