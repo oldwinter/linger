@@ -1542,7 +1542,6 @@ describe("CompanionGateway end-to-end", () => {
       ["POST", "/v0/agents/ag_1/mcp-servers"],
       ["GET", "/v0/tenants/t1/external-channels"],
       ["POST", "/v0/agents/ag_1/external-channels/bindings"],
-      ["POST", "/v0/lora-forge/jobs"],
       ["DELETE", "/v0/me"],
     ];
 
@@ -1899,7 +1898,6 @@ describe("CompanionGateway end-to-end", () => {
       "/external-channels",
       "/external-askers",
       "/webhooks",
-      "/lora-forge",
       "/local-arena/battles",
       "/local-arena/scoreboard",
       "/local-arena/self-refine",
@@ -2113,7 +2111,6 @@ describe("CompanionGateway end-to-end", () => {
       ["GET", "/v0/local-arena/scoreboard"],
       ["GET", "/v0/local-arena/self-refine/proposals"],
       ["POST", "/v0/local-arena/self-refine/run"],
-      ["GET", "/v0/lora-forge/overview"],
       ["GET", "/v0/local-benchmarks/leaderboard"],
       ["GET", "/v0/local-computers/comp_1/compute-mesh"],
     ];

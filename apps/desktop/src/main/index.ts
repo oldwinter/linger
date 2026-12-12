@@ -9,7 +9,6 @@ import {
   Menu,
   Notification,
   app,
-  clipboard,
   desktopCapturer,
   dialog,
   net,
@@ -71,15 +70,6 @@ import { IMessageStateStore } from "./imessage-state.js";
 import { IMessageTeamHubClient } from "./imessage-teamhub.js";
 import { IMsgRpc } from "./imsg-rpc.js";
 import { IMsgRuntime } from "./imsg-runtime.js";
-import {
-  createElectronScreenCapturer,
-  probeForegroundAppName,
-  ScreenRecallModule,
-} from "./screen-recall/index.js";
-import {
-  AmbientSentinelModule,
-  createDefaultDesktopSentinelCollectors,
-} from "./sentinel/index.js";
 import { LanguageModule } from "./language.js";
 import { offlineMessages } from "../shell/offline.messages.js";
 import {
@@ -640,28 +630,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     openPath: (directoryPath) => shell.openPath(directoryPath),
     ...(process.platform === "linux" ? { openWithXdg } : {}),
   });
-  const ambientSentinel = new AmbientSentinelModule({
-    storeFilePath: path.join(userData, "sentinel", "ledger.json"),
-    collectors: createDefaultDesktopSentinelCollectors({
-      clipboard,
-      readActiveApp: () => probeForegroundAppName(),
-      resolveDownloadsDir: () => app.getPath("downloads"),
-    }),
-  });
-  const screenRecall = new ScreenRecallModule({
-    dataDir: path.join(userData, "screen-recall"),
-    capturer: createElectronScreenCapturer({
-      desktopCapturer,
-      platform: process.platform,
-      ...(process.platform === "darwin"
-        ? {
-            screenAccessStatus: () =>
-              systemPreferences.getMediaAccessStatus("screen"),
-          }
-        : {}),
-      log,
-    }),
-  });
   const bundleTarget =
     (!app.isPackaged && process.env.LINGER_BUNDLE_TARGET) ||
     `${process.platform}-${process.arch}`;
@@ -1167,8 +1135,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     healthWatchdog,
     language,
     herdrCoreBridge,
-    ambientSentinel,
-    screenRecall,
     enrollment,
     new WorkspaceGrantsModule({
       pickDirectory: async () => {
@@ -1232,8 +1198,6 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       tray,
       driverUpdater,
       herdrCoreBridge,
-      ambientSentinel,
-      screenRecall,
       piPrewarmer,
       mobileCompanion,
       tailscaleMesh,

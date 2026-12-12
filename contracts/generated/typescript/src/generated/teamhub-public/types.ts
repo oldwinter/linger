@@ -6295,69 +6295,8 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Dry-run L1, Hot Local LLM, Dedicated ONNX NER, and Cascade privacy classifiers side-by-side in memory. */
+    /** Dry-run L1 deterministic rules and optional Hot Local LLM privacy detection in memory without mutating session state. */
     post: operations["comparePrivacyClassifiers"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Scrub a Mode A local-to-cloud escalation brief locally via L1 + active L2 classifier (silent on Level 0/1, confirm_required on Level 2). */
-    post: operations["preparePrivacyCloudEscalation"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-        escalationId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Submit an explicit human owner decision for a parked Level 2 Mode A cloud escalation. */
-    post: operations["resolvePrivacyCloudEscalation"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Restore volatile session placeholders in a cloud response back to original local values on the Local Computer Daemon. */
-    post: operations["rehydratePrivacyCloudEscalation"];
     delete?: never;
     options?: never;
     head?: never;
@@ -6426,27 +6365,6 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-        taskKind: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    /** Update per-task hybrid local/cloud routing tier and escalation thresholds. */
-    patch: operations["updateHybridRoutingPolicy"];
-    trace?: never;
-  };
   "/v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model": {
     parameters: {
       query?: never;
@@ -6496,7 +6414,7 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Run a multi-persona local model cyber debate with moderator synthesis. */
+    /** Run a multi-persona local jury deliberation with moderator synthesis. */
     post: operations["runLocalArenaDebate"];
     delete?: never;
     options?: never;
@@ -6504,7 +6422,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/v0/local-arena/battles": {
+  "/v0/local-arena/debates/stream": {
     parameters: {
       query?: never;
       header?: never;
@@ -6513,258 +6431,8 @@ export interface paths {
     };
     get?: never;
     put?: never;
-    /** Launch an anonymous blind A/B battle between two local models. */
-    post: operations["startLocalArenaBattle"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/battles/{battleId}/vote": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        battleId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Submit a blind battle vote, reveal model identities, and update personal Elo ratings. */
-    post: operations["voteLocalArenaBattle"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/scoreboard": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /** Read the personal private Elo leaderboard and head-to-head matrix. */
-    get: operations["getLocalArenaScoreboard"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/self-refine/proposals": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /** List pending and reviewed nightly self-refine proposals. */
-    get: operations["listLocalArenaSelfRefineProposals"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/self-refine/run": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Trigger an on-demand local self-refine pass over personal Wiki and draft notes. */
-    post: operations["runLocalArenaSelfRefine"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/self-refine/proposals/{proposalId}/accept": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        proposalId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Explicitly approve and apply one selected rewrite variant from a self-refine proposal. */
-    post: operations["acceptLocalArenaSelfRefineProposal"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/local-arena/self-refine/proposals/{proposalId}/dismiss": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        proposalId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Dismiss a self-refine proposal without modifying the underlying note. */
-    post: operations["dismissLocalArenaSelfRefineProposal"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/overview": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /** Read idle-gate readiness, latest privacy-scrubbed dataset summary, active job, and LoRA adapter versions. */
-    get: operations["getLoraForgeOverview"];
-    put?: never;
-    post?: never;
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/datasets/build": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Build a privacy-scrubbed local SFT or DPO JSONL training dataset. */
-    post: operations["buildLoraForgeDataset"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/jobs": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Start an idle-gated local MLX or Unsloth/PEFT LoRA training job. */
-    post: operations["startLoraForgeJob"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/jobs/{jobId}/cancel": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        jobId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Pause and cancel a running local LoRA training job. */
-    post: operations["cancelLoraForgeJob"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/adapters/{adapterId}/activate": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        adapterId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Hot-mount a versioned personal LoRA adapter onto its base model. */
-    post: operations["activateLoraForgeAdapter"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/adapters/rollback": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Roll back the active LoRA adapter on a base model to the previous version or base weights. */
-    post: operations["rollbackLoraForgeAdapter"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/sandbox/run": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Compare base model vs personal LoRA outputs side by side on held-out prompts. */
-    post: operations["runLoraForgeSandbox"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/v0/lora-forge/sandbox/{runId}/rate": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        runId: string;
-      };
-      cookie?: never;
-    };
-    get?: never;
-    put?: never;
-    /** Record a preference vote on one Base vs LoRA comparison prompt. */
-    post: operations["rateLoraForgeSandbox"];
+    /** Stream real-time per-juror progress events and final verdict card for a local jury deliberation over SSE. */
+    post: operations["streamLocalArenaDebate"];
     delete?: never;
     options?: never;
     head?: never;
@@ -11519,8 +11187,7 @@ export interface components {
       | "computer_permission"
       | "search_key"
       | "external_access_request"
-      | "cli_action_confirmation"
-      | "cloud_escalation_privacy";
+      | "cli_action_confirmation";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -11791,41 +11458,6 @@ export interface components {
       command_preview?: string;
       risk_flags?: components["schemas"]["CliActionRiskFlag"][];
     };
-    CloudEscalationPrivacyFindingItem: {
-      index: number;
-      category: string;
-      label: string;
-      placeholder: string;
-      /** @enum {string} */
-      risk: "low" | "medium" | "high" | "critical";
-      source: string;
-      confidence?: number;
-      redacted_preview: string;
-      masked_by_default: boolean;
-      snippet_index?: number;
-    };
-    /** @description Secret-free Level 2 cloud escalation privacy confirmation card shown inline in a Room. Raw secrets remain strictly in volatile Local Computer Daemon RAM and are never stored in TeamHub. */
-    CloudEscalationPrivacyDecisionView: {
-      escalation_id: string;
-      computer_id: string;
-      route_from: string;
-      route_to: string;
-      target_model?: string;
-      reason?: string;
-      /** @enum {string} */
-      channel_kind: "protected" | "direct";
-      workspace_risk_warning: boolean;
-      /** @enum {string} */
-      engine_used: "l1_only" | "hot_llm" | "dedicated_ner" | "cascade";
-      block_reason?: string;
-      sanitized_brief_preview: string;
-      total_masked: number;
-      entity_counts?: {
-        [key: string]: number;
-      };
-      items: components["schemas"]["CloudEscalationPrivacyFindingItem"][];
-      can_remember: boolean;
-    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -11864,7 +11496,6 @@ export interface components {
       search_key?: components["schemas"]["SearchKeyDecisionView"];
       external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
       cli_action_confirmation?: components["schemas"]["CliActionConfirmationDecisionView"];
-      cloud_escalation_privacy?: components["schemas"]["CloudEscalationPrivacyDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {
@@ -16447,18 +16078,7 @@ export interface components {
       enabled: boolean;
     };
     /** @enum {string} */
-    PrivacyClassifierEngine:
-      | "l1_only"
-      | "hot_llm"
-      | "dedicated_ner"
-      | "cascade";
-    PrivacyHybridEscalationPolicy: {
-      enabled: boolean;
-      cloud_partner_runtime?: string;
-      cloud_partner_model?: string;
-      auto_escalate_complex: boolean;
-      silent_level1: boolean;
-    };
+    PrivacyClassifierEngine: "l1_only" | "hot_llm";
     PrivacyPolicyState: {
       /** @enum {string} */
       mode: "standard" | "strict" | "permissive" | "off";
@@ -16466,8 +16086,6 @@ export interface components {
       max_high_risk_before_block: number;
       local_classifier_enabled: boolean;
       classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
-      ner_endpoint?: string;
-      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
     } & {
       [key: string]: unknown;
     };
@@ -16476,22 +16094,6 @@ export interface components {
       category: string;
       case_sensitive?: boolean;
       whole_word?: boolean;
-    };
-    TaskRoutingPolicy: {
-      taskKind: string;
-      /** @enum {string} */
-      tier:
-        | "local_only"
-        | "local_first_escalate"
-        | "cloud_with_airlock"
-        | "cloud_direct";
-      latencyBudgetMs: number;
-      minConfidence: number;
-      maxConsecutiveToolErrors: number;
-      maxSchemaRetries: number;
-      requirePrivacyAirlockOnCloud: boolean;
-    } & {
-      [key: string]: unknown;
     };
     SavingsCockpitSnapshot: {
       monthKey: string;
@@ -16515,12 +16117,7 @@ export interface components {
       active_engine: components["schemas"]["PrivacyClassifierEngine"];
       hot_llm_available: boolean;
       hot_llm_model?: string;
-      ner_available: boolean;
-      ner_model?: string;
-      ner_backend?: string;
-      ner_rss_mb?: number;
-      ner_endpoint?: string;
-      ner_detail?: string;
+      hot_llm_endpoint?: string;
     } & {
       [key: string]: unknown;
     };
@@ -16534,9 +16131,6 @@ export interface components {
       pending_decisions: {
         [key: string]: unknown;
       }[];
-      routing_policies: {
-        [key: string]: components["schemas"]["TaskRoutingPolicy"];
-      };
       savings: components["schemas"]["SavingsCockpitSnapshot"];
       pricing_models: {
         [key: string]: unknown;
@@ -16552,8 +16146,6 @@ export interface components {
       max_high_risk_before_block?: number;
       local_classifier_enabled?: boolean;
       classifier_engine?: components["schemas"]["PrivacyClassifierEngine"];
-      ner_endpoint?: string;
-      hybrid_escalation?: components["schemas"]["PrivacyHybridEscalationPolicy"];
     } & {
       [key: string]: unknown;
     };
@@ -16589,10 +16181,11 @@ export interface components {
       [key: string]: unknown;
     };
     PrivacyClassifierCompareDiff: {
-      agreed_count: number;
-      only_hot_llm_count: number;
-      only_dedicated_ner_count: number;
       l1_baseline_count: number;
+      hot_llm_count: number;
+      only_hot_llm_count: number;
+    } & {
+      [key: string]: unknown;
     };
     PrivacyClassifierCompareResponse: {
       input_chars: number;
@@ -16604,115 +16197,12 @@ export interface components {
     } & {
       [key: string]: unknown;
     };
-    PrivacyEscalationPrepareRequest: {
-      session_id?: string;
-      brief: string;
-      context_snippets?: string[];
-      target_runtime?: string;
-      target_model?: string;
-      reason?: string;
-      allow_workspace_access?: boolean;
-      silent_level1?: boolean;
-    };
-    PrivacyEscalationFindingItem: {
-      index: number;
-      category: string;
-      label: string;
-      placeholder: string;
-      risk: string;
-      source: string;
-      confidence: number;
-      redacted_preview: string;
-      masked_by_default: boolean;
-      snippet_index: number;
-    } & {
-      [key: string]: unknown;
-    };
-    PrivacyEscalationPrepareResponse: {
-      /** @enum {string} */
-      status: "ready" | "confirm_required" | "fallback_local";
-      escalation_id?: string;
-      /** Format: date-time */
-      expires_at?: string;
-      risk_tier: number;
-      route_from: string;
-      route_to: string;
-      target_model?: string;
-      reason?: string;
-      /** @enum {string} */
-      channel_kind: "protected" | "direct";
-      workspace_risk_warning: boolean;
-      engine_used: components["schemas"]["PrivacyClassifierEngine"];
-      classifier_degraded?: boolean;
-      vault_session_id: string;
-      scrubbed_brief: string;
-      scrubbed_snippets?: string[];
-      total_masked: number;
-      entity_counts: {
-        [key: string]: number;
-      };
-      items: components["schemas"]["PrivacyEscalationFindingItem"][];
-      block_reason?: string;
-    } & {
-      [key: string]: unknown;
-    };
-    PrivacyEscalationResolveRequest: {
-      /** @enum {string} */
-      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
-      unmasked_indices?: number[];
-    };
-    PrivacyEscalationResolveResponse: {
-      /** @enum {string} */
-      status: "ready" | "fallback_local";
-      escalation_id: string;
-      /** @enum {string} */
-      choice: "mask_and_escalate" | "fallback_local" | "send_original_once";
-      route_from: string;
-      route_to: string;
-      target_model?: string;
-      engine_used?: components["schemas"]["PrivacyClassifierEngine"];
-      vault_session_id: string;
-      scrubbed_brief?: string;
-      scrubbed_snippets?: string[];
-      total_masked: number;
-      entity_counts: {
-        [key: string]: number;
-      };
-    } & {
-      [key: string]: unknown;
-    };
-    PrivacyEscalationRehydrateRequest: {
-      session_id?: string;
-      text: string;
-    };
-    PrivacyEscalationRehydrateResponse: {
-      vault_session_id: string;
-      rehydrated_text: string;
-      rehydrated_count: number;
-    } & {
-      [key: string]: unknown;
-    };
     PrivacyGlossaryUpdateRequest: {
       entries: components["schemas"]["PrivacyGlossaryEntry"][];
     };
     PrivacyDecisionSubmitRequest: {
       /** @enum {string} */
       choice: "pseudonymize_and_send" | "fallback_local" | "abort";
-    };
-    TaskRoutingPolicyPatch: {
-      /** @enum {string} */
-      tier?:
-        | "local_only"
-        | "local_first_escalate"
-        | "cloud_with_airlock"
-        | "cloud_direct";
-      latencyBudgetMs?: number;
-      minConfidence?: number;
-      maxConsecutiveToolErrors?: number;
-      maxSchemaRetries?: number;
-      requirePrivacyAirlockOnCloud?: boolean;
-    } & {
-      [key: string]: unknown;
     };
     SavingsReferenceModelRequest: {
       model_id: string;
@@ -29584,107 +29074,13 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Side-by-side comparison tracks and diff summary (never logged or persisted). */
+      /** @description Dry-run detection tracks and diff summary (never logged or persisted). */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
           "application/json": components["schemas"]["PrivacyClassifierCompareResponse"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      404: components["responses"]["NotFound"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  preparePrivacyCloudEscalation: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["PrivacyEscalationPrepareRequest"];
-      };
-    };
-    responses: {
-      /** @description Scrubbed brief ready for dispatch or secret-free Level 2 confirmation payload. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["PrivacyEscalationPrepareResponse"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      404: components["responses"]["NotFound"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  resolvePrivacyCloudEscalation: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-        escalationId: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["PrivacyEscalationResolveRequest"];
-      };
-    };
-    responses: {
-      /** @description Resolved escalation brief or local fallback confirmation. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["PrivacyEscalationResolveResponse"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      404: components["responses"]["NotFound"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  rehydratePrivacyCloudEscalation: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["PrivacyEscalationRehydrateRequest"];
-      };
-    };
-    responses: {
-      /** @description Rehydrated text and restored placeholder count. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["PrivacyEscalationRehydrateResponse"];
         };
       };
       400: components["responses"]["BadRequest"];
@@ -29776,37 +29172,6 @@ export interface operations {
       404: components["responses"]["NotFound"];
     };
   };
-  updateHybridRoutingPolicy: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        tenantId: components["schemas"]["Id"];
-        computerId: components["schemas"]["Id"];
-        taskKind: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["TaskRoutingPolicyPatch"];
-      };
-    };
-    responses: {
-      /** @description Updated task routing policy. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["TaskRoutingPolicy"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      404: components["responses"]["NotFound"];
-    };
-  };
   setSavingsReferenceModel: {
     parameters: {
       query?: never;
@@ -29873,7 +29238,7 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Completed cyber debate transcript and synthesis. */
+      /** @description Completed jury deliberation transcript and synthesis. */
       200: {
         headers: {
           [name: string]: unknown;
@@ -29887,7 +29252,7 @@ export interface operations {
       503: components["responses"]["ServiceUnavailable"];
     };
   };
-  startLocalArenaBattle: {
+  streamLocalArenaDebate: {
     parameters: {
       query?: never;
       header?: never;
@@ -29900,395 +29265,16 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Blind battle pending user vote. */
+      /** @description Server-Sent Events stream emitting progress, result, and error events. */
       200: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      /** @description Blind battle created pending user vote. */
-      201: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
+          "text/event-stream": string;
         };
       };
       400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  voteLocalArenaBattle: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        battleId: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Revealed battle outcome and Elo deltas. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      400: components["responses"]["BadRequest"];
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  getLocalArenaScoreboard: {
-    parameters: {
-      query?: {
-        category?: string;
-      };
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Personal Elo scoreboard. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  listLocalArenaSelfRefineProposals: {
-    parameters: {
-      query?: {
-        status?: string;
-      };
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Self-refine proposal list. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  runLocalArenaSelfRefine: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Newly produced self-refine proposals awaiting human review. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  acceptLocalArenaSelfRefineProposal: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        proposalId: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Accepted proposal record. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  dismissLocalArenaSelfRefineProposal: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        proposalId: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Dismissed proposal record. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  getLoraForgeOverview: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Current Personal LoRA Forge overview. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  buildLoraForgeDataset: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Built dataset scrub summary. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      /** @description Created dataset scrub summary. */
-      201: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  startLoraForgeJob: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Training job progress snapshot. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  cancelLoraForgeJob: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        jobId: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Cancelled training job progress snapshot. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  activateLoraForgeAdapter: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        adapterId: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Activated adapter version. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  rollbackLoraForgeAdapter: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Rollback result showing the active adapter. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  runLoraForgeSandbox: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Sandbox comparison run. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
-      401: components["responses"]["Unauthenticated"];
-      503: components["responses"]["ServiceUnavailable"];
-    };
-  };
-  rateLoraForgeSandbox: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        runId: string;
-      };
-      cookie?: never;
-    };
-    requestBody: {
-      content: {
-        "application/json": components["schemas"]["JsonObjectPayload"];
-      };
-    };
-    responses: {
-      /** @description Updated sandbox run with recommendation verdict. */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["JsonObjectPayload"];
-        };
-      };
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
     };

@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -11,10 +11,6 @@ import {
   mountLocalAiLabRoutes,
   resolveLocalAiLabLlmUrl,
 } from "../src/local-ai-lab-host.js";
-import {
-  createNodeProcessRunner,
-  type LocalProcessRunner,
-} from "../src/lora-forge/index.js";
 
 describe("mountLocalAiLabRoutes", () => {
   const tempDirs: string[] = [];
@@ -25,7 +21,7 @@ describe("mountLocalAiLabRoutes", () => {
     }
   });
 
-  it("mounts local-arena, lora-forge, and hybrid-router on HttpHost with bearer auth", async () => {
+  it("mounts local-arena and hybrid-router on HttpHost with bearer auth", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "local-ai-lab-host-"));
     tempDirs.push(dir);
 
@@ -33,76 +29,58 @@ describe("mountLocalAiLabRoutes", () => {
       LINGER_SECRET_SEED: "test-local-ai-lab-seed-0123456789abcdef",
     };
     const token = serviceCredential("node-services-internal", env)!;
-    const http = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
     const handle = await mountLocalAiLabRoutes({
-      http,
+      http: httpHost,
       logger: createJsonLogger({ service: "node-services-test" }),
       environment: env,
       storageRoot: dir,
     });
-    http.finishStartup();
+    httpHost.finishStartup();
 
     try {
       const unauth = await fetch(
-        `${http.url}/internal/v1/local-arena/scoreboard`,
+        `${httpHost.url}/internal/v1/local-arena/guard`,
       );
       expect(unauth.status).toBe(401);
 
       const authHeaders = { authorization: `Bearer ${token}` };
 
-      const scoreboardRes = await fetch(
-        `${http.url}/internal/v1/local-arena/scoreboard?category=overall`,
+      const guardRes = await fetch(
+        `${httpHost.url}/internal/v1/local-arena/guard`,
         { headers: authHeaders },
       );
-      expect(scoreboardRes.status).toBe(200);
-      const scoreboard = (await scoreboardRes.json()) as {
-        category: string;
-        totalBattles: number;
+      expect(guardRes.status).toBe(200);
+      const guard = (await guardRes.json()) as {
+        max_active_debates: number;
       };
-      expect(scoreboard.category).toBe("overall");
-      expect(scoreboard.totalBattles).toBe(0);
+      expect(guard.max_active_debates).toBeGreaterThanOrEqual(1);
 
-      const overviewRes = await fetch(
-        `${http.url}/internal/v1/lora-forge/overview`,
+      // Retired LoRA Forge mount returns 404.
+      const forgeRes = await fetch(
+        `${httpHost.url}/internal/v1/lora-forge/overview`,
         { headers: authHeaders },
       );
-      expect(overviewRes.status).toBe(200);
-      const overview = (await overviewRes.json()) as {
-        idleGate: { checks: unknown[] };
-        adapters: unknown[];
-      };
-      expect(Array.isArray(overview.idleGate.checks)).toBe(true);
-      expect(Array.isArray(overview.adapters)).toBe(true);
+      expect(forgeRes.status).toBe(404);
 
       const routerRes = await fetch(
-        `${http.url}/internal/v1/hybrid-router/overview`,
+        `${httpHost.url}/internal/v1/hybrid-router/overview`,
         { headers: authHeaders },
       );
       expect(routerRes.status).toBe(200);
       const routerOverview = (await routerRes.json()) as {
-        routing_policies: Record<string, { tier: string }>;
         savings: { referenceModelId: string };
         pricing_models: unknown[];
+        runtime_availability: { effectiveLocalAvailable: boolean };
       };
-      expect(routerOverview.routing_policies.background_memory?.tier).toBe(
-        "local_only",
-      );
       expect(routerOverview.pricing_models.length).toBeGreaterThan(0);
-
-      const patchRes = await fetch(
-        `${http.url}/internal/v1/hybrid-router/routing/deep_coding`,
-        {
-          method: "PATCH",
-          headers: { ...authHeaders, "content-type": "application/json" },
-          body: JSON.stringify({ tier: "local_first_escalate" }),
-        },
-      );
-      expect(patchRes.status).toBe(200);
-      const patched = (await patchRes.json()) as { tier: string };
-      expect(patched.tier).toBe("local_first_escalate");
+      expect(
+        typeof routerOverview.runtime_availability.effectiveLocalAvailable,
+      ).toBe("boolean");
+      expect("routing_policies" in routerOverview).toBe(false);
 
       const refRes = await fetch(
-        `${http.url}/internal/v1/hybrid-router/savings/reference-model`,
+        `${httpHost.url}/internal/v1/hybrid-router/savings/reference-model`,
         {
           method: "PUT",
           headers: { ...authHeaders, "content-type": "application/json" },
@@ -116,145 +94,7 @@ describe("mountLocalAiLabRoutes", () => {
       expect(updatedSavings.referenceModelId).toBe("gpt-5");
     } finally {
       await handle.stop();
-      await http.close();
-    }
-  });
-
-  it("aborts in-flight LoRA training jobs and SIGKILLs SIGTERM-ignoring child processes on stop()", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "local-ai-lab-shutdown-"));
-    tempDirs.push(dir);
-
-    const pidFile = path.join(dir, "trainer.pids.json");
-    const env: NodeJS.ProcessEnv = {
-      LINGER_SECRET_SEED: "test-local-ai-lab-shutdown-seed-0123456789",
-    };
-    const token = serviceCredential("node-services-internal", env)!;
-    const realRunner = createNodeProcessRunner({
-      killGraceMs: 200,
-      maxDurationMs: 60_000,
-      baseEnv: { PATH: process.env.PATH },
-    });
-
-    // Spawn a real subprocess that ignores SIGTERM (and on POSIX spawns a
-    // grandchild that also ignores SIGTERM) to verify process-group SIGKILL.
-    const childScript = `
-      const fs = require("node:fs");
-      const { spawn } = require("node:child_process");
-      process.on("SIGTERM", () => {});
-      let grandchildPid = null;
-      if (process.platform !== "win32") {
-        const gc = spawn(process.execPath, ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: "ignore" });
-        grandchildPid = gc.pid;
-      }
-      fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ childPid: process.pid, grandchildPid }));
-      setInterval(() => {}, 1000);
-    `;
-    const wrappedRunner: LocalProcessRunner = {
-      run(spec, callbacks, signal) {
-        return realRunner.run(
-          {
-            ...spec,
-            executable: process.execPath,
-            args: ["-e", childScript],
-          },
-          callbacks,
-          signal,
-        );
-      },
-    };
-
-    const httpHost = await startHttpHost({
-      host: "127.0.0.1",
-      port: 0,
-      closeTimeoutMs: 1_000,
-    });
-    const handle = await mountLocalAiLabRoutes({
-      http: httpHost,
-      logger: createJsonLogger({
-        service: "node-services-test",
-        level: "off",
-      }),
-      environment: env,
-      storageRoot: dir,
-      processRunner: wrappedRunner,
-      telemetryProvider: () => ({
-        powerSource: "ac",
-        activeInferenceSlots: 0,
-        activeUserSessions: 1,
-        userIdleSeconds: 900,
-        thermalState: "nominal",
-        freeMemoryBytes: 12 * 1024 ** 3,
-        totalMemoryBytes: 24 * 1024 ** 3,
-        observedAt: new Date().toISOString(),
-      }),
-      stopTimeoutMs: 4_000,
-    });
-    httpHost.finishStartup();
-
-    const jobResponse = await fetch(
-      `${httpHost.url}/internal/v1/lora-forge/jobs`,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          backend: "mlx",
-          baseModelId: "qwen3-8b",
-          datasetFormat: "sft",
-        }),
-      },
-    );
-    expect(jobResponse.status).toBe(202);
-    const acceptedJob = (await jobResponse.json()) as {
-      jobId: string;
-      status: string;
-    };
-    expect(acceptedJob.status).toBe("running");
-
-    let pids: { childPid: number; grandchildPid: number | null } | undefined;
-    const waitDeadline = Date.now() + 5_000;
-    while (Date.now() < waitDeadline) {
-      try {
-        const raw = await readFile(pidFile, "utf8");
-        pids = JSON.parse(raw) as {
-          childPid: number;
-          grandchildPid: number | null;
-        };
-        break;
-      } catch {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-    expect(pids?.childPid).toBeGreaterThan(0);
-
-    const stopStartedAt = performance.now();
-    await handle.stop();
-    await httpHost.close();
-    const stopElapsedMs = performance.now() - stopStartedAt;
-
-    expect(stopElapsedMs).toBeLessThan(4_000);
-
-    const isProcessAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const deadDeadline = Date.now() + 2_000;
-    while (
-      Date.now() < deadDeadline &&
-      (isProcessAlive(pids!.childPid) ||
-        (pids!.grandchildPid !== null && isProcessAlive(pids!.grandchildPid)))
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    expect(isProcessAlive(pids!.childPid)).toBe(false);
-    if (pids!.grandchildPid !== null) {
-      expect(isProcessAlive(pids!.grandchildPid)).toBe(false);
+      await httpHost.close();
     }
   });
 
@@ -385,20 +225,6 @@ describe("mountLocalAiLabRoutes", () => {
       // Single-local multi-persona `/jury` opts into oMLX shared-prefix KV caching
       // on juror turns by omitting X-oMLX-Cache-Store (Moderator synthesis keeps "off").
       expect(seenCacheStoreHeader).toBeUndefined();
-      // Active local inference blocks the LoRA idle gate while the debate call is in flight.
-      const gateWhileBusyRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/idle-gate`,
-        { headers: { authorization: `Bearer ${token}` } },
-      );
-      expect(gateWhileBusyRes.status).toBe(200);
-      const gateWhileBusy = (await gateWhileBusyRes.json()) as {
-        permitted: boolean;
-        checks: { id: string; passed: boolean }[];
-      };
-      expect(gateWhileBusy.permitted).toBe(false);
-      expect(
-        gateWhileBusy.checks.find((check) => check.id === "idle_slots")?.passed,
-      ).toBe(false);
       const stopStartedAt = performance.now();
       await handle.stop();
       await httpHost.close();
@@ -497,7 +323,7 @@ describe("mountLocalAiLabRoutes", () => {
       const availRes = await fetch(
         `${host1.url}/internal/v1/hybrid-router/availability`,
         {
-          method: "POST",
+          method: "PUT",
           headers: {
             authorization: `Bearer ${token}`,
             "content-type": "application/json",
@@ -612,389 +438,7 @@ describe("mountLocalAiLabRoutes", () => {
     }
   });
 
-  it("loads local published Wiki pages into Self-Refine passes and personal LoRA SFT dataset builds", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-wiki-"));
-    tempDirs.push(dir);
-
-    const memoryContextRoot = path.join(dir, "context-host");
-    const wikiDir = path.join(
-      memoryContextRoot,
-      "actor_owner",
-      "memory",
-      "knowledge",
-      "projects",
-    );
-    await mkdir(wikiDir, { recursive: true });
-    await writeFile(
-      path.join(wikiDir, "omlx-architecture.md"),
-      [
-        "---",
-        'title: "oMLX Architecture"',
-        "tags: [local-first, inference]",
-        "---",
-        "# oMLX Architecture",
-        "",
-        "Local inference runs on Apple Silicon with 24GB unified memory guardrails.",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const mockLlm = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            model: "local-qwen-9b",
-            choices: [
-              {
-                message: {
-                  content: JSON.stringify({
-                    contradictions: [],
-                    missingLinks: [],
-                    variants: [
-                      {
-                        label: "Tighter opening",
-                        summary: "Clarify 24GB unified memory guardrail.",
-                        rewrittenContent:
-                          "# oMLX Architecture\n\nLocal inference stays within 24GB unified memory guardrails.",
-                      },
-                    ],
-                  }),
-                },
-              },
-            ],
-            usage: { prompt_tokens: 40, completion_tokens: 30 },
-          }),
-        );
-      });
-    });
-    await new Promise<void>((resolve) => {
-      mockLlm.listen(0, "127.0.0.1", resolve);
-    });
-    const llmAddr = mockLlm.address();
-    if (!llmAddr || typeof llmAddr === "string") {
-      throw new Error("Mock LLM did not bind");
-    }
-
-    const env: NodeJS.ProcessEnv = {
-      LINGER_SECRET_SEED: "test-local-ai-lab-wiki-seed-0123456789",
-    };
-    const token = serviceCredential("node-services-internal", env)!;
-
-    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
-    const handle = await mountLocalAiLabRoutes({
-      http: httpHost,
-      logger: createJsonLogger({
-        service: "node-services-test",
-        level: "off",
-      }),
-      environment: env,
-      storageRoot: path.join(dir, "lab"),
-      memoryContextRoot,
-      loopbackLlmUrl: `http://127.0.0.1:${llmAddr.port}/v1/chat/completions`,
-    });
-    httpHost.finishStartup();
-
-    try {
-      const refineRes = await fetch(
-        `${httpHost.url}/internal/v1/local-arena/self-refine/run`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ modelId: "local-qwen-9b" }),
-        },
-      );
-      expect(refineRes.status).toBe(200);
-      const refineSummary = (await refineRes.json()) as {
-        reviewedCount: number;
-        proposalsCreated: Array<{ documentTitle: string }>;
-      };
-      expect(refineSummary.reviewedCount).toBe(1);
-      expect(refineSummary.proposalsCreated).toHaveLength(1);
-      expect(refineSummary.proposalsCreated[0]?.documentTitle).toBe(
-        "oMLX Architecture",
-      );
-
-      const datasetRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/datasets/build`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ format: "sft" }),
-        },
-      );
-      expect(datasetRes.status).toBe(201);
-      const dataset = (await datasetRes.json()) as {
-        totalInputRecords: number;
-        trainCount: number;
-        sourceCounts: { wiki: number; blind_battle: number };
-      };
-      expect(dataset.totalInputRecords).toBe(1);
-      expect(dataset.trainCount).toBe(1);
-      expect(dataset.sourceCounts.wiki).toBe(1);
-      expect(dataset.sourceCounts.blind_battle).toBe(0);
-    } finally {
-      await handle.stop();
-      await httpHost.close();
-      mockLlm.closeAllConnections?.();
-      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
-    }
-  });
-
-  it("writes Self-Refine accepted rewrites back to local Wiki and builds LoRA datasets from all four personal sources", async () => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-4sources-"));
-    tempDirs.push(dir);
-
-    const memoryContextRoot = path.join(dir, "context-host");
-    const wikiDir = path.join(
-      memoryContextRoot,
-      "actor_owner",
-      "memory",
-      "knowledge",
-      "projects",
-    );
-    const wikiPath = path.join(wikiDir, "omlx-architecture.md");
-    await mkdir(wikiDir, { recursive: true });
-    await writeFile(
-      wikiPath,
-      [
-        "---",
-        'title: "oMLX Architecture"',
-        "tags: [local-first, inference]",
-        "---",
-        "# oMLX Architecture",
-        "",
-        "Local inference runs on Apple Silicon with 24GB unified memory guardrails.",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const pocketDir = path.join(
-      memoryContextRoot,
-      "actor_owner",
-      "memory-state",
-      "evidence",
-      "2026-12-08",
-      "sessions",
-    );
-    await mkdir(pocketDir, { recursive: true });
-    await writeFile(
-      path.join(pocketDir, "pocket-note.md"),
-      [
-        "# Pocket Note",
-        "",
-        "Always inspect oMLX KV cache hit ratios before shrinking context windows on 24GB Macs.",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const meDir = path.join(memoryContextRoot, "actor_owner", "memory", "me");
-    await mkdir(meDir, { recursive: true });
-    await writeFile(
-      path.join(meDir, "memory.md"),
-      [
-        "# Memory",
-        "",
-        "## Communication & Working Style",
-        "- Lead with the verified benchmark delta instead of verbose preamble.",
-      ].join("\n"),
-      "utf8",
-    );
-    await writeFile(
-      path.join(meDir, "rules.md"),
-      [
-        "## Style Correction",
-        "Rule: Keep release status replies concise and data-first.",
-        "Prompt: Report the latest 24GB Mac benchmark.",
-        "Original: Sure! Here is a long introduction about benchmarks before giving the numbers.",
-        "Corrected: Qwen3-14B-4bit sustained 48 tok/s within 12.5 GiB RSS.",
-      ].join("\n"),
-      "utf8",
-    );
-
-    const mockLlm = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-          response_format?: { type?: string };
-          model?: string;
-        };
-        const content =
-          body.response_format?.type === "json_object"
-            ? JSON.stringify({
-                contradictions: [],
-                missingLinks: [],
-                variants: [
-                  {
-                    label: "Tighter opening",
-                    summary: "Clarify 24GB unified memory guardrail.",
-                    rewrittenContent:
-                      "# oMLX Architecture\n\nLocal inference stays strictly within 24GB unified memory guardrails.",
-                  },
-                ],
-              })
-            : `Reply from ${body.model ?? "local-model"}`;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            model: body.model ?? "local-qwen-9b",
-            choices: [{ message: { content } }],
-            usage: { prompt_tokens: 40, completion_tokens: 30 },
-          }),
-        );
-      });
-    });
-    await new Promise<void>((resolve) => {
-      mockLlm.listen(0, "127.0.0.1", resolve);
-    });
-    const llmAddr = mockLlm.address();
-    if (!llmAddr || typeof llmAddr === "string") {
-      throw new Error("Mock LLM did not bind");
-    }
-
-    const env: NodeJS.ProcessEnv = {
-      LINGER_SECRET_SEED: "test-local-ai-lab-4sources-seed-0123456789",
-    };
-    const token = serviceCredential("node-services-internal", env)!;
-    const authHeaders = {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    };
-
-    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
-    const handle = await mountLocalAiLabRoutes({
-      http: httpHost,
-      logger: createJsonLogger({
-        service: "node-services-test",
-        level: "off",
-      }),
-      environment: env,
-      storageRoot: path.join(dir, "lab"),
-      memoryContextRoot,
-      loopbackLlmUrl: `http://127.0.0.1:${llmAddr.port}/v1/chat/completions`,
-    });
-    httpHost.finishStartup();
-
-    try {
-      // 1. Self-Refine run + accept -> writes back atomically to disk keeping frontmatter.
-      const refineRes = await fetch(
-        `${httpHost.url}/internal/v1/local-arena/self-refine/run`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ modelId: "local-qwen-9b" }),
-        },
-      );
-      expect(refineRes.status).toBe(200);
-      const refineSummary = (await refineRes.json()) as {
-        proposalsCreated: Array<{
-          proposalId: string;
-          variants: Array<{ id: string }>;
-        }>;
-      };
-      const proposal = refineSummary.proposalsCreated[0]!;
-      const variantId = proposal.variants[0]!.id;
-
-      const acceptRes = await fetch(
-        `${httpHost.url}/internal/v1/local-arena/self-refine/proposals/${proposal.proposalId}/accept`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ variantId }),
-        },
-      );
-      expect(acceptRes.status).toBe(200);
-      const updatedWiki = await readFile(wikiPath, "utf8");
-      expect(updatedWiki).toContain('title: "oMLX Architecture"');
-      expect(updatedWiki).toContain(
-        "Local inference stays strictly within 24GB unified memory guardrails.",
-      );
-
-      // 2. Record a blind battle vote so blind_battle preference pairs exist too.
-      const battleRes = await fetch(
-        `${httpHost.url}/internal/v1/local-arena/battles`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            prompt: "Summarize the 24GB unified memory guardrail in one line.",
-            category: "coding",
-            modelIds: ["local-qwen-9b", "local-qwen-4b"],
-          }),
-        },
-      );
-      expect(battleRes.status).toBe(201);
-      const battle = (await battleRes.json()) as { battleId: string };
-      const voteRes = await fetch(
-        `${httpHost.url}/internal/v1/local-arena/battles/${battle.battleId}/vote`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ vote: "a_better" }),
-        },
-      );
-      expect(voteRes.status).toBe(200);
-
-      // 3. Build SFT dataset and verify all 4 personal sources are ingested.
-      const sftRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/datasets/build`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ format: "sft" }),
-        },
-      );
-      expect(sftRes.status).toBe(201);
-      const sftDataset = (await sftRes.json()) as {
-        totalInputRecords: number;
-        sourceCounts: {
-          wiki: number;
-          pocket_note: number;
-          my_rules: number;
-          blind_battle: number;
-        };
-      };
-      expect(sftDataset.sourceCounts.wiki).toBeGreaterThanOrEqual(1);
-      expect(sftDataset.sourceCounts.pocket_note).toBeGreaterThanOrEqual(1);
-      expect(sftDataset.sourceCounts.my_rules).toBeGreaterThanOrEqual(1);
-      expect(sftDataset.sourceCounts.blind_battle).toBeGreaterThanOrEqual(1);
-
-      // 4. Build DPO dataset and verify preference pairs from blind_battle & my_rules.
-      const dpoRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/datasets/build`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ format: "dpo" }),
-        },
-      );
-      expect(dpoRes.status).toBe(201);
-      const dpoDataset = (await dpoRes.json()) as {
-        sourceCounts: {
-          my_rules: number;
-          blind_battle: number;
-        };
-      };
-      expect(dpoDataset.sourceCounts.blind_battle).toBeGreaterThanOrEqual(1);
-      expect(dpoDataset.sourceCounts.my_rules).toBeGreaterThanOrEqual(1);
-    } finally {
-      await handle.stop();
-      await httpHost.close();
-      mockLlm.closeAllConnections?.();
-      await new Promise<void>((resolve) => mockLlm.close(() => resolve()));
-    }
-  });
-
-  it("syncs live oMLX availability from descriptor into Hybrid Router and 24GB Arena guard, and exposes active LoRA adapters", async () => {
+  it("syncs live oMLX availability from descriptor into Hybrid Router and 24GB Arena guard", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-omlx-live-"));
     tempDirs.push(dir);
 
@@ -1042,33 +486,11 @@ describe("mountLocalAiLabRoutes", () => {
       { mode: 0o600 },
     );
 
-    const fakeTrainerRunner: LocalProcessRunner = {
-      async run(spec, callbacks) {
-        const adapterIdx = spec.args.indexOf("--adapter-path");
-        if (adapterIdx !== -1 && spec.args[adapterIdx + 1]) {
-          const outDir = spec.args[adapterIdx + 1]!;
-          await mkdir(outDir, { recursive: true });
-          await writeFile(
-            path.join(outDir, "adapters.safetensors"),
-            "weights",
-            "utf8",
-          );
-        }
-        callbacks.onStdoutLine("Iter 1: Train loss 1.250");
-        callbacks.onStdoutLine("Iter 2: Train loss 0.850, Val loss 0.900");
-        return { exitCode: 0, signal: null, timedOut: false };
-      },
-    };
-
     const env: NodeJS.ProcessEnv = {
       LINGER_SECRET_SEED: "test-local-ai-lab-omlx-live-seed-0123456789",
       LINGER_OMLX_DESCRIPTOR_FILE: descriptorPath,
     };
     const token = serviceCredential("node-services-internal", env)!;
-    const authHeaders = {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    };
 
     const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
     const handle = await mountLocalAiLabRoutes({
@@ -1080,22 +502,10 @@ describe("mountLocalAiLabRoutes", () => {
       environment: env,
       storageRoot: path.join(dir, "lab"),
       hostTotalMemoryBytes: 24 * 1024 ** 3,
-      processRunner: fakeTrainerRunner,
-      telemetryProvider: () => ({
-        powerSource: "ac",
-        activeInferenceSlots: 0,
-        activeUserSessions: 1,
-        userIdleSeconds: 900,
-        thermalState: "nominal",
-        freeMemoryBytes: 12 * 1024 ** 3,
-        totalMemoryBytes: 24 * 1024 ** 3,
-        observedAt: new Date().toISOString(),
-      }),
     });
     httpHost.finishStartup();
 
     try {
-      // 1. Live oMLX availability sync updates both Hybrid Router and Arena 24GB guard.
       const snapshot = await handle.syncOmlxAvailability();
       expect(snapshot.localModelAvailable).toBe(true);
       expect(snapshot.activeLocalModelId).toBe("mlx-community/Qwen3-14B-4bit");
@@ -1136,70 +546,217 @@ describe("mountLocalAiLabRoutes", () => {
       expect(routerOverview.runtime_availability.activeLocalModelBytes).toBe(
         12 * 1024 ** 3,
       );
+    } finally {
+      await handle.stop();
+      await httpHost.close();
+      mockOmlx.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockOmlx.close(() => resolve()));
+    }
+  });
 
-      // 2. Async LoRA job completion + activation -> active adapter lookup works.
-      const startRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/jobs`,
+  it("streams incremental SSE events on POST /internal/v1/local-arena/debates/stream and cancels in-flight oMLX inference on client abort", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "linger-lab-jury-sse-"));
+    tempDirs.push(dir);
+
+    let mode: "normal" | "hang" = "normal";
+    let markHangHit!: () => void;
+    const hangHit = new Promise<void>((resolve) => {
+      markHangHit = resolve;
+    });
+    let markHangAborted!: () => void;
+    const hangAborted = new Promise<void>((resolve) => {
+      markHangAborted = resolve;
+    });
+
+    const mockOmlx = http.createServer((req, res) => {
+      if (mode === "hang") {
+        markHangHit();
+        req.on("close", () => {
+          markHangAborted();
+        });
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model?: string;
+          response_format?: { type?: string };
+        };
+        const isSynthesis = payload.response_format?.type === "json_object";
+        const content = isSynthesis
+          ? JSON.stringify({
+              summary: "Streamed consensus reached.",
+              consensus: ["SSE delivers juror turns live."],
+              divergences: [],
+              recommendedNextSteps: ["Adopt /debates/stream in Room /jury."],
+              votes: [
+                {
+                  personaId: "sharp_pm",
+                  stance: "support",
+                  headline: "Live progress removes blank waits.",
+                },
+                {
+                  personaId: "pragmatic_architect",
+                  stance: "support",
+                  headline: "Clean abort propagation on disconnect.",
+                },
+              ],
+            })
+          : "Concise streamed juror argument.";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            model: payload.model ?? "local-qwen",
+            choices: [{ message: { content } }],
+            usage: { prompt_tokens: 40, completion_tokens: 20 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => {
+      mockOmlx.listen(0, "127.0.0.1", resolve);
+    });
+    const omlxAddr = mockOmlx.address();
+    if (!omlxAddr || typeof omlxAddr === "string") {
+      throw new Error("Mock oMLX did not bind");
+    }
+
+    const env: NodeJS.ProcessEnv = {
+      LINGER_SECRET_SEED: "test-local-ai-lab-sse-seed-0123456789abcdef",
+    };
+    const token = serviceCredential("node-services-internal", env)!;
+    const httpHost = await startHttpHost({ host: "127.0.0.1", port: 0 });
+    const handle = await mountLocalAiLabRoutes({
+      http: httpHost,
+      logger: createJsonLogger({
+        service: "node-services-test",
+        level: "off",
+      }),
+      environment: env,
+      storageRoot: path.join(dir, "lab"),
+      loopbackLlmUrl: `http://127.0.0.1:${omlxAddr.port}/v1/chat/completions`,
+      omlxAvailabilitySync: false,
+      hostTotalMemoryBytes: 24 * 1024 ** 3,
+    });
+    httpHost.finishStartup();
+
+    try {
+      // 1. Full end-to-end SSE stream through HttpHost -> Local Arena -> loopback mock oMLX.
+      const res = await fetch(
+        `${httpHost.url}/internal/v1/local-arena/debates/stream`,
         {
           method: "POST",
-          headers: authHeaders,
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
           body: JSON.stringify({
-            backend: "mlx",
-            baseModelId: "mlx-community/Qwen3-14B-4bit",
-            datasetFormat: "sft",
-            totalSteps: 2,
+            topic: "End-to-end SSE streaming verification",
+            personas: [
+              { presetId: "sharp_pm", modelId: "local-qwen" },
+              { presetId: "pragmatic_architect", modelId: "local-qwen" },
+            ],
+            rounds: 1,
           }),
         },
       );
-      expect(startRes.status).toBe(202);
-      const accepted = (await startRes.json()) as { jobId: string };
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe(
+        "text/event-stream; charset=utf-8",
+      );
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("x-accel-buffering")).toBe("no");
 
-      let finishedAdapterId: string | undefined;
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline) {
-        const pollRes = await fetch(
-          `${httpHost.url}/internal/v1/lora-forge/jobs/${accepted.jobId}`,
-          { headers: { authorization: `Bearer ${token}` } },
-        );
-        const job = (await pollRes.json()) as {
-          status: string;
-          adapterId?: string;
-        };
-        if (job.status === "completed" && job.adapterId) {
-          finishedAdapterId = job.adapterId;
-          break;
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const events: { event: string; data: Record<string, unknown> }[] = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const block = buffer.slice(0, boundary).trim();
+          buffer = buffer.slice(boundary + 2);
+          if (block) {
+            let eventName = "message";
+            let dataStr = "";
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) {
+                eventName = line.slice("event:".length).trim();
+              } else if (line.startsWith("data:")) {
+                dataStr += line.slice("data:".length).trim();
+              }
+            }
+            if (dataStr) {
+              events.push({
+                event: eventName,
+                data: JSON.parse(dataStr) as Record<string, unknown>,
+              });
+            }
+          }
+          boundary = buffer.indexOf("\n\n");
         }
-        await new Promise((resolve) => setTimeout(resolve, 20));
       }
-      expect(finishedAdapterId).toBeTruthy();
 
-      const activateRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/adapters/${finishedAdapterId!}/activate`,
-        { method: "POST", headers: authHeaders },
+      const progressKinds = events
+        .filter((e) => e.event === "progress")
+        .map((e) => e.data.kind);
+      expect(progressKinds).toEqual([
+        "round_started",
+        "turn_completed",
+        "turn_completed",
+        "synthesis_started",
+        "debate_completed",
+      ]);
+      const resultEvent = events.find((e) => e.event === "result");
+      expect(resultEvent).toBeDefined();
+      expect(resultEvent?.data.topic).toBe(
+        "End-to-end SSE streaming verification",
       );
-      expect(activateRes.status).toBe(200);
 
-      const active = await handle.getActiveAdapter(
-        "mlx-community/Qwen3-14B-4bit",
-      );
-      expect(active?.id).toBe(finishedAdapterId);
-      expect(active?.adapterPath).toContain(
-        path.join(dir, "lab", "lora-forge"),
-      );
+      // 2. Client abort immediately cancels in-flight oMLX inference.
+      mode = "hang";
+      const clientAbort = new AbortController();
+      const abortedFetch = fetch(
+        `${httpHost.url}/internal/v1/local-arena/debates/stream`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            topic: "Abort propagation test",
+            personas: [
+              { presetId: "sharp_pm", modelId: "local-qwen" },
+              { presetId: "pragmatic_architect", modelId: "local-qwen" },
+            ],
+            rounds: 1,
+          }),
+          signal: clientAbort.signal,
+        },
+      )
+        .then(async (r) => {
+          const rdr = r.body?.getReader();
+          if (rdr) {
+            try {
+              while (!(await rdr.read()).done) {
+                // drain until aborted
+              }
+            } catch {
+              // expected abort
+            }
+          }
+        })
+        .catch(() => undefined);
 
-      const forgeOverviewRes = await fetch(
-        `${httpHost.url}/internal/v1/lora-forge/overview`,
-        { headers: { authorization: `Bearer ${token}` } },
-      );
-      expect(forgeOverviewRes.status).toBe(200);
-      const forgeOverview = (await forgeOverviewRes.json()) as {
-        activeAdapters: Array<{ id: string }>;
-      };
-      expect(
-        forgeOverview.activeAdapters.some(
-          (item) => item.id === finishedAdapterId,
-        ),
-      ).toBe(true);
+      await hangHit;
+      clientAbort.abort();
+      await hangAborted;
+      await abortedFetch;
     } finally {
       await handle.stop();
       await httpHost.close();

@@ -2013,25 +2013,22 @@ export class MockTeamHub {
         };
       }
       if (suffix === "privacy-router") {
-        const mkPolicy = (taskKind: string, tier: string) => ({
-          latencyBudgetMs: 15_000,
-          maxConsecutiveToolErrors: 2,
-          maxSchemaRetries: 1,
-          minConfidence: 0.7,
-          requirePrivacyAirlockOnCloud: tier !== "cloud_direct",
-          taskKind,
-          tier,
-        });
         return {
           json: {
+            classifier_status: {
+              active_engine: "l1_only",
+              hot_llm_available: false,
+              hot_llm_model: "",
+            },
             computer_id: MOCK_COMPUTER_ID,
             glossary: [],
             pending_decisions: [],
             policy: {
               block_categories: ["PRIVATE_KEY", "CONTRACT", "SOURCE_CODE"],
+              classifier_engine: "l1_only",
               local_classifier_enabled: false,
               max_high_risk_before_block: 0,
-              mode: "off",
+              mode: "standard",
             },
             pricing_models: [
               {
@@ -2042,23 +2039,6 @@ export class MockTeamHub {
               },
             ],
             recent_events: [],
-            routing_policies: {
-              background_memory: mkPolicy("background_memory", "local_only"),
-              deep_coding: mkPolicy("deep_coding", "cloud_with_airlock"),
-              interactive_chat: mkPolicy(
-                "interactive_chat",
-                "local_first_escalate",
-              ),
-              meeting_notes: mkPolicy("meeting_notes", "local_first_escalate"),
-              proactive_shadow: mkPolicy("proactive_shadow", "local_only"),
-              task_delegation: mkPolicy(
-                "task_delegation",
-                "cloud_with_airlock",
-              ),
-              title_generation: mkPolicy("title_generation", "local_only"),
-              tool_review: mkPolicy("tool_review", "local_first_escalate"),
-              wiki_refresh: mkPolicy("wiki_refresh", "local_only"),
-            },
             savings: {
               local_offload_ratio_pct: 0,
               monthKey: "2026-11",
@@ -2230,17 +2210,6 @@ export class MockTeamHub {
         .flat()
         .filter((msg) => msg.raw_message.toLowerCase().includes(q));
       return { json: page(matched), status: 200 };
-    }
-
-    if (method === "GET" && path === "/v0/local-arena/scoreboard") {
-      return { json: { category: "general", entries: [] }, status: 200 };
-    }
-
-    if (method === "GET" && path === "/v0/lora-forge/overview") {
-      return {
-        json: { adapters: [], jobs: [], supported: false },
-        status: 200,
-      };
     }
 
     if (

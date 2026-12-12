@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   createHybridRouterApp,
   createHybridRouterRuntimeBridge,
-  createHybridTaskRouter,
   createSavingsLedger,
 } from "./index.js";
 
@@ -13,78 +12,42 @@ function silentLogger() {
 }
 
 describe("createHybridRouterApp HTTP security and validation", () => {
-  it("validates routing patches, blocks disabling airlock on cloud_with_airlock, enforces body cap, and sanitizes errors", async () => {
-    const router = createHybridTaskRouter({ logger: silentLogger() });
+  it("serves GET /overview and PUT /savings/reference-model with body caps and strict validation", async () => {
     const ledger = createSavingsLedger({ logger: silentLogger() });
-    const app = createHybridRouterApp({ router, ledger });
+    const runtimeBridge = createHybridRouterRuntimeBridge({
+      ledger,
+      logger: silentLogger(),
+    });
+    const app = createHybridRouterApp({ ledger, runtimeBridge });
 
-    // Unknown or prototype taskKind must return 400 without reflecting raw input.
-    const protoRes = await app.request(
-      "/internal/v1/hybrid-router/routing/__proto__",
+    // Removed legacy routing endpoints return 404.
+    const legacyPatch = await app.request(
+      "/internal/v1/hybrid-router/routing/deep_coding",
       {
         method: "PATCH",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ tier: "local_only" }),
       },
     );
-    expect(protoRes.status).toBe(400);
-    expect(await protoRes.text()).not.toContain("__proto__");
+    expect(legacyPatch.status).toBe(404);
+
+    const legacyRoute = await app.request("/internal/v1/hybrid-router/route", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ taskKind: "interactive_chat" }),
+    });
+    expect(legacyRoute.status).toBe(404);
 
     // Oversized JSON payload returns 413.
     const hugeRes = await app.request(
-      "/internal/v1/hybrid-router/routing/deep_coding",
+      "/internal/v1/hybrid-router/savings/reference-model",
       {
-        method: "PATCH",
+        method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ pad: "X".repeat(70 * 1024) }),
+        body: JSON.stringify({ model_id: "X".repeat(70 * 1024) }),
       },
     );
     expect(hugeRes.status).toBe(413);
-
-    // Cannot disable requirePrivacyAirlockOnCloud on cloud_with_airlock tier.
-    const downgradeRes = await app.request(
-      "/internal/v1/hybrid-router/routing/deep_coding",
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          tier: "cloud_with_airlock",
-          requirePrivacyAirlockOnCloud: false,
-        }),
-      },
-    );
-    expect(downgradeRes.status).toBe(400);
-
-    // Invalid numeric bounds (negative budget, minConfidence > 1, wrong type) return 400.
-    const badBudget = await app.request(
-      "/internal/v1/hybrid-router/routing/interactive_chat",
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ latencyBudgetMs: -10 }),
-      },
-    );
-    expect(badBudget.status).toBe(400);
-
-    const badConfidence = await app.request(
-      "/internal/v1/hybrid-router/routing/interactive_chat",
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ minConfidence: 1.5 }),
-      },
-    );
-    expect(badConfidence.status).toBe(400);
-
-    const badAirlockType = await app.request(
-      "/internal/v1/hybrid-router/routing/interactive_chat",
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ requirePrivacyAirlockOnCloud: "false" }),
-      },
-    );
-    expect(badAirlockType.status).toBe(400);
 
     // Invalid reference model rejects prototype keys and unknown models without leaking input.
     const protoModel = await app.request(
@@ -96,6 +59,7 @@ describe("createHybridRouterApp HTTP security and validation", () => {
       },
     );
     expect(protoModel.status).toBe(400);
+    expect(await protoModel.text()).not.toContain("__proto__");
 
     // Valid reference model succeeds and GET overview reflects it.
     const okModel = await app.request(
@@ -114,25 +78,28 @@ describe("createHybridRouterApp HTTP security and validation", () => {
     expect(overviewRes.status).toBe(200);
     const overview = (await overviewRes.json()) as {
       savings: { referenceModelId: string };
+      pricing_models: unknown[];
+      runtime_availability: { effectiveLocalAvailable: boolean };
     };
     expect(overview.savings.referenceModelId).toBe("gpt-5");
+    expect(overview.pricing_models.length).toBeGreaterThan(0);
+    expect(overview.runtime_availability.effectiveLocalAvailable).toBe(true);
+    expect("routing_policies" in overview).toBe(false);
   });
 
-  it("serves POST /route and POST /availability with runtimeBridge sync and strict validation", async () => {
-    const router = createHybridTaskRouter({ logger: silentLogger() });
+  it("serves PUT /availability with runtimeBridge sync and strict validation", async () => {
     const ledger = createSavingsLedger({ logger: silentLogger() });
     const runtimeBridge = createHybridRouterRuntimeBridge({
-      router,
       ledger,
       logger: silentLogger(),
     });
-    const app = createHybridRouterApp({ router, ledger, runtimeBridge });
+    const app = createHybridRouterApp({ ledger, runtimeBridge });
 
-    // POST /availability flips memoryArbiterYielded and reflects in GET /overview.
+    // PUT /availability flips memoryArbiterYielded and reflects in GET /overview.
     const availRes = await app.request(
       "/internal/v1/hybrid-router/availability",
       {
-        method: "POST",
+        method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           localModelAvailable: true,
@@ -164,47 +131,11 @@ describe("createHybridRouterApp HTTP security and validation", () => {
     };
     expect(overview.runtime_availability?.effectiveLocalAvailable).toBe(false);
 
-    // POST /route respects yielded availability (routes to cloud when local yielded).
-    const yieldedRouteRes = await app.request(
-      "/internal/v1/hybrid-router/route",
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          taskKind: "interactive_chat",
-          priority: 50,
-          localModelId: "qwen3-14b-4bit",
-        }),
-      },
-    );
-    expect(yieldedRouteRes.status).toBe(200);
-    const yieldedDecision = (await yieldedRouteRes.json()) as {
-      target: string;
-    };
-    expect(yieldedDecision.target).toBe("cloud");
-
-    // Validation rejections on /route and /availability.
-    const badTask = await app.request("/internal/v1/hybrid-router/route", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ taskKind: "__proto__" }),
-    });
-    expect(badTask.status).toBe(400);
-
-    const badModel = await app.request("/internal/v1/hybrid-router/route", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        taskKind: "interactive_chat",
-        localModelId: "constructor",
-      }),
-    });
-    expect(badModel.status).toBe(400);
-
+    // Validation rejections on PUT /availability.
     const badBytes = await app.request(
       "/internal/v1/hybrid-router/availability",
       {
-        method: "POST",
+        method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ activeLocalModelBytes: 10 * 1024 ** 4 }),
       },
@@ -212,7 +143,7 @@ describe("createHybridRouterApp HTTP security and validation", () => {
     expect(badBytes.status).toBe(400);
 
     const badId = await app.request("/internal/v1/hybrid-router/availability", {
-      method: "POST",
+      method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ activeLocalModelId: "bad\nmodel" }),
     });

@@ -75,43 +75,6 @@ export {
 } from "./cyber-debate.js";
 
 export {
-  BlindBattleManager,
-  computeCategoryScoreboard,
-  computeEloUpdate,
-  type BattleCategory,
-  type BattleLedgerEntry,
-  type BattlePreferencePair,
-  type BattleVote,
-  type BlindBattleManagerOptions,
-  type BlindBattlePendingView,
-  type BlindBattlePublicView,
-  type BlindBattleRevealedView,
-  type BlindBattleSlotPublic,
-  type CategoryScoreboard,
-  type HeadToHeadRecord,
-  type ModelEloRating,
-  type RevealedBattleSlot,
-  type StartBlindBattleInput,
-} from "./blind-battle.js";
-
-export {
-  SelfRefineRunner,
-  SelfRefineScheduler,
-  type ContradictionSeverity,
-  type SelfRefineContradiction,
-  type SelfRefineDocument,
-  type SelfRefineDocumentKind,
-  type SelfRefineMissingLink,
-  type SelfRefineProposal,
-  type SelfRefineProposalStatus,
-  type SelfRefineReviewPassOptions,
-  type SelfRefineReviewPassSummary,
-  type SelfRefineRewriteVariant,
-  type SelfRefineRunnerOptions,
-  type SelfRefineSchedulerOptions,
-} from "./self-refine.js";
-
-export {
   normalizeOmlxWireModelId,
   sameLoopbackOrigin,
   type LocalArenaOmlxDescriptor,

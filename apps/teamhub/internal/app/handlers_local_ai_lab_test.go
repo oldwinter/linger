@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -243,7 +244,7 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 		t.Fatalf("unexpected game mode: %+v", meshResp.GameMode)
 	}
 
-	// Privacy Router policy + glossary + hybrid routing + savings model persistence & upstream forwarding.
+	// Privacy Router policy + glossary + savings model persistence & upstream forwarding.
 	prParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_1"}}
 	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/policy", map[string]any{
 		"mode":                       "strict",
@@ -264,16 +265,6 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 		t.Fatalf("update glossary status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	routeParams := append(gin.Params{}, prParams...)
-	routeParams = append(routeParams, gin.Param{Key: "taskKind", Value: "meeting_notes"})
-	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/routing/meeting_notes", map[string]any{
-		"tier": "local_only",
-	}, routeParams)
-	application.updateHybridRoutingPolicy(c)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("update routing status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
 	c, rec = localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/savings/reference-model", map[string]any{
 		"model_id": "gpt-5",
 	}, prParams)
@@ -286,6 +277,9 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 	application.getPrivacyRouterOverview(c)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get privacy router overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"routing_policies"`) {
+		t.Fatalf("privacy router overview must not include retired routing_policies: %s", rec.Body.String())
 	}
 	var overview struct {
 		Policy struct {
@@ -320,7 +314,7 @@ func TestLocalAiLabComputeMeshAndPrivacyRouterPersistence(t *testing.T) {
 	if seenAuth != "Bearer secret-token" {
 		t.Fatalf("expected bearer token forwarded to node-services, got %q", seenAuth)
 	}
-	if len(seenPaths) < 3 {
+	if len(seenPaths) < 2 {
 		t.Fatalf("expected hybrid-router upstream calls, got %v", seenPaths)
 	}
 
@@ -359,19 +353,12 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 		handler      func(*gin.Context)
 	}{
 		{
-			name:         "local-arena scoreboard",
-			method:       http.MethodGet,
-			publicPath:   "/v0/local-arena/scoreboard?limit=5",
-			expectedPath: "/internal/v1/local-arena/scoreboard?limit=5",
-			handler:      application.proxyLocalArenaRoute,
-		},
-		{
-			name:         "lora-forge create job",
+			name:         "local-arena debates",
 			method:       http.MethodPost,
-			publicPath:   "/v0/lora-forge/jobs",
-			expectedPath: "/internal/v1/lora-forge/jobs",
-			body:         map[string]any{"baseModel": "qwen2.5:7b"},
-			handler:      application.proxyLoraForgeRoute,
+			publicPath:   "/v0/local-arena/debates",
+			expectedPath: "/internal/v1/local-arena/debates",
+			body:         map[string]any{"topic": "Ship it?"},
+			handler:      application.proxyLocalArenaRoute,
 		},
 		{
 			name:         "voice-companion coach state",
@@ -450,7 +437,7 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 
 	// Unconfigured node-services returns 503 with standard error envelope.
 	unconfigured := newLocalAiLabTestApp("", "")
-	c, rec := localAiTestContext(http.MethodGet, "/v0/local-arena/scoreboard", nil, nil)
+	c, rec := localAiTestContext(http.MethodPost, "/v0/local-arena/debates", map[string]any{"topic": "hi"}, nil)
 	unconfigured.proxyLocalArenaRoute(c)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured status=%d want 503", rec.Code)
@@ -594,13 +581,9 @@ func TestLocalAiLabRejectsCrossUserIDORAndNonHostOwnerProxies(t *testing.T) {
 		{"privacy router overview", http.MethodGet, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router", nil, prAlice, application.getPrivacyRouterOverview},
 		{"privacy router policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/policy", map[string]any{"mode": "off"}, prAlice, application.updatePrivacyRouterPolicy},
 		{"privacy router compare", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/compare", map[string]any{"text": "hello"}, prAlice, application.comparePrivacyRouterClassifiers},
-		{"privacy router escalation prepare", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/prepare", map[string]any{"brief": "hello"}, prAlice, application.preparePrivacyCloudEscalation},
-		{"privacy router escalation resolve", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/esc1/resolve", map[string]any{"choice": "fallback_local"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "escalationId", Value: "esc1"})...), application.resolvePrivacyCloudEscalation},
-		{"privacy router escalation rehydrate", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/escalations/rehydrate", map[string]any{"text": "{{PHONE_1}}"}, prAlice, application.rehydratePrivacyCloudEscalation},
 		{"privacy router glossary", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/glossary", map[string]any{"entries": []any{}}, prAlice, application.updatePrivacyRouterGlossary},
 		{"privacy router purge vault", http.MethodDelete, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/sessions/s1/vault", nil, append(gin.Params{}, append(prAlice, gin.Param{Key: "sessionId", Value: "s1"})...), application.purgePrivacyRouterSessionVault},
 		{"privacy router submit decision", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/decisions/d1", map[string]any{"choice": "allow"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "decisionId", Value: "d1"})...), application.submitPrivacyRouterDecision},
-		{"hybrid routing policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/routing/meeting_notes", map[string]any{"tier": "cloud_only"}, append(gin.Params{}, append(prAlice, gin.Param{Key: "taskKind", Value: "meeting_notes"})...), application.updateHybridRoutingPolicy},
 		{"savings reference model", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_alice/privacy-router/savings/reference-model", map[string]any{"model_id": "gpt-5"}, prAlice, application.setSavingsReferenceModel},
 	}
 	for _, tc := range idorCases {
@@ -643,9 +626,8 @@ func TestLocalAiLabRejectsCrossUserIDORAndNonHostOwnerProxies(t *testing.T) {
 		handler func(*gin.Context)
 	}{
 		{"local-arena proxy", http.MethodPost, "/v0/local-arena/debates", map[string]any{"prompt": "hi"}, nil, application.proxyLocalArenaRoute},
-		{"lora-forge proxy", http.MethodPost, "/v0/lora-forge/jobs", map[string]any{"baseModel": "qwen"}, nil, application.proxyLoraForgeRoute},
+		{"local-arena stream proxy", http.MethodPost, "/v0/local-arena/debates/stream", map[string]any{"prompt": "hi"}, nil, application.proxyLocalArenaStreamRoute},
 		{"voice-companion proxy", http.MethodGet, "/v1/voice-companion/voices", nil, nil, application.proxyVoiceCompanionRoute},
-		{"hybrid routing global write", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_bob/privacy-router/routing/meeting_notes", map[string]any{"tier": "local_only"}, append(gin.Params{}, append(prBob, gin.Param{Key: "taskKind", Value: "meeting_notes"})...), application.updateHybridRoutingPolicy},
 		{"savings reference global write", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_bob/privacy-router/savings/reference-model", map[string]any{"model_id": "gpt-5"}, prBob, application.setSavingsReferenceModel},
 	}
 	for _, tc := range globalCases {
@@ -673,7 +655,7 @@ func TestLocalAiLabProxyBlocksPathInjectionAndRedirects(t *testing.T) {
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
-		if r.URL.Path == "/internal/v1/local-arena/scoreboard" {
+		if r.URL.Path == "/internal/v1/local-arena/debates" {
 			http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
 			return
 		}
@@ -691,10 +673,10 @@ func TestLocalAiLabProxyBlocksPathInjectionAndRedirects(t *testing.T) {
 		rawURL  string
 		handler func(*gin.Context)
 	}{
-		{"encoded query in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/job1%3Fadmin=true/cancel", application.proxyLoraForgeRoute},
-		{"encoded fragment in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/job1%23frag/cancel", application.proxyLoraForgeRoute},
-		{"encoded slash traversal in lora jobId", http.MethodPost, "/v0/lora-forge/jobs/..%2F..%2Finternal/cancel", application.proxyLoraForgeRoute},
-		{"dotdot traversal in arena path", http.MethodPost, "/v0/local-arena/battles/../admin/vote", application.proxyLocalArenaRoute},
+		{"encoded query in arena path", http.MethodPost, "/v0/local-arena/debates/id1%3Fadmin=true", application.proxyLocalArenaRoute},
+		{"encoded fragment in arena path", http.MethodPost, "/v0/local-arena/debates/id1%23frag", application.proxyLocalArenaRoute},
+		{"encoded slash traversal in arena path", http.MethodPost, "/v0/local-arena/..%2F..%2Finternal/debates", application.proxyLocalArenaRoute},
+		{"dotdot traversal in arena path", http.MethodPost, "/v0/local-arena/debates/../admin/run", application.proxyLocalArenaRoute},
 		{"encoded backslash in voice companion", http.MethodDelete, "/v1/voice-companion/voices/bad%5cpath", application.proxyVoiceCompanionRoute},
 		{"encoded dot in voice companion", http.MethodDelete, "/v1/voice-companion/voices/%2e%2e", application.proxyVoiceCompanionRoute},
 	}
@@ -712,7 +694,7 @@ func TestLocalAiLabProxyBlocksPathInjectionAndRedirects(t *testing.T) {
 	}
 
 	// Upstream 3xx redirect must be refused and never followed to another host.
-	c, rec := localAiTestContext(http.MethodGet, "/v0/local-arena/scoreboard", nil, nil)
+	c, rec := localAiTestContext(http.MethodPost, "/v0/local-arena/debates", map[string]any{"topic": "hi"}, nil)
 	application.proxyLocalArenaRoute(c)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("redirecting upstream status=%d want 503 (body=%s)", rec.Code, rec.Body.String())
@@ -805,7 +787,6 @@ func TestLocalAiLabWriteEndpointsBoundRequestBodies(t *testing.T) {
 	meshParams := gin.Params{{Key: "computerId", Value: "comp_1"}}
 	prParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_1"}}
 	decisionParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "decisionId", Value: "dec_1"})
-	routingParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "taskKind", Value: "meeting_notes"})
 
 	cases := []struct {
 		name    string
@@ -818,7 +799,6 @@ func TestLocalAiLabWriteEndpointsBoundRequestBodies(t *testing.T) {
 		{"privacy router policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/policy", prParams, application.updatePrivacyRouterPolicy},
 		{"privacy router glossary", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/glossary", prParams, application.updatePrivacyRouterGlossary},
 		{"privacy router decision", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/decisions/dec_1", decisionParams, application.submitPrivacyRouterDecision},
-		{"hybrid routing policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/routing/meeting_notes", routingParams, application.updateHybridRoutingPolicy},
 		{"savings reference model", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/savings/reference-model", prParams, application.setSavingsReferenceModel},
 	}
 
@@ -841,7 +821,7 @@ func TestLocalAiLabWriteEndpointsBoundRequestBodies(t *testing.T) {
 	}
 }
 
-func TestLocalAiLabGlossaryEntryLimitAndHybridRoutingUnknownFields(t *testing.T) {
+func TestLocalAiLabGlossaryEntryLimitAndPolicyUnknownFields(t *testing.T) {
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
@@ -870,17 +850,16 @@ func TestLocalAiLabGlossaryEntryLimitAndHybridRoutingUnknownFields(t *testing.T)
 		t.Fatalf("oversized glossary count status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	routingParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "taskKind", Value: "meeting_notes"})
-	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/routing/meeting_notes", map[string]any{
-		"tier":            "local_only",
+	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/policy", map[string]any{
+		"mode":            "strict",
 		"unexpected_blob": "reject-me",
-	}, routingParams)
-	application.updateHybridRoutingPolicy(c)
+	}, prParams)
+	application.updatePrivacyRouterPolicy(c)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("unknown routing patch field status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+		t.Fatalf("unknown policy patch field status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
 	}
 	if hits := upstreamHits.Load(); hits != 0 {
-		t.Fatalf("unknown routing patch reached upstream %d times, want 0", hits)
+		t.Fatalf("unknown policy patch reached upstream %d times, want 0", hits)
 	}
 }
 
@@ -907,7 +886,7 @@ func TestLocalAiLabProxyRejectsOversizedNonAudioResponse(t *testing.T) {
 	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
 	stubLocalAiLabAccess(t, nil, "account_alice")
 
-	for _, path := range []string{"/v0/local-arena/scoreboard", "/v0/local-arena/chunked"} {
+	for _, path := range []string{"/v0/local-arena/debates", "/v0/local-arena/chunked"} {
 		t.Run(path, func(t *testing.T) {
 			c, rec := localAiTestContext(http.MethodGet, path, nil, nil)
 			application.proxyLocalArenaRoute(c)
@@ -1473,20 +1452,19 @@ func TestPrivacyRouterClassifierEngineAndCompareHandler(t *testing.T) {
 	}, "account_alice")
 	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_cmp"}}
 
-	// 1. Update classifier_engine to dedicated_ner and verify sync.
+	// 1. Update classifier_engine to hot_llm and verify sync; legacy dedicated_ner normalizes to hot_llm.
 	c, rec := localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
 		"classifier_engine": "dedicated_ner",
-		"ner_endpoint":      "http://127.0.0.1:18421",
 	}, params)
 	application.updatePrivacyRouterPolicy(c)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("update policy status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if !bytes.Contains(rec.Body.Bytes(), []byte(`"classifier_engine":"dedicated_ner"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"local_classifier_enabled":true`)) {
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"classifier_engine":"hot_llm"`)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"local_classifier_enabled":true`)) {
 		t.Fatalf("unexpected policy body: %s", rec.Body.String())
 	}
 
-	// 2. Reject invalid classifier_engine and non-loopback ner_endpoint.
+	// 2. Reject invalid classifier_engine and retired ner_endpoint field.
 	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
 		"classifier_engine": "external_cloud",
 	}, params)
@@ -1495,11 +1473,11 @@ func TestPrivacyRouterClassifierEngineAndCompareHandler(t *testing.T) {
 		t.Fatalf("invalid engine status=%d want 400", rec.Code)
 	}
 	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/policy", map[string]any{
-		"ner_endpoint": "https://remote.example.com",
+		"ner_endpoint": "http://127.0.0.1:18421",
 	}, params)
 	application.updatePrivacyRouterPolicy(c)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("non-loopback ner_endpoint status=%d want 400", rec.Code)
+		t.Fatalf("retired ner_endpoint status=%d want 400", rec.Code)
 	}
 
 	// 3. Reject empty compare input.
@@ -1528,34 +1506,183 @@ func TestPrivacyRouterClassifierEngineAndCompareHandler(t *testing.T) {
 	if !bytes.Contains(rec.Body.Bytes(), []byte(`"gliner-multi-pii-v1"`)) {
 		t.Fatalf("unexpected compare response: %s", rec.Body.String())
 	}
+}
 
-	// 5. Mode A escalation prepare / resolve / rehydrate dispatch cleanly with Cache-Control: no-store.
-	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/prepare", map[string]any{
-		"brief":          "Review deployment for 13800138000",
-		"target_runtime": "claude",
+func TestPrivacyRouterPolicyAndGlossaryPropagateDaemonSyncErrors(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"error":"daemon_sync_failed"}`))
+	}))
+	defer upstream.Close()
+
+	now := time.Now().UTC()
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_online": {
+			ComputerID: "comp_online",
+			Status:     "online",
+			LastSeenAt: &now,
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+	params := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_online"}}
+
+	c, rec := localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/policy", map[string]any{
+		"mode":              "strict",
+		"classifier_engine": "hot_llm",
 	}, params)
-	application.preparePrivacyCloudEscalation(c)
-	if rec.Code != http.StatusOK || seenAction != "escalation_prepare" || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("prepare status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	application.updatePrivacyRouterPolicy(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "PRIVACY_DAEMON_SYNC_FAILED") {
+		t.Fatalf("policy sync failure status=%d body=%s want 503 PRIVACY_DAEMON_SYNC_FAILED", rec.Code, rec.Body.String())
 	}
 
-	resolveParams := append(gin.Params{}, append(params, gin.Param{Key: "escalationId", Value: "esc-123"})...)
-	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/esc-123/resolve", map[string]any{
-		"choice":           "mask_and_escalate",
-		"unmasked_indices": []int{0},
-	}, resolveParams)
-	application.resolvePrivacyCloudEscalation(c)
-	if rec.Code != http.StatusOK || seenAction != "escalation_resolve" || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("resolve status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	c, rec = localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_online/privacy-router/glossary", map[string]any{
+		"entries": []map[string]any{{"term": "Project Orion", "category": "PROJECT_CODENAME"}},
+	}, params)
+	application.updatePrivacyRouterGlossary(c)
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "PRIVACY_DAEMON_SYNC_FAILED") {
+		t.Fatalf("glossary sync failure status=%d body=%s want 503 PRIVACY_DAEMON_SYNC_FAILED", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLocalArenaDebateStreamFlushesSSEIncrementallyAndCancelsUpstream(t *testing.T) {
+	releaseSecond := make(chan struct{})
+	upstreamCanceled := make(chan struct{}, 1)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/internal/v1/local-arena/debates/stream" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer internal-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "flusher unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: juror_chunk\ndata: {\"round\":1,\"text\":\"frame-1\"}\n\n"))
+		flusher.Flush()
+
+		select {
+		case <-releaseSecond:
+			_, _ = w.Write([]byte("event: verdict\ndata: {\"done\":true}\n\n"))
+			flusher.Flush()
+		case <-r.Context().Done():
+			select {
+			case upstreamCanceled <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// Verify POST /v0/local-arena/debates/stream is mounted on app.routes().
+	fullEngine := application.routes()
+	var mounted bool
+	for _, info := range fullEngine.Routes() {
+		if info.Method == http.MethodPost && info.Path == "/v0/local-arena/debates/stream" {
+			mounted = true
+			break
+		}
+	}
+	if !mounted {
+		t.Fatal("POST /v0/local-arena/debates/stream is not mounted on app.routes()")
 	}
 
-	c, rec = localAiTestContext(http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_cmp/privacy-router/escalations/rehydrate", map[string]any{
-		"session_id": "airlock-1",
-		"text":       "Call {{PHONE_1}}",
-	}, params)
-	application.rehydratePrivacyCloudEscalation(c)
-	if rec.Code != http.StatusOK || seenAction != "escalation_rehydrate" || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("rehydrate status=%d action=%q cc=%q body=%s", rec.Code, seenAction, rec.Header().Get("Cache-Control"), rec.Body.String())
+	// Build an isolated test server invoking proxyLocalArenaStreamRoute with authenticated host owner session.
+	router := gin.New()
+	router.POST("/v0/local-arena/debates/stream", func(c *gin.Context) {
+		c.Set("request_id", "sse-stream-test")
+		c.Set(principalKey, principal{Session: spaceTestSession()})
+		application.proxyLocalArenaStreamRoute(c)
+	})
+	proxyServer := httptest.NewServer(router)
+	defer proxyServer.Close()
+
+	// 1. Live incremental SSE delivery: frame 1 arrives BEFORE releaseSecond is closed.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxyServer.URL+"/v0/local-arena/debates/stream", strings.NewReader(`{"topic":"Test"}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := proxyServer.Client().Do(req)
+	if err != nil {
+		t.Fatalf("stream request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status=%d want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type=%q want text/event-stream", ct)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store", cc)
+	}
+	if bufHdr := resp.Header.Get("X-Accel-Buffering"); bufHdr != "no" {
+		t.Fatalf("X-Accel-Buffering=%q want no", bufHdr)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	firstDone := make(chan string, 1)
+	go func() {
+		l1, _ := reader.ReadString('\n')
+		l2, _ := reader.ReadString('\n')
+		l3, _ := reader.ReadString('\n')
+		firstDone <- l1 + l2 + l3
+	}()
+
+	select {
+	case frame1 := <-firstDone:
+		if !strings.Contains(frame1, "event: juror_chunk") || !strings.Contains(frame1, "frame-1") {
+			t.Fatalf("unexpected first SSE frame: %q", frame1)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first SSE frame to flush incrementally")
+	}
+
+	// Release second frame and confirm it arrives cleanly.
+	close(releaseSecond)
+	rest, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read remaining SSE stream: %v", err)
+	}
+	if !strings.Contains(string(rest), "event: verdict") || !strings.Contains(string(rest), `"done":true`) {
+		t.Fatalf("unexpected second SSE frame: %q", string(rest))
+	}
+
+	// 2. Client disconnect mid-stream cancels upstream Node Services promptly.
+	releaseSecond = make(chan struct{})
+	cancelCtx, cancelClient := context.WithCancel(t.Context())
+	req2, err := http.NewRequestWithContext(cancelCtx, http.MethodPost, proxyServer.URL+"/v0/local-arena/debates/stream", strings.NewReader(`{"topic":"Abort"}`))
+	if err != nil {
+		t.Fatalf("new abort request: %v", err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := proxyServer.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("abort stream request failed: %v", err)
+	}
+	r2 := bufio.NewReader(resp2.Body)
+	if _, err := r2.ReadString('\n'); err != nil {
+		t.Fatalf("read first line before abort: %v", err)
+	}
+	cancelClient()
+	_ = resp2.Body.Close()
+
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream SSE handler was not canceled when client disconnected")
 	}
 }
 

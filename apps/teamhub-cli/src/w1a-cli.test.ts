@@ -217,33 +217,8 @@ describe("Wave 1A CLI hardening & P0 domain guarantees", () => {
     }
   });
 
-  it("rejects empty --min-confidence and rejects non-daemon Magpie fallback policies", async () => {
+  it("rejects non-daemon Magpie fallback policies", async () => {
     const { cwd, env } = await makeTestEnv();
-    const stderrEmpty: string[] = [];
-    const emptyCode = await runCli(
-      [
-        "privacy",
-        "routing",
-        "set",
-        "background_memory",
-        "--min-confidence",
-        "",
-      ],
-      {
-        cwd,
-        env,
-        fetch: async () => {
-          throw new Error("unexpected fetch");
-        },
-        stdout: () => {},
-        stderr: (chunk) => {
-          stderrEmpty.push(chunk);
-        },
-      },
-    );
-    expect(emptyCode).toBe(2);
-    expect(stderrEmpty.join("")).toContain("--min-confidence");
-
     const stderrBadPolicy: string[] = [];
     const badPolicyCode = await runCli(
       ["models", "magpie", "takeover", "--fallback-policy", "strict_local"],

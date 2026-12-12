@@ -25,13 +25,24 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { localJuryMessages as m } from "./local-jury.messages";
-import {
-  engineLabelMessage,
-  formatCloudPartnerName,
-} from "./cloud-escalation-privacy-panel";
 import type { PrivacyChannelStatus } from "./privacy-channel";
 import type { AirlockRedactionPreview } from "./redaction-preview";
 import { useVolatileAirlockRunReceipt } from "./volatile-airlock-store";
+
+function formatCloudPartnerName(runtime: string): string {
+  switch (runtime.trim().toLowerCase()) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "opencode":
+      return "OpenCode";
+    case "antigravity":
+      return "Antigravity";
+    default:
+      return runtime.trim() || "Cloud";
+  }
+}
 
 function formatShortEventTime(timestamp: string, locale: string): string {
   const parsed = Date.parse(timestamp);
@@ -121,7 +132,11 @@ export function AgentMessageAirlockReceiptBadge({
               ) : null}
               {receipt.engineUsed ? (
                 <StatusPill tone="neutral">
-                  {t(engineLabelMessage(receipt.engineUsed))}
+                  {t(
+                    receipt.engineUsed === "hot_llm"
+                      ? m.engineHotLlmLabel
+                      : m.engineL1OnlyLabel,
+                  )}
                 </StatusPill>
               ) : null}
             </div>

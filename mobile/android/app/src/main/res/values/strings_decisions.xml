@@ -156,13 +156,10 @@
     <string name="decisions_cli_fallback_approve">Confirm action</string>
     <string name="decisions_cli_fallback_deny">Deny</string>
 
-    <!-- Tier C canonical 16 action titles and buttons -->
+    <!-- Tier C canonical 13 action titles and buttons -->
     <string name="decisions_cli_act_privacy_policy_downgrade_title">Lower Privacy Airlock protection</string>
     <string name="decisions_cli_act_privacy_policy_downgrade_approve">Lower shield</string>
     <string name="decisions_cli_act_privacy_policy_downgrade_deny">Keep protection</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_title">Lower task routing privacy</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_approve">Lower protection</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_deny">Keep routing</string>
     <string name="decisions_cli_act_privacy_glossary_remove_title">Remove protected glossary terms</string>
     <string name="decisions_cli_act_privacy_glossary_remove_approve">Remove terms</string>
     <string name="decisions_cli_act_privacy_glossary_remove_deny">Keep terms</string>
@@ -190,12 +187,6 @@
     <string name="decisions_cli_act_models_magpie_restore_title">Restore direct routing</string>
     <string name="decisions_cli_act_models_magpie_restore_approve">Restore direct</string>
     <string name="decisions_cli_act_models_magpie_restore_deny">Keep current</string>
-    <string name="decisions_cli_act_ambient_recall_enable_title">Enable Screen Recall capture</string>
-    <string name="decisions_cli_act_ambient_recall_enable_approve">Enable capture</string>
-    <string name="decisions_cli_act_ambient_recall_enable_deny">Keep off</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_title">Delete recent Screen Recall history</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_approve">Delete history</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_deny">Keep history</string>
     <string name="decisions_cli_act_widgets_desktop_pin_title">Pin floating desktop widget</string>
     <string name="decisions_cli_act_widgets_desktop_pin_approve">Pin to desktop</string>
     <string name="decisions_cli_act_widgets_desktop_pin_deny">Keep in app</string>

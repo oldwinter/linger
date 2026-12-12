@@ -1,8 +1,8 @@
 // Package localailab owns durable PostgreSQL persistence for non-secret
 // Local AI Lab configuration (Privacy Airlock policy, custom glossary,
-// per-task hybrid routing policies, savings reference model, and Compute Mesh
-// game-mode preference). Raw session pseudonym vaults remain volatile in-memory
-// on the Local Computer Daemon and are never stored in TeamHub.
+// savings reference model, and Compute Mesh game-mode preference).
+// Raw session pseudonym vaults remain volatile in-memory on the Local Computer
+// Daemon and are never stored in TeamHub.
 package localailab
 
 import (
@@ -10,9 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"net"
-	"net/url"
 	"strings"
 	"sync"
 
@@ -31,8 +28,6 @@ const (
 	maxHighRiskThreshold   = 1000
 	maxGlossaryEntries     = MaxGlossaryEntries
 	maxGlossaryTermLen     = 256
-	maxLatencyBudgetMs     = 3_600_000
-	maxRetryOrErrorLimit   = 100
 	maxReferenceModelIDLen = 128
 	maxStoredJSONBytes     = 1 << 20 // 1 MiB cap per JSON column
 	maxInMemoryConfigCount = 10_000
@@ -54,27 +49,8 @@ var (
 		"off":        {},
 	}
 	validClassifierEngines = map[string]struct{}{
-		"l1_only":       {},
-		"hot_llm":       {},
-		"dedicated_ner": {},
-		"cascade":       {},
-	}
-	validTaskKinds = map[string]struct{}{
-		"background_memory": {},
-		"wiki_refresh":      {},
-		"proactive_shadow":  {},
-		"meeting_notes":     {},
-		"title_generation":  {},
-		"tool_review":       {},
-		"interactive_chat":  {},
-		"deep_coding":       {},
-		"task_delegation":   {},
-	}
-	validRoutingTiers = map[string]struct{}{
-		"local_only":           {},
-		"local_first_escalate": {},
-		"cloud_with_airlock":   {},
-		"cloud_direct":         {},
+		"l1_only": {},
+		"hot_llm": {},
 	}
 )
 
@@ -86,75 +62,29 @@ type ConfigStore interface {
 	UpsertLocalComputeMeshConfig(ctx context.Context, arg store.UpsertLocalComputeMeshConfigParams) (store.LocalComputeMeshConfig, error)
 }
 
-// HybridEscalationPolicy controls Mode A local-first smart hybrid escalation.
-type HybridEscalationPolicy struct {
-	Enabled             bool   `json:"enabled"`
-	CloudPartnerRuntime string `json:"cloud_partner_runtime,omitempty"`
-	CloudPartnerModel   string `json:"cloud_partner_model,omitempty"`
-	AutoEscalateComplex bool   `json:"auto_escalate_complex"`
-	SilentLevel1        bool   `json:"silent_level1"`
-}
-
 // PrivacyPolicyState holds non-secret Privacy Airlock sensitivity settings.
 type PrivacyPolicyState struct {
-	Mode                   string                  `json:"mode"`
-	BlockCategories        []string                `json:"block_categories"`
-	MaxHighRiskBeforeBlock int                     `json:"max_high_risk_before_block"`
-	LocalClassifierEnabled bool                    `json:"local_classifier_enabled"`
-	ClassifierEngine       string                  `json:"classifier_engine,omitempty"`
-	NEREndpoint            string                  `json:"ner_endpoint,omitempty"`
-	HybridEscalation       *HybridEscalationPolicy `json:"hybrid_escalation,omitempty"`
-}
-
-func sanitizeHybridEscalation(raw *HybridEscalationPolicy) (*HybridEscalationPolicy, error) {
-	if raw == nil {
-		return nil, nil
-	}
-	runtime := strings.TrimSpace(raw.CloudPartnerRuntime)
-	if len(runtime) > 64 || hasControlChars(runtime) {
-		return nil, fmt.Errorf("%w: invalid cloud_partner_runtime", ErrInvalidInput)
-	}
-	model := strings.TrimSpace(raw.CloudPartnerModel)
-	if len(model) > 128 || hasControlChars(model) {
-		return nil, fmt.Errorf("%w: invalid cloud_partner_model", ErrInvalidInput)
-	}
-	return &HybridEscalationPolicy{
-		Enabled:             raw.Enabled,
-		CloudPartnerRuntime: runtime,
-		CloudPartnerModel:   model,
-		AutoEscalateComplex: raw.AutoEscalateComplex,
-		SilentLevel1:        raw.SilentLevel1,
-	}, nil
+	Mode                   string   `json:"mode"`
+	BlockCategories        []string `json:"block_categories"`
+	MaxHighRiskBeforeBlock int      `json:"max_high_risk_before_block"`
+	LocalClassifierEnabled bool     `json:"local_classifier_enabled"`
+	ClassifierEngine       string   `json:"classifier_engine,omitempty"`
 }
 
 // NormalizeClassifierEngine resolves a valid classifier engine with backward
-// compatibility for configs that only persisted LocalClassifierEnabled.
+// compatibility for legacy persisted values ("dedicated_ner", "cascade") and
+// configs that only persisted LocalClassifierEnabled.
 func NormalizeClassifierEngine(raw string, legacyEnabled bool) string {
-	trimmed := strings.TrimSpace(raw)
-	if _, ok := validClassifierEngines[trimmed]; ok {
-		return trimmed
+	switch strings.TrimSpace(raw) {
+	case "l1_only":
+		return "l1_only"
+	case "hot_llm", "dedicated_ner", "cascade":
+		return "hot_llm"
 	}
 	if legacyEnabled {
 		return "hot_llm"
 	}
 	return "l1_only"
-}
-
-func isLoopbackNEREndpoint(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || len(trimmed) > 256 || hasControlChars(trimmed) {
-		return false
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return false
-	}
-	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // GlossaryEntry defines one user-protected term masked before cloud escalation.
@@ -165,25 +95,13 @@ type GlossaryEntry struct {
 	WholeWord     bool   `json:"whole_word,omitempty"`
 }
 
-// TaskRoutingPolicy configures hybrid local/cloud routing for one workload kind.
-type TaskRoutingPolicy struct {
-	TaskKind                     string  `json:"taskKind"`
-	Tier                         string  `json:"tier"`
-	LatencyBudgetMs              int     `json:"latencyBudgetMs"`
-	MinConfidence                float64 `json:"minConfidence"`
-	MaxConsecutiveToolErrors     int     `json:"maxConsecutiveToolErrors"`
-	MaxSchemaRetries             int     `json:"maxSchemaRetries"`
-	RequirePrivacyAirlockOnCloud bool    `json:"requirePrivacyAirlockOnCloud"`
-}
-
 // PrivacyRouterConfig aggregates all persisted Privacy Router settings for one Computer.
 type PrivacyRouterConfig struct {
-	TenantID         string                       `json:"tenant_id"`
-	ComputerID       string                       `json:"computer_id"`
-	Policy           PrivacyPolicyState           `json:"policy"`
-	Glossary         []GlossaryEntry              `json:"glossary"`
-	RoutingPolicies  map[string]TaskRoutingPolicy `json:"routing_policies"`
-	ReferenceModelID string                       `json:"reference_model_id"`
+	TenantID         string             `json:"tenant_id"`
+	ComputerID       string             `json:"computer_id"`
+	Policy           PrivacyPolicyState `json:"policy"`
+	Glossary         []GlossaryEntry    `json:"glossary"`
+	ReferenceModelID string             `json:"reference_model_id"`
 }
 
 // ComputeMeshConfig holds persisted Compute Mesh preferences for one Computer.
@@ -218,19 +136,8 @@ func NewService(queries ConfigStore) *Service {
 	}
 }
 
-// DefaultPrivacyRouterConfig returns safe default Airlock & Hybrid Router settings.
+// DefaultPrivacyRouterConfig returns safe default Privacy Airlock settings.
 func DefaultPrivacyRouterConfig(tenantID, computerID string) PrivacyRouterConfig {
-	mk := func(kind, tier string, budget int) TaskRoutingPolicy {
-		return TaskRoutingPolicy{
-			TaskKind:                     kind,
-			Tier:                         tier,
-			LatencyBudgetMs:              budget,
-			MinConfidence:                0.78,
-			MaxConsecutiveToolErrors:     2,
-			MaxSchemaRetries:             2,
-			RequirePrivacyAirlockOnCloud: true,
-		}
-	}
 	return PrivacyRouterConfig{
 		TenantID:   tenantID,
 		ComputerID: computerID,
@@ -243,18 +150,7 @@ func DefaultPrivacyRouterConfig(tenantID, computerID string) PrivacyRouterConfig
 			LocalClassifierEnabled: false,
 			ClassifierEngine:       "l1_only",
 		},
-		Glossary: []GlossaryEntry{},
-		RoutingPolicies: map[string]TaskRoutingPolicy{
-			"background_memory": mk("background_memory", "local_only", 30000),
-			"wiki_refresh":      mk("wiki_refresh", "local_only", 60000),
-			"proactive_shadow":  mk("proactive_shadow", "local_only", 15000),
-			"meeting_notes":     mk("meeting_notes", "local_first_escalate", 20000),
-			"title_generation":  mk("title_generation", "local_only", 8000),
-			"tool_review":       mk("tool_review", "local_first_escalate", 12000),
-			"interactive_chat":  mk("interactive_chat", "cloud_with_airlock", 25000),
-			"deep_coding":       mk("deep_coding", "cloud_with_airlock", 90000),
-			"task_delegation":   mk("task_delegation", "cloud_with_airlock", 120000),
-		},
+		Glossary:         []GlossaryEntry{},
 		ReferenceModelID: "claude-sonnet-4-5",
 	}
 }
@@ -342,16 +238,12 @@ func (s *Service) SavePrivacyRouterConfig(ctx context.Context, cfg PrivacyRouter
 	if err != nil {
 		return PrivacyRouterConfig{}, fmt.Errorf("marshal privacy glossary: %w", err)
 	}
-	routingBytes, err := json.Marshal(normalized.RoutingPolicies)
-	if err != nil {
-		return PrivacyRouterConfig{}, fmt.Errorf("marshal routing policies: %w", err)
-	}
 	row, err := s.queries.UpsertLocalPrivacyRouterConfig(ctx, store.UpsertLocalPrivacyRouterConfigParams{
 		TenantID:            normalized.TenantID,
 		ComputerID:          normalized.ComputerID,
 		PolicyJson:          policyBytes,
 		GlossaryJson:        glossaryBytes,
-		RoutingPoliciesJson: routingBytes,
+		RoutingPoliciesJson: []byte("{}"),
 		ReferenceModelID:    normalized.ReferenceModelID,
 	})
 	if err != nil {
@@ -488,25 +380,20 @@ func clonePrivacyRouterConfig(cfg PrivacyRouterConfig) PrivacyRouterConfig {
 	} else {
 		out.Policy.BlockCategories = []string{}
 	}
-	if cfg.Policy.HybridEscalation != nil {
-		copied := *cfg.Policy.HybridEscalation
-		out.Policy.HybridEscalation = &copied
-	}
 	if cfg.Glossary != nil {
 		out.Glossary = append([]GlossaryEntry(nil), cfg.Glossary...)
 	} else {
 		out.Glossary = []GlossaryEntry{}
-	}
-	out.RoutingPolicies = make(map[string]TaskRoutingPolicy, len(cfg.RoutingPolicies))
-	for k, v := range cfg.RoutingPolicies {
-		out.RoutingPolicies[k] = v
 	}
 	return out
 }
 
 // decodePrivacyRow fails closed when reading stored JSON columns: corrupted,
 // oversized, or out-of-range fields revert to safe defaults rather than
-// weakening airlock invariants or crashing reads.
+// weakening airlock invariants or crashing reads. Legacy persisted fields
+// (ner_endpoint, hybrid_escalation, routing_policies_json) are ignored safely,
+// and legacy classifier engines ("dedicated_ner", "cascade") normalize to
+// "hot_llm".
 func decodePrivacyRow(defaults PrivacyRouterConfig, row store.LocalPrivacyRouterConfig) PrivacyRouterConfig {
 	out := clonePrivacyRouterConfig(defaults)
 	if len(row.PolicyJson) > 0 && len(row.PolicyJson) <= maxStoredJSONBytes {
@@ -522,12 +409,6 @@ func decodePrivacyRow(defaults PrivacyRouterConfig, row store.LocalPrivacyRouter
 			engine := NormalizeClassifierEngine(policy.ClassifierEngine, policy.LocalClassifierEnabled)
 			out.Policy.ClassifierEngine = engine
 			out.Policy.LocalClassifierEnabled = engine != "l1_only"
-			if trimmedNER := strings.TrimSpace(policy.NEREndpoint); trimmedNER != "" && isLoopbackNEREndpoint(trimmedNER) {
-				out.Policy.NEREndpoint = trimmedNER
-			}
-			if cleanedHybrid, err := sanitizeHybridEscalation(policy.HybridEscalation); err == nil && cleanedHybrid != nil {
-				out.Policy.HybridEscalation = cleanedHybrid
-			}
 			if policy.BlockCategories != nil {
 				cleaned := make([]string, 0, min(len(policy.BlockCategories), maxBlockCategories))
 				seen := make(map[string]struct{}, len(policy.BlockCategories))
@@ -572,40 +453,6 @@ func decodePrivacyRow(defaults PrivacyRouterConfig, row store.LocalPrivacyRouter
 			out.Glossary = cleaned
 		}
 	}
-	if len(row.RoutingPoliciesJson) > 0 && len(row.RoutingPoliciesJson) <= maxStoredJSONBytes {
-		var policies map[string]TaskRoutingPolicy
-		if err := json.Unmarshal(row.RoutingPoliciesJson, &policies); err == nil {
-			for k, v := range policies {
-				if _, ok := validTaskKinds[k]; !ok {
-					continue
-				}
-				base := out.RoutingPolicies[k]
-				v.TaskKind = k
-				tier := strings.TrimSpace(v.Tier)
-				if _, ok := validRoutingTiers[tier]; !ok {
-					v.Tier = base.Tier
-				} else {
-					v.Tier = tier
-				}
-				if v.LatencyBudgetMs <= 0 || v.LatencyBudgetMs > maxLatencyBudgetMs {
-					v.LatencyBudgetMs = base.LatencyBudgetMs
-				}
-				if math.IsNaN(v.MinConfidence) || math.IsInf(v.MinConfidence, 0) || v.MinConfidence < 0 || v.MinConfidence > 1 {
-					v.MinConfidence = base.MinConfidence
-				}
-				if v.MaxConsecutiveToolErrors < 0 || v.MaxConsecutiveToolErrors > maxRetryOrErrorLimit {
-					v.MaxConsecutiveToolErrors = base.MaxConsecutiveToolErrors
-				}
-				if v.MaxSchemaRetries < 0 || v.MaxSchemaRetries > maxRetryOrErrorLimit {
-					v.MaxSchemaRetries = base.MaxSchemaRetries
-				}
-				if v.Tier == "cloud_with_airlock" {
-					v.RequirePrivacyAirlockOnCloud = true
-				}
-				out.RoutingPolicies[k] = v
-			}
-		}
-	}
 	if ref := strings.TrimSpace(row.ReferenceModelID); ref != "" && isSafeModelID(ref) {
 		out.ReferenceModelID = ref
 	}
@@ -622,28 +469,22 @@ func mergePrivacyConfig(defaults, incoming PrivacyRouterConfig) (PrivacyRouterCo
 		out.Policy.Mode = mode
 		trimmedEngine := strings.TrimSpace(incoming.Policy.ClassifierEngine)
 		if trimmedEngine != "" {
-			if _, ok := validClassifierEngines[trimmedEngine]; !ok {
-				return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported privacy classifier engine", ErrInvalidInput)
+			switch trimmedEngine {
+			case "l1_only":
+				out.Policy.ClassifierEngine = "l1_only"
+				out.Policy.LocalClassifierEnabled = false
+			case "hot_llm", "dedicated_ner", "cascade":
+				out.Policy.ClassifierEngine = "hot_llm"
+				out.Policy.LocalClassifierEnabled = true
+			default:
+				if _, ok := validClassifierEngines[trimmedEngine]; !ok {
+					return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported privacy classifier engine", ErrInvalidInput)
+				}
 			}
-			out.Policy.ClassifierEngine = trimmedEngine
-			out.Policy.LocalClassifierEnabled = trimmedEngine != "l1_only"
 		} else {
 			out.Policy.LocalClassifierEnabled = incoming.Policy.LocalClassifierEnabled
 			out.Policy.ClassifierEngine = NormalizeClassifierEngine("", incoming.Policy.LocalClassifierEnabled)
 		}
-		if trimmedNER := strings.TrimSpace(incoming.Policy.NEREndpoint); trimmedNER != "" {
-			if !isLoopbackNEREndpoint(trimmedNER) {
-				return PrivacyRouterConfig{}, fmt.Errorf("%w: ner_endpoint must be a loopback HTTP/HTTPS URL", ErrInvalidInput)
-			}
-			out.Policy.NEREndpoint = trimmedNER
-		} else {
-			out.Policy.NEREndpoint = ""
-		}
-		cleanedHybrid, err := sanitizeHybridEscalation(incoming.Policy.HybridEscalation)
-		if err != nil {
-			return PrivacyRouterConfig{}, err
-		}
-		out.Policy.HybridEscalation = cleanedHybrid
 		if incoming.Policy.MaxHighRiskBeforeBlock < 0 || incoming.Policy.MaxHighRiskBeforeBlock > maxHighRiskThreshold {
 			return PrivacyRouterConfig{}, fmt.Errorf("%w: max_high_risk_before_block out of range", ErrInvalidInput)
 		}
@@ -694,42 +535,6 @@ func mergePrivacyConfig(defaults, incoming PrivacyRouterConfig) (PrivacyRouterCo
 			})
 		}
 		out.Glossary = cleaned
-	}
-
-	for k, v := range incoming.RoutingPolicies {
-		if _, ok := validTaskKinds[k]; !ok {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported routing taskKind", ErrInvalidInput)
-		}
-		base := out.RoutingPolicies[k]
-		tier := strings.TrimSpace(v.Tier)
-		if tier == "" {
-			tier = base.Tier
-		}
-		if _, ok := validRoutingTiers[tier]; !ok {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: unsupported routing tier", ErrInvalidInput)
-		}
-		if v.LatencyBudgetMs < 0 || v.LatencyBudgetMs > maxLatencyBudgetMs {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: latencyBudgetMs out of range", ErrInvalidInput)
-		}
-		if v.LatencyBudgetMs == 0 {
-			v.LatencyBudgetMs = base.LatencyBudgetMs
-		}
-		if math.IsNaN(v.MinConfidence) || math.IsInf(v.MinConfidence, 0) || v.MinConfidence < 0 || v.MinConfidence > 1 {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: minConfidence must be in [0, 1]", ErrInvalidInput)
-		}
-		if v.MaxConsecutiveToolErrors < 0 || v.MaxConsecutiveToolErrors > maxRetryOrErrorLimit {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: maxConsecutiveToolErrors out of range", ErrInvalidInput)
-		}
-		if v.MaxSchemaRetries < 0 || v.MaxSchemaRetries > maxRetryOrErrorLimit {
-			return PrivacyRouterConfig{}, fmt.Errorf("%w: maxSchemaRetries out of range", ErrInvalidInput)
-		}
-		v.TaskKind = k
-		v.Tier = tier
-		if v.Tier == "cloud_with_airlock" {
-			// Fail closed: cloud_with_airlock must always keep the Privacy Airlock engaged.
-			v.RequirePrivacyAirlockOnCloud = true
-		}
-		out.RoutingPolicies[k] = v
 	}
 
 	if ref := strings.TrimSpace(incoming.ReferenceModelID); ref != "" {

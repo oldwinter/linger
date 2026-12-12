@@ -218,35 +218,40 @@ describe("Web app route contract", () => {
     );
   });
 
-  it("redirects retired settings/local-arena URLs to settings/model-arena with query params", async () => {
+  it("redirects retired settings/local-arena and settings/model-arena URLs to settings/models with query params", async () => {
     const routes = createAppRoutes(
       new QueryClient({ defaultOptions: { queries: { retry: false } } }),
       createTestTeamHubRuntime(),
     );
-    const matched = matchRoutes(routes, "/t/tenant-a/settings/local-arena");
-    const route = matched?.at(-1)?.route;
-    expect(route?.path).toBe("local-arena");
-    const loader = route?.loader as LoaderFunction;
-    let thrown: unknown;
-    try {
-      await loader({
-        context: new RouterContextProvider(),
-        params: { tenantId: "tenant-a" },
-        pattern: "/t/:tenantId/settings/local-arena",
-        request: new Request(
-          "http://localhost/t/tenant-a/settings/local-arena?computer=comp-1",
-        ),
-        url: new URL(
-          "http://localhost/t/tenant-a/settings/local-arena?computer=comp-1",
-        ),
-      });
-    } catch (error) {
-      thrown = error;
+    for (const retiredPath of ["local-arena", "model-arena"] as const) {
+      const matched = matchRoutes(
+        routes,
+        `/t/tenant-a/settings/${retiredPath}`,
+      );
+      const route = matched?.at(-1)?.route;
+      expect(route?.path).toBe(retiredPath);
+      const loader = route?.loader as LoaderFunction;
+      let thrown: unknown;
+      try {
+        await loader({
+          context: new RouterContextProvider(),
+          params: { tenantId: "tenant-a" },
+          pattern: `/t/:tenantId/settings/${retiredPath}`,
+          request: new Request(
+            `http://localhost/t/tenant-a/settings/${retiredPath}?computer=comp-1`,
+          ),
+          url: new URL(
+            `http://localhost/t/tenant-a/settings/${retiredPath}?computer=comp-1`,
+          ),
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Response);
+      expect((thrown as Response).headers.get("Location")).toBe(
+        "/t/tenant-a/settings/models?computer=comp-1",
+      );
     }
-    expect(thrown).toBeInstanceOf(Response);
-    expect((thrown as Response).headers.get("Location")).toBe(
-      "/t/tenant-a/settings/model-arena?computer=comp-1",
-    );
   });
 
   it("redirects legacy settings/voice-companion URLs to top-level /briefing with query params", async () => {

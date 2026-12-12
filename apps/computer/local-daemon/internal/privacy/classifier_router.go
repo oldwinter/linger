@@ -14,136 +14,71 @@ import (
 // (distinct from an active runtime error) so CompareEngines can display an honest status.
 var ErrClassifierUnavailable = errors.New("privacy classifier engine unavailable")
 
-// DualClassifier routes L2 privacy classification across Hot Local LLM and
-// Dedicated Lightweight ONNX NER engines according to the active ClassifierEngine mode.
-type DualClassifier struct {
-	mu           sync.RWMutex
-	engine       ClassifierEngine
-	hotLLM       LocalClassifier
-	dedicatedNER LocalClassifier
+// ClassifierRouter gates L2 Hot Local LLM privacy classification according to
+// the active ClassifierEngine mode (l1_only vs hot_llm).
+type ClassifierRouter struct {
+	mu     sync.RWMutex
+	engine ClassifierEngine
+	hotLLM LocalClassifier
 }
 
-// NewDualClassifier builds a thread-safe DualClassifier.
-func NewDualClassifier(engine ClassifierEngine, hotLLM, dedicatedNER LocalClassifier) *DualClassifier {
-	if !ValidClassifierEngine(string(engine)) {
+// NewClassifierRouter builds a thread-safe ClassifierRouter.
+func NewClassifierRouter(engine ClassifierEngine, hotLLM LocalClassifier) *ClassifierRouter {
+	if parsed, ok := ParseClassifierEngine(string(engine)); ok {
+		engine = parsed
+	} else {
 		engine = ClassifierEngineL1Only
 	}
-	return &DualClassifier{
-		engine:       engine,
-		hotLLM:       hotLLM,
-		dedicatedNER: dedicatedNER,
+	return &ClassifierRouter{
+		engine: engine,
+		hotLLM: hotLLM,
 	}
 }
 
 // SetEngine atomically updates the active ClassifierEngine selection.
-func (d *DualClassifier) SetEngine(engine ClassifierEngine) {
-	if !ValidClassifierEngine(string(engine)) {
+func (r *ClassifierRouter) SetEngine(engine ClassifierEngine) {
+	if parsed, ok := ParseClassifierEngine(string(engine)); ok {
+		engine = parsed
+	} else {
 		engine = ClassifierEngineL1Only
 	}
-	d.mu.Lock()
-	d.engine = engine
-	d.mu.Unlock()
+	r.mu.Lock()
+	r.engine = engine
+	r.mu.Unlock()
 }
 
 // Engine returns the currently configured ClassifierEngine.
-func (d *DualClassifier) Engine() ClassifierEngine {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.engine
+func (r *ClassifierRouter) Engine() ClassifierEngine {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.engine
 }
 
 // SetHotLLM updates the hot local LLM classifier implementation.
-func (d *DualClassifier) SetHotLLM(c LocalClassifier) {
-	d.mu.Lock()
-	d.hotLLM = c
-	d.mu.Unlock()
-}
-
-// SetDedicatedNER updates the dedicated lightweight ONNX NER classifier implementation.
-func (d *DualClassifier) SetDedicatedNER(c LocalClassifier) {
-	d.mu.Lock()
-	d.dedicatedNER = c
-	d.mu.Unlock()
+func (r *ClassifierRouter) SetHotLLM(c LocalClassifier) {
+	r.mu.Lock()
+	r.hotLLM = c
+	r.mu.Unlock()
 }
 
 // Classify implements LocalClassifier according to the active ClassifierEngine.
-func (d *DualClassifier) Classify(ctx context.Context, text string) ([]Finding, error) {
-	if d == nil || text == "" {
+func (r *ClassifierRouter) Classify(ctx context.Context, text string) ([]Finding, error) {
+	if r == nil || text == "" {
 		return nil, nil
 	}
-	d.mu.RLock()
-	engine := d.engine
-	hotLLM := d.hotLLM
-	dedicatedNER := d.dedicatedNER
-	d.mu.RUnlock()
+	r.mu.RLock()
+	engine := r.engine
+	hotLLM := r.hotLLM
+	r.mu.RUnlock()
 
-	switch engine {
-	case ClassifierEngineL1Only:
-		return nil, nil
-	case ClassifierEngineHotLLM:
-		if hotLLM == nil {
-			return nil, nil
-		}
-		findings, err := hotLLM.Classify(ctx, text)
-		if errors.Is(err, ErrClassifierUnavailable) {
-			return nil, nil
-		}
-		return findings, err
-	case ClassifierEngineDedicatedNER:
-		if dedicatedNER == nil {
-			return nil, nil
-		}
-		findings, err := dedicatedNER.Classify(ctx, text)
-		if errors.Is(err, ErrClassifierUnavailable) {
-			return nil, nil
-		}
-		return findings, err
-	case ClassifierEngineCascade:
-		var (
-			wg          sync.WaitGroup
-			nerFindings []Finding
-			nerErr      error
-			llmFindings []Finding
-			llmErr      error
-		)
-		if dedicatedNER != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				nerFindings, nerErr = dedicatedNER.Classify(ctx, text)
-			}()
-		}
-		if hotLLM != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				llmFindings, llmErr = hotLLM.Classify(ctx, text)
-			}()
-		}
-		wg.Wait()
-
-		merged := make([]Finding, 0, len(nerFindings)+len(llmFindings))
-		merged = append(merged, nerFindings...)
-		merged = append(merged, llmFindings...)
-
-		// Only treat real transport/inference errors as degradation; "unavailable" is an
-		// expected graceful skip (e.g. no hot LLM currently loaded).
-		if nerErr != nil && !errors.Is(nerErr, ErrClassifierUnavailable) &&
-			llmErr != nil && !errors.Is(llmErr, ErrClassifierUnavailable) {
-			return merged, fmt.Errorf("cascade classifiers failed: ner=%w; llm=%w", nerErr, llmErr)
-		}
-		if len(merged) == 0 {
-			if nerErr != nil && !errors.Is(nerErr, ErrClassifierUnavailable) {
-				return nil, nerErr
-			}
-			if llmErr != nil && !errors.Is(llmErr, ErrClassifierUnavailable) {
-				return nil, llmErr
-			}
-		}
-		return merged, nil
-	default:
+	if engine != ClassifierEngineHotLLM || hotLLM == nil {
 		return nil, nil
 	}
+	findings, err := hotLLM.Classify(ctx, text)
+	if errors.Is(err, ErrClassifierUnavailable) {
+		return nil, nil
+	}
+	return findings, err
 }
 
 // CompareSpan describes one detected span in a side-by-side privacy comparison run.
@@ -173,16 +108,16 @@ type EngineCompareTrack struct {
 	MaskedText   string           `json:"masked_text"`
 }
 
-// CompareDiffSummary quantifies overlap and disagreement between Hot LLM and Dedicated NER.
+// CompareDiffSummary quantifies what the Hot Local LLM catches beyond the L1 deterministic baseline.
 type CompareDiffSummary struct {
-	AgreedCount           int `json:"agreed_count"`
-	OnlyHotLLMCount       int `json:"only_hot_llm_count"`
-	OnlyDedicatedNERCount int `json:"only_dedicated_ner_count"`
-	L1BaselineCount       int `json:"l1_baseline_count"`
+	L1BaselineCount int `json:"l1_baseline_count"`
+	HotLLMCount     int `json:"hot_llm_count"`
+	OnlyHotLLMCount int `json:"only_hot_llm_count"`
 }
 
-// ClassifierCompareReport is the complete side-by-side dry-run output for the Comparison Lab.
-// It lives strictly in memory for the single request and is never written to logs or disk.
+// ClassifierCompareReport is the side-by-side dry-run output comparing L1 deterministic
+// rules against L1 + Hot Local LLM. It lives strictly in memory for the single request
+// and is never written to logs or disk.
 type ClassifierCompareReport struct {
 	InputChars int                                     `json:"input_chars"`
 	Tracks     map[ClassifierEngine]EngineCompareTrack `json:"tracks"`
@@ -196,21 +131,35 @@ type CompareEngineMeta struct {
 	Detail    string
 }
 
-// CompareEngines runs L1, L1+HotLLM, L1+DedicatedNER, and Cascade in parallel on text
-// without mutating any live session vault or persisting any raw input.
+// CompareEngines runs L1 and L1+HotLLM in parallel on text without mutating any live
+// session vault or persisting any raw input.
 func CompareEngines(
 	ctx context.Context,
 	baseDetector *HybridDetector,
 	hotLLM LocalClassifier,
 	hotMeta CompareEngineMeta,
-	dedicatedNER LocalClassifier,
-	nerMeta CompareEngineMeta,
 	text string,
 ) ClassifierCompareReport {
 	var glossary []GlossaryEntry
 	enableEntropy := true
 	if baseDetector != nil {
 		glossary = baseDetector.Glossary()
+	}
+
+	var (
+		wg          sync.WaitGroup
+		llmFindings []Finding
+		llmErr      error
+		llmMs       float64
+	)
+	if hotLLM != nil && hotMeta.Available {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			llmFindings, llmErr = hotLLM.Classify(ctx, text)
+			llmMs = float64(time.Since(start).Microseconds()) / 1000.0
+		}()
 	}
 
 	l1Detector := NewHybridDetector(DetectorConfig{
@@ -224,36 +173,6 @@ func CompareEngines(
 		Available: true,
 		ModelID:   "deterministic-l1",
 	}, false)
-
-	var (
-		wg          sync.WaitGroup
-		llmFindings []Finding
-		llmErr      error
-		llmMs       float64
-		nerFindings []Finding
-		nerErr      error
-		nerMs       float64
-	)
-
-	if hotLLM != nil && hotMeta.Available {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			start := time.Now()
-			llmFindings, llmErr = hotLLM.Classify(ctx, text)
-			llmMs = float64(time.Since(start).Microseconds()) / 1000.0
-		}()
-	}
-
-	if dedicatedNER != nil && nerMeta.Available {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			start := time.Now()
-			nerFindings, nerErr = dedicatedNER.Classify(ctx, text)
-			nerMs = float64(time.Since(start).Microseconds()) / 1000.0
-		}()
-	}
 
 	wg.Wait()
 
@@ -276,51 +195,20 @@ func CompareEngines(
 	if llmDegraded {
 		llmMetaOut.Detail = llmErr.Error()
 	}
-	llmMerged := normalizeSpans(filterExcluded(append(append([]Finding(nil), l1Res.Findings...), llmFindings...)), len(text))
+	llmRaw := append([]Finding(nil), l1Res.Findings...)
+	llmRaw = append(llmRaw, llmFindings...)
+	llmMerged := normalizeSpans(filterExcluded(llmRaw), len(text))
 	llmTrack := buildCompareTrack(ClassifierEngineHotLLM, text, llmMerged, l1Ms+llmMs, llmMetaOut, llmDegraded)
 
-	nerAvailable := dedicatedNER != nil && nerMeta.Available && !errors.Is(nerErr, ErrClassifierUnavailable)
-	nerDegraded := nerErr != nil && !errors.Is(nerErr, ErrClassifierUnavailable)
-	nerMetaOut := nerMeta
-	nerMetaOut.Available = nerAvailable
-	if nerDegraded {
-		nerMetaOut.Detail = nerErr.Error()
-	}
-	nerMerged := normalizeSpans(filterExcluded(append(append([]Finding(nil), l1Res.Findings...), nerFindings...)), len(text))
-	nerTrack := buildCompareTrack(ClassifierEngineDedicatedNER, text, nerMerged, l1Ms+nerMs, nerMetaOut, nerDegraded)
-
-	cascadeRaw := append([]Finding(nil), l1Res.Findings...)
-	cascadeRaw = append(cascadeRaw, nerFindings...)
-	cascadeRaw = append(cascadeRaw, llmFindings...)
-	cascadeMerged := normalizeSpans(filterExcluded(cascadeRaw), len(text))
-	cascadeLatency := l1Ms + max(llmMs, nerMs)
-	cascadeTrack := buildCompareTrack(ClassifierEngineCascade, text, cascadeMerged, cascadeLatency, CompareEngineMeta{
-		Available: llmAvailable || nerAvailable,
-		ModelID:   combineModelIDs(nerMetaOut.ModelID, llmMetaOut.ModelID),
-	}, llmDegraded && nerDegraded)
-
-	diff := computeL2Diff(l1Res.Findings, llmMerged, nerMerged)
+	diff := computeL2Diff(l1Res.Findings, llmMerged)
 
 	return ClassifierCompareReport{
 		InputChars: utf8.RuneCountInString(text),
 		Tracks: map[ClassifierEngine]EngineCompareTrack{
-			ClassifierEngineL1Only:       l1Track,
-			ClassifierEngineHotLLM:       llmTrack,
-			ClassifierEngineDedicatedNER: nerTrack,
-			ClassifierEngineCascade:      cascadeTrack,
+			ClassifierEngineL1Only: l1Track,
+			ClassifierEngineHotLLM: llmTrack,
 		},
 		Diff: diff,
-	}
-}
-
-func combineModelIDs(a, b string) string {
-	switch {
-	case a != "" && b != "":
-		return a + " + " + b
-	case a != "":
-		return a
-	default:
-		return b
 	}
 }
 
@@ -384,7 +272,7 @@ func roundTwoDecimals(v float64) float64 {
 	return float64(int(v*100+0.5)) / 100.0
 }
 
-func computeL2Diff(l1, llmAll, nerAll []Finding) CompareDiffSummary {
+func computeL2Diff(l1, llmAll []Finding) CompareDiffSummary {
 	spanKey := func(f Finding) string {
 		return fmt.Sprintf("%d:%d", f.Start, f.End)
 	}
@@ -392,39 +280,15 @@ func computeL2Diff(l1, llmAll, nerAll []Finding) CompareDiffSummary {
 	for _, f := range l1 {
 		l1Set[spanKey(f)] = struct{}{}
 	}
-	llmExtra := make(map[string]struct{})
-	for _, f := range llmAll {
-		k := spanKey(f)
-		if _, inL1 := l1Set[k]; !inL1 {
-			llmExtra[k] = struct{}{}
-		}
-	}
-	nerExtra := make(map[string]struct{})
-	for _, f := range nerAll {
-		k := spanKey(f)
-		if _, inL1 := l1Set[k]; !inL1 {
-			nerExtra[k] = struct{}{}
-		}
-	}
-	agreed := 0
 	onlyLLM := 0
-	for k := range llmExtra {
-		if _, ok := nerExtra[k]; ok {
-			agreed++
-		} else {
+	for _, f := range llmAll {
+		if _, inL1 := l1Set[spanKey(f)]; !inL1 {
 			onlyLLM++
 		}
 	}
-	onlyNER := 0
-	for k := range nerExtra {
-		if _, ok := llmExtra[k]; !ok {
-			onlyNER++
-		}
-	}
 	return CompareDiffSummary{
-		AgreedCount:           agreed,
-		OnlyHotLLMCount:       onlyLLM,
-		OnlyDedicatedNERCount: onlyNER,
-		L1BaselineCount:       len(l1),
+		L1BaselineCount: len(l1),
+		HotLLMCount:     len(llmAll),
+		OnlyHotLLMCount: onlyLLM,
 	}
 }

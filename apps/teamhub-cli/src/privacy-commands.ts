@@ -8,31 +8,12 @@ import { inputIssue, invalidFlag, invalidInput } from "./input-issues.js";
 
 type Json = Record<string, unknown>;
 type PolicyMode = components["schemas"]["AgentPrivacyPolicyMode"];
-type RoutingTier = components["schemas"]["AgentPrivacyRoutingTier"];
-type TaskKind = components["schemas"]["AgentPrivacyTaskKind"];
 
 const POLICY_MODES = new Set<PolicyMode>([
   "strict",
   "standard",
   "permissive",
   "off",
-]);
-const ROUTING_TIERS = new Set<RoutingTier>([
-  "local_only",
-  "local_first_escalate",
-  "cloud_with_airlock",
-  "cloud_direct",
-]);
-const TASK_KINDS = new Set<TaskKind>([
-  "background_memory",
-  "wiki_refresh",
-  "proactive_shadow",
-  "meeting_notes",
-  "title_generation",
-  "tool_review",
-  "interactive_chat",
-  "deep_coding",
-  "task_delegation",
 ]);
 
 const line = (value: unknown) =>
@@ -72,26 +53,6 @@ function parseBoundedInt(
   return value;
 }
 
-function parseUnitFloat(raw: string, flag: string): number {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw invalidFlag(
-      flag,
-      "invalid_value",
-      "must be a number between 0 and 1.",
-    );
-  }
-  const value = Number(trimmed);
-  if (!Number.isFinite(value) || value < 0 || value > 1) {
-    throw invalidFlag(
-      flag,
-      "out_of_range",
-      "must be a number between 0 and 1.",
-    );
-  }
-  return value;
-}
-
 function parseOptionalReason(
   args: Parameters<CommandDefinition["normalize"]>[0],
 ): string | undefined {
@@ -122,29 +83,6 @@ const policyStateSchema = {
     block_categories: { type: "array", items: { type: "string" } },
     max_high_risk_before_block: { type: "integer", minimum: 0 },
     local_classifier_enabled: { type: "boolean" },
-  },
-} as const;
-
-const routingEntrySchema = {
-  type: "object",
-  additionalProperties: false,
-  required: [
-    "task_kind",
-    "tier",
-    "latency_budget_ms",
-    "min_confidence",
-    "max_consecutive_tool_errors",
-    "max_schema_retries",
-    "require_privacy_airlock_on_cloud",
-  ],
-  properties: {
-    task_kind: { enum: [...TASK_KINDS] },
-    tier: { enum: [...ROUTING_TIERS] },
-    latency_budget_ms: { type: "integer", minimum: 0 },
-    min_confidence: { type: "number", minimum: 0, maximum: 1 },
-    max_consecutive_tool_errors: { type: "integer", minimum: 0 },
-    max_schema_retries: { type: "integer", minimum: 0 },
-    require_privacy_airlock_on_cloud: { type: "boolean" },
   },
 } as const;
 
@@ -531,223 +469,6 @@ export const privacyCommandDefinitions: readonly CommandDefinition[] = [
     render(result) {
       const policy = (result.policy ?? {}) as Json;
       return `Updated privacy policy on ${line(result.computer_id)}: mode=${line(policy.mode)} classifier=${line(policy.local_classifier_enabled)}.`;
-    },
-  },
-  {
-    command: ["privacy", "routing", "list"],
-    toolName: "privacy_routing_list",
-    description: "List per-task hybrid local/cloud privacy routing policies.",
-    readOnly: true,
-    tier: "A",
-    schema: true,
-    operationId: false,
-    discoveryTags: ["privacy", "routing", "hybrid", "local_only", "airlock"],
-    usage: ["[flags]"],
-    arguments: [],
-    options: {},
-    examples: ["teamhub privacy routing list --json"],
-    notes: [],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      properties: {},
-    },
-    outputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["computer_id", "routes"],
-      properties: {
-        computer_id: { type: "string" },
-        routes: { type: "array", items: routingEntrySchema },
-      },
-    },
-    async normalize(args) {
-      assertPositionals(args, 0);
-      return { input: {} };
-    },
-    async execute(_input, { client }) {
-      const response = client.api.GET("/api/agent/v1/privacy/routing");
-      return await teamHubData(response);
-    },
-    render(result) {
-      const routes = Array.isArray(result.routes)
-        ? (result.routes as Json[])
-        : [];
-      const lines = [`Privacy routing (${line(result.computer_id)}):`];
-      for (const route of routes) {
-        lines.push(
-          `  ${line(route.task_kind)}  tier=${line(route.tier)}  airlock=${line(route.require_privacy_airlock_on_cloud)}`,
-        );
-      }
-      return lines.join("\n");
-    },
-  },
-  {
-    command: ["privacy", "routing", "set"],
-    toolName: "privacy_routing_set",
-    description:
-      "Update a task kind's hybrid routing tier; any downgrade or disabling cloud airlock requires Sponsor confirmation (exit 6).",
-    readOnly: false,
-    tier: "C",
-    approval: "confirm",
-    schema: true,
-    discoveryTags: [
-      "privacy",
-      "routing",
-      "tier",
-      "local_only",
-      "cloud_with_airlock",
-      "cloud_direct",
-    ],
-    usage: [
-      "<task-kind> [--tier local_only|local_first_escalate|cloud_with_airlock|cloud_direct] [--require-airlock true|false] [--reason <text>]",
-    ],
-    arguments: [`<task-kind>  One of: ${[...TASK_KINDS].join(", ")}.`],
-    options: {
-      "--tier": {
-        description:
-          "Routing tier: local_only, local_first_escalate, cloud_with_airlock, or cloud_direct.",
-      },
-      "--require-airlock": {
-        description:
-          "Require Privacy Airlock on cloud escalation: true or false.",
-      },
-      "--latency-budget-ms": {
-        description: "Optional latency budget in milliseconds (1-3600000).",
-      },
-      "--min-confidence": {
-        description: "Optional minimum confidence threshold (0-1).",
-      },
-      "--reason": {
-        description:
-          "Optional short rationale shown on Sponsor confirmation cards if downgraded.",
-      },
-    },
-    examples: [
-      "teamhub privacy routing set background_memory --tier local_only --json",
-    ],
-    notes: [
-      "Requires deployment host owner. Tightening toward local with airlock applies immediately; downgrades escalate to Tier C (exit 6).",
-    ],
-    inputSchema: {
-      type: "object",
-      additionalProperties: false,
-      required: ["task_kind"],
-      properties: {
-        task_kind: { enum: [...TASK_KINDS] },
-        tier: { enum: [...ROUTING_TIERS] },
-        require_privacy_airlock_on_cloud: { type: "boolean" },
-        latency_budget_ms: { type: "integer", minimum: 1, maximum: 3600000 },
-        min_confidence: { type: "number", minimum: 0, maximum: 1 },
-        reason: { type: "string", maxLength: 240 },
-      },
-    },
-    outputSchema: {
-      oneOf: [
-        {
-          type: "object",
-          additionalProperties: false,
-          required: ["applied", "computer_id", "route"],
-          properties: {
-            applied: { type: "boolean" },
-            computer_id: { type: "string" },
-            route: routingEntrySchema,
-          },
-        },
-        pendingConfirmationOutputSchema,
-      ],
-    },
-    async normalize(args) {
-      assertPositionals(args, 1);
-      const taskKind = args.positionals[0]!.trim();
-      if (!TASK_KINDS.has(taskKind as TaskKind)) {
-        throw invalidInput("Provide a valid task kind.", [
-          inputIssue(
-            "task_kind",
-            "invalid_value",
-            `must be one of ${[...TASK_KINDS].join(", ")}.`,
-          ),
-        ]);
-      }
-      const input: Json = { task_kind: taskKind };
-      const rawTier = option(args, "--tier")?.trim();
-      if (rawTier !== undefined) {
-        if (!ROUTING_TIERS.has(rawTier as RoutingTier)) {
-          throw invalidFlag(
-            "--tier",
-            "invalid_value",
-            `must be one of ${[...ROUTING_TIERS].join(", ")}.`,
-          );
-        }
-        input.tier = rawTier;
-      }
-      const rawAirlock = option(args, "--require-airlock");
-      if (rawAirlock !== undefined) {
-        input.require_privacy_airlock_on_cloud = parseBooleanString(
-          rawAirlock,
-          "--require-airlock",
-        );
-      }
-      const rawLatency = option(args, "--latency-budget-ms");
-      if (rawLatency !== undefined) {
-        input.latency_budget_ms = parseBoundedInt(
-          rawLatency,
-          "--latency-budget-ms",
-          1,
-          3600000,
-        );
-      }
-      const rawConf = option(args, "--min-confidence");
-      if (rawConf !== undefined) {
-        input.min_confidence = parseUnitFloat(rawConf, "--min-confidence");
-      }
-      const reason = parseOptionalReason(args);
-      if (reason !== undefined) input.reason = reason;
-      if (
-        input.tier === undefined &&
-        input.require_privacy_airlock_on_cloud === undefined &&
-        input.latency_budget_ms === undefined &&
-        input.min_confidence === undefined
-      ) {
-        throw invalidInput("Provide at least one routing field to update.", [
-          inputIssue(
-            "--tier",
-            "missing",
-            "specify --tier, --require-airlock, --latency-budget-ms, or --min-confidence.",
-          ),
-        ]);
-      }
-      return { input };
-    },
-    async execute(input, { client, operationId }) {
-      const body: components["schemas"]["AgentPrivacyRoutingSetRequest"] = {
-        task_kind: input.task_kind as TaskKind,
-        ...(input.tier !== undefined
-          ? { tier: input.tier as RoutingTier }
-          : {}),
-        ...(typeof input.require_privacy_airlock_on_cloud === "boolean"
-          ? {
-              require_privacy_airlock_on_cloud:
-                input.require_privacy_airlock_on_cloud,
-            }
-          : {}),
-        ...(typeof input.latency_budget_ms === "number"
-          ? { latency_budget_ms: input.latency_budget_ms }
-          : {}),
-        ...(typeof input.min_confidence === "number"
-          ? { min_confidence: input.min_confidence }
-          : {}),
-        ...(typeof input.reason === "string" ? { reason: input.reason } : {}),
-        ...(operationId ? { operation_id: operationId } : {}),
-      };
-      const response = client.api.POST("/api/agent/v1/privacy/routing/set", {
-        body,
-      });
-      return await teamHubData(response);
-    },
-    render(result) {
-      const route = (result.route ?? {}) as Json;
-      return `Updated routing for ${line(route.task_kind)}: tier=${line(route.tier)} airlock=${line(route.require_privacy_airlock_on_cloud)}.`;
     },
   },
   {

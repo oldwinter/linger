@@ -13,7 +13,6 @@ import (
 var (
 	benchHotLLMURL   = flag.String("bench-hot-llm-url", "", "Optional loopback OpenAI-compatible Hot LLM URL for live benchmark")
 	benchHotLLMModel = flag.String("bench-hot-llm-model", "privacy-classifier", "Model ID for live Hot LLM benchmark")
-	benchNERURL      = flag.String("bench-ner-url", "", "Optional loopback Dedicated ONNX NER sidecar URL for live benchmark")
 )
 
 type benchmarkExpectedEntity struct {
@@ -464,10 +463,9 @@ func TestPrivacyClassifierBenchmarkCorpus(t *testing.T) {
 
 	results := []benchmarkMetrics{l1Only}
 
-	// Optional live comparison when loopback URLs are supplied via flags.
-	var liveLLM LocalClassifier
+	// Optional live comparison when a loopback Hot LLM URL is supplied via flags.
 	if strings.TrimSpace(*benchHotLLMURL) != "" {
-		c, err := NewLocalClassifierClient(LocalClassifierConfig{
+		liveLLM, err := NewLocalClassifierClient(LocalClassifierConfig{
 			BaseURL: *benchHotLLMURL,
 			Model:   *benchHotLLMModel,
 			Timeout: 4 * time.Second,
@@ -475,26 +473,7 @@ func TestPrivacyClassifierBenchmarkCorpus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live Hot LLM client setup: %v", err)
 		}
-		liveLLM = c
 		results = append(results, evaluateCorpus(context.Background(), "L1 + Hot LLM (live)", corpus, liveLLM))
-	}
-
-	var liveNER LocalClassifier
-	if strings.TrimSpace(*benchNERURL) != "" {
-		c, err := NewDedicatedNERClient(DedicatedNERConfig{
-			BaseURL: *benchNERURL,
-			Timeout: 2 * time.Second,
-		})
-		if err != nil {
-			t.Fatalf("live Dedicated NER client setup: %v", err)
-		}
-		liveNER = c
-		results = append(results, evaluateCorpus(context.Background(), "L1 + Dedicated NER (live)", corpus, liveNER))
-	}
-
-	if liveLLM != nil && liveNER != nil {
-		cascade := NewDualClassifier(ClassifierEngineCascade, liveLLM, liveNER)
-		results = append(results, evaluateCorpus(context.Background(), "Cascade (NER + Hot LLM)", corpus, cascade))
 	}
 
 	var table strings.Builder

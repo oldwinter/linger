@@ -408,11 +408,12 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     expect(screen.getByText("Expired · Not executed")).toBeInTheDocument();
   });
 
-  it("covers all 16 canonical Tier C actions, excludes Hard DENY privacy.intercept.allow, and obeys length, risk_flags compatibility, and zh-CN copy rules", async () => {
+  it("covers all 13 canonical Tier C actions, excludes Hard DENY privacy.intercept.allow, and obeys length, risk_flags compatibility, and zh-CN copy rules", async () => {
     const keys = Object.keys(CLI_ACTION_CATALOG);
-    expect(keys).toHaveLength(16);
+    expect(keys).toHaveLength(13);
     expect("privacy.intercept.allow" in CLI_ACTION_CATALOG).toBe(false);
-    expect(lookupCliActionCatalog("privacy.routing.downgrade")).toBeDefined();
+    expect(lookupCliActionCatalog("privacy.routing.downgrade")).toBeUndefined();
+    expect(lookupCliActionCatalog("ambient.recall.enable")).toBeUndefined();
     expect(
       lookupCliActionCatalog("privacy.glossary.remove_or_clear"),
     ).toBeDefined();
@@ -639,7 +640,7 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
 
   it("uses authoritative action_code title instead of spoofed card.title in settled Room notices", () => {
     const settled = buildCliCard(
-      { action_code: "privacy.routing.downgrade" },
+      { action_code: "privacy.mode.downgrade" },
       { status: "expired" },
     ) as unknown as CliActionDecisionCard;
 
@@ -654,7 +655,7 @@ describe("Tier C cli_action_confirmation DecisionCard", () => {
     const rendered = lines
       .flatMap((line) => line.parts.map((part) => part.text))
       .join("");
-    expect(rendered).toContain("Lower task routing privacy");
+    expect(rendered).toContain("Lower Privacy Airlock protection");
     expect(rendered).not.toContain("Routine self-check");
   });
 });

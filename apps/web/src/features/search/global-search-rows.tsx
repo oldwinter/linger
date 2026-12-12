@@ -11,7 +11,6 @@ import {
   Clock01Icon,
   Compass01Icon,
   DashboardSquare01Icon,
-  EyeIcon,
   Flag01Icon,
   FlashIcon,
   HeadphonesIcon,
@@ -388,12 +387,11 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "computers") return LaptopIcon;
   if (id === "phones") return SmartPhone01Icon;
   if (id === "models") return AiChipIcon;
-  if (id === "system-models" || id === "model-arena") return AiBrain01Icon;
+  if (id === "system-models") return AiBrain01Icon;
   if (id === "voice") return Mic01Icon;
   if (id === "services") return Key01Icon;
   if (id === "system") return Activity01Icon;
   if (id === "privacy-router") return Shield01Icon;
-  if (id === "ambient-recall") return EyeIcon;
   if (id === "about") return InformationCircleIcon;
   if (id === "daily-review") return Calendar03Icon;
   if (id === "who-is-awake") return FlashIcon;

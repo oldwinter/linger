@@ -17,7 +17,6 @@ type PrivacyJuryServerState struct {
 	GlossaryWire      []map[string]any // intentionally secret-bearing sentinel terms that mobile MUST drop
 	SessionAudit      api.PrivacySessionAudit
 	PendingDecisions  []api.PendingAirlockDecision
-	RoutingPolicies   map[string]api.TaskRoutingPolicy
 	Savings           api.SavingsCockpitSnapshot
 	Guard             api.JuryMemoryGuardStatus
 	ForceBusy         bool
@@ -123,12 +122,6 @@ func (f *FakeServer) SeedPrivacyJuryFixtures() {
 			},
 			CreatedAt: "2026-12-08T01:42:00Z",
 		},
-	}
-	st.RoutingPolicies = map[string]api.TaskRoutingPolicy{
-		"background_memory": {TaskKind: "background_memory", Tier: "local_only", LatencyBudgetMs: 8000, MinConfidence: 0.7, RequirePrivacyAirlockCloud: true},
-		"meeting_notes":     {TaskKind: "meeting_notes", Tier: "local_first_escalate", LatencyBudgetMs: 12000, MinConfidence: 0.75, RequirePrivacyAirlockCloud: true},
-		"interactive_chat":  {TaskKind: "interactive_chat", Tier: "cloud_with_airlock", LatencyBudgetMs: 6000, MinConfidence: 0.8, RequirePrivacyAirlockCloud: true},
-		"deep_coding":       {TaskKind: "deep_coding", Tier: "cloud_with_airlock", LatencyBudgetMs: 15000, MinConfidence: 0.85, RequirePrivacyAirlockCloud: true},
 	}
 	st.Savings = api.SavingsCockpitSnapshot{
 		MonthKey:             "2026-12",
@@ -263,11 +256,7 @@ func (f *FakeServer) handlePhase207Routes(w http.ResponseWriter, r *http.Request
 	// Guard against accidentally calling mobile-blocked routes in tests.
 	if strings.Contains(path, "/privacy-router/glossary") ||
 		strings.Contains(path, "/privacy-router/sessions/") ||
-		strings.Contains(path, "/privacy-router/routing/") ||
-		strings.Contains(path, "/privacy-router/savings/") ||
-		strings.HasPrefix(path, "/v0/local-arena/battles") ||
-		strings.HasPrefix(path, "/v0/local-arena/scoreboard") ||
-		strings.HasPrefix(path, "/v0/local-arena/self-refine") {
+		strings.Contains(path, "/privacy-router/savings/") {
 		writeJSONError(w, http.StatusForbidden, "MOBILE_ROUTE_BLOCKED", "route is not allowlisted for mobile")
 		return true
 	}
@@ -442,7 +431,6 @@ func (f *FakeServer) handlePhase207Routes(w http.ResponseWriter, r *http.Request
 			"glossary":          st.GlossaryWire,
 			"session_audit":     st.SessionAudit,
 			"pending_decisions": st.PendingDecisions,
-			"routing_policies":  st.RoutingPolicies,
 			"savings":           st.Savings,
 		})
 		return true

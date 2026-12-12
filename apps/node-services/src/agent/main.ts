@@ -3,7 +3,10 @@ import { join } from "node:path";
 import type { CompanionLocalTtsSynthesizer } from "../companion-local-tts.js";
 import type { Flashback } from "../flashback.js";
 import type { HttpHost } from "../http-host.js";
-import type { HybridRouterRuntimeBridge } from "../hybrid-router/index.js";
+import {
+  normalizeHybridReasoningEffort,
+  type HybridRouterRuntimeBridge,
+} from "../hybrid-router/index.js";
 import {
   createRuntimeModelCall,
   createTeamHubAnotherMePlacementSource,
@@ -163,8 +166,13 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
                 ...(record.usage ? { usage: [...record.usage] } : {}),
               });
               if (record.usage && record.usage.length > 0) {
+                const effort = normalizeHybridReasoningEffort(
+                  record.reasoningEffort,
+                );
                 host.hybridRouterBridge?.()?.recordRunOperationUsage({
                   runtimeType: record.runtimeType,
+                  ...(record.runKind ? { runKind: record.runKind } : {}),
+                  ...(effort ? { effort } : {}),
                   usage: record.usage,
                 });
               }

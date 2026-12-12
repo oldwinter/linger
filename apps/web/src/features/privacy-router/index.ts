@@ -1,4 +1,8 @@
 export {
+  AirlockDryRunTester,
+  type AirlockDryRunTesterProps,
+} from "./airlock-dry-run-tester";
+export {
   createPrivacyRouterClient,
   ENTITY_CATEGORIES,
   HYBRID_TASK_KINDS,
@@ -6,7 +10,6 @@ export {
   PRIVACY_CLASSIFIER_ENGINES,
   PRIVACY_POLICY_MODES,
   PrivacyRouterApiError,
-  ROUTING_TIERS,
   type DecisionChoice,
   type EntityCategory,
   type GlossaryEntry,
@@ -19,35 +22,15 @@ export {
   type PrivacyClassifierCompareTrack,
   type PrivacyClassifierEngine,
   type PrivacyClassifierStatus,
-  type PrivacyEscalationChoice,
-  type PrivacyEscalationFindingItem,
-  type PrivacyEscalationPrepareRequest,
-  type PrivacyEscalationPrepareResponse,
-  type PrivacyEscalationRehydrateRequest,
-  type PrivacyEscalationRehydrateResponse,
-  type PrivacyEscalationResolveRequest,
-  type PrivacyEscalationResolveResponse,
-  type PrivacyHybridEscalationPolicy,
   type PrivacyPolicyMode,
   type PrivacyPolicyState,
   type PrivacyRouterClient,
   type PrivacyRouterClientOptions,
   type PrivacyRouterOverview,
-  type RoutingTier,
   type SavingsCockpitSnapshot,
   type SessionAuditSummary,
-  type TaskRoutingPolicy,
-  type TaskRoutingPolicyPatch,
   type TaskSavingsBreakdown,
 } from "./api";
-export {
-  HybridRoutingMatrix,
-  type HybridRoutingMatrixProps,
-} from "./hybrid-routing-matrix";
-export {
-  PrivacyClassifierCompareLab,
-  type PrivacyClassifierCompareLabProps,
-} from "./privacy-classifier-compare-lab";
 export {
   PrivacyRouterPage,
   type PrivacyRouterPageProps,
@@ -55,28 +38,23 @@ export {
 export {
   PrivacyAirlockControls,
   PrivacyAirlockSettingsPanel,
-  PrivacyShieldPopover,
   type PrivacyAirlockControlsProps,
-  type PrivacyShieldPopoverProps,
 } from "./privacy-shield-popover";
 export {
   privacyRouterOverviewQueryKey,
   privacyRouterOverviewQueryOptions,
   useComparePrivacyClassifiersMutation,
-  usePreparePrivacyEscalationMutation,
   usePrivacyRouterOverview,
   usePurgePrivacySessionMutation,
-  useRehydratePrivacyEscalationMutation,
-  useResolvePrivacyEscalationMutation,
   useSetReferenceModelMutation,
   useSubmitAirlockDecisionMutation,
   useUpdateGlossaryMutation,
   useUpdatePrivacyPolicyMutation,
-  useUpdateRoutingPolicyMutation,
 } from "./queries";
 export {
   formatTokenVolume,
   formatUsdAmount,
+  formatWorkloadLabel,
   SavingsCockpitCard,
   type SavingsCockpitCardProps,
 } from "./savings-cockpit-card";

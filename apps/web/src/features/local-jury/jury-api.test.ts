@@ -78,8 +78,8 @@ describe("normalizeVerdictCardForRoom", () => {
       makeCard({
         topic: `${longTopic}\u0000`,
         consensus: manyItems,
+        airlock_redacted_count: 3,
       }),
-      3,
     );
 
     expect(runeLength(normalized.topic)).toBeLessThanOrEqual(
@@ -93,16 +93,14 @@ describe("normalizeVerdictCardForRoom", () => {
     expect(normalized.airlock_redacted_count).toBe(3);
   });
 
-  it("preserves per-debate airlock_redacted_count instead of overwriting with cumulative session count", () => {
+  it("omits zero or unset airlock_redacted_count instead of stamping unrelated room counts", () => {
     const withZero = normalizeVerdictCardForRoom(
       makeCard({ airlock_redacted_count: 0 }),
-      27,
     );
-    expect(withZero.airlock_redacted_count).toBe(0);
+    expect(withZero.airlock_redacted_count).toBeUndefined();
 
     const withTwo = normalizeVerdictCardForRoom(
       makeCard({ airlock_redacted_count: 2 }),
-      27,
     );
     expect(withTwo.airlock_redacted_count).toBe(2);
   });
@@ -160,6 +158,55 @@ describe("createLocalJuryClient", () => {
       status: 429,
       code: "jury_busy",
     });
+  });
+
+  it("parses chunked SSE progress and final result events in streamDebate", async () => {
+    const encoder = new TextEncoder();
+    const sseChunks = [
+      'event: progress\ndata: {"kind":"round_started","debateId":"deb_1","roundNumber":1,"totalRounds":1}\n\n',
+      'event: progress\ndata: {"kind":"turn_completed","debateId":"deb_1","turn":{"personaId":"sharp_pm","personaName":"Sharp PM","modelId":"qwen3","latencyMs":120},"totalTokensUsed":90}\n\n',
+      `event: result\ndata: ${JSON.stringify({ debateId: "deb_1", topic: "Stream test", verdict_card: makeCard() })}\n\n`,
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      },
+    });
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream; charset=utf-8" },
+      }),
+    );
+
+    const client = createLocalJuryClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: fetchMock,
+    });
+
+    const events: string[] = [];
+    const result = await client.streamDebate!(
+      {
+        topic: "Stream test",
+        personas: [
+          { presetId: "sharp_pm", modelId: "qwen3", provider: "local" },
+          {
+            presetId: "paranoid_security",
+            modelId: "qwen3",
+            provider: "local",
+          },
+        ],
+        rounds: 1,
+      },
+      { onProgress: (ev) => events.push(ev.kind) },
+    );
+
+    expect(events).toEqual(["round_started", "turn_completed"]);
+    expect(result.debateId).toBe("deb_1");
+    expect(result.verdict_card?.topic).toBe("Ship single-card verdicts?");
   });
 });
 

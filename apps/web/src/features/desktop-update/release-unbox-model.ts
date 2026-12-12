@@ -208,8 +208,7 @@ export function classifyPathToModule(
   if (!cleaned) return null;
   if (
     cleaned.startsWith("settings/models") ||
-    cleaned.startsWith("settings/local-models") ||
-    cleaned.startsWith("settings/model-arena")
+    cleaned.startsWith("settings/local-models")
   ) {
     return "models";
   }

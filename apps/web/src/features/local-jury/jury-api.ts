@@ -1,6 +1,5 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import type { BuiltInPersonaPresetId as StandardArenaPresetId } from "@/features/model-arena-forge/types";
 import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
 
 /** Local MAGI Reading Club preset IDs defined locally to avoid cross-feature coupling. */
@@ -17,6 +16,7 @@ export const STANDARD_JURY_PRESET_IDS = [
   "cost_controller",
 ] as const;
 
+export type StandardArenaPresetId = (typeof STANDARD_JURY_PRESET_IDS)[number];
 export type MagiReadingPresetId = (typeof MAGI_READING_PRESET_IDS)[number];
 export type LocalJuryPresetId = StandardArenaPresetId | MagiReadingPresetId;
 
@@ -236,6 +236,39 @@ export interface RunJuryDebateResponse {
   readonly budgetExhausted?: boolean;
 }
 
+export interface JuryDebateProgressTurn {
+  readonly personaId: string;
+  readonly personaName: string;
+  readonly modelId: string;
+  readonly provider?: JuryPersonaProvider;
+  readonly latencyMs: number;
+}
+
+export type JuryDebateProgressEvent =
+  | {
+      readonly kind: "round_started";
+      readonly debateId: string;
+      readonly roundNumber: number;
+      readonly totalRounds: number;
+    }
+  | {
+      readonly kind: "turn_completed";
+      readonly debateId: string;
+      readonly turn: JuryDebateProgressTurn;
+      readonly totalTokensUsed: number;
+    }
+  | {
+      readonly kind: "synthesis_started";
+      readonly debateId: string;
+      readonly moderatorModelId: string;
+    }
+  | {
+      readonly kind: "debate_completed";
+      readonly debateId: string;
+      readonly budgetExhausted: boolean;
+      readonly totalTokensUsed: number;
+    };
+
 export interface PostRoomJuryVerdictInput {
   readonly roomId: string;
   readonly verdictCard: JuryVerdictCard;
@@ -306,7 +339,6 @@ export function sanitizeAndClipRunes(
  */
 export function normalizeVerdictCardForRoom(
   card: JuryVerdictCard,
-  airlockRedactedCount?: number,
 ): JuryVerdictCard {
   const jurors = card.jurors.slice(0, MAX_JURY_JURORS).map((juror) => ({
     ...juror,
@@ -357,19 +389,18 @@ export function normalizeVerdictCardForRoom(
 
   const redacted =
     card.airlock_redacted_count !== undefined &&
-    Number.isFinite(card.airlock_redacted_count)
-      ? Math.max(0, Math.round(card.airlock_redacted_count))
-      : airlockRedactedCount !== undefined &&
-          Number.isFinite(airlockRedactedCount)
-        ? Math.max(0, Math.round(airlockRedactedCount))
-        : undefined;
+    Number.isFinite(card.airlock_redacted_count) &&
+    card.airlock_redacted_count > 0
+      ? Math.round(card.airlock_redacted_count)
+      : undefined;
 
   const estimatedKv = Number.isFinite(card.memory_guard.estimated_kv_delta_mib)
     ? Math.max(0, card.memory_guard.estimated_kv_delta_mib)
     : 0;
 
+  const { airlock_redacted_count: _ignoredRedacted, ...rest } = card;
   return {
-    ...card,
+    ...rest,
     schema_version: 1,
     debate_id: sanitizeAndClipRunes(card.debate_id, 128, "debate"),
     topic: sanitizeAndClipRunes(card.topic, MAX_JURY_TOPIC_RUNES, "Jury topic"),
@@ -409,11 +440,20 @@ export function createIdempotencyKey(): string {
   return `jury-${String(Date.now())}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export interface StreamJuryDebateOptions {
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (event: JuryDebateProgressEvent) => void;
+}
+
 export interface LocalJuryClient {
   getGuardStatus(signal?: AbortSignal): Promise<JuryMemoryGuardStatus>;
   runDebate(
     input: RunJuryDebateInput,
     signal?: AbortSignal,
+  ): Promise<RunJuryDebateResponse>;
+  streamDebate?(
+    input: RunJuryDebateInput,
+    options?: StreamJuryDebateOptions,
   ): Promise<RunJuryDebateResponse>;
   postRoomVerdict(
     input: PostRoomJuryVerdictInput,
@@ -483,6 +523,137 @@ export function createLocalJuryClient(
         signal,
       });
       return parseJsonResponse<RunJuryDebateResponse>(response);
+    },
+
+    async streamDebate(
+      input: RunJuryDebateInput,
+      streamOptions: StreamJuryDebateOptions = {},
+    ) {
+      const response = await fetchFn(urlFor("v0/local-arena/debates/stream"), {
+        method: "POST",
+        credentials: "include",
+        headers: {
+          accept: "text/event-stream, application/json",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(input),
+        signal: streamOptions.signal,
+      });
+      if (!response.ok) {
+        return parseJsonResponse<RunJuryDebateResponse>(response);
+      }
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().includes("text/event-stream")) {
+        return parseJsonResponse<RunJuryDebateResponse>(response);
+      }
+      const body = response.body;
+      if (!body) {
+        throw new LocalJuryApiError({
+          status: 502,
+          code: "stream_empty",
+          message: "Jury stream closed without a response body.",
+        });
+      }
+
+      const reader = body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finalResult: RunJuryDebateResponse | null = null;
+
+      const processBlock = (rawBlock: string): void => {
+        const lines = rawBlock.split(/\r?\n/u);
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(":")) continue;
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        if (dataLines.length === 0) return;
+        const dataText = dataLines.join("\n");
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(dataText);
+        } catch {
+          return;
+        }
+        if (eventName === "progress") {
+          streamOptions.onProgress?.(parsed as JuryDebateProgressEvent);
+          return;
+        }
+        if (eventName === "result") {
+          finalResult = parsed as RunJuryDebateResponse;
+          return;
+        }
+        if (eventName === "error") {
+          const errObj = parsed as {
+            readonly code?: string;
+            readonly message?: string;
+            readonly status?: number;
+          };
+          throw new LocalJuryApiError({
+            status:
+              typeof errObj.status === "number" && errObj.status >= 400
+                ? errObj.status
+                : 500,
+            code:
+              typeof errObj.code === "string" ? errObj.code : "stream_error",
+            message:
+              typeof errObj.message === "string" && errObj.message.trim()
+                ? errObj.message
+                : "Jury deliberation failed during stream.",
+          });
+        }
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+          } else if (done) {
+            buffer += decoder.decode();
+          }
+          let sepIdx = buffer.indexOf("\n\n");
+          let crlfIdx = buffer.indexOf("\r\n\r\n");
+          while (sepIdx !== -1 || crlfIdx !== -1) {
+            let splitAt: number;
+            let sepLen: number;
+            if (crlfIdx !== -1 && (sepIdx === -1 || crlfIdx < sepIdx)) {
+              splitAt = crlfIdx;
+              sepLen = 4;
+            } else {
+              splitAt = sepIdx;
+              sepLen = 2;
+            }
+            const block = buffer.slice(0, splitAt);
+            buffer = buffer.slice(splitAt + sepLen);
+            if (block.trim().length > 0) {
+              processBlock(block);
+            }
+            sepIdx = buffer.indexOf("\n\n");
+            crlfIdx = buffer.indexOf("\r\n\r\n");
+          }
+          if (done) break;
+        }
+        if (buffer.trim().length > 0) {
+          processBlock(buffer);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (!finalResult) {
+        throw new LocalJuryApiError({
+          status: 502,
+          code: "stream_incomplete",
+          message: "Jury stream ended before returning a verdict.",
+        });
+      }
+      return finalResult;
     },
 
     async postRoomVerdict(input: PostRoomJuryVerdictInput) {

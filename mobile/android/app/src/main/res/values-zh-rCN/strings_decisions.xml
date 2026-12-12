@@ -156,13 +156,10 @@
     <string name="decisions_cli_fallback_approve">确认执行</string>
     <string name="decisions_cli_fallback_deny">拒绝</string>
 
-    <!-- Tier C canonical 16 action titles and buttons -->
+    <!-- Tier C canonical 13 action titles and buttons -->
     <string name="decisions_cli_act_privacy_policy_downgrade_title">降低隐私气闸保护级别</string>
     <string name="decisions_cli_act_privacy_policy_downgrade_approve">降低保护</string>
     <string name="decisions_cli_act_privacy_policy_downgrade_deny">保持保护</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_title">降低任务路由隐私保护</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_approve">降低保护</string>
-    <string name="decisions_cli_act_privacy_routing_downgrade_deny">保持当前路由</string>
     <string name="decisions_cli_act_privacy_glossary_remove_title">移除受保护词表词条</string>
     <string name="decisions_cli_act_privacy_glossary_remove_approve">移除词条</string>
     <string name="decisions_cli_act_privacy_glossary_remove_deny">保留词条</string>
@@ -190,12 +187,6 @@
     <string name="decisions_cli_act_models_magpie_restore_title">恢复原有直连路由</string>
     <string name="decisions_cli_act_models_magpie_restore_approve">恢复直连</string>
     <string name="decisions_cli_act_models_magpie_restore_deny">保持现状</string>
-    <string name="decisions_cli_act_ambient_recall_enable_title">开启屏幕时光机录制</string>
-    <string name="decisions_cli_act_ambient_recall_enable_approve">开启录制</string>
-    <string name="decisions_cli_act_ambient_recall_enable_deny">保持关闭</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_title">删除近期屏幕时光机记录</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_approve">确认删除</string>
-    <string name="decisions_cli_act_ambient_recall_delete_recent_deny">保留记录</string>
     <string name="decisions_cli_act_widgets_desktop_pin_title">置顶桌面悬浮活卡</string>
     <string name="decisions_cli_act_widgets_desktop_pin_approve">允许置顶</string>
     <string name="decisions_cli_act_widgets_desktop_pin_deny">暂不置顶</string>

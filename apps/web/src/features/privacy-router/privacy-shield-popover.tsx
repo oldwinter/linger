@@ -4,9 +4,8 @@ import {
   LockIcon,
   PlusSignIcon,
   ShieldAlertIcon,
-  ShieldCheckIcon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useRef, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -16,16 +15,17 @@ import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
-import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
   ENTITY_CATEGORIES,
+  normalizeClassifierEngine,
   type DecisionChoice,
   type EntityCategory,
   type GlossaryEntry,
   type PendingAirlockDecision,
+  type PrivacyClassifierStatus,
   type PrivacyPolicyMode,
   type PrivacyPolicyState,
   type SessionAuditSummary,
@@ -113,6 +113,7 @@ export function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
 
 export interface PrivacyAirlockControlsProps {
   readonly policy: PrivacyPolicyState;
+  readonly classifierStatus?: PrivacyClassifierStatus;
   readonly glossary: readonly GlossaryEntry[];
   readonly sessionAudit: SessionAuditSummary;
   readonly pendingDecisions: readonly PendingAirlockDecision[];
@@ -133,10 +134,11 @@ export interface PrivacyAirlockControlsProps {
 }
 
 /**
- * Secret-free audit breakdown, 3-tier policy controls, pending Decision Card
- * actions, and custom glossary editor shared between the popover and full view.
+ * Secret-free audit breakdown, 3-tier policy controls, hot local model semantic
+ * toggle, pending Decision Card actions, and custom glossary editor.
  */
 export function PrivacyAirlockControls({
+  classifierStatus,
   compact = false,
   decisionNotice = null,
   glossary,
@@ -439,25 +441,49 @@ export function PrivacyAirlockControls({
           />
         ) : null}
         {!compact && onLocalClassifierChange ? (
-          <div className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/30 px-3 py-2.5">
+          <div
+            className="mt-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-muted/30 px-3 py-2.5"
+            data-privacy-hot-llm-toggle="true"
+          >
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-medium text-app-ink">
-                {t(m.localClassifierLabel)}
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-medium text-app-ink">
+                  {t(m.localClassifierLabel)}
+                </p>
+                {classifierStatus ? (
+                  <StatusPill
+                    tone={
+                      classifierStatus.hot_llm_available ? "success" : "neutral"
+                    }
+                  >
+                    {classifierStatus.hot_llm_available
+                      ? t(m.hotLlmReadyBadge, {
+                          model: classifierStatus.hot_llm_model || "local",
+                        })
+                      : t(m.hotLlmColdBadge)}
+                  </StatusPill>
+                ) : null}
+              </div>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 {t(m.localClassifierHint)}
               </p>
             </div>
             <Button
-              aria-pressed={policy.local_classifier_enabled}
+              aria-pressed={normalizeClassifierEngine(policy) === "hot_llm"}
               disabled={isUpdatingPolicy || policy.mode === "off"}
               onClick={() =>
-                onLocalClassifierChange(!policy.local_classifier_enabled)
+                onLocalClassifierChange(
+                  normalizeClassifierEngine(policy) !== "hot_llm",
+                )
               }
               size="compact"
-              tone={policy.local_classifier_enabled ? "primary" : "secondary"}
+              tone={
+                normalizeClassifierEngine(policy) === "hot_llm"
+                  ? "primary"
+                  : "secondary"
+              }
             >
-              {policy.local_classifier_enabled
+              {normalizeClassifierEngine(policy) === "hot_llm"
                 ? t(m.localClassifierOn)
                 : t(m.localClassifierOff)}
             </Button>
@@ -594,142 +620,5 @@ export function PrivacyAirlockSettingsPanel(
         </div>
       </SettingsRow>
     </SettingsGroup>
-  );
-}
-
-export type PrivacyShieldPopoverProps = PrivacyAirlockControlsProps;
-
-/**
- * Interactive Privacy Shield badge and audit popover showing masked entity
- * counts by category (never raw secrets), 3-tier policy controls, pending
- * Decision Card actions, and custom glossary management.
- */
-export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const dialogId = useId();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  const hasPendingBlock = props.pendingDecisions.length > 0;
-  const totalMasked = props.sessionAudit.total_masked;
-  const isOff = props.policy.mode === "off";
-
-  useEffect(() => {
-    if (!open) return;
-
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.isComposing || event.keyCode === 229) return;
-      if (document.querySelector("dialog[open]")) return;
-      if (event.key === "Escape" && !event.defaultPrevented) {
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    }
-
-    function handlePointerDown(event: MouseEvent) {
-      if (document.querySelector("dialog[open]")) return;
-      const target = event.target;
-      if (
-        target instanceof Node &&
-        containerRef.current &&
-        !containerRef.current.contains(target) &&
-        !(target instanceof Element && target.closest("[data-select-portal]"))
-      ) {
-        setOpen(false);
-      }
-    }
-
-    document.addEventListener("keydown", handleKeyDown);
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-      document.removeEventListener("mousedown", handlePointerDown);
-    };
-  }, [open]);
-
-  return (
-    <div className="relative inline-flex" ref={containerRef}>
-      <button
-        aria-controls={open ? dialogId : undefined}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        className={cn(
-          "inline-flex h-8 items-center gap-2 rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          hasPendingBlock
-            ? "border-destructive/40 bg-(--app-status-danger-surface) text-destructive"
-            : isOff
-              ? "border-border bg-muted text-muted-foreground"
-              : "border-(--app-status-success-border) bg-(--app-status-success-surface) text-app-success",
-        )}
-        data-privacy-shield-trigger="true"
-        onClick={() => setOpen((current) => !current)}
-        ref={triggerRef}
-        type="button"
-      >
-        <Icon
-          icon={hasPendingBlock ? ShieldAlertIcon : ShieldCheckIcon}
-          size={14}
-        />
-        <span>{t(m.shieldBadgeLabel)}</span>
-        <span className="font-mono tabular-nums">
-          {hasPendingBlock
-            ? t(m.shieldPendingCount, { count: props.pendingDecisions.length })
-            : totalMasked > 0
-              ? t(m.shieldActiveCount, { count: totalMasked })
-              : t(m.shieldClean)}
-        </span>
-      </button>
-
-      {open ? (
-        <div
-          aria-label={t(m.shieldPopoverTitle)}
-          className="fixed inset-x-4 top-20 z-40 max-h-[calc(100dvh-6rem)] overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:max-h-[min(36rem,calc(100dvh-8rem))] sm:w-96 sm:max-w-[calc(100vw-2rem)]"
-          data-privacy-shield-popover="true"
-          id={dialogId}
-          role="dialog"
-        >
-          <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <Icon
-                className={cn(
-                  "shrink-0",
-                  hasPendingBlock ? "text-destructive" : "text-app-success",
-                )}
-                icon={hasPendingBlock ? ShieldAlertIcon : ShieldCheckIcon}
-                size={16}
-              />
-              <h2 className="truncate text-sm font-semibold text-app-ink">
-                {t(m.shieldPopoverTitle)}
-              </h2>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <StatusPill
-                tone={
-                  hasPendingBlock ? "danger" : isOff ? "neutral" : "success"
-                }
-              >
-                {t(policyModeBadgeMessage(props.policy.mode))}
-              </StatusPill>
-              <Button
-                aria-label={t(commonMessages.close)}
-                data-voice-close
-                onClick={() => {
-                  setOpen(false);
-                  triggerRef.current?.focus();
-                }}
-                size="compactIcon"
-                tone="ghost"
-              >
-                <Icon icon={Cancel01Icon} size={14} />
-              </Button>
-            </div>
-          </div>
-
-          <PrivacyAirlockControls {...props} compact />
-        </div>
-      ) : null}
-    </div>
   );
 }

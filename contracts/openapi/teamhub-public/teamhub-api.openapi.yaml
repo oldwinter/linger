@@ -7079,56 +7079,20 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/compare:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterCompare'
-  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/prepare:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationPrepare'
-  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/{escalationId}/resolve:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationResolve'
-  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/escalations/rehydrate:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterEscalationRehydrate'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/glossary:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterGlossary'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/sessions/{sessionId}/vault:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterSessionVault'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/decisions/{decisionId}:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterDecision'
-  /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/routing/{taskKind}:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterTaskPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/privacy-router/savings/reference-model:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/privacyRouterReferenceModel'
   /v0/local-arena/guard:
     $ref: '../paths/teamhub-public-jury-verdict.yaml#/arenaGuard'
   /v0/local-arena/debates:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaDebates'
-  /v0/local-arena/battles:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaBattles'
-  /v0/local-arena/battles/{battleId}/vote:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaBattleVote'
-  /v0/local-arena/scoreboard:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaScoreboard'
-  /v0/local-arena/self-refine/proposals:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaSelfRefineProposals'
-  /v0/local-arena/self-refine/run:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaSelfRefineRun'
-  /v0/local-arena/self-refine/proposals/{proposalId}/accept:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaSelfRefineAccept'
-  /v0/local-arena/self-refine/proposals/{proposalId}/dismiss:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaSelfRefineDismiss'
-  /v0/lora-forge/overview:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeOverview'
-  /v0/lora-forge/datasets/build:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeDatasetsBuild'
-  /v0/lora-forge/jobs:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeJobs'
-  /v0/lora-forge/jobs/{jobId}/cancel:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeJobCancel'
-  /v0/lora-forge/adapters/{adapterId}/activate:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeAdapterActivate'
-  /v0/lora-forge/adapters/rollback:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeAdapterRollback'
-  /v0/lora-forge/sandbox/run:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeSandboxRun'
-  /v0/lora-forge/sandbox/{runId}/rate:
-    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/loraForgeSandboxRate'
+  /v0/local-arena/debates/stream:
+    $ref: '../paths/teamhub-public-local-ai-lab.yaml#/arenaDebatesStream'
   /v1/voice-companion/voices:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionVoices'
   /v1/voice-companion/voices/{profileId}:

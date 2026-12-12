@@ -1647,11 +1647,11 @@ func localFirstStarterBlueprints() []candidateIdea {
 			SourceKey:          "blueprint:deep_work_rhythm",
 			OriginKind:         "local_pattern",
 			Title:              "Protected Deep-Work & Quiet Hours Guard",
-			Summary:            "Pair Ambient Sentinel with quiet-hours rules so routine updates wait for your Midday or Evening Moments edition instead of breaking focus.",
+			Summary:            "Pair My Rules with quiet-hours schedules so routine updates wait for your Midday or Evening Moments edition instead of breaking focus.",
 			WhyNow:             "Turns passive notifications into two calm daily editorial check-ins you can read or listen to via Bot FM.",
 			SuggestedFirstStep: "Set quiet hours on a Goal boundary and tune two Moments cards with 'Follow up later'.",
 			Evidence: []EvidenceItem{
-				{Label: "Ambient Sentinel & Quiet Hours", Kind: "local_pattern", Ref: "settings/ambient-recall"},
+				{Label: "My Rules & Quiet Hours", Kind: "local_pattern", Ref: "settings/my-rules"},
 			},
 			Tags:       []string{"focus", "quiet-hours", "bot-fm"},
 			Confidence: 85,

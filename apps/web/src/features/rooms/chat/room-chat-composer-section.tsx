@@ -15,13 +15,8 @@ import { localComputersQueryOptions } from "@/features/local-computer/local-comp
 import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
-import { evaluateSmartHybridPreflight } from "@/features/local-jury/smart-hybrid-preflight";
 import { useRoomAirlockReceiptAttribution } from "@/features/local-jury/use-room-airlock-receipts";
-import type {
-  PrivacyEscalationPrepareResponse,
-  PrivacyRouterOverview,
-} from "@/features/privacy-router/api";
-import { showToast } from "@/components/ui/toast-store";
+import type { PrivacyRouterOverview } from "@/features/privacy-router/api";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { actorDisplayName } from "@/features/teamhub/starter-agent-text";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
@@ -76,12 +71,6 @@ const ComposerHighRiskSendGuard = lazy(async () => ({
 const RoomAirlockDecisionBanner = lazy(async () => ({
   default: (await import("@/features/local-jury/airlock-room-feedback"))
     .RoomAirlockDecisionBanner,
-}));
-
-const CloudEscalationPrivacyReviewPanel = lazy(async () => ({
-  default: (
-    await import("@/features/local-jury/cloud-escalation-privacy-panel")
-  ).CloudEscalationPrivacyReviewPanel,
 }));
 
 const JuryComposerDialog = lazy(async () => ({
@@ -369,13 +358,6 @@ export function RoomChatComposerSection({
     readonly preview: AirlockRedactionPreview;
     readonly channel: PrivacyChannelStatus;
   } | null>(null);
-  const [pendingCloudEscalation, setPendingCloudEscalation] = useState<{
-    readonly composition: MessageComposition;
-    readonly computerId: string;
-    readonly prepared: PrivacyEscalationPrepareResponse;
-  } | null>(null);
-  const [escalationBusy, setEscalationBusy] = useState(false);
-  const [escalationError, setEscalationError] = useState<string | null>(null);
   const handleOverviewSync = useCallback(
     (next: PrivacyRouterOverview | undefined) => {
       airlockOverviewRef.current = next;
@@ -453,29 +435,8 @@ export function RoomChatComposerSection({
         keywords: ["jury", "debate", "vote", "verdict", "arena"],
         onSelect: (remainder) => openJuryDialog(remainder),
       },
-      {
-        id: "cloud",
-        command: t(localJuryMessages.slashCloudCommand),
-        title: t(localJuryMessages.slashCloudTitle),
-        description: t(localJuryMessages.slashCloudDescription),
-        hint: t(localJuryMessages.slashCloudHint),
-        keywords: ["cloud", "escalate", "hybrid", "claude", "codex"],
-        onSelect: (remainder) => {
-          const next = remainder.trim()
-            ? `/cloud ${remainder.trim()}`
-            : "/cloud ";
-          interactions.composerRef.current?.replaceBody(next);
-          interactions.composerRef.current?.focus();
-        },
-      },
     ],
-    [
-      activeSteerableAgentId,
-      interactions.composerRef,
-      openBtwCabin,
-      openJuryDialog,
-      t,
-    ],
+    [activeSteerableAgentId, openBtwCabin, openJuryDialog, t],
   );
 
   const commitSend = useCallback(
@@ -521,7 +482,6 @@ export function RoomChatComposerSection({
       );
       if (
         matched &&
-        matched.command.id !== "cloud" &&
         composition.files.length === 0 &&
         !(composition.documentContexts?.length ?? 0)
       ) {
@@ -532,80 +492,6 @@ export function RoomChatComposerSection({
       }
       const snapshotOverview = airlockOverviewRef.current;
       const snapshotChannel = privacyChannelRef.current;
-
-      // Mode A Smart Hybrid local-first escalation gate.
-      const hybridVerdict = evaluateSmartHybridPreflight({
-        body: composition.body,
-        policy: snapshotOverview?.policy?.hybrid_escalation,
-        isLocalRuntime: snapshotChannel.kind === "local",
-        attachmentCount: composition.files.length,
-        documentRefCount: composition.documentContexts?.length ?? 0,
-      });
-      if (
-        hybridVerdict.shouldEscalate &&
-        snapshotOverview?.computer_id &&
-        hybridVerdict.cleanedBrief.length > 0
-      ) {
-        const compId = snapshotOverview.computer_id;
-        setPendingHighRiskSend(null);
-        setEscalationError(null);
-        setEscalationBusy(true);
-        void import("@/features/privacy-router/api")
-          .then(async ({ createPrivacyRouterClient }) => {
-            const prClient = createPrivacyRouterClient({
-              tenantId,
-              computerId: compId,
-            });
-            const prepared = await prClient.prepareEscalation?.({
-              brief: hybridVerdict.cleanedBrief,
-              target_runtime: hybridVerdict.targetRuntime,
-              target_model: hybridVerdict.targetModel,
-              reason: hybridVerdict.reason,
-              silent_level1: hybridVerdict.silentLevel1,
-            });
-            if (!prepared) {
-              return commitSend(composition);
-            }
-            if (prepared.status === "confirm_required") {
-              setPendingCloudEscalation({
-                composition: {
-                  ...composition,
-                  body: hybridVerdict.cleanedBrief,
-                },
-                computerId: compId,
-                prepared,
-              });
-              return;
-            }
-            interactions.composerRef.current?.clearDraft();
-            if (prepared.total_masked > 0) {
-              const { formatCloudPartnerName } =
-                await import("@/features/local-jury/cloud-escalation-privacy-panel");
-              showToast({
-                message: t(localJuryMessages.shieldSilentEscalationToast, {
-                  count: prepared.total_masked,
-                  target: formatCloudPartnerName(prepared.route_to),
-                }),
-                tone: "success",
-              });
-            }
-            void commitSend({
-              ...composition,
-              body: prepared.scrubbed_brief || hybridVerdict.cleanedBrief,
-            });
-          })
-          .catch(() => {
-            // Fail closed: if privacy pre-flight is unreachable, keep locally.
-            void commitSend({
-              ...composition,
-              body: hybridVerdict.cleanedBrief,
-            });
-          })
-          .finally(() => {
-            setEscalationBusy(false);
-          });
-        return false;
-      }
 
       const checker = draftCheckerRef.current;
       if (
@@ -629,7 +515,7 @@ export function RoomChatComposerSection({
       setPendingHighRiskSend(null);
       return commitSend(composition);
     },
-    [commitSend, interactions.composerRef, slashCommands, t, tenantId],
+    [commitSend, slashCommands],
   );
 
   const handleAutoResumeAfterDecision = useCallback(async () => {
@@ -804,123 +690,6 @@ export function RoomChatComposerSection({
             tenantId={tenantId}
           />
         </Suspense>
-      ) : null}
-      {pendingCloudEscalation ? (
-        <div className="mb-2" data-room-cloud-escalation-guard="true">
-          <Suspense fallback={null}>
-            <CloudEscalationPrivacyReviewPanel
-              busy={escalationBusy}
-              data={{
-                escalation_id:
-                  pendingCloudEscalation.prepared.escalation_id ?? "pending",
-                route_from: pendingCloudEscalation.prepared.route_from,
-                route_to: pendingCloudEscalation.prepared.route_to,
-                target_model: pendingCloudEscalation.prepared.target_model,
-                reason: pendingCloudEscalation.prepared.reason,
-                channel_kind: pendingCloudEscalation.prepared.channel_kind,
-                workspace_risk_warning:
-                  pendingCloudEscalation.prepared.workspace_risk_warning,
-                engine_used: pendingCloudEscalation.prepared.engine_used,
-                block_reason: pendingCloudEscalation.prepared.block_reason,
-                sanitized_brief_preview:
-                  pendingCloudEscalation.prepared.scrubbed_brief,
-                total_masked: pendingCloudEscalation.prepared.total_masked,
-                items: pendingCloudEscalation.prepared.items,
-              }}
-              error={escalationError}
-              onMaskAndEscalate={(unmaskedIndices) => {
-                const {
-                  composition,
-                  computerId: compId,
-                  prepared,
-                } = pendingCloudEscalation;
-                if (!prepared.escalation_id) return;
-                setEscalationBusy(true);
-                setEscalationError(null);
-                void import("@/features/privacy-router/api")
-                  .then(async ({ createPrivacyRouterClient }) => {
-                    const prClient = createPrivacyRouterClient({
-                      tenantId,
-                      computerId: compId,
-                    });
-                    const resolved = await prClient.resolveEscalation?.(
-                      prepared.escalation_id!,
-                      {
-                        choice: "mask_and_escalate",
-                        unmasked_indices: unmaskedIndices,
-                      },
-                    );
-                    setPendingCloudEscalation(null);
-                    interactions.composerRef.current?.clearDraft();
-                    void commitSend({
-                      ...composition,
-                      body: resolved?.scrubbed_brief || prepared.scrubbed_brief,
-                    });
-                  })
-                  .catch((err: unknown) => {
-                    setEscalationError(
-                      err instanceof Error ? err.message : String(err),
-                    );
-                  })
-                  .finally(() => setEscalationBusy(false));
-              }}
-              onSendOriginalOnce={() => {
-                const {
-                  composition,
-                  computerId: compId,
-                  prepared,
-                } = pendingCloudEscalation;
-                if (!prepared.escalation_id) return;
-                setEscalationBusy(true);
-                setEscalationError(null);
-                void import("@/features/privacy-router/api")
-                  .then(async ({ createPrivacyRouterClient }) => {
-                    const prClient = createPrivacyRouterClient({
-                      tenantId,
-                      computerId: compId,
-                    });
-                    await prClient.resolveEscalation?.(
-                      prepared.escalation_id!,
-                      { choice: "send_original_once" },
-                    );
-                    setPendingCloudEscalation(null);
-                    interactions.composerRef.current?.clearDraft();
-                    void commitSend(composition);
-                  })
-                  .catch((err: unknown) => {
-                    setEscalationError(
-                      err instanceof Error ? err.message : String(err),
-                    );
-                  })
-                  .finally(() => setEscalationBusy(false));
-              }}
-              onStayLocal={() => {
-                const {
-                  composition,
-                  computerId: compId,
-                  prepared,
-                } = pendingCloudEscalation;
-                setPendingCloudEscalation(null);
-                setEscalationError(null);
-                if (prepared.escalation_id) {
-                  void import("@/features/privacy-router/api").then(
-                    ({ createPrivacyRouterClient }) =>
-                      createPrivacyRouterClient({
-                        tenantId,
-                        computerId: compId,
-                      })
-                        .resolveEscalation?.(prepared.escalation_id!, {
-                          choice: "fallback_local",
-                        })
-                        .catch(() => {}),
-                  );
-                }
-                interactions.composerRef.current?.clearDraft();
-                void commitSend(composition);
-              }}
-            />
-          </Suspense>
-        </div>
       ) : null}
       {pendingHighRiskSend ? (
         <Suspense fallback={null}>
@@ -1103,8 +872,6 @@ export function RoomChatComposerSection({
               airlockOverview?.runtime_availability?.activeLocalModelId ??
               undefined
             }
-            airlockMaskedCount={airlockOverview?.session_audit.total_masked}
-            airlockPolicyMode={airlockOverview?.policy.mode}
             initialTopic={juryDialogState.seedTopic}
             onClose={() => setJuryDialogState({ open: false, seedTopic: "" })}
             onPosted={() => {

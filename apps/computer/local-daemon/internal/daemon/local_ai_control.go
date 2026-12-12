@@ -29,39 +29,22 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
-// LocalAiHybridEscalationPolicy controls Mode A local-first smart hybrid cloud
-// escalation behavior (default silent Level 1 masking, Level 2 confirmation).
-type LocalAiHybridEscalationPolicy struct {
-	Enabled             bool   `json:"enabled"`
-	CloudPartnerRuntime string `json:"cloud_partner_runtime,omitempty"`
-	CloudPartnerModel   string `json:"cloud_partner_model,omitempty"`
-	AutoEscalateComplex bool   `json:"auto_escalate_complex"`
-	SilentLevel1        bool   `json:"silent_level1"`
-}
-
 // LocalAiPolicyState represents the Daemon's active Privacy Airlock policy.
 type LocalAiPolicyState struct {
-	Mode                   string                         `json:"mode"`
-	BlockCategories        []string                       `json:"block_categories"`
-	MaxHighRiskBeforeBlock int                            `json:"max_high_risk_before_block"`
-	LocalClassifierEnabled bool                           `json:"local_classifier_enabled"`
-	ClassifierEngine       string                         `json:"classifier_engine,omitempty"`
-	NEREndpoint            string                         `json:"ner_endpoint,omitempty"`
-	HybridEscalation       *LocalAiHybridEscalationPolicy `json:"hybrid_escalation,omitempty"`
+	Mode                   string   `json:"mode"`
+	BlockCategories        []string `json:"block_categories"`
+	MaxHighRiskBeforeBlock int      `json:"max_high_risk_before_block"`
+	LocalClassifierEnabled bool     `json:"local_classifier_enabled"`
+	ClassifierEngine       string   `json:"classifier_engine,omitempty"`
 }
 
-// LocalAiClassifierStatus reports the live availability of Engine A (Hot Local LLM)
-// and Engine B (Dedicated Lightweight ONNX NER sidecar) without ever cold-loading models.
+// LocalAiClassifierStatus reports the live availability of the Hot Local LLM
+// semantic privacy classifier without ever cold-loading models.
 type LocalAiClassifierStatus struct {
-	ActiveEngine    string  `json:"active_engine"`
-	HotLLMAvailable bool    `json:"hot_llm_available"`
-	HotLLMModel     string  `json:"hot_llm_model,omitempty"`
-	NERAvailable    bool    `json:"ner_available"`
-	NERModel        string  `json:"ner_model,omitempty"`
-	NERBackend      string  `json:"ner_backend,omitempty"`
-	NERRSSMB        float64 `json:"ner_rss_mb,omitempty"`
-	NEREndpoint     string  `json:"ner_endpoint,omitempty"`
-	NERDetail       string  `json:"ner_detail,omitempty"`
+	ActiveEngine    string `json:"active_engine"`
+	HotLLMAvailable bool   `json:"hot_llm_available"`
+	HotLLMModel     string `json:"hot_llm_model,omitempty"`
+	HotLLMEndpoint  string `json:"hot_llm_endpoint,omitempty"`
 }
 
 // LocalAiGlossaryEntry defines one user-protected term masked before cloud escalation.
@@ -97,9 +80,6 @@ type LocalAiAuditEvent struct {
 	EntityCounts    map[string]int `json:"entity_counts,omitempty"`
 	BlockedReason   string         `json:"blocked_reason,omitempty"`
 	DecisionChoice  string         `json:"decision_choice,omitempty"`
-	RouteFrom       string         `json:"route_from,omitempty"`
-	RouteTo         string         `json:"route_to,omitempty"`
-	EngineUsed      string         `json:"engine_used,omitempty"`
 }
 
 // LocalAiSessionAudit reports aggregate Privacy Airlock statistics without raw sensitive text.
@@ -123,15 +103,7 @@ const (
 	localAiOverrideTTL                = 5 * time.Minute
 	defaultLocalAiDecisionWaitTimeout = 30 * time.Second
 	hotOMLXClassifierTimeout          = 1500 * time.Millisecond
-	defaultDedicatedNEREndpoint       = "http://127.0.0.1:18421"
-	nerEndpointFileName               = "privacy-ner.url"
-	nerHealthProbeTimeout             = 250 * time.Millisecond
-	nerHealthCacheTTL                 = 3 * time.Second
 	maxPrivacyCompareBytes            = 16 * 1024
-	maxEscalationBriefBytes           = 64 * 1024
-	maxEscalationSnippets             = 16
-	maxPendingEscalations             = 32
-	pendingEscalationTTL              = 10 * time.Minute
 	airlockConfigFileName             = "privacy-airlock.json"
 	airlockConfigSchema               = "linger.privacy-airlock/v1"
 	maxAirlockConfigBytes             = 256 * 1024
@@ -154,21 +126,6 @@ type approvedDecisionOverride struct {
 	expiresAt    time.Time
 }
 
-type parkedEscalationBrief struct {
-	escalationID         string
-	sessionID            string
-	brief                string
-	contextSnippets      []string
-	segments             []privacy.BriefScrubSegmentFindings
-	targetRuntime        string
-	targetModel          string
-	reason               string
-	channelKind          privacy.EscalationChannelKind
-	workspaceRiskWarning bool
-	engineUsed           privacy.ClassifierEngine
-	expiresAt            time.Time
-}
-
 // LocalAiController owns live volatile Privacy Airlock state and Compute Mesh
 // runtime controls inside the Local Computer Daemon.
 type LocalAiController struct {
@@ -181,8 +138,7 @@ type LocalAiController struct {
 	policyEngine          *privacy.PolicyEngine
 	detector              *privacy.HybridDetector
 	l2Classifier          *hotOMLXClassifier
-	nerClassifier         *dedicatedNERSidecarClassifier
-	dualClassifier        *privacy.DualClassifier
+	classifierRouter      *privacy.ClassifierRouter
 	sessionID             string
 	policy                LocalAiPolicyState
 	glossary              []LocalAiGlossaryEntry
@@ -192,8 +148,6 @@ type LocalAiController struct {
 	pending               map[string]LocalAiPendingDecision
 	pendingOrder          []string
 	pendingWaiters        map[string]chan privacy.DecisionChoice
-	pendingEscalations    map[string]parkedEscalationBrief
-	pendingEscalationOrd  []string
 	decisionsLog          map[string]string
 	decisionsOrder        []string
 	overrides             []approvedDecisionOverride
@@ -225,8 +179,7 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		MaxHighRiskBeforeBlock: 0,
 		// 24 GB Mac anti-OOM default: L1 deterministic regex + high-entropy +
 		// glossary only (<20 MiB RAM, <5 ms, zero GPU). L2 requires explicit
-		// opt-in and only runs against an already-loaded ("hot") local model
-		// or the lightweight dedicated ONNX NER sidecar.
+		// opt-in and only runs against an already-loaded ("hot") local model.
 		LocalClassifierEnabled: false,
 		ClassifierEngine:       string(privacy.ClassifierEngineL1Only),
 	}
@@ -255,16 +208,14 @@ func NewLocalAiController(computerID string) *LocalAiController {
 			EntityCounts: map[string]int{},
 			LastActivity: nowFn().UTC().Format(time.RFC3339),
 		},
-		pending:            map[string]LocalAiPendingDecision{},
-		pendingWaiters:     map[string]chan privacy.DecisionChoice{},
-		pendingEscalations: map[string]parkedEscalationBrief{},
-		decisionsLog:       map[string]string{},
-		classifierTimeout:  hotOMLXClassifierTimeout,
-		now:                nowFn,
+		pending:           map[string]LocalAiPendingDecision{},
+		pendingWaiters:    map[string]chan privacy.DecisionChoice{},
+		decisionsLog:      map[string]string{},
+		classifierTimeout: hotOMLXClassifierTimeout,
+		now:               nowFn,
 	}
 	ctrl.l2Classifier = &hotOMLXClassifier{controller: ctrl}
-	ctrl.nerClassifier = &dedicatedNERSidecarClassifier{controller: ctrl}
-	ctrl.dualClassifier = privacy.NewDualClassifier(privacy.ClassifierEngineL1Only, ctrl.l2Classifier, ctrl.nerClassifier)
+	ctrl.classifierRouter = privacy.NewClassifierRouter(privacy.ClassifierEngineL1Only, ctrl.l2Classifier)
 	return ctrl
 }
 
@@ -419,14 +370,7 @@ func (c *LocalAiController) loadPersistedAirlockConfig(stateDir string) {
 		}
 		engine := privacy.NormalizeClassifierEngine(stored.Policy.ClassifierEngine, stored.Policy.LocalClassifierEnabled)
 		c.policy.ClassifierEngine = string(engine)
-		c.policy.LocalClassifierEnabled = engine != privacy.ClassifierEngineL1Only
-		if trimmedNER := strings.TrimSpace(stored.Policy.NEREndpoint); trimmedNER != "" && isLoopbackEndpointURL(trimmedNER) {
-			c.policy.NEREndpoint = trimmedNER
-		}
-		if stored.Policy.HybridEscalation != nil {
-			copied := *stored.Policy.HybridEscalation
-			c.policy.HybridEscalation = &copied
-		}
+		c.policy.LocalClassifierEnabled = engine == privacy.ClassifierEngineHotLLM
 		c.policyEngine.UpdateConfig(toPrivacyPolicyConfig(c.policy))
 		c.syncClassifierLocked()
 	}
@@ -816,150 +760,17 @@ func (h *hotOMLXClassifier) clientFor(baseURL, modelName, apiKey string, timeout
 	return client, nil
 }
 
-// dedicatedNERSidecarClassifier connects to the lightweight loopback Python/ONNX
-// PII/NER sidecar (GLiNER Multi-PII or Piiranha ONNX) discovered via
-// policy.NEREndpoint, <stateDir>/privacy-ner.url, or http://127.0.0.1:18421.
-type dedicatedNERSidecarClassifier struct {
-	controller *LocalAiController
-
-	mu            sync.Mutex
-	cachedURL     string
-	client        *privacy.DedicatedNERClient
-	healthURL     string
-	healthChecked time.Time
-	healthInfo    privacy.NERHealthInfo
-}
-
-func (d *dedicatedNERSidecarClassifier) resolveEndpoint() string {
-	if d == nil || d.controller == nil {
-		return defaultDedicatedNEREndpoint
-	}
-	d.controller.mu.RLock()
-	configured := strings.TrimSpace(d.controller.policy.NEREndpoint)
-	stateDir := d.controller.stateDir
-	d.controller.mu.RUnlock()
-
-	if configured != "" && isLoopbackEndpointURL(configured) {
-		return configured
-	}
-	if stateDir != "" {
-		if raw, err := privatefs.ReadFile(filepath.Join(stateDir, nerEndpointFileName), 4096); err == nil {
-			if candidate := strings.TrimSpace(string(raw)); candidate != "" && isLoopbackEndpointURL(candidate) {
-				return candidate
-			}
-		}
-	}
-	return defaultDedicatedNEREndpoint
-}
-
-func (d *dedicatedNERSidecarClassifier) invalidateHealthCache() {
-	if d == nil {
-		return
-	}
-	d.mu.Lock()
-	d.healthChecked = time.Time{}
-	d.mu.Unlock()
-}
-
-func (d *dedicatedNERSidecarClassifier) clientFor(endpoint string) (*privacy.DedicatedNERClient, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.client != nil && d.cachedURL == endpoint {
-		return d.client, nil
-	}
-	client, err := privacy.NewDedicatedNERClient(privacy.DedicatedNERConfig{
-		BaseURL: endpoint,
-	})
-	if err != nil {
-		return nil, err
-	}
-	d.cachedURL = endpoint
-	d.client = client
-	return client, nil
-}
-
-func (d *dedicatedNERSidecarClassifier) health(ctx context.Context, forceRefresh bool) privacy.NERHealthInfo {
-	endpoint := d.resolveEndpoint()
-	now := time.Now()
-	if d.controller != nil && d.controller.now != nil {
-		now = d.controller.now()
-	}
-
-	if !forceRefresh {
-		d.mu.Lock()
-		if d.healthURL == endpoint && !d.healthChecked.IsZero() && now.Sub(d.healthChecked) < nerHealthCacheTTL {
-			info := d.healthInfo
-			d.mu.Unlock()
-			return info
-		}
-		d.mu.Unlock()
-	}
-
-	client, err := d.clientFor(endpoint)
-	if err != nil {
-		info := privacy.NERHealthInfo{
-			Ready:      false,
-			Endpoint:   endpoint,
-			Detail:     err.Error(),
-			Configured: false,
-		}
-		d.mu.Lock()
-		d.healthURL = endpoint
-		d.healthChecked = now
-		d.healthInfo = info
-		d.mu.Unlock()
-		return info
-	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, nerHealthProbeTimeout)
-	defer cancel()
-	info, err := client.Health(probeCtx)
-	info.Endpoint = endpoint
-	if err != nil {
-		info.Ready = false
-		if info.Detail == "" {
-			info.Detail = "sidecar unreachable"
-		}
-	}
-	d.mu.Lock()
-	d.healthURL = endpoint
-	d.healthChecked = now
-	d.healthInfo = info
-	d.mu.Unlock()
-	return info
-}
-
-func (d *dedicatedNERSidecarClassifier) Classify(ctx context.Context, text string) ([]privacy.Finding, error) {
-	if d == nil || strings.TrimSpace(text) == "" {
-		return nil, nil
-	}
-	endpoint := d.resolveEndpoint()
-	client, err := d.clientFor(endpoint)
-	if err != nil {
-		return nil, privacy.ErrClassifierUnavailable
-	}
-	findings, err := client.Classify(ctx, text)
-	if err != nil {
-		var netErr *net.OpError
-		if errors.As(err, &netErr) {
-			return nil, privacy.ErrClassifierUnavailable
-		}
-		return nil, err
-	}
-	return findings, nil
-}
-
 func (c *LocalAiController) syncClassifierLocked() {
 	engine := privacy.NormalizeClassifierEngine(c.policy.ClassifierEngine, c.policy.LocalClassifierEnabled)
 	c.policy.ClassifierEngine = string(engine)
-	c.policy.LocalClassifierEnabled = engine != privacy.ClassifierEngineL1Only
-	if c.dualClassifier != nil {
-		c.dualClassifier.SetEngine(engine)
+	c.policy.LocalClassifierEnabled = engine == privacy.ClassifierEngineHotLLM
+	if c.classifierRouter != nil {
+		c.classifierRouter.SetEngine(engine)
 	}
 	if engine == privacy.ClassifierEngineL1Only {
 		c.detector.SetLocalClassifier(nil)
 	} else {
-		c.detector.SetLocalClassifier(c.dualClassifier)
+		c.detector.SetLocalClassifier(c.classifierRouter)
 	}
 }
 
@@ -1517,27 +1328,23 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		return c.airlockStatus(ctx), nil
 	case "update_policy":
 		var patch struct {
-			Mode                   *string                        `json:"mode"`
-			BlockCategories        []string                       `json:"block_categories"`
-			MaxHighRiskBeforeBlock *int                           `json:"max_high_risk_before_block"`
-			LocalClassifierEnabled *bool                          `json:"local_classifier_enabled"`
-			ClassifierEngine       *string                        `json:"classifier_engine"`
-			NEREndpoint            *string                        `json:"ner_endpoint"`
-			HybridEscalation       *LocalAiHybridEscalationPolicy `json:"hybrid_escalation"`
+			Mode                   *string  `json:"mode"`
+			BlockCategories        []string `json:"block_categories"`
+			MaxHighRiskBeforeBlock *int     `json:"max_high_risk_before_block"`
+			LocalClassifierEnabled *bool    `json:"local_classifier_enabled"`
+			ClassifierEngine       *string  `json:"classifier_engine"`
 		}
 		if len(rawPayload) > 0 {
 			if err := json.Unmarshal(rawPayload, &patch); err != nil {
 				return nil, errors.New("invalid update_policy payload")
 			}
 		}
-		return c.updatePolicyFull(
+		return c.updatePolicy(
 			patch.Mode,
 			patch.BlockCategories,
 			patch.MaxHighRiskBeforeBlock,
 			patch.LocalClassifierEnabled,
 			patch.ClassifierEngine,
-			patch.NEREndpoint,
-			patch.HybridEscalation,
 		)
 	case "privacy_compare":
 		var req struct {
@@ -1547,40 +1354,6 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 			return nil, errors.New("invalid privacy_compare payload")
 		}
 		return c.privacyCompare(ctx, req.Text)
-	case "escalation_prepare":
-		var req struct {
-			SessionID            string   `json:"session_id"`
-			Brief                string   `json:"brief"`
-			ContextSnippets      []string `json:"context_snippets"`
-			TargetRuntime        string   `json:"target_runtime"`
-			TargetModel          string   `json:"target_model"`
-			Reason               string   `json:"reason"`
-			AllowWorkspaceAccess bool     `json:"allow_workspace_access"`
-			SilentLevel1         *bool    `json:"silent_level1"`
-		}
-		if err := json.Unmarshal(rawPayload, &req); err != nil {
-			return nil, errors.New("invalid escalation_prepare payload")
-		}
-		return c.escalationPrepare(ctx, req.SessionID, req.Brief, req.ContextSnippets, req.TargetRuntime, req.TargetModel, req.Reason, req.AllowWorkspaceAccess, req.SilentLevel1)
-	case "escalation_resolve":
-		var req struct {
-			EscalationID    string `json:"escalation_id"`
-			Choice          string `json:"choice"`
-			UnmaskedIndices []int  `json:"unmasked_indices"`
-		}
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.EscalationID) == "" {
-			return nil, errors.New("invalid escalation_resolve payload")
-		}
-		return c.escalationResolve(req.EscalationID, req.Choice, req.UnmaskedIndices)
-	case "escalation_rehydrate":
-		var req struct {
-			SessionID string `json:"session_id"`
-			Text      string `json:"text"`
-		}
-		if err := json.Unmarshal(rawPayload, &req); err != nil {
-			return nil, errors.New("invalid escalation_rehydrate payload")
-		}
-		return c.escalationRehydrate(req.SessionID, req.Text)
 	case "update_glossary":
 		var req struct {
 			Entries []LocalAiGlossaryEntry `json:"entries"`
@@ -1714,23 +1487,17 @@ func (c *LocalAiController) gameModeStatusLocked() map[string]any {
 	}
 }
 
-func (c *LocalAiController) classifierStatus(ctx context.Context, forceRefreshNER bool) LocalAiClassifierStatus {
+func (c *LocalAiController) classifierStatus() LocalAiClassifierStatus {
 	c.mu.RLock()
 	activeEngine := string(privacy.NormalizeClassifierEngine(c.policy.ClassifierEngine, c.policy.LocalClassifierEnabled))
 	c.mu.RUnlock()
 
-	_, hotModel, hotAvail := c.l2Classifier.status()
-	nerInfo := c.nerClassifier.health(ctx, forceRefreshNER)
+	hotEndpoint, hotModel, hotAvail := c.l2Classifier.status()
 	return LocalAiClassifierStatus{
 		ActiveEngine:    activeEngine,
 		HotLLMAvailable: hotAvail,
 		HotLLMModel:     hotModel,
-		NERAvailable:    nerInfo.Ready,
-		NERModel:        nerInfo.ModelID,
-		NERBackend:      nerInfo.Backend,
-		NERRSSMB:        nerInfo.RSSMB,
-		NEREndpoint:     nerInfo.Endpoint,
-		NERDetail:       nerInfo.Detail,
+		HotLLMEndpoint:  hotEndpoint,
 	}
 }
 
@@ -1742,7 +1509,7 @@ func (c *LocalAiController) privacyCompare(ctx context.Context, text string) (ma
 		return nil, errors.New("comparison text exceeds maximum size limit")
 	}
 
-	status := c.classifierStatus(ctx, true)
+	status := c.classifierStatus()
 	hotMeta := privacy.CompareEngineMeta{
 		Available: status.HotLLMAvailable,
 		ModelID:   status.HotLLMModel,
@@ -1751,22 +1518,11 @@ func (c *LocalAiController) privacyCompare(ctx context.Context, text string) (ma
 		hotMeta.Detail = "No hot local LLM currently loaded in memory (cold-load disabled)"
 	}
 
-	nerMeta := privacy.CompareEngineMeta{
-		Available: status.NERAvailable,
-		ModelID:   status.NERModel,
-		Detail:    status.NERDetail,
-	}
-	if !nerMeta.Available && nerMeta.Detail == "" {
-		nerMeta.Detail = fmt.Sprintf("Dedicated NER sidecar not running at %s", status.NEREndpoint)
-	}
-
 	report := privacy.CompareEngines(
 		ctx,
 		c.detector,
 		c.l2Classifier,
 		hotMeta,
-		c.nerClassifier,
-		nerMeta,
 		text,
 	)
 
@@ -1778,15 +1534,11 @@ func (c *LocalAiController) privacyCompare(ctx context.Context, text string) (ma
 	}, nil
 }
 
-func (c *LocalAiController) airlockStatus(ctx context.Context) map[string]any {
+func (c *LocalAiController) airlockStatus(_ context.Context) map[string]any {
 	c.mu.RLock()
 	policyCopy := c.policy
 	if c.policy.BlockCategories != nil {
 		policyCopy.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
-	}
-	if c.policy.HybridEscalation != nil {
-		copied := *c.policy.HybridEscalation
-		policyCopy.HybridEscalation = &copied
 	}
 	policyCopy.ClassifierEngine = string(privacy.NormalizeClassifierEngine(policyCopy.ClassifierEngine, policyCopy.LocalClassifierEnabled))
 	glossaryCopy := append([]LocalAiGlossaryEntry{}, c.glossary...)
@@ -1825,7 +1577,7 @@ func (c *LocalAiController) airlockStatus(ctx context.Context) map[string]any {
 		"session_audit":     auditCopy,
 		"pending_decisions": decisions,
 		"recent_events":     recentCopy,
-		"classifier_status": c.classifierStatus(ctx, false),
+		"classifier_status": c.classifierStatus(),
 	}
 }
 
@@ -1835,19 +1587,6 @@ func (c *LocalAiController) updatePolicy(
 	maxHigh *int,
 	localClassifier *bool,
 	classifierEngine *string,
-	nerEndpoint *string,
-) (map[string]any, error) {
-	return c.updatePolicyFull(mode, blockCats, maxHigh, localClassifier, classifierEngine, nerEndpoint, nil)
-}
-
-func (c *LocalAiController) updatePolicyFull(
-	mode *string,
-	blockCats []string,
-	maxHigh *int,
-	localClassifier *bool,
-	classifierEngine *string,
-	nerEndpoint *string,
-	hybridEscalation *LocalAiHybridEscalationPolicy,
 ) (map[string]any, error) {
 	if mode != nil {
 		trimmedMode := strings.TrimSpace(*mode)
@@ -1858,17 +1597,13 @@ func (c *LocalAiController) updatePolicyFull(
 	if maxHigh != nil && *maxHigh < 0 {
 		return nil, errors.New("max_high_risk_before_block must be non-negative")
 	}
+	var parsedEngine privacy.ClassifierEngine
 	if classifierEngine != nil {
-		trimmedEngine := strings.TrimSpace(*classifierEngine)
-		if !privacy.ValidClassifierEngine(trimmedEngine) {
+		engine, ok := privacy.ParseClassifierEngine(*classifierEngine)
+		if !ok {
 			return nil, errors.New("invalid privacy classifier engine")
 		}
-	}
-	if nerEndpoint != nil {
-		trimmedNER := strings.TrimSpace(*nerEndpoint)
-		if trimmedNER != "" && !isLoopbackEndpointURL(trimmedNER) {
-			return nil, errors.New("ner_endpoint must be a loopback HTTP/HTTPS URL")
-		}
+		parsedEngine = engine
 	}
 
 	c.mu.Lock()
@@ -1882,34 +1617,15 @@ func (c *LocalAiController) updatePolicyFull(
 		c.policy.MaxHighRiskBeforeBlock = *maxHigh
 	}
 	if classifierEngine != nil {
-		trimmedEngine := strings.TrimSpace(*classifierEngine)
-		c.policy.ClassifierEngine = trimmedEngine
-		c.policy.LocalClassifierEnabled = trimmedEngine != string(privacy.ClassifierEngineL1Only)
+		c.policy.ClassifierEngine = string(parsedEngine)
+		c.policy.LocalClassifierEnabled = parsedEngine == privacy.ClassifierEngineHotLLM
 	} else if localClassifier != nil {
 		c.policy.LocalClassifierEnabled = *localClassifier
-		if !*localClassifier {
-			c.policy.ClassifierEngine = string(privacy.ClassifierEngineL1Only)
-		} else if c.policy.ClassifierEngine == "" || c.policy.ClassifierEngine == string(privacy.ClassifierEngineL1Only) {
+		if *localClassifier {
 			c.policy.ClassifierEngine = string(privacy.ClassifierEngineHotLLM)
+		} else {
+			c.policy.ClassifierEngine = string(privacy.ClassifierEngineL1Only)
 		}
-	}
-	nerEndpointChanged := false
-	if nerEndpoint != nil {
-		trimmedNER := strings.TrimSpace(*nerEndpoint)
-		if c.policy.NEREndpoint != trimmedNER {
-			c.policy.NEREndpoint = trimmedNER
-			nerEndpointChanged = true
-		}
-	}
-	if hybridEscalation != nil {
-		copied := LocalAiHybridEscalationPolicy{
-			Enabled:             hybridEscalation.Enabled,
-			CloudPartnerRuntime: strings.TrimSpace(hybridEscalation.CloudPartnerRuntime),
-			CloudPartnerModel:   strings.TrimSpace(hybridEscalation.CloudPartnerModel),
-			AutoEscalateComplex: hybridEscalation.AutoEscalateComplex,
-			SilentLevel1:        hybridEscalation.SilentLevel1,
-		}
-		c.policy.HybridEscalation = &copied
 	}
 	c.policyEngine.UpdateConfig(toPrivacyPolicyConfig(c.policy))
 	c.syncClassifierLocked()
@@ -1919,10 +1635,6 @@ func (c *LocalAiController) updatePolicyFull(
 	if c.policy.BlockCategories != nil {
 		policySnap.BlockCategories = append([]string(nil), c.policy.BlockCategories...)
 	}
-	if c.policy.HybridEscalation != nil {
-		copied := *c.policy.HybridEscalation
-		policySnap.HybridEscalation = &copied
-	}
 	glossarySnap := append([]LocalAiGlossaryEntry{}, c.glossary...)
 	resp := map[string]any{
 		"mode":                       c.policy.Mode,
@@ -1931,18 +1643,8 @@ func (c *LocalAiController) updatePolicyFull(
 		"local_classifier_enabled":   c.policy.LocalClassifierEnabled,
 		"classifier_engine":          c.policy.ClassifierEngine,
 	}
-	if c.policy.NEREndpoint != "" {
-		resp["ner_endpoint"] = c.policy.NEREndpoint
-	}
-	if c.policy.HybridEscalation != nil {
-		copied := *c.policy.HybridEscalation
-		resp["hybrid_escalation"] = &copied
-	}
 	c.mu.Unlock()
 
-	if nerEndpointChanged {
-		c.nerClassifier.invalidateHealthCache()
-	}
 	c.persistAirlockConfigSnapshot(stateDir, policySnap, glossarySnap)
 	if onChange != nil {
 		go onChange()
@@ -1979,8 +1681,6 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 	if trimmed == "" || trimmed == "all" {
 		c.vault.PurgeAll()
 		c.overrides = nil
-		clear(c.pendingEscalations)
-		c.pendingEscalationOrd = nil
 		for id, ch := range c.pendingWaiters {
 			delete(c.pendingWaiters, id)
 			delete(c.pending, id)
@@ -1991,12 +1691,6 @@ func (c *LocalAiController) purgeVault(sessionID string) map[string]any {
 		c.audit.SessionID = c.sessionID
 	} else {
 		c.vault.Purge(trimmed)
-		for id, esc := range c.pendingEscalations {
-			if esc.sessionID == trimmed {
-				delete(c.pendingEscalations, id)
-				c.removePendingEscalationOrderLocked(id)
-			}
-		}
 		for id, pending := range c.pending {
 			if pending.SessionID != trimmed {
 				continue
@@ -2104,427 +1798,6 @@ func (c *LocalAiController) removePendingOrderLocked(decisionID string) {
 			return
 		}
 	}
-}
-
-func (c *LocalAiController) removePendingEscalationOrderLocked(escalationID string) {
-	for i, id := range c.pendingEscalationOrd {
-		if id == escalationID {
-			copy(c.pendingEscalationOrd[i:], c.pendingEscalationOrd[i+1:])
-			c.pendingEscalationOrd[len(c.pendingEscalationOrd)-1] = ""
-			c.pendingEscalationOrd = c.pendingEscalationOrd[:len(c.pendingEscalationOrd)-1]
-			return
-		}
-	}
-}
-
-func (c *LocalAiController) pruneExpiredEscalationsLocked(now time.Time) {
-	if len(c.pendingEscalations) == 0 {
-		return
-	}
-	kept := c.pendingEscalationOrd[:0]
-	for _, id := range c.pendingEscalationOrd {
-		esc, ok := c.pendingEscalations[id]
-		if !ok || now.After(esc.expiresAt) {
-			delete(c.pendingEscalations, id)
-			continue
-		}
-		kept = append(kept, id)
-	}
-	for i := len(kept); i < len(c.pendingEscalationOrd); i++ {
-		c.pendingEscalationOrd[i] = ""
-	}
-	c.pendingEscalationOrd = kept
-}
-
-func (c *LocalAiController) recordEscalationAuditEventLocked(
-	action string,
-	routeTo string,
-	engineUsed string,
-	totalMasked int,
-	rehydratedCount int,
-	entityCounts map[string]int,
-	blockedReason string,
-	decisionChoice string,
-) {
-	now := c.now()
-	tsUTC := now.UTC().Format(time.RFC3339)
-	c.audit.TotalRequests++
-	switch action {
-	case string(privacy.ActionPseudonymize):
-		c.audit.PseudonymizedCount++
-	case string(privacy.ActionBlock):
-		c.audit.BlockedCount++
-	case string(privacy.ActionAllow):
-		c.audit.AllowedCount++
-	}
-	c.audit.TotalMasked += totalMasked
-	c.audit.TotalRehydrated += rehydratedCount
-	if c.audit.EntityCounts == nil {
-		c.audit.EntityCounts = map[string]int{}
-	}
-	for cat, count := range entityCounts {
-		if count > 0 {
-			c.audit.EntityCounts[cat] += count
-		}
-	}
-	c.audit.LastActivity = tsUTC
-
-	if totalMasked > 0 || rehydratedCount > 0 || action == string(privacy.ActionBlock) {
-		c.eventSeq++
-		evID := fmt.Sprintf("airlock-esc-%d-%d", now.UnixMilli(), c.eventSeq)
-		ev := LocalAiAuditEvent{
-			ID:              evID,
-			Timestamp:       tsUTC,
-			Action:          action,
-			TotalMasked:     totalMasked,
-			RehydratedCount: rehydratedCount,
-			EntityCounts:    maps.Clone(entityCounts),
-			BlockedReason:   strings.TrimSpace(blockedReason),
-			DecisionChoice:  strings.TrimSpace(decisionChoice),
-			RouteFrom:       "local",
-			RouteTo:         strings.TrimSpace(routeTo),
-			EngineUsed:      strings.TrimSpace(engineUsed),
-		}
-		if len(c.recentEvents) >= maxLocalAiRecentEvents {
-			copy(c.recentEvents, c.recentEvents[1:])
-			c.recentEvents[len(c.recentEvents)-1] = ev
-		} else {
-			c.recentEvents = append(c.recentEvents, ev)
-		}
-	}
-}
-
-func generateOpaqueEscalationID() string {
-	var buf [12]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return fmt.Sprintf("esc-%d", time.Now().UnixNano())
-	}
-	return "esc-" + hex.EncodeToString(buf[:])
-}
-
-func (c *LocalAiController) escalationPrepare(
-	ctx context.Context,
-	sessionID string,
-	brief string,
-	snippets []string,
-	targetRuntime string,
-	targetModel string,
-	reason string,
-	allowWorkspaceAccess bool,
-	silentLevel1Override *bool,
-) (map[string]any, error) {
-	if strings.TrimSpace(brief) == "" {
-		return nil, errors.New("brief is required for cloud escalation")
-	}
-	if len(brief) > maxEscalationBriefBytes {
-		return nil, errors.New("escalation brief exceeds maximum size limit")
-	}
-	if len(snippets) > maxEscalationSnippets {
-		return nil, errors.New("too many context snippets for cloud escalation")
-	}
-	totalBytes := len(brief)
-	for _, s := range snippets {
-		totalBytes += len(s)
-		if totalBytes > maxEscalationBriefBytes*2 {
-			return nil, errors.New("escalation context exceeds maximum size limit")
-		}
-	}
-
-	c.mu.RLock()
-	if strings.TrimSpace(sessionID) == "" {
-		sessionID = c.sessionID
-	}
-	activeEngine := privacy.NormalizeClassifierEngine(c.policy.ClassifierEngine, c.policy.LocalClassifierEnabled)
-	silentLevel1 := true
-	if c.policy.HybridEscalation != nil {
-		silentLevel1 = c.policy.HybridEscalation.SilentLevel1
-	}
-	if silentLevel1Override != nil {
-		silentLevel1 = *silentLevel1Override
-	}
-	if strings.TrimSpace(targetRuntime) == "" && c.policy.HybridEscalation != nil {
-		targetRuntime = c.policy.HybridEscalation.CloudPartnerRuntime
-	}
-	if strings.TrimSpace(targetModel) == "" && c.policy.HybridEscalation != nil {
-		targetModel = c.policy.HybridEscalation.CloudPartnerModel
-	}
-	c.mu.RUnlock()
-
-	targetRuntime = strings.TrimSpace(targetRuntime)
-	if targetRuntime == "" {
-		targetRuntime = "claude"
-	}
-	targetModel = strings.TrimSpace(targetModel)
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "complex_task"
-	}
-
-	outcome := privacy.EvaluateEscalationBrief(ctx, c.detector, c.policyEngine, c.vault, privacy.BriefScrubInput{
-		SessionID:            sessionID,
-		Brief:                brief,
-		ContextSnippets:      snippets,
-		TargetRuntime:        targetRuntime,
-		TargetModel:          targetModel,
-		Reason:               reason,
-		AllowWorkspaceAccess: allowWorkspaceAccess,
-		SilentLevel1:         silentLevel1,
-		EngineUsed:           activeEngine,
-	})
-
-	if outcome.Status == privacy.EscalationStatusConfirmRequired {
-		now := c.now()
-		escalationID := generateOpaqueEscalationID()
-		expiresAt := now.Add(pendingEscalationTTL)
-
-		c.mu.Lock()
-		c.pruneExpiredEscalationsLocked(now)
-		if c.pendingEscalations == nil {
-			c.pendingEscalations = map[string]parkedEscalationBrief{}
-		}
-		for len(c.pendingEscalations) >= maxPendingEscalations && len(c.pendingEscalationOrd) > 0 {
-			oldest := c.pendingEscalationOrd[0]
-			c.pendingEscalationOrd[0] = ""
-			c.pendingEscalationOrd = c.pendingEscalationOrd[1:]
-			delete(c.pendingEscalations, oldest)
-		}
-		c.pendingEscalations[escalationID] = parkedEscalationBrief{
-			escalationID:         escalationID,
-			sessionID:            sessionID,
-			brief:                brief,
-			contextSnippets:      append([]string(nil), snippets...),
-			segments:             outcome.Segments,
-			targetRuntime:        targetRuntime,
-			targetModel:          targetModel,
-			reason:               reason,
-			channelKind:          outcome.ChannelKind,
-			workspaceRiskWarning: outcome.WorkspaceRiskWarning,
-			engineUsed:           outcome.EngineUsed,
-			expiresAt:            expiresAt,
-		}
-		c.pendingEscalationOrd = append(c.pendingEscalationOrd, escalationID)
-		c.recordEscalationAuditEventLocked(
-			string(privacy.ActionBlock),
-			targetRuntime,
-			string(outcome.EngineUsed),
-			0,
-			0,
-			outcome.EntityCounts,
-			outcome.BlockReason,
-			"",
-		)
-		c.mu.Unlock()
-
-		return map[string]any{
-			"status":                 string(outcome.Status),
-			"escalation_id":          escalationID,
-			"expires_at":             expiresAt.UTC().Format(time.RFC3339),
-			"risk_tier":              outcome.RiskTier,
-			"route_from":             "local",
-			"route_to":               targetRuntime,
-			"target_model":           targetModel,
-			"reason":                 reason,
-			"channel_kind":           string(outcome.ChannelKind),
-			"workspace_risk_warning": outcome.WorkspaceRiskWarning,
-			"engine_used":            string(outcome.EngineUsed),
-			"classifier_degraded":    outcome.ClassifierDegraded,
-			"vault_session_id":       sessionID,
-			"scrubbed_brief":         outcome.ScrubbedBrief,
-			"scrubbed_snippets":      outcome.ScrubbedSnippets,
-			"total_masked":           outcome.TotalMasked,
-			"entity_counts":          outcome.EntityCounts,
-			"items":                  outcome.Items,
-			"block_reason":           outcome.BlockReason,
-		}, nil
-	}
-
-	c.mu.Lock()
-	auditAction := string(privacy.ActionAllow)
-	if outcome.TotalMasked > 0 {
-		auditAction = string(privacy.ActionPseudonymize)
-	}
-	c.recordEscalationAuditEventLocked(
-		auditAction,
-		targetRuntime,
-		string(outcome.EngineUsed),
-		outcome.TotalMasked,
-		0,
-		outcome.EntityCounts,
-		"",
-		"",
-	)
-	c.mu.Unlock()
-
-	return map[string]any{
-		"status":                 string(outcome.Status),
-		"risk_tier":              outcome.RiskTier,
-		"route_from":             "local",
-		"route_to":               targetRuntime,
-		"target_model":           targetModel,
-		"reason":                 reason,
-		"channel_kind":           string(outcome.ChannelKind),
-		"workspace_risk_warning": outcome.WorkspaceRiskWarning,
-		"engine_used":            string(outcome.EngineUsed),
-		"classifier_degraded":    outcome.ClassifierDegraded,
-		"vault_session_id":       sessionID,
-		"scrubbed_brief":         outcome.ScrubbedBrief,
-		"scrubbed_snippets":      outcome.ScrubbedSnippets,
-		"total_masked":           outcome.TotalMasked,
-		"entity_counts":          outcome.EntityCounts,
-		"items":                  outcome.Items,
-	}, nil
-}
-
-func (c *LocalAiController) escalationResolve(
-	escalationID string,
-	choice string,
-	unmaskedIndices []int,
-) (map[string]any, error) {
-	trimmedID := strings.TrimSpace(escalationID)
-	trimmedChoice := strings.TrimSpace(choice)
-	if trimmedID == "" {
-		return nil, errors.New("escalation_id is required")
-	}
-	if !privacy.ValidEscalationChoice(trimmedChoice) {
-		return nil, errors.New("invalid escalation choice")
-	}
-
-	now := c.now()
-	c.mu.Lock()
-	c.pruneExpiredEscalationsLocked(now)
-	parked, exists := c.pendingEscalations[trimmedID]
-	if !exists {
-		c.mu.Unlock()
-		return nil, errors.New("unknown or expired escalation_id")
-	}
-	delete(c.pendingEscalations, trimmedID)
-	c.removePendingEscalationOrderLocked(trimmedID)
-	c.mu.Unlock()
-
-	switch privacy.EscalationChoice(trimmedChoice) {
-	case privacy.EscalationChoiceFallbackLocal:
-		c.mu.Lock()
-		c.recordEscalationAuditEventLocked(
-			string(privacy.ActionAllow),
-			"local",
-			string(parked.engineUsed),
-			0,
-			0,
-			nil,
-			"",
-			trimmedChoice,
-		)
-		c.mu.Unlock()
-		return map[string]any{
-			"status":           string(privacy.EscalationStatusFallbackLocal),
-			"escalation_id":    trimmedID,
-			"choice":           trimmedChoice,
-			"route_from":       "local",
-			"route_to":         "local",
-			"vault_session_id": parked.sessionID,
-			"total_masked":     0,
-			"entity_counts":    map[string]int{},
-		}, nil
-
-	case privacy.EscalationChoiceSendOriginalOnce:
-		c.mu.Lock()
-		c.recordEscalationAuditEventLocked(
-			string(privacy.ActionAllow),
-			parked.targetRuntime,
-			string(parked.engineUsed),
-			0,
-			0,
-			nil,
-			"",
-			trimmedChoice,
-		)
-		c.mu.Unlock()
-		return map[string]any{
-			"status":            string(privacy.EscalationStatusReady),
-			"escalation_id":     trimmedID,
-			"choice":            trimmedChoice,
-			"route_from":        "local",
-			"route_to":          parked.targetRuntime,
-			"target_model":      parked.targetModel,
-			"engine_used":       string(parked.engineUsed),
-			"vault_session_id":  parked.sessionID,
-			"scrubbed_brief":    parked.brief,
-			"scrubbed_snippets": parked.contextSnippets,
-			"total_masked":      0,
-			"entity_counts":     map[string]int{},
-		}, nil
-
-	default: // EscalationChoiceMaskAndEscalate
-		scrubbedBrief, scrubbedSnippets, counts, totalMasked := privacy.FinalizeEscalationBrief(
-			c.vault,
-			parked.sessionID,
-			parked.segments,
-			unmaskedIndices,
-		)
-		c.mu.Lock()
-		auditAction := string(privacy.ActionAllow)
-		if totalMasked > 0 {
-			auditAction = string(privacy.ActionPseudonymize)
-		}
-		c.recordEscalationAuditEventLocked(
-			auditAction,
-			parked.targetRuntime,
-			string(parked.engineUsed),
-			totalMasked,
-			0,
-			counts,
-			"",
-			trimmedChoice,
-		)
-		c.mu.Unlock()
-		return map[string]any{
-			"status":            string(privacy.EscalationStatusReady),
-			"escalation_id":     trimmedID,
-			"choice":            trimmedChoice,
-			"route_from":        "local",
-			"route_to":          parked.targetRuntime,
-			"target_model":      parked.targetModel,
-			"engine_used":       string(parked.engineUsed),
-			"vault_session_id":  parked.sessionID,
-			"scrubbed_brief":    scrubbedBrief,
-			"scrubbed_snippets": scrubbedSnippets,
-			"total_masked":      totalMasked,
-			"entity_counts":     counts,
-		}, nil
-	}
-}
-
-func (c *LocalAiController) escalationRehydrate(sessionID, text string) (map[string]any, error) {
-	if len(text) > maxEscalationBriefBytes*2 {
-		return nil, errors.New("rehydration text exceeds maximum size limit")
-	}
-	c.mu.RLock()
-	if strings.TrimSpace(sessionID) == "" {
-		sessionID = c.sessionID
-	}
-	engineUsed := string(privacy.NormalizeClassifierEngine(c.policy.ClassifierEngine, c.policy.LocalClassifierEnabled))
-	c.mu.RUnlock()
-
-	restored, count := c.vault.RehydrateText(sessionID, text)
-	if count > 0 {
-		c.mu.Lock()
-		c.recordEscalationAuditEventLocked(
-			string(privacy.ActionPseudonymize),
-			"local",
-			engineUsed,
-			0,
-			count,
-			nil,
-			"",
-			"",
-		)
-		c.mu.Unlock()
-	}
-	return map[string]any{
-		"vault_session_id": sessionID,
-		"rehydrated_text":  restored,
-		"rehydrated_count": count,
-	}, nil
 }
 
 func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transport.Stream, command protocol.Command) error {

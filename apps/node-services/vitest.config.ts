@@ -24,7 +24,6 @@ export default defineConfig({
             "tests/**/*.test.ts",
             "src/hybrid-router/**/*.test.ts",
             "src/local-arena/**/*.test.ts",
-            "src/lora-forge/**/*.test.ts",
           ],
           exclude: [
             ...configDefaults.exclude,

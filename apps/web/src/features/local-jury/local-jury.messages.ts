@@ -52,7 +52,7 @@ export const localJuryMessages = defineMessages("localJury", {
   shieldViewOriginal: "My view",
   shieldHoverHint: "Hover or click to switch between your view and cloud view",
   shieldRecentSentTitle: "Protected in this tab (memory only)",
-  shieldOpenFullSettings: "Routing & savings settings",
+  shieldOpenFullSettings: "Privacy Airlock & savings",
   shieldSavingsBadge: "Saved {amount} this month",
   shieldBubbleToggleAria: "Toggle original and cloud-masked message view",
   shieldBubbleBadge: {
@@ -154,23 +154,19 @@ export const localJuryMessages = defineMessages("localJury", {
   juryModeLabel: "Jury mode",
   juryModeSingleLocal: "Single local · multi-persona",
   juryModeMultiLocal: "Multi-local",
-  juryModeHybrid: "Hybrid · 1 local + Airlock cloud",
-  juryModeHybridAirlockOffWarn:
-    "Privacy protection is currently off. Switch to Standard or Strict before sending sensitive context to a cloud juror.",
+  juryModeHybrid: "Hybrid · local + direct cloud",
+  juryModeHybridDirectWarn:
+    "Direct cloud runtime — cloud juror prompts use your configured Agent Runtime insight model and are NOT Airlock-redacted. Do not include secrets.",
   juryModelLabel: "Local model ID",
   juryModelPlaceholder: "Leave empty to use the active local model",
-  juryCloudModelLabel: "Cloud juror model ID",
-  juryCloudModelPlaceholder: "e.g. claude-sonnet-4-6",
+  juryCloudModelAutoNote:
+    "Cloud juror runs on your configured Agent Runtime insight model.",
   juryPersonasLabel: "Jurors ({count} selected)",
   juryPackLabel: "Preset pack",
   juryPackStandard: "Standard jury",
   juryPackMagi: "Nightly MAGI Reading",
-  juryMagiGroundingLabel: "Personal Wiki & Obsidian grounding scope",
-  juryMagiGroundingPlaceholder:
-    "e.g. Personal Wiki, Obsidian architecture and benchmark notes…",
-  juryMagiGroundingDefault: "Personal Wiki & Obsidian notes",
   juryMagiIsolationHint:
-    "Read-only isolation · local 24 GB prefix cache · no automatic Wiki writes",
+    "Read-only local deliberation · 24 GB prefix cache · no automatic Wiki writes",
   juryRoundsLabel: "Rounds",
   juryRoundOption: {
     one: "{count} round",
@@ -178,6 +174,12 @@ export const localJuryMessages = defineMessages("localJury", {
   },
   juryRunAction: "Run jury",
   juryRunningAction: "Deliberating…",
+  juryProgressStarting: "Starting deliberation…",
+  juryProgressRound: "Round {round} of {total}",
+  juryProgressTurnDone: "{name} · {ms} ms",
+  juryProgressSynthesizing: "Moderator synthesizing verdict…",
+  engineL1OnlyLabel: "L1 Rules",
+  engineHotLlmLabel: "L1 + Hot LLM",
   juryCancelRunAction: "Cancel run",
   juryRerunAction: "Run again",
   juryFormatLabel: "Room card format",
@@ -255,12 +257,6 @@ export const localJuryMessages = defineMessages("localJury", {
   verdictMetaSummary: "{rounds}r · {tokens} tok",
   verdictBudgetTruncated: "budget capped",
 
-  // Mode A Smart Hybrid Escalation & Level 2 Privacy Check Card
-  slashCloudCommand: "/cloud",
-  slashCloudTitle: "Escalate to cloud partner",
-  slashCloudDescription:
-    "Run privacy check locally, auto-mask sensitive info, and delegate a complex task to your cloud partner",
-  slashCloudHint: "Tip: type /cloud followed by your task",
   shieldReplyReceiptEscalatedAndRestored: {
     one: "Protected {count} item via {target} · restored",
     other: "Protected {count} items via {target} · restored",
@@ -270,50 +266,4 @@ export const localJuryMessages = defineMessages("localJury", {
     other: "Protected {count} items via {target}",
   },
   shieldReplyReceiptRouteBadge: "Local → {target}",
-  shieldSilentEscalationToast: {
-    one: "Protected {count} item silently → {target}",
-    other: "Protected {count} items silently → {target}",
-  },
-  smartHybridSectionTitle: "Smart Hybrid (Local-First)",
-  smartHybridSectionDesc:
-    "Routine chats stay 100% local; complex tasks or /cloud auto-mask PII and escalate to your cloud partner.",
-  smartHybridToggleOn: "On",
-  smartHybridToggleOff: "Off",
-  smartHybridPartnerLabel: "Cloud partner",
-  smartHybridPartnerAria:
-    "Select cloud partner runtime for Smart Hybrid escalation",
-  smartHybridAutoComplexLabel: "Auto-escalate complex tasks",
-  smartHybridSilentLevel1Label: "Silent auto-mask for standard PII",
-  smartHybridSilentLevel1Hint:
-    "Mask phones, emails, and names silently; pause only for critical secrets or strict mode.",
-  smartHybridTriggerBadge: "Hybrid",
-  escalationCardTitle: "Privacy check before escalating to {target}",
-  escalationCardSubtitle:
-    "Detected {count} sensitive items before routing from your local model. Review what will be masked.",
-  escalationChannelProtected: "Airlock dual-protected",
-  escalationChannelDirect: "Brief-only direct channel",
-  escalationWorkspaceWarning:
-    "This direct runtime cannot be proxied if granted workspace access. Only the scrubbed brief is protected.",
-  escalationReasonUserRequested: "Requested via /cloud",
-  escalationReasonDeepCoding: "Complex multi-block code task",
-  escalationReasonLongContext: "Long-context analysis",
-  escalationReasonMultiDoc: "Multi-document synthesis",
-  escalationReasonDefault: "Complex task escalation",
-  escalationChecklistHeading: "Matched items ({masked}/{total} will be masked)",
-  escalationChecklistHint:
-    "Uncheck false positives if you want them sent as-is.",
-  escalationPreviewHeading: "Cloud inbox preview (what {target} receives)",
-  escalationUnmaskedTag: "unmasked",
-  escalationActionMaskAndEscalate: {
-    one: "Mask {count} item & escalate",
-    other: "Mask {count} items & escalate",
-  },
-  escalationActionEscalateClean: "Escalate to {target}",
-  escalationActionStayLocal: "Stay local",
-  escalationActionSendOriginalOnce: "Send original once",
-  escalationDoneMasked: "Approved · masked and escalated to {target}",
-  escalationDoneOriginal: "Approved · sent original once to {target}",
-  escalationDoneStayLocal: "Declined · kept on local model",
-  escalationDoneExpired: "Expired · kept on local model",
-  escalationPreparingLabel: "Checking privacy before escalating to {target}…",
 });

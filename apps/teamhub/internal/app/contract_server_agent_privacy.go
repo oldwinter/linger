@@ -24,10 +24,9 @@ import (
 )
 
 const (
-	cliActionCodePrivacyPolicyDowngrade  = "privacy.policy.downgrade"
-	cliActionCodePrivacyRoutingDowngrade = "privacy.routing.downgrade"
-	cliActionCodePrivacyGlossaryMutate   = "privacy.glossary.remove_or_clear"
-	cliActionCodePrivacyVaultClear       = "privacy.vault.clear"
+	cliActionCodePrivacyPolicyDowngrade = "privacy.policy.downgrade"
+	cliActionCodePrivacyGlossaryMutate  = "privacy.glossary.remove_or_clear"
+	cliActionCodePrivacyVaultClear      = "privacy.vault.clear"
 )
 
 var privacyPolicyModeRank = map[string]int{
@@ -35,13 +34,6 @@ var privacyPolicyModeRank = map[string]int{
 	"permissive": 1,
 	"standard":   2,
 	"strict":     3,
-}
-
-var privacyRoutingTierRank = map[string]int{
-	"cloud_direct":         0,
-	"cloud_with_airlock":   1,
-	"local_first_escalate": 2,
-	"local_only":           3,
 }
 
 func (a *App) writeCliComputerResolveError(c *gin.Context, err error) {
@@ -311,193 +303,6 @@ func (a *App) setAgentPrivacyPolicy(c *gin.Context) {
 		Applied:    true,
 		ComputerId: computer.ComputerID,
 		Policy:     toAgentPrivacyPolicyState(saved),
-	})
-}
-
-func (a *App) listAgentPrivacyRouting(c *gin.Context) {
-	auth, ok := a.authorizeCliFacadeAction(c, "privacy_routing_list")
-	if !ok {
-		return
-	}
-	computer, err := a.resolveAgentOwnedComputer(c.Request.Context(), auth, false)
-	if err != nil {
-		a.writeCliComputerResolveError(c, err)
-		return
-	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), computer.Owner.TenantID, computer.ComputerID)
-	if err != nil {
-		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Privacy router config is unavailable")
-		return
-	}
-	keys := make([]string, 0, len(cfg.RoutingPolicies))
-	for k := range cfg.RoutingPolicies {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	routes := make([]teamhubagentapi.AgentPrivacyRoutingEntry, 0, len(keys))
-	for _, k := range keys {
-		routes = append(routes, toAgentPrivacyRoutingEntry(cfg.RoutingPolicies[k]))
-	}
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, teamhubagentapi.AgentPrivacyRoutingListResponse{
-		ComputerId: computer.ComputerID,
-		Routes:     routes,
-	})
-}
-
-func (a *App) setAgentPrivacyRouting(c *gin.Context) {
-	auth, ok := a.authorizeCliFacadeAction(c, "privacy_routing_set")
-	if !ok {
-		return
-	}
-	var req teamhubagentapi.AgentPrivacyRoutingSetRequest
-	if !a.decodeAgentFacadeJSON(c, &req, false) {
-		return
-	}
-	taskKind := strings.TrimSpace(string(req.TaskKind))
-	if !isSafeLocalAiPathSegment(taskKind) {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "task_kind is invalid")
-		return
-	}
-	if req.Tier == nil && req.LatencyBudgetMs == nil && req.MinConfidence == nil &&
-		req.MaxConsecutiveToolErrors == nil && req.MaxSchemaRetries == nil && req.RequirePrivacyAirlockOnCloud == nil {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "At least one routing policy field must be specified")
-		return
-	}
-	computer, err := a.resolveAgentOwnedComputer(c.Request.Context(), auth, true)
-	if err != nil {
-		a.writeCliComputerResolveError(c, err)
-		return
-	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), computer.Owner.TenantID, computer.ComputerID)
-	if err != nil {
-		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Privacy router config is unavailable")
-		return
-	}
-	before, exists := cfg.RoutingPolicies[taskKind]
-	if !exists {
-		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Unsupported task_kind")
-		return
-	}
-
-	next := before
-	next.TaskKind = taskKind
-	if req.Tier != nil {
-		tier := strings.TrimSpace(string(*req.Tier))
-		if _, valid := privacyRoutingTierRank[tier]; !valid {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Unsupported routing tier")
-			return
-		}
-		next.Tier = tier
-	}
-	if req.LatencyBudgetMs != nil {
-		if *req.LatencyBudgetMs <= 0 || *req.LatencyBudgetMs > 3_600_000 {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "latency_budget_ms out of range")
-			return
-		}
-		next.LatencyBudgetMs = *req.LatencyBudgetMs
-	}
-	if req.MinConfidence != nil {
-		conf := float64(*req.MinConfidence)
-		if conf < 0 || conf > 1 {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "min_confidence must be in [0, 1]")
-			return
-		}
-		next.MinConfidence = conf
-	}
-	if req.MaxConsecutiveToolErrors != nil {
-		if *req.MaxConsecutiveToolErrors < 0 || *req.MaxConsecutiveToolErrors > 100 {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "max_consecutive_tool_errors out of range")
-			return
-		}
-		next.MaxConsecutiveToolErrors = *req.MaxConsecutiveToolErrors
-	}
-	if req.MaxSchemaRetries != nil {
-		if *req.MaxSchemaRetries < 0 || *req.MaxSchemaRetries > 100 {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "max_schema_retries out of range")
-			return
-		}
-		next.MaxSchemaRetries = *req.MaxSchemaRetries
-	}
-	if req.RequirePrivacyAirlockOnCloud != nil {
-		next.RequirePrivacyAirlockOnCloud = *req.RequirePrivacyAirlockOnCloud
-	}
-	// Fail-closed invariant matching localailab: cloud_with_airlock keeps airlock on,
-	// whereas cloud_direct implies cloud without airlock.
-	if next.Tier == "cloud_with_airlock" {
-		next.RequirePrivacyAirlockOnCloud = true
-	}
-
-	if isPrivacyRoutingDowngrade(before, next, req.RequirePrivacyAirlockOnCloud) {
-		params, err := json.Marshal(privacyRoutingDowngradeParams{
-			TaskKind:                     next.TaskKind,
-			Tier:                         next.Tier,
-			LatencyBudgetMs:              next.LatencyBudgetMs,
-			MinConfidence:                next.MinConfidence,
-			MaxConsecutiveToolErrors:     next.MaxConsecutiveToolErrors,
-			MaxSchemaRetries:             next.MaxSchemaRetries,
-			RequirePrivacyAirlockOnCloud: next.RequirePrivacyAirlockOnCloud,
-		})
-		if err != nil {
-			a.writeAgentAPIError(c, http.StatusInternalServerError, teamhubagentapi.AgentApiErrorCodeInternalError, "Failed to encode routing confirmation payload")
-			return
-		}
-		riskLevel := "high"
-		if next.Tier == "cloud_direct" || !next.RequirePrivacyAirlockOnCloud {
-			riskLevel = "critical"
-		}
-		diff := []typedcard.CliActionDiffItem{
-			{Field: "task_kind", Before: before.TaskKind, After: next.TaskKind},
-			{Field: "routing_tier", Before: before.Tier, After: next.Tier},
-			{
-				Field:  "require_airlock",
-				Before: strconv.FormatBool(before.RequirePrivacyAirlockOnCloud),
-				After:  strconv.FormatBool(next.RequirePrivacyAirlockOnCloud),
-			},
-		}
-		cmdParts := []string{fmt.Sprintf("teamhub privacy routing set %s --tier %s", taskKind, next.Tier)}
-		if req.RequirePrivacyAirlockOnCloud != nil {
-			cmdParts = append(cmdParts, fmt.Sprintf("--require-airlock=%t", *req.RequirePrivacyAirlockOnCloud))
-		}
-		if req.MinConfidence != nil {
-			cmdParts = append(cmdParts, fmt.Sprintf("--min-confidence %.2f", float64(*req.MinConfidence)))
-		}
-		if req.LatencyBudgetMs != nil {
-			cmdParts = append(cmdParts, fmt.Sprintf("--latency-budget-ms %d", *req.LatencyBudgetMs))
-		}
-		a.createAndWriteCliConfirmation(c, auth, CliConfirmationSpec{
-			ActionCode:           cliActionCodePrivacyRoutingDowngrade,
-			Domain:               "privacy",
-			RiskLevel:            riskLevel,
-			ComputerID:           computer.ComputerID,
-			HostOwnerRequired:    true,
-			ExpectedStateVersion: privacyRoutingFingerprint(before),
-			Params:               params,
-			FrozenDiff:           diff,
-			AgentRationale:       derefString(req.Reason),
-			TargetSummary:        fmt.Sprintf("Downgrade privacy routing for %s (%s -> %s)", taskKind, before.Tier, next.Tier),
-			ActionSummary:        fmt.Sprintf("Downgrade routing for %s (%s -> %s)", taskKind, before.Tier, next.Tier),
-			CommandPreview:       strings.Join(cmdParts, " "),
-			RiskFlags:            []string{typedcard.CliActionRiskFlagSecurityDowngrade},
-			OperationID:          derefString(req.OperationId),
-		})
-		return
-	}
-
-	saved, err := a.applyPrivacyRoutingUpdate(c.Request.Context(), computer, next)
-	if err != nil {
-		if errors.Is(err, localailab.ErrInvalidInput) {
-			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routing policy values are invalid")
-			return
-		}
-		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubagentapi.AgentApiErrorCodeDependencyUnavailable, "Could not update routing policy")
-		return
-	}
-	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, teamhubagentapi.AgentPrivacyRoutingAppliedResponse{
-		Applied:    true,
-		ComputerId: computer.ComputerID,
-		Route:      toAgentPrivacyRoutingEntry(saved),
 	})
 }
 
@@ -819,38 +624,9 @@ func (a *App) applyPrivacyPolicyUpdate(ctx context.Context, computer agentruntim
 			"max_high_risk_before_block": saved.Policy.MaxHighRiskBeforeBlock,
 			"local_classifier_enabled":   saved.Policy.LocalClassifierEnabled,
 			"classifier_engine":          saved.Policy.ClassifierEngine,
-			"ner_endpoint":               saved.Policy.NEREndpoint,
 		})
 	}
 	return saved.Policy, nil
-}
-
-func (a *App) applyPrivacyRoutingUpdate(ctx context.Context, computer agentruntimestate.LocalComputer, next localailab.TaskRoutingPolicy) (localailab.TaskRoutingPolicy, error) {
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(ctx, computer.Owner.TenantID, computer.ComputerID)
-	if err != nil {
-		return localailab.TaskRoutingPolicy{}, err
-	}
-	cfg.RoutingPolicies[next.TaskKind] = next
-	saved, err := a.localAiLabService().SavePrivacyRouterConfig(ctx, cfg)
-	if err != nil {
-		return localailab.TaskRoutingPolicy{}, err
-	}
-	savedPolicy := saved.RoutingPolicies[next.TaskKind]
-	_, _ = a.fetchNodeServicesJSON(
-		ctx,
-		http.MethodPatch,
-		"/internal/v1/hybrid-router/routing/"+url.PathEscape(next.TaskKind),
-		map[string]any{
-			"tier":                         savedPolicy.Tier,
-			"latencyBudgetMs":              savedPolicy.LatencyBudgetMs,
-			"minConfidence":                savedPolicy.MinConfidence,
-			"maxConsecutiveToolErrors":     savedPolicy.MaxConsecutiveToolErrors,
-			"maxSchemaRetries":             savedPolicy.MaxSchemaRetries,
-			"requirePrivacyAirlockOnCloud": savedPolicy.RequirePrivacyAirlockOnCloud,
-		},
-		localAiControlTimeout,
-	)
-	return savedPolicy, nil
 }
 
 // isPrivacyPolicyDowngrade returns true whenever the proposed Privacy Airlock
@@ -880,34 +656,6 @@ func isPrivacyPolicyDowngrade(before, after localailab.PrivacyPolicyState) bool 
 		return true
 	}
 	if after.MaxHighRiskBeforeBlock > before.MaxHighRiskBeforeBlock {
-		return true
-	}
-	return false
-}
-
-// isPrivacyRoutingDowngrade returns true whenever the proposed routing policy
-// moves a task kind toward less local/airlocked execution or turns off cloud
-// airlock protection.
-func isPrivacyRoutingDowngrade(before, after localailab.TaskRoutingPolicy, requestedAirlock *bool) bool {
-	if after.Tier == "cloud_direct" {
-		return true
-	}
-	if privacyRoutingTierRank[after.Tier] < privacyRoutingTierRank[before.Tier] {
-		return true
-	}
-	if !after.RequirePrivacyAirlockOnCloud && after.Tier != "local_only" {
-		return true
-	}
-	if before.RequirePrivacyAirlockOnCloud && !after.RequirePrivacyAirlockOnCloud {
-		return true
-	}
-	if requestedAirlock != nil && !*requestedAirlock && after.Tier != "local_only" {
-		return true
-	}
-	if after.Tier == "local_first_escalate" && (after.MinConfidence > before.MinConfidence ||
-		(before.LatencyBudgetMs > 0 && after.LatencyBudgetMs > 0 && after.LatencyBudgetMs < before.LatencyBudgetMs) ||
-		after.MaxConsecutiveToolErrors < before.MaxConsecutiveToolErrors ||
-		after.MaxSchemaRetries < before.MaxSchemaRetries) {
 		return true
 	}
 	return false
@@ -985,12 +733,6 @@ func privacyPolicyFingerprint(p localailab.PrivacyPolicyState) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func privacyRoutingFingerprint(r localailab.TaskRoutingPolicy) string {
-	raw, _ := json.Marshal(r)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
 func privacyGlossaryFingerprint(entries []localailab.GlossaryEntry) string {
 	raw, _ := json.Marshal(entries)
 	sum := sha256.Sum256(raw)
@@ -1007,18 +749,6 @@ func toAgentPrivacyPolicyState(p localailab.PrivacyPolicyState) teamhubagentapi.
 		BlockCategories:        cats,
 		MaxHighRiskBeforeBlock: p.MaxHighRiskBeforeBlock,
 		LocalClassifierEnabled: p.LocalClassifierEnabled,
-	}
-}
-
-func toAgentPrivacyRoutingEntry(r localailab.TaskRoutingPolicy) teamhubagentapi.AgentPrivacyRoutingEntry {
-	return teamhubagentapi.AgentPrivacyRoutingEntry{
-		TaskKind:                     teamhubagentapi.AgentPrivacyTaskKind(r.TaskKind),
-		Tier:                         teamhubagentapi.AgentPrivacyRoutingTier(r.Tier),
-		LatencyBudgetMs:              r.LatencyBudgetMs,
-		MinConfidence:                float32(r.MinConfidence),
-		MaxConsecutiveToolErrors:     r.MaxConsecutiveToolErrors,
-		MaxSchemaRetries:             r.MaxSchemaRetries,
-		RequirePrivacyAirlockOnCloud: r.RequirePrivacyAirlockOnCloud,
 	}
 }
 

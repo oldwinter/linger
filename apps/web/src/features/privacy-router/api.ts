@@ -48,15 +48,6 @@ export const HYBRID_TASK_KINDS = [
 
 export type HybridTaskKind = (typeof HYBRID_TASK_KINDS)[number];
 
-export const ROUTING_TIERS = [
-  "local_only",
-  "local_first_escalate",
-  "cloud_with_airlock",
-  "cloud_direct",
-] as const;
-
-export type RoutingTier = (typeof ROUTING_TIERS)[number];
-
 export interface GlossaryEntry {
   readonly term: string;
   readonly category: EntityCategory;
@@ -64,105 +55,10 @@ export interface GlossaryEntry {
   readonly whole_word?: boolean;
 }
 
-export const PRIVACY_CLASSIFIER_ENGINES = [
-  "l1_only",
-  "dedicated_ner",
-  "hot_llm",
-  "cascade",
-] as const;
+export const PRIVACY_CLASSIFIER_ENGINES = ["l1_only", "hot_llm"] as const;
 
 export type PrivacyClassifierEngine =
   (typeof PRIVACY_CLASSIFIER_ENGINES)[number];
-
-export interface PrivacyHybridEscalationPolicy {
-  readonly enabled: boolean;
-  readonly cloud_partner_runtime?: string;
-  readonly cloud_partner_model?: string;
-  readonly auto_escalate_complex: boolean;
-  readonly silent_level1: boolean;
-}
-
-export interface PrivacyEscalationFindingItem {
-  readonly index: number;
-  readonly category: string;
-  readonly label: string;
-  readonly placeholder: string;
-  readonly risk: string;
-  readonly source: string;
-  readonly confidence: number;
-  readonly redacted_preview: string;
-  readonly masked_by_default: boolean;
-  readonly snippet_index: number;
-}
-
-export type PrivacyEscalationChoice =
-  | "mask_and_escalate"
-  | "fallback_local"
-  | "send_original_once";
-
-export interface PrivacyEscalationPrepareRequest {
-  readonly session_id?: string;
-  readonly brief: string;
-  readonly context_snippets?: readonly string[];
-  readonly target_runtime?: string;
-  readonly target_model?: string;
-  readonly reason?: string;
-  readonly allow_workspace_access?: boolean;
-  readonly silent_level1?: boolean;
-}
-
-export interface PrivacyEscalationPrepareResponse {
-  readonly status: "ready" | "confirm_required" | "fallback_local";
-  readonly escalation_id?: string;
-  readonly expires_at?: string;
-  readonly risk_tier: number;
-  readonly route_from: string;
-  readonly route_to: string;
-  readonly target_model?: string;
-  readonly reason?: string;
-  readonly channel_kind: "protected" | "direct";
-  readonly workspace_risk_warning: boolean;
-  readonly engine_used: PrivacyClassifierEngine;
-  readonly classifier_degraded?: boolean;
-  readonly vault_session_id: string;
-  readonly scrubbed_brief: string;
-  readonly scrubbed_snippets?: readonly string[];
-  readonly total_masked: number;
-  readonly entity_counts: Readonly<Record<string, number>>;
-  readonly items: readonly PrivacyEscalationFindingItem[];
-  readonly block_reason?: string;
-}
-
-export interface PrivacyEscalationResolveRequest {
-  readonly choice: PrivacyEscalationChoice;
-  readonly unmasked_indices?: readonly number[];
-}
-
-export interface PrivacyEscalationResolveResponse {
-  readonly status: "ready" | "fallback_local";
-  readonly escalation_id: string;
-  readonly choice: PrivacyEscalationChoice;
-  readonly route_from: string;
-  readonly route_to: string;
-  readonly target_model?: string;
-  readonly engine_used?: PrivacyClassifierEngine;
-  readonly vault_session_id: string;
-  readonly scrubbed_brief?: string;
-  readonly scrubbed_snippets?: readonly string[];
-  readonly total_masked: number;
-  readonly entity_counts: Readonly<Record<string, number>>;
-}
-
-export interface PrivacyEscalationRehydrateRequest {
-  readonly session_id?: string;
-  readonly text: string;
-}
-
-export interface PrivacyEscalationRehydrateResponse {
-  readonly vault_session_id: string;
-  readonly rehydrated_text: string;
-  readonly rehydrated_count: number;
-}
 
 export interface PrivacyPolicyState {
   readonly mode: PrivacyPolicyMode;
@@ -170,20 +66,13 @@ export interface PrivacyPolicyState {
   readonly max_high_risk_before_block: number;
   readonly local_classifier_enabled: boolean;
   readonly classifier_engine?: PrivacyClassifierEngine;
-  readonly ner_endpoint?: string;
-  readonly hybrid_escalation?: PrivacyHybridEscalationPolicy;
 }
 
 export interface PrivacyClassifierStatus {
   readonly active_engine: PrivacyClassifierEngine;
   readonly hot_llm_available: boolean;
   readonly hot_llm_model?: string;
-  readonly ner_available: boolean;
-  readonly ner_model?: string;
-  readonly ner_backend?: string;
-  readonly ner_rss_mb?: number;
-  readonly ner_endpoint?: string;
-  readonly ner_detail?: string;
+  readonly hot_llm_endpoint?: string;
 }
 
 export interface PrivacyClassifierCompareSpan {
@@ -211,10 +100,9 @@ export interface PrivacyClassifierCompareTrack {
 }
 
 export interface PrivacyClassifierCompareDiff {
-  readonly agreed_count: number;
-  readonly only_hot_llm_count: number;
-  readonly only_dedicated_ner_count: number;
   readonly l1_baseline_count: number;
+  readonly hot_llm_count: number;
+  readonly only_hot_llm_count: number;
 }
 
 export interface PrivacyClassifierCompareResponse {
@@ -232,13 +120,10 @@ export function normalizeClassifierEngine(
     "classifier_engine" | "local_classifier_enabled"
   >,
 ): PrivacyClassifierEngine {
-  if (
-    policy.classifier_engine === "l1_only" ||
-    policy.classifier_engine === "hot_llm" ||
-    policy.classifier_engine === "dedicated_ner" ||
-    policy.classifier_engine === "cascade"
-  ) {
-    return policy.classifier_engine;
+  const raw = policy.classifier_engine as string | undefined;
+  if (raw === "l1_only") return "l1_only";
+  if (raw === "hot_llm" || raw === "dedicated_ner" || raw === "cascade") {
+    return "hot_llm";
   }
   return policy.local_classifier_enabled ? "hot_llm" : "l1_only";
 }
@@ -279,25 +164,6 @@ export interface AirlockAuditEvent {
   readonly route_from?: string;
   readonly route_to?: string;
   readonly engine_used?: PrivacyClassifierEngine;
-}
-
-export interface TaskRoutingPolicy {
-  readonly taskKind: HybridTaskKind;
-  readonly tier: RoutingTier;
-  readonly latencyBudgetMs: number;
-  readonly minConfidence: number;
-  readonly maxConsecutiveToolErrors: number;
-  readonly maxSchemaRetries: number;
-  readonly requirePrivacyAirlockOnCloud: boolean;
-}
-
-export interface TaskRoutingPolicyPatch {
-  readonly tier?: RoutingTier;
-  readonly latencyBudgetMs?: number;
-  readonly minConfidence?: number;
-  readonly maxConsecutiveToolErrors?: number;
-  readonly maxSchemaRetries?: number;
-  readonly requirePrivacyAirlockOnCloud?: boolean;
 }
 
 export interface ModelPricingRate {
@@ -351,9 +217,6 @@ export interface PrivacyRouterOverview {
   readonly session_audit: SessionAuditSummary;
   readonly pending_decisions: readonly PendingAirlockDecision[];
   readonly recent_events?: readonly AirlockAuditEvent[];
-  readonly routing_policies: Readonly<
-    Record<HybridTaskKind, TaskRoutingPolicy>
-  >;
   readonly savings: SavingsCockpitSnapshot;
   readonly pricing_models: readonly ModelPricingRate[];
   readonly runtime_availability?: HybridRuntimeAvailability;
@@ -386,22 +249,8 @@ export interface PrivacyRouterClient {
   ): Promise<readonly GlossaryEntry[]>;
   purgeSessionVault(sessionId: string): Promise<void>;
   submitDecision(decisionId: string, choice: DecisionChoice): Promise<void>;
-  updateRoutingPolicy(
-    taskKind: HybridTaskKind,
-    patch: TaskRoutingPolicyPatch,
-  ): Promise<TaskRoutingPolicy>;
   setReferenceModel(modelId: string): Promise<SavingsCockpitSnapshot>;
   compareClassifiers?(text: string): Promise<PrivacyClassifierCompareResponse>;
-  prepareEscalation?(
-    request: PrivacyEscalationPrepareRequest,
-  ): Promise<PrivacyEscalationPrepareResponse>;
-  resolveEscalation?(
-    escalationId: string,
-    request: PrivacyEscalationResolveRequest,
-  ): Promise<PrivacyEscalationResolveResponse>;
-  rehydrateEscalation?(
-    request: PrivacyEscalationRehydrateRequest,
-  ): Promise<PrivacyEscalationRehydrateResponse>;
 }
 
 export interface PrivacyRouterClientOptions {
@@ -508,18 +357,6 @@ export function createPrivacyRouterClient(
         body: JSON.stringify({ choice }),
       });
     },
-    updateRoutingPolicy(
-      taskKind: HybridTaskKind,
-      patch: TaskRoutingPolicyPatch,
-    ) {
-      return requestJson<TaskRoutingPolicy>(
-        `/routing/${encodeURIComponent(taskKind)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(patch),
-        },
-      );
-    },
     setReferenceModel(modelId: string) {
       return requestJson<SavingsCockpitSnapshot>("/savings/reference-model", {
         method: "PUT",
@@ -531,36 +368,6 @@ export function createPrivacyRouterClient(
         method: "POST",
         body: JSON.stringify({ text }),
       });
-    },
-    prepareEscalation(request: PrivacyEscalationPrepareRequest) {
-      return requestJson<PrivacyEscalationPrepareResponse>(
-        "/escalations/prepare",
-        {
-          method: "POST",
-          body: JSON.stringify(request),
-        },
-      );
-    },
-    resolveEscalation(
-      escalationId: string,
-      request: PrivacyEscalationResolveRequest,
-    ) {
-      return requestJson<PrivacyEscalationResolveResponse>(
-        `/escalations/${encodeURIComponent(escalationId)}/resolve`,
-        {
-          method: "POST",
-          body: JSON.stringify(request),
-        },
-      );
-    },
-    rehydrateEscalation(request: PrivacyEscalationRehydrateRequest) {
-      return requestJson<PrivacyEscalationRehydrateResponse>(
-        "/escalations/rehydrate",
-        {
-          method: "POST",
-          body: JSON.stringify(request),
-        },
-      );
     },
   };
 }

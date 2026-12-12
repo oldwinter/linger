@@ -118,66 +118,6 @@ policy:
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
 
-routingList:
-  get:
-    tags: [Agent Business API]
-    operationId: listAgentPrivacyRouting
-    summary: List per-task hybrid local/cloud routing policies.
-    security:
-      - agentBearer: []
-    x-deadline-ms: 15000
-    responses:
-      "200":
-        description: Per-task hybrid routing policy list.
-        content:
-          application/json:
-            schema:
-              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingListResponse"
-      "401":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
-      "403":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
-      "404":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
-      "503":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
-      default:
-        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
-
-routingSet:
-  post:
-    tags: [Agent Business API]
-    operationId: setAgentPrivacyRouting
-    summary: Update one task kind's hybrid routing tier; downgrades or disabling airlock require Sponsor confirmation.
-    security:
-      - agentBearer: []
-    x-deadline-ms: 15000
-    requestBody:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingSetRequest"
-    responses:
-      "200":
-        description: Applied routing update or pending Sponsor confirmation receipt.
-        content:
-          application/json:
-            schema:
-              $ref: "../components/agent-privacy.yaml#/components/schemas/AgentPrivacyRoutingSetResponse"
-      "400":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
-      "401":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
-      "403":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
-      "404":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
-      "503":
-        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
-      default:
-        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
-
 glossaryAdd:
   post:
     tags: [Agent Business API]

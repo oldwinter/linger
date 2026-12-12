@@ -24,16 +24,6 @@ type privacyPolicyDowngradeParams struct {
 	LocalClassifierEnabled bool     `json:"local_classifier_enabled"`
 }
 
-type privacyRoutingDowngradeParams struct {
-	TaskKind                     string  `json:"task_kind"`
-	Tier                         string  `json:"tier"`
-	LatencyBudgetMs              int     `json:"latency_budget_ms"`
-	MinConfidence                float64 `json:"min_confidence"`
-	MaxConsecutiveToolErrors     int     `json:"max_consecutive_tool_errors"`
-	MaxSchemaRetries             int     `json:"max_schema_retries"`
-	RequirePrivacyAirlockOnCloud bool    `json:"require_privacy_airlock_on_cloud"`
-}
-
 type privacyGlossaryMutateParams struct {
 	Mode string `json:"mode"` // "remove" or "clear"
 	Term string `json:"term,omitempty"`
@@ -98,24 +88,23 @@ func cliActionFailed(outcome string) (typedcard.DecisionResult, error) {
 	return typedcard.DecisionResult{Status: "failed", Outcome: outcome}, nil
 }
 
-// registerW1ACliActionHandlers binds all 11 Wave 1A Tier C confirmation
+// registerW1ACliActionHandlers binds all 10 Wave 1A Tier C confirmation
 // executors on the App's CliActionRegistry so approved cards execute cleanly.
 func (a *App) registerW1ACliActionHandlers() {
 	if a == nil || a.cliActions == nil {
 		return
 	}
 	registrations := map[string]CliActionHandler{
-		cliActionCodePrivacyPolicyDowngrade:  a.privacyPolicyDowngradeExecutor(),
-		cliActionCodePrivacyRoutingDowngrade: a.privacyRoutingDowngradeExecutor(),
-		cliActionCodePrivacyGlossaryMutate:   a.privacyGlossaryMutateExecutor(),
-		cliActionCodePrivacyVaultClear:       a.privacyVaultClearExecutor(),
-		cliActionCodeModelsDownload:          a.modelsConfirmActionExecutor("download"),
-		cliActionCodeModelsRemove:            a.modelsConfirmActionExecutor("remove"),
-		cliActionCodeModelsLoadForce:         a.modelsConfirmActionExecutor("load"),
-		cliActionCodeModelsKitApply:          a.modelsKitApplyExecutor(),
-		cliActionCodeModelsSourceSwitch:      a.modelsSourceSwitchExecutor(),
-		cliActionCodeModelsMagpieTakeover:    a.modelsMagpieTakeoverExecutor(),
-		cliActionCodeModelsMagpieRestore:     a.modelsMagpieRestoreExecutor(),
+		cliActionCodePrivacyPolicyDowngrade: a.privacyPolicyDowngradeExecutor(),
+		cliActionCodePrivacyGlossaryMutate:  a.privacyGlossaryMutateExecutor(),
+		cliActionCodePrivacyVaultClear:      a.privacyVaultClearExecutor(),
+		cliActionCodeModelsDownload:         a.modelsConfirmActionExecutor("download"),
+		cliActionCodeModelsRemove:           a.modelsConfirmActionExecutor("remove"),
+		cliActionCodeModelsLoadForce:        a.modelsConfirmActionExecutor("load"),
+		cliActionCodeModelsKitApply:         a.modelsKitApplyExecutor(),
+		cliActionCodeModelsSourceSwitch:     a.modelsSourceSwitchExecutor(),
+		cliActionCodeModelsMagpieTakeover:   a.modelsMagpieTakeoverExecutor(),
+		cliActionCodeModelsMagpieRestore:    a.modelsMagpieRestoreExecutor(),
 	}
 	for code, handler := range registrations {
 		if _, exists := a.cliActions.Lookup(code); exists {
@@ -165,59 +154,6 @@ func (a *App) privacyPolicyDowngradeExecutor() CliActionHandler {
 			return typedcard.DecisionResult{
 				Status: "succeeded",
 				Data:   map[string]any{"computer_id": computer.ComputerID, "mode": saved.Mode},
-			}, nil
-		},
-	}
-}
-
-func (a *App) privacyRoutingDowngradeExecutor() CliActionHandler {
-	return cliActionHandlerFunc{
-		checkTOCTOU: func(ctx context.Context, req typedcard.CliActionConfirmationRequest) error {
-			if req.ExpectedStateVersion == "" {
-				return nil
-			}
-			var params privacyRoutingDowngradeParams
-			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return errors.New("invalid routing parameters")
-			}
-			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
-			if err != nil {
-				return err
-			}
-			cfg, err := a.localAiLabService().GetPrivacyRouterConfig(ctx, computer.Owner.TenantID, computer.ComputerID)
-			if err != nil {
-				return err
-			}
-			current, ok := cfg.RoutingPolicies[params.TaskKind]
-			if !ok || privacyRoutingFingerprint(current) != req.ExpectedStateVersion {
-				return errors.New("routing policy changed before approval")
-			}
-			return nil
-		},
-		execute: func(ctx context.Context, _ typedcard.ClaimedDecision, req typedcard.CliActionConfirmationRequest) (typedcard.DecisionResult, error) {
-			var params privacyRoutingDowngradeParams
-			if err := json.Unmarshal(req.Params, &params); err != nil {
-				return cliActionFailed("invalid routing parameters")
-			}
-			computer, err := a.lookupLocalComputer(ctx, req.ComputerID)
-			if err != nil {
-				return cliActionFailed("local computer unavailable")
-			}
-			saved, err := a.applyPrivacyRoutingUpdate(ctx, computer, localailab.TaskRoutingPolicy{
-				TaskKind:                     params.TaskKind,
-				Tier:                         params.Tier,
-				LatencyBudgetMs:              params.LatencyBudgetMs,
-				MinConfidence:                params.MinConfidence,
-				MaxConsecutiveToolErrors:     params.MaxConsecutiveToolErrors,
-				MaxSchemaRetries:             params.MaxSchemaRetries,
-				RequirePrivacyAirlockOnCloud: params.RequirePrivacyAirlockOnCloud,
-			})
-			if err != nil {
-				return cliActionFailed("could not apply routing policy")
-			}
-			return typedcard.DecisionResult{
-				Status: "succeeded",
-				Data:   map[string]any{"computer_id": computer.ComputerID, "task_kind": saved.TaskKind, "tier": saved.Tier},
 			}, nil
 		},
 	}

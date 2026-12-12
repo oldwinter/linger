@@ -495,8 +495,8 @@ class DecisionCardsTest {
         assertTrue(alias2.critical)
         assertTrue(alias2.irreversible)
 
-        // Catalog covers all 16 canonical Tier C action codes.
-        assertEquals(16, CliActionCatalog.entries.size)
+        // Catalog covers all 13 canonical Tier C action codes.
+        assertEquals(13, CliActionCatalog.entries.size)
     }
 
     @Test

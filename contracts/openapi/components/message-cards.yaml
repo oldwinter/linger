@@ -570,7 +570,6 @@ components:
           search_key,
           external_access_request,
           cli_action_confirmation,
-          cloud_escalation_privacy,
         ]
       x-enum-varnames:
         [
@@ -588,7 +587,6 @@ components:
           DecisionKindSearchKey,
           DecisionKindExternalAccessRequest,
           DecisionKindCliActionConfirmation,
-          DecisionKindCloudEscalationPrivacy,
         ]
       description: >-
         profile_setup_apps and profile_setup_sources are the AnotherMe setup
@@ -824,8 +822,6 @@ components:
           $ref: "#/components/schemas/ExternalAccessRequestDecisionView"
         cli_action_confirmation:
           $ref: "#/components/schemas/CliActionConfirmationDecisionView"
-        cloud_escalation_privacy:
-          $ref: "#/components/schemas/CloudEscalationPrivacyDecisionView"
     CliActionDiffItem:
       type: object
       additionalProperties: false
@@ -906,121 +902,6 @@ components:
           uniqueItems: true
           items:
             $ref: "#/components/schemas/CliActionRiskFlag"
-    CloudEscalationPrivacyFindingItem:
-      type: object
-      additionalProperties: false
-      required:
-        [
-          index,
-          category,
-          label,
-          placeholder,
-          risk,
-          source,
-          redacted_preview,
-          masked_by_default,
-        ]
-      properties:
-        index:
-          type: integer
-          minimum: 0
-        category:
-          type: string
-          minLength: 1
-          maxLength: 64
-        label:
-          type: string
-          minLength: 1
-          maxLength: 128
-        placeholder:
-          type: string
-          minLength: 1
-          maxLength: 64
-        risk:
-          type: string
-          enum: [low, medium, high, critical]
-        source:
-          type: string
-          maxLength: 32
-        confidence:
-          type: number
-        redacted_preview:
-          type: string
-          maxLength: 64
-        masked_by_default:
-          type: boolean
-        snippet_index:
-          type: integer
-    CloudEscalationPrivacyDecisionView:
-      type: object
-      additionalProperties: false
-      required:
-        [
-          escalation_id,
-          computer_id,
-          route_from,
-          route_to,
-          channel_kind,
-          workspace_risk_warning,
-          engine_used,
-          sanitized_brief_preview,
-          total_masked,
-          items,
-          can_remember,
-        ]
-      description: >-
-        Secret-free Level 2 cloud escalation privacy confirmation card shown
-        inline in a Room. Raw secrets remain strictly in volatile Local Computer
-        Daemon RAM and are never stored in TeamHub.
-      properties:
-        escalation_id:
-          type: string
-          minLength: 1
-          maxLength: 128
-        computer_id:
-          type: string
-          minLength: 1
-          maxLength: 128
-        route_from:
-          type: string
-          maxLength: 64
-        route_to:
-          type: string
-          maxLength: 64
-        target_model:
-          type: string
-          maxLength: 128
-        reason:
-          type: string
-          maxLength: 160
-        channel_kind:
-          type: string
-          enum: [protected, direct]
-        workspace_risk_warning:
-          type: boolean
-        engine_used:
-          type: string
-          enum: [l1_only, hot_llm, dedicated_ner, cascade]
-        block_reason:
-          type: string
-          maxLength: 160
-        sanitized_brief_preview:
-          type: string
-          maxLength: 4000
-        total_masked:
-          type: integer
-          minimum: 0
-        entity_counts:
-          type: object
-          additionalProperties:
-            type: integer
-        items:
-          type: array
-          maxItems: 64
-          items:
-            $ref: "#/components/schemas/CloudEscalationPrivacyFindingItem"
-        can_remember:
-          type: boolean
     ExternalAccessRequestDecisionView:
       type: object
       additionalProperties: false

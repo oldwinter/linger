@@ -149,7 +149,6 @@ function makeOverview(): PrivacyRouterOverview {
       last_activity: "2026-12-08T00:05:00Z",
     },
     pending_decisions: [],
-    routing_policies: {} as PrivacyRouterOverview["routing_policies"],
     savings: {
       monthKey: "2026-12",
       referenceModelId: "claude-sonnet-4-6",
@@ -198,7 +197,6 @@ function makePrivacyClient(
     updateGlossary: vi.fn().mockResolvedValue(overview.glossary),
     purgeSessionVault: vi.fn().mockResolvedValue(undefined),
     submitDecision: vi.fn().mockResolvedValue(undefined),
-    updateRoutingPolicy: vi.fn(),
     setReferenceModel: vi.fn(),
   };
 }
@@ -1100,7 +1098,7 @@ describe("MessageComposer layered slash menu", () => {
     expect(editor).toHaveValue("Secret draft body");
   });
 
-  it("supports 1-click Nightly MAGI Reading preset pack, IME-guarded Wiki grounding scope, and capped 3-proposition verdict card", async () => {
+  it("supports 1-click Nightly MAGI Reading preset pack, honest direct-cloud Hybrid warning, live SSE progress, and capped 3-proposition verdict card", async () => {
     const magiCard: JuryVerdictCard = {
       ...sampleCard,
       debate_id: "deb_magi_1",
@@ -1161,14 +1159,34 @@ describe("MessageComposer layered slash menu", () => {
       ],
     };
 
-    const runDebate = vi.fn().mockResolvedValue({
-      debateId: "deb_magi_1",
-      topic: magiCard.topic,
-      verdict_card: magiCard,
+    const streamDebate = vi.fn().mockImplementation(async (_input, opts) => {
+      opts?.onProgress?.({
+        kind: "round_started",
+        debateId: "deb_magi_1",
+        roundNumber: 1,
+        totalRounds: 1,
+      });
+      opts?.onProgress?.({
+        kind: "turn_completed",
+        debateId: "deb_magi_1",
+        turn: {
+          personaId: "magi_melchior",
+          personaName: "MELCHIOR",
+          modelId: "qwen3.5-9b",
+          latencyMs: 490,
+        },
+        totalTokensUsed: 180,
+      });
+      return {
+        debateId: "deb_magi_1",
+        topic: magiCard.topic,
+        verdict_card: magiCard,
+      };
     });
     const client: LocalJuryClient = {
       getGuardStatus: vi.fn().mockResolvedValue(sampleGuard),
-      runDebate,
+      runDebate: vi.fn(),
+      streamDebate,
       postRoomVerdict: vi.fn(),
     };
 
@@ -1186,64 +1204,46 @@ describe("MessageComposer layered slash menu", () => {
       expect(screen.getByText(/24 GB guard/)).toBeInTheDocument();
     });
 
-    // Switch to Hybrid in Standard first, then switch to Nightly MAGI Reading:
-    // MAGI must lock mode back to Single local and disable the Hybrid cloud button.
+    // Hybrid mode shows honest direct-cloud warning (no fake Airlock claim, no ignored cloud model ID input).
     const hybridBtn = screen.getByRole("button", {
-      name: "Hybrid · 1 local + Airlock cloud",
+      name: "Hybrid · local + direct cloud",
     });
     fireEvent.click(hybridBtn);
     expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(
+      baseElement.querySelector('[data-jury-hybrid-direct-warning="true"]'),
+    ).not.toBeNull();
+    expect(screen.queryByLabelText("Cloud juror model ID")).toBeNull();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Nightly MAGI Reading" }),
     );
     expect(hybridBtn).toBeDisabled();
     expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(hybridBtn);
-    expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
-    expect(screen.queryByLabelText("Cloud juror model ID")).toBeNull();
+    expect(
+      screen.queryByLabelText("Personal Wiki & Obsidian grounding scope"),
+    ).toBeNull();
 
     expect(screen.getByText("MELCHIOR")).toBeInTheDocument();
     expect(screen.getByText("BALTHASAR")).toBeInTheDocument();
     expect(screen.getByText("CASPER")).toBeInTheDocument();
-    const melchiorBtn = screen.getByRole("button", { name: /MELCHIOR/i });
-    expect(melchiorBtn).toHaveClass("min-h-11");
     expect(
       baseElement.querySelector('[data-jury-magi-isolation="true"]'),
     ).not.toBeNull();
 
-    const scopeInput = screen.getByLabelText(
-      "Personal Wiki & Obsidian grounding scope",
-    );
-    expect(scopeInput).toHaveValue("Personal Wiki & Obsidian notes");
-
-    // IME composition must not trigger deliberation.
-    fireEvent.keyDown(scopeInput, {
-      isComposing: true,
-      key: "Enter",
-      metaKey: true,
-    });
-    fireEvent.keyDown(scopeInput, {
-      ctrlKey: true,
-      key: "Enter",
-      keyCode: 229,
-    });
-    expect(runDebate).not.toHaveBeenCalled();
-
-    fireEvent.change(scopeInput, {
+    const contextInput = screen.getByLabelText("Optional context");
+    fireEvent.change(contextInput, {
       target: { value: "Obsidian oMLX benchmark notes" },
     });
-    fireEvent.keyDown(scopeInput, { ctrlKey: true, key: "Enter" });
+    fireEvent.keyDown(contextInput, { ctrlKey: true, key: "Enter" });
 
-    await waitFor(() => expect(runDebate).toHaveBeenCalledTimes(1));
-    const callArgs = runDebate.mock.calls[0]![0];
+    await waitFor(() => expect(streamDebate).toHaveBeenCalledTimes(1));
+    const callArgs = streamDebate.mock.calls[0]![0];
     expect(callArgs.presetPack).toBe("magi_reading_club");
     expect(callArgs.modelId).toBe("qwen3.5-9b");
     expect(callArgs.personas).toBeUndefined();
     expect(callArgs.moderatorProvider).toBe("local");
-    expect(callArgs.context).toContain(
-      "Personal Notes Context Scope: Obsidian oMLX benchmark notes",
-    );
+    expect(callArgs.context).toBe("Obsidian oMLX benchmark notes");
 
     // Compact MAGI verdict card renders sync badge + strictly <=3 propositions + collapsed details without duplicating propositions.
     await waitFor(() => {

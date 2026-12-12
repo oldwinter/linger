@@ -1972,42 +1972,12 @@ paths:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localAiControl"
   /internal/v1/hybrid-router/overview:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/hybridRouterOverview"
-  /internal/v1/hybrid-router/routing/{taskKind}:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/hybridRouterTaskPolicy"
   /internal/v1/hybrid-router/savings/reference-model:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/hybridRouterReferenceModel"
   /internal/v1/local-arena/debates:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaDebates"
-  /internal/v1/local-arena/battles:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaBattles"
-  /internal/v1/local-arena/battles/{battleId}/vote:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaBattleVote"
-  /internal/v1/local-arena/scoreboard:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaScoreboard"
-  /internal/v1/local-arena/self-refine/proposals:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaSelfRefineProposals"
-  /internal/v1/local-arena/self-refine/run:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaSelfRefineRun"
-  /internal/v1/local-arena/self-refine/proposals/{proposalId}/accept:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaSelfRefineAccept"
-  /internal/v1/local-arena/self-refine/proposals/{proposalId}/dismiss:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaSelfRefineDismiss"
-  /internal/v1/lora-forge/overview:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeOverview"
-  /internal/v1/lora-forge/datasets/build:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeDatasetsBuild"
-  /internal/v1/lora-forge/jobs:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeJobs"
-  /internal/v1/lora-forge/jobs/{jobId}/cancel:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeJobCancel"
-  /internal/v1/lora-forge/adapters/{adapterId}/activate:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeAdapterActivate"
-  /internal/v1/lora-forge/adapters/rollback:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeAdapterRollback"
-  /internal/v1/lora-forge/sandbox/run:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeSandboxRun"
-  /internal/v1/lora-forge/sandbox/{runId}/rate:
-    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/loraForgeSandboxRate"
+  /internal/v1/local-arena/debates/stream:
+    $ref: "../paths/node-services-internal-local-ai-lab.yaml#/localArenaDebatesStream"
   /v1/voice-companion/health:
     $ref: "../paths/node-services-internal-local-ai-lab.yaml#/voiceCompanionHealth"
   /internal/v1/local-mcp-relay/revoke:

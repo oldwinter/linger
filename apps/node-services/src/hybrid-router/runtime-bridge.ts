@@ -11,12 +11,13 @@ import {
   type UsageLocalRuntimeType,
   type UsageTotalsEntry,
 } from "../usage-totals.js";
-import { resolveHybridTaskKind, type HybridTaskRouter } from "./router.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
   hasAsciiControlChars,
   isDangerousKey,
+  resolveHybridTaskKind,
   sanitizeRouterErrorMessage,
+  type HybridReasoningEffort,
   type HybridTaskKind,
   type TokenUsageRecord,
 } from "./types.js";
@@ -53,13 +54,14 @@ export interface LocalRuntimeAvailabilityPatch {
 export interface RunOperationUsageInput {
   readonly runtimeType: UsageLocalRuntimeType;
   readonly runKind?: RunKind;
-  readonly effort?: "none" | "low" | "medium" | "high";
+  readonly effort?: HybridReasoningEffort;
   readonly usage?: readonly Record<string, unknown>[];
 }
 
 export interface HybridRouterRuntimeBridgeOptions {
-  readonly router: HybridTaskRouter;
   readonly ledger: SavingsLedger;
+  readonly localModelAvailable?: boolean;
+  readonly privacyAirlockEnabled?: boolean;
   readonly logger?: JsonLogger;
   readonly now?: () => number;
   /** Hard bound on queued fire-and-forget ledger writes under burst load (default 512). */
@@ -200,10 +202,9 @@ function sanitizeOptionalModelId(
 
 /**
  * Fail-safe runtime bridge connecting live Node Services model execution and
- * Daemon memory-arbiter availability signals to HybridTaskRouter and SavingsLedger.
+ * oMLX / MemoryArbiter availability signals to SavingsLedger and listeners.
  */
 export class HybridRouterRuntimeBridge {
-  readonly #router: HybridTaskRouter;
   readonly #ledger: SavingsLedger;
   readonly #logger: JsonLogger;
   readonly #now: () => number;
@@ -223,7 +224,6 @@ export class HybridRouterRuntimeBridge {
   #recordQueue: Promise<void> = Promise.resolve();
 
   constructor(options: HybridRouterRuntimeBridgeOptions) {
-    this.#router = options.router;
     this.#ledger = options.ledger;
     this.#logger =
       options.logger ??
@@ -239,9 +239,8 @@ export class HybridRouterRuntimeBridge {
         : DEFAULT_MAX_PENDING_RECORDS;
     this.#onAvailabilityChange = options.onAvailabilityChange;
 
-    const initialConfig = this.#router.getConfig();
-    this.#localModelAvailable = initialConfig.localModelAvailable;
-    this.#privacyAirlockEnabled = initialConfig.privacyAirlockEnabled;
+    this.#localModelAvailable = options.localModelAvailable ?? true;
+    this.#privacyAirlockEnabled = options.privacyAirlockEnabled ?? true;
     this.#updatedAt = new Date(this.#now()).toISOString();
   }
 
@@ -264,10 +263,8 @@ export class HybridRouterRuntimeBridge {
   }
 
   /**
-   * Synchronizes local engine / MemoryArbiter availability into HybridTaskRouter.
-   * When `memoryArbiterYielded` is true (e.g. mflux/Wan2.1 soft-yield or exclusive
-   * lease on 24 GB Mac), effective local availability immediately flips false so
-   * interactive tasks fail over to cloud with Airlock instead of stalling.
+   * Updates live local oMLX / MemoryArbiter availability and notifies listeners
+   * (such as the 24 GB Local Arena memory guard).
    */
   updateAvailability(
     patch: LocalRuntimeAvailabilityPatch,
@@ -303,12 +300,8 @@ export class HybridRouterRuntimeBridge {
     }
     if (patch.privacyAirlockEnabled !== undefined) {
       this.#privacyAirlockEnabled = Boolean(patch.privacyAirlockEnabled);
-      this.#router.setPrivacyAirlockEnabled(this.#privacyAirlockEnabled);
     }
 
-    const effectiveLocal =
-      this.#localModelAvailable && !this.#memoryArbiterYielded;
-    this.#router.setLocalModelAvailable(effectiveLocal);
     this.#updatedAt = new Date(this.#now()).toISOString();
 
     const snapshot = this.getAvailability();

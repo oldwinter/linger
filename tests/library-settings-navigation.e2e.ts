@@ -112,7 +112,7 @@ describe(
       await expect(screen.getByTestId("webhooks-create-btn")).toBeVisible();
     });
 
-    test("switches appearance via Account menu, honors Settings redirects, and toggles Local AI Lab", async ({
+    test("switches appearance via Account menu, honors Settings redirects, and opens Privacy Airlock", async ({
       app,
       browser,
       screen,
@@ -146,10 +146,7 @@ describe(
       );
 
       await app.open(`/t/${MOCK_TENANT_ID}/settings/models?tab=keys`);
-      await expect(browser).toHaveURL(
-        new RegExp(`/t/${MOCK_TENANT_ID}/settings/services$`),
-      );
-      await expect(screen.getByRole("region", "API keys")).toBeVisible();
+      await expect(browser).toHaveURL(new RegExp(`/t/${MOCK_TENANT_ID}/apps$`));
 
       await app.open(`/t/${MOCK_TENANT_ID}/computers`);
       await expect(browser).toHaveURL(
@@ -159,31 +156,25 @@ describe(
         browser.locator('[role="region"][aria-label="Verify Mac details"]'),
       ).toBeVisible();
 
-      // Expand Local AI Lab and verify experimental routes + legacy redirect.
-      const labToggle = browser.locator(
-        'button[data-local-ai-lab-toggle="true"]',
-      );
-      await labToggle.tap();
-      await expect(labToggle).toHaveAttribute("aria-expanded", "true");
-      await expect(screen.getByRole("link", "Privacy & Router")).toBeVisible();
-      await expect(screen.getByRole("link", "Ambient & Recall")).toBeVisible();
-      await expect(
-        screen.getByRole("link", "Arena & LoRA Forge"),
-      ).toBeVisible();
-
-      await screen.getByRole("link", "Ambient & Recall").tap();
+      // Privacy Airlock is promoted directly under AI & Voice; retired lab routes redirect cleanly.
+      await expect(screen.getByRole("link", "Privacy Airlock")).toBeVisible();
+      await screen.getByRole("link", "Privacy Airlock").tap();
       await expect(browser).toHaveURL(
-        new RegExp(`/t/${MOCK_TENANT_ID}/settings/ambient-recall$`),
-      );
-      await expect(browser.locator("[data-desktop-only-state]")).toBeVisible();
-
-      await app.open(`/t/${MOCK_TENANT_ID}/settings/local-arena`);
-      await expect(browser).toHaveURL(
-        new RegExp(`/t/${MOCK_TENANT_ID}/settings/model-arena$`),
+        new RegExp(`/t/${MOCK_TENANT_ID}/settings/privacy-router$`),
       );
       await expect(
-        browser.locator('[data-arena-no-models="true"]'),
+        browser.locator('[data-privacy-router-page="true"]'),
       ).toBeVisible();
+
+      await app.open(`/t/${MOCK_TENANT_ID}/settings/ambient-recall`);
+      await expect(browser).toHaveURL(
+        new RegExp(`/t/${MOCK_TENANT_ID}/settings/general$`),
+      );
+
+      await app.open(`/t/${MOCK_TENANT_ID}/settings/model-arena`);
+      await expect(browser).toHaveURL(
+        new RegExp(`/t/${MOCK_TENANT_ID}/settings/models$`),
+      );
     });
 
     test("persists My Rules local quiet hold across reload and renders review/change sub-routes", async ({

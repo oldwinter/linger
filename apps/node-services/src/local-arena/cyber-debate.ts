@@ -288,7 +288,7 @@ export interface CyberDebateResult {
 
 export interface CyberDebateOrchestratorOptions {
   readonly llmCaller: LocalLlmCaller;
-  /** Optional Airlock-protected cloud LLM caller for `hybrid_local_plus_cloud` debates. */
+  /** Optional cloud LLM caller for `hybrid_local_plus_cloud` debates. */
   readonly cloudLlmCaller?: LocalLlmCaller;
   /** Host physical unified memory in bytes (defaults to `os.totalmem()`). */
   readonly hostTotalMemoryBytes?: number;
@@ -1112,7 +1112,17 @@ export class CyberDebateOrchestrator {
     };
   }
 
-  async runDebate(request: CyberDebateRequest): Promise<CyberDebateResult> {
+  /**
+   * Synchronously validates a debate request and checks the 24 GB unified
+   * memory guard, cloud caller availability, and concurrency cap without
+   * reserving an active debate slot. Used by SSE streaming routes to return
+   * standard HTTP JSON errors before committing to `text/event-stream`.
+   */
+  preflightDebate(request: CyberDebateRequest): void {
+    this.#validateAndPlanDebate(request);
+  }
+
+  #validateAndPlanDebate(request: CyberDebateRequest) {
     throwIfAborted(request.signal);
 
     const topic = request.topic.trim();
@@ -1236,7 +1246,7 @@ export class CyberDebateOrchestrator {
       throw new JuryMemoryGuardError(
         "cloud_caller_unavailable",
         503,
-        "Hybrid cloud jury requires an Airlock-protected cloud LLM caller",
+        "Hybrid cloud jury requires a configured cloud LLM caller",
       );
     }
 
@@ -1257,7 +1267,7 @@ export class CyberDebateOrchestrator {
       throw new JuryMemoryGuardError(
         "multi_local_model_blocked",
         409,
-        `24 GB unified memory guard allows at most 1 distinct local model per debate (got ${String(localModelIds.size)}). Reuse one local model across personas or pair 1 local model with Airlock-protected cloud jurors.`,
+        `24 GB unified memory guard allows at most 1 distinct local model per debate (got ${String(localModelIds.size)}). Reuse one local model across personas or pair 1 local model with cloud jurors.`,
       );
     }
 
@@ -1268,6 +1278,34 @@ export class CyberDebateOrchestrator {
         `Maximum concurrent debates reached (${String(guard.max_active_debates)})`,
       );
     }
+
+    return {
+      topic,
+      context,
+      sanitizedPersonas,
+      moderatorModelId,
+      moderatorProvider,
+      usesCloudCaller,
+      magiMode,
+      guard,
+      localModelIds,
+      localPersonaCount,
+    };
+  }
+
+  async runDebate(request: CyberDebateRequest): Promise<CyberDebateResult> {
+    const {
+      topic,
+      context,
+      sanitizedPersonas,
+      moderatorModelId,
+      moderatorProvider,
+      usesCloudCaller,
+      magiMode,
+      guard,
+      localModelIds,
+      localPersonaCount,
+    } = this.#validateAndPlanDebate(request);
     this.#activeDebates += 1;
 
     try {

@@ -422,41 +422,11 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       );
     }
 
-    // 4. Interactive Local Arena battles & self-refine workflows stay UI-only.
-    const localArenaUiOnlyEndpoints = [
-      "POST /v0/local-arena/battles",
-      "POST /v0/local-arena/battles/{battleId}/vote",
-      "GET /v0/local-arena/scoreboard",
-      "GET /v0/local-arena/self-refine/proposals",
-      "POST /v0/local-arena/self-refine/run",
-      "POST /v0/local-arena/self-refine/proposals/{proposalId}/accept",
-      "POST /v0/local-arena/self-refine/proposals/{proposalId}/dismiss",
-    ];
-    for (const key of localArenaUiOnlyEndpoints) {
-      const entry = byKey.get(key);
-      expect(entry, `Missing Local Arena UI endpoint ${key}`).toBeDefined();
-      expect(entry?.status, key).toBe("exempt");
-      expect(entry?.exemption_reason, key).toBe("ui_workflow_only");
-    }
-
-    // 5. LoRA Forge (PR #580 wired real host idle telemetry & 24GB MLX guardrails;
-    // kept exempt as ui_workflow_only outside Wave 0-2 CLI until scheduled).
-    const loraForgeEndpoints = [
-      "GET /v0/lora-forge/overview",
-      "POST /v0/lora-forge/datasets/build",
-      "POST /v0/lora-forge/jobs",
-      "POST /v0/lora-forge/jobs/{jobId}/cancel",
-      "POST /v0/lora-forge/adapters/{adapterId}/activate",
-      "POST /v0/lora-forge/adapters/rollback",
-      "POST /v0/lora-forge/sandbox/run",
-      "POST /v0/lora-forge/sandbox/{runId}/rate",
-    ];
-    for (const key of loraForgeEndpoints) {
-      const entry = byKey.get(key);
-      expect(entry, `Missing LoRA Forge endpoint ${key}`).toBeDefined();
-      expect(entry?.status, key).toBe("exempt");
-      expect(entry?.exemption_reason, key).toBe("ui_workflow_only");
-    }
+    // 4. Local Jury SSE stream stays exempt while single-shot debate & guard stay mapped.
+    expect(byKey.get("POST /v0/local-arena/debates/stream")).toMatchObject({
+      status: "exempt",
+      exemption_reason: "sse_or_realtime_stream",
+    });
 
     // PR #604 Wiki P2-2 Knowledge Garden sanitized export ships with CLI support.
     expect(
@@ -468,19 +438,10 @@ describe("UI-CLI Sidecar Parity Gate", () => {
       server_action: "wiki_garden_export",
     });
 
-    // 6. AmbientSentinel + physical Desktop IPC / browser-ephemeral virtual surfaces
+    // 5. Physical Desktop IPC / browser-ephemeral virtual surfaces
     const virtualById = new Map(
       registry.virtual_surfaces.map((surface) => [surface.id, surface]),
     );
-    expect(virtualById.get("ambient.sentinel")).toMatchObject({
-      status: "exempt",
-      exemption_reason: "unfinished_or_retired_surface",
-    });
-    expect(virtualById.get("ambient.screen_recall")).toMatchObject({
-      status: "planned",
-      wave: "wave-2",
-      tier: "C",
-    });
     expect(virtualById.get("bot_fm.browser_playback_store")).toMatchObject({
       status: "exempt",
       exemption_reason: "browser_ephemeral",

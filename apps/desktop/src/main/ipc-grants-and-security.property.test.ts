@@ -845,8 +845,8 @@ describe("DesktopIpcModule prototype-pollution, origin, and error-redaction guar
         }),
         new DesktopIpcModule({
           defaultDisplayName: "Desk",
-          screenRecall: {
-            updateConfig: updateConfigSpy,
+          pinnedCards: {
+            open: updateConfigSpy,
           } as never,
         }),
       ],
@@ -866,9 +866,7 @@ describe("DesktopIpcModule prototype-pollution, origin, and error-redaction guar
       );
       fc.assert(
         fc.property(pollutedPayloadArb, (payload) => {
-          const handler = mockElectron.ipcHandlers.get(
-            IPC.screenRecallUpdateConfig,
-          )!;
+          const handler = mockElectron.ipcHandlers.get(IPC.pinnedCardsOpen)!;
           expect(() => handler(validEvent, payload)).toThrow(
             /Invalid IPC payload/iu,
           );

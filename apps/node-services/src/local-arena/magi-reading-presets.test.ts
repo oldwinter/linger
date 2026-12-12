@@ -1,7 +1,6 @@
 import { createJsonLogger } from "@linger/service-kit/node";
 import { describe, expect, it } from "vitest";
 
-import { BlindBattleManager } from "./blind-battle.js";
 import {
   BUILT_IN_PERSONA_PRESETS,
   CONSTRAINED_24GB_HARD_MAX_ACTIVE_DEBATES,
@@ -16,7 +15,6 @@ import {
   MAGI_READING_PRESET_IDS,
 } from "./cyber-debate.js";
 import { createLocalArenaApp } from "./routes.js";
-import { SelfRefineRunner } from "./self-refine.js";
 import {
   wrapUntrustedData,
   type LocalLlmCaller,
@@ -215,14 +213,6 @@ describe("MAGI Reading Club 3-Sage presets & local-arena guardrails", () => {
         hostTotalMemoryBytes: 24 * 1024 ** 3,
         logger: silentLogger(),
       }),
-      blindBattle: new BlindBattleManager({
-        llmCaller,
-        logger: silentLogger(),
-      }),
-      selfRefine: new SelfRefineRunner({
-        llmCaller,
-        logger: silentLogger(),
-      }),
     });
 
     const res = await app.request("/internal/v1/local-arena/debates", {
@@ -344,14 +334,6 @@ describe("MAGI Reading Club 3-Sage presets & local-arena guardrails", () => {
 
     const app = createLocalArenaApp({
       debateOrchestrator: orchestrator,
-      blindBattle: new BlindBattleManager({
-        llmCaller,
-        logger: silentLogger(),
-      }),
-      selfRefine: new SelfRefineRunner({
-        llmCaller,
-        logger: silentLogger(),
-      }),
     });
 
     const rejectedPayloads = [

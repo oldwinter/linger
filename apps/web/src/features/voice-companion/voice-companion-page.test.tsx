@@ -1,7 +1,6 @@
 import { requestUrlText } from "@linger/service-kit";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
-  act,
   cleanup,
   fireEvent,
   render,
@@ -12,9 +11,9 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  resetLocalAiLabEnabledForTest,
-  setLocalAiLabEnabled,
-} from "@/features/settings/local-ai-lab-toggle";
+  resetMeetingCoachEnabledForTest,
+  setMeetingCoachEnabled,
+} from "./meeting-coach-toggle";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
@@ -36,8 +35,8 @@ function createQueryClient(): QueryClient {
 afterEach(() => {
   cleanup();
   resetLanguageForTest();
-  setLocalAiLabEnabled(false);
-  resetLocalAiLabEnabledForTest();
+  setMeetingCoachEnabled(false);
+  resetMeetingCoachEnabledForTest();
   vi.restoreAllMocks();
 });
 
@@ -217,10 +216,8 @@ describe("VoiceCompanionPage", () => {
     expect(getItemSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
 
-    // Enabling Local AI Lab surfaces the experimental Meeting Coach sidebar and lets cards be pinned/muted.
-    act(() => {
-      setLocalAiLabEnabled(true);
-    });
+    // Toggling Meeting Coach inline surfaces the Live Meeting Coach sidebar and lets cards be pinned/muted.
+    fireEvent.click(screen.getByRole("button", { name: "Meeting Coach" }));
     expect(await screen.findByText("ARR")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Pin to notes" }));
@@ -1020,7 +1017,7 @@ describe("VoiceCompanionPage", () => {
   });
 
   it("handles HTTP 500 mutation failures without leaking unhandled promise rejections and keeps privacy badge wrap-safe", async () => {
-    setLocalAiLabEnabled(true);
+    setMeetingCoachEnabled(true);
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
       unhandled.push(reason);
