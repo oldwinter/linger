@@ -65,7 +65,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          upstream_ref=refs/remotes/upstream/main
+          if ! git fetch --no-tags --no-write-fetch-head https://github.com/simplexai-labs/linger.git \
+            "+refs/heads/main:$upstream_ref"; then
+            echo "::warning::Upstream fetch failed. Fork drift is unavailable."
+            # Do not use a stale ref from a reused checkout.
+            git update-ref -d "$upstream_ref"
+          fi
           node evolution/collect-scorecard.mjs \
+            --upstream-ref "$upstream_ref" \
             --offline \
             --out "$RUNNER_TEMP/scorecard.json" \
             --markdown-out "$RUNNER_TEMP/scorecard.md"
