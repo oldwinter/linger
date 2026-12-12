@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { encodeExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
 import { createContextViewContent } from "../../../src/agent/runner-gateway/context-view-content.js";
@@ -10,6 +10,17 @@ import {
   computeEstimatedContextBreakdown,
   estimateTokensFromBytes,
 } from "../../../src/agent/runner-gateway/runner-operation-preparation.js";
+import { createTestRunnerGateway } from "../test-support/runner-gateway.js";
+import {
+  acceptReadyConnection,
+  contextHello,
+  contextRunTarget,
+  defaultAgentPlacement,
+  event,
+  localContextViewIdentity,
+  RecordingPeer,
+  sequenceIds,
+} from "./runner-gateway-fixtures.js";
 
 const tempDirs: string[] = [];
 
@@ -119,9 +130,6 @@ describe("Estimated Context Source Census", () => {
         mcpServers: [
           {
             name: "github",
-            relay_url: "https://relay.example.test/mcp/1",
-            relay_token: "token",
-            expires_at: "2026-12-31T00:00:00Z",
             tool_names: ["list_issues", "get_pr"],
           },
         ],
@@ -170,9 +178,6 @@ describe("Estimated Context Source Census", () => {
       mcpServers: [
         {
           name: "notion",
-          relay_url: "https://relay.example.test/mcp/2",
-          relay_token: "token",
-          expires_at: "2026-12-31T00:00:00Z",
           tool_names: [],
         },
       ],
@@ -182,5 +187,83 @@ describe("Estimated Context Source Census", () => {
     expect(allowAllMcp.total_estimated_tokens).toBe(
       allowAllMcp.mcp_tools_tokens + allowAllMcp.history_and_inbox_tokens,
     );
+  });
+
+  it("forwards estimatedContextBreakdown on run start without mixing it into terminal usage", async () => {
+    const recordRunOperation = vi.fn(async () => {});
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      createId: sequenceIds(),
+      recordRunOperation,
+    });
+    const peer = new RecordingPeer();
+    const connection = await acceptReadyConnection(
+      gateway,
+      peer,
+      contextHello(),
+      defaultAgentPlacement({ workspaceGrantId: "grant-owner" }),
+    );
+    const estimatedContextBreakdown = {
+      system_instructions_tokens: 400,
+      memory_tokens: 150,
+      skills_tokens: 90,
+      mcp_tools_tokens: 240,
+      history_and_inbox_tokens: 320,
+      total_estimated_tokens: 1_200,
+      method: "char_estimate_v1" as const,
+      estimated: true as const,
+    };
+    const operation = await gateway.startOperation({
+      ...contextRunTarget(localContextViewIdentity()),
+      executionEpoch: "epoch-1",
+      estimatedContextBreakdown,
+    });
+    const start = peer.sent
+      .filter((command) => command.type === "operation.start")
+      .at(-1);
+    if (start?.type !== "operation.start") {
+      throw new Error("Expected operation.start");
+    }
+    const identity = {
+      contextKey: start.execution_context_key,
+      epoch: "epoch-1",
+      runId: "local-run-context-1",
+      operationId: start.operation_id,
+      runtimeType: "codex",
+    };
+    expect(recordRunOperation).toHaveBeenLastCalledWith({
+      ...identity,
+      estimatedContextBreakdown,
+    });
+    const usage = [
+      {
+        model: "gpt-test",
+        provider: "openai",
+        input: 10,
+        cache_read: 0,
+        cache_write: 0,
+        output: 5,
+      },
+    ];
+    await connection.receive(
+      event(start, 1, {
+        type: "operation.accepted",
+        command_id: start.command_id,
+        runner_pid: 100,
+      }),
+    );
+    await connection.receive(
+      event(start, 2, {
+        type: "operation.completed",
+        result: {
+          type: "run",
+          final_response: "done",
+          session: { thread_id: "thread-1" },
+          usage,
+        },
+      }),
+    );
+    await expect(operation.result).resolves.toMatchObject({ type: "run" });
+    expect(recordRunOperation).toHaveBeenLastCalledWith({ ...identity, usage });
   });
 });

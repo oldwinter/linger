@@ -1673,46 +1673,42 @@ describe("RunnerGateway model invocation", () => {
       await invoked(connection, sentInvocations(peer)[3]!, "completed");
       await expect(blocking).resolves.toMatchObject({ outcome: "completed" });
 
+      const base = { runtimeType: "claude", tenantId: "tenant-acme" };
+      const usageEntry = (
+        input_tokens: number,
+        cached_input_tokens: number,
+        output_tokens: number,
+        extra: Record<string, number> = {},
+      ) => ({
+        input_tokens,
+        cached_input_tokens,
+        input_includes_cached: true,
+        output_tokens,
+        ...extra,
+      });
       expect(usageEvents).toEqual([
         {
+          ...base,
           kind: "memory",
-          runtimeType: "claude",
           model: "claude-sonnet-4-6",
-          tenantId: "tenant-acme",
           outcome: "completed",
-          usage: {
-            input_tokens: 550,
-            cached_input_tokens: 400,
+          usage: usageEntry(550, 400, 30, {
             cache_write_input_tokens: 50,
-            input_includes_cached: true,
-            output_tokens: 30,
             reasoning_tokens: 10,
-          },
+          }),
         },
         {
+          ...base,
           kind: "agent_memory",
-          runtimeType: "claude",
           model: "claude-haiku-4-5",
-          tenantId: "tenant-acme",
           outcome: "completed",
-          usage: {
-            input_tokens: 120,
-            cached_input_tokens: 20,
-            input_includes_cached: true,
-            output_tokens: 15,
-          },
+          usage: usageEntry(120, 20, 15),
         },
         {
+          ...base,
           kind: "wiki",
-          runtimeType: "claude",
-          tenantId: "tenant-acme",
           outcome: "canceled",
-          usage: {
-            input_tokens: 300,
-            cached_input_tokens: 100,
-            input_includes_cached: true,
-            output_tokens: 8,
-          },
+          usage: usageEntry(300, 100, 8),
         },
       ]);
     } finally {
