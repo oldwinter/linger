@@ -1449,3 +1449,269 @@ func TestSyncLocalPiProfileThinkingControlAndPreservation(t *testing.T) {
 		}
 	})
 }
+
+func TestPiModelsSchemaRepairHealsLegacyZeroMaxTokensAndPreservesCustomFields(t *testing.T) {
+	stateDir := t.TempDir()
+	piDir := ManagedPiDir(stateDir)
+	modelsPath := filepath.Join(piDir, "models.json")
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := DirectPiModelSpec{
+		Provider:      "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m",
+		Model:         "Spark-X2.6-4B-Q4_K_M",
+		PiModel:       "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m/Spark-X2.6-4B-Q4_K_M",
+		Name:          "Spark-X2.6 4B (Q4_K_M)",
+		API:           "openai-completions",
+		BaseURL:       "http://127.0.0.1:18100/v1",
+		ContextTokens: 65536,
+		Efforts:       []string{"low", "high"},
+		DefaultEffort: "low",
+	}
+
+	// Seed models.json with a valid local model alongside a legacy third-party
+	// provider containing Pi 1.5.2 schema-invalid fields (maxTokens: 0,
+	// contextWindow: 0, name: "", input: null, empty model id, invalid override)
+	// and exact 64-bit integer tags.
+	poisoned := `{
+  "providers": {
+    "localmodels-lib-spark-x2-6-4b-q4km-q4-k-m": {
+      "baseUrl": "http://127.0.0.1:18100/v1",
+      "api": "openai-completions",
+      "apiKey": "localmodels-direct",
+      "models": [{
+        "id": "Spark-X2.6-4B-Q4_K_M",
+        "name": "Spark-X2.6 4B (Q4_K_M)",
+        "reasoning": true,
+        "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": null, "high": "high", "xhigh": null, "max": null},
+        "input": ["text"],
+        "contextWindow": 65536,
+        "maxTokens": 16384,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        "compat": {"supportsDeveloperRole": false}
+      }]
+    },
+    "magpie": {
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "api": "openai-completions",
+      "apiKey": "magpie-key",
+      "modelOverrides": {
+        "auto/claude-opus-5-5": {
+          "name": "",
+          "maxTokens": 0,
+          "contextWindow": 0,
+          "input": null
+        }
+      },
+      "models": [
+        {
+          "id": "auto/deepseek-v4.1-flash",
+          "name": "DeepSeek",
+          "contextWindow": 1048576,
+          "maxTokens": 384000
+        },
+        {
+          "id": "auto/claude-opus-5-5",
+          "name": "Claude Opus 5.5",
+          "contextWindow": 300000,
+          "maxTokens": 0,
+          "exactTag": 9007199254740993
+        },
+        {
+          "id": "broken-optional-fields",
+          "name": "",
+          "api": "",
+          "baseUrl": "",
+          "input": null,
+          "contextWindow": 0,
+          "maxTokens": -1
+        },
+        {
+          "id": "",
+          "name": "missing-id"
+        }
+      ]
+    },
+    "ollama-user": {
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "api": "openai-completions",
+      "apiKey": "ollama",
+      "exactProviderTag": 9007199254740993,
+      "models": [{"id": "llama3.2"}]
+    }
+  }
+}`
+	if err := os.WriteFile(modelsPath, []byte(poisoned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedPiSettings(piDir, piSettingsFile{
+		DefaultProvider:      spec.Provider,
+		DefaultModel:         spec.Model,
+		DefaultThinkingLevel: "low",
+		ModelThinkingLevels:  map[string]string{spec.PiModel: "low"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if managedPiMatchesLocalSpec(stateDir, spec) {
+		t.Fatal("managedPiMatchesLocalSpec = true on models.json with schema-invalid maxTokens=0, want false")
+	}
+
+	repaired, err := RepairManagedPiModels(stateDir)
+	if err != nil {
+		t.Fatalf("RepairManagedPiModels: %v", err)
+	}
+	if !repaired {
+		t.Fatal("RepairManagedPiModels = false on poisoned models.json, want true")
+	}
+	// Second call must be a cached no-op.
+	loadsBefore := managedPiModelsCache.loads.Load()
+	repairedAgain, err := RepairManagedPiModels(stateDir)
+	if err != nil {
+		t.Fatalf("RepairManagedPiModels (second): %v", err)
+	}
+	if repairedAgain {
+		t.Fatal("RepairManagedPiModels (second) = true on clean models.json, want false")
+	}
+	if !managedPiMatchesLocalSpec(stateDir, spec) {
+		t.Fatal("managedPiMatchesLocalSpec = false after RepairManagedPiModels, want true")
+	}
+	if got := managedPiModelsCache.loads.Load() - loadsBefore; got > 1 {
+		t.Fatalf("expected at most 1 cache load after repair, got %d", got)
+	}
+	// Repeat check must stay completely cached.
+	loadsAfterWarm := managedPiModelsCache.loads.Load()
+	if !managedPiMatchesLocalSpec(stateDir, spec) {
+		t.Fatal("managedPiMatchesLocalSpec (cached) = false, want true")
+	}
+	if got := managedPiModelsCache.loads.Load() - loadsAfterWarm; got != 0 {
+		t.Fatalf("expected 0 cache loads on warm managedPiMatchesLocalSpec, got %d", got)
+	}
+
+	rawAfter, err := os.ReadFile(modelsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterText := string(rawAfter)
+	if strings.Contains(afterText, "9007199254740992") {
+		t.Fatalf("64-bit integer lost precision during repair:\n%s", afterText)
+	}
+	if got := strings.Count(afterText, "9007199254740993"); got != 2 {
+		t.Fatalf("expected both 64-bit integer tags preserved, got %d:\n%s", got, afterText)
+	}
+	var parsed struct {
+		Providers map[string]map[string]any `json:"providers"`
+	}
+	if err := json.Unmarshal(rawAfter, &parsed); err != nil {
+		t.Fatalf("repaired models.json invalid JSON: %v", err)
+	}
+	magpie := parsed.Providers["magpie"]
+	magpieModels, _ := magpie["models"].([]any)
+	if len(magpieModels) != 3 {
+		t.Fatalf("magpie models count = %d, want 3 (empty-id model dropped): %#v", len(magpieModels), magpieModels)
+	}
+	m0 := magpieModels[0].(map[string]any)
+	if m0["maxTokens"] != float64(384000) {
+		t.Fatalf("magpie[0].maxTokens = %#v, want 384000", m0["maxTokens"])
+	}
+	m1 := magpieModels[1].(map[string]any)
+	if _, hasMax := m1["maxTokens"]; hasMax {
+		t.Fatalf("magpie[1] still has maxTokens=%#v, want omitted", m1["maxTokens"])
+	}
+	if m1["contextWindow"] != float64(300000) {
+		t.Fatalf("magpie[1].contextWindow = %#v, want 300000", m1["contextWindow"])
+	}
+	m2 := magpieModels[2].(map[string]any)
+	for _, stripped := range []string{"name", "api", "baseUrl", "input", "contextWindow", "maxTokens"} {
+		if _, exists := m2[stripped]; exists {
+			t.Fatalf("magpie[2] still has invalid %q=%#v, want omitted", stripped, m2[stripped])
+		}
+	}
+	overrides := magpie["modelOverrides"].(map[string]any)
+	ov := overrides["auto/claude-opus-5-5"].(map[string]any)
+	for _, stripped := range []string{"name", "maxTokens", "contextWindow", "input"} {
+		if _, exists := ov[stripped]; exists {
+			t.Fatalf("modelOverrides still has invalid %q=%#v, want omitted", stripped, ov[stripped])
+		}
+	}
+
+	// Verify ModelSource.ReconcileOnStartup repairs poisoned models.json in local mode without BYOK.
+	startupStateDir := t.TempDir()
+	startupPiDir := ManagedPiDir(startupStateDir)
+	if err := os.MkdirAll(startupPiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteModelSourceState(startupStateDir, storedModelSourceFile{
+		Schema:       modelSourceSchema,
+		Mode:         "local",
+		Runtime:      "pi",
+		RuntimeModel: spec.PiModel,
+		Environment:  map[string]string{"PI_CODING_AGENT_DIR": startupPiDir},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(startupPiDir, "models.json"), []byte(poisoned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ms := NewModelSource(ModelSourceOptions{StateDirectory: startupStateDir})
+	ms.ReconcileOnStartup(t.Context())
+	startupRaw, err := os.ReadFile(filepath.Join(startupPiDir, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if piModelsRawNeedsSchemaRepair(startupRaw) {
+		t.Fatalf("ReconcileOnStartup left poisoned models.json unrepaired:\n%s", startupRaw)
+	}
+
+	// Verify RemoveExternalGatewayPiProvider preserves exact 64-bit ints and heals invalid fields.
+	gwStateDir := t.TempDir()
+	gwPiDir := ManagedPiDir(gwStateDir)
+	if err := os.MkdirAll(gwPiDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gwSeed := `{
+  "providers": {
+    "extgw-magpie": {
+      "baseUrl": "http://127.0.0.1:49999/v1",
+      "api": "openai-completions",
+      "apiKey": "extgw-key",
+      "models": [{"id": "m1", "contextWindow": 128000, "maxTokens": 8192}]
+    },
+    "magpie": {
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "api": "openai-completions",
+      "apiKey": "magpie-key",
+      "models": [{"id": "auto/claude-opus-5-5", "contextWindow": 300000, "maxTokens": 0, "exactTag": 9007199254740993}]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(gwPiDir, "models.json"), []byte(gwSeed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveExternalGatewayPiProvider(gwStateDir, nil); err != nil {
+		t.Fatalf("RemoveExternalGatewayPiProvider: %v", err)
+	}
+	gwAfter, err := os.ReadFile(filepath.Join(gwPiDir, "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(gwAfter), `"extgw-magpie"`) {
+		t.Fatalf("RemoveExternalGatewayPiProvider did not remove extgw-magpie:\n%s", gwAfter)
+	}
+	if !strings.Contains(string(gwAfter), "9007199254740993") || piModelsRawNeedsSchemaRepair(gwAfter) {
+		t.Fatalf("RemoveExternalGatewayPiProvider did not preserve 64-bit tag or repair maxTokens=0:\n%s", gwAfter)
+	}
+
+	// Verify piModelEntry struct marshaling never emits zero maxTokens/contextWindow or null input.
+	entryBytes, err := json.Marshal(piModelEntry{ID: "minimal-model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryJSON := string(entryBytes)
+	for _, forbidden := range []string{`"maxTokens":0`, `"contextWindow":0`, `"input":null`, `"name":""`} {
+		if strings.Contains(entryJSON, forbidden) {
+			t.Fatalf("piModelEntry marshaled invalid field %s: %s", forbidden, entryJSON)
+		}
+	}
+}

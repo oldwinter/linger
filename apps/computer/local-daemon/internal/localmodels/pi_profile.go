@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -121,21 +122,21 @@ type piModelsFile struct {
 }
 
 type piProviderEntry struct {
-	BaseURL string            `json:"baseUrl"`
-	API     string            `json:"api"`
-	APIKey  string            `json:"apiKey"`
+	BaseURL string            `json:"baseUrl,omitempty"`
+	API     string            `json:"api,omitempty"`
+	APIKey  string            `json:"apiKey,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
-	Models  []piModelEntry    `json:"models"`
+	Models  []piModelEntry    `json:"models,omitempty"`
 }
 
 type piModelEntry struct {
 	ID               string             `json:"id"`
-	Name             string             `json:"name"`
+	Name             string             `json:"name,omitempty"`
 	Reasoning        bool               `json:"reasoning"`
 	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap,omitempty"`
-	Input            []string           `json:"input"`
-	ContextWindow    uint64             `json:"contextWindow"`
-	MaxTokens        uint64             `json:"maxTokens"`
+	Input            []string           `json:"input,omitempty"`
+	ContextWindow    uint64             `json:"contextWindow,omitempty"`
+	MaxTokens        uint64             `json:"maxTokens,omitempty"`
 	Cost             piModelCost        `json:"cost"`
 	Compat           *piModelCompat     `json:"compat,omitempty"`
 }
@@ -536,19 +537,24 @@ func writePrivateJSON(path string, value any) error {
 }
 
 func readManagedPiModels(piDir string) map[string]piProviderEntry {
+	providers, _ := readManagedPiModelsState(piDir)
+	return providers
+}
+
+func readManagedPiModelsState(piDir string) (map[string]piProviderEntry, bool) {
 	if piDir == "" {
-		return nil
+		return nil, false
 	}
 	path := filepath.Join(piDir, "models.json")
 	cacheGen := managedPiModelsCache.snapshotGen()
 	info, statErr := os.Lstat(path)
 	if statErr != nil {
 		managedPiModelsCache.invalidate(path)
-		return nil
+		return nil, false
 	}
 	if info.Mode().IsRegular() {
 		if cached, ok := managedPiModelsCache.get(path, info); ok {
-			return clonePiProviders(cached)
+			return clonePiProviders(cached.providers), cached.needsRepair
 		}
 	} else {
 		managedPiModelsCache.invalidate(path)
@@ -557,19 +563,23 @@ func readManagedPiModels(piDir string) map[string]piProviderEntry {
 	raw, err := readBounded(path, maxPiModelsFileBytes)
 	if err != nil {
 		managedPiModelsCache.invalidate(path)
-		return nil
+		return nil, false
 	}
+	needsRepair := piModelsRawNeedsSchemaRepair(raw)
 	var doc piModelsFile
 	if json.Unmarshal(raw, &doc) != nil {
 		managedPiModelsCache.invalidate(path)
-		return nil
+		return nil, needsRepair
 	}
 	if info.Mode().IsRegular() {
 		if postInfo, postErr := os.Lstat(path); postErr == nil && postInfo.Mode().IsRegular() && sameStatInfo(info, postInfo) {
-			managedPiModelsCache.setIfGen(path, postInfo, clonePiProviders(doc.Providers), cacheGen)
+			managedPiModelsCache.setIfGen(path, postInfo, cachedPiModels{
+				providers:   clonePiProviders(doc.Providers),
+				needsRepair: needsRepair,
+			}, cacheGen)
 		}
 	}
-	return doc.Providers
+	return doc.Providers, needsRepair
 }
 
 type strictPiModelsDoc struct {
@@ -684,7 +694,9 @@ func mergeProviderEntryIntoRaw(existingRaw json.RawMessage, entry piProviderEntr
 	sameEndpoint := normalizeProviderBaseURLForMatch(prevBase) == normalizeProviderBaseURLForMatch(entry.BaseURL)
 	out := maps.Clone(baseMap)
 	for _, key := range []string{"baseUrl", "api", "apiKey"} {
-		out[key] = entryMap[key]
+		if val, ok := entryMap[key]; ok {
+			out[key] = val
+		}
 	}
 	if !sameEndpoint {
 		delete(out, "headers")
@@ -816,11 +828,260 @@ func writePrivateRawBytes(path string, encoded []byte) error {
 	return writeErr
 }
 
+var (
+	piProviderStringFields = []string{"name", "baseUrl", "apiKey", "api"}
+	piProviderObjectFields = []string{"oauth", "headers", "compat", "authHeader"}
+	piModelPositiveFields  = []string{"contextWindow", "maxTokens"}
+	piModelStringFields    = []string{"name", "api", "baseUrl"}
+	piModelNullableFields  = []string{
+		"input",
+		"reasoning",
+		"thinkingLevelMap",
+		"inputLimits",
+		"cost",
+		"promptCache",
+		"samplingParams",
+		"samplingParamsByThinkingLevel",
+		"headers",
+		"compat",
+	}
+)
+
+// isInvalidPiPositiveNumber reports whether value violates Pi's models.json
+// schema requirement for optional positive numbers (contextWindow, maxTokens),
+// which must be strictly greater than 0 when present.
+func isInvalidPiPositiveNumber(value any) bool {
+	if value == nil {
+		return true
+	}
+	switch v := value.(type) {
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i <= 0
+		}
+		f, err := v.Float64()
+		return err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0
+	case float64:
+		return math.IsNaN(v) || math.IsInf(v, 0) || v <= 0
+	default:
+		return true
+	}
+}
+
+// isInvalidPiNonEmptyString reports whether value violates Pi's models.json
+// schema requirement for optional non-empty strings (minLength: 1).
+func isInvalidPiNonEmptyString(value any) bool {
+	if value == nil {
+		return true
+	}
+	s, ok := value.(string)
+	return !ok || s == ""
+}
+
+func sanitizePiModelObject(modelMap map[string]any, requireID bool) (keep bool, changed bool) {
+	if requireID {
+		id, hasID := modelMap["id"]
+		if !hasID || isInvalidPiNonEmptyString(id) {
+			return false, true
+		}
+	}
+	for _, key := range piModelPositiveFields {
+		if val, ok := modelMap[key]; ok && isInvalidPiPositiveNumber(val) {
+			delete(modelMap, key)
+			changed = true
+		}
+	}
+	for _, key := range piModelStringFields {
+		if val, ok := modelMap[key]; ok && isInvalidPiNonEmptyString(val) {
+			delete(modelMap, key)
+			changed = true
+		}
+	}
+	for _, key := range piModelNullableFields {
+		if val, ok := modelMap[key]; ok && val == nil {
+			delete(modelMap, key)
+			changed = true
+		}
+	}
+	return true, changed
+}
+
+func sanitizePiProviderMap(provMap map[string]any) bool {
+	changed := false
+	for _, key := range piProviderStringFields {
+		if val, ok := provMap[key]; ok && isInvalidPiNonEmptyString(val) {
+			delete(provMap, key)
+			changed = true
+		}
+	}
+	for _, key := range piProviderObjectFields {
+		if val, ok := provMap[key]; ok && val == nil {
+			delete(provMap, key)
+			changed = true
+		}
+	}
+	if rawModelsVal, hasModels := provMap["models"]; hasModels {
+		rawModels, ok := rawModelsVal.([]any)
+		if !ok {
+			delete(provMap, "models")
+			changed = true
+		} else {
+			modelsChanged := false
+			cleaned := make([]any, 0, len(rawModels))
+			for _, item := range rawModels {
+				modelMap, ok := item.(map[string]any)
+				if !ok {
+					modelsChanged = true
+					continue
+				}
+				keep, mChanged := sanitizePiModelObject(modelMap, true)
+				if !keep {
+					modelsChanged = true
+					continue
+				}
+				if mChanged {
+					modelsChanged = true
+				}
+				cleaned = append(cleaned, modelMap)
+			}
+			if modelsChanged {
+				provMap["models"] = cleaned
+				changed = true
+			}
+		}
+	}
+	if rawOverridesVal, hasOverrides := provMap["modelOverrides"]; hasOverrides {
+		rawOverrides, ok := rawOverridesVal.(map[string]any)
+		if !ok {
+			delete(provMap, "modelOverrides")
+			changed = true
+		} else {
+			for modelID, rawOv := range rawOverrides {
+				ovMap, ok := rawOv.(map[string]any)
+				if !ok {
+					delete(rawOverrides, modelID)
+					changed = true
+					continue
+				}
+				if _, ovChanged := sanitizePiModelObject(ovMap, false); ovChanged {
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
+// sanitizePiRawProvider repairs Pi models.json schema violations (such as
+// maxTokens: 0 or contextWindow: 0 serialized by older struct round-trips)
+// while leaving valid providers byte-for-byte untouched so exact 64-bit
+// integers and custom fields are preserved.
+func sanitizePiRawProvider(raw json.RawMessage) (repaired json.RawMessage, valid bool, changed bool) {
+	var provMap map[string]any
+	if decodeJSONUseNumber(raw, &provMap) != nil || provMap == nil {
+		return nil, false, true
+	}
+	if !sanitizePiProviderMap(provMap) {
+		return raw, true, false
+	}
+	encoded, err := json.Marshal(provMap)
+	if err != nil {
+		return raw, true, false
+	}
+	return encoded, true, true
+}
+
+func sanitizePiModelsDoc(doc *strictPiModelsDoc) []string {
+	if doc == nil || len(doc.rawProviders) == 0 {
+		return nil
+	}
+	var repaired []string
+	for id, rawEntry := range doc.rawProviders {
+		cleaned, valid, changed := sanitizePiRawProvider(rawEntry)
+		if !changed {
+			continue
+		}
+		if valid {
+			doc.rawProviders[id] = cleaned
+		} else {
+			delete(doc.rawProviders, id)
+		}
+		repaired = append(repaired, id)
+	}
+	slices.Sort(repaired)
+	return repaired
+}
+
+func piModelsRawNeedsSchemaRepair(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if decodeJSONUseNumber(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	rawProvBytes, hasProv := fields["providers"]
+	if !hasProv || string(bytes.TrimSpace(rawProvBytes)) == "null" {
+		return false
+	}
+	var provMap map[string]json.RawMessage
+	if decodeJSONUseNumber(rawProvBytes, &provMap) != nil || provMap == nil {
+		return false
+	}
+	for _, rawEntry := range provMap {
+		if _, _, changed := sanitizePiRawProvider(rawEntry); changed {
+			return true
+		}
+	}
+	return false
+}
+
+// RepairManagedPiModels repairs Pi models.json schema violations (such as
+// legacy maxTokens: 0 entries that cause Pi to reject the entire models.json
+// file) in <stateDir>/pi-home/.pi/agent/models.json. Clean or missing files
+// return (false, nil) without writing.
+func RepairManagedPiModels(stateDir string) (bool, error) {
+	piDir := ManagedPiDir(stateDir)
+	if piDir == "" {
+		return false, nil
+	}
+	if _, needsRepair := readManagedPiModelsState(piDir); !needsRepair {
+		return false, nil
+	}
+	piProfileMu.Lock()
+	defer piProfileMu.Unlock()
+
+	modelsPath := filepath.Join(piDir, "models.json")
+	if _, err := os.Stat(modelsPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	unlockModels, err := acquirePiFileLock(modelsPath)
+	if err != nil {
+		return false, err
+	}
+	defer unlockModels()
+
+	doc, err := readStrictPiModelsDoc(modelsPath)
+	if err != nil {
+		return false, err
+	}
+	repaired := sanitizePiModelsDoc(doc)
+	if len(repaired) == 0 {
+		return false, nil
+	}
+	if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
+		return false, err
+	}
+	slog.Info("local_models.pi_models_repaired", "providers", repaired)
+	return true, nil
+}
+
 // writeStrictPiModelsDoc serializes models.json while guaranteeing the written
 // file never exceeds maxPiModelsFileBytes (falling back from indented to compact
 // JSON when indentation alone crosses maxPiModelsFileBytes, and failing closed
 // before touching disk if compact JSON also exceeds maxPiModelsFileBytes).
 func writeStrictPiModelsDoc(modelsPath string, doc *strictPiModelsDoc) error {
+	sanitizePiModelsDoc(doc)
 	provBytes, err := json.Marshal(doc.rawProviders)
 	if err != nil {
 		return err
@@ -1867,6 +2128,7 @@ func SyncExternalGatewayPiProfile(
 	if err := writePrivateJSON(modelsPath, piModelsFile{Providers: providers}); err != nil {
 		return "", 0, err
 	}
+	managedPiModelsCache.invalidate(modelsPath)
 	logPiCatalogWritten("external_gateway", existing, providers)
 
 	if setDefault && len(keptEntries) > 0 {
@@ -1908,17 +2170,22 @@ func RemoveExternalGatewayPiProvider(stateDir string, restore *ExternalGatewaySn
 	}
 	defer unlockModels()
 
+	doc, err := readStrictPiModelsDoc(modelsPath)
+	if err != nil {
+		return err
+	}
 	existing := readManagedPiModels(piDir)
-	if _, ok := existing[ExternalGatewayProviderMagpie]; ok {
-		next := make(map[string]piProviderEntry, len(existing)-1)
+	if _, ok := doc.rawProviders[ExternalGatewayProviderMagpie]; ok {
+		delete(doc.rawProviders, ExternalGatewayProviderMagpie)
+		if err := writeStrictPiModelsDoc(modelsPath, doc); err != nil {
+			return err
+		}
+		next := make(map[string]piProviderEntry, len(existing))
 		for id, entry := range existing {
 			if id == ExternalGatewayProviderMagpie {
 				continue
 			}
 			next[id] = entry
-		}
-		if err := writePrivateJSON(modelsPath, piModelsFile{Providers: next}); err != nil {
-			return err
 		}
 		logPiCatalogWritten("external_gateway_restore", existing, next)
 		existing = next
@@ -1943,7 +2210,10 @@ func RemoveExternalGatewayPiProvider(stateDir string, restore *ExternalGatewaySn
 }
 func managedPiMatchesByok(stateDir string, creds ByokCredentials, piBaseURL, piAPI string) bool {
 	piDir := ManagedPiDir(stateDir)
-	providers := readManagedPiModels(piDir)
+	providers, needsRepair := readManagedPiModelsState(piDir)
+	if needsRepair {
+		return false
+	}
 	entry, ok := providers[byokPiProviderID]
 	if !ok {
 		return false

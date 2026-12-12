@@ -262,6 +262,7 @@ func (p *piRuntime) reuse(ctx context.Context, proc *piProcess, plan piLaunchPla
 	turn.readiness = plan.spec.Readiness
 	turn.reviewer, turn.dir, turn.sharedTaskLink = plan.spec.PermissionReviewer, plan.spec.Dir, plan.spec.SharedTaskLink
 	turn.stopHook = plan.spec.StopHook
+	proc.resetStderr()
 	if err := proc.bind(turn); err != nil {
 		return fail(err)
 	}

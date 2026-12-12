@@ -310,8 +310,13 @@ func (t *piTurn) finish(began time.Time, status, failure, startupFailureCode str
 		outcome.FailureCode = startupFailureCode
 	}
 	outcome.ExitConfirmed, outcome.ExitUnconfirmed = confirmed, !confirmed
-	if status == statusFailed && !interrupted && !p.terminated.Load() && p.cmd != nil {
-		mergeProcessExitDiagnostics(&outcome.Diagnostics, p.cmd.ProcessState)
+	if status == statusFailed && !interrupted && !p.terminated.Load() {
+		if p.cmd != nil {
+			mergeProcessExitDiagnostics(&outcome.Diagnostics, p.cmd.ProcessState)
+		}
+		if outcome.Error != "" {
+			outcome.Error = withStderr(outcome.Error, "pi", p.stderrTail())
+		}
 	}
 	p.unbind(t)
 	if confirmed {
