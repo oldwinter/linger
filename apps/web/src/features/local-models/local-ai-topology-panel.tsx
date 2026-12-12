@@ -107,12 +107,20 @@ function workloadShortLabel(
       return t(m.workloadWikiLint);
     case "memory":
       return t(m.workloadMemory);
+    case "agent_memory":
+      return t(m.workloadAgentMemory);
     case "profile_insight":
       return t(m.workloadProfileInsight);
     case "voice":
       return t(m.workloadVoice);
     case "approval":
       return t(m.workloadApproval);
+    case "look_around":
+      return t(m.workloadLookAround);
+    case "triage":
+      return t(m.workloadTriage);
+    case "routine_default":
+      return t(m.workloadRoutineDefault);
     default:
       return String(kind);
   }
@@ -549,16 +557,25 @@ export function LocalAiTopologyPanel({
                 </div>
               </TopologyRow>
 
-              {/* Row 2: 6 Background Workloads */}
+              {/* Row 2: Background Workloads */}
               <TopologyRow
                 action={
-                  <Link
-                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                    to={systemModelsUrl}
-                  >
-                    <span>{t(m.configureLink)}</span>
-                    <Icon icon={ArrowUpRight01Icon} size={11} />
-                  </Link>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Link
+                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-foreground underline-offset-2 hover:underline"
+                      to={`${systemModelsUrl}#token-saving-preset`}
+                    >
+                      <span>{t(m.tokenSavingPresetLink)}</span>
+                      <Icon icon={ArrowUpRight01Icon} size={11} />
+                    </Link>
+                    <Link
+                      className="inline-flex items-center gap-0.5 text-[11px] font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                      to={systemModelsUrl}
+                    >
+                      <span>{t(m.configureLink)}</span>
+                      <Icon icon={ArrowUpRight01Icon} size={11} />
+                    </Link>
+                  </div>
                 }
                 description={t(m.rowBackgroundDesc)}
                 id="background-workloads"

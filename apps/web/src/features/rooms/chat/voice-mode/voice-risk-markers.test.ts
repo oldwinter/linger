@@ -87,6 +87,10 @@ const notActions: Record<string, string> = {
     "folds the inline proof detail in place; it closes nothing",
   "/src/features/rooms/members/agent-runtime-context-card.tsx: agentInfo.airlockBlocked":
     "static Privacy Airlock telemetry bar segment label, not a clickable block action",
+  "/src/features/local-models/local-ai-topology-panel.tsx: localAiTopology.tokenSavingPresetLink":
+    "navigation link to Background Models settings; 'saving' describes token savings, not a save mutation",
+  "/src/features/privacy-router/privacy-router-page.tsx: privacyRouter.savingsPresetLink":
+    "navigation link to Background Models settings; 'saving' describes token savings, not a save mutation",
 };
 
 type Need = "confirm" | "never" | "close";

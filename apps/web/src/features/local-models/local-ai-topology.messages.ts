@@ -33,17 +33,22 @@ export const localAiTopologyMessages = defineMessages("localAiTopology", {
   // 2. Background Workloads (SystemModelRoutes)
   rowBackgroundTitle: "Background Workloads",
   rowBackgroundDesc:
-    "Six built-in system tasks (wiki, lint, memory, insights, voice, approval).",
+    "Built-in background tasks (memory, wiki, lint, insights, sweeps, triage, routines, approval, and voice).",
   configureLink: "Configure",
+  tokenSavingPresetLink: "Token-saving preset",
   backgroundSummary: "{custom} custom · {following} follow Another Me",
   backgroundFallbackCount: "{count} fallback",
   backgroundUnavailable: "Background routes unavailable",
   workloadWiki: "Wiki",
   workloadWikiLint: "Wiki Lint",
   workloadMemory: "Memory",
+  workloadAgentMemory: "Agent Memory",
   workloadProfileInsight: "Insights",
   workloadVoice: "Voice",
   workloadApproval: "Approval",
+  workloadLookAround: "Look Around",
+  workloadTriage: "Triage",
+  workloadRoutineDefault: "Routines",
   workloadFollowDefault: "Another Me",
   workloadFallbackTag: "Fallback",
 

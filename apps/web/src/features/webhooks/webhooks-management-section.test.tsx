@@ -630,4 +630,57 @@ describe("WebhooksManagementSection", () => {
     expect(screen.queryByText(/action = opened/)).toBeNull();
     expect(screen.getByText("All signed events accepted")).toBeVisible();
   });
+
+  it("marks every webhook URL as UI-only and shows accessible copied checkmark feedback on 1-click Copy URL", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const first = makeEndpoint({
+      id: "wh_alpha_000000001",
+      ingest_path: "/hooks/v1/wh_alpha_000000001",
+      name: "GitHub Releases",
+      tenant_id: runtime.seed.tenant.id,
+    });
+    const second = makeEndpoint({
+      id: "wh_beta_0000000002",
+      ingest_path: "/hooks/v1/wh_beta_0000000002",
+      name: "Sentry Alerts",
+      tenant_id: runtime.seed.tenant.id,
+    });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [first, second],
+    }));
+
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+
+    renderWebhooks(runtime);
+
+    const firstCard = await screen.findByTestId(`webhook-card-${first.id}`);
+    const secondCard = screen.getByTestId(`webhook-card-${second.id}`);
+
+    expect(
+      within(firstCard).getByTestId(`webhook-ui-only-badge-${first.id}`),
+    ).toHaveTextContent("UI-only · hidden from Agent CLI");
+    expect(
+      within(secondCard).getByTestId(`webhook-ui-only-badge-${second.id}`),
+    ).toHaveTextContent("UI-only · hidden from Agent CLI");
+
+    const copyBtn = within(firstCard).getByRole("button", {
+      name: "Copy URL for GitHub Releases",
+    });
+    expect(copyBtn).toHaveAttribute("data-copied", "false");
+
+    fireEvent.click(copyBtn);
+
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        expect.stringContaining("/hooks/v1/wh_alpha_000000001"),
+      ),
+    );
+    await waitFor(() => expect(copyBtn).toHaveAttribute("data-copied", "true"));
+    expect(copyBtn).toHaveAccessibleName("Copied URL for GitHub Releases");
+    expect(copyBtn).toHaveTextContent("Copied URL");
+    expect(within(firstCard).getByRole("status")).toHaveTextContent(
+      "Copied URL for GitHub Releases",
+    );
+  });
 });

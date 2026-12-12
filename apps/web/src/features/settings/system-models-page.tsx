@@ -9,10 +9,7 @@ import { Select, SelectItem } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
-import {
-  runtimeLabels,
-  type LocalComputer,
-} from "@/features/rooms/members/agent-move-target";
+import type { LocalComputer } from "@/features/rooms/members/agent-move-target";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -27,73 +24,23 @@ import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { BackgroundSavingsSection } from "./background-savings-section";
 import { SettingsPageHeading } from "./settings-page-heading";
 import {
   formatSystemModelTarget,
+  useApplySystemModelRoutePreset,
   useSystemModelRoutes,
   useUpdateSystemModelRoute,
 } from "./system-model-routes-queries";
+import {
+  resolveRuntimeSelectOptions,
+  RUNTIME_DEFAULT_SENTINEL,
+  WORKLOAD_COPY,
+} from "./system-models-shared";
 import { systemModelsMessages as m } from "./system-models.messages";
+import { TokenSavingPresetCard } from "./token-saving-preset-card";
 
-const RUNTIME_DEFAULT_SENTINEL = "__runtime_default__";
 const TASK_DEFAULT_EFFORT_SENTINEL = "__task_default__";
-
-const ALL_RUNTIMES: readonly TeamHubLocalRuntimeType[] = [
-  "claude",
-  "codex",
-  "antigravity",
-  "pi",
-  "gemini",
-  "cursor",
-  "opencode",
-  "hermes",
-];
-
-const WORKLOAD_COPY: Record<
-  TeamHubSystemWorkloadKind,
-  { readonly description: Message<string>; readonly title: Message<string> }
-> = {
-  wiki: {
-    description: m.workloadWikiDescription,
-    title: m.workloadWikiTitle,
-  },
-  wiki_lint: {
-    description: m.workloadWikiLintDescription,
-    title: m.workloadWikiLintTitle,
-  },
-  memory: {
-    description: m.workloadMemoryDescription,
-    title: m.workloadMemoryTitle,
-  },
-  agent_memory: {
-    description: m.workloadAgentMemoryDescription,
-    title: m.workloadAgentMemoryTitle,
-  },
-  profile_insight: {
-    description: m.workloadProfileInsightDescription,
-    title: m.workloadProfileInsightTitle,
-  },
-  voice: {
-    description: m.workloadVoiceDescription,
-    title: m.workloadVoiceTitle,
-  },
-  approval: {
-    description: m.workloadApprovalDescription,
-    title: m.workloadApprovalTitle,
-  },
-  look_around: {
-    description: m.workloadLookAroundDescription,
-    title: m.workloadLookAroundTitle,
-  },
-  triage: {
-    description: m.workloadTriageDescription,
-    title: m.workloadTriageTitle,
-  },
-  routine_default: {
-    description: m.workloadRoutineDefaultDescription,
-    title: m.workloadRoutineDefaultTitle,
-  },
-};
 
 const EFFORT_OPTIONS: readonly {
   readonly label: Message<string>;
@@ -174,6 +121,10 @@ export function SystemModelsPage() {
     enabled: Boolean(tenantId),
   });
   const updateRoute = useUpdateSystemModelRoute(tenantId);
+  const applyPreset = useApplySystemModelRoutePreset(tenantId);
+  const [selectedPresetComputerId, setSelectedPresetComputerId] = useState<
+    string | undefined
+  >(undefined);
   const [feedbackByWorkload, setFeedbackByWorkload] = useState<
     Partial<
       Record<TeamHubSystemWorkloadKind, { error?: boolean; text: string }>
@@ -183,6 +134,12 @@ export function SystemModelsPage() {
   const computers = Array.isArray(computersQuery.data?.items)
     ? computersQuery.data.items
     : [];
+  const savingsComputer =
+    computers.find(
+      (computer) =>
+        computer.computer_id === selectedPresetComputerId &&
+        computer.status === "online",
+    ) ?? computers.find((computer) => computer.status === "online");
   const anotherMeTarget = formatSystemModelTarget(
     routes.data?.another_me,
     t(m.runtimeDefaultModel),
@@ -340,6 +297,20 @@ export function SystemModelsPage() {
             </section>
           ) : null}
 
+          <TokenSavingPresetCard
+            computers={computers}
+            items={workloadItems}
+            onApplyPreset={(input) => applyPreset.mutateAsync(input)}
+            onSelectedComputerChange={setSelectedPresetComputerId}
+            pending={applyPreset.isPending}
+          />
+
+          <BackgroundSavingsSection
+            computerId={savingsComputer?.computer_id}
+            online={Boolean(savingsComputer)}
+            tenantId={tenantId}
+          />
+
           <section
             aria-labelledby="system-models-workloads-heading"
             className="flex flex-col gap-2"
@@ -440,37 +411,11 @@ function WorkloadRouteCard({
   const computerRuntimes = Array.isArray(selectedComputer?.runtimes)
     ? selectedComputer.runtimes
     : [];
-  const runtimeOptions: readonly {
-    readonly label: string;
-    readonly type: TeamHubLocalRuntimeType;
-  }[] =
-    computerRuntimes.length > 0
-      ? computerRuntimes.map((runtime) => {
-          const baseName = runtimeLabels[runtime.type] ?? runtime.type;
-          return {
-            label:
-              runtime.status === "ready"
-                ? baseName
-                : t(m.runtimeNotReadyLabel, { name: baseName }),
-            type: runtime.type,
-          };
-        })
-      : ALL_RUNTIMES.map((type) => ({
-          label: runtimeLabels[type],
-          type,
-        }));
-  const hasSelectedRuntime = runtimeOptions.some(
-    (option) => option.type === draft.runtimeType,
+  const effectiveRuntimeOptions = resolveRuntimeSelectOptions(
+    selectedComputer,
+    draft.runtimeType,
+    t,
   );
-  const effectiveRuntimeOptions = hasSelectedRuntime
-    ? runtimeOptions
-    : [
-        ...runtimeOptions,
-        {
-          label: runtimeLabels[draft.runtimeType] ?? draft.runtimeType,
-          type: draft.runtimeType,
-        },
-      ];
 
   const selectedRuntime = computerRuntimes.find(
     (runtime) => runtime.type === draft.runtimeType,

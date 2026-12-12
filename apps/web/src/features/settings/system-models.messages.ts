@@ -85,4 +85,35 @@ export const systemModelsMessages = defineMessages("systemModels", {
   resetAction: "Follow Another Me",
   savedNotice: "Saved route for {workload}.",
   saveFailed: "Couldn't save route. Check the selected Computer and try again.",
+
+  // Token-saving preset card.
+  presetHeading: "Token-saving preset",
+  presetDescription:
+    "Route all 9 background workloads to a lower-cost cloud or local (oMLX / Ollama / LM Studio) model in one click, while keeping Another Me on your primary model.",
+  presetBadgeActive: "Preset active",
+  presetBadgePartial: "{routed}/{total} routed",
+  presetBadgeFollowing: "Following Another Me",
+  presetComputerLabel: "Computer for token-saving preset",
+  presetRuntimeLabel: "Runtime for token-saving preset",
+  presetModelLabel: "Target model for token-saving preset",
+  presetModelFieldLabel: "Target model",
+  presetWorkloadsLabel: "Affected background workloads ({count})",
+  presetVoiceExcludedNote:
+    "Voice & meeting notes stays unchanged unless configured individually below.",
+  presetApplyAction: "Apply to {count} background workloads",
+  presetResetAction: "Reset to follow Another Me",
+  presetAppliedNotice: "Routed {count} background workloads to {target}.",
+  presetNoTargetNotice:
+    "No eligible target was found. Select a Computer and Runtime, then try again.",
+  presetResetNotice: "Reset {count} workloads to follow Another Me.",
+  presetApplyFailed:
+    "Couldn't apply the token-saving preset. Check the selected Computer and try again.",
+
+  // SavingsLedger impact surface.
+  savingsHeading: "Background cost savings",
+  savingsOpenPrivacyAirlock: "Privacy Airlock",
+  savingsOfflineHint:
+    "Connect an online Computer to see monthly USD savings and local vs. cloud token offload from SavingsLedger.",
+  savingsUnavailableHint:
+    "Live SavingsLedger telemetry isn't available from this Computer yet. Background calls will appear once local routing telemetry is active.",
 });

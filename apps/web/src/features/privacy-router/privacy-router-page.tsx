@@ -1,4 +1,5 @@
 import {
+  ArrowUpRight01Icon,
   InformationCircleIcon,
   RefreshIcon,
   ShieldAlertIcon,
@@ -151,6 +152,9 @@ export function PrivacyRouterPage({
   const computersHref = resolvedTenantId
     ? `/t/${encodeURIComponent(resolvedTenantId)}/settings/computers`
     : "/";
+  const presetHref = resolvedTenantId
+    ? `/t/${encodeURIComponent(resolvedTenantId)}/settings/system-models#token-saving-preset`
+    : undefined;
 
   function reportMutationError(error: unknown) {
     setMutationError(errorMessage(error));
@@ -425,12 +429,25 @@ export function PrivacyRouterPage({
             policy={overview.policy}
           />
 
-          <SavingsCockpitCard
-            isUpdatingReferenceModel={setReferenceModel.isPending}
-            onSelectReferenceModel={handleSelectReferenceModel}
-            pricingModels={pricingModels}
-            snapshot={overview.savings}
-          />
+          <div className="flex flex-col gap-2">
+            {presetHref ? (
+              <div className="flex justify-end px-1">
+                <Link
+                  className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                  to={presetHref}
+                >
+                  <span>{t(m.savingsPresetLink)}</span>
+                  <Icon icon={ArrowUpRight01Icon} size={12} />
+                </Link>
+              </div>
+            ) : null}
+            <SavingsCockpitCard
+              isUpdatingReferenceModel={setReferenceModel.isPending}
+              onSelectReferenceModel={handleSelectReferenceModel}
+              pricingModels={pricingModels}
+              snapshot={overview.savings}
+            />
+          </div>
         </div>
       )}
     </div>
