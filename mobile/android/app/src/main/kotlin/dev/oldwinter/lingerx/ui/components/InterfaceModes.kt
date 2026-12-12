@@ -110,6 +110,7 @@ internal fun ModeHost(state: LingerUiState, viewModel: LingerAppViewModel, conte
                             iconRes = if (simple) R.drawable.ic_town_rooms else R.drawable.ic_town_work,
                             label = stringResource(if (simple) R.string.mode_simple else R.string.mode_expert),
                             subtitle = stringResource(if (simple) R.string.mode_simple_hint else R.string.mode_expert_hint),
+                            subtitleMaxLines = Int.MAX_VALUE,
                             trailingText = if (session.history.mode == mode) stringResource(R.string.mode_current) else null,
                             showChevron = false,
                             onClick = { session.choose(mode); picking = false },
