@@ -70,3 +70,19 @@ it("opens a task across room filters in observe mode and links it back", async (
   fireEvent.click(screen.getByRole("button", { name: "item-a" }));
   expect(onOpenWorkItem).toHaveBeenCalledWith("item-a");
 });
+
+it("asks for the first local project directory before launching a shell", async () => {
+  const client = createMockClient();
+  renderWithQuery(
+    <HerdrCoreWorkbench computerId="comp-1" directOpen client={client} />,
+  );
+  const launch = await screen.findByRole("button", { name: "Launch" });
+  expect(launch).toBeDisabled();
+  const cwd = screen.getByRole("textbox", { name: "Working directory" });
+  fireEvent.change(cwd, { target: { value: "/tmp/project-a" } });
+  expect(launch).toBeEnabled();
+  fireEvent.click(launch);
+  expect(client.launchTerminal).toHaveBeenCalledWith(
+    expect.objectContaining({ cwd: "/tmp/project-a" }),
+  );
+});

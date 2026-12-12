@@ -130,7 +130,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   observeModeBadge: "Observing (read-only)",
   interactiveModeBadge: "Interactive control",
   takeOverAction: "Take Over",
-  returnObserveAction: "Observe only",
+  returnObserveAction: "Release control",
   observeHint:
     "Keystrokes and resizes are locked in spectator mode. Click Take Over to interact.",
   ptyConnected: "Connected",
@@ -153,6 +153,8 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchCwdLabel: "Working directory",
   launchCwdRequiredTag: "Required for isolated worktree",
   launchCwdPlaceholder: "/path/to/repo",
+  bindProjectHint:
+    "Enter the absolute path to a project or worktree. Reopen Terminal to return to this workspace.",
   launchCwdHint:
     "Absolute path to a local folder or Git repository, e.g. /Users/you/code/my-repo",
   launchRecentDirectories: "Recent directories",

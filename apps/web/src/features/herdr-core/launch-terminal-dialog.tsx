@@ -42,6 +42,7 @@ interface LaunchTerminalDialogProps {
   readonly defaultWorkItemId?: string;
   readonly defaultMachine?: string;
   readonly defaultCwd?: string;
+  readonly projectLaunch?: boolean;
   readonly recentCwds?: readonly string[];
   readonly teamHubApi?: TeamHubApi;
   readonly tenantId?: string;
@@ -80,6 +81,7 @@ export function LaunchTerminalDialog({
   defaultWorkItemId = "",
   defaultMachine = "local",
   defaultCwd = "",
+  projectLaunch = false,
   recentCwds = EMPTY_RECENT_CWDS,
   teamHubApi,
   tenantId: explicitTenantId,
@@ -226,10 +228,14 @@ export function LaunchTerminalDialog({
 
   const isLocalMachine = machine === "local";
   const worktreeActive = createWorktree && isLocalMachine;
+  const projectDirectoryRequired = projectLaunch && isLocalMachine;
   const worktreeCwdMissing = worktreeActive && cwd.trim().length === 0;
 
+  const launchDisabled =
+    pending || worktreeCwdMissing || (projectDirectoryRequired && !cwd.trim());
+
   function submitLaunch() {
-    if (pending || worktreeCwdMissing) return;
+    if (launchDisabled) return;
 
     const labels: Record<string, string> = {};
     if (bindRoom && defaultRoomId) {
@@ -334,7 +340,7 @@ export function LaunchTerminalDialog({
               {t(m.launchCancel)}
             </Button>
             <Button
-              disabled={pending || worktreeCwdMissing}
+              disabled={launchDisabled}
               form="herdr-launch-form"
               loading={pending}
               tone="primary"
@@ -454,6 +460,7 @@ export function LaunchTerminalDialog({
                     ? "border-[var(--app-status-danger-border)]"
                     : "border-border",
                 )}
+                required={projectDirectoryRequired || worktreeActive}
                 id={cwdFieldId}
                 onChange={(event) => setCwd(event.target.value)}
                 placeholder={defaultCwd || t(m.launchCwdPlaceholder)}
@@ -473,7 +480,11 @@ export function LaunchTerminalDialog({
               </p>
             ) : (
               <p className="text-[11px] text-muted-foreground" id={cwdHintId}>
-                {t(m.launchCwdHint)}
+                {t(
+                  projectDirectoryRequired
+                    ? m.bindProjectHint
+                    : m.launchCwdHint,
+                )}
               </p>
             )}
 

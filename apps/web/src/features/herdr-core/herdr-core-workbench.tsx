@@ -679,6 +679,7 @@ export function HerdrCoreWorkbench({
   ) => (
     <LaunchTerminalDialog
       defaultCwd={cwd}
+      projectLaunch={directOpen}
       defaultMachine={filters.machine}
       defaultRoomId={roomId}
       defaultWorkItemId={filters.workItemId}
