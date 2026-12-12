@@ -149,6 +149,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPut, "/v0/rooms/:roomId/participation", nil, session, a.setRoomParticipation),
 		route(http.MethodPut, "/v0/rooms/:roomId/pin", nil, session, a.updateRoomPin),
 		route(http.MethodPost, "/v0/rooms/:roomId/presence", nil, session, a.notifyRoomPresence),
+		route(http.MethodGet, "/v0/rooms/:roomId/context-telemetry", httpapi.GetRoomContextTelemetryParams{}, session, a.getRoomContextTelemetry),
 		route(http.MethodGet, "/v0/rooms/:roomId/queued-messages", nil, session, a.listRoomQueuedMessages),
 		route(http.MethodPost, "/v0/rooms/:roomId/queued-messages/:messageId/cancel", nil, session, a.cancelRoomQueuedMessage),
 		route(http.MethodPost, "/v0/rooms/:roomId/queued-messages/:messageId/steer", nil, session, a.steerRoomQueuedMessage),

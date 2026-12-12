@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -30,15 +31,21 @@ const (
 	timelapseRunsLimit        = 600
 	timelapseSuggestionsLimit = 300
 	lookAroundSweepMergeGap   = 60 * time.Second
+	localSavingsFetchTimeout  = 1500 * time.Millisecond
 )
+
+// LocalSavingsFetcher returns the current local-inference cloud savings in USD
+// for accountID, or an error when the savings ledger is unavailable.
+type LocalSavingsFetcher func(ctx context.Context, accountID string) (float64, error)
 
 // Service loads authorized tenant state using batched zero-N+1 PostgreSQL
 // queries and projects Live Studio snapshots and zero-LLM overnight timelapses.
 type Service struct {
-	pool     *pgxpool.Pool
-	needsYou *needsyouinbox.Service
-	logger   *slog.Logger
-	now      func() time.Time
+	pool         *pgxpool.Pool
+	needsYou     *needsyouinbox.Service
+	logger       *slog.Logger
+	now          func() time.Time
+	localSavings LocalSavingsFetcher
 }
 
 // New constructs a Live Studio projection service backed by pool.
@@ -49,6 +56,15 @@ func New(pool *pgxpool.Pool, needsYou *needsyouinbox.Service, logger *slog.Logge
 		logger:   logger,
 		now:      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// WithLocalSavingsFetcher attaches an optional best-effort fetcher that reads
+// local-inference savings from node-services for timelapse summaries.
+func (s *Service) WithLocalSavingsFetcher(fetcher LocalSavingsFetcher) *Service {
+	if s != nil {
+		s.localSavings = fetcher
+	}
+	return s
 }
 
 // Snapshot builds the live seven-state studio snapshot for the signed-in Human
@@ -205,10 +221,18 @@ func (s *Service) Timelapse(
 		journals         []JournalEntrySignal
 		runs             []RunSignal
 		lookAroundEvents []LookAroundEventSignal
+		localSavingsUSD  float64
 		wg               sync.WaitGroup
 	)
 
 	wg.Add(5)
+	if s.localSavings != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			localSavingsUSD = s.loadLocalSavingsUSD(ctx, accountID, tenantID)
+		}()
+	}
 	go func() {
 		defer wg.Done()
 		var wiErr error
@@ -262,8 +286,25 @@ func (s *Service) Timelapse(
 		JournalEntries:   journals,
 		Runs:             runs,
 		LookAroundEvents: lookAroundEvents,
-		LocalSavingsUSD:  0,
+		LocalSavingsUSD:  localSavingsUSD,
 	}), nil
+}
+
+func (s *Service) loadLocalSavingsUSD(ctx context.Context, accountID, tenantID string) float64 {
+	if s == nil || s.localSavings == nil {
+		return 0
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, localSavingsFetchTimeout)
+	defer cancel()
+	value, err := s.localSavings(fetchCtx, accountID)
+	if err != nil {
+		s.warn("studio.timelapse_local_savings_failed", "tenant_id", tenantID, "error", err)
+		return 0
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0
+	}
+	return value
 }
 
 // NeedsYouSignalsFromInbox extracts agent-scoped Needs You signals from an

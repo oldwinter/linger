@@ -182,6 +182,7 @@ type RoomRunStatusFields struct {
 	AttemptCount     *int32
 	FinishedAt       pgtype.Timestamptz
 	Terminal         json.RawMessage
+	Usage            json.RawMessage
 	VisibilityKind   string
 	QueueAhead       *int32
 	VisibilityTitle  string
@@ -233,6 +234,9 @@ func RoomRunStatus(fields RoomRunStatusFields) httpapi.RoomRunStatus {
 	if fields.VisibilityTitle != "" {
 		title := fields.VisibilityTitle
 		status.VisibilityTitle = &title
+	}
+	if len(fields.Usage) > 0 {
+		status.Usage = SummarizeRunUsageJSON(fields.Usage)
 	}
 	return status
 }

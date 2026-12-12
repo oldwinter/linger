@@ -105,6 +105,16 @@ components:
         is_default:
           type: boolean
           description: The model the Runtime runs when none is selected.
+        context_window:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Effective model context window size in tokens when reported by the Runtime or loaded local model posture.
+        link:
+          type: string
+          minLength: 1
+          maxLength: 32
+          description: Runtime credential link mode (such as api or subscription) when reported.
     AgentReasoningEffort:
       type: string
       minLength: 1

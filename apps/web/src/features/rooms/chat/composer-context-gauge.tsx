@@ -1,0 +1,505 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useId, useRef, useState } from "react";
+import { Link } from "react-router";
+
+import {
+  ContextRingGauge,
+  SegmentedBar,
+  contextOccupancyTone,
+  formatCompactTokens,
+  type SegmentedBarMarker,
+  type SegmentedBarSegment,
+} from "@/components/ui/telemetry-viz";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import type {
+  TeamHubLocalRuntimeType,
+  TeamHubRoomAgentContextTelemetry,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import {
+  roomContextTelemetryQueryKey,
+  roomContextTelemetryQueryOptions,
+} from "../room-queries";
+import { composerMessages as m } from "./composer.messages";
+
+const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+]);
+
+const RUNTIME_DISPLAY_LABEL: Record<TeamHubLocalRuntimeType, string> = {
+  antigravity: "Antigravity",
+  claude: "Claude",
+  codex: "Codex",
+  cursor: "Cursor",
+  gemini: "Gemini",
+  hermes: "Hermes",
+  opencode: "OpenCode",
+  pi: "Pi",
+};
+
+export interface ComposerContextGaugeProps {
+  readonly client: TeamHubClient;
+  readonly tenantId: string;
+  readonly roomId: string;
+  readonly sideChatId?: string;
+  readonly agentActorId?: string;
+  readonly computerId?: string;
+  readonly agentWorking?: boolean;
+  readonly enabled?: boolean;
+}
+
+/**
+ * Whisper-quiet 16px circular context occupancy gauge mounted beside the
+ * composer model switch. Stays silent when occupancy is below 60% and opens an
+ * architectural breakdown popover on click or hover.
+ */
+export function ComposerContextGauge({
+  agentActorId,
+  agentWorking = false,
+  client,
+  computerId,
+  enabled = true,
+  roomId,
+  sideChatId,
+  tenantId,
+}: ComposerContextGaugeProps) {
+  const t = useT();
+  const queryClient = useQueryClient();
+  const popoverId = useId();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const hoverCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasWorkingRef = useRef(agentWorking);
+
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [hovered, setHovered] = useState(false);
+
+  const query = useQuery({
+    ...roomContextTelemetryQueryOptions(client, tenantId, roomId, sideChatId),
+    enabled: Boolean(enabled && tenantId && roomId),
+  });
+
+  // Refresh telemetry smoothly right after an active run finishes.
+  useEffect(() => {
+    const previouslyWorking = wasWorkingRef.current;
+    wasWorkingRef.current = agentWorking;
+    if (previouslyWorking && !agentWorking && enabled && tenantId && roomId) {
+      void queryClient.invalidateQueries({
+        queryKey: roomContextTelemetryQueryKey(tenantId, roomId, sideChatId),
+      });
+    }
+  }, [agentWorking, enabled, queryClient, roomId, sideChatId, tenantId]);
+
+  const open = pinnedOpen || hoverOpen;
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  useEffect(
+    () => () => {
+      if (hoverCloseTimer.current) clearTimeout(hoverCloseTimer.current);
+    },
+    [],
+  );
+
+  if (!enabled) return null;
+
+  const items = query.data?.items ?? [];
+  const entry = selectAgentTelemetry(items, agentActorId);
+  if (!entry) return null;
+
+  const lastUsage = entry.last_usage;
+  const contextWindow = entry.context_window;
+  const occupancyPct =
+    entry.availability === "exact" ? (lastUsage?.occupancy_pct ?? null) : null;
+  const roundedPct = occupancyPct != null ? Math.round(occupancyPct) : null;
+  const thresholdPct =
+    entry.compaction_threshold_tokens &&
+    contextWindow &&
+    entry.compaction_threshold_tokens < contextWindow
+      ? (entry.compaction_threshold_tokens / contextWindow) * 100
+      : null;
+
+  const showPercentAtGlance = roundedPct != null && roundedPct >= 60;
+  const revealPercent =
+    roundedPct != null && (showPercentAtGlance || hovered || focused || open);
+
+  const tone =
+    occupancyPct != null
+      ? contextOccupancyTone(occupancyPct, thresholdPct)
+      : "normal";
+
+  const triggerAriaLabel =
+    entry.availability === "exact" &&
+    lastUsage &&
+    contextWindow &&
+    roundedPct != null
+      ? t(m.contextGaugeAriaExact, {
+          percent: String(roundedPct),
+          used: formatCompactTokens(lastUsage.context_used_tokens),
+          window: formatCompactTokens(contextWindow),
+        })
+      : entry.availability === "exact" && lastUsage
+        ? t(m.contextGaugeAriaUsedOnly, {
+            used: formatCompactTokens(lastUsage.context_used_tokens),
+          })
+        : entry.availability === "stale_post_compaction"
+          ? t(m.contextGaugeAriaCompacted)
+          : t(m.contextGaugeAriaUnavailable);
+
+  const scheduleHoverClose = () => {
+    if (hoverCloseTimer.current) clearTimeout(hoverCloseTimer.current);
+    hoverCloseTimer.current = setTimeout(() => {
+      setHoverOpen(false);
+    }, 140);
+  };
+
+  const cancelHoverClose = () => {
+    if (hoverCloseTimer.current) {
+      clearTimeout(hoverCloseTimer.current);
+      hoverCloseTimer.current = null;
+    }
+  };
+
+  const percentTextClass =
+    tone === "bad"
+      ? "text-[var(--telemetry-bad)]"
+      : tone === "warn"
+        ? "text-[var(--telemetry-warn)]"
+        : "text-muted-foreground";
+
+  return (
+    <div
+      className="relative inline-flex shrink-0 items-center"
+      data-testid="composer-context-gauge"
+      onMouseEnter={() => {
+        cancelHoverClose();
+        setHovered(true);
+        setHoverOpen(true);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        scheduleHoverClose();
+      }}
+      ref={containerRef}
+    >
+      <button
+        aria-controls={open ? popoverId : undefined}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        aria-label={triggerAriaLabel}
+        className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-[9px] px-1.5 text-[11px] font-medium leading-none text-muted-foreground transition-colors duration-150 hover:bg-app-hover/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
+        data-availability={entry.availability}
+        data-testid="composer-context-gauge-trigger"
+        onBlur={() => setFocused(false)}
+        onClick={() => {
+          cancelHoverClose();
+          setPinnedOpen((prev) => {
+            const next = !prev;
+            if (!next) setHoverOpen(false);
+            return next;
+          });
+        }}
+        onFocus={() => setFocused(true)}
+        type="button"
+      >
+        <ContextRingGauge
+          percent={occupancyPct}
+          size={16}
+          state={entry.availability}
+          strokeWidth={2}
+          thresholdPct={thresholdPct}
+        />
+        {revealPercent ? (
+          <span
+            className={cn("tabular-nums", percentTextClass)}
+            data-testid="composer-context-gauge-pct"
+          >
+            {roundedPct}%
+          </span>
+        ) : null}
+      </button>
+
+      {open ? (
+        <ComposerContextPopover
+          computerId={computerId}
+          entry={entry}
+          id={popoverId}
+          onClose={() => {
+            setPinnedOpen(false);
+            setHoverOpen(false);
+          }}
+          tenantId={tenantId}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function selectAgentTelemetry(
+  items: readonly TeamHubRoomAgentContextTelemetry[],
+  agentActorId?: string,
+): TeamHubRoomAgentContextTelemetry | undefined {
+  if (items.length === 0) return undefined;
+  if (agentActorId) {
+    return items.find((item) => item.agent_actor_id === agentActorId);
+  }
+  return items.length === 1 ? items[0] : undefined;
+}
+
+function ComposerContextPopover({
+  computerId,
+  entry,
+  id,
+  onClose,
+  tenantId,
+}: {
+  readonly computerId?: string;
+  readonly entry: TeamHubRoomAgentContextTelemetry;
+  readonly id: string;
+  readonly onClose: () => void;
+  readonly tenantId: string;
+}) {
+  const t = useT();
+  const last = entry.last_usage;
+  const session = entry.session_usage;
+  const contextWindow = entry.context_window;
+  const isByor = Boolean(
+    entry.runtime_type && BYOR_RUNTIMES.has(entry.runtime_type),
+  );
+
+  const headline =
+    entry.availability === "exact" &&
+    last &&
+    contextWindow &&
+    last.occupancy_pct != null
+      ? t(m.contextHeadlineExact, {
+          percent: String(Math.round(last.occupancy_pct)),
+          used: formatCompactTokens(last.context_used_tokens),
+          window: formatCompactTokens(contextWindow),
+        })
+      : entry.availability === "exact" && last
+        ? t(m.contextHeadlineUsedOnly, {
+            used: formatCompactTokens(last.context_used_tokens),
+          })
+        : entry.availability === "stale_post_compaction"
+          ? t(m.contextHeadlineCompacted)
+          : isByor
+            ? t(m.contextHeadlineUnavailableByor)
+            : t(m.contextHeadlineUnavailableEmpty);
+
+  const hasCompactionMarker = Boolean(
+    entry.compaction_threshold_tokens &&
+    contextWindow &&
+    entry.compaction_threshold_tokens < contextWindow,
+  );
+
+  const segments: SegmentedBarSegment[] = last
+    ? [
+        {
+          id: "cache-read",
+          label: t(m.contextSegmentCacheRead),
+          value: last.cache_read,
+          color: "var(--telemetry-weights)",
+          formattedValue: formatCompactTokens(last.cache_read),
+        },
+        {
+          id: "uncached-input",
+          label: t(m.contextSegmentUncachedInput),
+          value: last.input,
+          color: "var(--telemetry-kv)",
+          formattedValue: formatCompactTokens(last.input),
+        },
+        {
+          id: "cache-write",
+          label: t(m.contextSegmentCacheWrite),
+          value: last.cache_write,
+          color: "var(--telemetry-apps)",
+          formattedValue: formatCompactTokens(last.cache_write),
+        },
+        {
+          id: "output",
+          label:
+            (last.reasoning ?? 0) > 0
+              ? t(m.contextSegmentOutputWithReasoning)
+              : t(m.contextSegmentOutput),
+          value: last.output,
+          color: "var(--telemetry-compute)",
+          formattedValue: formatCompactTokens(last.output),
+        },
+      ].filter((segment) => segment.value > 0)
+    : [];
+
+  const markers: SegmentedBarMarker[] =
+    hasCompactionMarker && entry.compaction_threshold_tokens
+      ? [
+          {
+            id: "compaction-threshold",
+            label: t(m.contextCompactsNear, {
+              threshold: formatCompactTokens(entry.compaction_threshold_tokens),
+            }),
+            value: entry.compaction_threshold_tokens,
+          },
+        ]
+      : [];
+
+  const runtimeLabel = entry.runtime_type
+    ? RUNTIME_DISPLAY_LABEL[entry.runtime_type]
+    : undefined;
+  const channelLabel = entry.is_local
+    ? t(m.contextChannelLocal)
+    : entry.link === "subscription"
+      ? t(m.contextChannelSubscription)
+      : entry.link === "api"
+        ? t(m.contextChannelApi)
+        : undefined;
+
+  const badgeDotColor = entry.is_local
+    ? "var(--telemetry-ok)"
+    : entry.availability === "unavailable"
+      ? "hsl(var(--town-muted-foreground))"
+      : "var(--telemetry-kv)";
+
+  const tierLabel =
+    entry.instruction_tier === "minimal"
+      ? t(m.contextTierMinimal)
+      : entry.instruction_tier === "compact"
+        ? t(m.contextTierCompact)
+        : t(m.contextTierFull);
+
+  const systemMonitorPath = `/t/${encodeURIComponent(tenantId)}/settings/system${
+    computerId ? `?computer=${encodeURIComponent(computerId)}` : ""
+  }`;
+
+  return (
+    <div
+      className="absolute bottom-full left-0 z-40 mb-2 w-[304px] max-w-[min(304px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
+      data-testid="composer-context-popover"
+      id={id}
+      role="dialog"
+    >
+      <div className="space-y-1">
+        <div className="font-medium text-foreground tabular-nums">
+          {headline}
+        </div>
+        {hasCompactionMarker && entry.compaction_threshold_tokens ? (
+          <p className="text-[11px] text-muted-foreground tabular-nums">
+            {t(m.contextCompactsNear, {
+              threshold: formatCompactTokens(entry.compaction_threshold_tokens),
+            })}
+          </p>
+        ) : null}
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex max-w-full items-center gap-1.5 rounded-[4px] bg-muted px-1.5 py-0.5 text-[11px] text-secondary-foreground">
+          <span
+            aria-hidden="true"
+            className="size-1.5 shrink-0 rounded-full"
+            style={{ backgroundColor: badgeDotColor }}
+          />
+          <span className="truncate">
+            {[entry.model, runtimeLabel, channelLabel]
+              .filter(Boolean)
+              .join(" · ") || "—"}
+          </span>
+        </span>
+        {entry.is_local ? (
+          <Link
+            className="shrink-0 text-[11px] font-medium text-app-link underline-offset-2 hover:underline"
+            onClick={onClose}
+            to={systemMonitorPath}
+          >
+            {t(m.contextHardwareTelemetryLink)}
+          </Link>
+        ) : null}
+      </div>
+
+      {entry.availability === "exact" && last && segments.length > 0 ? (
+        <div className="mt-3">
+          <SegmentedBar
+            ariaLabel={t(m.contextBarAria)}
+            height="md"
+            markers={markers}
+            segments={segments}
+            showLegend
+            total={contextWindow ?? last.context_used_tokens}
+          />
+        </div>
+      ) : (
+        <p className="mt-2.5 text-[11px] leading-relaxed text-muted-foreground">
+          {entry.availability === "stale_post_compaction"
+            ? t(m.contextStaleDetail)
+            : isByor
+              ? t(m.contextUnavailableDetailByor)
+              : t(m.contextUnavailableDetailEmpty)}
+        </p>
+      )}
+
+      <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border/70 pt-2.5 text-[11px] tabular-nums">
+        <div>
+          <div className="text-muted-foreground">
+            {t(m.contextMetricCacheHit)}
+          </div>
+          <div className="mt-0.5 font-medium text-foreground">
+            {entry.availability === "exact" && last?.cache_hit_pct != null
+              ? `${Math.round(last.cache_hit_pct)}%`
+              : "—"}
+          </div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">
+            {t(m.contextMetricSessionTotal)}
+          </div>
+          <div className="mt-0.5 font-medium text-foreground">
+            {session
+              ? t(m.contextSessionTokensValue, {
+                  tokens: formatCompactTokens(session.total_tokens),
+                })
+              : "—"}
+          </div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">
+            {t(m.contextMetricCompactions)}
+          </div>
+          <div className="mt-0.5 font-medium text-foreground">
+            {entry.compaction_count}
+          </div>
+        </div>
+        <div>
+          <div className="text-muted-foreground">{t(m.contextMetricTier)}</div>
+          <div className="mt-0.5 font-medium text-foreground">{tierLabel}</div>
+        </div>
+      </div>
+    </div>
+  );
+}

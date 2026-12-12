@@ -20,6 +20,18 @@ export type TeamHubRoomQueuedMessageSteerResult =
   components["schemas"]["RoomQueuedMessageSteerResult"];
 export type TeamHubRoomQueuedMessageCancelResult =
   components["schemas"]["RoomQueuedMessageCancelResult"];
+export type TeamHubRoomContextTelemetryList =
+  components["schemas"]["RoomContextTelemetryList"];
+export type TeamHubRoomAgentContextTelemetry =
+  components["schemas"]["RoomAgentContextTelemetry"];
+export type TeamHubRoomContextLastUsage =
+  components["schemas"]["RoomContextLastUsage"];
+export type TeamHubRoomContextSessionUsage =
+  components["schemas"]["RoomContextSessionUsage"];
+export type TeamHubRoomContextCompactionState =
+  components["schemas"]["RoomContextCompactionState"];
+export type TeamHubRoomRunUsageSummary =
+  components["schemas"]["RoomRunUsageSummary"];
 export type TeamHubCreatableAgentType =
   components["schemas"]["CreatableAgentType"];
 export type TeamHubMessageActivityRecord =

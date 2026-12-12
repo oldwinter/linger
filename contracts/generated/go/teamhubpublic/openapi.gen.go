@@ -7310,6 +7310,48 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextInstructionTier.
+const (
+	RoomContextInstructionTierCompact RoomContextInstructionTier = "compact"
+	RoomContextInstructionTierFull    RoomContextInstructionTier = "full"
+	RoomContextInstructionTierMinimal RoomContextInstructionTier = "minimal"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextInstructionTier enum.
+func (e RoomContextInstructionTier) Valid() bool {
+	switch e {
+	case RoomContextInstructionTierCompact:
+		return true
+	case RoomContextInstructionTierFull:
+		return true
+	case RoomContextInstructionTierMinimal:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for RoomContextTelemetryAvailability.
+const (
+	RoomContextTelemetryAvailabilityExact               RoomContextTelemetryAvailability = "exact"
+	RoomContextTelemetryAvailabilityStalePostCompaction RoomContextTelemetryAvailability = "stale_post_compaction"
+	RoomContextTelemetryAvailabilityUnavailable         RoomContextTelemetryAvailability = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextTelemetryAvailability enum.
+func (e RoomContextTelemetryAvailability) Valid() bool {
+	switch e {
+	case RoomContextTelemetryAvailabilityExact:
+		return true
+	case RoomContextTelemetryAvailabilityStalePostCompaction:
+		return true
+	case RoomContextTelemetryAvailabilityUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomDocumentChangedPayloadKind.
 const (
 	RoomDocumentChangedPayloadKindDocumentCreated RoomDocumentChangedPayloadKind = "document.created"
@@ -10795,12 +10837,18 @@ type AgentMemoryUpdateResponse struct {
 // AgentModel defines model for AgentModel.
 type AgentModel struct {
 	AllowedReasoningEffort *[]AgentReasoningEffort `json:"allowed_reasoning_effort,omitempty"`
-	DefaultReasoningEffort *AgentReasoningEffort   `json:"default_reasoning_effort,omitempty"`
-	Id                     string                  `json:"id"`
+
+	// ContextWindow Effective model context window size in tokens when reported by the Runtime or loaded local model posture.
+	ContextWindow          *int64                `json:"context_window,omitempty"`
+	DefaultReasoningEffort *AgentReasoningEffort `json:"default_reasoning_effort,omitempty"`
+	Id                     string                `json:"id"`
 
 	// IsDefault The model the Runtime runs when none is selected.
 	IsDefault *bool  `json:"is_default,omitempty"`
 	Label     string `json:"label"`
+
+	// Link Runtime credential link mode (such as api or subscription) when reported.
+	Link *string `json:"link,omitempty"`
 }
 
 // AgentNoticeFieldChange defines model for AgentNoticeFieldChange.
@@ -18772,6 +18820,36 @@ type Room struct {
 	UpdatedAt Timestamp `json:"updated_at"`
 }
 
+// RoomAgentContextTelemetry defines model for RoomAgentContextTelemetry.
+type RoomAgentContextTelemetry struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId     Id      `json:"agent_actor_id"`
+	AgentDisplayName *string `json:"agent_display_name,omitempty"`
+
+	// Availability Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
+	Availability    RoomContextTelemetryAvailability `json:"availability"`
+	CompactionCount int64                            `json:"compaction_count"`
+	CompactionState *RoomContextCompactionState      `json:"compaction_state,omitempty"`
+
+	// CompactionThresholdTokens Soft or reserve auto-compaction trigger threshold in tokens when lower than context_window.
+	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`
+
+	// ContextWindow Resolved effective context window size in tokens; omitted when unknown.
+	ContextWindow *int64 `json:"context_window,omitempty"`
+
+	// InstructionTier Prompt sizing tier derived from the resolved context window.
+	InstructionTier RoomContextInstructionTier `json:"instruction_tier"`
+	IsLocal         bool                       `json:"is_local"`
+	LastUsage       *RoomContextLastUsage      `json:"last_usage,omitempty"`
+	Link            *string                    `json:"link,omitempty"`
+	Model           *string                    `json:"model,omitempty"`
+	RuntimeType     *LocalRuntimeType          `json:"runtime_type,omitempty"`
+	SessionUsage    *RoomContextSessionUsage   `json:"session_usage,omitempty"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
 // RoomArchiveUpdateRequest defines model for RoomArchiveUpdateRequest.
 type RoomArchiveUpdateRequest struct {
 	// Archived true to archive the Room; false to restore it.
@@ -18808,6 +18886,57 @@ type RoomBackgroundTaskList struct {
 
 // RoomChannel External messaging channel bridged to this Room.
 type RoomChannel string
+
+// RoomContextCompactionState defines model for RoomContextCompactionState.
+type RoomContextCompactionState struct {
+	// LastCompactedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastCompactedAt   *Timestamp `json:"last_compacted_at,omitempty"`
+	NoticePending     *bool      `json:"notice_pending,omitempty"`
+	PeriodStartedAtMs *int64     `json:"period_started_at_ms,omitempty"`
+	SucceededRuns     *int32     `json:"succeeded_runs,omitempty"`
+}
+
+// RoomContextInstructionTier Prompt sizing tier derived from the resolved context window.
+type RoomContextInstructionTier string
+
+// RoomContextLastUsage defines model for RoomContextLastUsage.
+type RoomContextLastUsage struct {
+	// CacheHitPct Prompt prefix cache hit ratio (cache_read / prompt_tokens * 100) when prompt tokens are non-zero.
+	CacheHitPct *float64 `json:"cache_hit_pct,omitempty"`
+	CacheRead   int64    `json:"cache_read"`
+	CacheWrite  int64    `json:"cache_write"`
+
+	// ContextUsedTokens Total tokens occupying the context window on the latest step (input + cache_read + cache_write + output).
+	ContextUsedTokens int64 `json:"context_used_tokens"`
+	Input             int64 `json:"input"`
+
+	// OccupancyPct Clamped context window occupancy percentage when context_window is known.
+	OccupancyPct *float64 `json:"occupancy_pct,omitempty"`
+	Output       int64    `json:"output"`
+	Reasoning    *int64   `json:"reasoning,omitempty"`
+}
+
+// RoomContextSessionUsage defines model for RoomContextSessionUsage.
+type RoomContextSessionUsage struct {
+	CacheRead   int64 `json:"cache_read"`
+	CacheWrite  int64 `json:"cache_write"`
+	Input       int64 `json:"input"`
+	Output      int64 `json:"output"`
+	Reasoning   int64 `json:"reasoning"`
+	RunCount    int32 `json:"run_count"`
+	TotalTokens int64 `json:"total_tokens"`
+}
+
+// RoomContextTelemetryAvailability Honest provenance for context occupancy: exact when backed by the latest turn usage on the current session, stale_post_compaction when the session was compacted or cleared after the last usage record, and unavailable when the Runtime reports no usage or before turn 1.
+type RoomContextTelemetryAvailability string
+
+// RoomContextTelemetryList defines model for RoomContextTelemetryList.
+type RoomContextTelemetryList struct {
+	Items []RoomAgentContextTelemetry `json:"items"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+}
 
 // RoomCreationDecisionView defines model for RoomCreationDecisionView.
 type RoomCreationDecisionView struct {
@@ -19243,7 +19372,8 @@ type RoomRunStatus struct {
 	StopReason *string `json:"stop_reason,omitempty"`
 
 	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	UpdatedAt Timestamp `json:"updated_at"`
+	UpdatedAt Timestamp            `json:"updated_at"`
+	Usage     *RoomRunUsageSummary `json:"usage,omitempty"`
 
 	// VisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
 	VisibilityKind *RoomRunVisibilityKind `json:"visibility_kind,omitempty"`
@@ -19271,6 +19401,19 @@ type RoomRunStatusList struct {
 
 // RoomRunStatusState active while the Run is queued or running, completed once it succeeded, aborted once it failed or was canceled.
 type RoomRunStatusState string
+
+// RoomRunUsageSummary defines model for RoomRunUsageSummary.
+type RoomRunUsageSummary struct {
+	CacheRead       int64   `json:"cache_read"`
+	CacheWrite      int64   `json:"cache_write"`
+	CompactionCount *int64  `json:"compaction_count,omitempty"`
+	Input           int64   `json:"input"`
+	Model           *string `json:"model,omitempty"`
+	Output          int64   `json:"output"`
+	Provider        *string `json:"provider,omitempty"`
+	Reasoning       *int64  `json:"reasoning,omitempty"`
+	TotalTokens     int64   `json:"total_tokens"`
+}
 
 // RoomRunVisibilityKind Presentation classification for a Room Run status dock: foreground for active human chat or human-steered work, starting while queued or cold-starting before provider readiness, and background_* for quiet special wakes.
 type RoomRunVisibilityKind string
@@ -22930,6 +23073,12 @@ type GetLocalBenchmarkRecommendationsParams struct {
 type DeletePhoneLiveActivityGrantParams struct {
 	// TokenKind Optional token kind to clear; omits all Live Activity grants when absent.
 	TokenKind *LiveActivityTokenKind `form:"token_kind,omitempty" json:"token_kind,omitempty"`
+}
+
+// GetRoomContextTelemetryParams defines parameters for GetRoomContextTelemetry.
+type GetRoomContextTelemetryParams struct {
+	// SideChatId Optional Side Chat Room ID owned by this Room to inspect that Side Chat's isolated Agent execution context.
+	SideChatId *string `form:"side_chat_id,omitempty" json:"side_chat_id,omitempty"`
 }
 
 // ListRoomDocumentsParams defines parameters for ListRoomDocuments.

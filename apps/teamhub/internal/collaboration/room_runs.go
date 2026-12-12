@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -26,7 +28,7 @@ func (s *Service) RoomRunStatuses(ctx context.Context, accountID, roomID string)
 			RunID: row.RunID, RoomID: roomID, RunStatus: row.Status, Replied: row.Replied,
 			AgentActorID: row.AgentActorID, AgentKind: row.AgentKind, AgentDisplayName: row.AgentDisplayName,
 			EventOrdinal: row.EventOrdinal, StopReason: row.StopReason,
-			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal,
+			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal, Usage: row.Usage,
 			VisibilityKind: row.VisibilityKind, QueueAhead: agentruntimestate.OptionalQueueAhead(row.QueueAhead), VisibilityTitle: row.VisibilityTitle,
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))
@@ -53,12 +55,91 @@ func (s *Service) RuntimePresentationRuns(ctx context.Context, accountID, roomID
 			RunID: row.RunID, RoomID: roomID, RunStatus: row.Status, Replied: row.Replied,
 			AgentActorID: row.AgentActorID, AgentKind: row.AgentKind, AgentDisplayName: row.AgentDisplayName,
 			EventOrdinal: row.EventOrdinal, StopReason: row.StopReason,
-			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal,
+			AttemptCount: agentruntimestate.OptionalAttemptCount(row.AttemptCount), FinishedAt: row.FinishedAt, Terminal: row.Terminal, Usage: row.Usage,
 			VisibilityKind: row.VisibilityKind, QueueAhead: agentruntimestate.OptionalQueueAhead(row.QueueAhead), VisibilityTitle: row.VisibilityTitle,
 			CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 		}))
 	}
 	return items, nil
+}
+
+// RoomContextTelemetry returns per-Agent context occupancy, cumulative session
+// token usage, compaction state, and resolved context window metadata for a
+// Room or one of its Side Chats. It reports pgx.ErrNoRows when the caller does
+// not have access to the Room (or when sideChatID does not belong to roomID).
+func (s *Service) RoomContextTelemetry(ctx context.Context, accountID, roomID, sideChatID string) (httpapi.RoomContextTelemetryList, error) {
+	room, err := s.AuthorizedRoom(ctx, accountID, roomID)
+	if err != nil {
+		return httpapi.RoomContextTelemetryList{}, err
+	}
+	effectiveRoomID := room.ID
+	if trimmedSideChat := strings.TrimSpace(sideChatID); trimmedSideChat != "" {
+		sideChat, sideChatErr := s.AuthorizedRoom(ctx, accountID, trimmedSideChat)
+		if sideChatErr != nil {
+			return httpapi.RoomContextTelemetryList{}, sideChatErr
+		}
+		if !sideChat.SideChatOfRoomID.Valid || sideChat.SideChatOfRoomID.String != room.ID ||
+			sideChat.DeletedAt.Valid || sideChat.DeletionStartedAt.Valid {
+			return httpapi.RoomContextTelemetryList{}, pgx.ErrNoRows
+		}
+		effectiveRoomID = sideChat.ID
+	}
+
+	baseRows, err := s.queries.ListRoomAgentContextTelemetryBaseForAccount(ctx, store.ListRoomAgentContextTelemetryBaseForAccountParams{
+		AccountID: accountID,
+		RoomID:    effectiveRoomID,
+	})
+	if err != nil {
+		return httpapi.RoomContextTelemetryList{}, internal("list Room context telemetry agents", err)
+	}
+
+	contextKeys := make([]string, 0, len(baseRows))
+	for _, row := range baseRows {
+		if row.ContextKey != "" {
+			contextKeys = append(contextKeys, row.ContextKey)
+		}
+	}
+
+	runsByContext := make(map[string][]agentruntimestate.RoomContextRunUsageRow, len(contextKeys))
+	if len(contextKeys) > 0 {
+		usageRows, usageErr := s.queries.ListAgentLocalRunUsagesByContextKeys(ctx, contextKeys)
+		if usageErr != nil {
+			return httpapi.RoomContextTelemetryList{}, internal("list Room context telemetry run usages", usageErr)
+		}
+		for _, usageRow := range usageRows {
+			runsByContext[usageRow.ContextKey] = append(runsByContext[usageRow.ContextKey], agentruntimestate.RoomContextRunUsageRow{
+				RunID:      usageRow.RunID,
+				Status:     usageRow.Status,
+				Usage:      usageRow.Usage,
+				CreatedAt:  usageRow.CreatedAt,
+				FinishedAt: usageRow.FinishedAt,
+				UpdatedAt:  usageRow.UpdatedAt,
+			})
+		}
+	}
+
+	items := make([]httpapi.RoomAgentContextTelemetry, 0, len(baseRows))
+	for _, row := range baseRows {
+		items = append(items, agentruntimestate.BuildRoomAgentContextTelemetry(agentruntimestate.RoomAgentContextTelemetryInput{
+			AgentActorID:       row.AgentActorID,
+			AgentDisplayName:   row.AgentDisplayName,
+			RuntimeType:        row.RuntimeType,
+			RuntimeModel:       row.RuntimeModel,
+			RuntimeDiagnostics: row.RuntimeDiagnostics,
+			LocalModelSnapshot: row.LocalModelSnapshot,
+			HasContext:         row.ContextKey != "",
+			HasSession:         row.HasSession,
+			SessionUpdatedAt:   row.SessionUpdatedAt,
+			CompactionState:    row.CompactionState,
+			ContextUpdatedAt:   row.ContextUpdatedAt,
+			Runs:               runsByContext[row.ContextKey],
+		}))
+	}
+
+	return httpapi.RoomContextTelemetryList{
+		RoomId: effectiveRoomID,
+		Items:  items,
+	}, nil
 }
 
 // RoomRun reads a Room Run the Account can see. It reports pgx.ErrNoRows

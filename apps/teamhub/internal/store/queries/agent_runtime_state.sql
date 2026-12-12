@@ -1785,7 +1785,7 @@ WHERE local_run_id=sqlc.arg(local_run_id)::text;
 -- for 7 days (matching sidebar failed-room retention, including early-failed
 -- Meta Runs whose status_room_id was never set) until the same Agent has a
 -- newer Run there. Succeeded Runs leave.
-SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
+SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
        context.agent_actor_id,actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=run.run_id),0)::bigint AS event_ordinal,
@@ -1867,7 +1867,7 @@ WHERE room.id=sqlc.arg(room_id)::text
 -- With a Run ID, only that Run in any state (including early-failed Meta Runs
 -- without a status_room_id).
 WITH latest AS (
-  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,
+  SELECT run.run_id,run.status,run.created_at,run.updated_at,run.finished_at,run.attempt_count,run.terminal,run.usage,
          context.tenant_id,context.agent_actor_id,
          COALESCE(CASE WHEN run.status='canceled' THEN left(run.terminal->>'reason',1000) END,'')::text AS stop_reason,
          coalesce(agent_local_run_effective_visibility_kind(run.run_id,run.visibility_kind),'')::text AS visibility_kind,
@@ -1915,7 +1915,7 @@ WITH latest AS (
   ORDER BY (run.status IN ('queued','running')) DESC,run.created_at DESC,run.run_id DESC
   LIMIT 100
 )
-SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.agent_actor_id,latest.stop_reason,
+SELECT latest.run_id,latest.status,latest.created_at,latest.updated_at,latest.finished_at,latest.attempt_count,latest.terminal,latest.usage,latest.agent_actor_id,latest.stop_reason,
        actor.kind AS agent_kind,actor.display_name AS agent_display_name,
        coalesce((SELECT max(event.event_ordinal) FROM agent_runtime_status_events event
                  WHERE event.local_run_id=latest.run_id),0)::bigint AS event_ordinal,
@@ -2034,3 +2034,71 @@ WHERE registration.tenant_id=sqlc.arg(tenant_id)::text
     )
   )
 ORDER BY agent.display_name,registration.agent_management_id;
+
+-- name: ListRoomAgentContextTelemetryBaseForAccount :many
+-- Active Agent members of a Room or Side Chat visible to the signed-in Account,
+-- paired with their active registration, placed Local Computer diagnostics,
+-- local model snapshot, and current Meta Execution Context when materialized.
+SELECT agent_actor.id AS agent_actor_id,
+       agent_actor.display_name AS agent_display_name,
+       coalesce(registration.local_runtime_type, '')::text AS runtime_type,
+       coalesce(registration.runtime_model, '')::text AS runtime_model,
+       computer.runtime_diagnostics,
+       model_snapshot.snapshot AS local_model_snapshot,
+       coalesce(context.context_key, '')::text AS context_key,
+       (context.session IS NOT NULL)::boolean AS has_session,
+       context.session_updated_at,
+       context.compaction_state,
+       context.updated_at AS context_updated_at
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN active_room_members caller_member
+  ON caller_member.room_id = collaboration_membership_room_id(room.id)
+ AND caller_member.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN active_room_members agent_member
+  ON agent_member.room_id = collaboration_membership_room_id(room.id)
+ AND agent_member.tenant_id = room.tenant_id
+JOIN actors agent_actor
+  ON agent_actor.id = agent_member.actor_id
+ AND agent_actor.tenant_id = room.tenant_id
+ AND agent_actor.kind = 'agent'
+LEFT JOIN agent_registrations registration
+  ON registration.actor_id = agent_actor.id
+ AND registration.tenant_id = room.tenant_id
+ AND registration.status = 'active'
+LEFT JOIN runtime_local_computers computer
+  ON computer.computer_id = registration.computer_id
+ AND computer.status <> 'removed'
+LEFT JOIN local_computer_model_snapshots model_snapshot
+  ON model_snapshot.computer_id = computer.computer_id
+LEFT JOIN agent_execution_contexts context
+  ON context.tenant_id = room.tenant_id
+ AND context.agent_actor_id = agent_actor.id
+ AND context.context_kind = 'meta'
+ AND context.room_id = collaboration_membership_room_id(room.id)
+ AND context.membership_epoch_id = agent_member.membership_epoch_id
+ AND context.terminal_reason IS NULL
+WHERE room.id = sqlc.arg(room_id)::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+ORDER BY agent_member.joined_at, agent_actor.id;
+
+-- name: ListAgentLocalRunUsagesByContextKeys :many
+-- Persisted non-empty usage payloads for the given Execution Contexts, oldest
+-- first so callers can aggregate cumulative session usage and take the latest turn.
+SELECT run.context_key,
+       run.run_id,
+       run.status,
+       run.usage,
+       run.created_at,
+       run.finished_at,
+       run.updated_at
+FROM agent_local_runs run
+WHERE run.context_key = ANY(sqlc.arg(context_keys)::text[])
+  AND run.usage IS NOT NULL
+  AND run.usage <> '{}'::jsonb
+ORDER BY run.context_key, run.created_at, run.run_id;

@@ -209,6 +209,9 @@ components:
         failure:
           $ref: "./agent-runtime-state.yaml#/components/schemas/AgentRuntimeExecutionFailure"
           description: Structured public failure recorded on a failed Run's terminal state, omitted for non-failed Runs or when no structured failure is present.
+        usage:
+          $ref: "./room-run-control.yaml#/components/schemas/RoomRunUsageSummary"
+          description: Compact token and compaction usage recorded on this Run when available.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:

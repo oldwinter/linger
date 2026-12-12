@@ -9,6 +9,8 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/telemetry"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
@@ -143,5 +145,132 @@ func TestHandleSystemTelemetryCommand(t *testing.T) {
 	}
 	if len(stream.events) != 3 || stream.events[2].Type != protocol.EventCapabilitySystemTelemetryFailed {
 		t.Fatalf("expected failed frame on error, got %+v", stream.events)
+	}
+}
+
+type stubModelInvoker struct {
+	result provider.ModelInvokeResult
+}
+
+func (s *stubModelInvoker) Invoke(_ context.Context, _ provider.ModelInvokeRequest) provider.ModelInvokeResult {
+	return s.result
+}
+
+func (s *stubModelInvoker) Close() {}
+
+func TestObserveOperationTelemetryComputesContextUsedPctAndCacheWrite(t *testing.T) {
+	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(10_000) })
+	d := &Daemon{
+		telemetryTracker: tracker,
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"claude","status":"ready","models":[
+				{"id":"claude-sonnet-4-6","label":"Claude Sonnet 4.6","link":"subscription"},
+				{"id":"claude-opus-4-6[1m]","label":"Claude Opus 4.6 1M","link":"subscription"}
+			]},
+			{"type":"pi","status":"ready","models":[
+				{"id":"localmodels-lib-qwen3/Qwen3-32B","label":"Qwen3 32B","context_window":32768}
+			]}
+		]`),
+	}
+
+	payload := mustJSON(map[string]any{
+		"type":                  "model.responded",
+		"model":                 "claude-sonnet-4-6",
+		"started_at_unix_ms":    1_000,
+		"first_item_at_unix_ms": 1_500,
+		"responded_at_unix_ms":  2_500,
+		"usage": map[string]any{
+			"input":       2_000,
+			"cache_read":  30_000,
+			"cache_write": 6_000,
+			"output":      2_000,
+		},
+	})
+
+	d.observeOperationTelemetry(protocol.Command{
+		OperationID: "op-ctx-1",
+		RuntimeType: "claude",
+	}, payload)
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 1 {
+		t.Fatalf("requests len = %d, want 1", len(summary.Requests))
+	}
+	req := summary.Requests[0]
+	// Total prompt tokens = 2,000 + 30,000 + 6,000 = 38,000; total with output = 40,000 / 200,000 = 20.0%.
+	if req.PromptTokens != 38_000 {
+		t.Fatalf("PromptTokens = %d, want 38000", req.PromptTokens)
+	}
+	if req.CachedPromptTokens != 30_000 {
+		t.Fatalf("CachedPromptTokens = %d, want 30000", req.CachedPromptTokens)
+	}
+	if req.DecodedTokens != 2_000 {
+		t.Fatalf("DecodedTokens = %d, want 2000", req.DecodedTokens)
+	}
+	if req.ContextUsedPct == nil || *req.ContextUsedPct != 20.0 {
+		t.Fatalf("ContextUsedPct = %v, want 20.0", req.ContextUsedPct)
+	}
+
+	if got := d.resolveTelemetryContextWindow("claude", "claude-opus-4-6[1m]"); got != 1_000_000 {
+		t.Fatalf("1m subscription window = %d, want 1000000", got)
+	}
+	if got := d.resolveTelemetryContextWindow("pi", "localmodels-library/localmodels-lib-qwen3/Qwen3-32B"); got != 32768 {
+		t.Fatalf("pi normalized window = %d, want 32768", got)
+	}
+}
+
+func TestRunModelInvokeTelemetryUsesResolvedContextWindow(t *testing.T) {
+	tracker := telemetry.NewTracker(func() time.Time { return time.UnixMilli(20_000) })
+	d := &Daemon{
+		computerID:       "comp-1",
+		telemetryTracker: tracker,
+		modelInvokes:     map[string]*modelInvoke{},
+		runtimeDiagnostics: json.RawMessage(`[
+			{"type":"codex","status":"ready","models":[
+				{"id":"gpt-5.4","label":"GPT-5.4","context_window":100000}
+			]}
+		]`),
+		modelInvoker: &stubModelInvoker{
+			result: provider.ModelInvokeResult{
+				Outcome: provider.ModelInvokeCompleted,
+				Text:    "ok",
+				Model:   "gpt-5.4",
+				Usage: &provider.ModelInvokeUsage{
+					InputTokens:           25_000,
+					CachedInputTokens:     20_000,
+					CacheWriteInputTokens: 5_000,
+					OutputTokens:          5_000,
+				},
+			},
+		},
+	}
+
+	stream := &telemetryTestStream{}
+	ctx, cancel := context.WithCancel(context.Background())
+	entry := &modelInvoke{id: "inv-1", cancel: cancel}
+	d.modelInvokes[entry.id] = entry
+
+	d.runModelInvoke(ctx, stream, protocol.Command{
+		CommandID:       "cmd-1",
+		RunnerID:        "comp-1",
+		RuntimeType:     "codex",
+		ProtocolVersion: protocol.Version,
+	}, modelInvokeRequest{
+		InvokeID:        "inv-1",
+		Model:           "gpt-5.4",
+		Mode:            provider.ModelInvokeText,
+		ReasoningEffort: "low",
+		Input:           "hello",
+		TimeoutMS:       5000,
+	}, entry, time.UnixMilli(19_000))
+
+	summary := tracker.Summary()
+	if len(summary.Requests) != 1 {
+		t.Fatalf("requests len = %d, want 1", len(summary.Requests))
+	}
+	req := summary.Requests[0]
+	// (25,000 + 5,000) / 100,000 = 30.0%
+	if req.PromptTokens != 25_000 || req.ContextUsedPct == nil || *req.ContextUsedPct != 30.0 {
+		t.Fatalf("req = %+v, want prompt=25000 context_used_pct=30.0", req)
 	}
 }

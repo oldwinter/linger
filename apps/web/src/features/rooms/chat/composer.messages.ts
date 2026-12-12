@@ -185,4 +185,41 @@ export const composerMessages = defineMessages("composer", {
     "Messages are synced from {channel}. Continue this conversation in {channel}.",
   channelIMessage: "iMessage",
   channelWeChat: "WeChat",
+
+  // Context occupancy ring & breakdown popover in the composer.
+  contextGaugeAriaExact:
+    "Context occupancy: {percent}% ({used} of {window} tokens)",
+  contextGaugeAriaUsedOnly: "Context usage: {used} tokens",
+  contextGaugeAriaCompacted: "Context compacted, awaiting next turn",
+  contextGaugeAriaUnavailable: "Context occupancy unavailable",
+  contextHeadlineExact: "{used} / {window} tokens · {percent}%",
+  contextHeadlineUsedOnly: "{used} tokens used",
+  contextHeadlineCompacted: "Compacted · awaiting next turn",
+  contextHeadlineUnavailableByor: "Context unavailable (BYOR)",
+  contextHeadlineUnavailableEmpty: "No turn usage yet",
+  contextCompactsNear: "Auto-compacts near {threshold}",
+  contextHardwareTelemetryLink: "Hardware telemetry →",
+  contextChannelLocal: "Local",
+  contextChannelSubscription: "Subscription",
+  contextChannelApi: "API",
+  contextBarAria: "Token context breakdown",
+  contextSegmentCacheRead: "Cache read",
+  contextSegmentUncachedInput: "Uncached input",
+  contextSegmentCacheWrite: "Cache write",
+  contextSegmentOutput: "Output",
+  contextSegmentOutputWithReasoning: "Output + reasoning",
+  contextMetricCacheHit: "Cache hit",
+  contextMetricSessionTotal: "Session total",
+  contextMetricCompactions: "Compactions",
+  contextMetricTier: "Context tier",
+  contextSessionTokensValue: "{tokens} tok",
+  contextTierFull: "Full",
+  contextTierCompact: "Compact",
+  contextTierMinimal: "Minimal",
+  contextUnavailableDetailByor:
+    "External BYOR runtimes do not report live token occupancy to LingerX.",
+  contextUnavailableDetailEmpty:
+    "Send a message to measure context window occupancy for this session.",
+  contextStaleDetail:
+    "This session was compacted or reset. Occupancy updates after the next turn.",
 });

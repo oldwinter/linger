@@ -12,6 +12,7 @@ import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
 import { HeaderAlertNotice } from "@/components/ui/header-alert-notice";
 import { Icon } from "@/components/ui/icon";
+import { SegmentedBar } from "@/components/ui/telemetry-viz";
 import {
   formatSystemModelTarget,
   useSystemModelRoutes,
@@ -237,6 +238,12 @@ export function WikiRefreshDiagnosticsBar({
 
   const latest = diagnostics?.latest_refresh;
   const sources = diagnostics?.sources;
+  const sourcePipelineTotal = sources
+    ? sources.published_count +
+      sources.pending_count +
+      sources.deferred_count +
+      sources.excluded_count
+    : 0;
   const collections = diagnostics?.collections;
   const errorCode = latest?.error_code ?? failureReason;
   const isConflicted = latest?.status === "conflicted";
@@ -379,6 +386,46 @@ export function WikiRefreshDiagnosticsBar({
           </button>
         </div>
       </div>
+
+      {sources && sourcePipelineTotal > 0 ? (
+        <div className="mt-2.5" data-testid="wiki-source-pipeline-bar">
+          <SegmentedBar
+            ariaLabel={t(m.diagSourcePipelineAria)}
+            height="xs"
+            segments={[
+              {
+                id: "published",
+                label: t(m.diagMetricPublished),
+                value: sources.published_count,
+                color: "var(--telemetry-ok)",
+                formattedValue: String(sources.published_count),
+              },
+              {
+                id: "pending",
+                label: t(m.diagMetricPending),
+                value: sources.pending_count,
+                color: "hsl(var(--town-info))",
+                formattedValue: String(sources.pending_count),
+              },
+              {
+                id: "deferred",
+                label: t(m.diagMetricDeferred),
+                value: sources.deferred_count,
+                color: "var(--telemetry-warn)",
+                formattedValue: String(sources.deferred_count),
+              },
+              {
+                id: "excluded",
+                label: t(m.diagMetricExcluded),
+                value: sources.excluded_count,
+                color: "hsl(var(--town-muted-foreground) / 0.35)",
+                formattedValue: String(sources.excluded_count),
+              },
+            ]}
+            total={sourcePipelineTotal}
+          />
+        </div>
+      ) : null}
 
       {actionFeedback ? (
         <p

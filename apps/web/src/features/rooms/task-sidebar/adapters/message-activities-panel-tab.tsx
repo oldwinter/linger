@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity01Icon,
@@ -10,6 +10,8 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { RuntimeHistoryView } from "./runtime-history-view";
+import { extractTurnTelemetry } from "./native-activity-records";
+import { TurnTelemetryHeader } from "./turn-telemetry-header";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
@@ -66,6 +68,17 @@ export function MessageActivitiesPanelTab({
     staleTime: 30_000,
   });
   const loading = activities.isPending;
+  const availableRecords =
+    activities.data?.status === "available"
+      ? activities.data.records
+      : undefined;
+  const turnTelemetry = useMemo(
+    () =>
+      availableRecords && availableRecords.length > 0
+        ? extractTurnTelemetry(availableRecords)
+        : null,
+    [availableRecords],
+  );
   // Polling stays silent; only an explicit refresh shows progress.
   const [refreshing, setRefreshing] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -140,6 +153,10 @@ export function MessageActivitiesPanelTab({
             )}
           </button>
         </header>
+
+        {turnTelemetry ? (
+          <TurnTelemetryHeader telemetry={turnTelemetry} />
+        ) : null}
 
         <div
           ref={scrollRef}

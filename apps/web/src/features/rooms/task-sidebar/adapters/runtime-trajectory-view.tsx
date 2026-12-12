@@ -3,6 +3,10 @@ import { Fragment, useId, useMemo, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import {
+  formatCompactTokens,
+  formatDurationMs,
+} from "@/components/ui/telemetry-viz";
+import {
   activityDetailFields,
   activityJSONInputText,
   copyActivityFields,
@@ -34,6 +38,7 @@ import { runtimeStatusMessages } from "../../runtime-status/runtime-status.messa
 import {
   activityMessageText,
   asObject,
+  extractCompactionInfo,
   indexToolCalls,
   isAssistantMessage,
   isEventRecord,
@@ -43,10 +48,12 @@ import {
   nativeOutput,
   nativePayload,
   nativeToolResultFailed,
+  pairDurationMs,
   parseObject,
   reasoningText,
   stringValue,
   thinkingSummary,
+  type ActivityCompactionInfo,
 } from "./native-activity-records";
 import { runPanelMessages as m } from "./run-panel.messages";
 
@@ -67,6 +74,7 @@ type TrajectoryItem =
   | { key: string; kind: "note"; text: string }
   | { key: string; kind: "reply"; text: string }
   | { key: string; kind: "omitted" }
+  | { info: ActivityCompactionInfo; key: string; kind: "compaction" }
   | { key: string; kind: "call"; call: TrajectoryCall };
 
 interface TrajectoryCall {
@@ -74,6 +82,8 @@ interface TrajectoryCall {
   detail: string;
   /** Lines added and removed, shown as a diff on succeeded edits or as attempted changes on failed edits. */
   diff?: string;
+  /** Elapsed milliseconds between paired tool_call and tool_result timestamps. */
+  durationMs?: number;
   /** Whether the native result reported failure, denial, or cancellation. */
   failed: boolean;
   /** The full input, when it says more than the detail. */
@@ -132,6 +142,8 @@ export function RuntimeTrajectoryView({
           <li className="py-1 text-xs text-app-muted" key={item.key}>
             {t(m.recordOmittedTooLarge)}
           </li>
+        ) : item.kind === "compaction" ? (
+          <TrajectoryCompactionMilestone info={item.info} key={item.key} />
         ) : item.call.messageText && !item.call.failed && !item.call.pending ? (
           <ActivityMessageOutput key={item.key} text={item.call.messageText} />
         ) : (
@@ -175,6 +187,15 @@ function TrajectoryCallRow({ call }: { call: TrajectoryCall }) {
       {titleText}
     </span>
   );
+  const durationBadge =
+    call.durationMs !== undefined ? (
+      <span
+        className="shrink-0 font-mono text-[11px] text-app-muted tabular-nums"
+        data-testid="trajectory-tool-duration"
+      >
+        {formatDurationMs(call.durationMs)}
+      </span>
+    ) : null;
   const failedBadge = call.failed ? (
     <ActivityStatusBadge label={t(runtimeStatusMessages.outcomeFailed)} />
   ) : null;
@@ -193,6 +214,7 @@ function TrajectoryCallRow({ call }: { call: TrajectoryCall }) {
             <Icon icon={glyph} size={14} />
           </span>
           {label}
+          {durationBadge}
           {failedBadge}
         </div>
       </li>
@@ -230,6 +252,7 @@ function TrajectoryCallRow({ call }: { call: TrajectoryCall }) {
           <Icon icon={glyph} size={14} />
         </span>
         {label}
+        {durationBadge}
         {failedBadge}
         <span
           aria-hidden="true"
@@ -363,6 +386,18 @@ function trajectoryItems(
         kind: record.phase === "commentary" ? "note" : "reply",
         text: activityMessageText(t, record),
       });
+    } else if (record.category === "compaction") {
+      const info = extractCompactionInfo(record);
+      const previous = items.at(-1);
+      if (previous?.kind === "compaction") {
+        previous.info = {
+          preTokens: previous.info.preTokens ?? info.preTokens,
+          postTokens: previous.info.postTokens ?? info.postTokens,
+          summary: previous.info.summary ?? info.summary,
+        };
+      } else {
+        items.push({ info, key, kind: "compaction" });
+      }
     } else if (
       record.category === "tool_call" ||
       record.category === "tool_result"
@@ -421,7 +456,9 @@ function trajectoryCall(
     ? nativeToolResultFailed(result)
     : nativeToolResultFailed(record);
   const settled = Boolean(result) || payload?.status === "completed" || failed;
+  const durationMs = pairDurationMs(record, result);
   const base = {
+    ...(durationMs !== undefined ? { durationMs } : {}),
     failed,
     output: result ? nativeOutput(result) : undefined,
     pending: live && !settled,
@@ -581,6 +618,46 @@ function changeListLines(changes: readonly unknown[]) {
       return [prefix(content, mark)];
     })
     .join("\n\n");
+}
+
+function TrajectoryCompactionMilestone({
+  info,
+}: {
+  info: ActivityCompactionInfo;
+}) {
+  const { t } = useTranslation();
+  const label =
+    info.preTokens && info.postTokens
+      ? t(m.compactedContextRange, {
+          before: formatCompactTokens(info.preTokens),
+          after: formatCompactTokens(info.postTokens),
+        })
+      : info.preTokens
+        ? t(m.compactedContextBefore, {
+            before: formatCompactTokens(info.preTokens),
+          })
+        : t(m.compactedContext);
+
+  return (
+    <li
+      className="my-1 flex items-center gap-2"
+      data-testid="trajectory-compaction-milestone"
+    >
+      <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+      <span
+        className="inline-flex items-center gap-1.5 rounded-[4px] bg-muted px-2 py-0.5 text-[11px] font-medium text-secondary-foreground tabular-nums"
+        title={info.summary}
+      >
+        <span
+          aria-hidden="true"
+          className="size-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: "var(--telemetry-compressed)" }}
+        />
+        <span>{label}</span>
+      </span>
+      <span aria-hidden="true" className="h-px flex-1 bg-border/70" />
+    </li>
+  );
 }
 
 function patchFiles(patch: string) {

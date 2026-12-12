@@ -79,4 +79,26 @@ export const activityPanelMessages = defineMessages("activityPanel", {
   agentWorking: "Agent working",
   // The dialog that reads a delegated Task like a conversation.
   taskConversation: "Task conversation",
+  // Sticky Turn Telemetry Header in Message Activities panel.
+  turnTelemetryAria: "Turn telemetry summary",
+  turnTokensCount: "{tokens} tok",
+  turnCacheHit: "Cache {percent}%",
+  turnToolsCount: {
+    one: "{count} tool",
+    other: "{count} tools",
+  },
+  turnFailedCount: "{count} failed",
+  turnCompactionsCount: {
+    one: "{count} compaction",
+    other: "{count} compactions",
+  },
+  turnContextGrowthAria: "Context usage growth across {steps} steps",
+  turnTokenBarAria: "Turn token and cache breakdown",
+  turnSegmentCacheRead: "Cache read",
+  turnSegmentUncached: "Uncached",
+  turnSegmentCacheWrite: "Cache write",
+  turnSegmentReply: "Reply",
+  turnWaterfallShow: "Timings",
+  turnWaterfallHide: "Hide timings",
+  turnWaterfallAria: "Tool call duration waterfall",
 });

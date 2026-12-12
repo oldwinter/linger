@@ -39,6 +39,7 @@ import { tenantSideChatsQueryKey } from "./side-chat/side-chat-queries";
 import {
   anotherMeQueryKey,
   isTenantTeamHubQuery,
+  roomContextTelemetryQueryKey,
   roomQueriesKey,
   roomQueryKey,
   tenantActorsQueryKey,
@@ -133,9 +134,14 @@ async function applyRoomEvent(
         ])
       : undefined,
     event.event_type === "agent_run.status_changed"
-      ? refreshQueriesInBackground(queryClient, {
-          queryKey: privacyRouterTenantQueryKey(tenantId),
-        })
+      ? Promise.all([
+          refreshQueriesInBackground(queryClient, {
+            queryKey: privacyRouterTenantQueryKey(tenantId),
+          }),
+          refreshQueriesInBackground(queryClient, {
+            queryKey: roomContextTelemetryQueryKey(tenantId, event.room_id),
+          }),
+        ])
       : undefined,
     event.event_type === "card.changed"
       ? refreshActiveQueries(queryClient, [needsYouInboxQueryKey(tenantId)])
@@ -200,6 +206,7 @@ async function applyInvalidation(
         tenantRoomActivityQueryKey(tenantId),
         tenantSideChatsQueryKey(tenantId),
         needsYouInboxQueryKey(tenantId),
+        ...(hint.id ? [roomContextTelemetryQueryKey(tenantId, hint.id)] : []),
       ]);
       return;
     case "herdr-core":
