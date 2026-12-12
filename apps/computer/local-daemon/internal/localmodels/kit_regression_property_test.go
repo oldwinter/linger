@@ -35,10 +35,8 @@ type propRollbackMockBackend struct {
 func (b *propRollbackMockBackend) Name() string { return "prop-mock" }
 
 func (b *propRollbackMockBackend) Snapshot(ctx context.Context, _ time.Time) (wire.LocalModelsSnapshot, []DirectPiModelSpec, error) {
-	n := b.calls.Add(1)
-	if n == 1 {
-		// Force post-swap live verification to fail and trigger rollback.
-		return wire.LocalModelsSnapshot{Available: false}, nil, errors.New("simulated post-swap failure")
+	if b.calls.Add(1) > 1 {
+		return wire.LocalModelsSnapshot{Available: false}, nil, nil
 	}
 	_, hasDL := ctx.Deadline()
 	b.rollbackHasDL.Store(hasDL)

@@ -1,6 +1,11 @@
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { inspectSetup, type SetupOptions } from "./setup-plan.js";
+import {
+  inspectSetup,
+  isBlockedOnlyByMemoryOrPlan,
+  resolveSetupLocalModels,
+  type SetupOptions,
+} from "./setup-plan.js";
 import { WINDOWS_PRIVATE_PATH_UNSAFE } from "./windows-private.js";
 
 const noDaemon = async () => null;
@@ -201,13 +206,7 @@ it("recommends the next daemon runtime while the local plan waits for free memor
         message: "Close other programs before installing.",
       },
     ],
-    selectedGpuIndex: null,
-    estimate: {
-      model: "",
-      downloadBytes: null,
-      diskBytes: null,
-      memoryBytes: null,
-    },
+    estimate: { model: "upstream-model" },
   });
   expect(report.localModels).not.toHaveProperty("memory");
   expect(report.recommendation).toBe("codex");
@@ -265,13 +264,7 @@ it("reads the tool's blocked-now state and memory counts", async () => {
       vramFreeBytes: 3,
       vramRequiredBytes: 8,
     },
-    selectedGpuIndex: null,
-    estimate: {
-      model: "",
-      downloadBytes: null,
-      diskBytes: null,
-      memoryBytes: null,
-    },
+    estimate: { model: "upstream-model" },
   });
   expect(report.recommendation).toBe("claude");
   // The tool's state wins over the older marks; null fields stay out.
@@ -1386,98 +1379,583 @@ it("keeps bundled Pi excluded from both localmodels and daemon setup inspection"
   expect(daemonBacked.recommendation).toBe("claude");
 });
 
-it("omits speculative 27B capacity plans while tight memory holds a 24 GB Apple Silicon Mac, and picks the live model once memory frees", async () => {
-  const GiB = 1024 ** 3;
-  const macFacts = {
-    platform: "darwin",
-    arch: "arm64",
-    ram: { total_bytes: 24 * GiB },
-    disk: { free_bytes: 200 * GiB },
-    gpus: [],
-  };
-  const tightReport = await inspectWithoutDaemon({
-    runDaemon: runner({
-      ...upstream(false),
-      facts: macFacts,
-      stack: {
-        available: false,
-        state: "blocked-now",
-        hardwareCapable: true,
-        basis: "capacity",
-        memory: {
-          ramAvailableBytes: Math.round(3.2 * GiB),
-          ramRequiredBytes: Math.round(20.8 * GiB),
+it("promotes a fitting library model when legacy stack reports blocked-now (localmodels 0.2.0 16GB Mac at 8.3GB free)", async () => {
+  const GIB = 1024 ** 3;
+  const freeRam = Math.round(8.3 * GIB);
+  const ornithReq = Math.round(12.4 * GIB);
+  const report = await inspectWithoutDaemon({
+    runDaemon: vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        schema: "linger.localmodels-setup-inspect/v1",
+        ok: true,
+        forks: 1,
+        include_models: true,
+        report: {
+          schema: "localmodels.setup-report/v1",
+          facts: {
+            platform: "darwin",
+            arch: "arm64",
+            ram: { total_bytes: 16 * GIB },
+            disk: { free_bytes: 186 * GIB },
+            gpus: [],
+          },
+          stack: {
+            available: false,
+            state: "blocked-now",
+            hardwareCapable: true,
+            basis: "capacity",
+            memory: {
+              ramAvailableBytes: freeRam,
+              ramRequiredBytes: ornithReq,
+            },
+            reasons: [
+              {
+                code: "free-memory-required",
+                message: "Not enough free memory.",
+                freeBytes: freeRam,
+                requiredBytes: ornithReq,
+              },
+            ],
+            plan: {
+              llm: {
+                model: { id: "ornith-1.5-9b", quant: "Q4_K_M" },
+                placement: { gpus: [] },
+              },
+              budget: {
+                download_bytes: Math.round(5.5 * GIB),
+                disk_needed_bytes: Math.round(5.9 * GIB),
+                ram_needed_bytes: ornithReq,
+              },
+            },
+          },
         },
-        reasons: [
-          {
-            code: "free-memory-required",
-            message: "Close other apps before installing.",
-            freeBytes: Math.round(3.2 * GiB),
-            requiredBytes: Math.round(20.8 * GiB),
+        library: {
+          schema: "localmodels.library-status/v1",
+          host: {
+            platform: "darwin",
+            arch: "arm64",
+            ram_total_bytes: 16 * GIB,
+            ram_available_bytes: freeRam,
           },
-        ],
-        plan: {
-          llm: {
-            model: { id: "qwen3.8-27b-iq3s:UD-IQ3_S" },
-            placement: { gpus: [] },
-          },
-          budget: {
-            download_bytes: Math.round(12.1 * GiB),
-            disk_needed_bytes: Math.round(13 * GiB),
-            ram_needed_bytes: Math.round(20.8 * GiB),
-          },
+          models: [
+            {
+              id: "ornith-1.5-9b:Q4_K_M",
+              name: "Ornith 1.5 9B (Q4_K_M)",
+              display_name: "Ornith 1.5 9B",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: false,
+              recommended: true,
+              download_bytes: Math.round(5.5 * GIB),
+              memory_bytes: Math.round(9.5 * GIB),
+              minimum_memory_bytes: ornithReq,
+              availability: { downloadable: true },
+            },
+            {
+              id: "spark-x2.6-4b-q4km:Q4_K_M",
+              name: "Spark X2.6 4B (Q4_K_M)",
+              display_name: "Spark X2.6 4B",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: true,
+              recommended: false,
+              quality_score: 44,
+              suitability_rank: 1,
+              download_bytes: Math.round(2.8 * GIB),
+              memory_bytes: Math.round(4.8 * GIB),
+              minimum_memory_bytes: Math.round(6.2 * GIB),
+              availability: { downloadable: true },
+            },
+          ],
         },
-      },
-      recommendation: "codex",
-    }),
+      }),
+      stderr: "",
+    })),
   });
-  expect(tightReport.localModels).toMatchObject({
+
+  expect(report.localModels).toMatchObject({
+    eligible: true,
+    state: "ready",
+    hardwareCapable: true,
+    reasons: [],
+    selectedGpuIndex: null,
+    libraryModel: "spark-x2.6-4b-q4km:Q4_K_M",
+    estimate: {
+      model: "Spark X2.6 4B",
+      downloadBytes: Math.round(2.8 * GIB),
+      diskBytes: Math.round(2.8 * GIB),
+      memoryBytes: Math.round(4.8 * GIB),
+    },
+  });
+  expect(report.localModels).not.toHaveProperty("basis");
+  expect(report.localModels).not.toHaveProperty("memory");
+  expect(report.recommendation).toBe("local-models");
+});
+
+it("keeps fixed localmodels ready Spark plan and handles genuinely low RAM (5.5GB free, zero fitting models)", async () => {
+  const GIB = 1024 ** 3;
+  // Fixed localmodels: stack.state="ready" with Spark 4B
+  const readySpark = await inspectWithoutDaemon({
+    runDaemon: vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        schema: "linger.localmodels-setup-inspect/v1",
+        ok: true,
+        forks: 1,
+        include_models: true,
+        report: {
+          schema: "localmodels.setup-report/v1",
+          facts: {
+            platform: "darwin",
+            arch: "arm64",
+            ram: { total_bytes: 16 * GIB },
+            disk: { free_bytes: 186 * GIB },
+            gpus: [],
+          },
+          stack: {
+            available: true,
+            state: "ready",
+            hardwareCapable: true,
+            reasons: [],
+            plan: {
+              llm: {
+                model: { id: "spark-x2.6-4b-q4km", quant: "Q4_K_M" },
+                placement: { gpus: [] },
+              },
+              budget: {
+                download_bytes: Math.round(2.8 * GIB),
+                disk_needed_bytes: Math.round(3.0 * GIB),
+                ram_needed_bytes: Math.round(4.8 * GIB),
+              },
+            },
+          },
+        },
+        library: {
+          schema: "localmodels.library-status/v1",
+          host: {
+            platform: "darwin",
+            arch: "arm64",
+            ram_total_bytes: 16 * GIB,
+            ram_available_bytes: Math.round(8.3 * GIB),
+          },
+          models: [
+            {
+              id: "spark-x2.6-4b-q4km:Q4_K_M",
+              name: "Spark X2.6 4B (Q4_K_M)",
+              display_name: "Spark X2.6 4B",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: true,
+              recommended: true,
+              download_bytes: Math.round(2.8 * GIB),
+              memory_bytes: Math.round(4.8 * GIB),
+              availability: { downloadable: true },
+            },
+          ],
+        },
+      }),
+      stderr: "",
+    })),
+  });
+  expect(readySpark.localModels).toMatchObject({
+    eligible: true,
+    state: "ready",
+    libraryModel: "spark-x2.6-4b-q4km:Q4_K_M",
+    estimate: { model: "spark-x2.6-4b-q4km" },
+  });
+  expect(readySpark.recommendation).toBe("local-models");
+
+  // Genuinely low RAM (5.5 GiB free, zero fitting models)
+  const freeRam55 = Math.round(5.5 * GIB);
+  const sparkMin = Math.round(6.2 * GIB);
+  const ornithReq = Math.round(12.4 * GIB);
+  const lowRam = await inspectWithoutDaemon({
+    runDaemon: vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        schema: "linger.localmodels-setup-inspect/v1",
+        ok: true,
+        forks: 1,
+        include_models: true,
+        report: {
+          schema: "localmodels.setup-report/v1",
+          facts: {
+            platform: "darwin",
+            arch: "arm64",
+            ram: { total_bytes: 16 * GIB },
+            disk: { free_bytes: 186 * GIB },
+            gpus: [],
+          },
+          stack: {
+            available: false,
+            state: "blocked-now",
+            hardwareCapable: true,
+            basis: "capacity",
+            memory: {
+              ramAvailableBytes: freeRam55,
+              ramRequiredBytes: ornithReq,
+            },
+            reasons: [
+              {
+                code: "free-memory-required",
+                message: "Not enough free memory.",
+                freeBytes: freeRam55,
+                requiredBytes: ornithReq,
+              },
+            ],
+            plan: {
+              llm: {
+                model: { id: "ornith-1.5-9b", quant: "Q4_K_M" },
+                placement: { gpus: [] },
+              },
+              budget: {
+                download_bytes: Math.round(5.5 * GIB),
+                disk_needed_bytes: Math.round(5.9 * GIB),
+                ram_needed_bytes: ornithReq,
+              },
+            },
+          },
+        },
+        library: {
+          schema: "localmodels.library-status/v1",
+          host: {
+            platform: "darwin",
+            arch: "arm64",
+            ram_total_bytes: 16 * GIB,
+            ram_available_bytes: freeRam55,
+          },
+          models: [
+            {
+              id: "spark-x2.6-4b-q4km:Q4_K_M",
+              name: "Spark X2.6 4B (Q4_K_M)",
+              display_name: "Spark X2.6 4B",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: false,
+              download_bytes: Math.round(2.8 * GIB),
+              memory_bytes: Math.round(4.8 * GIB),
+              minimum_memory_bytes: sparkMin,
+              availability: { downloadable: true },
+            },
+            {
+              id: "ornith-1.5-9b:Q4_K_M",
+              name: "Ornith 1.5 9B (Q4_K_M)",
+              display_name: "Ornith 1.5 9B",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: false,
+              download_bytes: Math.round(5.5 * GIB),
+              memory_bytes: Math.round(9.5 * GIB),
+              minimum_memory_bytes: ornithReq,
+              availability: { downloadable: true },
+            },
+          ],
+        },
+      }),
+      stderr: "",
+    })),
+  });
+  expect(lowRam.localModels).toMatchObject({
     eligible: false,
     state: "blocked-now",
     hardwareCapable: true,
     basis: "capacity",
-    selectedGpuIndex: null,
+    libraryModel: "spark-x2.6-4b-q4km:Q4_K_M",
     estimate: {
-      model: "",
-      downloadBytes: null,
-      diskBytes: null,
-      memoryBytes: null,
+      model: "Spark X2.6 4B",
+      memoryBytes: sparkMin,
     },
     memory: {
-      ramAvailableBytes: Math.round(3.2 * GiB),
-      ramRequiredBytes: Math.round(20.8 * GiB),
+      ramAvailableBytes: freeRam55,
+      ramRequiredBytes: sparkMin,
     },
+    reasons: [
+      {
+        code: "free-memory-required",
+        freeBytes: freeRam55,
+        requiredBytes: sparkMin,
+      },
+    ],
   });
-  expect(tightReport.recommendation).toBe("claude");
+  expect(lowRam.recommendation).toBe("claude");
+});
 
-  const freedReport = await inspectWithoutDaemon({
-    runDaemon: runner({
-      ...upstream(true),
-      facts: macFacts,
-      stack: {
-        available: true,
-        state: "ready",
-        hardwareCapable: true,
-        reasons: [],
-        plan: {
-          llm: {
-            model: { id: "spark-x2.6-4b" },
-            placement: { gpus: [] },
-          },
-          budget: {
-            download_bytes: Math.round(2.6 * GiB),
-            disk_needed_bytes: Math.round(3.1 * GiB),
-            ram_needed_bytes: Math.round(4.9 * GiB),
+it("does not bypass non-memory stack blockers even when library lists a fitting model", async () => {
+  const GIB = 1024 ** 3;
+  const report = await inspectWithoutDaemon({
+    runDaemon: vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        schema: "linger.localmodels-setup-inspect/v1",
+        ok: true,
+        forks: 1,
+        include_models: true,
+        report: {
+          ...upstream(false),
+          stack: {
+            available: false,
+            state: "blocked-now",
+            hardwareCapable: true,
+            reasons: [
+              {
+                code: "gateway-port-in-use",
+                message: "Port in use",
+              },
+            ],
+            plan: null,
           },
         },
-      },
-      recommendation: "local-models",
-    }),
+        library: {
+          schema: "localmodels.library-status/v1",
+          host: {
+            platform: "darwin",
+            arch: "arm64",
+            ram_total_bytes: 16 * GIB,
+            ram_available_bytes: 10 * GIB,
+          },
+          models: [
+            {
+              id: "spark-x2.6-4b-q4km:Q4_K_M",
+              name: "Spark X2.6 4B (Q4_K_M)",
+              quant: "Q4_K_M",
+              fit: "unified",
+              fits_now: true,
+              download_bytes: Math.round(2.8 * GIB),
+              memory_bytes: Math.round(4.8 * GIB),
+              availability: { downloadable: true },
+            },
+          ],
+        },
+      }),
+      stderr: "",
+    })),
   });
-  expect(freedReport.localModels).toMatchObject({
+  expect(report.localModels).toMatchObject({
+    eligible: false,
+    state: "blocked-now",
+    reasons: [{ code: "gateway-port-in-use" }],
+  });
+});
+
+it("does not promote pre-fits_now library rows over a stack hold unless already loaded", async () => {
+  const GIB = 1024 ** 3;
+  const freeRam = Math.round(8.3 * GIB);
+  const reqRam = Math.round(12.4 * GIB);
+  const runWithRow = (modelRow: Record<string, unknown>) =>
+    inspectWithoutDaemon({
+      runDaemon: vi.fn(async () => ({
+        code: 0,
+        stdout: JSON.stringify({
+          schema: "linger.localmodels-setup-inspect/v1",
+          ok: true,
+          forks: 1,
+          include_models: true,
+          report: {
+            ...upstream(false),
+            stack: {
+              available: false,
+              state: "blocked-now",
+              hardwareCapable: true,
+              basis: "capacity",
+              memory: {
+                ramAvailableBytes: freeRam,
+                ramRequiredBytes: reqRam,
+              },
+              reasons: [
+                {
+                  code: "free-memory-required",
+                  message: "Not enough free memory.",
+                  freeBytes: freeRam,
+                  requiredBytes: reqRam,
+                },
+              ],
+              plan: null,
+            },
+          },
+          library: {
+            schema: "localmodels.library-status/v1",
+            host: {
+              platform: "darwin",
+              arch: "arm64",
+              ram_total_bytes: 16 * GIB,
+              ram_available_bytes: freeRam,
+            },
+            models: [modelRow],
+          },
+        }),
+        stderr: "",
+      })),
+    });
+
+  // Pre-fits_now row (absent, downloadable, omits fits_now): must keep the stack hold.
+  const preFitsNow = await runWithRow({
+    id: "spark-x2.6-4b-q4km:Q4_K_M",
+    name: "Spark X2.6 4B (Q4_K_M)",
+    quant: "Q4_K_M",
+    state: "absent",
+    fit: "unified",
+    download_bytes: Math.round(2.8 * GIB),
+    memory_bytes: Math.round(4.8 * GIB),
+    availability: { downloadable: true },
+  });
+  expect(preFitsNow.localModels).toMatchObject({
+    eligible: false,
+    state: "blocked-now",
+    reasons: [{ code: "free-memory-required" }],
+  });
+
+  // Pre-fits_now row that is already loaded: confirmed running, promotes cleanly.
+  const alreadyLoaded = await runWithRow({
+    id: "spark-x2.6-4b-q4km:Q4_K_M",
+    name: "Spark X2.6 4B (Q4_K_M)",
+    display_name: "Spark X2.6 4B",
+    quant: "Q4_K_M",
+    state: "loaded",
+    fit: "unified",
+    download_bytes: Math.round(2.8 * GIB),
+    memory_bytes: Math.round(4.8 * GIB),
+    availability: { downloadable: true },
+  });
+  expect(alreadyLoaded.localModels).toMatchObject({
     eligible: true,
     state: "ready",
-    estimate: { model: "spark-x2.6-4b" },
+    libraryModel: "spark-x2.6-4b-q4km:Q4_K_M",
+    estimate: { model: "Spark X2.6 4B" },
   });
-  expect(freedReport.recommendation).toBe("local-models");
+});
+
+it("requires non-empty memory reasons in isBlockedOnlyByMemoryOrPlan and guards free-memory synthesis", () => {
+  const GIB = 1024 ** 3;
+  expect(isBlockedOnlyByMemoryOrPlan([])).toBe(false);
+  expect(isBlockedOnlyByMemoryOrPlan([{ code: "free-memory-required" }])).toBe(
+    true,
+  );
+  expect(
+    isBlockedOnlyByMemoryOrPlan([
+      { code: "free-memory-required" },
+      { code: "gateway-port-in-use" },
+    ]),
+  ).toBe(false);
+
+  const baseFacts = {
+    platform: "darwin",
+    arch: "arm64",
+    ram: { total_bytes: 16 * GIB },
+    disk: { free_bytes: 200 * GIB },
+    gpus: [],
+  };
+  const confirmedLibrary = {
+    schema: "localmodels.library-status/v1",
+    models: [
+      {
+        id: "spark-x2.6-4b-q4km:Q4_K_M",
+        fits_now: true,
+        state: "absent",
+      },
+    ],
+  };
+  const fittingChoice = {
+    totalMemoryBytes: 16 * GIB,
+    availableMemoryBytes: 10 * GIB,
+    models: [
+      {
+        library: "spark-x2.6-4b-q4km:Q4_K_M",
+        name: "Spark X2.6 4B (Q4_K_M)",
+        displayName: "Spark X2.6 4B",
+        quant: "Q4_K_M",
+        downloadBytes: Math.round(2.8 * GIB),
+        memoryBytes: Math.round(4.8 * GIB),
+        fits: true,
+        tooLarge: false,
+      },
+    ],
+  };
+
+  // Empty reasons WITHOUT basis: "capacity" must NOT bypass an uncategorized hold.
+  const uncategorized = resolveSetupLocalModels({
+    facts: baseFacts,
+    stack: {
+      available: false,
+      state: "blocked-now",
+      hardwareCapable: true,
+      reasons: [],
+      plan: null,
+    },
+    choices: fittingChoice,
+    library: confirmedLibrary,
+  });
+  expect(uncategorized).toMatchObject({
+    eligible: false,
+    state: "blocked-now",
+    reasons: [],
+  });
+
+  // Empty reasons WITH basis: "capacity" allows library promotion.
+  const capacityOnly = resolveSetupLocalModels({
+    facts: baseFacts,
+    stack: {
+      available: false,
+      state: "blocked-now",
+      hardwareCapable: true,
+      basis: "capacity",
+      reasons: [],
+      plan: null,
+    },
+    choices: fittingChoice,
+    library: confirmedLibrary,
+  });
+  expect(capacityOnly).toMatchObject({
+    eligible: true,
+    state: "ready",
+    libraryModel: "spark-x2.6-4b-q4km:Q4_K_M",
+  });
+
+  // When available RAM already exceeds the unfitting candidate's needsMemoryBytes,
+  // must NOT synthesize a contradictory free-memory-required reason.
+  const nonMemoryPlanRefusal = resolveSetupLocalModels({
+    facts: baseFacts,
+    stack: {
+      available: false,
+      state: "blocked-now",
+      hardwareCapable: true,
+      reasons: [
+        {
+          code: "plan-unavailable",
+          message: "Plan unavailable for another reason.",
+        },
+      ],
+      plan: null,
+    },
+    choices: {
+      totalMemoryBytes: 16 * GIB,
+      availableMemoryBytes: 10 * GIB,
+      models: [
+        {
+          library: "spark-x2.6-4b-q4km:Q4_K_M",
+          name: "Spark X2.6 4B (Q4_K_M)",
+          displayName: "Spark X2.6 4B",
+          quant: "Q4_K_M",
+          downloadBytes: Math.round(2.8 * GIB),
+          memoryBytes: Math.round(4.8 * GIB),
+          needsMemoryBytes: Math.round(6.2 * GIB),
+          fits: false,
+          tooLarge: false,
+        },
+      ],
+    },
+    library: {
+      schema: "localmodels.library-status/v1",
+      models: [
+        {
+          id: "spark-x2.6-4b-q4km:Q4_K_M",
+          fits_now: false,
+          state: "absent",
+        },
+      ],
+    },
+  });
+  expect(nonMemoryPlanRefusal.reasons).toEqual([
+    expect.objectContaining({ code: "plan-unavailable" }),
+  ]);
 });

@@ -1351,27 +1351,106 @@ func (l *Library) FastLoadedSpecsForApply(ctx context.Context, localModelID stri
 // profile, publishes the snapshot, and returns it.
 func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	l.refreshMu.Lock()
+	defer l.refreshMu.Unlock()
 	l.mu.Lock()
 	if l.stoppingCount > 0 {
 		current := l.currentSnapshotLocked()
 		l.mu.Unlock()
-		l.refreshMu.Unlock()
 		return current
 	}
 	startStopGen := l.stopGen
 	l.mu.Unlock()
 	readAfterSettle := l.settled()
 	snapshot, parsedSpecs := l.read(ctx)
+	return l.finishRefreshLocked(ctx, l.currentTool(), snapshot, parsedSpecs, startStopGen, readAfterSettle)
+}
+
+// refreshForKitSwap runs a single live `library status` against candidate
+// newTool while holding refreshMu so concurrent Refresh calls never observe an
+// unverified tool. If status mapping succeeds and does not wipe a previously
+// populated catalog, onVerified swaps ToolHandle before the verified snapshot
+// is committed and synced to Pi.
+func (l *Library) refreshForKitSwap(
+	callerCtx context.Context,
+	verifyCtx context.Context,
+	newTool *Tool,
+	prevAvailable bool,
+	prevModelCount int,
+	stopGenBefore uint64,
+	onVerified func(),
+) error {
+	l.refreshMu.Lock()
+	defer l.refreshMu.Unlock()
+	if stopping, stopGenNow := l.stopState(); stopping || stopGenNow != stopGenBefore {
+		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
+	}
+	if err := callerCtx.Err(); err != nil {
+		return &liveVerifyAbortError{code: "canceled", err: err}
+	}
+	if newTool == nil || !newTool.installed() {
+		return fmt.Errorf("%s: localmodels tool is not installed", CodeToolNotInstalled)
+	}
+	readAfterSettle := l.settled()
+	stdout, exitCode, runErr := l.runOnceWithTool(verifyCtx, newTool, Action{Name: ActionRefresh})
+	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
+		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
+	}
+	if err := callerCtx.Err(); err != nil {
+		return &liveVerifyAbortError{code: "canceled", err: err}
+	}
+	if verifyCtx.Err() != nil {
+		return fmt.Errorf("post-swap library refresh timed out: %w", verifyCtx.Err())
+	}
+	if runErr != nil {
+		return fmt.Errorf("post-swap live status failed: %w", runErr)
+	}
+	if exitCode != 0 {
+		return fmt.Errorf("post-swap live status exited %d", exitCode)
+	}
+	now := l.now()
+	snapshot, parsedSpecs, mapErr := mapStatusWithSpecs(stdout, now)
+	if mapErr != nil {
+		return fmt.Errorf("post-swap live status failed mapping: %w", mapErr)
+	}
+	populateHostModelsDir(&snapshot, newTool)
+	l.restoreCauses(&snapshot)
+	snapshot, parsedSpecs = l.mergeConfiguredBackends(verifyCtx, now, snapshot, parsedSpecs)
+	if prevAvailable && prevModelCount > 0 && len(snapshot.Models) == 0 {
+		return fmt.Errorf("post-swap library refresh returned 0 models (previously %d)", prevModelCount)
+	}
+	if onVerified != nil {
+		onVerified()
+	}
+	newTool.CacheVersion(snapshot.ToolVersion)
+	l.finishRefreshLocked(verifyCtx, newTool, snapshot, parsedSpecs, stopGenBefore, readAfterSettle)
+	if stoppingAfter, stopGenAfter := l.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
+		return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
+	}
+	if err := callerCtx.Err(); err != nil {
+		return &liveVerifyAbortError{code: "canceled", err: err}
+	}
+	if verifyCtx.Err() != nil {
+		return fmt.Errorf("post-swap library refresh timed out: %w", verifyCtx.Err())
+	}
+	return nil
+}
+
+func (l *Library) finishRefreshLocked(
+	ctx context.Context,
+	tool *Tool,
+	snapshot wire.LocalModelsSnapshot,
+	parsedSpecs []DirectPiModelSpec,
+	startStopGen uint64,
+	readAfterSettle bool,
+) wire.LocalModelsSnapshot {
 	if ctx.Err() != nil {
 		// A read cut short by its caller says nothing about the library.
-		l.refreshMu.Unlock()
 		return snapshot
 	}
 	l.mu.Lock()
 	if l.stoppingCount > 0 || l.stopGen != startStopGen {
 		current := l.currentSnapshotLocked()
 		l.mu.Unlock()
-		l.refreshMu.Unlock()
 		return current
 	}
 	l.mu.Unlock()
@@ -1381,7 +1460,6 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	if snapshot.Available {
 		l.reconcileProbes(ctx, &snapshot)
 		if ctx.Err() != nil {
-			l.refreshMu.Unlock()
 			return snapshot
 		}
 		toolStateDir = l.effectiveStateDir()
@@ -1390,7 +1468,6 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
 			l.mu.Unlock()
-			l.refreshMu.Unlock()
 			return current
 		}
 		l.pruneThinkingControlsLocked(rawSpecs)
@@ -1400,7 +1477,6 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		if l.stoppingCount > 0 || l.stopGen != startStopGen {
 			current := l.currentSnapshotLocked()
 			l.mu.Unlock()
-			l.refreshMu.Unlock()
 			return current
 		}
 		l.specs = effectiveSpecs
@@ -1453,7 +1529,6 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	if l.stoppingCount > 0 || l.stopGen != startStopGen {
 		current := l.currentSnapshotLocked()
 		l.mu.Unlock()
-		l.refreshMu.Unlock()
 		return current
 	}
 	if snapshot.Available {
@@ -1505,7 +1580,6 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 		l.catalogChanged()
 	}
 	l.reconcile(committed)
-	l.refreshMu.Unlock()
 	return committed
 }
 
@@ -1934,23 +2008,22 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 				baseSnapshot = unavailable(CodeToolFailed, "localmodels reported a library status outside its contract", now)
 			} else {
 				tool.CacheVersion(snapshot.ToolVersion)
-				// Older localmodels kits omit host.models_dir; derive <base_dir>/models so
-				// Linger's double-nested weights folder is still surfaced accurately.
-				if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && tool.BaseDirectory != "" {
-					modelsDir := clip(filepath.Join(filepath.Clean(tool.BaseDirectory), "models"), 4096)
-					snapshot.Host.ModelsDir = modelsDir
-					if snapshot.Host.ModelsDirExists == nil {
-						info, statErr := os.Stat(modelsDir)
-						exists := statErr == nil && info.IsDir()
-						snapshot.Host.ModelsDirExists = &exists
-					}
-				}
+				populateHostModelsDir(&snapshot, tool)
 				l.restoreCauses(&snapshot)
 				baseSnapshot = snapshot
 				baseSpecs = specs
 			}
 		}
 	}
+	return l.mergeConfiguredBackends(ctx, now, baseSnapshot, baseSpecs)
+}
+
+func (l *Library) mergeConfiguredBackends(
+	ctx context.Context,
+	now time.Time,
+	baseSnapshot wire.LocalModelsSnapshot,
+	baseSpecs []DirectPiModelSpec,
+) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
 	if len(l.backends) == 0 {
 		return baseSnapshot, baseSpecs
 	}
@@ -1966,6 +2039,20 @@ func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectP
 		backendSpecs = append(backendSpecs, specs)
 	}
 	return mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
+}
+
+// populateHostModelsDir derives <base_dir>/models for older localmodels kits
+// that omit host.models_dir so the weights folder is still surfaced accurately.
+func populateHostModelsDir(snapshot *wire.LocalModelsSnapshot, tool *Tool) {
+	if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && tool != nil && tool.BaseDirectory != "" {
+		modelsDir := clip(filepath.Join(filepath.Clean(tool.BaseDirectory), "models"), 4096)
+		snapshot.Host.ModelsDir = modelsDir
+		if snapshot.Host.ModelsDirExists == nil {
+			info, statErr := os.Stat(modelsDir)
+			exists := statErr == nil && info.IsDir()
+			snapshot.Host.ModelsDirExists = &exists
+		}
+	}
 }
 
 // restoreCauses puts each kept cause and refusal detail back on its failed

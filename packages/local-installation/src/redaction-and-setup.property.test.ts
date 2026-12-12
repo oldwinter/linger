@@ -613,8 +613,8 @@ describe("native environment case-insensitive key scrubbing (9882d7406)", () => 
   });
 });
 
-describe("Setup inspect blocked-now estimate suppression and upgrade deduplication (8601eff0e)", () => {
-  it("omits speculative estimate/GPU/upgrade fields when blocked-now or unavailable and never emits upgrade equal to active model", async () => {
+describe("Setup inspect blocked-now model reporting and upgrade deduplication", () => {
+  it("keeps blocked-now model names for free-memory copy, clears unavailable null-plan estimates, and never emits upgrade when ineligible or equal to active model", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom<"ready" | "blocked-now" | "unavailable">(
@@ -715,12 +715,18 @@ describe("Setup inspect blocked-now estimate suppression and upgrade deduplicati
           if (!isReady) {
             expect(report.localModels.eligible).toBe(false);
             expect(report.localModels.state).not.toBe("ready");
-            expect(report.localModels.estimate.model).toBe("");
-            expect(report.localModels.estimate.downloadBytes).toBeNull();
-            expect(report.localModels.estimate.diskBytes).toBeNull();
-            expect(report.localModels.estimate.memoryBytes).toBeNull();
-            expect(report.localModels.selectedGpuIndex).toBeNull();
             expect(report.localModels.upgrade).toBeUndefined();
+            if (state === "unavailable") {
+              expect(report.localModels.estimate.model).toBe("");
+              expect(report.localModels.estimate.downloadBytes).toBeNull();
+              expect(report.localModels.estimate.diskBytes).toBeNull();
+              expect(report.localModels.estimate.memoryBytes).toBeNull();
+              expect(report.localModels.selectedGpuIndex).toBeNull();
+            } else {
+              expect(report.localModels.state).toBe("blocked-now");
+              expect(report.localModels.estimate.model).toBe(planModelId);
+              expect(report.localModels.selectedGpuIndex).toBe(0);
+            }
           } else {
             expect(report.localModels.eligible).toBe(true);
             expect(report.localModels.state).toBe("ready");

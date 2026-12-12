@@ -572,6 +572,7 @@
     "reasonCudaUpdateDriver": "你的 NVIDIA 驱动支持 CUDA {has}，但本地模型需要 {driver}+ 版本 NVIDIA 驱动（CUDA {needs}）。请更新 NVIDIA 显卡驱动（无需安装 CUDA Toolkit），然后选择“重新检查”。",
     "reasonFacts": "LingerX 无法读取这台电脑的内存、磁盘或 GPU 信息。",
     "reasonFreeMemory": "可用内存不足{counts}，请关闭其他应用。",
+    "reasonFreeMemoryModel": "可用内存不足（{model} 需要 {needed}，可用 {free}），请关闭其他应用。",
     "reasonGatewayPortInUse": "本地模型网关端口被其他程序占用。",
     "reasonGpuMemory": "其他程序正在占用 GPU 显存{counts}，请关闭使用 GPU 的应用。",
     "reasonGpuMemoryOf": "其他程序正在占用 GPU {gpu} 的显存{counts}，请关闭使用 GPU 的应用。",
