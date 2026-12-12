@@ -316,8 +316,10 @@ func (h *fakeHerdrHarness) serveWSAttach(w http.ResponseWriter, r *http.Request)
 					_ = rw.Flush()
 					continue
 				}
-				ack, _ := json.Marshal(map[string]any{"type": "attached", "observe": *frame.Observe})
+				ack, _ := json.Marshal(map[string]any{"type": "attached", "observe": *frame.Observe, "rows": 2})
 				writeTestWSFrame(rw, 0x1, ack)
+				// hc repaints its visible rows on a fresh channel, including after a mode switch.
+				writeTestWSFrame(rw, 0x2, []byte("\x18\x1b[!p\x1b[?2026l\x1b[H\x1b[2Jstreamed chunk\x1b[2;1H\x1b[0m\x1b[?9001l"))
 				_ = rw.Flush()
 			}
 		}
@@ -477,6 +479,26 @@ func waitForTerminalEvent(t *testing.T, host *fakeHostBridge, pred func(Terminal
 	return TerminalAttachEventDTO{}
 }
 
+func TestTerminalRepaintKeepsScrollbackAndRepeatedLiveLines(t *testing.T) {
+	st := terminalsRuntimeState{attachBuffer: "history\nold line\nprompt"}
+	paint := herdr.AttachOutput{RepaintRows: 2, Text: "same\r\nprompt\x1b[2;7H"}
+	for range 2 {
+		text, replace := st.applyTerminalOutput(paint, herdr.SanitizeTerminalText(paint.Text))
+		if !replace || text != "history\nsame\nprompt" {
+			t.Fatalf("unexpected repaint %q, replace=%v", text, replace)
+		}
+	}
+	for range 2 {
+		text, replace := st.applyTerminalOutput(herdr.AttachOutput{}, "\nsame")
+		if replace || text != "\nsame" {
+			t.Fatalf("unexpected incremental output %q, replace=%v", text, replace)
+		}
+	}
+	if st.attachBuffer != "history\nsame\nprompt\nsame\nsame" {
+		t.Fatalf("live lines lost or duplicated: %q", st.attachBuffer)
+	}
+}
+
 func TestTerminalsActionsHTTPAndWebSocketAttach(t *testing.T) {
 	harness := newFakeHerdrHarness()
 	rt, host := startConnectedTerminalsRuntime(t, harness)
@@ -528,6 +550,12 @@ func TestTerminalsActionsHTTPAndWebSocketAttach(t *testing.T) {
 		if !changed || result.Observe != observe {
 			t.Fatalf("mode acknowledgement: %s %+v", modeCode, result)
 		}
+	}
+	paint := waitForTerminalEvent(t, host, func(e TerminalAttachEventDTO) bool {
+		return e.Kind == "output" && strings.Contains(e.Text, "streamed chunk") && e.Text != ev.Text
+	})
+	if !paint.Replace || paint.Text != "live screen\nstreamed chunk\n" {
+		t.Fatalf("expected a single copy of the viewport after a mode switch, got %+v", paint)
 	}
 	// 4. terminals.sendPrompt and terminals.sendKeys route binary frames over active interactive WS.
 	ok, code, sendRes := dispatchTerminalsTest[TerminalActionResultDTO](t, rt, "terminals.sendPrompt", map[string]any{

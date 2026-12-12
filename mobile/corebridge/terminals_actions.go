@@ -636,15 +636,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 				ts.mu.Unlock()
 				return
 			}
-			if out.Replace {
-				ts.attachBuffer = clean
-			} else {
-				combined := ts.attachBuffer + clean
-				if len(combined) > maxTerminalAttachBufferBytes {
-					combined = combined[len(combined)-maxTerminalAttachBufferBytes:]
-				}
-				ts.attachBuffer = combined
-			}
+			clean, replace := ts.applyTerminalOutput(out, clean)
 			mode := ts.attachMode
 			ts.mu.Unlock()
 
@@ -653,7 +645,7 @@ func (r *Runtime) handleTerminalsAttachStart(ctx context.Context, payload json.R
 				Address:    addr,
 				ComputerID: compID,
 				Text:       clean,
-				Replace:    out.Replace,
+				Replace:    replace,
 				Mode:       string(mode),
 				Complete:   out.Complete,
 				How:        out.How,
