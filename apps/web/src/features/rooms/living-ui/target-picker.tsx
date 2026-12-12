@@ -15,6 +15,7 @@ export function TargetPicker({
   selected,
   onSelect,
   request,
+  error,
   onRequest,
   onCompare,
 }: {
@@ -22,6 +23,7 @@ export function TargetPicker({
   selected: ReadonlySet<string>;
   onSelect: (next: ReadonlySet<string>) => void;
   request: string;
+  error?: string;
   onRequest: (text: string) => void;
   onCompare: () => void;
 }) {
@@ -154,6 +156,7 @@ export function TargetPicker({
         data-autofocus
         label={t(m.request)}
         hint={t(m.restricted)}
+        error={error}
         placeholder={t(m.prompt)}
         maxLength={320}
         value={request}

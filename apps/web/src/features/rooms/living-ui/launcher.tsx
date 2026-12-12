@@ -7,7 +7,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useT } from "@/i18n/use-translation";
 import { HoldButton } from "./hold-button";
 import type { useAgentLayout } from "./use-agent-layout";
-import { layoutMessages as m } from "./living-ui.messages";
+import { launcherMessages as m } from "./launcher.messages";
 type CompareDialog = typeof import("./compare").default;
 
 function PreviewUnavailable({ onClose }: { onClose: () => void }) {

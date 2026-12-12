@@ -126,7 +126,7 @@ export function Preview({
             size="compact"
             key={item}
             aria-pressed={source === item}
-            tone={source === item ? "subtle" : "ghost"}
+            tone={source === item ? "primary" : "ghost"}
             onClick={() => {
               setSource(item);
               setSelected(undefined);
@@ -204,12 +204,21 @@ export function Preview({
                           )}
                           onClick={() => setSelected(key)}
                         >
-                          <ActorAvatar
-                            kind="agent"
-                            name={name}
-                            actorId={source === "live" ? actor.id : undefined}
-                            size="xs"
-                          />
+                          {source === "live" ? (
+                            <ActorAvatar
+                              kind="agent"
+                              name={name}
+                              actorId={actor.id}
+                              size="xs"
+                            />
+                          ) : (
+                            <span
+                              aria-hidden="true"
+                              className="grid size-7 shrink-0 place-items-center rounded-md bg-accent text-xs font-medium text-accent-foreground"
+                            >
+                              {Array.from(name)[0]}
+                            </span>
+                          )}
                           <span
                             className="min-w-0 flex-1 truncate"
                             title={name}

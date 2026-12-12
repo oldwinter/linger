@@ -1,7 +1,5 @@
 import { defineMessages } from "@/i18n/messages";
 export const layoutMessages = defineMessages("livingUI", {
-  open: "Try two layouts",
-  title: "Agent sidebar · Try two layouts",
   description:
     "Drag across Agents or tap to select. Leave all unselected to compare the full list.",
   selection: "Selected {count}",
@@ -11,7 +9,21 @@ export const layoutMessages = defineMessages("livingUI", {
   prompt:
     "Hide computer names unless Agents share a name. Show me two versions.",
   restricted:
-    "Only the actions shown here are supported. Your words stay in this preview. No commands run, no messages are sent.",
+    "Describe duplicate labels, grouping or the Option / Alt shortcut in English or Chinese. Only the local preview changes.",
+  manual: "Compare without text",
+  previewRequest: "Preview",
+  discard: "Discard request",
+  resultA: "Preview A · Label duplicates",
+  resultB: "Preview B · Group duplicates",
+  resultBoth: "Comparing A and B · Choose a layout",
+  enabled: "Option / Alt on",
+  disabled: "Option / Alt off",
+  undo: "Undo",
+  nothingToUndo: "No earlier preview to restore.",
+  ambiguous:
+    "I’m not sure which change you want. Try one action at a time or use the controls. Nothing changed.",
+  unsupported:
+    "That request is outside this preview. Try duplicate labels, grouping, Option / Alt or undo. Nothing changed.",
   compare: "Compare same-name layouts",
   empty: "No Agents here yet. Try an example below.",
   noMatches: "No matching Agents",
@@ -29,24 +41,19 @@ export const layoutMessages = defineMessages("livingUI", {
   chooseA: "A · Label matching names",
   chooseB: "B · Group matches by computer",
   preview: "Preview only · {token}",
-  follow: "Refine {variant}",
+  follow: "Refine the preview",
   followHint:
-    "Only the Option / Alt shortcut is available here. Other requests cannot run.",
+    "Try “group by computer”, “no grouping”, “disable Alt” or “undo”.",
   followPrompt: "Show all computer names while I hold Option or Alt",
   reveal: "Hold Option / Alt to show all",
   removeReveal: "Disable Option / Alt",
   hold: "Hold to show all",
-  original: "Hold for original",
   viewOriginal: "View original",
   returnCompare: "Back to comparison",
   tryDay: "Try for 24 hours",
   keep: "Keep on this device",
   restore: "Restore original",
-  cancel: "Cancel",
-  active: "Layout {variant}",
-  trial: "Trying {variant}",
   until: "The original returns on {time}. Keep your choice here at any time.",
-  expired: "Trial ended · Keep {variant}?",
   failed: "Couldn’t save on this device. Check browser storage and retry.",
   suggest: "Suggest this layout",
   privacy:
@@ -54,5 +61,4 @@ export const layoutMessages = defineMessages("livingUI", {
   export: "Export JSON",
   confirm: "Open draft on GitHub",
   draft: "Review suggestion",
-  error: "Preview couldn’t load. Close and try again.",
 });

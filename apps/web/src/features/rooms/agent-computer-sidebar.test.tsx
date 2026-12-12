@@ -716,6 +716,58 @@ describe("Living UI in Room navigation", () => {
     ).not.toBeNull();
   });
 
+  it("interprets both fields locally, rejects conflicts and undoes changes before confirmation", async () => {
+    const { container } = view();
+    const dialog = await open();
+    function submit(value: string) {
+      const input = dialog.getByRole("textbox");
+      fireEvent.change(input, { target: { value } });
+      fireEvent.keyDown(input, { key: "Enter" });
+    }
+    submit("Send a message to Nova");
+    expect(dialog.getByRole("textbox")).toHaveAttribute("aria-invalid", "true");
+    expect(dialog.queryByRole("searchbox")).toBeNull();
+    submit("Group duplicates by computer");
+    const grouped = () =>
+      dialog.getByRole("button", { name: /B · Group/, pressed: true });
+    expect(grouped()).toBeVisible();
+    submit("Do not group by host");
+    expect(
+      dialog.getByRole("button", { name: /A · Label/, pressed: true }),
+    ).toBeVisible();
+    const field = dialog.getByRole("textbox");
+    fireEvent.change(field, { target: { value: "Hold Alt to reveal all" } });
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true, keyCode: 229 });
+    expect(dialog.getByText("Option / Alt off")).toBeVisible();
+    fireEvent.click(dialog.getByRole("button", { name: "Preview" }));
+    expect(dialog.getByText("Option / Alt on")).toBeVisible();
+    submit("Turn off Option");
+    expect(dialog.getByText("Option / Alt off")).toBeVisible();
+    submit("Undo that");
+    expect(dialog.getByText("Option / Alt on")).toBeVisible();
+    submit("A or B?");
+    expect(dialog.getByText(/not sure which change/)).toBeVisible();
+    expect(
+      dialog.getByRole("button", { name: "Keep on this device" }),
+    ).toBeDisabled();
+    expect(
+      dialog.getByRole("button", { name: "Suggest this layout" }),
+    ).toBeDisabled();
+    submit("Choose B, delete the agents");
+    expect(dialog.getByText(/outside this preview/)).toBeVisible();
+    expect(
+      dialog.getByRole("button", { name: /A · Label/, pressed: true }),
+    ).toBeVisible();
+    fireEvent.click(dialog.getByRole("button", { name: "Discard request" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Undo" }));
+    expect(dialog.getByText("Option / Alt off")).toBeVisible();
+    submit("Undo");
+    expect(grouped()).toBeVisible();
+    expect(container.querySelector("[data-agent-layout]")).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(container.querySelector("[data-agent-layout]")).toBeNull();
+  });
+
   it("keeps samples, typed notes and suggestion drafts out of local preferences on cancel", async () => {
     view();
     const dialog = await open();
@@ -723,7 +775,7 @@ describe("Living UI in Room navigation", () => {
       target: { value: "private draft" },
     });
     fireEvent.click(
-      dialog.getByRole("button", { name: "Compare same-name layouts" }),
+      dialog.getByRole("button", { name: "Compare without text" }),
     );
     fireEvent.click(
       dialog.getByRole("button", { name: "Example · One offline" }),
