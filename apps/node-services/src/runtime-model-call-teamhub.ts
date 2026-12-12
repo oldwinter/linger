@@ -96,6 +96,7 @@ export interface ModelCallUsageReport {
   readonly model?: string;
   readonly outcome: ModelInvoked["outcome"];
   readonly usage: NonNullable<ModelInvoked["usage"]>;
+  readonly tenantId?: string;
 }
 
 /** How long a placement lookup may wait before failing as unavailable. */
@@ -222,6 +223,8 @@ export function createTeamHubModelCallUsageReporter(options: {
       failureEvent: "model_call.usage_report_failed",
       runtimeType: report.runtimeType,
       entry,
+      ...(report.tenantId ? { tenantId: report.tenantId } : {}),
+      ...(report.tenantId && report.kind ? { workloadKind: report.kind } : {}),
       logFields: { kind: report.kind, outcome: report.outcome },
     });
   };

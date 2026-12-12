@@ -465,6 +465,8 @@ function ComputerSystemMonitor({
             onOpenHerdrWorkbench={openHerdrWorkbench}
             snapshot={activeView.telemetry}
             teamHubApi={client.api}
+            teamHubClient={client}
+            tenantId={tenantId}
           />
           <div className="flex items-center justify-end text-xs text-muted-foreground">
             <Link

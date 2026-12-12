@@ -3,6 +3,8 @@ import { EventEmitter, once } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
 import { logAgentEvent } from "../observability/agent-log.js";
+import type { EstimatedContextBreakdown } from "./estimated-context-breakdown.js";
+export type { EstimatedContextBreakdown };
 import {
   formatRuntimeFailureDiagnostics,
   RuntimeExecutionError,
@@ -67,6 +69,7 @@ interface RunnerOperationTargetBase {
    */
   readonly modelOverride?: string;
   readonly capacityPermit?: RunnerCapacityPermit;
+  readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
 }
 
 export interface RunnerOperationScope {
@@ -135,7 +138,7 @@ export interface RunnerProviderPrepareOptions {
 export type RunnerSessionCompactTarget = Pick<
   RunnerProviderPrepareTarget,
   "runnerId" | "agentId" | "executionContextKey"
->;
+> & { readonly tenantId?: string };
 
 export interface RunnerSessionCompactOptions {
   readonly runtimeType: SessionCompact["runtime_type"];
@@ -272,6 +275,7 @@ export class RunnerOperationState {
   readonly start: OperationStart;
   readonly runKind: RunKind | undefined;
   readonly reasoningEffort: RuntimeConfig["reasoning_effort"];
+  readonly estimatedContextBreakdown: EstimatedContextBreakdown | undefined;
   readonly #events = new AsyncValueQueue<RunEvent>();
   readonly #outcome = deferred<OperationResult>();
   readonly #pendingInputs = new Map<string, PendingInput>();
@@ -359,6 +363,7 @@ export class RunnerOperationState {
   }) {
     this.#epoch = options.target.executionEpoch;
     this.runKind = options.target.runKind;
+    this.estimatedContextBreakdown = options.target.estimatedContextBreakdown;
     this.#delegatedTask = options.target.runKind === "task";
     this.#priority =
       options.target.priority ??
@@ -1500,11 +1505,9 @@ const encodedBytes = (value: unknown): number => {
   }
 };
 
-// Codex and Antigravity name their own sessions and keep them as a thread
-// id; Claude and Pi run a session id that Linger materialized.
-function namesOwnSession(runtime: string): boolean {
-  return runtime === "codex" || runtime === "antigravity";
-}
+// Codex and Antigravity name their own sessions (thread id); Claude and Pi use Linger UUIDs.
+const namesOwnSession = (runtime: string): boolean =>
+  runtime === "codex" || runtime === "antigravity";
 
 const assertNever = (value: never): never => {
   throw new RunnerGatewayProtocolError(
@@ -1522,14 +1525,5 @@ const settleWithin = <T>(
       () => reject(new RunnerGatewayError(message)),
       timeoutMs,
     );
-    void promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error: unknown) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+    void promise.finally(() => clearTimeout(timer)).then(resolve, reject);
   });

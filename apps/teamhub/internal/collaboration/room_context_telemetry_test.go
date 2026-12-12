@@ -17,14 +17,19 @@ import (
 
 type roomContextTelemetryFakeDB struct {
 	store.DBTX
-	rooms           map[string]store.Room
-	baseRowsByRoom  map[string][][]any
-	usageRows       [][]any
-	kvEventRows     [][]any
-	tenantUsageRows [][]any
-	lastUsageArgs   []any
-	queryCount      int
-	queriedKeys     []string
+	rooms              map[string]store.Room
+	baseRowsByRoom     map[string][][]any
+	usageRows          [][]any
+	kvEventRows        [][]any
+	tenantBucketRows   [][]any
+	tenantRecentRows   [][]any
+	tenantFailureRows  [][]any
+	tenantDurationRows [][]any
+	tenantUsageRows    [][]any
+	lastBucketArgs     []any
+	lastUsageArgs      []any
+	queryCount         int
+	queriedKeys        []string
 }
 
 type structFieldRow struct {
@@ -71,6 +76,15 @@ func (db *roomContextTelemetryFakeDB) Query(_ context.Context, sql string, args 
 		return &threadBatchRows{values: db.usageRows}, nil
 	case strings.Contains(sql, "-- name: ListLatestAgentRuntimeUsageUpdatedByRunIDs "):
 		return &threadBatchRows{values: db.kvEventRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageBucketsForAccount "):
+		db.lastBucketArgs = append([]any(nil), args...)
+		return &threadBatchRows{values: db.tenantBucketRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageRecentRunsForAccount "):
+		return &threadBatchRows{values: db.tenantRecentRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageFailureCodesForAccount "):
+		return &threadBatchRows{values: db.tenantFailureRows}, nil
+	case strings.Contains(sql, "-- name: ListTenantUsageAgentAvgDurationForAccount "):
+		return &threadBatchRows{values: db.tenantDurationRows}, nil
 	case strings.Contains(sql, "-- name: ListTenantUsageRunsForAccount "):
 		db.lastUsageArgs = append([]any(nil), args...)
 		return &threadBatchRows{values: db.tenantUsageRows}, nil
@@ -155,6 +169,7 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 				"run_1",
 				"completed",
 				[]byte(`{"op_1":[{"input":4000,"cache_read":36000,"cache_write":2000,"output":1500}]}`),
+				[]byte(`{"system_instructions_tokens":1200,"memory_tokens":800,"skills_tokens":400,"mcp_tools_tokens":600,"history_and_inbox_tokens":1000,"total_estimated_tokens":4000,"method":"char_estimate_v1","estimated":true}`),
 				pgtype.Timestamptz{Time: now.Add(-30 * time.Second), Valid: true},
 				pgtype.Timestamptz{Time: now.Add(-10 * time.Second), Valid: true},
 				pgtype.Timestamptz{Time: now.Add(-10 * time.Second), Valid: true},
@@ -164,6 +179,7 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 				"run_sc_1",
 				"completed",
 				[]byte(`{"op_sc_1":[{"input":12000,"output":800}]}`),
+				[]byte(nil),
 				pgtype.Timestamptz{Time: now.Add(-20 * time.Second), Valid: true},
 				pgtype.Timestamptz{Time: now.Add(-5 * time.Second), Valid: true},
 				pgtype.Timestamptz{Time: now.Add(-5 * time.Second), Valid: true},
@@ -217,6 +233,11 @@ func TestRoomContextTelemetryAuthorizationAndSideChatScoping(t *testing.T) {
 		}
 		if got.Items[0].ContextWindow == nil || *got.Items[0].ContextWindow != 200_000 {
 			t.Fatalf("claude context_window = %v, want 200000", got.Items[0].ContextWindow)
+		}
+		if got.Items[0].EstimatedContextBreakdown == nil ||
+			got.Items[0].EstimatedContextBreakdown.TotalEstimatedTokens != 4000 ||
+			!got.Items[0].EstimatedContextBreakdown.Estimated {
+			t.Fatalf("expected estimated_context_breakdown on claude telemetry, got %+v", got.Items[0].EstimatedContextBreakdown)
 		}
 		if got.Items[1].Availability != httpapi.RoomContextTelemetryAvailabilityUnavailable {
 			t.Fatalf("byor availability = %q, want unavailable", got.Items[1].Availability)
@@ -278,5 +299,92 @@ func TestTenantUsageSummaryPassesTenantIsolationAndFilters(t *testing.T) {
 	}
 	if got.Kpi.LocalTokens != 3200 || got.Kpi.TotalRuns != 1 || got.Kpi.SucceededRuns != 1 {
 		t.Fatalf("unexpected KPIs: %+v", got.Kpi)
+	}
+}
+
+func TestTenantUsageSummaryUsesRollupBucketsFor90dWindow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	dayOld := today.AddDate(0, 0, -60)
+	db := &roomContextTelemetryFakeDB{
+		tenantBucketRows: [][]any{
+			{
+				pgtype.Date{Time: dayOld, Valid: true},
+				"actor_a",
+				"Another Me",
+				"room_1",
+				"chat",
+				"anthropic",
+				"claude-sonnet-4-6",
+				"claude",
+				"claude-sonnet-4-6",
+				int64(100_000),
+				int64(400_000),
+				int64(50_000),
+				int64(25_000),
+				int64(5_000),
+				int64(0),
+				int64(575_000),
+				int64(3),
+				int64(2),
+				int64(1),
+				int64(0),
+				int64(1),
+				int64(982_500),
+			},
+			{
+				pgtype.Date{Time: today, Valid: true},
+				"",
+				"",
+				"",
+				"wiki",
+				"pi",
+				"localmodels-lib-omlx-qwen/qwen3-32b",
+				"",
+				"",
+				int64(20_000),
+				int64(80_000),
+				int64(0),
+				int64(10_000),
+				int64(0),
+				int64(110_000),
+				int64(0),
+				int64(1),
+				int64(1),
+				int64(0),
+				int64(0),
+				int64(0),
+				int64(0),
+			},
+		},
+		tenantFailureRows: [][]any{
+			{"rate_limited", int64(1)},
+		},
+		tenantDurationRows: [][]any{
+			{"actor_a", int64(4200)},
+		},
+	}
+	svc := &Service{queries: store.New(db)}
+
+	got, err := svc.TenantUsageSummary(t.Context(), "acc_owner", "tenant_alpha", httpapi.TenantUsageSummaryRange90d, "", "")
+	if err != nil {
+		t.Fatalf("TenantUsageSummary(90d) returned error: %v", err)
+	}
+	if got.Range != httpapi.TenantUsageSummaryRange90d || len(got.Daily) != 90 {
+		t.Fatalf("range=%q daily=%d, want 90d/90", got.Range, len(got.Daily))
+	}
+	if len(db.lastUsageArgs) != 0 {
+		t.Fatalf("expected rollup buckets path to skip full runs scan, got fallback args %#v", db.lastUsageArgs)
+	}
+	if got.Kpi.TotalRuns != 4 || got.Kpi.SucceededRuns != 3 || got.Kpi.FailedRuns != 1 || got.Kpi.CloudTokens != 575_000 || got.Kpi.LocalTokens != 110_000 {
+		t.Fatalf("unexpected 90d KPIs: %+v", got.Kpi)
+	}
+	if len(got.ByAgent) != 1 || got.ByAgent[0].AvgDurationMs != 4200 {
+		t.Fatalf("unexpected ByAgent: %+v", got.ByAgent)
+	}
+	if len(got.ByModel) != 2 || len(got.ByFailureCode) != 1 || got.ByFailureCode[0].Code != "rate_limited" {
+		t.Fatalf("unexpected ByModel=%+v ByFailureCode=%+v", got.ByModel, got.ByFailureCode)
 	}
 }

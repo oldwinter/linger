@@ -9,13 +9,18 @@ import { useState } from "react";
 import { StatusPill } from "@/components/ui/status-pill";
 import type { HerdrCoreClient } from "@/features/herdr-core/api";
 import { HerdrCoreCockpitCard } from "@/features/herdr-core/herdr-core-cockpit-card";
+import { TelemetrySparkline } from "@/features/local-models/viz";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { BenchmarkLeaderboardPanel } from "./benchmark-leaderboard-panel";
+import { IncidentTimelineStrip } from "./incident-timeline-strip";
 import { InferenceLedgerPanel } from "./inference-ledger-panel";
 import { MemoryPoolPanel } from "./memory-pool-panel";
+import { ModelPerfComparisonPanel } from "./model-perf-comparison-panel";
 import { SiliconInspectorPanel } from "./silicon-inspector-panel";
 import {
   formatInteger,
@@ -27,6 +32,7 @@ import { systemMonitorMessages as m } from "./system-monitor.messages";
 import type {
   SystemTelemetryBottleneck,
   SystemTelemetryHardware,
+  SystemTelemetryHistorySample,
   SystemTelemetrySnapshot,
 } from "./system-monitor-queries";
 
@@ -47,18 +53,22 @@ function bottleneckTone(
 
 export interface MagpieCockpitProps {
   readonly snapshot: SystemTelemetrySnapshot;
+  readonly tenantId?: string;
   readonly computerId?: string;
   readonly isDesktopLocalComputer?: boolean;
   readonly teamHubApi?: TeamHubApi;
+  readonly teamHubClient?: TeamHubClient;
   readonly herdrCoreClient?: HerdrCoreClient;
   readonly onOpenHerdrWorkbench?: (address?: string) => void;
 }
 
 export function MagpieCockpit({
   snapshot,
+  tenantId,
   computerId,
   isDesktopLocalComputer = false,
   teamHubApi,
+  teamHubClient,
   herdrCoreClient,
   onOpenHerdrWorkbench,
 }: MagpieCockpitProps) {
@@ -125,6 +135,49 @@ export function MagpieCockpit({
     Array.isArray(inference.loaded_models) ? inference.loaded_models : []
   ).find((model) => model.stalled === true);
 
+  const history: readonly SystemTelemetryHistorySample[] = Array.isArray(
+    snapshot.history,
+  )
+    ? snapshot.history
+    : [];
+  const events = Array.isArray(snapshot.events) ? snapshot.events : [];
+
+  const decodeSeries = history.map((sample) => sample.decode_tok_s);
+  const ttftSeries = history.map((sample) => sample.ttft_ms);
+  const slotsSeries = history.map((sample) => sample.active_slots);
+  const activeWeightsGb =
+    hardware.memory.model_weights_bytes > 0
+      ? hardware.memory.model_weights_bytes / 1e9
+      : 0;
+  const hasBandwidthSeries =
+    activeWeightsGb > 0 && history.some((sample) => sample.decode_tok_s > 0);
+  const bandwidthSeries = hasBandwidthSeries
+    ? history.map((sample) => sample.decode_tok_s * activeWeightsGb)
+    : history.map((sample) => sample.memory_used_pct);
+  const bandwidthSeriesMax = hasBandwidthSeries
+    ? (bandwidth.theoretical_gb_s ?? undefined)
+    : 100;
+
+  const powerSeries = history.map((sample) => sample.system_power_w);
+  const tempSeries = history.map((sample) => sample.gpu_temp_c);
+  const hasPowerSeries = powerSeries.filter((v) => v != null).length >= 2;
+  const powerThermalSeries = hasPowerSeries ? powerSeries : tempSeries;
+
+  const currentPowerW = hardware.power.package_w ?? hardware.power.gpu_w;
+  const currentTempC =
+    hardware.thermal.gpu_temp_c ?? hardware.thermal.soc_temp_c;
+  const powerThermalReadout =
+    currentPowerW != null && currentTempC != null
+      ? t(m.powerThermalCompact, {
+          power: currentPowerW.toFixed(1),
+          temp: currentTempC.toFixed(0),
+        })
+      : currentPowerW != null
+        ? t(m.powerOnlyCompact, { power: currentPowerW.toFixed(1) })
+        : currentTempC != null
+          ? t(m.tempOnlyCompact, { temp: currentTempC.toFixed(0) })
+          : null;
+
   return (
     <LazyMotion features={domAnimation}>
       <div className="space-y-4" data-cockpit="magpie">
@@ -163,6 +216,16 @@ export function MagpieCockpit({
                 <div className="truncate text-[11px] tabular-nums text-muted-foreground">
                   {decodeSubline}
                 </div>
+                <div className="mt-1.5">
+                  <TelemetrySparkline
+                    ariaLabel={t(m.sparklineDecodeAria)}
+                    colorVar="var(--telemetry-weights)"
+                    height={22}
+                    testId="sparkline-decode"
+                    values={decodeSeries}
+                    width={80}
+                  />
+                </div>
               </div>
 
               {/* TTFT */}
@@ -180,6 +243,16 @@ export function MagpieCockpit({
                 </div>
                 <div className="truncate text-[11px] tabular-nums text-muted-foreground">
                   {ttftSubline}
+                </div>
+                <div className="mt-1.5">
+                  <TelemetrySparkline
+                    ariaLabel={t(m.sparklineTtftAria)}
+                    colorVar="var(--telemetry-kv)"
+                    height={22}
+                    testId="sparkline-ttft"
+                    values={ttftSeries}
+                    width={80}
+                  />
                 </div>
               </div>
 
@@ -218,12 +291,28 @@ export function MagpieCockpit({
                 <div className="truncate text-[11px] tabular-nums text-muted-foreground">
                   {batchSubline}
                 </div>
+                <div className="mt-1.5">
+                  <TelemetrySparkline
+                    ariaLabel={t(m.sparklineSlotsAria)}
+                    colorVar="var(--telemetry-compute)"
+                    height={22}
+                    maxValue={Math.max(1, inference.total_slots)}
+                    testId="sparkline-slots"
+                    values={slotsSeries}
+                    width={80}
+                  />
+                </div>
               </div>
 
               {/* Effective Memory Bandwidth */}
-              <BandwidthMetricTile bandwidth={bandwidth} language={language} />
+              <BandwidthMetricTile
+                bandwidth={bandwidth}
+                language={language}
+                sparklineMax={bandwidthSeriesMax}
+                sparklineValues={bandwidthSeries}
+              />
 
-              {/* Session Odometer */}
+              {/* Session Odometer & Power/Thermal */}
               <div className="min-w-0">
                 <div className="truncate text-[11px] font-medium text-muted-foreground">
                   {t(m.sessionOdometer)}
@@ -239,14 +328,35 @@ export function MagpieCockpit({
                     {t(m.tokensUnit)}
                   </span>
                 </div>
-                <div
-                  className={cn(
-                    "truncate text-[11px] font-medium",
-                    bottleneckTone(inference.bottleneck.severity),
-                  )}
-                  data-bottleneck-kind={inference.bottleneck.kind}
-                >
-                  {bottleneckLabel(inference.bottleneck.kind)}
+                <div className="flex flex-wrap items-center gap-x-2 text-[11px] tabular-nums">
+                  <span
+                    className={cn(
+                      "font-medium",
+                      bottleneckTone(inference.bottleneck.severity),
+                    )}
+                    data-bottleneck-kind={inference.bottleneck.kind}
+                  >
+                    {bottleneckLabel(inference.bottleneck.kind)}
+                  </span>
+                  {powerThermalReadout ? (
+                    <span className="font-mono text-muted-foreground">
+                      {powerThermalReadout}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="mt-1.5">
+                  <TelemetrySparkline
+                    ariaLabel={t(m.sparklinePowerThermalAria)}
+                    colorVar={
+                      hardware.thermal.throttling
+                        ? "var(--telemetry-warn)"
+                        : "var(--telemetry-apps)"
+                    }
+                    height={22}
+                    testId="sparkline-power-thermal"
+                    values={powerThermalSeries}
+                    width={80}
+                  />
                 </div>
               </div>
             </div>
@@ -292,6 +402,9 @@ export function MagpieCockpit({
         {/* 2. Tactile Memory Pool Ribbon */}
         <MemoryPoolPanel hardware={hardware} inference={inference} />
 
+        {/* 2b. Collapsible Lifecycle & Incident Event Timeline Strip */}
+        <IncidentTimelineStrip events={events} />
+
         {/* 3. Asymmetric Operational Ledger (7/5 Split) */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
           <InferenceLedgerPanel inference={inference} />
@@ -301,6 +414,28 @@ export function MagpieCockpit({
             verbose={verbose}
           />
         </div>
+
+        {/* 3b. Prefill vs Decode Model Comparison & 7d/30d Local Perf Rollup */}
+        {teamHubClient && tenantId && computerId ? (
+          <ModelPerfComparisonPanel
+            client={teamHubClient}
+            computerId={computerId}
+            hardware={hardware}
+            inference={inference}
+            tenantId={tenantId}
+          />
+        ) : null}
+
+        {/* 3c. 4-Axis Local Benchmark Suite & Silicon Hardware Leaderboard */}
+        {teamHubClient && tenantId && computerId ? (
+          <BenchmarkLeaderboardPanel
+            client={teamHubClient}
+            computerId={computerId}
+            hardware={hardware}
+            inference={inference}
+            tenantId={tenantId}
+          />
+        ) : null}
 
         {/* 4. herdr-core Live Terminals & Agent Attention Telemetry */}
         {computerId ? (
@@ -328,9 +463,13 @@ export function MagpieCockpit({
 function BandwidthMetricTile({
   bandwidth,
   language,
+  sparklineMax,
+  sparklineValues,
 }: {
   readonly bandwidth: SystemTelemetryHardware["bandwidth"];
   readonly language: Language;
+  readonly sparklineValues: readonly (number | null | undefined)[];
+  readonly sparklineMax?: number;
 }) {
   const { t } = useTranslation();
   const hasEffectiveBandwidth =
@@ -385,6 +524,17 @@ function BandwidthMetricTile({
                 peak: formatInteger(bandwidth.theoretical_gb_s, language),
               })
             : t(m.bandwidthUnavailable)}
+      </div>
+      <div className="mt-1.5">
+        <TelemetrySparkline
+          ariaLabel={t(m.sparklineBandwidthAria)}
+          colorVar="var(--telemetry-wired)"
+          height={22}
+          maxValue={sparklineMax}
+          testId="sparkline-bandwidth"
+          values={sparklineValues}
+          width={80}
+        />
       </div>
     </div>
   );

@@ -20,11 +20,15 @@ export {
   type RunOperationUsageInput,
 } from "./runtime-bridge.js";
 export {
+  CLOUD_PRICING_CATALOG_VERSION,
   computeTokenCostUsd,
   createSavingsLedger,
   DEFAULT_CLOUD_PRICING_TABLE,
   monthKeyFromTimestamp,
+  normalizeCloudPricingModelId,
+  resolveCloudPricingRate,
   SavingsLedger,
+  type ResolvedCloudPricingRate,
   type SavingsLedgerOptions,
 } from "./savings-ledger.js";
 export {

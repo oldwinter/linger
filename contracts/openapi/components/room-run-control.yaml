@@ -461,6 +461,54 @@ components:
         provider:
           type: string
           maxLength: 64
+    RoomContextEstimatedBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - system_instructions_tokens
+        - memory_tokens
+        - skills_tokens
+        - mcp_tools_tokens
+        - history_and_inbox_tokens
+        - total_estimated_tokens
+        - method
+        - estimated
+      description: >-
+        Pre-send byte-derived estimate of context composition across semantic sources.
+        Strictly separated from exact provider-reported token counts and occupancy percentages.
+      properties:
+        system_instructions_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        memory_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        skills_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        mcp_tools_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        history_and_inbox_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_estimated_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        method:
+          type: string
+          enum: [char_estimate_v1]
+          x-enum-varnames:
+            - RoomContextEstimatedBreakdownMethodCharEstimateV1
+        estimated:
+          type: boolean
+          description: Always true; indicates a pre-send byte/token estimate separate from provider billing counts.
     RoomAgentContextTelemetry:
       type: object
       additionalProperties: false
@@ -513,6 +561,8 @@ components:
           $ref: "#/components/schemas/RoomContextInstructionTier"
         is_local:
           type: boolean
+        estimated_context_breakdown:
+          $ref: "#/components/schemas/RoomContextEstimatedBreakdown"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
     RoomContextTelemetryList:
@@ -529,10 +579,11 @@ components:
             $ref: "#/components/schemas/RoomAgentContextTelemetry"
     TenantUsageSummaryRange:
       type: string
-      enum: [7d, 30d]
+      enum: [7d, 30d, 90d]
       x-enum-varnames:
         - TenantUsageSummaryRange7d
         - TenantUsageSummaryRange30d
+        - TenantUsageSummaryRange90d
       description: Time window for Tenant usage aggregation.
     TenantUsageKpiSummary:
       type: object
@@ -757,6 +808,29 @@ components:
           type: number
           format: double
           minimum: 0
+        cached_input_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        uncached_input_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        output_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        estimated_cached_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        estimated_uncached_cost_usd:
+          type: number
+          format: double
+          minimum: 0
+        pricing_estimated:
+          type: boolean
+          description: True when cost was computed with a fallback rate because no explicit pricing catalog rule matched the model.
     TenantUsageFailureCodeCount:
       type: object
       additionalProperties: false
@@ -859,3 +933,8 @@ components:
           maxItems: 10
           items:
             $ref: "#/components/schemas/TenantUsageRecentRun"
+        pricing_catalog_version:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Version tag of the reference cloud pricing catalog used for cost and savings estimates.

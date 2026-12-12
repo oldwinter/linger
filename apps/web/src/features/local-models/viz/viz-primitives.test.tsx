@@ -8,6 +8,7 @@ import {
   ModelStorageBreakdown,
   SegmentedBar,
   StorageFootprintBar,
+  TelemetrySparkline,
 } from "./index";
 
 afterEach(cleanup);
@@ -269,5 +270,42 @@ describe("local-models/viz primitives", () => {
     expect(
       screen.getByText("/Users/me/.linger/models/qwen/weights.gguf"),
     ).toBeVisible();
+  });
+
+  it("TelemetrySparkline plots primary polyline, optional dashed secondary overlay, and quiet baseline when sparse", () => {
+    const { container, rerender } = render(
+      <TelemetrySparkline
+        ariaLabel="Decode speed trend"
+        height={22}
+        secondaryValues={[0, 1024, 2048]}
+        testId="spark-decode"
+        values={[32.4, 41.0, 48.2]}
+        width={80}
+      />,
+    );
+
+    const svg = screen.getByTestId("spark-decode");
+    expect(svg).toHaveAttribute("width", "80");
+    expect(svg).toHaveAttribute("height", "22");
+    expect(svg).toHaveAttribute("data-sparkline", "");
+    expect(container.querySelector("[data-sparkline-primary]")).not.toBeNull();
+    expect(
+      container.querySelector("[data-sparkline-secondary]"),
+    ).not.toBeNull();
+
+    // Fewer than 2 finite samples renders the quiet baseline instead of crashing.
+    rerender(
+      <TelemetrySparkline
+        ariaLabel="Decode speed trend"
+        height={18}
+        testId="spark-decode"
+        values={[42]}
+        width={60}
+      />,
+    );
+    expect(screen.getByTestId("spark-decode")).toHaveAttribute(
+      "data-sparkline-empty",
+      "",
+    );
   });
 });

@@ -999,6 +999,118 @@ components:
             $ref: "#/components/schemas/SystemTelemetryRequest"
         bottleneck:
           $ref: "#/components/schemas/SystemTelemetryBottleneck"
+    SystemTelemetryHistorySample:
+      description: Compact numeric telemetry tick stored in the 5-minute rolling ring buffer.
+      type: object
+      additionalProperties: false
+      required:
+        [
+          timestamp_ms,
+          decode_tok_s,
+          prefill_tok_s,
+          memory_used_pct,
+          active_slots,
+        ]
+      properties:
+        timestamp_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        decode_tok_s:
+          type: number
+          minimum: 0
+        prefill_tok_s:
+          type: number
+          minimum: 0
+        ttft_ms:
+          type: number
+          minimum: 0
+          nullable: true
+        memory_used_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+        swap_used_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        gpu_util_pct:
+          type: number
+          minimum: 0
+          maximum: 100
+          nullable: true
+        system_power_w:
+          type: number
+          minimum: 0
+          nullable: true
+        gpu_temp_c:
+          type: number
+          nullable: true
+        active_slots:
+          type: integer
+          minimum: 0
+    SystemTelemetryEventKind:
+      type: string
+      enum:
+        - soft_yield
+        - exclusive_lease
+        - oom_stepdown
+        - forced_overcommit
+        - thermal_throttle
+        - omlx_stall
+        - device_fallback
+        - airlock_hot_skip
+      x-enum-varnames:
+        - SystemTelemetryEventKindSoftYield
+        - SystemTelemetryEventKindExclusiveLease
+        - SystemTelemetryEventKindOomStepdown
+        - SystemTelemetryEventKindForcedOvercommit
+        - SystemTelemetryEventKindThermalThrottle
+        - SystemTelemetryEventKindOmlxStall
+        - SystemTelemetryEventKindDeviceFallback
+        - SystemTelemetryEventKindAirlockHotSkip
+    SystemTelemetryEventSeverity:
+      type: string
+      enum: [info, warn, error]
+      x-enum-varnames:
+        - SystemTelemetryEventSeverityInfo
+        - SystemTelemetryEventSeverityWarn
+        - SystemTelemetryEventSeverityError
+    SystemTelemetryEvent:
+      description: Structured local AI lifecycle or incident event from the Daemon's 64-entry ring buffer.
+      type: object
+      additionalProperties: false
+      required: [id, timestamp_ms, kind, severity, subsystem, summary]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        timestamp_ms:
+          type: integer
+          format: int64
+          minimum: 0
+        kind:
+          $ref: "#/components/schemas/SystemTelemetryEventKind"
+        severity:
+          $ref: "#/components/schemas/SystemTelemetryEventSeverity"
+        model_id:
+          type: string
+          maxLength: 160
+          nullable: true
+        subsystem:
+          type: string
+          minLength: 1
+          maxLength: 64
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 320
+        detail:
+          type: object
+          additionalProperties: true
+          nullable: true
     SystemTelemetrySnapshot:
       description: >-
         Point-in-time rootless hardware and local LLM inference telemetry
@@ -1018,6 +1130,133 @@ components:
           $ref: "#/components/schemas/SystemTelemetryHardware"
         inference:
           $ref: "#/components/schemas/SystemTelemetryInference"
+        history:
+          description: Rolling 5-minute time-series samples (full window on initial snapshot; incremental ticks when history_delta is true).
+          type: array
+          maxItems: 150
+          items:
+            $ref: "#/components/schemas/SystemTelemetryHistorySample"
+        history_delta:
+          description: When true, history contains only incremental samples since the previous SSE frame.
+          type: boolean
+        events:
+          description: Structured lifecycle and incident events (last 64 on initial snapshot; incremental new events when events_delta is true).
+          type: array
+          maxItems: 64
+          items:
+            $ref: "#/components/schemas/SystemTelemetryEvent"
+        events_delta:
+          description: When true, events contains only newly recorded events since the previous SSE frame.
+          type: boolean
+    LocalModelPerfRollup:
+      description: Persistent per-model local inference performance summary aggregated over 7d or 30d in the Daemon SQLite store.
+      type: object
+      additionalProperties: false
+      required:
+        [
+          model_id,
+          engine,
+          request_count,
+          prompt_tokens,
+          completion_tokens,
+          cached_tokens,
+          error_count,
+          eviction_count,
+        ]
+      properties:
+        model_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        engine:
+          type: string
+          maxLength: 64
+        request_count:
+          type: integer
+          format: int64
+          minimum: 0
+        prompt_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        completion_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        cached_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        decode_tok_s_avg:
+          type: number
+          minimum: 0
+          nullable: true
+        decode_tok_s_p50:
+          type: number
+          minimum: 0
+          nullable: true
+        decode_tok_s_p95:
+          type: number
+          minimum: 0
+          nullable: true
+        prefill_tok_s_avg:
+          type: number
+          minimum: 0
+          nullable: true
+        prefill_tok_s_p50:
+          type: number
+          minimum: 0
+          nullable: true
+        ttft_ms_p50:
+          type: number
+          minimum: 0
+          nullable: true
+        ttft_ms_p95:
+          type: number
+          minimum: 0
+          nullable: true
+        error_count:
+          type: integer
+          format: int64
+          minimum: 0
+        eviction_count:
+          type: integer
+          format: int64
+          minimum: 0
+        last_seen_day:
+          type: string
+          maxLength: 16
+          nullable: true
+    LocalPerfRollupResponse:
+      description: Read-only 7d or 30d per-model local inference rollup for one owned Local Computer.
+      type: object
+      additionalProperties: false
+      required: [computer_id, online, supported, window, window_days, models]
+      properties:
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        online:
+          type: boolean
+        supported:
+          type: boolean
+        window:
+          type: string
+          enum: [7d, 30d]
+          x-enum-varnames:
+            - LocalPerfRollupWindow7d
+            - LocalPerfRollupWindow30d
+        window_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          nullable: true
+        models:
+          type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/LocalModelPerfRollup"
     SystemTelemetryView:
       description: >-
         Live hardware and LLM inference telemetry view of one Local Computer as

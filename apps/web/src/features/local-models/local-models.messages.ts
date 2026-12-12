@@ -1098,4 +1098,51 @@ export const localModelsMessages = defineMessages("localModels", {
 
   // Antigravity quota reset countdown for active windows.
   antigravityQuotaResetsIn: "Resets in {countdown}",
+
+  // Hardware budget bar live memory/swap sparkline.
+  hardwareBudgetSparklineAria: "5-minute memory pressure and swap trend",
+  hardwareBudgetSparklineLabel: "Mem {pct}%",
+  hardwareBudgetSparklineSwapLabel: "Swap {size}",
+
+  // Community Hub Search drawer (HuggingFace / ModelScope with 24GB fit grading).
+  hubSearchOpenButton: "Browse HuggingFace / ModelScope",
+  hubSearchTitle: "Community Hub Explorer",
+  hubSearchSubtitle:
+    "Search HuggingFace and ModelScope models graded against this computer's memory budget.",
+  hubSearchPlaceholder:
+    "Search models (e.g. Qwen3, Llama 3.3, Gemma, DeepSeek)…",
+  hubSearchSubmit: "Search",
+  hubSearchSourceLabel: "Model hub source",
+  hubSearchSourceAll: "All Hubs",
+  hubSearchSourceHuggingFace: "HuggingFace",
+  hubSearchSourceModelScope: "ModelScope",
+  hubSearchFormatLabel: "Model format",
+  hubSearchFormatAuto: "Auto",
+  hubSearchFormatMlx: "MLX",
+  hubSearchFormatGguf: "GGUF",
+  hubSearchBudgetTitle: "Host Memory Budget",
+  hubSearchBudgetTotal: "Total {size}",
+  hubSearchBudgetSafeCeiling: "Safe Ceiling {size}",
+  hubSearchBudgetAvailableLlm: "Available for LLM {size}",
+  hubSearchBudgetReserve: "System Reserve {size}",
+  hubSearchBudget24GbBadge: "24 GB Guard",
+  hubSearchFitComfortable: "Fits comfortably",
+  hubSearchFitTight: "Tight fit",
+  hubSearchFitExceeds: "Exceeds budget",
+  hubSearchFitUnknown: "Size unknown",
+  hubSearchGatedBadge: "Gated",
+  hubSearchIncompatibleBadge: "Incompatible",
+  hubSearchEstimatedMemory: "Est. {size}",
+  hubSearchDownloads: "{count} downloads",
+  hubSearchLikes: "{count} likes",
+  hubSearchOpenCard: "Open",
+  hubSearchEmpty: "No repositories matched your search.",
+  hubSearchPromptHint:
+    "Search HuggingFace or ModelScope above to inspect quantization sizes and memory fit.",
+  hubSearchLoading: "Searching community hubs…",
+  hubSearchOffline:
+    "This computer is offline. Connect it to grade hub repositories against local memory.",
+  hubSearchUnsupported:
+    "Update Local Computer to browse HuggingFace and ModelScope with live memory fit grading.",
+  hubSearchWarningBanner: "{hub} returned a partial warning: {detail}",
 });

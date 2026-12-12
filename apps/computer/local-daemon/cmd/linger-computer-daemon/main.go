@@ -857,7 +857,8 @@ func run(args []string) (resultErr error) {
 		herdrCoreClient.Environment = herdrCoreProcessEnv(terminalEnv)
 		herdrCore = herdrCoreClient
 	}
-	telemetryCollector := newDaemonTelemetryCollector(localModels.Snapshot, localModels.ScrapeEngineTelemetry, localDaemon, localSpeech, localTts, localModelsStateDir, localModelsBaseDir)
+	telemetryCollector, stopTelemetry := newDaemonTelemetryCollector(localModels.Snapshot, localModels.ScrapeEngineTelemetry, func() *daemon.Daemon { return localDaemon }, localSpeech, localTts, computer.StateDirectory, localModelsStateDir, localModelsBaseDir)
+	defer stopTelemetry()
 	claudeModelSessions := &provider.ClaudeSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "claude-sessions")}
 	antigravityModelSessions := &provider.AntigravitySessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "antigravity-sessions")}
 	piModelSessions := &provider.PiSessions{Root: filepath.Join(computer.StateDirectory, "model-invoke", "pi-sessions")}
@@ -926,12 +927,10 @@ func run(args []string) (resultErr error) {
 		LegacyDownloadSourceFile: legacyDownloadSourceFile,
 		DownloadSourceEnv:        baseProviderEnvironment,
 		AntigravityEnv:           currentProviderEnvironment,
-		LocalSpeech:              localSpeech,
-		LocalTts:                 localTts,
-		ModelSource:              modelSource,
-		SystemTelemetry:          telemetryCollector,
-		TelemetryTracker:         telemetryCollector.Tracker(),
-		RuntimeSetup:             runtimeSetup,
+		LocalSpeech:              localSpeech, LocalTts: localTts,
+		ModelSource:     modelSource,
+		SystemTelemetry: telemetryCollector, TelemetryTracker: telemetryCollector.Tracker(),
+		RuntimeSetup: runtimeSetup,
 		ModelInvoker: provider.ModelInvoker{
 			TempBase:            operationTempBase,
 			StableWorkDir:       filepath.Join(computer.StateDirectory, "model-invoke", "work"),
@@ -954,6 +953,7 @@ func run(args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
+	wireDaemonTelemetryIncidentSinks(telemetryCollector, localDaemon)
 	if localMediaSvc := localDaemon.LocalMedia(); localMediaSvc != nil {
 		localMediaSvc.SetOMLXController(
 			func() bool {

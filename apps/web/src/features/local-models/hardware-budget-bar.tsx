@@ -10,6 +10,7 @@ import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import type { SystemTelemetryHistorySample } from "@/features/system-monitor/system-monitor-queries";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -37,6 +38,7 @@ import {
   type SegmentedBarMarker,
   type SegmentedBarSegment,
   type StorageFootprintSegmentInput,
+  TelemetrySparkline,
 } from "./viz";
 
 /**
@@ -434,11 +436,13 @@ function PoolBudgetRow({
 export function HardwareBudgetBar({
   computerId,
   liveMultimodalStatus,
+  telemetryHistory,
   tenantId,
   view,
 }: {
   readonly computerId: string;
   readonly liveMultimodalStatus?: LocalMultimodalStatusView | null;
+  readonly telemetryHistory?: readonly SystemTelemetryHistorySample[] | null;
   readonly tenantId: string;
   readonly view: LocalModelsView;
 }) {
@@ -616,6 +620,23 @@ export function HardwareBudgetBar({
   const showUmaExternal =
     selectedUmaSegment === "external" && umaExternalHolders.length > 0;
 
+  const historySamples = Array.isArray(telemetryHistory)
+    ? telemetryHistory
+    : [];
+  const memoryPctSeries = historySamples.map((s) => s.memory_used_pct);
+  const swapSeries = historySamples.map((s) => s.swap_used_bytes);
+  const latestSample =
+    historySamples.length > 0
+      ? historySamples[historySamples.length - 1]
+      : undefined;
+  const hasSparkline = memoryPctSeries.length >= 2;
+  const sparklineColor =
+    latestSample && latestSample.memory_used_pct >= 88
+      ? "var(--telemetry-bad)"
+      : latestSample && latestSample.memory_used_pct >= 75
+        ? "var(--telemetry-warn)"
+        : "var(--telemetry-weights)";
+
   return (
     <section
       aria-label={t(m.hardwareBudgetRegion)}
@@ -669,23 +690,59 @@ export function HardwareBudgetBar({
           ) : null}
         </div>
 
-        <Link
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
-          data-system-monitor-link=""
-          to={systemMonitorUrl}
-        >
-          <Icon
-            className="text-muted-foreground"
-            icon={Activity01Icon}
-            size={13}
-          />
-          <span>{t(m.systemMonitorLink)}</span>
-          <Icon
-            className="text-muted-foreground"
-            icon={ArrowUpRight01Icon}
-            size={12}
-          />
-        </Link>
+        <div className="flex shrink-0 items-center gap-2.5">
+          {hasSparkline ? (
+            <div
+              className="hidden items-center gap-1.5 rounded-lg border border-border/70 bg-muted/30 px-2 py-1 sm:inline-flex"
+              data-hardware-budget-sparkline=""
+              title={
+                latestSample
+                  ? `${t(m.hardwareBudgetSparklineLabel, { pct: Math.round(latestSample.memory_used_pct) })}${
+                      latestSample.swap_used_bytes &&
+                      latestSample.swap_used_bytes > 0
+                        ? ` · ${t(m.hardwareBudgetSparklineSwapLabel, { size: formatGigabytes(latestSample.swap_used_bytes, t) })}`
+                        : ""
+                    }`
+                  : t(m.hardwareBudgetSparklineAria)
+              }
+            >
+              <TelemetrySparkline
+                ariaLabel={t(m.hardwareBudgetSparklineAria)}
+                colorVar={sparklineColor}
+                height={18}
+                maxValue={100}
+                secondaryColorVar="var(--telemetry-compressed)"
+                secondaryValues={swapSeries}
+                testId="hardware-budget-sparkline"
+                values={memoryPctSeries}
+                width={60}
+              />
+              {latestSample ? (
+                <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {Math.round(latestSample.memory_used_pct)}%
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          <Link
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors duration-150 hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+            data-system-monitor-link=""
+            to={systemMonitorUrl}
+          >
+            <Icon
+              className="text-muted-foreground"
+              icon={Activity01Icon}
+              size={13}
+            />
+            <span>{t(m.systemMonitorLink)}</span>
+            <Icon
+              className="text-muted-foreground"
+              icon={ArrowUpRight01Icon}
+              size={12}
+            />
+          </Link>
+        </div>
       </div>
 
       {pressure && totalReclaimable > 0 ? (

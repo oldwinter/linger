@@ -153,9 +153,131 @@ func invocationEnvMap(entries []string) map[string]string {
 	return env
 }
 
+const (
+	// byorProbeUsageSettle bounds how long ProbeBYORACP waits for an optional
+	// asynchronous usage_update notification right after session/new.
+	byorProbeUsageSettle = 75 * time.Millisecond
+)
+
+var (
+	byorContextWindowsMu sync.RWMutex
+	byorContextWindows   = map[string]int{}
+)
+
+func byorContextWindowKey(kind, modelID string) string {
+	return strings.TrimSpace(kind) + "\x00" + strings.TrimSpace(modelID)
+}
+
+// RecordBYORContextWindow caches a positive context window discovered via ACP
+// usage_update for a BYOR runtime model so subsequent catalog probes expose it.
+func RecordBYORContextWindow(kind, modelID string, size int) {
+	if size <= 0 || strings.TrimSpace(kind) == "" || strings.TrimSpace(modelID) == "" {
+		return
+	}
+	byorContextWindowsMu.Lock()
+	byorContextWindows[byorContextWindowKey(kind, modelID)] = size
+	byorContextWindowsMu.Unlock()
+}
+
+// LookupBYORContextWindow returns the last discovered positive context window
+// for a BYOR runtime model, or 0 when never observed.
+func LookupBYORContextWindow(kind, modelID string) int {
+	if strings.TrimSpace(kind) == "" || strings.TrimSpace(modelID) == "" {
+		return 0
+	}
+	byorContextWindowsMu.RLock()
+	size := byorContextWindows[byorContextWindowKey(kind, modelID)]
+	byorContextWindowsMu.RUnlock()
+	return size
+}
+
+type byorPromptUsage struct {
+	InputTokens       int64 `json:"inputTokens"`
+	OutputTokens      int64 `json:"outputTokens"`
+	ThoughtTokens     int64 `json:"thoughtTokens"`
+	CachedReadTokens  int64 `json:"cachedReadTokens"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens"`
+
+	InputTokensSnake       int64 `json:"input_tokens"`
+	OutputTokensSnake      int64 `json:"output_tokens"`
+	ThoughtTokensSnake     int64 `json:"thought_tokens"`
+	CachedReadTokensSnake  int64 `json:"cached_read_tokens"`
+	CachedWriteTokensSnake int64 `json:"cached_write_tokens"`
+}
+
+func (u byorPromptUsage) resolved() (inTok, outTok, thoughtTok, cacheRead, cacheWrite int64) {
+	inTok = max(u.InputTokens, 0)
+	if inTok == 0 {
+		inTok = max(u.InputTokensSnake, 0)
+	}
+	outTok = max(u.OutputTokens, 0)
+	if outTok == 0 {
+		outTok = max(u.OutputTokensSnake, 0)
+	}
+	thoughtTok = max(u.ThoughtTokens, 0)
+	if thoughtTok == 0 {
+		thoughtTok = max(u.ThoughtTokensSnake, 0)
+	}
+	cacheRead = max(u.CachedReadTokens, 0)
+	if cacheRead == 0 {
+		cacheRead = max(u.CachedReadTokensSnake, 0)
+	}
+	cacheWrite = max(u.CachedWriteTokens, 0)
+	if cacheWrite == 0 {
+		cacheWrite = max(u.CachedWriteTokensSnake, 0)
+	}
+	return inTok, outTok, thoughtTok, cacheRead, cacheWrite
+}
+
+func (u byorPromptUsage) nonzero() bool {
+	inTok, outTok, thoughtTok, cacheRead, cacheWrite := u.resolved()
+	return inTok > 0 || outTok > 0 || thoughtTok > 0 || cacheRead > 0 || cacheWrite > 0
+}
+
+func (u byorPromptUsage) count() TokenCount {
+	inTok, outTok, thoughtTok, cacheRead, cacheWrite := u.resolved()
+	return TokenCount{
+		Input:      inTok,
+		Output:     outTok + thoughtTok,
+		CacheRead:  cacheRead,
+		CacheWrite: cacheWrite,
+		Reasoning:  thoughtTok,
+	}
+}
+
+type byorACPUpdate struct {
+	acpUpdate
+	Size json.RawMessage `json:"size,omitempty"`
+}
+
+func parseBYORUsageUpdate(params json.RawMessage) (sessionID string, used *int64, size int, isUsageUpdate bool, isCommandsUpdate bool) {
+	var envelope struct {
+		SessionID string        `json:"sessionId"`
+		Update    byorACPUpdate `json:"update"`
+	}
+	if json.Unmarshal(params, &envelope) != nil {
+		return "", nil, 0, false, false
+	}
+	switch envelope.Update.SessionUpdate {
+	case "usage_update":
+		if parsedSize, ok := parseAntigravityContextWindow(envelope.Update.Size); ok && parsedSize > 0 {
+			size = parsedSize
+		}
+		if envelope.Update.Used != nil && *envelope.Update.Used > 0 {
+			val := *envelope.Update.Used
+			used = &val
+		}
+		return envelope.SessionID, used, size, true, false
+	case "available_commands_update":
+		return envelope.SessionID, nil, 0, false, true
+	default:
+		return envelope.SessionID, nil, 0, false, false
+	}
+}
+
 // ProbeBYORACP starts a BYOR ACP runtime, completes the ACP initialize
 // handshake, opens an empty session to verify authentication, and extracts any
-// models advertised by the session.
+// models and optional usage_update context window advertised by the session.
 func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeResult, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
@@ -166,7 +288,41 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 	if dir == "" || !filepath.IsAbs(dir) {
 		dir = os.TempDir()
 	}
-	proc, err := startBYORACPProcess(inv, byor, dir, nil, nil)
+
+	var (
+		probeMu       sync.Mutex
+		probeSizeByID = map[string]int{}
+		probeAnySize  int
+		probeDone     bool
+		probeNotify   = make(chan struct{}, 1)
+	)
+	signalProbe := func() {
+		select {
+		case probeNotify <- struct{}{}:
+		default:
+		}
+	}
+	proc, err := startBYORACPProcess(inv, byor, dir, func(_ *acpConn, frame acpFrame) {
+		if frame.Method != "session/update" {
+			return
+		}
+		sid, _, size, isUsage, isCmd := parseBYORUsageUpdate(frame.Params)
+		if !isUsage && !isCmd {
+			return
+		}
+		probeMu.Lock()
+		if isUsage && size > 0 {
+			if sid != "" {
+				probeSizeByID[sid] = size
+			}
+			probeAnySize = size
+			probeDone = true
+		} else if isCmd {
+			probeDone = true
+		}
+		probeMu.Unlock()
+		signalProbe()
+	}, nil)
 	if err != nil {
 		return BYORProbeResult{}, err
 	}
@@ -191,8 +347,37 @@ func ProbeBYORACP(ctx context.Context, kind string, inv Invocation) (BYORProbeRe
 	if err := json.Unmarshal(raw, &session); err != nil {
 		return BYORProbeResult{}, fmt.Errorf("%s returned invalid session payload: %w", byor.DisplayName, err)
 	}
+
+	// Give CLIs that emit usage_update asynchronously right after session/new a
+	// brief bounded window without stalling silent CLIs.
+	readDiscoveredSize := func() (int, bool) {
+		probeMu.Lock()
+		defer probeMu.Unlock()
+		if session.SessionID != "" {
+			if sz := probeSizeByID[session.SessionID]; sz > 0 {
+				return sz, true
+			}
+		}
+		if probeAnySize > 0 {
+			return probeAnySize, true
+		}
+		return 0, probeDone
+	}
+	discoveredSize, settled := readDiscoveredSize()
+	if !settled && discoveredSize == 0 {
+		timer := time.NewTimer(byorProbeUsageSettle)
+		select {
+		case <-probeNotify:
+		case <-proc.conn.closed:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+		discoveredSize, _ = readDiscoveredSize()
+	}
+
 	return BYORProbeResult{
-		Models: byorCatalogFromSession(byor, session),
+		Models: byorCatalogFromSession(byor, session, discoveredSize),
 	}, nil
 }
 
@@ -208,7 +393,7 @@ func DiscoverBYORModels(ctx context.Context, kind string, inv Invocation) (Model
 	return res.Models, nil
 }
 
-func byorCatalogFromSession(byor BYORSpec, session acpSession) ModelList {
+func byorCatalogFromSession(byor BYORSpec, session acpSession, discoveredContextWindow int) ModelList {
 	var models catalogModels
 	var defaultID string
 	if session.Models != nil {
@@ -222,11 +407,18 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession) ModelList {
 			if label == "" {
 				label = id
 			}
+			isDefault := defaultID != "" && id == defaultID
+			cw := LookupBYORContextWindow(byor.Kind, id)
+			if isDefault && discoveredContextWindow > 0 {
+				cw = discoveredContextWindow
+				RecordBYORContextWindow(byor.Kind, id, discoveredContextWindow)
+			}
 			models.add(ModelOption{
-				ID:       id,
-				Label:    label,
-				Provider: byor.Kind,
-				Default:  defaultID != "" && id == defaultID,
+				ID:            id,
+				Label:         label,
+				Provider:      byor.Kind,
+				Default:       isDefault,
+				ContextWindow: cw,
 			})
 		}
 	}
@@ -244,31 +436,52 @@ func byorCatalogFromSession(byor BYORSpec, session acpSession) ModelList {
 			if label == "" {
 				label = id
 			}
+			isDefault := current != "" && id == current
+			cw := LookupBYORContextWindow(byor.Kind, id)
+			if isDefault && discoveredContextWindow > 0 {
+				cw = discoveredContextWindow
+				RecordBYORContextWindow(byor.Kind, id, discoveredContextWindow)
+			}
 			models.add(ModelOption{
-				ID:       id,
-				Label:    label,
-				Provider: byor.Kind,
-				Default:  current != "" && id == current,
+				ID:            id,
+				Label:         label,
+				Provider:      byor.Kind,
+				Default:       isDefault,
+				ContextWindow: cw,
 			})
 		}
 	}
 	if len(models.models) == 0 {
+		cw := LookupBYORContextWindow(byor.Kind, byor.DefaultModelID)
+		if discoveredContextWindow > 0 {
+			cw = discoveredContextWindow
+			RecordBYORContextWindow(byor.Kind, byor.DefaultModelID, discoveredContextWindow)
+		}
 		models.add(ModelOption{
-			ID:       byor.DefaultModelID,
-			Label:    byor.DefaultModelLabel,
-			Provider: byor.Kind,
-			Default:  true,
+			ID:            byor.DefaultModelID,
+			Label:         byor.DefaultModelLabel,
+			Provider:      byor.Kind,
+			Default:       true,
+			ContextWindow: cw,
 		})
 	} else {
 		hasDefault := false
-		for _, m := range models.models {
-			if m.Default {
+		for i := range models.models {
+			if models.models[i].Default {
 				hasDefault = true
+				if discoveredContextWindow > 0 && models.models[i].ContextWindow == 0 {
+					models.models[i].ContextWindow = discoveredContextWindow
+					RecordBYORContextWindow(byor.Kind, models.models[i].ID, discoveredContextWindow)
+				}
 				break
 			}
 		}
 		if !hasDefault {
 			models.models[0].Default = true
+			if discoveredContextWindow > 0 && models.models[0].ContextWindow == 0 {
+				models.models[0].ContextWindow = discoveredContextWindow
+				RecordBYORContextWindow(byor.Kind, models.models[0].ID, discoveredContextWindow)
+			}
 		}
 	}
 	return ModelList{Models: models.models}
@@ -521,6 +734,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 		events:      make(chan Event, antigravityEventBuffer),
 		outcome:     make(chan Outcome, 1),
 		tools:       map[string]BackgroundTool{},
+		requests:    newModelRequestClock(GranularityDelta),
 		releaseTemp: releaseTemp,
 	}
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
@@ -557,12 +771,16 @@ type byorACPTurn struct {
 	emitMu       sync.RWMutex
 	eventsClosed bool
 
-	mu          sync.Mutex
-	textID      string
-	output      strings.Builder
-	sawActivity bool
-	tools       map[string]BackgroundTool
-	transcript  acpTranscriptBuffer
+	mu                      sync.Mutex
+	textID                  string
+	output                  strings.Builder
+	sawActivity             bool
+	tools                   map[string]BackgroundTool
+	transcript              acpTranscriptBuffer
+	requests                *modelRequestClock
+	activeModel             string
+	discoveredContextWindow int
+	latestUsedTokens        *int64
 }
 
 func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
@@ -645,18 +863,22 @@ func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage,
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 	var envelope struct {
-		Update acpUpdate `json:"update"`
+		Update byorACPUpdate `json:"update"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
 		return
 	}
-	update := envelope.Update
+	update := envelope.Update.acpUpdate
+	rawSize := envelope.Update.Size
 	observed := time.Now()
 	switch update.SessionUpdate {
 	case "agent_message_chunk":
 		text := acpContentText(update.Content, "user")
 		if text == "" {
 			return
+		}
+		if t.requests != nil {
+			t.requests.item("", observed)
 		}
 		t.mu.Lock()
 		if t.textID == "" {
@@ -671,12 +893,18 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.emit(Event{Kind: EventText, ObservedAt: observed, ID: id, ModelMessageID: update.MessageID, Body: text})
 	case "agent_thought_chunk":
 		if text := acpContentText(update.Content, ""); text != "" {
+			if t.requests != nil {
+				t.requests.item("", observed)
+			}
 			t.mu.Lock()
 			t.sawActivity = true
 			t.mu.Unlock()
 			t.emit(Event{Kind: EventReasoning, ObservedAt: observed, ModelMessageID: update.MessageID, Body: text})
 		}
 	case "tool_call":
+		if t.requests != nil {
+			t.requests.item("", observed)
+		}
 		toolName := antigravityToolName(update)
 		callID := antigravityInvocationID(update.ToolCallID)
 		t.mu.Lock()
@@ -697,6 +925,20 @@ func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
 		t.emitToolResult(update, observed)
 	case "tool_call_update":
 		t.emitToolResult(update, observed)
+	case "usage_update":
+		size, hasSize := parseAntigravityContextWindow(rawSize)
+		t.mu.Lock()
+		if hasSize && size > 0 {
+			t.discoveredContextWindow = size
+			if t.activeModel != "" {
+				RecordBYORContextWindow(t.spec.Kind, t.activeModel, size)
+			}
+		}
+		if update.Used != nil && *update.Used > 0 {
+			used := *update.Used
+			t.latestUsedTokens = &used
+		}
+		t.mu.Unlock()
 	}
 }
 
@@ -819,10 +1061,29 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 		}
 	}
 
+	usageModel := model
+	if usageModel == "" || usageModel == t.spec.DefaultModelID {
+		if session.Models != nil && strings.TrimSpace(session.Models.CurrentModelID) != "" {
+			usageModel = strings.TrimSpace(session.Models.CurrentModelID)
+		}
+	}
+	if usageModel == "" {
+		usageModel = t.spec.DefaultModelID
+	}
+	t.mu.Lock()
+	t.activeModel = usageModel
+	if t.discoveredContextWindow > 0 {
+		RecordBYORContextWindow(t.spec.Kind, usageModel, t.discoveredContextWindow)
+	}
+	t.mu.Unlock()
+
 	turnID := t.spec.Kind + "-turn-" + piRandomHex(8)
 	t.emit(Event{Kind: EventStatus, SentAt: time.Now(), SessionID: session.SessionID, TurnID: turnID})
 
 	effectivePrompt := byorComposePrompt(prompt, t.runSpec, resumed)
+	if t.requests != nil {
+		t.requests.begin("", time.Now())
+	}
 	rawPrompt, err := t.proc.conn.call(t.runCtx, "session/prompt", map[string]any{
 		"sessionId": session.SessionID,
 		"prompt":    []any{map[string]any{"type": "text", "text": effectivePrompt}},
@@ -839,20 +1100,47 @@ func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	}
 
 	var promptRes struct {
-		StopReason string `json:"stopReason"`
+		StopReason string           `json:"stopReason"`
+		Usage      *byorPromptUsage `json:"usage"`
 	}
 	_ = json.Unmarshal(rawPrompt, &promptRes)
 
 	t.mu.Lock()
 	output := t.output.String()
+	latestUsed := t.latestUsedTokens
+	discoveredSize := t.discoveredContextWindow
 	t.mu.Unlock()
+	if discoveredSize > 0 {
+		RecordBYORContextWindow(t.spec.Kind, usageModel, discoveredSize)
+	}
+
+	var usageMap, lastUsageMap map[string]TokenCount
+	if promptRes.Usage != nil && promptRes.Usage.nonzero() {
+		count := promptRes.Usage.count()
+		usageMap = map[string]TokenCount{usageModel: count}
+		lastUsageMap = map[string]TokenCount{usageModel: count}
+		if t.requests != nil {
+			now := time.Now()
+			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		}
+	} else if latestUsed != nil && *latestUsed > 0 {
+		count := TokenCount{Input: *latestUsed}
+		usageMap = map[string]TokenCount{usageModel: count}
+		lastUsageMap = map[string]TokenCount{usageModel: count}
+		if t.requests != nil {
+			now := time.Now()
+			resp := t.requests.respond(ModelResponse{Model: usageModel, Usage: count}, now)
+			t.emit(Event{Kind: EventModelResponse, ObservedAt: now, Response: &resp})
+		}
+	}
 
 	switch promptRes.StopReason {
 	case "", "end_turn":
-		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output}
+		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap}
 	case "cancelled":
-		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " turn was cancelled"}
+		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Error: t.spec.DisplayName + " turn was cancelled"}
 	default:
-		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Usage: usageMap, LastUsage: lastUsageMap, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	}
 }

@@ -452,6 +452,21 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
+const (
+	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeEstimatedContextBreakdownMethod enum.
+func (e AgentRuntimeEstimatedContextBreakdownMethod) Valid() bool {
+	switch e {
+	case CharEstimateV1:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeExecutionFailureCode.
 const (
 	AgentRuntimeExecutionFailureCodeAuthenticationRequired   AgentRuntimeExecutionFailureCode = "authentication_required"
@@ -2852,6 +2867,48 @@ func (e HerdrCoreWorktreeTreeEntryKind) Valid() bool {
 	}
 }
 
+// Defines values for HubSearchFitGrade.
+const (
+	HubSearchFitGradeExceedsBudget   HubSearchFitGrade = "exceeds_budget"
+	HubSearchFitGradeFitsComfortably HubSearchFitGrade = "fits_comfortably"
+	HubSearchFitGradeTightFit        HubSearchFitGrade = "tight_fit"
+	HubSearchFitGradeUnknown         HubSearchFitGrade = "unknown"
+)
+
+// Valid indicates whether the value is a known member of the HubSearchFitGrade enum.
+func (e HubSearchFitGrade) Valid() bool {
+	switch e {
+	case HubSearchFitGradeExceedsBudget:
+		return true
+	case HubSearchFitGradeFitsComfortably:
+		return true
+	case HubSearchFitGradeTightFit:
+		return true
+	case HubSearchFitGradeUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for HubSearchResultHub.
+const (
+	HubSearchResultHubHuggingface HubSearchResultHub = "huggingface"
+	HubSearchResultHubModelscope  HubSearchResultHub = "modelscope"
+)
+
+// Valid indicates whether the value is a known member of the HubSearchResultHub enum.
+func (e HubSearchResultHub) Valid() bool {
+	switch e {
+	case HubSearchResultHubHuggingface:
+		return true
+	case HubSearchResultHubModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for IMChannelPairingStatus.
 const (
 	IMChannelPairingStatusConfirmed         IMChannelPairingStatus = "confirmed"
@@ -3365,6 +3422,72 @@ func (e LocalAgentRuntimeStatusConnectionStatus) Valid() bool {
 	case LocalAgentRuntimeStatusConnectionStatusReconnecting:
 		return true
 	case LocalAgentRuntimeStatusConnectionStatusUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalBenchmarkRunPhase.
+const (
+	LocalBenchmarkRunPhaseAgentProbe LocalBenchmarkRunPhase = "agent_probe"
+	LocalBenchmarkRunPhaseCancelled  LocalBenchmarkRunPhase = "cancelled"
+	LocalBenchmarkRunPhaseCompleted  LocalBenchmarkRunPhase = "completed"
+	LocalBenchmarkRunPhaseEfficiency LocalBenchmarkRunPhase = "efficiency"
+	LocalBenchmarkRunPhaseEndurance  LocalBenchmarkRunPhase = "endurance"
+	LocalBenchmarkRunPhaseFailed     LocalBenchmarkRunPhase = "failed"
+	LocalBenchmarkRunPhaseIdle       LocalBenchmarkRunPhase = "idle"
+	LocalBenchmarkRunPhaseSpeed      LocalBenchmarkRunPhase = "speed"
+	LocalBenchmarkRunPhaseStarting   LocalBenchmarkRunPhase = "starting"
+)
+
+// Valid indicates whether the value is a known member of the LocalBenchmarkRunPhase enum.
+func (e LocalBenchmarkRunPhase) Valid() bool {
+	switch e {
+	case LocalBenchmarkRunPhaseAgentProbe:
+		return true
+	case LocalBenchmarkRunPhaseCancelled:
+		return true
+	case LocalBenchmarkRunPhaseCompleted:
+		return true
+	case LocalBenchmarkRunPhaseEfficiency:
+		return true
+	case LocalBenchmarkRunPhaseEndurance:
+		return true
+	case LocalBenchmarkRunPhaseFailed:
+		return true
+	case LocalBenchmarkRunPhaseIdle:
+		return true
+	case LocalBenchmarkRunPhaseSpeed:
+		return true
+	case LocalBenchmarkRunPhaseStarting:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalBenchmarkRunState.
+const (
+	LocalBenchmarkRunStateCancelled LocalBenchmarkRunState = "cancelled"
+	LocalBenchmarkRunStateCompleted LocalBenchmarkRunState = "completed"
+	LocalBenchmarkRunStateFailed    LocalBenchmarkRunState = "failed"
+	LocalBenchmarkRunStateIdle      LocalBenchmarkRunState = "idle"
+	LocalBenchmarkRunStateRunning   LocalBenchmarkRunState = "running"
+)
+
+// Valid indicates whether the value is a known member of the LocalBenchmarkRunState enum.
+func (e LocalBenchmarkRunState) Valid() bool {
+	switch e {
+	case LocalBenchmarkRunStateCancelled:
+		return true
+	case LocalBenchmarkRunStateCompleted:
+		return true
+	case LocalBenchmarkRunStateFailed:
+		return true
+	case LocalBenchmarkRunStateIdle:
+		return true
+	case LocalBenchmarkRunStateRunning:
 		return true
 	default:
 		return false
@@ -4469,6 +4592,57 @@ func (e LocalModelsErrorCode) Valid() bool {
 	}
 }
 
+// Defines values for LocalModelsHubSearchResponseFormat.
+const (
+	LocalModelsHubSearchFormatAll        LocalModelsHubSearchResponseFormat = "all"
+	LocalModelsHubSearchFormatAuto       LocalModelsHubSearchResponseFormat = "auto"
+	LocalModelsHubSearchFormatCompatible LocalModelsHubSearchResponseFormat = "compatible"
+	LocalModelsHubSearchFormatGguf       LocalModelsHubSearchResponseFormat = "gguf"
+	LocalModelsHubSearchFormatMlx        LocalModelsHubSearchResponseFormat = "mlx"
+	LocalModelsHubSearchFormatOmlx       LocalModelsHubSearchResponseFormat = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelsHubSearchResponseFormat enum.
+func (e LocalModelsHubSearchResponseFormat) Valid() bool {
+	switch e {
+	case LocalModelsHubSearchFormatAll:
+		return true
+	case LocalModelsHubSearchFormatAuto:
+		return true
+	case LocalModelsHubSearchFormatCompatible:
+		return true
+	case LocalModelsHubSearchFormatGguf:
+		return true
+	case LocalModelsHubSearchFormatMlx:
+		return true
+	case LocalModelsHubSearchFormatOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalModelsHubSearchResponseHub.
+const (
+	LocalModelsHubSearchHubAll         LocalModelsHubSearchResponseHub = "all"
+	LocalModelsHubSearchHubHuggingface LocalModelsHubSearchResponseHub = "huggingface"
+	LocalModelsHubSearchHubModelscope  LocalModelsHubSearchResponseHub = "modelscope"
+)
+
+// Valid indicates whether the value is a known member of the LocalModelsHubSearchResponseHub enum.
+func (e LocalModelsHubSearchResponseHub) Valid() bool {
+	switch e {
+	case LocalModelsHubSearchHubAll:
+		return true
+	case LocalModelsHubSearchHubHuggingface:
+		return true
+	case LocalModelsHubSearchHubModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for LocalModelsKitChannel.
 const (
 	LocalModelsKitChannelNext   LocalModelsKitChannel = "next"
@@ -4901,6 +5075,24 @@ func (e LocalMultimodalModelViewState) Valid() bool {
 	case LocalMultimodalModelViewStateInstalled:
 		return true
 	case LocalMultimodalModelViewStateRemoving:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LocalPerfRollupResponseWindow.
+const (
+	LocalPerfRollupWindow30d LocalPerfRollupResponseWindow = "30d"
+	LocalPerfRollupWindow7d  LocalPerfRollupResponseWindow = "7d"
+)
+
+// Valid indicates whether the value is a known member of the LocalPerfRollupResponseWindow enum.
+func (e LocalPerfRollupResponseWindow) Valid() bool {
+	switch e {
+	case LocalPerfRollupWindow30d:
+		return true
+	case LocalPerfRollupWindow7d:
 		return true
 	default:
 		return false
@@ -7406,6 +7598,21 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextEstimatedBreakdownMethod.
+const (
+	RoomContextEstimatedBreakdownMethodCharEstimateV1 RoomContextEstimatedBreakdownMethod = "char_estimate_v1"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextEstimatedBreakdownMethod enum.
+func (e RoomContextEstimatedBreakdownMethod) Valid() bool {
+	switch e {
+	case RoomContextEstimatedBreakdownMethodCharEstimateV1:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextInstructionTier.
 const (
 	RoomContextInstructionTierCompact RoomContextInstructionTier = "compact"
@@ -8663,6 +8870,63 @@ func (e SystemTelemetryErrorCode) Valid() bool {
 	}
 }
 
+// Defines values for SystemTelemetryEventKind.
+const (
+	SystemTelemetryEventKindAirlockHotSkip   SystemTelemetryEventKind = "airlock_hot_skip"
+	SystemTelemetryEventKindDeviceFallback   SystemTelemetryEventKind = "device_fallback"
+	SystemTelemetryEventKindExclusiveLease   SystemTelemetryEventKind = "exclusive_lease"
+	SystemTelemetryEventKindForcedOvercommit SystemTelemetryEventKind = "forced_overcommit"
+	SystemTelemetryEventKindOmlxStall        SystemTelemetryEventKind = "omlx_stall"
+	SystemTelemetryEventKindOomStepdown      SystemTelemetryEventKind = "oom_stepdown"
+	SystemTelemetryEventKindSoftYield        SystemTelemetryEventKind = "soft_yield"
+	SystemTelemetryEventKindThermalThrottle  SystemTelemetryEventKind = "thermal_throttle"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryEventKind enum.
+func (e SystemTelemetryEventKind) Valid() bool {
+	switch e {
+	case SystemTelemetryEventKindAirlockHotSkip:
+		return true
+	case SystemTelemetryEventKindDeviceFallback:
+		return true
+	case SystemTelemetryEventKindExclusiveLease:
+		return true
+	case SystemTelemetryEventKindForcedOvercommit:
+		return true
+	case SystemTelemetryEventKindOmlxStall:
+		return true
+	case SystemTelemetryEventKindOomStepdown:
+		return true
+	case SystemTelemetryEventKindSoftYield:
+		return true
+	case SystemTelemetryEventKindThermalThrottle:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SystemTelemetryEventSeverity.
+const (
+	SystemTelemetryEventSeverityError SystemTelemetryEventSeverity = "error"
+	SystemTelemetryEventSeverityInfo  SystemTelemetryEventSeverity = "info"
+	SystemTelemetryEventSeverityWarn  SystemTelemetryEventSeverity = "warn"
+)
+
+// Valid indicates whether the value is a known member of the SystemTelemetryEventSeverity enum.
+func (e SystemTelemetryEventSeverity) Valid() bool {
+	switch e {
+	case SystemTelemetryEventSeverityError:
+		return true
+	case SystemTelemetryEventSeverityInfo:
+		return true
+	case SystemTelemetryEventSeverityWarn:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SystemTelemetryMemoryPressure.
 const (
 	SystemTelemetryMemoryPressureCritical SystemTelemetryMemoryPressure = "critical"
@@ -9129,6 +9393,7 @@ func (e TenantUsageRecentRunStatus) Valid() bool {
 const (
 	TenantUsageSummaryRange30d TenantUsageSummaryRange = "30d"
 	TenantUsageSummaryRange7d  TenantUsageSummaryRange = "7d"
+	TenantUsageSummaryRange90d TenantUsageSummaryRange = "90d"
 )
 
 // Valid indicates whether the value is a known member of the TenantUsageSummaryRange enum.
@@ -9137,6 +9402,8 @@ func (e TenantUsageSummaryRange) Valid() bool {
 	case TenantUsageSummaryRange30d:
 		return true
 	case TenantUsageSummaryRange7d:
+		return true
+	case TenantUsageSummaryRange90d:
 		return true
 	default:
 		return false
@@ -10484,6 +10751,75 @@ func (e ListAgentLookAroundSuggestionsParamsStatus) Valid() bool {
 	}
 }
 
+// Defines values for SearchLocalModelsHubParamsHub.
+const (
+	SearchLocalModelsHubParamHubAll         SearchLocalModelsHubParamsHub = "all"
+	SearchLocalModelsHubParamHubHuggingface SearchLocalModelsHubParamsHub = "huggingface"
+	SearchLocalModelsHubParamHubModelscope  SearchLocalModelsHubParamsHub = "modelscope"
+)
+
+// Valid indicates whether the value is a known member of the SearchLocalModelsHubParamsHub enum.
+func (e SearchLocalModelsHubParamsHub) Valid() bool {
+	switch e {
+	case SearchLocalModelsHubParamHubAll:
+		return true
+	case SearchLocalModelsHubParamHubHuggingface:
+		return true
+	case SearchLocalModelsHubParamHubModelscope:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SearchLocalModelsHubParamsFormat.
+const (
+	SearchLocalModelsHubParamFormatAll        SearchLocalModelsHubParamsFormat = "all"
+	SearchLocalModelsHubParamFormatAuto       SearchLocalModelsHubParamsFormat = "auto"
+	SearchLocalModelsHubParamFormatCompatible SearchLocalModelsHubParamsFormat = "compatible"
+	SearchLocalModelsHubParamFormatGguf       SearchLocalModelsHubParamsFormat = "gguf"
+	SearchLocalModelsHubParamFormatMlx        SearchLocalModelsHubParamsFormat = "mlx"
+	SearchLocalModelsHubParamFormatOmlx       SearchLocalModelsHubParamsFormat = "omlx"
+)
+
+// Valid indicates whether the value is a known member of the SearchLocalModelsHubParamsFormat enum.
+func (e SearchLocalModelsHubParamsFormat) Valid() bool {
+	switch e {
+	case SearchLocalModelsHubParamFormatAll:
+		return true
+	case SearchLocalModelsHubParamFormatAuto:
+		return true
+	case SearchLocalModelsHubParamFormatCompatible:
+		return true
+	case SearchLocalModelsHubParamFormatGguf:
+		return true
+	case SearchLocalModelsHubParamFormatMlx:
+		return true
+	case SearchLocalModelsHubParamFormatOmlx:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GetLocalComputerPerfRollupParamsWindow.
+const (
+	LocalComputerPerfRollupParamWindow30d GetLocalComputerPerfRollupParamsWindow = "30d"
+	LocalComputerPerfRollupParamWindow7d  GetLocalComputerPerfRollupParamsWindow = "7d"
+)
+
+// Valid indicates whether the value is a known member of the GetLocalComputerPerfRollupParamsWindow enum.
+func (e GetLocalComputerPerfRollupParamsWindow) Valid() bool {
+	switch e {
+	case LocalComputerPerfRollupParamWindow30d:
+		return true
+	case LocalComputerPerfRollupParamWindow7d:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ListPersonalGoalsParamsStatus.
 const (
 	ListPersonalGoalsParamsStatusAchieved ListPersonalGoalsParamsStatus = "achieved"
@@ -11298,6 +11634,21 @@ type AgentRuntimeConfig struct {
 	ReasoningEffort *AgentReasoningEffort  `json:"reasoning_effort,omitempty"`
 }
 
+// AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
+type AgentRuntimeEstimatedContextBreakdown struct {
+	Estimated                bool                                        `json:"estimated"`
+	HistoryAndInboxTokens    int64                                       `json:"history_and_inbox_tokens"`
+	McpToolsTokens           int64                                       `json:"mcp_tools_tokens"`
+	MemoryTokens             int64                                       `json:"memory_tokens"`
+	Method                   AgentRuntimeEstimatedContextBreakdownMethod `json:"method"`
+	SkillsTokens             int64                                       `json:"skills_tokens"`
+	SystemInstructionsTokens int64                                       `json:"system_instructions_tokens"`
+	TotalEstimatedTokens     int64                                       `json:"total_estimated_tokens"`
+}
+
+// AgentRuntimeEstimatedContextBreakdownMethod defines model for AgentRuntimeEstimatedContextBreakdown.Method.
+type AgentRuntimeEstimatedContextBreakdownMethod string
+
 // AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
 	Code AgentRuntimeExecutionFailureCode `json:"code"`
@@ -11419,10 +11770,11 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
-	Final                *bool                        `json:"final,omitempty"`
-	FirstItemAtUnixMs    *int64                       `json:"first_item_at_unix_ms,omitempty"`
+	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
+	Final                     *bool                                  `json:"final,omitempty"`
+	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity       *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
@@ -14638,6 +14990,53 @@ type HtmlFragmentSegment struct {
 	Type string `json:"type"`
 }
 
+// HubSearchFitGrade 24 GiB unified memory / host budget fit grade computed by the Local Computer Daemon.
+type HubSearchFitGrade string
+
+// HubSearchMemoryBudget Host unified/system memory ceiling used to grade community hub model candidates.
+type HubSearchMemoryBudget struct {
+	ComfortableBytes     int64  `json:"comfortable_bytes"`
+	Constrained24gb      bool   `json:"constrained_24gb"`
+	MetalWorkingSetBytes *int64 `json:"metal_working_set_bytes,omitempty"`
+	SafeBudgetBytes      int64  `json:"safe_budget_bytes"`
+	SystemReserveBytes   int64  `json:"system_reserve_bytes"`
+	TotalBytes           int64  `json:"total_bytes"`
+}
+
+// HubSearchResult One normalized HuggingFace or ModelScope repository candidate graded for this Computer.
+type HubSearchResult struct {
+	Compatible           bool               `json:"compatible"`
+	CompatibleEngines    *[]string          `json:"compatible_engines,omitempty"`
+	Downloads            int64              `json:"downloads"`
+	EstimatedMemoryBytes *int64             `json:"estimated_memory_bytes,omitempty"`
+	Family               *string            `json:"family,omitempty"`
+	Fit                  *HubSearchFitGrade `json:"fit,omitempty"`
+	Format               string             `json:"format"`
+	Gated                bool               `json:"gated"`
+	Hub                  HubSearchResultHub `json:"hub"`
+	IncompatibilityCode  *string            `json:"incompatibility_code,omitempty"`
+	License              *string            `json:"license,omitempty"`
+	Likes                int64              `json:"likes"`
+	Owner                string             `json:"owner"`
+	PreferredEngine      *string            `json:"preferred_engine,omitempty"`
+	Quantization         *string            `json:"quantization,omitempty"`
+	RepoId               string             `json:"repo_id"`
+	Tags                 *[]string          `json:"tags,omitempty"`
+	Title                string             `json:"title"`
+	UpdatedAt            *string            `json:"updated_at,omitempty"`
+	Url                  string             `json:"url"`
+}
+
+// HubSearchResultHub defines model for HubSearchResult.Hub.
+type HubSearchResultHub string
+
+// HubSearchWarning defines model for HubSearchWarning.
+type HubSearchWarning struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail"`
+	Hub    string `json:"hub"`
+}
+
 // HumanRoomCreateRequest The creator is the Room's owner and only member; others are added afterwards.
 type HumanRoomCreateRequest struct {
 	Description *string `json:"description,omitempty"`
@@ -15312,6 +15711,150 @@ type LocalAiModelQueueLaneHealth struct {
 	QuietWindowRemainingMs int     `json:"quiet_window_remaining_ms"`
 	RuntimeType            string  `json:"runtime_type"`
 	SuspendedLeases        int     `json:"suspended_leases"`
+}
+
+// LocalBenchmarkAgentProbeCaseResult defines model for LocalBenchmarkAgentProbeCaseResult.
+type LocalBenchmarkAgentProbeCaseResult struct {
+	CaseId    string  `json:"case_id"`
+	Category  string  `json:"category"`
+	ErrorCode *string `json:"error_code,omitempty"`
+	LatencyMs float32 `json:"latency_ms"`
+	Passed    bool    `json:"passed"`
+	Score     float32 `json:"score"`
+}
+
+// LocalBenchmarkAgentProbeResult defines model for LocalBenchmarkAgentProbeResult.
+type LocalBenchmarkAgentProbeResult struct {
+	Cases                       []LocalBenchmarkAgentProbeCaseResult `json:"cases"`
+	CompositeScore              float32                              `json:"composite_score"`
+	JsonSchemaCompliancePct     float32                              `json:"json_schema_compliance_pct"`
+	LongContextAccuracyPct      float32                              `json:"long_context_accuracy_pct"`
+	LongContextDecodeTokS       float32                              `json:"long_context_decode_tok_s"`
+	LongContextDegradationRatio float32                              `json:"long_context_degradation_ratio"`
+	ShortContextDecodeTokS      float32                              `json:"short_context_decode_tok_s"`
+	ToolCallFidelityPct         float32                              `json:"tool_call_fidelity_pct"`
+}
+
+// LocalBenchmarkCancelRequest defines model for LocalBenchmarkCancelRequest.
+type LocalBenchmarkCancelRequest struct {
+	RunId *string `json:"run_id,omitempty"`
+}
+
+// LocalBenchmarkEfficiencyResult defines model for LocalBenchmarkEfficiencyResult.
+type LocalBenchmarkEfficiencyResult struct {
+	AveragePowerW    *float32 `json:"average_power_w,omitempty"`
+	PeakPowerW       *float32 `json:"peak_power_w,omitempty"`
+	PowerSampleCount int      `json:"power_sample_count"`
+	PowerSource      string   `json:"power_source"`
+	TokSPerWatt      *float32 `json:"tok_s_per_watt,omitempty"`
+}
+
+// LocalBenchmarkEnduranceResult defines model for LocalBenchmarkEnduranceResult.
+type LocalBenchmarkEnduranceResult struct {
+	PeakTempC              *float32                        `json:"peak_temp_c,omitempty"`
+	StabilityScore         float32                         `json:"stability_score"`
+	ThermalThrottled       bool                            `json:"thermal_throttled"`
+	ThrottleReason         *string                         `json:"throttle_reason,omitempty"`
+	ThroughputRetentionPct float32                         `json:"throughput_retention_pct"`
+	Windows                []LocalBenchmarkEnduranceWindow `json:"windows"`
+}
+
+// LocalBenchmarkEnduranceWindow defines model for LocalBenchmarkEnduranceWindow.
+type LocalBenchmarkEnduranceWindow struct {
+	DecodeTokS       float32  `json:"decode_tok_s"`
+	PowerW           *float32 `json:"power_w,omitempty"`
+	PrefillTokS      float32  `json:"prefill_tok_s"`
+	TempC            *float32 `json:"temp_c,omitempty"`
+	ThermalThrottled bool     `json:"thermal_throttled"`
+	WindowIndex      int      `json:"window_index"`
+}
+
+// LocalBenchmarkHardwareProfile defines model for LocalBenchmarkHardwareProfile.
+type LocalBenchmarkHardwareProfile struct {
+	Arch                string                 `json:"arch"`
+	Architecture        string                 `json:"architecture"`
+	ChipName            string                 `json:"chip_name"`
+	GpuModel            string                 `json:"gpu_model"`
+	HardwareClass       BenchmarkHardwareClass `json:"hardware_class"`
+	HardwareFingerprint string                 `json:"hardware_fingerprint"`
+	MemoryTotalGb       int                    `json:"memory_total_gb"`
+	Platform            string                 `json:"platform"`
+	TheoreticalBwGbS    *float32               `json:"theoretical_bw_gb_s,omitempty"`
+	VramTotalGb         *int                   `json:"vram_total_gb,omitempty"`
+}
+
+// LocalBenchmarkReport defines model for LocalBenchmarkReport.
+type LocalBenchmarkReport struct {
+	AgentProbe    LocalBenchmarkAgentProbeResult `json:"agent_probe"`
+	Badges        []BenchmarkBadge               `json:"badges"`
+	Bottleneck    SystemTelemetryBottleneck      `json:"bottleneck"`
+	ContextWindow int64                          `json:"context_window"`
+	Efficiency    LocalBenchmarkEfficiencyResult `json:"efficiency"`
+	Endurance     LocalBenchmarkEnduranceResult  `json:"endurance"`
+	Engine        string                         `json:"engine"`
+	Hardware      LocalBenchmarkHardwareProfile  `json:"hardware"`
+	KvQuant       *string                        `json:"kv_quant,omitempty"`
+	MeasuredAt    string                         `json:"measured_at"`
+	ModelId       string                         `json:"model_id"`
+	Quant         string                         `json:"quant"`
+	SchemaVersion string                         `json:"schema_version"`
+	Slots         int                            `json:"slots"`
+	Speed         LocalBenchmarkSpeedResult      `json:"speed"`
+}
+
+// LocalBenchmarkRunPhase defines model for LocalBenchmarkRunPhase.
+type LocalBenchmarkRunPhase string
+
+// LocalBenchmarkRunState defines model for LocalBenchmarkRunState.
+type LocalBenchmarkRunState string
+
+// LocalBenchmarkRunStatus Current or latest single-flight 4-axis local benchmark status on an owned Local Computer.
+type LocalBenchmarkRunStatus struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId   Id      `json:"computer_id"`
+	Engine       *string `json:"engine,omitempty"`
+	ErrorCode    *string `json:"error_code,omitempty"`
+	ErrorMessage *string `json:"error_message,omitempty"`
+
+	// FinishedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	FinishedAt  *Timestamp             `json:"finished_at,omitempty"`
+	ModelId     *string                `json:"model_id,omitempty"`
+	ModelName   *string                `json:"model_name,omitempty"`
+	Online      bool                   `json:"online"`
+	Phase       LocalBenchmarkRunPhase `json:"phase"`
+	ProgressPct int                    `json:"progress_pct"`
+	Quant       *string                `json:"quant,omitempty"`
+	Report      *LocalBenchmarkReport  `json:"report,omitempty"`
+	RunId       *string                `json:"run_id,omitempty"`
+
+	// StartedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	StartedAt         *Timestamp                `json:"started_at,omitempty"`
+	State             LocalBenchmarkRunState    `json:"state"`
+	SubmissionPayload *BenchmarkSubmissionInput `json:"submission_payload,omitempty"`
+	Supported         bool                      `json:"supported"`
+}
+
+// LocalBenchmarkSpeedResult defines model for LocalBenchmarkSpeedResult.
+type LocalBenchmarkSpeedResult struct {
+	ActiveWeightsBytes           *int64   `json:"active_weights_bytes,omitempty"`
+	BandwidthEfficiencyPct       *float32 `json:"bandwidth_efficiency_pct,omitempty"`
+	CompletionTokens             int64    `json:"completion_tokens"`
+	DecodeTokS                   float32  `json:"decode_tok_s"`
+	EffectiveDecodeBandwidthGbS  *float32 `json:"effective_decode_bandwidth_gb_s,omitempty"`
+	PrefillTokS                  float32  `json:"prefill_tok_s"`
+	PromptTokens                 int64    `json:"prompt_tokens"`
+	TheoreticalBandwidthGbS      *float32 `json:"theoretical_bandwidth_gb_s,omitempty"`
+	TheoreticalDecodeCeilingTokS *float32 `json:"theoretical_decode_ceiling_tok_s,omitempty"`
+	TtftMs                       float32  `json:"ttft_ms"`
+}
+
+// LocalBenchmarkStartRequest Request to launch a single-flight 4-axis local model benchmark run against an already-loaded model.
+type LocalBenchmarkStartRequest struct {
+	EnduranceWindows *int   `json:"endurance_windows,omitempty"`
+	ModelId          string `json:"model_id"`
+
+	// OptInSubmission When true, pre-build a PII-stripped anonymized submission payload ready for leaderboard opt-in submission.
+	OptInSubmission *bool `json:"opt_in_submission,omitempty"`
 }
 
 // LocalComputer defines model for LocalComputer.
@@ -16037,6 +16580,26 @@ type LocalModelNoteCode string
 // LocalModelOffloadMode How the planned or loaded deployment uses memory: all in VRAM, VRAM plus host RAM, unified memory, or CPU only.
 type LocalModelOffloadMode string
 
+// LocalModelPerfRollup Persistent per-model local inference performance summary aggregated over 7d or 30d in the Daemon SQLite store.
+type LocalModelPerfRollup struct {
+	CachedTokens     int64    `json:"cached_tokens"`
+	CompletionTokens int64    `json:"completion_tokens"`
+	DecodeTokSAvg    *float32 `json:"decode_tok_s_avg,omitempty"`
+	DecodeTokSP50    *float32 `json:"decode_tok_s_p50,omitempty"`
+	DecodeTokSP95    *float32 `json:"decode_tok_s_p95,omitempty"`
+	Engine           string   `json:"engine"`
+	ErrorCount       int64    `json:"error_count"`
+	EvictionCount    int64    `json:"eviction_count"`
+	LastSeenDay      *string  `json:"last_seen_day,omitempty"`
+	ModelId          string   `json:"model_id"`
+	PrefillTokSAvg   *float32 `json:"prefill_tok_s_avg,omitempty"`
+	PrefillTokSP50   *float32 `json:"prefill_tok_s_p50,omitempty"`
+	PromptTokens     int64    `json:"prompt_tokens"`
+	RequestCount     int64    `json:"request_count"`
+	TtftMsP50        *float32 `json:"ttft_ms_p50,omitempty"`
+	TtftMsP95        *float32 `json:"ttft_ms_p95,omitempty"`
+}
+
 // LocalModelPool One place models load into. The system and unified budgets are 80% of RAM, as localmodels computes them.
 type LocalModelPool struct {
 	// ExternalHolders Closeable desktop applications holding this pool's memory, as localmodels reports them. An empty list means localmodels looked and found no closeable app; absent means not reported, and the rest of used_bytes is then not known to be other apps.
@@ -16215,6 +16778,30 @@ type LocalModelsErrorResponse struct {
 	// Error The common error body with error.code narrowed to LocalModelsErrorCode.
 	Error LocalModelsError `json:"error"`
 }
+
+// LocalModelsHubSearchResponse Normalized HuggingFace and ModelScope search results with host memory-fit grading.
+type LocalModelsHubSearchResponse struct {
+	Arch string `json:"arch"`
+
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId       Id                                 `json:"computer_id"`
+	Format           LocalModelsHubSearchResponseFormat `json:"format"`
+	Hub              LocalModelsHubSearchResponseHub    `json:"hub"`
+	MemoryBudget     *HubSearchMemoryBudget             `json:"memory_budget,omitempty"`
+	Online           bool                               `json:"online"`
+	Platform         string                             `json:"platform"`
+	Query            string                             `json:"query"`
+	Results          []HubSearchResult                  `json:"results"`
+	Supported        bool                               `json:"supported"`
+	SupportedFormats []string                           `json:"supported_formats"`
+	Warnings         []HubSearchWarning                 `json:"warnings"`
+}
+
+// LocalModelsHubSearchResponseFormat defines model for LocalModelsHubSearchResponse.Format.
+type LocalModelsHubSearchResponseFormat string
+
+// LocalModelsHubSearchResponseHub defines model for LocalModelsHubSearchResponse.Hub.
+type LocalModelsHubSearchResponseHub string
 
 // LocalModelsKitChannel Release channel selected for a localmodels kit check or update.
 type LocalModelsKitChannel string
@@ -16533,6 +17120,23 @@ type LocalMultimodalVideoStatus struct {
 	Installed   bool    `json:"installed"`
 	Running     bool    `json:"running"`
 }
+
+// LocalPerfRollupResponse Read-only 7d or 30d per-model local inference rollup for one owned Local Computer.
+type LocalPerfRollupResponse struct {
+	// ComputerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ComputerId Id `json:"computer_id"`
+
+	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	GeneratedAt *Timestamp                    `json:"generated_at,omitempty"`
+	Models      []LocalModelPerfRollup        `json:"models"`
+	Online      bool                          `json:"online"`
+	Supported   bool                          `json:"supported"`
+	Window      LocalPerfRollupResponseWindow `json:"window"`
+	WindowDays  int                           `json:"window_days"`
+}
+
+// LocalPerfRollupResponseWindow defines model for LocalPerfRollupResponse.Window.
+type LocalPerfRollupResponseWindow string
 
 // LocalRuntimeDiagnosticErrorCode defines model for LocalRuntimeDiagnosticErrorCode.
 type LocalRuntimeDiagnosticErrorCode string
@@ -19250,6 +19854,9 @@ type RoomAgentContextTelemetry struct {
 	// ContextWindow Resolved effective context window size in tokens; omitted when unknown.
 	ContextWindow *int64 `json:"context_window,omitempty"`
 
+	// EstimatedContextBreakdown Pre-send byte-derived estimate of context composition across semantic sources. Strictly separated from exact provider-reported token counts and occupancy percentages.
+	EstimatedContextBreakdown *RoomContextEstimatedBreakdown `json:"estimated_context_breakdown,omitempty"`
+
 	// InstructionTier Prompt sizing tier derived from the resolved context window.
 	InstructionTier RoomContextInstructionTier `json:"instruction_tier"`
 	IsLocal         bool                       `json:"is_local"`
@@ -19308,6 +19915,22 @@ type RoomContextCompactionState struct {
 	PeriodStartedAtMs *int64     `json:"period_started_at_ms,omitempty"`
 	SucceededRuns     *int32     `json:"succeeded_runs,omitempty"`
 }
+
+// RoomContextEstimatedBreakdown Pre-send byte-derived estimate of context composition across semantic sources. Strictly separated from exact provider-reported token counts and occupancy percentages.
+type RoomContextEstimatedBreakdown struct {
+	// Estimated Always true; indicates a pre-send byte/token estimate separate from provider billing counts.
+	Estimated                bool                                `json:"estimated"`
+	HistoryAndInboxTokens    int64                               `json:"history_and_inbox_tokens"`
+	McpToolsTokens           int64                               `json:"mcp_tools_tokens"`
+	MemoryTokens             int64                               `json:"memory_tokens"`
+	Method                   RoomContextEstimatedBreakdownMethod `json:"method"`
+	SkillsTokens             int64                               `json:"skills_tokens"`
+	SystemInstructionsTokens int64                               `json:"system_instructions_tokens"`
+	TotalEstimatedTokens     int64                               `json:"total_estimated_tokens"`
+}
+
+// RoomContextEstimatedBreakdownMethod defines model for RoomContextEstimatedBreakdown.Method.
+type RoomContextEstimatedBreakdownMethod string
 
 // RoomContextInstructionTier Prompt sizing tier derived from the resolved context window.
 type RoomContextInstructionTier string
@@ -20838,6 +21461,24 @@ type SystemTelemetryErrorResponse struct {
 	Error SystemTelemetryError `json:"error"`
 }
 
+// SystemTelemetryEvent Structured local AI lifecycle or incident event from the Daemon's 64-entry ring buffer.
+type SystemTelemetryEvent struct {
+	Detail      *map[string]interface{}      `json:"detail,omitempty"`
+	Id          string                       `json:"id"`
+	Kind        SystemTelemetryEventKind     `json:"kind"`
+	ModelId     *string                      `json:"model_id,omitempty"`
+	Severity    SystemTelemetryEventSeverity `json:"severity"`
+	Subsystem   string                       `json:"subsystem"`
+	Summary     string                       `json:"summary"`
+	TimestampMs int64                        `json:"timestamp_ms"`
+}
+
+// SystemTelemetryEventKind defines model for SystemTelemetryEventKind.
+type SystemTelemetryEventKind string
+
+// SystemTelemetryEventSeverity defines model for SystemTelemetryEventSeverity.
+type SystemTelemetryEventSeverity string
+
 // SystemTelemetryGpu defines model for SystemTelemetryGpu.
 type SystemTelemetryGpu struct {
 	AllocSystemBytes *int64   `json:"alloc_system_bytes,omitempty"`
@@ -20870,6 +21511,20 @@ type SystemTelemetryHardware struct {
 	Platform     SystemTelemetryPlatform     `json:"platform"`
 	Power        SystemTelemetryPower        `json:"power"`
 	Thermal      SystemTelemetryThermal      `json:"thermal"`
+}
+
+// SystemTelemetryHistorySample Compact numeric telemetry tick stored in the 5-minute rolling ring buffer.
+type SystemTelemetryHistorySample struct {
+	ActiveSlots   int      `json:"active_slots"`
+	DecodeTokS    float32  `json:"decode_tok_s"`
+	GpuTempC      *float32 `json:"gpu_temp_c,omitempty"`
+	GpuUtilPct    *float32 `json:"gpu_util_pct,omitempty"`
+	MemoryUsedPct float32  `json:"memory_used_pct"`
+	PrefillTokS   float32  `json:"prefill_tok_s"`
+	SwapUsedBytes *int64   `json:"swap_used_bytes,omitempty"`
+	SystemPowerW  *float32 `json:"system_power_w,omitempty"`
+	TimestampMs   int64    `json:"timestamp_ms"`
+	TtftMs        *float32 `json:"ttft_ms,omitempty"`
 }
 
 // SystemTelemetryInference defines model for SystemTelemetryInference.
@@ -21084,8 +21739,19 @@ type SystemTelemetrySlot struct {
 
 // SystemTelemetrySnapshot Point-in-time rootless hardware and local LLM inference telemetry sampled by a Local Computer Daemon.
 type SystemTelemetrySnapshot struct {
-	Hardware  SystemTelemetryHardware  `json:"hardware"`
-	Inference SystemTelemetryInference `json:"inference"`
+	// Events Structured lifecycle and incident events (last 64 on initial snapshot; incremental new events when events_delta is true).
+	Events *[]SystemTelemetryEvent `json:"events,omitempty"`
+
+	// EventsDelta When true, events contains only newly recorded events since the previous SSE frame.
+	EventsDelta *bool                   `json:"events_delta,omitempty"`
+	Hardware    SystemTelemetryHardware `json:"hardware"`
+
+	// History Rolling 5-minute time-series samples (full window on initial snapshot; incremental ticks when history_delta is true).
+	History *[]SystemTelemetryHistorySample `json:"history,omitempty"`
+
+	// HistoryDelta When true, history contains only incremental samples since the previous SSE frame.
+	HistoryDelta *bool                    `json:"history_delta,omitempty"`
+	Inference    SystemTelemetryInference `json:"inference"`
 
 	// ObservedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ObservedAt       Timestamp `json:"observed_at"`
@@ -21654,14 +22320,22 @@ type TenantUsageKpiSummary struct {
 
 // TenantUsageModelBreakdown defines model for TenantUsageModelBreakdown.
 type TenantUsageModelBreakdown struct {
-	CacheHitPct           float64 `json:"cache_hit_pct"`
-	EstimatedCloudCostUsd float64 `json:"estimated_cloud_cost_usd"`
-	IsLocal               bool    `json:"is_local"`
-	LocalSavingsUsd       float64 `json:"local_savings_usd"`
-	Model                 string  `json:"model"`
-	Provider              string  `json:"provider"`
-	Runs                  int64   `json:"runs"`
-	TotalTokens           int64   `json:"total_tokens"`
+	CacheHitPct              float64  `json:"cache_hit_pct"`
+	CachedInputTokens        *int64   `json:"cached_input_tokens,omitempty"`
+	EstimatedCachedCostUsd   *float64 `json:"estimated_cached_cost_usd,omitempty"`
+	EstimatedCloudCostUsd    float64  `json:"estimated_cloud_cost_usd"`
+	EstimatedUncachedCostUsd *float64 `json:"estimated_uncached_cost_usd,omitempty"`
+	IsLocal                  bool     `json:"is_local"`
+	LocalSavingsUsd          float64  `json:"local_savings_usd"`
+	Model                    string   `json:"model"`
+	OutputTokens             *int64   `json:"output_tokens,omitempty"`
+
+	// PricingEstimated True when cost was computed with a fallback rate because no explicit pricing catalog rule matched the model.
+	PricingEstimated    *bool  `json:"pricing_estimated,omitempty"`
+	Provider            string `json:"provider"`
+	Runs                int64  `json:"runs"`
+	TotalTokens         int64  `json:"total_tokens"`
+	UncachedInputTokens *int64 `json:"uncached_input_tokens,omitempty"`
 }
 
 // TenantUsageRecentRun defines model for TenantUsageRecentRun.
@@ -21697,6 +22371,9 @@ type TenantUsageSummary struct {
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp             `json:"generated_at"`
 	Kpi         TenantUsageKpiSummary `json:"kpi"`
+
+	// PricingCatalogVersion Version tag of the reference cloud pricing catalog used for cost and savings estimates.
+	PricingCatalogVersion *string `json:"pricing_catalog_version,omitempty"`
 
 	// Range Time window for Tenant usage aggregation.
 	Range      TenantUsageSummaryRange `json:"range"`
@@ -23916,6 +24593,28 @@ type GetLocalComputerLocalGatewayParams struct {
 	Force *bool `form:"force,omitempty" json:"force,omitempty"`
 }
 
+// SearchLocalModelsHubParams defines parameters for SearchLocalModelsHub.
+type SearchLocalModelsHubParams struct {
+	Q      *string                           `form:"q,omitempty" json:"q,omitempty"`
+	Hub    *SearchLocalModelsHubParamsHub    `form:"hub,omitempty" json:"hub,omitempty"`
+	Format *SearchLocalModelsHubParamsFormat `form:"format,omitempty" json:"format,omitempty"`
+	Limit  *int                              `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// SearchLocalModelsHubParamsHub defines parameters for SearchLocalModelsHub.
+type SearchLocalModelsHubParamsHub string
+
+// SearchLocalModelsHubParamsFormat defines parameters for SearchLocalModelsHub.
+type SearchLocalModelsHubParamsFormat string
+
+// GetLocalComputerPerfRollupParams defines parameters for GetLocalComputerPerfRollup.
+type GetLocalComputerPerfRollupParams struct {
+	Window *GetLocalComputerPerfRollupParamsWindow `form:"window,omitempty" json:"window,omitempty"`
+}
+
+// GetLocalComputerPerfRollupParamsWindow defines parameters for GetLocalComputerPerfRollup.
+type GetLocalComputerPerfRollupParamsWindow string
+
 // ListPocketNotesParams defines parameters for ListPocketNotes.
 type ListPocketNotesParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -24046,7 +24745,7 @@ type GetLiveStudioTimelapseParams struct {
 
 // GetTenantUsageSummaryParams defines parameters for GetTenantUsageSummary.
 type GetTenantUsageSummaryParams struct {
-	// Range Time window to aggregate (7d or 30d; defaults to 7d).
+	// Range Time window to aggregate (7d, 30d, or 90d; defaults to 7d).
 	Range *TenantUsageSummaryRange `form:"range,omitempty" json:"range,omitempty"`
 
 	// AgentActorId Optional Agent actor ID filter.
@@ -24572,6 +25271,12 @@ type PutLocalComputerBrowserConnectionJSONRequestBody = BrowserConnectionConfigu
 
 // PostLocalComputerBrowserPairingJSONRequestBody defines body for PostLocalComputerBrowserPairing for application/json ContentType.
 type PostLocalComputerBrowserPairingJSONRequestBody = BrowserPairingStartRequest
+
+// StartLocalComputerBenchmarkRunJSONRequestBody defines body for StartLocalComputerBenchmarkRun for application/json ContentType.
+type StartLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkStartRequest
+
+// CancelLocalComputerBenchmarkRunJSONRequestBody defines body for CancelLocalComputerBenchmarkRun for application/json ContentType.
+type CancelLocalComputerBenchmarkRunJSONRequestBody = LocalBenchmarkCancelRequest
 
 // TakeoverLocalComputerLocalGatewayJSONRequestBody defines body for TakeoverLocalComputerLocalGateway for application/json ContentType.
 type TakeoverLocalComputerLocalGatewayJSONRequestBody = LocalGatewayTakeoverRequest

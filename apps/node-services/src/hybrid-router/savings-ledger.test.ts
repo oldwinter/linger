@@ -7,9 +7,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createJsonLogger } from "@linger/service-kit/node";
 
 import {
+  CLOUD_PRICING_CATALOG_VERSION,
   computeTokenCostUsd,
   createSavingsLedger,
   DEFAULT_CLOUD_PRICING_TABLE,
+  normalizeCloudPricingModelId,
+  resolveCloudPricingRate,
 } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -42,6 +45,61 @@ describe("SavingsLedger", () => {
       sonnet,
     );
     expect(usd).toBe(18.3);
+  });
+
+  it("exposes a versioned expanded cloud pricing catalog with normalization, cache-write rates, and safe fallback", () => {
+    expect(CLOUD_PRICING_CATALOG_VERSION).toBe("2026-12-v1");
+    expect(
+      normalizeCloudPricingModelId("anthropic/claude-sonnet-4-6-20260501"),
+    ).toBe("claude-sonnet-4-6");
+    expect(normalizeCloudPricingModelId("models/gemini-2.5-pro:latest")).toBe(
+      "gemini-2.5-pro",
+    );
+    expect(normalizeCloudPricingModelId("openai:gpt-5:thinking")).toBe("gpt-5");
+
+    const sonnet = resolveCloudPricingRate(
+      "anthropic/claude-sonnet-4-6-20260501",
+    );
+    expect(sonnet.matched).toBe(true);
+    expect(sonnet.catalogVersion).toBe("2026-12-v1");
+    expect(sonnet.rate.modelId).toBe("claude-sonnet-4-6");
+    expect(sonnet.rate.cacheWriteUsdPerMillion).toBe(3.75);
+    // 1M uncached ($3) + 1M cached ($0.30) + 1M cache-write ($3.75) + 1M output ($15) = $22.05
+    expect(
+      computeTokenCostUsd(
+        {
+          inputTokens: 3_000_000,
+          cachedInputTokens: 1_000_000,
+          cacheWriteTokens: 1_000_000,
+          outputTokens: 1_000_000,
+        },
+        sonnet.rate,
+      ),
+    ).toBe(22.05);
+
+    expect(resolveCloudPricingRate("claude-opus-4-6").matched).toBe(true);
+    expect(resolveCloudPricingRate("claude-haiku-4-5").matched).toBe(true);
+    expect(resolveCloudPricingRate("gpt-5.4-codex").matched).toBe(true);
+    expect(resolveCloudPricingRate("gpt-4.1-mini-2026-04-01").matched).toBe(
+      true,
+    );
+    expect(resolveCloudPricingRate("o3-high").matched).toBe(true);
+    expect(resolveCloudPricingRate("o4-mini-2026").matched).toBe(true);
+    expect(resolveCloudPricingRate("gemini-2.5-flash").matched).toBe(true);
+    expect(resolveCloudPricingRate("gemini-3-pro").matched).toBe(true);
+    expect(resolveCloudPricingRate("gemini-4-pro").matched).toBe(true);
+    expect(resolveCloudPricingRate("deepseek-chat").matched).toBe(true);
+    expect(resolveCloudPricingRate("deepseek-reasoner").matched).toBe(true);
+    expect(resolveCloudPricingRate("deepseek-v3.2").matched).toBe(true);
+    expect(resolveCloudPricingRate("deepseek-r1-0528").matched).toBe(true);
+    expect(resolveCloudPricingRate("qwen3-coder-plus").matched).toBe(true);
+    expect(resolveCloudPricingRate("qwen4-max").matched).toBe(true);
+    expect(resolveCloudPricingRate("qwen-max").matched).toBe(true);
+    expect(resolveCloudPricingRate("qwen-plus").matched).toBe(true);
+
+    const unknown = resolveCloudPricingRate("mystery-cloud-model-99");
+    expect(unknown.matched).toBe(false);
+    expect(unknown.rate.modelId).toBe("claude-sonnet-4-5");
   });
 
   it("persists atomically, survives reloads, and computes cockpit metrics accurately", async () => {

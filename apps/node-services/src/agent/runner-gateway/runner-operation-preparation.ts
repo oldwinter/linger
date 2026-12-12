@@ -36,6 +36,14 @@ import {
   type RunnerProviderPrepareTarget,
 } from "./runner-operation.js";
 
+export {
+  computeEstimatedContextBreakdown,
+  estimateTokensFromBytes,
+  type EstimatedContextBreakdown,
+  type EstimatedContextBreakdownInput,
+  type EstimatedContextSkillSource,
+} from "./estimated-context-breakdown.js";
+
 export class RunnerOperationPreparation {
   constructor(
     private readonly context: RunnerGatewayContext,

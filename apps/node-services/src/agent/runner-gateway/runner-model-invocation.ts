@@ -108,6 +108,7 @@ export class RunnerModelInvokeYieldedError extends RunnerGatewayError {
 interface InFlightCall {
   readonly runnerId: string;
   readonly connectionEpoch: number;
+  readonly tenantId?: string;
   readonly runtimeType: ModelInvoke["runtime_type"];
   readonly kind: string;
   readonly endpoint: ModelEndpoint;
@@ -320,6 +321,7 @@ export class RunnerModelInvocation {
           kind: call.kind,
           runtimeType: call.runtimeType,
           ...(model ? { model } : {}),
+          ...(call.tenantId ? { tenantId: call.tenantId } : {}),
           outcome: envelope.outcome,
           usage: envelope.usage,
         });
@@ -568,6 +570,7 @@ export class RunnerModelInvocation {
       this.#inFlight.set(command.invoke_id, {
         runnerId: command.runner_id,
         connectionEpoch: command.connection_epoch,
+        ...(request.tenantId ? { tenantId: request.tenantId } : {}),
         runtimeType: command.runtime_type,
         endpoint,
         kind,

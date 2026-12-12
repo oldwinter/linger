@@ -2763,6 +2763,23 @@ export interface components {
         | "already_terminal"
         | "not_found";
     };
+    AgentRuntimeEstimatedContextBreakdown: {
+      /** Format: int64 */
+      system_instructions_tokens: number;
+      /** Format: int64 */
+      memory_tokens: number;
+      /** Format: int64 */
+      skills_tokens: number;
+      /** Format: int64 */
+      mcp_tools_tokens: number;
+      /** Format: int64 */
+      history_and_inbox_tokens: number;
+      /** Format: int64 */
+      total_estimated_tokens: number;
+      /** @enum {string} */
+      method: "char_estimate_v1";
+      estimated: boolean;
+    };
     RecordAgentLocalRunOperationRequest: {
       context_key: components["schemas"]["AgentRuntimeContextKey"];
       epoch: components["schemas"]["AgentServiceEpoch"];
@@ -2775,6 +2792,7 @@ export interface components {
       usage?: {
         [key: string]: unknown;
       }[];
+      estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
     };
     EnqueueAgentSteerRequest: {
       context_key: components["schemas"]["AgentRuntimeContextKey"];
@@ -2828,6 +2846,14 @@ export interface components {
       usage: {
         [key: string]: unknown;
       }[];
+      /** @description Optional Tenant scope for daily agent_usage_buckets rollup. */
+      tenant_id?: string;
+      /** @description Optional Agent actor scope for daily agent_usage_buckets rollup. */
+      agent_actor_id?: string;
+      /** @description Optional Room scope for daily agent_usage_buckets rollup. */
+      room_id?: string;
+      /** @description Optional workload classification (for example wiki, memory, compaction, or standalone). */
+      workload_kind?: string;
     };
     AgentRuntimeQueuedRunPreview: {
       run_id: string;
@@ -3019,6 +3045,7 @@ export interface components {
       kv_degraded_reason?: string;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
+      estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
     };
     AgentRuntimeOfferedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]

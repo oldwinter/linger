@@ -42,6 +42,8 @@ export type TeamHubUsageUpdatedEvent =
   components["schemas"]["AgentRuntimeUsageUpdatedEvent"];
 export type TeamHubRoomAgentContextTelemetry =
   components["schemas"]["RoomAgentContextTelemetry"];
+export type TeamHubRoomContextEstimatedBreakdown =
+  components["schemas"]["RoomContextEstimatedBreakdown"];
 export type TeamHubRoomContextLastUsage =
   components["schemas"]["RoomContextLastUsage"];
 export type TeamHubRoomContextSessionUsage =
