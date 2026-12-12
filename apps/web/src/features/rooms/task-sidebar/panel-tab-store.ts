@@ -28,6 +28,10 @@ function emptyState(): PanelTabState {
 }
 
 function write(scope: PanelTabScope, state: PanelTabState) {
+  if (scope.temporary) {
+    scope.temporary.state = structuredClone(state);
+    return;
+  }
   try {
     globalThis.localStorage?.setItem(key(scope), JSON.stringify(state));
   } catch {
@@ -36,6 +40,7 @@ function write(scope: PanelTabScope, state: PanelTabState) {
 }
 
 export function readPanelTabState(scope: PanelTabScope): PanelTabState {
+  if (scope.temporary?.state) return structuredClone(scope.temporary.state);
   try {
     const raw = globalThis.localStorage?.getItem(key(scope));
     if (raw) return { ...emptyState(), ...JSON.parse(raw) } as PanelTabState;

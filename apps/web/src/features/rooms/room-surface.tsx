@@ -25,7 +25,6 @@ import {
   lazy,
   Suspense,
   type CSSProperties,
-  type RefObject,
   type ReactNode,
   useCallback,
   useEffect,
@@ -46,6 +45,8 @@ import {
   useSearchParams,
 } from "react-router";
 
+import { RecentChats } from "./interface-mode/mode-controls";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
 import { useCloseDepartedProfile } from "./close-departed-profile";
 import { RouteContentBoundary } from "@/features/rooms/route-content-boundary";
 import { Button } from "@/components/ui/button";
@@ -107,7 +108,11 @@ import {
 import { selectAutoOpenMessageFile } from "./auto-open-message-file";
 import { isArchivableRoom, useRoomArchive } from "./use-room-archive";
 import { stepOutPath } from "./step-out";
-import { useRoomPanelSidebar } from "./use-room-panel-sidebar";
+import {
+  useRoomPanelSidebar,
+  useRequestedRoomTool,
+  useDetailPanelFocusReturn,
+} from "./use-room-panel-sidebar";
 import { useRoomPresence } from "./use-room-presence";
 import { readPanelTabState } from "./task-sidebar/panel-tab-store";
 import {
@@ -586,13 +591,18 @@ function RoomSurfaceContent({
     );
   }, [identity.account.id, roomId, sideChatParentRoomId, tenantId]);
 
+  const mode = useInterfaceMode();
+  const layout = mode?.preview ? "preview" : mode?.simple ? "simple" : "expert";
+  const [session] = useState<NonNullable<PanelTabScope["temporary"]>>({});
+  const temporary = layout === "expert" ? undefined : session;
   const scope = useMemo(
     () => ({
+      temporary,
       accountId: identity.account.id,
       roomId,
       tenantId,
     }),
-    [identity.account.id, roomId, tenantId],
+    [identity.account.id, roomId, tenantId, temporary],
   );
   const [reportedActiveTabId, setReportedActiveTabId] = useState<string | null>(
     null,
@@ -618,6 +628,7 @@ function RoomSurfaceContent({
     initialActiveMessageId,
     togglePanel,
   } = useRoomPanelSidebar({
+    layout,
     profileOpen: Boolean(legacyProfileActor),
     resolveThreadTitle,
     scope,
@@ -629,8 +640,7 @@ function RoomSurfaceContent({
     void reportedActiveTabId;
     return readPanelTabState(scope).activeTabId;
   }, [panelTabRevision, reportedActiveTabId, scope]);
-  const detailOpen =
-    Boolean(legacyProfileActor) || panelVisible || sidebarMounted;
+  const detailOpen = Boolean(legacyProfileActor) || panelVisible;
   // Narrow layouts hide the chat behind the panel; follow the requested state so
   // the chat is back under the panel while it slides away.
   const panelLayoutActive = panelVisible;
@@ -660,19 +670,19 @@ function RoomSurfaceContent({
   const taskPanelOpen = panelOpen && activePanelTabId === taskPanelTabId;
 
   const handleClosePanel = useCallback(() => {
-    if (taskPanelOpen) {
+    if (taskPanelOpen && !temporary) {
       writeAgentTaskSidebarPinned(identity.account.id, false);
     }
     closePanel();
-  }, [closePanel, identity.account.id, taskPanelOpen]);
+  }, [closePanel, identity.account.id, taskPanelOpen, temporary]);
 
   const toggleTaskPanel = useCallback(() => {
     if (taskPanelOpen) {
-      writeAgentTaskSidebarPinned(identity.account.id, false);
+      if (!temporary) writeAgentTaskSidebarPinned(identity.account.id, false);
       closePanel();
       return;
     }
-    writeAgentTaskSidebarPinned(identity.account.id, true);
+    if (!temporary) writeAgentTaskSidebarPinned(identity.account.id, true);
     openPanelTabFromRoom({
       kind: "agentTasks",
       actorId: taskPanelAgentPeer?.id,
@@ -687,10 +697,20 @@ function RoomSurfaceContent({
     taskPanelAgentPeer?.display_name,
     taskPanelAgentPeer?.id,
     taskPanelOpen,
+    temporary,
   ]);
+
+  useRequestedRoomTool(
+    isChatView,
+    isDirectRoom,
+    searchParams.get("panel"),
+    taskPanelAgentPeer?.id,
+    openPanelTabFromRoom,
+  );
 
   const autoRestoreTaskPanelRef = useRef<string | null>(null);
   useEffect(() => {
+    if (temporary) return;
     const scopeKey = `${identity.account.id}:${tenantId}:${roomId}`;
     if (autoRestoreTaskPanelRef.current === scopeKey) return;
     autoRestoreTaskPanelRef.current = scopeKey;
@@ -717,12 +737,14 @@ function RoomSurfaceContent({
     searchParams,
     taskPanelAgentPeer?.display_name,
     taskPanelAgentPeer?.id,
+    temporary,
     tenantId,
   ]);
 
   // A canvas or Agent-delivered previewable file arriving while the Room is
   // open opens in the panel at once.
   function openDeliveredMessageFile(message: TeamHubMessage) {
+    if (mode?.simple) return;
     const target = selectAutoOpenMessageFile(message);
     if (!target) return;
     if (target.kind === "file" && target.documentId) {
@@ -871,7 +893,9 @@ function RoomSurfaceContent({
                 onAppliedRoomSeq={setLastAppliedRoomSeq}
                 onOpenSearch={shell?.openRoomSearch}
                 onMessageCreated={openDeliveredMessageFile}
-                onTeamMdPublished={openCollaboration}
+                onTeamMdPublished={() => {
+                  if (!mode?.simple) openCollaboration();
+                }}
                 onJumpToPinnedMessage={openPinnedMessage}
                 onOpenAgent={openProfile}
                 onOpenCollaboration={openCollaboration}
@@ -971,6 +995,7 @@ function RoomSurfaceContent({
                 }
               >
                 <RoomPanelSidebar
+                  temporary={temporary}
                   initiallyOpen={panelLoadingRevealed}
                   onReady={markPanelReady}
                   accountId={identity.account.id}
@@ -1076,53 +1101,6 @@ function useRoomMessagePresentations() {
   );
 
   return { messagePresentations, recordMessagePresentation };
-}
-
-function useDetailPanelFocusReturn({
-  detailOpen,
-  openPanelTab,
-  preventScroll,
-  roomSurfaceRef,
-}: {
-  detailOpen: boolean;
-  openPanelTab: (input: OpenPanelTabInput) => void;
-  preventScroll: boolean;
-  roomSurfaceRef: RefObject<HTMLElement | null>;
-}) {
-  const detailTriggerRef = useRef<HTMLElement | null>(null);
-  const detailWasOpenRef = useRef(false);
-  const openPanelTabFromRoom = useCallback(
-    (input: OpenPanelTabInput) => {
-      const activeElement = document.activeElement;
-      detailTriggerRef.current =
-        activeElement instanceof HTMLElement && activeElement !== document.body
-          ? activeElement
-          : null;
-      openPanelTab(input);
-    },
-    [openPanelTab],
-  );
-
-  useLayoutEffect(() => {
-    if (detailOpen && !detailWasOpenRef.current) {
-      const activeElement = document.activeElement;
-      detailTriggerRef.current =
-        activeElement instanceof HTMLElement && activeElement !== document.body
-          ? activeElement
-          : null;
-    } else if (!detailOpen && detailWasOpenRef.current) {
-      const trigger = detailTriggerRef.current;
-      if (trigger?.isConnected) {
-        trigger.focus({ preventScroll });
-      } else {
-        roomSurfaceRef.current?.focus({ preventScroll });
-      }
-      detailTriggerRef.current = null;
-    }
-    detailWasOpenRef.current = detailOpen;
-  }, [detailOpen, preventScroll, roomSurfaceRef]);
-
-  return openPanelTabFromRoom;
 }
 
 function roomProfileSearchParams(current: URLSearchParams, actorId?: string) {
@@ -1258,7 +1236,10 @@ function RoomHeader({
   const { client } = useTeamHubRuntime();
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const { runningRoomIds } = useRoomActivity(tenantId, true);
+  const mode = useInterfaceMode();
+  const simple = isChatView && mode?.simple;
+  const activity = useRoomActivity(tenantId, true);
+  const { runningRoomIds } = activity;
   const archiveRoom = useRoomArchive(tenantId, { showErrorToast: true });
   const t = useT();
   const isDirectRoom = room.kind === "direct";
@@ -1401,7 +1382,18 @@ function RoomHeader({
       className={`room-chat-header room-header ${isChatView ? "room-header--chat" : ""} grid h-(--app-header-height) shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 bg-app-surface pl-3 pr-4`}
     >
       <div className="flex min-w-0 items-center">
-        <MobileNavigationButton />
+        {simple ? (
+          <RecentChats
+            activity={activity}
+            rooms={mode.rooms}
+            tenantId={tenantId}
+            pending={mode.pending}
+            onActions={mode.openActions}
+            onSearch={mode.openSearch}
+          />
+        ) : (
+          <MobileNavigationButton />
+        )}
         <span
           aria-hidden="true"
           className="room-header-list-toggle-slot hidden size-8 shrink-0"
@@ -1449,14 +1441,14 @@ function RoomHeader({
           compact ? "gap-1" : "gap-3",
         )}
       >
-        {showHeaderSideChatButton ? (
+        {!simple && showHeaderSideChatButton ? (
           <SideChatHeaderButton
             compact={compact}
             creating={creatingSideChat}
             onCreate={onCreateSideChat}
           />
         ) : null}
-        <RoomWatchLink roomId={roomId} tenantId={tenantId} />
+        {!simple && <RoomWatchLink roomId={roomId} tenantId={tenantId} />}
         {/* Bootstrap sync is background work; the header shows nothing for it. */}
         <Suspense fallback={null}>
           <Await resolve={pendingBootstrap ?? { initialRoomSeq }}>
@@ -1486,7 +1478,7 @@ function RoomHeader({
             />
           </Suspense>
         ) : null}
-        {!compact ? (
+        {!simple && !compact ? (
           <Button
             aria-label={t(roomSurfaceMessages.searchThisRoom)}
             className="!rounded-lg border-0 text-app-muted"
@@ -1498,37 +1490,41 @@ function RoomHeader({
             <Icon icon={Search01Icon} size={16} />
           </Button>
         ) : null}
-        <PinnedMessagesControl
-          onJump={onJumpToPinnedMessage}
-          roomId={roomId}
-          roomName={room.name}
-          tenantId={tenantId}
-        />
-        <Button
-          aria-label={t(
-            taskPanelOpen
-              ? roomSurfaceMessages.hideTaskPanel
-              : roomSurfaceMessages.showTaskPanel,
-          )}
-          aria-pressed={taskPanelOpen}
-          className={cn(
-            "!rounded-lg border-0",
-            taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
-          )}
-          data-testid="room-header-task-sidebar-toggle"
-          data-voice-close={taskPanelOpen ? "true" : undefined}
-          onClick={onToggleTaskPanel}
-          size="compactIcon"
-          title={t(
-            taskPanelOpen
-              ? roomSurfaceMessages.hideTaskPanel
-              : roomSurfaceMessages.showTaskPanel,
-          )}
-          tone="ghost"
-        >
-          <Icon className="shrink-0" icon={CheckListIcon} size={16} />
-        </Button>
-        {!compact && canDeleteDeletedAgentRoom ? (
+        {!simple && (
+          <>
+            <PinnedMessagesControl
+              onJump={onJumpToPinnedMessage}
+              roomId={roomId}
+              roomName={room.name}
+              tenantId={tenantId}
+            />
+            <Button
+              aria-label={t(
+                taskPanelOpen
+                  ? roomSurfaceMessages.hideTaskPanel
+                  : roomSurfaceMessages.showTaskPanel,
+              )}
+              aria-pressed={taskPanelOpen}
+              className={cn(
+                "!rounded-lg border-0",
+                taskPanelOpen ? "bg-accent text-foreground" : "text-app-muted",
+              )}
+              data-testid="room-header-task-sidebar-toggle"
+              data-voice-close={taskPanelOpen ? "true" : undefined}
+              onClick={onToggleTaskPanel}
+              size="compactIcon"
+              title={t(
+                taskPanelOpen
+                  ? roomSurfaceMessages.hideTaskPanel
+                  : roomSurfaceMessages.showTaskPanel,
+              )}
+              tone="ghost"
+            >
+              <Icon className="shrink-0" icon={CheckListIcon} size={16} />
+            </Button>
+          </>
+        )}
+        {!simple && !compact && canDeleteDeletedAgentRoom ? (
           <Button
             data-voice-risk="never"
             aria-label={t(
@@ -1561,7 +1557,7 @@ function RoomHeader({
         ) : null}
         <RoomHeaderMenu
           actions={[
-            ...(compact
+            ...(simple || compact
               ? [
                   {
                     icon: <Icon icon={Search01Icon} size={14} />,
@@ -1611,7 +1607,7 @@ function RoomHeader({
           roomId={roomId}
           tenantId={tenantId}
         />
-        {panelOpen ? (
+        {simple && !panelOpen ? null : panelOpen ? (
           <span
             aria-hidden="true"
             className="size-8 shrink-0"

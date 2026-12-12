@@ -9226,3 +9226,57 @@ button.question-choice:focus-visible {
     margin-right: 34%;
   }
 }
+
+/* The chat stays mounted as the workspace folds around it. */
+.app-shell[data-interface="simple"] .app-navigation,
+.app-shell[data-interface="simple"] .app-web-topbar,
+.app-shell[data-interface="simple"] .app-shell-top-controls,
+.app-shell[data-interface="simple"] .room-header-list-toggle-slot {
+  display: none;
+}
+
+:root:not([data-desktop-shell])
+  .app-shell[data-interface="simple"]
+  .app-shell-body:has(> .app-web-topbar) {
+  --app-web-topbar-height: 0px;
+}
+
+:root[data-desktop-shell][data-desktop-chrome="inset"]
+  .app-shell[data-interface="simple"]
+  .room-chat-header {
+  padding-left: 86px;
+}
+
+.app-shell[data-interface="simple"] .room-chat-column {
+  max-width: 52rem;
+  margin-inline: auto;
+}
+
+.app-shell[data-interface="simple"] .room-composer-dock {
+  background: transparent;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+}
+
+.app-shell[data-interface="simple"] .room-chat-column.first-chat {
+  justify-content: center;
+  overflow-y: auto;
+}
+
+.app-shell[data-interface="simple"]
+  .room-chat-column.first-chat
+  .room-composer-dock {
+  margin-block: auto;
+  width: 100%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell[data-interface="preview"] .app-navigation {
+    animation: reveal-workspace 220ms ease-out;
+  }
+  @keyframes reveal-workspace {
+    from {
+      opacity: 0;
+      transform: translateX(-16px);
+    }
+  }
+}

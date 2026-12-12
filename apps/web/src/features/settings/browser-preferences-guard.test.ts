@@ -39,6 +39,12 @@ const excluded: Readonly<Record<string, string>> = {
     "Checked to-dos for one meeting on this computer; clearing them would mark that list undone.",
   "features/rooms/agent-computer-identity.ts":
     "Per-Tenant collapsed Computer Space group state in the sidebar (`linger:sidebar-collapsed-computers:*`), layout state toggled inline on Computer group headers.",
+  "features/rooms/interface-mode/discovery.ts":
+    "Device and account interface choice owned by Settings. Clearing it could turn a new user into an upgrade or replay an invitation.",
+  "features/rooms/interface-mode/use-interface-preferences.ts":
+    "The same account-scoped mode and one-time invitation record, synchronized across tabs.",
+  "features/rooms/interface-mode/meeting-routine.tsx":
+    "Only the per-Room shortcut to the saved Routine. Clearing it would hide the management link without deleting the Routine.",
   "features/rooms/living-ui/preference.ts":
     "Agent sidebar layout and trial expiry, scoped to the account, tenant and device and restored inline.",
   "features/rooms/another-me-quiet.ts":

@@ -30,6 +30,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
+import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -112,6 +113,7 @@ export function HerdrCoreWorkbench({
     useState<DesktopHerdrCoreBridgeInfo | null>(null);
   const [startingLocalCore, setStartingLocalCore] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
+  const completed = useInterfaceMode()?.completed;
   const startCmdCopy = useHerdrClipboard();
   const addressCopy = useHerdrClipboard();
 
@@ -388,6 +390,11 @@ export function HerdrCoreWorkbench({
     try {
       const created = await client.launchTerminal(request);
       if (!isEpochCurrent(epoch)) return;
+      if (created.terminal?.address)
+        completed?.(
+          "terminals",
+          "launch:" + computerId + ":" + created.terminal.address,
+        );
       setLaunchOpen(false);
       // If user launched outside current Room filter, broaden filter so the new terminal is visible immediately.
       if (roomId && filters.roomOnly && !request.labels?.["linger.room"]) {

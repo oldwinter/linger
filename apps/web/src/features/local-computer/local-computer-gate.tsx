@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { readDiscovery } from "@/features/rooms/interface-mode/discovery";
+import { ModelSetup } from "@/features/rooms/interface-mode/model-setup";
 import { Spinner } from "@/components/ui/spinner";
 import { anotherMeQueryOptions } from "@/features/rooms/room-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -58,11 +60,13 @@ function keepGateOpen() {}
  * loads its first local model. It exists only while no hosted runtime does.
  */
 export function LocalComputerGate({
+  accountId,
   onBrowseReadOnly,
   onSignOut,
   signingOut,
   tenantId,
 }: {
+  accountId?: string;
   /** Optional escape hatch letting the user browse existing rooms read-only. */
   onBrowseReadOnly?: () => void;
   onSignOut: () => void;
@@ -71,6 +75,9 @@ export function LocalComputerGate({
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
+  const [simple] = useState(
+    () => accountId && readDiscovery(accountId).mode === "simple",
+  );
   const desktop = useDesktopComputer();
   const cliInstallAvailable = useCliInstallAvailable();
   const [platform, setPlatform] = useState(browserComputerPlatform);
@@ -234,7 +241,16 @@ export function LocalComputerGate({
             title={t(computersMessages.setUpAiApp)}
           >
             {computer && online ? (
-              <AppSetup computer={computer} tenantId={tenantId} />
+              <>
+                {simple && (
+                  <ModelSetup
+                    tenantId={tenantId}
+                    computerId={computer.computer_id}
+                    computer={computer.display_name}
+                  />
+                )}
+                <AppSetup computer={computer} tenantId={tenantId} />
+              </>
             ) : (
               <p className="mt-1 text-xs text-muted-foreground">
                 {t(computersMessages.availableOnceOnline)}

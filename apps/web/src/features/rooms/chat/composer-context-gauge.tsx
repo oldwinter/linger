@@ -24,6 +24,8 @@ import {
   roomContextTelemetryQueryOptions,
 } from "../room-queries";
 import { composerMessages as m } from "./composer.messages";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
+import { modeMessages } from "../interface-mode/mode.messages";
 import { EstimatedContextSourcesSection } from "./estimated-context-sources";
 
 const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
@@ -77,6 +79,7 @@ export function ComposerContextGauge({
 }: ComposerContextGaugeProps) {
   const t = useT();
   const queryClient = useQueryClient();
+  const simple = useInterfaceMode()?.simple;
   const popoverId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -191,6 +194,7 @@ export function ComposerContextGauge({
       ? contextOccupancyTone(occupancyPct, thresholdPct)
       : "normal";
 
+  if (simple && !showPercentAtGlance && !hasKvWarning && !open) return null;
   const triggerAriaLabel =
     entry.availability === "exact" &&
     lastUsage &&
@@ -249,6 +253,9 @@ export function ComposerContextGauge({
         aria-controls={open ? popoverId : undefined}
         aria-expanded={open}
         aria-haspopup="dialog"
+        title={
+          simple && tone !== "normal" ? t(modeMessages.context) : undefined
+        }
         aria-label={triggerAriaLabel}
         className="relative inline-flex h-7 cursor-pointer items-center gap-1 rounded-[9px] px-1.5 text-[11px] font-medium leading-none text-muted-foreground transition-colors duration-150 hover:bg-app-hover/70 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus motion-reduce:transition-none"
         data-availability={entry.availability}
@@ -294,6 +301,9 @@ export function ComposerContextGauge({
 
       {open ? (
         <ComposerContextPopover
+          warning={
+            simple && tone !== "normal" ? t(modeMessages.context) : undefined
+          }
           computerId={computerId}
           entry={entry}
           id={popoverId}
@@ -396,6 +406,7 @@ function selectAgentTelemetry(
 }
 
 function ComposerContextPopover({
+  warning,
   computerId,
   entry,
   id,
@@ -404,6 +415,7 @@ function ComposerContextPopover({
   tenantId,
 }: {
   readonly computerId?: string;
+  readonly warning?: string;
   readonly entry: TeamHubRoomAgentContextTelemetry;
   readonly id: string;
   readonly isLiveMidTurn?: boolean;
@@ -529,6 +541,7 @@ function ComposerContextPopover({
       id={id}
       role="dialog"
     >
+      {warning && <p className="mb-2 text-app-warning">{warning}</p>}
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="font-medium text-foreground tabular-nums">

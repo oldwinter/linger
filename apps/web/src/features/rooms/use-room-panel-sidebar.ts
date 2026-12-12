@@ -1,25 +1,46 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import {
+  type RefObject,
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { SetURLSearchParams } from "react-router";
 
 import type { OpenPanelTabInput } from "./room-connectivity";
 import { openPanelTab as persistOpenPanelTab } from "./task-sidebar/panel-tab-store";
 import { panelTabTitle } from "./task-sidebar/panel-tab-title";
-import type { PanelTabScope } from "./task-sidebar/panel-tab-types";
+import { useInterfaceMode } from "./interface-mode/workspace-context";
+import {
+  PANEL_COLLECTION_TAB_TITLES,
+  type PanelTabScope,
+} from "./task-sidebar/panel-tab-types";
 
 export function useRoomPanelSidebar({
   profileOpen,
+  layout = "expert",
   resolveThreadTitle,
   scope,
   searchParams,
   setSearchParams,
 }: {
   profileOpen: boolean;
+  layout?: "simple" | "preview" | "expert";
   resolveThreadTitle?: (messageId: string) => string | undefined;
   scope: PanelTabScope;
   searchParams: URLSearchParams;
   setSearchParams: SetURLSearchParams;
 }) {
-  const [panelOpen, setPanelOpen] = useState(false);
+  const [expertOpen, setExpertOpen] = useState(false);
+  const [temporaryOpen, setTemporaryOpen] = useState(false);
+  const temporary = layout !== "expert";
+  const panelOpen = temporary ? temporaryOpen : expertOpen;
+  const setPanelOpen = temporary ? setTemporaryOpen : setExpertOpen;
+  const lastLayout = useRef(layout);
+  useLayoutEffect(() => {
+    if (lastLayout.current !== layout) setTemporaryOpen(false);
+    lastLayout.current = layout;
+  }, [layout]);
   const [panelTabRevision, setPanelTabRevision] = useState(0);
   const panelVisible = panelOpen && !profileOpen;
   const [sidebarMounted, setSidebarMounted] = useState(panelVisible);
@@ -72,7 +93,7 @@ export function useRoomPanelSidebar({
         setSearchParams(next);
       }
     },
-    [scope, searchParams, setSearchParams],
+    [scope, searchParams, setSearchParams, setPanelOpen],
   );
 
   const threadParam = searchParams.get("thread") || null;
@@ -113,7 +134,7 @@ export function useRoomPanelSidebar({
     setPanelOpen(false);
     setInitialActiveMessageId(null);
     clearThreadSearchParams();
-  }, [clearThreadSearchParams]);
+  }, [clearThreadSearchParams, setPanelOpen]);
 
   const onActiveMessageChange = useCallback((messageId: string | null) => {
     setFocusMessageId(messageId);
@@ -121,7 +142,7 @@ export function useRoomPanelSidebar({
 
   const togglePanel = useCallback(() => {
     setPanelOpen((open) => !open);
-  }, []);
+  }, [setPanelOpen]);
 
   return {
     clearThreadSearchParams,
@@ -137,4 +158,101 @@ export function useRoomPanelSidebar({
     initialActiveMessageId,
     togglePanel,
   };
+}
+
+export function useDetailPanelFocusReturn({
+  detailOpen,
+  openPanelTab,
+  preventScroll,
+  roomSurfaceRef,
+}: {
+  detailOpen: boolean;
+  openPanelTab: (input: OpenPanelTabInput) => void;
+  preventScroll: boolean;
+  roomSurfaceRef: RefObject<HTMLElement | null>;
+}) {
+  const detailTriggerRef = useRef<HTMLElement | null>(null);
+  const detailWasOpenRef = useRef(false);
+  const openPanelTabFromRoom = useCallback(
+    (input: OpenPanelTabInput) => {
+      const activeElement = document.activeElement;
+      detailTriggerRef.current =
+        activeElement instanceof HTMLElement && activeElement !== document.body
+          ? activeElement
+          : null;
+      openPanelTab(input);
+    },
+    [openPanelTab],
+  );
+
+  useLayoutEffect(() => {
+    if (detailOpen && !detailWasOpenRef.current) {
+      const activeElement = document.activeElement;
+      detailTriggerRef.current =
+        activeElement instanceof HTMLElement && activeElement !== document.body
+          ? activeElement
+          : null;
+    } else if (!detailOpen && detailWasOpenRef.current) {
+      const trigger = detailTriggerRef.current;
+      if (trigger?.isConnected) {
+        trigger.focus({ preventScroll });
+      } else {
+        roomSurfaceRef.current?.focus({ preventScroll });
+      }
+      detailTriggerRef.current = null;
+    }
+    detailWasOpenRef.current = detailOpen;
+  }, [detailOpen, preventScroll, roomSurfaceRef]);
+
+  return openPanelTabFromRoom;
+}
+
+export function useRequestedRoomTool(
+  isChatView: boolean,
+  isDirectRoom: boolean,
+  deepLink: string | null,
+  agentId: string | undefined,
+  openPanelTabFromRoom: (input: OpenPanelTabInput) => void,
+) {
+  const mode = useInterfaceMode();
+  const requestedTool = mode?.request;
+  const setRequest = mode?.setRequest;
+  const handledLink = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (!isChatView) return;
+    const linked =
+      deepLink === "routines" ||
+      deepLink === "terminals" ||
+      deepLink === "agentTasks" ||
+      deepLink === "collaboration"
+        ? deepLink
+        : null;
+    const requested =
+      requestedTool?.tool ?? (handledLink.current !== linked ? linked : null);
+    handledLink.current = linked;
+    if (!requested) return;
+    const tool =
+      requested === "collaboration" && isDirectRoom && mode?.preview
+        ? "agentTasks"
+        : requested;
+    if (requestedTool) setRequest?.(undefined);
+    if (tool === "collaboration" && isDirectRoom) {
+      mode?.createRoom();
+      return;
+    }
+    openPanelTabFromRoom({
+      kind: tool,
+      title: PANEL_COLLECTION_TAB_TITLES[tool],
+      actorId: tool === "agentTasks" ? agentId : undefined,
+    });
+  }, [
+    deepLink,
+    isChatView,
+    isDirectRoom,
+    mode,
+    openPanelTabFromRoom,
+    requestedTool,
+    setRequest,
+    agentId,
+  ]);
 }

@@ -5,6 +5,7 @@ import type {
   TeamHubRoom,
 } from "@/features/teamhub/teamhub-types";
 
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { anotherMeIntroStorageKey } from "./another-me-intro";
 import type { AgentStreamingTypingAgent } from "./message-timeline";
 import {
@@ -31,6 +32,7 @@ export function useAnotherMeOnboarding<
   pages: readonly Page[];
   room: TeamHubRoom;
 }) {
+  const simple = useInterfaceMode()?.simple;
   const agent =
     room.kind === "direct" && room.direct_peer?.kind === "agent"
       ? room.direct_peer
@@ -40,6 +42,7 @@ export function useAnotherMeOnboarding<
   // Decided once on entry; later Messages only feed the pacing below.
   const [fresh] = useState(
     () =>
+      !simple &&
       Boolean(agent) &&
       ordered.some(
         (message) =>

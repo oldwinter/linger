@@ -22,7 +22,6 @@ import {
   LinkSquare02Icon,
   Loading03Icon,
   Pdf02Icon,
-  PlusSignIcon,
   Ppt02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -67,6 +66,7 @@ import type {
   VoiceDocumentSelection,
 } from "../room-drafts";
 import type { ComposerAttachment } from "./composer-attachment-drafts";
+import { ComposerAttachButton } from "./composer-attach-button";
 import { composerMessages } from "./composer.messages";
 import { VoiceMaterialsPreview } from "./voice-mode/voice-materials-preview";
 import { useVoiceMediaPolicy } from "@/features/rooms/voice-control/use-voice-media-policy";
@@ -1825,17 +1825,11 @@ function ComposerToolbar({
         >
           {showAttach ? (
             <>
-              <Button
-                aria-label={t(composerMessages.attachFile)}
-                className="composer-attach-button shrink-0"
+              <ComposerAttachButton
+                attach={() => fileInputRef.current?.click()}
                 disabled={disabled}
-                onClick={() => fileInputRef.current?.click()}
-                size="compactIcon"
-                title={t(composerMessages.attachFile)}
-                tone="ghost"
-              >
-                <Icon icon={PlusSignIcon} size={16} />
-              </Button>
+                tools={Boolean(toolbarAddon)}
+              />
               <input
                 aria-hidden="true"
                 aria-label={t(composerMessages.chooseAttachments)}

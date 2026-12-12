@@ -55,6 +55,7 @@ import {
   routinesInTheSameMinute,
   type SameMinuteRoutines,
 } from "./routine-same-minute";
+import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { deleteRoomRoutine, RoutineDialog } from "./routine-dialog";
 import { PanelLoading } from "./panel-loading";
 import { routinesMessages as m } from "./routines.messages";
@@ -203,6 +204,7 @@ function RoutineAgenda({
     routine: TeamHubRoutine;
     secondsLeft: number;
   } | null>(null);
+  const completed = useInterfaceMode()?.completed;
   const undo = useMutation({
     mutationFn: (routine: TeamHubRoutine) =>
       teamHubData(
@@ -215,6 +217,7 @@ function RoutineAgenda({
         }),
       ),
     onSuccess: async (routine) => {
+      completed?.("routines", routine.id + ":" + routine.revision);
       setOffer(null);
       await queryClient.invalidateQueries({
         queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
@@ -266,6 +269,11 @@ function RoutineAgenda({
         cause instanceof Error && cause.message
           ? cause.message
           : t(m.mergeFailed),
+      ),
+    onSuccess: (_, group) =>
+      completed?.(
+        "routines",
+        "merge:" + group.keep.id + ":" + group.keep.revision,
       ),
     onSettled: async (_data, _error, group) => {
       await queryClient.invalidateQueries({
@@ -1040,6 +1048,7 @@ function LaterTodayButton({
   const t = useT();
   const queryClient = useQueryClient();
   const [failed, setFailed] = useState(false);
+  const completed = useInterfaceMode()?.completed;
   const hold = useMutation({
     mutationFn: () =>
       teamHubData(
@@ -1055,7 +1064,8 @@ function LaterTodayButton({
           },
         }),
       ),
-    onSuccess: async () => {
+    onSuccess: async (saved) => {
+      completed?.("routines", saved.id + ":" + saved.revision);
       setFailed(false);
       await queryClient.invalidateQueries({
         queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),
@@ -1098,10 +1108,12 @@ function RoutineDeleteButton({
   const t = useT();
   const queryClient = useQueryClient();
   const [armed, setArmed] = useState(false);
+  const completed = useInterfaceMode()?.completed;
   const remove = useMutation({
     mutationFn: () => deleteRoomRoutine(client, routine),
     onMutate: () => onError(null),
     onSuccess: async () => {
+      completed?.("routines", "delete:" + routine.id);
       setArmed(false);
       onDeleted();
       await queryClient.invalidateQueries({
@@ -1200,6 +1212,7 @@ function RoutineSwitch({
 }: ToggleProps & { routine: TeamHubRoutine }) {
   const t = useT();
   const queryClient = useQueryClient();
+  const completed = useInterfaceMode()?.completed;
   const toggle = useMutation({
     mutationFn: (enabled: boolean) =>
       teamHubData(
@@ -1213,6 +1226,7 @@ function RoutineSwitch({
       ),
     onMutate: () => onToggleError(null),
     onSuccess: async (saved) => {
+      completed?.("routines", saved.id + ":" + saved.revision);
       onToggled(saved);
       await queryClient.invalidateQueries({
         queryKey: roomRoutinesQueryKey(tenantId, routine.room_id),

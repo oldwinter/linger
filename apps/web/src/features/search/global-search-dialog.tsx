@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { ModeCommands } from "@/features/rooms/interface-mode/mode-controls";
 import { jumpPath } from "@/features/jump/jump-path";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
@@ -252,6 +253,9 @@ export function GlobalSearchDialog({
         scope={scope}
         tab={activeTab}
       />
+      {!roomScope && activeTab === "all" && (
+        <ModeCommands query={query} close={onClose} />
+      )}
       {showKindFilter ? (
         <GlobalSearchKindFilter
           kind={activeKind}

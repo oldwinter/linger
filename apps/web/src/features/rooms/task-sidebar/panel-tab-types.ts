@@ -2,6 +2,7 @@ export const PANEL_TAB_CAP = 6;
 export const PANEL_CLOSED_STACK_CAP = 5;
 
 export interface PanelTabScope {
+  temporary?: { state?: PanelTabState };
   accountId: string;
   tenantId: string;
   roomId: string;
