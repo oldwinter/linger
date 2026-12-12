@@ -178,9 +178,14 @@ func expandReadMessages(ctx context.Context, queries *store.Queries, reader Read
 	result := make([]ReadMessage, 0, len(messages))
 	// Bound every query, but retain all directly referenced messages rather than
 	// truncating the union to one history page. References never expand recursively.
+	if len(messages) == 0 {
+		return result, nil
+	}
+	messageIDs := make([]string, 0, len(messages))
 	contextIDs := []string{}
 	seen := map[string]bool{}
 	for _, message := range messages {
+		messageIDs = append(messageIDs, message.MessageID)
 		for _, id := range message.ContextMessageIDs {
 			if !seen[id] {
 				seen[id] = true
@@ -204,24 +209,21 @@ func expandReadMessages(ctx context.Context, queries *store.Queries, reader Read
 			contexts[message.MessageID] = message
 		}
 	}
+	links, err := queries.ListVisibleAgentHistoryThreads(ctx, store.ListVisibleAgentHistoryThreadsParams{
+		TenantID: reader.TenantID, ActorID: reader.ActorID, MessageIds: messageIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	threads := make(map[string]string, len(links))
+	for _, link := range links {
+		threads[link.MessageID] = link.ThreadID
+	}
 	for _, message := range messages {
-		item := ReadMessage{Message: message, ContextMessages: []Message{}}
+		item := ReadMessage{Message: message, ContextMessages: []Message{}, ThreadID: threads[message.MessageID]}
 		for _, id := range message.ContextMessageIDs {
 			if context, ok := contexts[id]; ok {
 				item.ContextMessages = append(item.ContextMessages, context)
-			}
-		}
-		thread, err := queries.FindAgentHistoryThread(ctx, store.FindAgentHistoryThreadParams{TenantID: reader.TenantID, MessageID: message.MessageID})
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
-		if err == nil {
-			visible, err := queries.CanReadAgentHistoryInbox(ctx, store.CanReadAgentHistoryInboxParams{TenantID: reader.TenantID, ActorID: reader.ActorID, InboxID: "thread:" + thread.RoomID})
-			if err != nil {
-				return nil, err
-			}
-			if visible {
-				item.ThreadID = thread.RoomID
 			}
 		}
 		result = append(result, item)
