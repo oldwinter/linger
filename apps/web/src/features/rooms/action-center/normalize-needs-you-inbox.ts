@@ -2,12 +2,14 @@ import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouHerdrTerminalItem,
   TeamHubNeedsYouInbox,
+  TeamHubNeedsYouTrackingItem,
   TeamHubNeedsYouWorkItemEntry,
 } from "@/features/teamhub/teamhub-types";
 
 export const EMPTY_NEEDS_YOU_INBOX: TeamHubNeedsYouInbox = {
   counts: { needs_you: 0, snoozed: 0, waiting: 0 },
   decisions: [],
+  due_tracking_items: [],
   generated_at: "",
   herdr_terminals: [],
   waiting_work_items: [],
@@ -56,6 +58,12 @@ export function normalizeNeedsYouInbox(raw: unknown): TeamHubNeedsYouInbox {
           isRecord(item) && isRecord(item.work_item),
       )
     : [];
+  const dueTrackingItems = Array.isArray(raw.due_tracking_items)
+    ? raw.due_tracking_items.filter(
+        (item): item is TeamHubNeedsYouTrackingItem =>
+          isRecord(item) && typeof item.id === "string",
+      )
+    : [];
 
   return {
     counts: {
@@ -64,6 +72,7 @@ export function normalizeNeedsYouInbox(raw: unknown): TeamHubNeedsYouInbox {
       waiting: nonNegativeFiniteNumber(rawCounts?.waiting),
     },
     decisions,
+    due_tracking_items: dueTrackingItems,
     generated_at: typeof raw.generated_at === "string" ? raw.generated_at : "",
     herdr_terminals: herdrTerminals,
     waiting_work_items: waitingWorkItems,

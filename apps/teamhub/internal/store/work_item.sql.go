@@ -36,9 +36,10 @@ func (q *Queries) AllocateTenantWorkItemNumber(ctx context.Context, tenantID str
 const createWorkItem = `-- name: CreateWorkItem :one
 INSERT INTO work_items(
     id, tenant_id, number, kind, title, description, priority, state,
-    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id
+    resolution, version, created_by_actor_id, updated_by_actor_id, external_links, goal_id,
+    parent_work_item_id, deliverables_json
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, $9::jsonb, $10::text)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'open', NULL, 1, $8, $8, $9::jsonb, $10::text, $11::text, $12::jsonb)
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -48,7 +49,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type CreateWorkItemParams struct {
@@ -62,6 +64,8 @@ type CreateWorkItemParams struct {
 	CreatedByActorID string      `json:"created_by_actor_id"`
 	ExternalLinks    []byte      `json:"external_links"`
 	GoalID           pgtype.Text `json:"goal_id"`
+	ParentWorkItemID pgtype.Text `json:"parent_work_item_id"`
+	DeliverablesJson []byte      `json:"deliverables_json"`
 }
 
 func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) (WorkItem, error) {
@@ -76,6 +80,8 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		arg.CreatedByActorID,
 		arg.ExternalLinks,
 		arg.GoalID,
+		arg.ParentWorkItemID,
+		arg.DeliverablesJson,
 	)
 	var i WorkItem
 	err := row.Scan(
@@ -121,6 +127,9 @@ func (q *Queries) CreateWorkItem(ctx context.Context, arg CreateWorkItemParams) 
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -203,6 +212,82 @@ func (q *Queries) CreateWorkItemActivity(ctx context.Context, arg CreateWorkItem
 		arg.TargetActorID,
 	)
 	var i CreateWorkItemActivityRow
+	err := row.Scan(
+		&i.ID,
+		&i.WorkItemID,
+		&i.TenantID,
+		&i.Kind,
+		&i.ActorID,
+		&i.FromState,
+		&i.ToState,
+		&i.TargetActorID,
+		&i.CommentID,
+		&i.RoomID,
+		&i.Details,
+		&i.OccurredAt,
+	)
+	return i, err
+}
+
+const createWorkItemActivityWithDetails = `-- name: CreateWorkItemActivityWithDetails :one
+INSERT INTO work_item_activities(
+    id, work_item_id, tenant_id, kind, actor_id, from_state, to_state, target_actor_id, details
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    $5::text,
+    $6::text,
+    $7::text,
+    $8::text,
+    $9::jsonb
+)
+RETURNING id, work_item_id, tenant_id, kind, actor_id, from_state, to_state,
+          target_actor_id, comment_id, room_id, details, occurred_at
+`
+
+type CreateWorkItemActivityWithDetailsParams struct {
+	ID            string      `json:"id"`
+	WorkItemID    string      `json:"work_item_id"`
+	TenantID      string      `json:"tenant_id"`
+	Kind          string      `json:"kind"`
+	ActorID       string      `json:"actor_id"`
+	FromState     pgtype.Text `json:"from_state"`
+	ToState       pgtype.Text `json:"to_state"`
+	TargetActorID pgtype.Text `json:"target_actor_id"`
+	Details       []byte      `json:"details"`
+}
+
+type CreateWorkItemActivityWithDetailsRow struct {
+	ID            string             `json:"id"`
+	WorkItemID    string             `json:"work_item_id"`
+	TenantID      string             `json:"tenant_id"`
+	Kind          string             `json:"kind"`
+	ActorID       string             `json:"actor_id"`
+	FromState     pgtype.Text        `json:"from_state"`
+	ToState       pgtype.Text        `json:"to_state"`
+	TargetActorID pgtype.Text        `json:"target_actor_id"`
+	CommentID     pgtype.Text        `json:"comment_id"`
+	RoomID        pgtype.Text        `json:"room_id"`
+	Details       []byte             `json:"details"`
+	OccurredAt    pgtype.Timestamptz `json:"occurred_at"`
+}
+
+func (q *Queries) CreateWorkItemActivityWithDetails(ctx context.Context, arg CreateWorkItemActivityWithDetailsParams) (CreateWorkItemActivityWithDetailsRow, error) {
+	row := q.db.QueryRow(ctx, createWorkItemActivityWithDetails,
+		arg.ID,
+		arg.WorkItemID,
+		arg.TenantID,
+		arg.Kind,
+		arg.ActorID,
+		arg.FromState,
+		arg.ToState,
+		arg.TargetActorID,
+		arg.Details,
+	)
+	var i CreateWorkItemActivityWithDetailsRow
 	err := row.Scan(
 		&i.ID,
 		&i.WorkItemID,
@@ -456,7 +541,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -518,6 +604,9 @@ func (q *Queries) GetWorkItemForHuman(ctx context.Context, arg GetWorkItemForHum
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -533,7 +622,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.id=$1::text
   AND EXISTS (
@@ -596,6 +686,121 @@ func (q *Queries) GetWorkItemForHumanForUpdate(ctx context.Context, arg GetWorkI
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
+	)
+	return i, err
+}
+
+const getWorkItemParentRow = `-- name: GetWorkItemParentRow :one
+SELECT id, tenant_id, number, title, state, parent_work_item_id, archived_at
+FROM work_items
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetWorkItemParentRowParams struct {
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+type GetWorkItemParentRowRow struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	Number           int64              `json:"number"`
+	Title            string             `json:"title"`
+	State            string             `json:"state"`
+	ParentWorkItemID pgtype.Text        `json:"parent_work_item_id"`
+	ArchivedAt       pgtype.Timestamptz `json:"archived_at"`
+}
+
+func (q *Queries) GetWorkItemParentRow(ctx context.Context, arg GetWorkItemParentRowParams) (GetWorkItemParentRowRow, error) {
+	row := q.db.QueryRow(ctx, getWorkItemParentRow, arg.ID, arg.TenantID)
+	var i GetWorkItemParentRowRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Number,
+		&i.Title,
+		&i.State,
+		&i.ParentWorkItemID,
+		&i.ArchivedAt,
+	)
+	return i, err
+}
+
+const getWorkItemWatchdogAgentTarget = `-- name: GetWorkItemWatchdogAgentTarget :one
+SELECT agent.id AS agent_actor_id,
+       agent.display_name AS agent_display_name,
+       sponsor.id AS sponsor_actor_id,
+       sponsor.display_name AS sponsor_display_name,
+       COALESCE(direct.id, '')::text AS direct_room_id
+FROM work_items wi
+JOIN agent_registrations reg
+  ON reg.tenant_id = wi.tenant_id
+ AND reg.status = 'active'
+ AND (
+     reg.actor_id = wi.created_by_actor_id
+     OR EXISTS (
+         SELECT 1 FROM work_item_assignments a
+         WHERE a.work_item_id = wi.id
+           AND a.tenant_id = wi.tenant_id
+           AND a.actor_id = reg.actor_id
+     )
+ )
+JOIN actors agent
+  ON agent.id = reg.actor_id
+ AND agent.tenant_id = reg.tenant_id
+ AND agent.kind = 'agent'
+JOIN actors sponsor
+  ON sponsor.id = reg.created_by_actor_id
+ AND sponsor.tenant_id = reg.tenant_id
+ AND sponsor.kind = 'human'
+LEFT JOIN rooms direct
+  ON direct.tenant_id = reg.tenant_id
+ AND direct.direct_agent_actor_id = reg.actor_id
+ AND direct.direct_human_actor_id = reg.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+ AND direct.archived_at IS NULL
+WHERE wi.id = $1::text
+  AND wi.tenant_id = $2::text
+ORDER BY
+    EXISTS (
+        SELECT 1 FROM work_item_assignments a
+        WHERE a.work_item_id = wi.id
+          AND a.tenant_id = wi.tenant_id
+          AND a.actor_id = reg.actor_id
+    ) DESC,
+    agent.id ASC
+LIMIT 1
+`
+
+type GetWorkItemWatchdogAgentTargetParams struct {
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+type GetWorkItemWatchdogAgentTargetRow struct {
+	AgentActorID       string `json:"agent_actor_id"`
+	AgentDisplayName   string `json:"agent_display_name"`
+	SponsorActorID     string `json:"sponsor_actor_id"`
+	SponsorDisplayName string `json:"sponsor_display_name"`
+	DirectRoomID       string `json:"direct_room_id"`
+}
+
+// Finds an active owning Agent (preferring an assigned active Agent, then the
+// creator if active Agent) along with its sponsor Human actor and direct Room.
+func (q *Queries) GetWorkItemWatchdogAgentTarget(ctx context.Context, arg GetWorkItemWatchdogAgentTargetParams) (GetWorkItemWatchdogAgentTargetRow, error) {
+	row := q.db.QueryRow(ctx, getWorkItemWatchdogAgentTarget, arg.WorkItemID, arg.TenantID)
+	var i GetWorkItemWatchdogAgentTargetRow
+	err := row.Scan(
+		&i.AgentActorID,
+		&i.AgentDisplayName,
+		&i.SponsorActorID,
+		&i.SponsorDisplayName,
+		&i.DirectRoomID,
 	)
 	return i, err
 }
@@ -630,6 +835,247 @@ func (q *Queries) ListActorsByTenantIDs(ctx context.Context, arg ListActorsByTen
 			&i.AccountID,
 			&i.Handle,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listChildWorkItemSummariesByParents = `-- name: ListChildWorkItemSummariesByParents :many
+SELECT parent_work_item_id::text AS parent_work_item_id, id, number, title, state, resolution
+FROM work_items
+WHERE tenant_id = $1::text
+  AND parent_work_item_id = ANY($2::text[])
+  AND archived_at IS NULL
+ORDER BY number ASC, id ASC
+`
+
+type ListChildWorkItemSummariesByParentsParams struct {
+	TenantID  string   `json:"tenant_id"`
+	ParentIds []string `json:"parent_ids"`
+}
+
+type ListChildWorkItemSummariesByParentsRow struct {
+	ParentWorkItemID string      `json:"parent_work_item_id"`
+	ID               string      `json:"id"`
+	Number           int64       `json:"number"`
+	Title            string      `json:"title"`
+	State            string      `json:"state"`
+	Resolution       pgtype.Text `json:"resolution"`
+}
+
+func (q *Queries) ListChildWorkItemSummariesByParents(ctx context.Context, arg ListChildWorkItemSummariesByParentsParams) ([]ListChildWorkItemSummariesByParentsRow, error) {
+	rows, err := q.db.Query(ctx, listChildWorkItemSummariesByParents, arg.TenantID, arg.ParentIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListChildWorkItemSummariesByParentsRow{}
+	for rows.Next() {
+		var i ListChildWorkItemSummariesByParentsRow
+		if err := rows.Scan(
+			&i.ParentWorkItemID,
+			&i.ID,
+			&i.Number,
+			&i.Title,
+			&i.State,
+			&i.Resolution,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenBlockingDecisionsForWorkItem = `-- name: ListOpenBlockingDecisionsForWorkItem :many
+SELECT DISTINCT d.id, d.kind, d.status, d.room_id
+FROM decisions d
+LEFT JOIN message_cards mc
+  ON mc.message_id = d.message_id
+ AND mc.tenant_id = d.tenant_id
+WHERE d.tenant_id = $1::text
+  AND d.status IN ('pending', 'authorizing')
+  AND (d.expires_at IS NULL OR d.expires_at > now())
+  AND (
+      d.alter_ego_task_id = $2::text
+      OR mc.work_item_id = $2::text
+  )
+ORDER BY d.id ASC
+`
+
+type ListOpenBlockingDecisionsForWorkItemParams struct {
+	TenantID   string `json:"tenant_id"`
+	WorkItemID string `json:"work_item_id"`
+}
+
+type ListOpenBlockingDecisionsForWorkItemRow struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+	RoomID string `json:"room_id"`
+}
+
+func (q *Queries) ListOpenBlockingDecisionsForWorkItem(ctx context.Context, arg ListOpenBlockingDecisionsForWorkItemParams) ([]ListOpenBlockingDecisionsForWorkItemRow, error) {
+	rows, err := q.db.Query(ctx, listOpenBlockingDecisionsForWorkItem, arg.TenantID, arg.WorkItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOpenBlockingDecisionsForWorkItemRow{}
+	for rows.Next() {
+		var i ListOpenBlockingDecisionsForWorkItemRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Status,
+			&i.RoomID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStrandedWaitingWorkItemsForWatchdog = `-- name: ListStrandedWaitingWorkItemsForWatchdog :many
+SELECT wi.id, wi.tenant_id, wi.number, wi.title, wi.wait_reason, wi.wake_source,
+       wi.created_by_actor_id, wi.updated_at
+FROM work_items wi
+WHERE wi.archived_at IS NULL
+  AND wi.state = 'waiting'
+  AND wi.waiting_watchdog_notified_at IS NULL
+  AND wi.updated_at <= $1::timestamptz
+  AND (wi.snoozed_until IS NULL OR wi.snoozed_until <= $2::timestamptz)
+  AND COALESCE(wi.wake_source, '') <> 'quota_reset'
+  AND NOT EXISTS (
+      SELECT 1 FROM needs_you_inbox_snoozes s
+      WHERE s.tenant_id = wi.tenant_id
+        AND s.item_kind = 'work_item'
+        AND s.item_id = wi.id
+        AND s.snoozed_until > $2::timestamptz
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM room_reminders rr
+      WHERE rr.tenant_id = wi.tenant_id
+        AND rr.enabled
+        AND rr.cadence_kind = 'once_wait'
+        AND (rr.next_run_at IS NULL OR rr.next_run_at > $2::timestamptz)
+        AND (
+            rr.wait_event_key = wi.id
+            OR (
+                wi.wake_source IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM work_item_room_links link
+                    WHERE link.work_item_id = wi.id
+                      AND link.tenant_id = wi.tenant_id
+                      AND link.room_id = rr.room_id
+                )
+                AND (
+                    rr.wait_event_source = wi.wake_source
+                    OR rr.wait_event_key = wi.wake_source
+                    OR (COALESCE(rr.wait_event_source, '') || ':' || COALESCE(rr.wait_event_key, '')) = wi.wake_source
+                )
+            )
+        )
+  )
+ORDER BY wi.updated_at ASC, wi.id ASC
+LIMIT $3::int
+`
+
+type ListStrandedWaitingWorkItemsForWatchdogParams struct {
+	Cutoff     pgtype.Timestamptz `json:"cutoff"`
+	Now        pgtype.Timestamptz `json:"now"`
+	BatchLimit int32              `json:"batch_limit"`
+}
+
+type ListStrandedWaitingWorkItemsForWatchdogRow struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	Number           int64              `json:"number"`
+	Title            string             `json:"title"`
+	WaitReason       pgtype.Text        `json:"wait_reason"`
+	WakeSource       pgtype.Text        `json:"wake_source"`
+	CreatedByActorID string             `json:"created_by_actor_id"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListStrandedWaitingWorkItemsForWatchdog(ctx context.Context, arg ListStrandedWaitingWorkItemsForWatchdogParams) ([]ListStrandedWaitingWorkItemsForWatchdogRow, error) {
+	rows, err := q.db.Query(ctx, listStrandedWaitingWorkItemsForWatchdog, arg.Cutoff, arg.Now, arg.BatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListStrandedWaitingWorkItemsForWatchdogRow{}
+	for rows.Next() {
+		var i ListStrandedWaitingWorkItemsForWatchdogRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Number,
+			&i.Title,
+			&i.WaitReason,
+			&i.WakeSource,
+			&i.CreatedByActorID,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUnresolvedChildWorkItems = `-- name: ListUnresolvedChildWorkItems :many
+SELECT id, number, title, state
+FROM work_items
+WHERE tenant_id = $1::text
+  AND parent_work_item_id = $2::text
+  AND archived_at IS NULL
+  AND state <> 'resolved'
+ORDER BY number ASC, id ASC
+`
+
+type ListUnresolvedChildWorkItemsParams struct {
+	TenantID         string `json:"tenant_id"`
+	ParentWorkItemID string `json:"parent_work_item_id"`
+}
+
+type ListUnresolvedChildWorkItemsRow struct {
+	ID     string `json:"id"`
+	Number int64  `json:"number"`
+	Title  string `json:"title"`
+	State  string `json:"state"`
+}
+
+func (q *Queries) ListUnresolvedChildWorkItems(ctx context.Context, arg ListUnresolvedChildWorkItemsParams) ([]ListUnresolvedChildWorkItemsRow, error) {
+	rows, err := q.db.Query(ctx, listUnresolvedChildWorkItems, arg.TenantID, arg.ParentWorkItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUnresolvedChildWorkItemsRow{}
+	for rows.Next() {
+		var i ListUnresolvedChildWorkItemsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Title,
+			&i.State,
 		); err != nil {
 			return nil, err
 		}
@@ -723,6 +1169,48 @@ func (q *Queries) ListWorkItemAccessGrantsByItems(ctx context.Context, workItemI
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkItemAncestorIDs = `-- name: ListWorkItemAncestorIDs :many
+WITH RECURSIVE ancestors(id, parent_work_item_id, depth, visited) AS (
+    SELECT wi.id, wi.parent_work_item_id, 1, ARRAY[wi.id]
+    FROM work_items wi
+    WHERE wi.id = $1::text
+      AND wi.tenant_id = $2::text
+    UNION ALL
+    SELECT parent.id, parent.parent_work_item_id, a.depth + 1, array_append(a.visited, parent.id)
+    FROM work_items parent
+    JOIN ancestors a ON a.parent_work_item_id = parent.id
+    WHERE parent.tenant_id = $2::text
+      AND a.depth < 32
+      AND NOT (parent.id = ANY(a.visited))
+)
+SELECT id::text AS id FROM ancestors ORDER BY depth ASC
+`
+
+type ListWorkItemAncestorIDsParams struct {
+	StartID  string `json:"start_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) ListWorkItemAncestorIDs(ctx context.Context, arg ListWorkItemAncestorIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listWorkItemAncestorIDs, arg.StartID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -883,6 +1371,53 @@ func (q *Queries) ListWorkItemMandatesByItems(ctx context.Context, workItemIds [
 	return items, nil
 }
 
+const listWorkItemSummariesByIDs = `-- name: ListWorkItemSummariesByIDs :many
+SELECT id, number, title, state, resolution
+FROM work_items
+WHERE tenant_id = $1::text
+  AND id = ANY($2::text[])
+ORDER BY number ASC, id ASC
+`
+
+type ListWorkItemSummariesByIDsParams struct {
+	TenantID    string   `json:"tenant_id"`
+	WorkItemIds []string `json:"work_item_ids"`
+}
+
+type ListWorkItemSummariesByIDsRow struct {
+	ID         string      `json:"id"`
+	Number     int64       `json:"number"`
+	Title      string      `json:"title"`
+	State      string      `json:"state"`
+	Resolution pgtype.Text `json:"resolution"`
+}
+
+func (q *Queries) ListWorkItemSummariesByIDs(ctx context.Context, arg ListWorkItemSummariesByIDsParams) ([]ListWorkItemSummariesByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listWorkItemSummariesByIDs, arg.TenantID, arg.WorkItemIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWorkItemSummariesByIDsRow{}
+	for rows.Next() {
+		var i ListWorkItemSummariesByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Title,
+			&i.State,
+			&i.Resolution,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkItemsForHuman = `-- name: ListWorkItemsForHuman :many
 SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
        wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
@@ -894,7 +1429,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND EXISTS (
@@ -1059,6 +1595,9 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 			&i.ExternalLinks,
 			&i.ExternalTaint,
 			&i.GoalID,
+			&i.ParentWorkItemID,
+			&i.DeliverablesJson,
+			&i.WaitingWatchdogNotifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1081,7 +1620,8 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
 FROM work_items wi
 WHERE wi.tenant_id = $1::text
   AND ($2::boolean OR wi.archived_at IS NULL)
@@ -1226,6 +1766,9 @@ func (q *Queries) ListWorkItemsForRoom(ctx context.Context, arg ListWorkItemsFor
 			&i.ExternalLinks,
 			&i.ExternalTaint,
 			&i.GoalID,
+			&i.ParentWorkItemID,
+			&i.DeliverablesJson,
+			&i.WaitingWatchdogNotifiedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1291,6 +1834,159 @@ func (q *Queries) LockWorkItemDeliveryRoomsWithDirect(ctx context.Context, arg L
 	return err
 }
 
+const lockWorkItemForWaitingWatchdog = `-- name: LockWorkItemForWaitingWatchdog :one
+SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
+       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
+       wi.archived_at, wi.created_at, wi.updated_at,
+       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
+       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
+       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
+       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
+       wi.task_control_requested_at, wi.task_control_payload,
+       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint, wi.goal_id,
+       wi.parent_work_item_id, wi.deliverables_json, wi.waiting_watchdog_notified_at
+FROM work_items wi
+WHERE wi.id = $1::text
+FOR UPDATE OF wi
+`
+
+func (q *Queries) LockWorkItemForWaitingWatchdog(ctx context.Context, id string) (WorkItem, error) {
+	row := q.db.QueryRow(ctx, lockWorkItemForWaitingWatchdog, id)
+	var i WorkItem
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Number,
+		&i.Kind,
+		&i.Title,
+		&i.Description,
+		&i.Priority,
+		&i.State,
+		&i.Resolution,
+		&i.Version,
+		&i.CreatedByActorID,
+		&i.UpdatedByActorID,
+		&i.ArchivedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.TaskSourceKey,
+		&i.TaskExecutionGeneration,
+		&i.TaskExecutionStatus,
+		&i.TaskExecutionRevision,
+		&i.TaskExecutionReasonCode,
+		&i.TaskDesiredControl,
+		&i.TaskControlRevision,
+		&i.TaskControlSettledRevision,
+		&i.TaskControlOutcome,
+		&i.TaskControlSourceKind,
+		&i.TaskControlSourceID,
+		&i.TaskControlRequestedByActorID,
+		&i.TaskControlRequestedAt,
+		&i.TaskControlPayload,
+		&i.TaskExecutionUpdatedAt,
+		&i.TaskNextReconcileAt,
+		&i.TaskWorkerID,
+		&i.TaskLeaseTokenHash,
+		&i.TaskLeaseGeneration,
+		&i.TaskLeaseExpiresAt,
+		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
+		&i.ExternalTaint,
+		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
+	)
+	return i, err
+}
+
+const markWorkItemWaitingWatchdogNotified = `-- name: MarkWorkItemWaitingWatchdogNotified :one
+UPDATE work_items
+SET waiting_watchdog_notified_at = $1::timestamptz,
+    updated_at = $1::timestamptz,
+    version = version + 1
+WHERE id = $2::text
+  AND tenant_id = $3::text
+  AND state = 'waiting'
+  AND archived_at IS NULL
+  AND waiting_watchdog_notified_at IS NULL
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
+          created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
+          task_source_key, task_execution_generation, task_execution_status,
+          task_execution_revision, task_execution_reason_code, task_desired_control,
+          task_control_revision, task_control_settled_revision, task_control_outcome,
+          task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id,
+          task_control_requested_at, task_control_payload,
+          task_execution_updated_at, task_next_reconcile_at, task_worker_id,
+          task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
+`
+
+type MarkWorkItemWaitingWatchdogNotifiedParams struct {
+	NotifiedAt pgtype.Timestamptz `json:"notified_at"`
+	ID         string             `json:"id"`
+	TenantID   string             `json:"tenant_id"`
+}
+
+func (q *Queries) MarkWorkItemWaitingWatchdogNotified(ctx context.Context, arg MarkWorkItemWaitingWatchdogNotifiedParams) (WorkItem, error) {
+	row := q.db.QueryRow(ctx, markWorkItemWaitingWatchdogNotified, arg.NotifiedAt, arg.ID, arg.TenantID)
+	var i WorkItem
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Number,
+		&i.Kind,
+		&i.Title,
+		&i.Description,
+		&i.Priority,
+		&i.State,
+		&i.Resolution,
+		&i.Version,
+		&i.CreatedByActorID,
+		&i.UpdatedByActorID,
+		&i.ArchivedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.TaskSourceKey,
+		&i.TaskExecutionGeneration,
+		&i.TaskExecutionStatus,
+		&i.TaskExecutionRevision,
+		&i.TaskExecutionReasonCode,
+		&i.TaskDesiredControl,
+		&i.TaskControlRevision,
+		&i.TaskControlSettledRevision,
+		&i.TaskControlOutcome,
+		&i.TaskControlSourceKind,
+		&i.TaskControlSourceID,
+		&i.TaskControlRequestedByActorID,
+		&i.TaskControlRequestedAt,
+		&i.TaskControlPayload,
+		&i.TaskExecutionUpdatedAt,
+		&i.TaskNextReconcileAt,
+		&i.TaskWorkerID,
+		&i.TaskLeaseTokenHash,
+		&i.TaskLeaseGeneration,
+		&i.TaskLeaseExpiresAt,
+		&i.Quiet,
+		&i.WaitReason,
+		&i.WakeSource,
+		&i.SnoozedUntil,
+		&i.ExternalLinks,
+		&i.ExternalTaint,
+		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
+	)
+	return i, err
+}
+
 const setWorkItemArchived = `-- name: SetWorkItemArchived :one
 UPDATE work_items
 SET archived_at=CASE WHEN $1::boolean THEN now() ELSE NULL END,
@@ -1307,7 +2003,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type SetWorkItemArchivedParams struct {
@@ -1368,6 +2065,9 @@ func (q *Queries) SetWorkItemArchived(ctx context.Context, arg SetWorkItemArchiv
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -1396,6 +2096,7 @@ SET state=$1,
     wait_reason=$3,
     wake_source=$4,
     snoozed_until=NULL,
+    waiting_watchdog_notified_at=NULL,
     updated_by_actor_id=$5,
     version=version+1,
     updated_at=now()
@@ -1409,7 +2110,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type TransitionWorkItemParams struct {
@@ -1476,6 +2178,9 @@ func (q *Queries) TransitionWorkItem(ctx context.Context, arg TransitionWorkItem
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -1487,6 +2192,7 @@ SET state=$1::text,
     wait_reason=$3::text,
     wake_source=$4::text,
     snoozed_until=CASE WHEN state<>$1::text THEN NULL ELSE snoozed_until END,
+    waiting_watchdog_notified_at=CASE WHEN state<>$1::text THEN NULL ELSE waiting_watchdog_notified_at END,
     external_links=$5::jsonb,
     updated_by_actor_id=$6::text,
     version=version+1,
@@ -1544,10 +2250,12 @@ SET title=$1,
     snoozed_until=$6,
     external_links=$7::jsonb,
     goal_id=$8::text,
-    updated_by_actor_id=$9,
+    parent_work_item_id=$9::text,
+    deliverables_json=$10::jsonb,
+    updated_by_actor_id=$11,
     version=version+1,
     updated_at=now()
-WHERE id=$10::text AND tenant_id=$11::text
+WHERE id=$12::text AND tenant_id=$13::text
 RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version,
           created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at,
           task_source_key, task_execution_generation, task_execution_status,
@@ -1557,7 +2265,8 @@ RETURNING id, tenant_id, number, kind, title, description, priority, state, reso
           task_control_requested_at, task_control_payload,
           task_execution_updated_at, task_next_reconcile_at, task_worker_id,
           task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet,
-          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+          wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id,
+          parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type UpdateWorkItemMetadataParams struct {
@@ -1569,6 +2278,8 @@ type UpdateWorkItemMetadataParams struct {
 	SnoozedUntil     pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks    []byte             `json:"external_links"`
 	GoalID           pgtype.Text        `json:"goal_id"`
+	ParentWorkItemID pgtype.Text        `json:"parent_work_item_id"`
+	DeliverablesJson []byte             `json:"deliverables_json"`
 	UpdatedByActorID string             `json:"updated_by_actor_id"`
 	ID               string             `json:"id"`
 	TenantID         string             `json:"tenant_id"`
@@ -1584,6 +2295,8 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		arg.SnoozedUntil,
 		arg.ExternalLinks,
 		arg.GoalID,
+		arg.ParentWorkItemID,
+		arg.DeliverablesJson,
 		arg.UpdatedByActorID,
 		arg.ID,
 		arg.TenantID,
@@ -1632,6 +2345,20 @@ func (q *Queries) UpdateWorkItemMetadata(ctx context.Context, arg UpdateWorkItem
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
+}
+
+const workItemDatabaseNow = `-- name: WorkItemDatabaseNow :one
+SELECT now()::timestamptz
+`
+
+func (q *Queries) WorkItemDatabaseNow(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, workItemDatabaseNow)
+	var column_1 pgtype.Timestamptz
+	err := row.Scan(&column_1)
+	return column_1, err
 }

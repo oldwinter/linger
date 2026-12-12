@@ -9,6 +9,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
 
 // The interval of every periodic job tests do not shorten (the others are in
@@ -46,6 +47,9 @@ const (
 	// interruptWatchdogSweepInterval recovers Tasks interrupted by LingerX
 	// updates, service restarts, or Local Computer disconnects once online.
 	interruptWatchdogSweepInterval = taskexecution.DefaultInterruptWatchdogInterval
+	// waitingWatchdogSweepInterval surfaces Work Items stranded in waiting
+	// state past 72 hours with no active wake trigger.
+	waitingWatchdogSweepInterval = workitem.DefaultWaitingWatchdogInterval
 	// lookAroundSweepInterval checks for due proactive read-only Look Around
 	// schedules and wakes expired snoozed suggestions.
 	lookAroundSweepInterval = 5 * time.Minute
@@ -95,6 +99,7 @@ type (
 	personalPulseGoalHealthSweepArgs struct{}
 	quotaWatchdogSweepArgs           struct{}
 	interruptWatchdogSweepArgs       struct{}
+	waitingWatchdogSweepArgs         struct{}
 )
 
 func (agentCredentialGCArgs) Kind() string                 { return "maintenance.agent_credential_gc" }
@@ -149,6 +154,9 @@ func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenance
 
 func (interruptWatchdogSweepArgs) Kind() string                 { return "maintenance.interrupt_watchdog_sweep" }
 func (interruptWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (waitingWatchdogSweepArgs) Kind() string                 { return "maintenance.waiting_watchdog_sweep" }
+func (waitingWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (connectionAuthReconcileArgs) Kind() string {
 	return "typedcard.connection_auth_reconcile"
@@ -270,6 +278,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.taskExecutions.SweepInterruptedTasks(ctx)
 		return err
 	})
+	addSweepWorker[waitingWatchdogSweepArgs](workers, func(ctx context.Context) error {
+		if a.waitingWatchdog == nil {
+			return nil
+		}
+		_, err := a.waitingWatchdog.Sweep(ctx)
+		return err
+	})
 
 	var periodic []*river.PeriodicJob
 	if lifecycleWorkers {
@@ -279,6 +294,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
 		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
 		sweepSchedule[interruptWatchdogSweepArgs](interruptWatchdogSweepInterval),
+		sweepSchedule[waitingWatchdogSweepArgs](waitingWatchdogSweepInterval),
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[personalPulseGoalHealthSweepArgs](personalPulseGoalHealthSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),

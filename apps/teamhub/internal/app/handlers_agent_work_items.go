@@ -64,8 +64,14 @@ func (a *App) createAgentWorkItem(c *gin.Context) {
 	if request.OriginRoomId != nil {
 		input.OriginRoomID = *request.OriginRoomId
 	}
+	if request.ParentWorkItemId != nil {
+		input.ParentWorkItemID = *request.ParentWorkItemId
+	}
 	if request.ExternalLinks != nil {
 		input.ExternalLinks = internalExternalLinksToDomain(*request.ExternalLinks)
+	}
+	if request.Deliverables != nil {
+		input.Deliverables = internalDeliverablesToDomain(*request.Deliverables)
 	}
 	result, err := a.workItems.CreateForAgent(c.Request.Context(), c.Param("agentId"), key, input)
 	if a.writeWorkItemError(c, "create Agent Work Item", err) {
@@ -97,6 +103,10 @@ func (a *App) transitionAgentWorkItem(c *gin.Context) {
 		State:           string(request.State),
 		WaitReason:      request.WaitReason,
 		WakeSource:      request.WakeSource,
+		Force:           request.Force != nil && *request.Force,
+	}
+	if request.ForceReason != nil {
+		input.ForceReason = *request.ForceReason
 	}
 	if request.Resolution != nil {
 		value := string(*request.Resolution)
@@ -251,6 +261,27 @@ func agentWorkItemModel(item workitem.Item) teamhubinternal.AgentWorkItem {
 		})
 	}
 	model.ExternalLinks = &externalLinks
+	model.ParentWorkItemId = agentIDPointer(item.ParentWorkItemID)
+	if item.ParentWorkItem != nil {
+		ref := internalHierarchyRefModel(*item.ParentWorkItem)
+		model.ParentWorkItem = &ref
+	}
+	children := make([]teamhubinternal.WorkItemHierarchyRef, 0, len(item.ChildWorkItems))
+	for _, child := range item.ChildWorkItems {
+		children = append(children, internalHierarchyRefModel(child))
+	}
+	model.ChildWorkItems = &children
+	deliverables := make([]teamhubinternal.WorkItemDeliverable, 0, len(item.Deliverables))
+	for _, d := range item.Deliverables {
+		deliverables = append(deliverables, teamhubinternal.WorkItemDeliverable{
+			Kind:    teamhubinternal.WorkItemDeliverableKind(d.Kind),
+			Label:   d.Label,
+			Ref:     optionalNonEmptyString(d.Ref),
+			Summary: optionalNonEmptyString(d.Summary),
+		})
+	}
+	model.Deliverables = &deliverables
+	model.WaitingWatchdogNotifiedAt = item.WaitingWatchdogNotifiedAt
 	model.OriginRoomId = agentIDPointer(item.OriginRoomID)
 	model.OriginMessageId = agentIDPointer(item.OriginMessageID)
 	model.WorkRoomId = agentIDPointer(item.WorkRoomID)
@@ -284,6 +315,38 @@ func internalExternalLinksToDomain(links []teamhubinternal.WorkItemExternalLink)
 		values = append(values, item)
 	}
 	return values
+}
+
+func internalDeliverablesToDomain(items []teamhubinternal.WorkItemDeliverable) []workitem.Deliverable {
+	values := make([]workitem.Deliverable, 0, len(items))
+	for _, d := range items {
+		entry := workitem.Deliverable{
+			Kind:  string(d.Kind),
+			Label: d.Label,
+		}
+		if d.Ref != nil {
+			entry.Ref = *d.Ref
+		}
+		if d.Summary != nil {
+			entry.Summary = *d.Summary
+		}
+		values = append(values, entry)
+	}
+	return values
+}
+
+func internalHierarchyRefModel(ref workitem.HierarchyRef) teamhubinternal.WorkItemHierarchyRef {
+	model := teamhubinternal.WorkItemHierarchyRef{
+		Id:     ref.ID,
+		Number: ref.Number,
+		Title:  ref.Title,
+		State:  teamhubinternal.WorkItemState(ref.State),
+	}
+	if ref.Resolution != nil {
+		res := teamhubinternal.WorkItemResolution(*ref.Resolution)
+		model.Resolution = &res
+	}
+	return model
 }
 
 func agentCommentInput(body string, segments []teamhubinternal.WorkItemCommentSegment) (workitem.CommentInput, error) {

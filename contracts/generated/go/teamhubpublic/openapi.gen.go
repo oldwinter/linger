@@ -6441,6 +6441,7 @@ func (e ModelSourceRuntime) Valid() bool {
 const (
 	NeedsYouInboxItemKindDecision      NeedsYouInboxItemKind = "decision"
 	NeedsYouInboxItemKindHerdrTerminal NeedsYouInboxItemKind = "herdr_terminal"
+	NeedsYouInboxItemKindTrackingItem  NeedsYouInboxItemKind = "tracking_item"
 	NeedsYouInboxItemKindWorkItem      NeedsYouInboxItemKind = "work_item"
 )
 
@@ -6450,6 +6451,8 @@ func (e NeedsYouInboxItemKind) Valid() bool {
 	case NeedsYouInboxItemKindDecision:
 		return true
 	case NeedsYouInboxItemKindHerdrTerminal:
+		return true
+	case NeedsYouInboxItemKindTrackingItem:
 		return true
 	case NeedsYouInboxItemKindWorkItem:
 		return true
@@ -6473,6 +6476,27 @@ func (e NeedsYouInboxRoomKind) Valid() bool {
 	case NeedsYouInboxRoomKindRoom:
 		return true
 	case NeedsYouInboxRoomKindThread:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for NeedsYouInboxTrackingItemKind.
+const (
+	NeedsYouInboxTrackingItemKindMeeting  NeedsYouInboxTrackingItemKind = "meeting"
+	NeedsYouInboxTrackingItemKindQuestion NeedsYouInboxTrackingItemKind = "question"
+	NeedsYouInboxTrackingItemKindTodo     NeedsYouInboxTrackingItemKind = "todo"
+)
+
+// Valid indicates whether the value is a known member of the NeedsYouInboxTrackingItemKind enum.
+func (e NeedsYouInboxTrackingItemKind) Valid() bool {
+	switch e {
+	case NeedsYouInboxTrackingItemKindMeeting:
+		return true
+	case NeedsYouInboxTrackingItemKindQuestion:
+		return true
+	case NeedsYouInboxTrackingItemKindTodo:
 		return true
 	default:
 		return false
@@ -10497,6 +10521,7 @@ const (
 	WorkItemActivityKindStateTransitioned         WorkItemActivityKind = "state_transitioned"
 	WorkItemActivityKindTaskRecoveryDecision      WorkItemActivityKind = "task_recovery_decision"
 	WorkItemActivityKindUnarchived                WorkItemActivityKind = "unarchived"
+	WorkItemActivityKindWaitingWatchdogNotified   WorkItemActivityKind = "waiting_watchdog_notified"
 	WorkItemActivityKindWorkRoomCreated           WorkItemActivityKind = "work_room_created"
 )
 
@@ -10531,7 +10556,45 @@ func (e WorkItemActivityKind) Valid() bool {
 		return true
 	case WorkItemActivityKindUnarchived:
 		return true
+	case WorkItemActivityKindWaitingWatchdogNotified:
+		return true
 	case WorkItemActivityKindWorkRoomCreated:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WorkItemDeliverableKind.
+const (
+	WorkItemDeliverableKindArtifact WorkItemDeliverableKind = "artifact"
+	WorkItemDeliverableKindCommit   WorkItemDeliverableKind = "commit"
+	WorkItemDeliverableKindDocument WorkItemDeliverableKind = "document"
+	WorkItemDeliverableKindFile     WorkItemDeliverableKind = "file"
+	WorkItemDeliverableKindOther    WorkItemDeliverableKind = "other"
+	WorkItemDeliverableKindPr       WorkItemDeliverableKind = "pr"
+	WorkItemDeliverableKindReport   WorkItemDeliverableKind = "report"
+	WorkItemDeliverableKindUrl      WorkItemDeliverableKind = "url"
+)
+
+// Valid indicates whether the value is a known member of the WorkItemDeliverableKind enum.
+func (e WorkItemDeliverableKind) Valid() bool {
+	switch e {
+	case WorkItemDeliverableKindArtifact:
+		return true
+	case WorkItemDeliverableKindCommit:
+		return true
+	case WorkItemDeliverableKindDocument:
+		return true
+	case WorkItemDeliverableKindFile:
+		return true
+	case WorkItemDeliverableKindOther:
+		return true
+	case WorkItemDeliverableKindPr:
+		return true
+	case WorkItemDeliverableKindReport:
+		return true
+	case WorkItemDeliverableKindUrl:
 		return true
 	default:
 		return false
@@ -18386,6 +18449,9 @@ type NeedsYouInboxResponse struct {
 	Counts    NeedsYouInboxCounts         `json:"counts"`
 	Decisions []NeedsYouInboxDecisionItem `json:"decisions"`
 
+	// DueTrackingItems Overdue or due-soon open Tracking Items owned by the signed-in Human.
+	DueTrackingItems *[]NeedsYouInboxTrackingItem `json:"due_tracking_items,omitempty"`
+
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt      Timestamp                        `json:"generated_at"`
 	HerdrTerminals   []NeedsYouInboxHerdrTerminalItem `json:"herdr_terminals"`
@@ -18412,6 +18478,34 @@ type NeedsYouInboxSnoozeResponse struct {
 	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
 	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
 }
+
+// NeedsYouInboxTrackingItem An overdue or due-soon open Tracking Item owned by the signed-in Human, unified into the Needs You inbox alongside pending decisions and blocked terminals.
+type NeedsYouInboxTrackingItem struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DueAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DueAt   Timestamp `json:"due_at"`
+	DueText *string   `json:"due_text,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id      Id                            `json:"id"`
+	Kind    NeedsYouInboxTrackingItemKind `json:"kind"`
+	Overdue bool                          `json:"overdue"`
+	Snoozed bool                          `json:"snoozed"`
+
+	// SnoozedUntil UTC timestamp in RFC 3339 format with an explicit offset.
+	SnoozedUntil *Timestamp `json:"snoozed_until,omitempty"`
+	SourceRef    string     `json:"source_ref"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// NeedsYouInboxTrackingItemKind defines model for NeedsYouInboxTrackingItemKind.
+type NeedsYouInboxTrackingItemKind string
 
 // NeedsYouInboxUnsnoozeRequest defines model for NeedsYouInboxUnsnoozeRequest.
 type NeedsYouInboxUnsnoozeRequest struct {
@@ -23684,11 +23778,17 @@ type WorkItem struct {
 	AssignedExternally *bool                `json:"assigned_externally,omitempty"`
 	Assignees          []WorkItemAssignment `json:"assignees"`
 
+	// ChildWorkItems Active non-archived child Work Items parented to this Work Item.
+	ChildWorkItems *[]WorkItemHierarchyRef `json:"child_work_items,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	CreatedAt            Timestamp             `json:"created_at"`
-	CreatedBy            ActorRef              `json:"created_by"`
-	Description          string                `json:"description"`
-	ExplicitAccessGrants []WorkItemAccessGrant `json:"explicit_access_grants"`
+	CreatedAt Timestamp `json:"created_at"`
+	CreatedBy ActorRef  `json:"created_by"`
+
+	// Deliverables Structured deliverables produced by or attached to this Work Item.
+	Deliverables         *[]WorkItemDeliverable `json:"deliverables,omitempty"`
+	Description          string                 `json:"description"`
+	ExplicitAccessGrants []WorkItemAccessGrant  `json:"explicit_access_grants"`
 
 	// ExternalLinks Structured external links (PRs, issues, worktrees, herdr-core terminals, URLs) associated with this Work Item.
 	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
@@ -23716,7 +23816,11 @@ type WorkItem struct {
 	OriginRoomId *Id `json:"origin_room_id,omitempty"`
 
 	// OriginRoomName Display name of the Origin Room when visible to the caller in the same Tenant.
-	OriginRoomName   *string             `json:"origin_room_name,omitempty"`
+	OriginRoomName *string               `json:"origin_room_name,omitempty"`
+	ParentWorkItem *WorkItemHierarchyRef `json:"parent_work_item,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId *Id                 `json:"parent_work_item_id,omitempty"`
 	Priority         WorkItemPriority    `json:"priority"`
 	ReferencedActors []ActorRef          `json:"referenced_actors"`
 	Resolution       *WorkItemResolution `json:"resolution,omitempty"`
@@ -23737,6 +23841,9 @@ type WorkItem struct {
 
 	// WaitReason Present when state is waiting and explains what external dependency or event the item is waiting on.
 	WaitReason *string `json:"wait_reason,omitempty"`
+
+	// WaitingWatchdogNotifiedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	WaitingWatchdogNotifiedAt *Timestamp `json:"waiting_watchdog_notified_at,omitempty"`
 
 	// WakeSource Optional structured source or reference that can wake a waiting Work Item.
 	WakeSource *string `json:"wake_source,omitempty"`
@@ -23887,6 +23994,7 @@ type WorkItemCommentUpdateRequest struct {
 // WorkItemCreateRequest defines model for WorkItemCreateRequest.
 type WorkItemCreateRequest struct {
 	AssigneeActorIds *[]Id                   `json:"assignee_actor_ids,omitempty"`
+	Deliverables     *[]WorkItemDeliverable  `json:"deliverables,omitempty"`
 	Description      *string                 `json:"description,omitempty"`
 	ExternalLinks    *[]WorkItemExternalLink `json:"external_links,omitempty"`
 
@@ -23895,11 +24003,29 @@ type WorkItemCreateRequest struct {
 	Kind   WorkItemKind `json:"kind"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OriginRoomId       *Id               `json:"origin_room_id,omitempty"`
+	OriginRoomId *Id `json:"origin_room_id,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId   *Id               `json:"parent_work_item_id,omitempty"`
 	Priority           *WorkItemPriority `json:"priority,omitempty"`
 	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
 	Title              string            `json:"title"`
 }
+
+// WorkItemDeliverable defines model for WorkItemDeliverable.
+type WorkItemDeliverable struct {
+	Kind  WorkItemDeliverableKind `json:"kind"`
+	Label string                  `json:"label"`
+
+	// Ref Optional URL, file path, commit SHA, or structured reference for the deliverable.
+	Ref *string `json:"ref,omitempty"`
+
+	// Summary Optional concise summary of what this deliverable provides.
+	Summary *string `json:"summary,omitempty"`
+}
+
+// WorkItemDeliverableKind defines model for WorkItemDeliverableKind.
+type WorkItemDeliverableKind string
 
 // WorkItemExternalLink defines model for WorkItemExternalLink.
 type WorkItemExternalLink struct {
@@ -23921,6 +24047,16 @@ type WorkItemExternalLink struct {
 
 // WorkItemExternalLinkKind defines model for WorkItemExternalLinkKind.
 type WorkItemExternalLinkKind string
+
+// WorkItemHierarchyRef defines model for WorkItemHierarchyRef.
+type WorkItemHierarchyRef struct {
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id         Id                  `json:"id"`
+	Number     int64               `json:"number"`
+	Resolution *WorkItemResolution `json:"resolution,omitempty"`
+	State      WorkItemState       `json:"state"`
+	Title      string              `json:"title"`
+}
 
 // WorkItemKind defines model for WorkItemKind.
 type WorkItemKind string
@@ -23992,9 +24128,15 @@ type WorkItemTimelinePage struct {
 
 // WorkItemTransitionRequest defines model for WorkItemTransitionRequest.
 type WorkItemTransitionRequest struct {
-	ExpectedVersion int64               `json:"expected_version"`
-	Resolution      *WorkItemResolution `json:"resolution,omitempty"`
-	State           WorkItemState       `json:"state"`
+	ExpectedVersion int64 `json:"expected_version"`
+
+	// Force When true while transitioning to resolved, overrides the Close Guard blocking on open decisions, unresolved children, or active task execution. Requires non-empty force_reason.
+	Force *bool `json:"force,omitempty"`
+
+	// ForceReason Required audit reason when force is true; recorded on the Work Item transition activity and comment history.
+	ForceReason *string             `json:"force_reason,omitempty"`
+	Resolution  *WorkItemResolution `json:"resolution,omitempty"`
+	State       WorkItemState       `json:"state"`
 
 	// WaitReason Accepted only when entering waiting; leaving waiting clears it.
 	WaitReason *string `json:"wait_reason,omitempty"`
@@ -24008,16 +24150,25 @@ type WorkItemUpdateRequest struct {
 	// ClearGoal When true, removes any linked Personal Goal from this Work Item.
 	ClearGoal *bool `json:"clear_goal,omitempty"`
 
+	// ClearParent When true, detaches this Work Item from its parent Work Item.
+	ClearParent *bool `json:"clear_parent,omitempty"`
+
 	// ClearSnooze When true, clears snoozed_until on the Work Item.
-	ClearSnooze     *bool   `json:"clear_snooze,omitempty"`
-	Description     *string `json:"description,omitempty"`
-	ExpectedVersion int64   `json:"expected_version"`
+	ClearSnooze *bool `json:"clear_snooze,omitempty"`
+
+	// Deliverables Replaces the Work Item's structured deliverables list.
+	Deliverables    *[]WorkItemDeliverable `json:"deliverables,omitempty"`
+	Description     *string                `json:"description,omitempty"`
+	ExpectedVersion int64                  `json:"expected_version"`
 
 	// ExternalLinks Replaces the Work Item's structured external links.
 	ExternalLinks *[]WorkItemExternalLink `json:"external_links,omitempty"`
 
 	// GoalId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	GoalId             *Id               `json:"goal_id,omitempty"`
+	GoalId *Id `json:"goal_id,omitempty"`
+
+	// ParentWorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ParentWorkItemId   *Id               `json:"parent_work_item_id,omitempty"`
 	Priority           *WorkItemPriority `json:"priority,omitempty"`
 	ReferencedActorIds *[]Id             `json:"referenced_actor_ids,omitempty"`
 

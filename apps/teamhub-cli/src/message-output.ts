@@ -192,13 +192,22 @@ export function renderMessageEmoji(result: Json): string {
   return `Reacted :${text(result.emoji)}: to ${text(result.message_id)}`;
 }
 export function renderMessageAskUser(result: Json): string {
-  return [
+  const lines = [
     "Question posted",
     `Interaction  ${text(result.interaction_id)}`,
     `Message      ${text(result.message_id)}`,
     `Status       ${text(result.status)}`,
     "The answer arrives later as a new message. Don't wait for it here, and don't ask again.",
-  ].join("\n");
+  ];
+  const tips = list(result.advice_tips);
+  if (tips.length > 0) {
+    lines.push("Phrasing tips:");
+    for (const rawTip of tips) {
+      const tip = object(rawTip);
+      lines.push(`  [${text(tip.rule)}] ${text(tip.message)}`);
+    }
+  }
+  return lines.join("\n");
 }
 export function renderMessageSequence(result: Json): string {
   return [

@@ -2,6 +2,7 @@ import type {
   TeamHubNeedsYouDecisionItem,
   TeamHubNeedsYouHerdrTerminalItem,
   TeamHubNeedsYouInbox,
+  TeamHubNeedsYouTrackingItem,
   TeamHubNeedsYouWorkItemEntry,
   TeamHubRoomListItem,
 } from "@/features/teamhub/teamhub-types";
@@ -49,6 +50,7 @@ export interface ActionCenterSummary {
   activeEntries: ActiveRoomEntry[];
   activeRunCount: number;
   activeTerminals: TeamHubNeedsYouHerdrTerminalItem[];
+  activeTrackingItems: TeamHubNeedsYouTrackingItem[];
   activeWaitingItems: TeamHubNeedsYouWorkItemEntry[];
   attentionEntries: AttentionRoomEntry[];
   attentionItemCount: number;
@@ -59,6 +61,7 @@ export interface ActionCenterSummary {
   snoozedCount: number;
   snoozedDecisions: TeamHubNeedsYouDecisionItem[];
   snoozedTerminals: TeamHubNeedsYouHerdrTerminalItem[];
+  snoozedTrackingItems: TeamHubNeedsYouTrackingItem[];
   snoozedWaitingItems: TeamHubNeedsYouWorkItemEntry[];
   waitingCount: number;
 }
@@ -99,6 +102,7 @@ export function countNeedsYouOutsideRoom(
   for (const terminal of summary.activeTerminals) {
     if (terminal.room_id !== activeRoomId) count += 1;
   }
+  count += summary.activeTrackingItems.length;
   for (const entry of summary.attentionEntries) {
     if (
       entry.room.id !== activeRoomId &&
@@ -141,6 +145,8 @@ export function computeActionCenterSummary({
   const activeWaitingItems = normalizedInbox.waiting_work_items.filter(
     (item) => !item.snoozed,
   );
+  const dueTracking = normalizedInbox.due_tracking_items ?? [];
+  const activeTrackingItems = dueTracking.filter((item) => !item.snoozed);
   const snoozedDecisions = normalizedInbox.decisions.filter(
     (item) => item.snoozed,
   );
@@ -150,6 +156,7 @@ export function computeActionCenterSummary({
   const snoozedWaitingItems = normalizedInbox.waiting_work_items.filter(
     (item) => item.snoozed,
   );
+  const snoozedTrackingItems = dueTracking.filter((item) => item.snoozed);
 
   const inboxRoomIds = new Set<string>();
   for (const decision of activeDecisions) {
@@ -291,19 +298,24 @@ export function computeActionCenterSummary({
   });
 
   const needsYouCount =
-    activeDecisions.length + activeTerminals.length + attentionItemCount;
+    activeDecisions.length +
+    activeTerminals.length +
+    activeTrackingItems.length +
+    attentionItemCount;
   const waitingCount = activeWaitingItems.length;
   const runningCount = runningTasks.length + activeRunCount;
   const snoozedCount =
     snoozedDecisions.length +
     snoozedWaitingItems.length +
-    snoozedTerminals.length;
+    snoozedTerminals.length +
+    snoozedTrackingItems.length;
 
   return {
     activeDecisions,
     activeEntries,
     activeRunCount,
     activeTerminals,
+    activeTrackingItems,
     activeWaitingItems,
     attentionEntries,
     attentionItemCount,
@@ -319,6 +331,7 @@ export function computeActionCenterSummary({
     snoozedCount,
     snoozedDecisions,
     snoozedTerminals,
+    snoozedTrackingItems,
     snoozedWaitingItems,
     waitingCount,
   };

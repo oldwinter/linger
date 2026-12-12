@@ -30,7 +30,7 @@ WHERE id=$7::text
   AND task_execution_revision=$10::bigint
   AND task_control_revision=$11::bigint
   AND task_execution_status=$12::text
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id, parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type AdvanceTaskExecutionStatusParams struct {
@@ -107,6 +107,9 @@ func (q *Queries) AdvanceTaskExecutionStatus(ctx context.Context, arg AdvanceTas
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }
@@ -1375,7 +1378,7 @@ WHERE id=$7::text
   AND tenant_id=$8::text
   AND kind='task'
   AND task_execution_generation IS NULL
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint, goal_id, parent_work_item_id, deliverables_json, waiting_watchdog_notified_at
 `
 
 type PromoteTaskToManagedExecutionParams struct {
@@ -1444,6 +1447,9 @@ func (q *Queries) PromoteTaskToManagedExecution(ctx context.Context, arg Promote
 		&i.ExternalLinks,
 		&i.ExternalTaint,
 		&i.GoalID,
+		&i.ParentWorkItemID,
+		&i.DeliverablesJson,
+		&i.WaitingWatchdogNotifiedAt,
 	)
 	return i, err
 }

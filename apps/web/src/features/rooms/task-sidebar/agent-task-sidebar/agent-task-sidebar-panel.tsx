@@ -82,6 +82,7 @@ import {
   type AgentSidebarSnoozePreset,
   type AgentSidebarStatusFilter,
   buildAgentSidebarGroups,
+  classifyAgentSidebarGroup,
   computeAgentSidebarSnoozeUntil,
   DEFAULT_AGENT_SIDEBAR_FILTER,
   extractFirstLineSummary,
@@ -485,8 +486,23 @@ export function AgentTaskSidebarPanel({
   const selectedEntryIndex = selectedItemId
     ? grouped.all.findIndex((entry) => entry.id === selectedItemId)
     : -1;
-  const selectedEntry =
-    selectedEntryIndex >= 0 ? grouped.all[selectedEntryIndex] : undefined;
+  const fallbackSelectedItem =
+    selectedEntryIndex < 0 && selectedItemId
+      ? workItemsQuery.all.find((wi) => wi.id === selectedItemId)
+      : undefined;
+  const selectedEntry: AgentSidebarEntry | undefined =
+    selectedEntryIndex >= 0
+      ? grouped.all[selectedEntryIndex]
+      : fallbackSelectedItem
+        ? {
+            decisions: [],
+            group: classifyAgentSidebarGroup(fallbackSelectedItem, false),
+            id: fallbackSelectedItem.id,
+            item: fallbackSelectedItem,
+            snoozed: false,
+            snoozedUntil: null,
+          }
+        : undefined;
 
   const selectedStandaloneDecision = selectedDecisionId
     ? grouped.unattachedDecisions.find(
@@ -624,6 +640,7 @@ export function AgentTaskSidebarPanel({
           index={selectedEntryIndex}
           nowMs={nowMs}
           onBack={handleBackToList}
+          onOpenItem={handleOpenItem}
           onStep={handleStepItem}
           roomId={roomId}
           tenantId={tenantId}

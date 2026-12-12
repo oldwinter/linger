@@ -38,6 +38,7 @@ import { modelsCommandDefinitions } from "./models-commands.js";
 import { systemCommandDefinitions } from "./system-commands.js";
 import { juryCommandDefinitions } from "./jury-commands.js";
 import { memoryCommandDefinitions } from "./memory-commands.js";
+import { workItemCommandDefinitions } from "./work-item-commands.js";
 import { publicBusinessSchemas } from "./business-schemas.js";
 import { CliError } from "./errors.js";
 
@@ -70,6 +71,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...systemCommandDefinitions,
   ...juryCommandDefinitions,
   ...memoryCommandDefinitions,
+  ...workItemCommandDefinitions,
 ];
 export interface DomainCommand {
   readonly route: "commands" | "schema" | "help";

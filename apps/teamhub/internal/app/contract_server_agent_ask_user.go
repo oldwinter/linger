@@ -85,7 +85,22 @@ func (a *App) askAgentUser(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
-	c.JSON(http.StatusOK, api.AgentAskUserResponse{InteractionId: result.DecisionID, MessageId: result.MessageID, Status: api.AgentAskUserResponseStatusPending})
+	response := api.AgentAskUserResponse{
+		InteractionId: result.DecisionID,
+		MessageId:     result.MessageID,
+		Status:        api.AgentAskUserResponseStatusPending,
+	}
+	if lintTips := typedcard.LintQuestionCard(request.Title, questions); len(lintTips) > 0 {
+		advice := make([]api.AgentAskUserLintTip, 0, len(lintTips))
+		for _, tip := range lintTips {
+			advice = append(advice, api.AgentAskUserLintTip{
+				Rule:    api.AgentAskUserLintTipRule(tip.Rule),
+				Message: tip.Message,
+			})
+		}
+		response.AdviceTips = &advice
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // askUserQuestions names each question and option by its position: the

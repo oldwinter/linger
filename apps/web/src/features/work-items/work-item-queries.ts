@@ -199,6 +199,8 @@ export function useCreateWorkItemComment(tenantId: string, workItemId: string) {
 
 interface WorkItemTransitionInput {
   expectedVersion: number;
+  force?: boolean;
+  forceReason?: string;
   resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
   state: TeamHubWorkItem["state"];
   waitReason?: string;
@@ -218,6 +220,8 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
         client.api.POST("/v0/work-items/{workItemId}/transitions", {
           body: {
             expected_version: input.expectedVersion,
+            force: input.force,
+            force_reason: input.forceReason,
             resolution: input.resolution,
             state: input.state,
             wait_reason: input.waitReason,

@@ -29,7 +29,7 @@ import {
   personalProfileDocument,
   fileExamples,
   magiVerdictFixture,
-  memoryForgetMockPayload,
+  optionalAgentDomainMockResponse,
   skillMarkdown,
   rawEvidenceId,
   taskDetail,
@@ -1486,13 +1486,8 @@ async function respond(request: Request): Promise<Response> {
       active_models_count: 1,
     });
   }
-  if (endpoint === "/api/agent/v1/memory/forget") {
-    const body = (await request.json()) as {
-      fact: string;
-      scope?: "all" | "user" | "agent" | "knowledge";
-    };
-    return Response.json(memoryForgetMockPayload(body));
-  }
+  const domainMock = await optionalAgentDomainMockResponse(endpoint, request);
+  if (domainMock) return domainMock;
   if (endpoint === "/api/agent/v1/local-arena/guard") {
     return Response.json({
       host_total_memory_bytes: 25769803776,

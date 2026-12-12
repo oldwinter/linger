@@ -73,6 +73,9 @@ export const explicitNonReadOnlyCommandApprovals: Readonly<
   "agent avatar reset": "allow",
   "proactive shadow-divergence": "allow",
   "proactive unsubscribe": "allow",
+  "work-item create": "allow",
+  "work-item update": "allow",
+  "work-item close": "allow",
 };
 
 export function resolveCommandApproval(

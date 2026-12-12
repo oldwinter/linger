@@ -148,6 +148,11 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodGet, "/api/agent/v1/local-arena/guard", nil, a.getAgentLocalArenaGuard),
 		route(http.MethodPost, "/api/agent/v1/local-arena/debates", nil, a.runAgentLocalArenaDebate),
 		route(http.MethodPost, "/api/agent/v1/rooms/jury-verdicts", nil, a.postAgentRoomJuryVerdict),
+		route(http.MethodPost, "/api/agent/v1/work-items", nil, a.createAgentCliWorkItem),
+		route(http.MethodPost, "/api/agent/v1/work-items/query", nil, a.listAgentCliWorkItems),
+		route(http.MethodPost, "/api/agent/v1/work-items/get", nil, a.getAgentCliWorkItem),
+		route(http.MethodPost, "/api/agent/v1/work-items/updates", nil, a.updateAgentCliWorkItem),
+		route(http.MethodPost, "/api/agent/v1/work-items/transitions", nil, a.transitionAgentCliWorkItem),
 	}
 }
 

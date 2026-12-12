@@ -136,6 +136,22 @@ components:
           maxItems: 20
           items:
             $ref: "./work-items.yaml#/components/schemas/WorkItemExternalLink"
+        parent_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        parent_work_item:
+          $ref: "./work-items.yaml#/components/schemas/WorkItemHierarchyRef"
+        child_work_items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemHierarchyRef"
+        deliverables:
+          type: array
+          maxItems: 30
+          items:
+            $ref: "./work-items.yaml#/components/schemas/WorkItemDeliverable"
+        waiting_watchdog_notified_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
         resolution:
           $ref: "./work-items.yaml#/components/schemas/WorkItemResolution"
         version:

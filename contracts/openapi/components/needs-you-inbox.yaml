@@ -2,13 +2,69 @@ components:
   schemas:
     NeedsYouInboxItemKind:
       type: string
-      enum: [decision, work_item, herdr_terminal]
+      enum: [decision, work_item, herdr_terminal, tracking_item]
       x-enum-varnames:
         [
           NeedsYouInboxItemKindDecision,
           NeedsYouInboxItemKindWorkItem,
           NeedsYouInboxItemKindHerdrTerminal,
+          NeedsYouInboxItemKindTrackingItem,
         ]
+    NeedsYouInboxTrackingItemKind:
+      type: string
+      enum: [todo, question, meeting]
+      x-enum-varnames:
+        [
+          NeedsYouInboxTrackingItemKindTodo,
+          NeedsYouInboxTrackingItemKindQuestion,
+          NeedsYouInboxTrackingItemKindMeeting,
+        ]
+    NeedsYouInboxTrackingItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        An overdue or due-soon open Tracking Item owned by the signed-in Human,
+        unified into the Needs You inbox alongside pending decisions and blocked
+        terminals.
+      required:
+        - id
+        - kind
+        - content
+        - due_at
+        - source_ref
+        - overdue
+        - created_at
+        - updated_at
+        - snoozed
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        kind:
+          $ref: "#/components/schemas/NeedsYouInboxTrackingItemKind"
+        content:
+          type: string
+          minLength: 1
+          maxLength: 200
+        due_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        due_text:
+          type: string
+          minLength: 1
+          maxLength: 500
+        source_ref:
+          type: string
+          minLength: 1
+          maxLength: 2048
+        overdue:
+          type: boolean
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed_until:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        snoozed:
+          type: boolean
     NeedsYouInboxRoomKind:
       type: string
       enum: [room, direct, thread]
@@ -214,6 +270,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/NeedsYouInboxHerdrTerminalItem"
+        due_tracking_items:
+          type: array
+          items:
+            $ref: "#/components/schemas/NeedsYouInboxTrackingItem"
+          description: Overdue or due-soon open Tracking Items owned by the signed-in Human.
     NeedsYouInboxSnoozeRequest:
       type: object
       additionalProperties: false

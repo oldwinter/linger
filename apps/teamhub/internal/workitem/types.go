@@ -58,31 +58,36 @@ type ExternalLink struct {
 
 // Item is the canonical projection of a Work Item returned by TeamHub services.
 type Item struct {
-	ID                   string                `json:"id"`
-	TenantID             string                `json:"tenant_id"`
-	Number               int64                 `json:"number"`
-	Kind                 string                `json:"kind"`
-	Title                string                `json:"title"`
-	Description          string                `json:"description"`
-	ReferencedActors     []Actor               `json:"referenced_actors"`
-	Priority             string                `json:"priority"`
-	State                string                `json:"state"`
-	Resolution           *string               `json:"resolution,omitempty"`
-	WaitReason           *string               `json:"wait_reason,omitempty"`
-	WakeSource           *string               `json:"wake_source,omitempty"`
-	SnoozedUntil         *time.Time            `json:"snoozed_until,omitempty"`
-	ExternalLinks        []ExternalLink        `json:"external_links"`
-	Version              int64                 `json:"version"`
-	CreatedBy            Actor                 `json:"created_by"`
-	UpdatedBy            Actor                 `json:"updated_by"`
-	Assignees            []Assignment          `json:"assignees"`
-	ExplicitAccessGrants []AccessGrant         `json:"explicit_access_grants"`
-	OriginRoomID         *string               `json:"origin_room_id,omitempty"`
-	OriginRoomName       *string               `json:"origin_room_name,omitempty"`
-	OriginMessageID      *string               `json:"origin_message_id,omitempty"`
-	WorkRoomID           *string               `json:"work_room_id,omitempty"`
-	AssignedExternally   *bool                 `json:"assigned_externally,omitempty"`
-	TaskExecution        *TaskExecutionSummary `json:"task_execution,omitempty"`
+	ID                        string                `json:"id"`
+	TenantID                  string                `json:"tenant_id"`
+	Number                    int64                 `json:"number"`
+	Kind                      string                `json:"kind"`
+	Title                     string                `json:"title"`
+	Description               string                `json:"description"`
+	ReferencedActors          []Actor               `json:"referenced_actors"`
+	Priority                  string                `json:"priority"`
+	State                     string                `json:"state"`
+	Resolution                *string               `json:"resolution,omitempty"`
+	WaitReason                *string               `json:"wait_reason,omitempty"`
+	WakeSource                *string               `json:"wake_source,omitempty"`
+	SnoozedUntil              *time.Time            `json:"snoozed_until,omitempty"`
+	ExternalLinks             []ExternalLink        `json:"external_links"`
+	ParentWorkItemID          *string               `json:"parent_work_item_id,omitempty"`
+	ParentWorkItem            *HierarchyRef         `json:"parent_work_item,omitempty"`
+	ChildWorkItems            []HierarchyRef        `json:"child_work_items"`
+	Deliverables              []Deliverable         `json:"deliverables"`
+	WaitingWatchdogNotifiedAt *time.Time            `json:"waiting_watchdog_notified_at,omitempty"`
+	Version                   int64                 `json:"version"`
+	CreatedBy                 Actor                 `json:"created_by"`
+	UpdatedBy                 Actor                 `json:"updated_by"`
+	Assignees                 []Assignment          `json:"assignees"`
+	ExplicitAccessGrants      []AccessGrant         `json:"explicit_access_grants"`
+	OriginRoomID              *string               `json:"origin_room_id,omitempty"`
+	OriginRoomName            *string               `json:"origin_room_name,omitempty"`
+	OriginMessageID           *string               `json:"origin_message_id,omitempty"`
+	WorkRoomID                *string               `json:"work_room_id,omitempty"`
+	AssignedExternally        *bool                 `json:"assigned_externally,omitempty"`
+	TaskExecution             *TaskExecutionSummary `json:"task_execution,omitempty"`
 	// Mandate is set when Another Me created the Work Item under one of its
 	// Human's rules.
 	Mandate    *ItemMandate `json:"mandate,omitempty"`
@@ -105,19 +110,20 @@ type Page struct {
 }
 
 type ListFilter struct {
-	Cursor          string
-	Limit           int32
-	Scope           string
-	Kind            string
-	State           string
-	Priority        string
-	ExecutionStatus string
-	PendingControl  *bool
-	AssigneeActorID string
-	OriginRoomID    string
-	WorkRoomID      string
-	GoalID          string
-	IncludeArchived bool
+	Cursor           string
+	Limit            int32
+	Scope            string
+	Kind             string
+	State            string
+	Priority         string
+	ExecutionStatus  string
+	PendingControl   *bool
+	AssigneeActorID  string
+	OriginRoomID     string
+	WorkRoomID       string
+	GoalID           string
+	ParentWorkItemID string
+	IncludeArchived  bool
 }
 
 // RoomListFilter configures Room-scoped Work Item queries, including optional
@@ -140,7 +146,9 @@ type CreateInput struct {
 	AssigneeActorIDsSet bool           `json:"-"`
 	OriginRoomID        string         `json:"origin_room_id,omitempty"`
 	GoalID              string         `json:"goal_id,omitempty"`
+	ParentWorkItemID    string         `json:"parent_work_item_id,omitempty"`
 	ExternalLinks       []ExternalLink `json:"external_links,omitempty"`
+	Deliverables        []Deliverable  `json:"deliverables,omitempty"`
 }
 
 // UpdateInput defines mutable metadata fields accepted when updating a Work Item.
@@ -157,6 +165,9 @@ type UpdateInput struct {
 	ExternalLinks      *[]ExternalLink `json:"external_links,omitempty"`
 	GoalID             *string         `json:"goal_id,omitempty"`
 	ClearGoal          bool            `json:"clear_goal,omitempty"`
+	ParentWorkItemID   *string         `json:"parent_work_item_id,omitempty"`
+	ClearParent        bool            `json:"clear_parent,omitempty"`
+	Deliverables       *[]Deliverable  `json:"deliverables,omitempty"`
 }
 
 // TransitionInput defines target state and optional metadata for a Work Item state transition.
@@ -166,6 +177,8 @@ type TransitionInput struct {
 	Resolution      *string `json:"resolution,omitempty"`
 	WaitReason      *string `json:"wait_reason,omitempty"`
 	WakeSource      *string `json:"wake_source,omitempty"`
+	Force           bool    `json:"force,omitempty"`
+	ForceReason     string  `json:"force_reason,omitempty"`
 }
 
 type TaskExecutionControlInput struct {

@@ -160,19 +160,7 @@ func (s *Service) CreateForHuman(ctx context.Context, accountID, tenantID, key s
 	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
 		return Result[Item]{}, err
 	}
-	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
-	if err != nil {
-		return Result[Item]{}, err
-	}
-	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
-	if err != nil {
-		return Result[Item]{}, err
-	}
-	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
-		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
-		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON, GoalID: optionalText(normalized.GoalID),
-	})
+	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
 	if err != nil {
 		return Result[Item]{}, err
 	}
@@ -237,19 +225,7 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 	if err := validateGoalForOwner(ctx, queries, tenantID, actor.ID, normalized.GoalID); err != nil {
 		return Item{}, err
 	}
-	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
-	if err != nil {
-		return Item{}, err
-	}
-	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
-	if err != nil {
-		return Item{}, err
-	}
-	record, err := queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
-		ID: idgen.New("workitem"), TenantID: tenantID, Number: number, Kind: normalized.Kind,
-		Title: normalized.Title, Description: normalized.Description, Priority: normalized.Priority,
-		CreatedByActorID: actor.ID, ExternalLinks: externalLinksJSON, GoalID: optionalText(normalized.GoalID),
-	})
+	record, err := insertWorkItemInTx(ctx, queries, tenantID, actor.ID, normalized)
 	if err != nil {
 		return Item{}, err
 	}
@@ -277,6 +253,43 @@ func (s *Service) CreateForHumanTx(ctx context.Context, tx pgx.Tx, accountID, te
 		return Item{}, err
 	}
 	return items[0], nil
+}
+
+func insertWorkItemInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, actorID string,
+	normalized CreateInput,
+) (store.WorkItem, error) {
+	if err := validateParentWorkItemInTx(ctx, queries, tenantID, "", normalized.ParentWorkItemID); err != nil {
+		return store.WorkItem{}, err
+	}
+	number, err := queries.AllocateTenantWorkItemNumber(ctx, tenantID)
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	externalLinksJSON, err := EncodeExternalLinks(normalized.ExternalLinks)
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	deliverablesJSON, err := EncodeDeliverables(normalized.Deliverables)
+	if err != nil {
+		return store.WorkItem{}, err
+	}
+	return queries.CreateWorkItem(ctx, store.CreateWorkItemParams{
+		ID:               idgen.New("workitem"),
+		TenantID:         tenantID,
+		Number:           number,
+		Kind:             normalized.Kind,
+		Title:            normalized.Title,
+		Description:      normalized.Description,
+		Priority:         normalized.Priority,
+		CreatedByActorID: actorID,
+		ExternalLinks:    externalLinksJSON,
+		GoalID:           optionalText(normalized.GoalID),
+		ParentWorkItemID: optionalText(normalized.ParentWorkItemID),
+		DeliverablesJson: deliverablesJSON,
+	})
 }
 
 func humanActor(ctx context.Context, queries *store.Queries, accountID, tenantID string) (store.Actor, error) {
@@ -333,6 +346,7 @@ func resolveAssignableActors(ctx context.Context, queries *store.Queries, tenant
 func normalizeCreate(input CreateInput) (CreateInput, error) {
 	input.Title = strings.TrimSpace(input.Title)
 	input.GoalID = strings.TrimSpace(input.GoalID)
+	input.ParentWorkItemID = strings.TrimSpace(input.ParentWorkItemID)
 	if input.Priority == "" {
 		input.Priority = "medium"
 	}
@@ -350,6 +364,10 @@ func normalizeCreate(input CreateInput) (CreateInput, error) {
 		return CreateInput{}, err
 	}
 	input.ExternalLinks, err = NormalizeExternalLinks(input.ExternalLinks)
+	if err != nil {
+		return CreateInput{}, err
+	}
+	input.Deliverables, err = NormalizeDeliverables(input.Deliverables)
 	if err != nil {
 		return CreateInput{}, err
 	}
