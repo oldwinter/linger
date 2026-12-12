@@ -193,7 +193,7 @@ describe("design-system guardrails", () => {
     const themeHexes = parseHexCssVariables(themeBlock!);
 
     const lightCard = parseHexColor("#ffffff");
-    const darkCard = parseHexColor("#1e1e1b");
+    const darkCard = parseHslTriplet(readCssVar(darkCss, "--town-card"));
 
     for (const family of NATURE_FAMILIES) {
       expect(themeBlock).toMatch(

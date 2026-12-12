@@ -248,7 +248,7 @@ fun TownTextField(
                 textStyle = TownTheme.typography.body.copy(
                     color = if (enabled) colors.ink else colors.inkMuted,
                 ),
-                cursorBrush = SolidColor(colors.ink),
+                cursorBrush = SolidColor(colors.focus),
                 visualTransformation = if (isPassword && !passwordVisible) {
                     PasswordVisualTransformation()
                 } else {

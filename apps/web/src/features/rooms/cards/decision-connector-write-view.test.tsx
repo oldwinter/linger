@@ -58,8 +58,8 @@ describe("decision-connector-write-view HTML email preview theming", () => {
 
     const darkSrcDoc = iframe.getAttribute("srcdoc") ?? "";
     expect(darkSrcDoc).toContain("color-scheme:dark");
-    expect(darkSrcDoc).toContain("background:#1e1e1b");
-    expect(darkSrcDoc).toContain("color:#e8e7e2");
+    expect(darkSrcDoc).toContain("background:#121316");
+    expect(darkSrcDoc).toContain("color:#f5f5f7");
   });
 
   it("honors documentElement data-theme='dark' immediately when expanding an EmailDecisionView", () => {
@@ -80,7 +80,7 @@ describe("decision-connector-write-view HTML email preview theming", () => {
     const iframe = screen.getByTitle("Message body");
     const srcDoc = iframe.getAttribute("srcdoc") ?? "";
     expect(srcDoc).toContain("color-scheme:dark");
-    expect(srcDoc).toContain("background:#1e1e1b");
-    expect(srcDoc).toContain("color:#e8e7e2");
+    expect(srcDoc).toContain("background:#121316");
+    expect(srcDoc).toContain("color:#f5f5f7");
   });
 });

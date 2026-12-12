@@ -476,7 +476,7 @@ fun RoomsScreen(
                             onValueChange = { searchQuery = it },
                             singleLine = true,
                             textStyle = TownTheme.typography.body.copy(color = colors.ink, fontSize = 14.sp),
-                            cursorBrush = SolidColor(colors.ink),
+                            cursorBrush = SolidColor(colors.focus),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                             keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
                             modifier = Modifier
@@ -1295,7 +1295,7 @@ private fun FlushRoomRow(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 10.5.sp,
                             ),
-                            color = if (urgent) colors.onFill else colors.onPrimary,
+                            color = colors.onPrimary,
                         )
                     }
                 }

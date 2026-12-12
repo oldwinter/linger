@@ -879,7 +879,7 @@ private fun DocumentEditorSurface(
                         onValueChange = onDraftChange,
                         enabled = !saving,
                         textStyle = editorTextStyle,
-                        cursorBrush = SolidColor(colors.ink),
+                        cursorBrush = SolidColor(colors.focus),
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 320.dp),

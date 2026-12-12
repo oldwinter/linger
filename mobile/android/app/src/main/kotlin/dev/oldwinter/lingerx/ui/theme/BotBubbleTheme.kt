@@ -25,12 +25,7 @@ object BotBubbleTheme {
 
     private val lightDarkInk = TownLightColors.ink
     private val lightWhiteInk = TownLightColors.onPrimary
-    private val darkWhiteInk = TownLightColors.canvas
-    private val darkDarkInk = TownDarkColors.onPrimary
-
-    private val darkSurfaceRgb = doubleArrayOf(24.0, 24.0, 21.0)
-    private val darkNeonMixRgb = doubleArrayOf(30.0, 30.0, 27.0)
-    private val darkLiftRgb = doubleArrayOf(58.0, 58.0, 53.0)
+    private val graphiteRgb = doubleArrayOf(37.0, 40.0, 48.0)
 
     /**
      * Resolves the recipient Agent Actor ID for an outgoing Human message:
@@ -82,27 +77,12 @@ object BotBubbleTheme {
             )
         }
 
-        var calibrated = when {
-            lum > 0.25 -> mixRgb(rgb, darkNeonMixRgb, 0.56)
-            lum < 0.04 -> mixRgb(rgb, darkLiftRgb, 0.82)
-            else -> mixRgb(rgb, darkSurfaceRgb, 0.78)
-        }
-        val lightInkLum = relativeLuminance(247.0, 247.0, 243.0)
-        var darkLum = relativeLuminance(calibrated[0], calibrated[1], calibrated[2])
-        var step = 0
-        while (step < 12 && contrastRatio(darkLum, lightInkLum) < MIN_AA_CONTRAST) {
-            calibrated = mixRgb(calibrated, darkSurfaceRgb, 0.86)
-            darkLum = relativeLuminance(calibrated[0], calibrated[1], calibrated[2])
-            step++
-        }
-        val darkInkLum = relativeLuminance(22.0, 22.0, 20.0)
-        val isLight = contrastRatio(darkLum, darkInkLum) > contrastRatio(darkLum, lightInkLum)
-
+        // Match Web. Even pure white at 32% over graphite stays AA with light ink.
         return BotBubblePalette(
-            background = rgbToColor(calibrated),
-            ink = if (isLight) darkDarkInk else darkWhiteInk,
+            background = rgbToColor(mixRgb(rgb, graphiteRgb, 0.32)),
+            ink = TownDarkColors.ink,
             borderColor = TownLightColors.onPrimary.copy(alpha = 0.10f),
-            isLightSurface = isLight,
+            isLightSurface = false,
         )
     }
 

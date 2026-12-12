@@ -138,6 +138,38 @@ describe("visual-theme.css contrast and globals.css laptop layout guards", () =>
     ).toBeGreaterThanOrEqual(4.5);
   });
 
+  it("keeps dark layers distinct and text readable through the selected row", () => {
+    const dark = visualThemeCss.slice(
+      visualThemeCss.indexOf(':root[data-theme="dark"]'),
+    );
+    const layers = ["background", "sidebar", "card", "popover", "muted"];
+    let previous = 0;
+    for (const layer of layers) {
+      const surface = parseHslToken(dark, `--town-${layer}`);
+      const luminance = relativeLuminance(surface);
+      expect(luminance, layer).toBeGreaterThan(previous);
+      previous = luminance;
+      for (const role of [
+        "foreground",
+        "secondary-foreground",
+        "muted-foreground",
+        "info",
+        "send",
+      ]) {
+        const ink = parseHslToken(dark, `--town-${role}`);
+        expect(
+          contrastRatio(ink, surface),
+          `${role} on ${layer}`,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+    const onAction = parseHslToken(dark, "--town-primary-foreground");
+    for (const role of ["primary", "send", "send-hover"]) {
+      const fill = parseHslToken(dark, `--town-${role}`);
+      expect(contrastRatio(onAction, fill), role).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
   it("protects >= 380px chat width and uses a 70rem (1120px) overlay breakpoint for the right sidebar", () => {
     expect(globalsCss).toContain(
       "--panel-sidebar-clamp: max(0px, min(100%, calc(100% - 23.75rem)));",
