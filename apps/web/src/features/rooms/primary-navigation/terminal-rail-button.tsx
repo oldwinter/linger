@@ -1,3 +1,7 @@
+import {
+  subscribeTerminalTarget,
+  type TerminalTarget,
+} from "@/features/herdr-core/terminal-navigation";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
 import {
   Search01Icon,
@@ -31,19 +35,26 @@ export function TerminalRailButton({
   tenantId,
   inert,
   onCloseMobile,
+  pending,
 }: {
   accountId?: string;
   roomId?: string;
   tenantId: string;
   inert: boolean;
   onCloseMobile: () => void;
+  pending?: { computer_id: string; address: string };
 }) {
   const t = useT();
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const openTerminals = useCallback(() => {
-    onCloseMobile();
-    setTerminalOpen(true);
-  }, [onCloseMobile]);
+  const [target, setTarget] = useState<TerminalTarget>();
+  const openTerminals = useCallback(
+    (destination?: TerminalTarget) => {
+      setTarget(destination);
+      onCloseMobile();
+      setTerminalOpen(true);
+    },
+    [onCloseMobile],
+  );
   useEffect(() => {
     if (inert) return;
     function onKey(event: KeyboardEvent) {
@@ -65,8 +76,12 @@ export function TerminalRailButton({
       if (terminalOpen) setTerminalOpen(false);
       else openTerminals();
     }
+    const unsubscribe = subscribeTerminalTarget(openTerminals);
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [inert, openTerminals, terminalOpen]);
   return (
     <>
@@ -74,7 +89,7 @@ export function TerminalRailButton({
         aria-keyshortcuts="Control+`"
         aria-label={t(navigationMessages.terminal)}
         className={railButton}
-        onClick={openTerminals}
+        onClick={() => openTerminals()}
         title={t(navigationMessages.terminalShortcut)}
         type="button"
       >
@@ -83,13 +98,38 @@ export function TerminalRailButton({
           {t(navigationMessages.terminal)}
         </span>
       </button>
+      {pending ? (
+        <button
+          type="button"
+          className={railButton}
+          title={t(navigationMessages.terminalWaiting)}
+          aria-label={t(navigationMessages.terminalWaiting)}
+          onClick={() =>
+            openTerminals({
+              computerId: pending.computer_id,
+              address: pending.address,
+            })
+          }
+        >
+          <span
+            aria-hidden="true"
+            className="room-rail-glyph grid size-5 shrink-0 place-items-center rounded-full bg-[var(--app-status-warning-surface)] text-sm font-semibold text-app-warning"
+          >
+            !
+          </span>
+          <span className="primary-navigation-label truncate">
+            {t(navigationMessages.terminalWaiting)}
+          </span>
+        </button>
+      ) : null}
       {terminalOpen ? (
         <Suspense fallback={null}>
           <ProjectTerminalDialog
             accountId={accountId}
-            key={JSON.stringify([accountId, tenantId, roomId])}
+            key={JSON.stringify([accountId, tenantId, roomId, target])}
+            target={target}
             tenantId={tenantId}
-            roomId={roomId}
+            roomId={target?.roomId ?? roomId}
             onClose={() => setTerminalOpen(false)}
           />
         </Suspense>

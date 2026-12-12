@@ -764,6 +764,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
             machine: "Mac mini M4",
             isRemote: true,
             roomId: "room-rev",
+            terminal: { computerId: "mac-mini", address: "reviewer" },
           },
         ],
         waitingWorkItemsCount: 2,
@@ -773,6 +774,13 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     });
     await Promise.resolve();
 
+    const blocked = document.getElementById("blocked-terminal-btn")!;
+    expect(blocked.hidden).toBe(false);
+    blocked.click();
+    expect(hud.openInLinger).toHaveBeenCalledWith({
+      terminal: { computerId: "mac-mini", address: "reviewer" },
+    });
+    hud.openInLinger.mockClear();
     // Progress ring renders in live_pulse with fractional arc and hidden checkmark.
     const ring = document.getElementById("progress-ring")!;
     const check = document.getElementById("progress-ring-check")!;
@@ -804,7 +812,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "⌘⌥Space",
     );
 
-    // ArrowDown moves selection to Reviewer (index 1) and Enter jumps to its Room.
+    // ArrowDown moves selection to Reviewer (index 1) and Enter jumps directly to its terminal.
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
     );
@@ -812,7 +820,9 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
     );
-    expect(hud.openInLinger).toHaveBeenCalledWith({ roomId: "room-rev" });
+    expect(hud.openInLinger).toHaveBeenCalledWith({
+      terminal: { computerId: "mac-mini", address: "reviewer" },
+    });
     expect(document.getElementById("hub-panel")?.hidden).toBe(true);
 
     // Re-open via toggle button and click Ask Another Me command -> openQuickPanel("ask").

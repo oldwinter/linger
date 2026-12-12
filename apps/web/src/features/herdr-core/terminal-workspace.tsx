@@ -57,6 +57,7 @@ const Xterm = lazy(() => import("./lazy-xterm-view"));
 interface Props {
   client: HerdrCoreClient;
   storageKey?: string;
+  onOpenWorkItem?: (id: string) => void;
   coreId?: string | null;
   terminals: readonly HerdrCoreTerminal[];
   visible: readonly HerdrCoreTerminal[];
@@ -87,6 +88,7 @@ export function TerminalWorkspace({
   error,
   refresh,
   renderList,
+  onOpenWorkItem,
   renderLaunch,
   onLaunchOpen,
   launchOpen,
@@ -429,6 +431,7 @@ export function TerminalWorkspace({
             const known = terminals.find(
               (item) => terminalIdentity(coreId, item) === pane.id,
             );
+            const workItem = term?.labels?.["linger.work_item"];
             const focused = active === pane;
             const hidden = zoom && !focused;
             const toolbar = (writable: boolean) => (
@@ -441,6 +444,16 @@ export function TerminalWorkspace({
                 >
                   {term ? terminalDisplayName(term) : pane.address}
                 </button>
+                {workItem && onOpenWorkItem ? (
+                  <button
+                    className="max-w-24 truncate text-xs hover:underline"
+                    type="button"
+                    title={t(m.workItemBadge, { id: workItem })}
+                    onClick={() => onOpenWorkItem(workItem)}
+                  >
+                    {workItem}
+                  </button>
+                ) : null}
                 {term ? <HerdrCoreStatusPill terminal={term} compact /> : null}
                 {writable && term?.state === "live" && !error ? (
                   <Button

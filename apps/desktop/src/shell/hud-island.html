@@ -1453,6 +1453,26 @@
         <div class="pill-controls">
           <button
             class="icon-btn"
+            id="blocked-terminal-btn"
+            type="button"
+            hidden
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              aria-hidden="true"
+              fill="none"
+              stroke="var(--hud-risk-high-ink)"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m2 4 4 4-4 4m6 0h5M12 2v4m0 2v.1" />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
             id="toggle-expand-btn"
             type="button"
             data-t-title="expandHud"
@@ -1855,6 +1875,9 @@
       const pillSecondary = document.getElementById("pill-secondary");
       const countPill = document.getElementById("count-pill");
       const pillMetaDot = document.getElementById("pill-meta-dot");
+      const blockedTerminalBtn = document.getElementById(
+        "blocked-terminal-btn",
+      );
       const toggleExpandBtn = document.getElementById("toggle-expand-btn");
       const openDropBtn = document.getElementById("open-drop-btn");
       const resetPosBtn = document.getElementById("reset-pos-btn");
@@ -2173,7 +2196,11 @@
         userExpandedHub = false;
         if (entry.kind === "agent") {
           window.lingerHudIsland?.openInLinger?.(
-            entry.roomId ? { roomId: entry.roomId } : { view: "running" },
+            entry.terminal
+              ? { terminal: entry.terminal }
+              : entry.roomId
+                ? { roomId: entry.roomId }
+                : { view: "running" },
           );
         } else if (entry.kind === "ask") {
           window.lingerHudIsland?.openQuickPanel?.("ask");
@@ -2216,6 +2243,7 @@
               kind: "agent",
               id: agent.id,
               roomId: agent.roomId,
+              terminal: agent.terminal,
             };
             nextItems.push(entry);
 
@@ -2530,6 +2558,27 @@
         pillSecondary.hidden = true;
         countPill.hidden = true;
         pillMetaDot.hidden = true;
+
+        const blocked = snapshot.activeAgents?.find(
+          (agent) => agent.status === "blocked" && agent.terminal,
+        );
+        blockedTerminalBtn.hidden =
+          !blocked || state === "handoff_ghost" || showDropDrawer;
+        if (blocked) {
+          const label = [
+            blocked.label,
+            t("agentStatusBlocked"),
+            t("openInLinger"),
+          ].join(" · ");
+          blockedTerminalBtn.title = label;
+          blockedTerminalBtn.setAttribute("aria-label", label);
+          blockedTerminalBtn.onclick = () =>
+            window.lingerHudIsland?.openInLinger?.({
+              terminal: blocked.terminal,
+            });
+        } else {
+          blockedTerminalBtn.onclick = null;
+        }
 
         const showExpandToggle =
           canExpandHub || (state === "needs_you" && item !== null);

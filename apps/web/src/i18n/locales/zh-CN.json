@@ -6747,6 +6747,7 @@
   },
   "navigation": {
     "terminal": "终端",
+    "terminalWaiting": "终端等待输入",
     "terminalShortcut": "项目终端（Ctrl + `）",
     "actionCenter": "实时中心",
     "actionCenterNeedsYouAndRunning": "实时中心（{count} 项待处理，{running} 个运行中）",

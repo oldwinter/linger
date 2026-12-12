@@ -1,3 +1,4 @@
+import { TaskTerminalButton } from "../herdr-core/task-terminal-button";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useParams } from "react-router";
 
@@ -148,6 +149,7 @@ export function WorkItemStoryPage() {
                 {item.title}
               </h1>
               <WorkItemSpecialistBadge className="mt-2" item={item} />
+              <TaskTerminalButton item={item} />
               {openedDuring ? (
                 <p className="mt-3 text-sm text-foreground [overflow-wrap:anywhere]">
                   {workOpenedDuringMeetingText(openedDuring, t)}{" "}

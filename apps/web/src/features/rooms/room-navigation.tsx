@@ -1380,6 +1380,7 @@ export function RoomNavigation({
               }}
             >
               <TerminalRailButton
+                pending={actionCenterSummary.activeTerminals[0]}
                 accountId={accountId}
                 roomId={roomId}
                 tenantId={tenant.id}

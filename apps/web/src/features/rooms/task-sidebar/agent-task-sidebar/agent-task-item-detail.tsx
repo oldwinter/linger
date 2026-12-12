@@ -1,3 +1,4 @@
+import { TaskTerminalButton } from "@/features/herdr-core/task-terminal-button";
 import {
   AlarmClockIcon,
   ArrowDown01Icon,
@@ -425,6 +426,7 @@ export function AgentTaskItemDetail({
 
           {/* Action toolbar: status switcher, snooze, close/reopen, jump to room */}
           <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <TaskTerminalButton item={item} />
             <ActionMenu
               buttonClassName="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
               items={statusMenuItems}

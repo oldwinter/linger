@@ -658,11 +658,10 @@ export class PocketHandoffModule implements Module {
     const merged: HudActiveAgentItem[] = [];
     const seenKeys = new Set<string>();
     const inboxByAddress = new Map<string, HudActiveAgentItem>();
+    const computerId = this.#ctx?.config.get().computerId;
     for (const item of this.#inboxBlockedTerminals) {
-      inboxByAddress.set(item.id, item);
-      const slashIdx = item.id.indexOf("/");
-      if (slashIdx !== -1) {
-        inboxByAddress.set(item.id.slice(slashIdx + 1), item);
+      if (item.terminal && item.terminal.computerId === computerId) {
+        inboxByAddress.set(item.terminal.address, item);
       }
     }
 
@@ -679,11 +678,14 @@ export class PocketHandoffModule implements Module {
         : enriched?.machine;
       const key = enriched?.id ?? term.address;
       seenKeys.add(key);
-      seenKeys.add(term.address);
+
       merged.push({
         id: key,
         label,
         status: term.status,
+        ...(computerId
+          ? { terminal: { computerId, address: term.address } }
+          : {}),
         ...(detail ? { detail } : {}),
         ...(machine ? { machine } : {}),
         isRemote: term.isRemote || Boolean(enriched?.isRemote),
@@ -696,9 +698,6 @@ export class PocketHandoffModule implements Module {
 
     for (const item of this.#inboxBlockedTerminals) {
       if (seenKeys.has(item.id)) continue;
-      const slashIdx = item.id.indexOf("/");
-      const addrPart = slashIdx !== -1 ? item.id.slice(slashIdx + 1) : item.id;
-      if (seenKeys.has(addrPart)) continue;
       seenKeys.add(item.id);
       merged.push(item);
     }
@@ -1037,6 +1036,7 @@ export class PocketHandoffModule implements Module {
             id: item.id,
             label,
             status: "blocked",
+            terminal: { computerId: item.computer_id, address: item.address },
             ...(detail ? { detail } : {}),
             ...(machine ? { machine } : {}),
             isRemote,

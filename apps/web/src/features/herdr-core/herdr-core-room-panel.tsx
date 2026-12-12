@@ -1,3 +1,6 @@
+import { useNavigate } from "react-router";
+import { workItemStoryPath } from "@/features/work-items/work-item-story";
+import type { TerminalTarget } from "./terminal-navigation";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
@@ -23,6 +26,8 @@ export interface HerdrCoreRoomPanelProps {
   readonly accountId?: string;
   readonly roomId?: string;
   readonly directOpen?: boolean;
+  readonly target?: TerminalTarget;
+  readonly onDismiss?: () => void;
   readonly hidden?: boolean;
 }
 
@@ -35,10 +40,13 @@ export function HerdrCoreRoomPanel({
   tenantId,
   accountId,
   directOpen,
+  target,
+  onDismiss,
   roomId,
   hidden = false,
 }: HerdrCoreRoomPanelProps) {
   const t = useT();
+  const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const { insertComposerDraft } = useRoomOutletContext();
   const desktop = useDesktopComputer();
@@ -56,11 +64,12 @@ export function HerdrCoreRoomPanel({
 
   const computers = computersQuery.data?.items ?? [];
   const desktopComputerId = desktop?.status?.computerId;
-  const preferredComputer =
-    computers.find((c) => c.computer_id === chosenComputerId) ??
-    computers.find((c) => c.computer_id === desktopComputerId) ??
-    computers.find((c) => c.status === "online") ??
-    computers[0];
+  const preferredComputer = target?.computerId
+    ? computers.find((c) => c.computer_id === target.computerId)
+    : (computers.find((c) => c.computer_id === chosenComputerId) ??
+      computers.find((c) => c.computer_id === desktopComputerId) ??
+      computers.find((c) => c.status === "online") ??
+      computers[0]);
 
   if (hidden) return null;
 
@@ -84,7 +93,7 @@ export function HerdrCoreRoomPanel({
     return (
       <div className="flex h-full flex-col items-center justify-center px-6 py-10 text-center">
         <p className="text-sm font-semibold text-foreground">
-          {t(m.noComputersTitle)}
+          {t(target?.computerId ? m.unreachablePane : m.noComputersTitle)}
         </p>
         <p className="mt-1 max-w-xs text-xs text-muted-foreground">
           {t(m.noComputersBody)}
@@ -95,7 +104,7 @@ export function HerdrCoreRoomPanel({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {computers.length > 1 ? (
+      {!target?.computerId && computers.length > 1 ? (
         <div className="flex items-center justify-between gap-2 border-b border-border bg-sidebar/40 px-3 py-1.5">
           <label
             className="text-[11px] font-medium text-muted-foreground"
@@ -109,7 +118,7 @@ export function HerdrCoreRoomPanel({
             id="herdr-room-computer-picker"
             onValueChange={(value) => {
               setChosenComputerId(value);
-              writePreference(scope, value);
+              if (!target) writePreference(scope, value);
             }}
             value={preferredComputer.computer_id}
             variant="field"
@@ -139,8 +148,18 @@ export function HerdrCoreRoomPanel({
           preferredComputer.computer_id === desktopComputerId
         }
         key={JSON.stringify([scope, preferredComputer.computer_id])}
-        directOpen={directOpen}
-        projectKey={scope && scope + "." + preferredComputer.computer_id}
+        directOpen={directOpen && !target}
+        initialAddress={target?.address}
+        defaultWorkItemId={target?.workItemId}
+        onOpenWorkItem={(id) => {
+          onDismiss?.();
+          void navigate(workItemStoryPath(tenantId, id));
+        }}
+        projectKey={
+          !target && scope
+            ? scope + "." + preferredComputer.computer_id
+            : undefined
+        }
         onSendToRoomChat={insertComposerDraft}
         roomId={roomId}
         teamHubApi={client.api}
@@ -162,7 +181,7 @@ export function ProjectTerminalDialog({
       className="w-[min(1180px,96vw)] max-w-none !max-h-[96dvh]"
     >
       <div className="h-[min(760px,calc(92dvh-88px))] min-h-0 px-3">
-        <HerdrCoreRoomPanel {...props} directOpen />
+        <HerdrCoreRoomPanel {...props} directOpen onDismiss={onClose} />
       </div>
     </ModalDialog>
   );

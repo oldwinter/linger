@@ -97,6 +97,7 @@ export interface HerdrCoreWorkbenchProps {
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly projectKey?: string;
   readonly directOpen?: boolean;
+  readonly onOpenWorkItem?: (id: string) => void;
   readonly className?: string;
 }
 
@@ -116,6 +117,7 @@ export function HerdrCoreWorkbench({
   className,
   projectKey,
   directOpen = false,
+  onOpenWorkItem,
 }: HerdrCoreWorkbenchProps) {
   const t = useT();
   const queryClient = useQueryClient();
@@ -177,11 +179,11 @@ export function HerdrCoreWorkbench({
   const [filters, setFilters] = useState<TerminalFilterCriteria>({
     machine: "all",
     roomId,
-    roomOnly: Boolean(roomId),
+    roomOnly: Boolean(roomId) && !initialAddress && !defaultWorkItemId,
     workItemId: defaultWorkItemId,
     status: "all",
     search: "",
-    showFinished: false,
+    showFinished: Boolean(initialAddress || defaultWorkItemId),
   });
   const [groupBySpace, setGroupBySpace] = useState(false);
   const [selectedAddress, setSelectedAddress] = useState<string | null>(
@@ -192,7 +194,7 @@ export function HerdrCoreWorkbench({
   );
   // Narrow container (<720px) switches cleanly between list and detail panes.
   const [narrowPane, setNarrowPane] = useState<"list" | "detail">(
-    initialAddress ? "detail" : "list",
+    initialAddress || defaultWorkItemId ? "detail" : "list",
   );
   const [launchOpen, setLaunchOpen] = useState(false);
   const [internalFullscreen, setInternalFullscreen] = useState(false);
@@ -375,7 +377,11 @@ export function HerdrCoreWorkbench({
     selectedAddress &&
     filteredTerminals.some((term) => term.address === selectedAddress)
       ? selectedAddress
-      : (orderedFlat[0]?.terminal.address ?? null);
+      : initialAddress &&
+          selectedAddress === initialAddress &&
+          !allTerminals.some((term) => term.address === initialAddress)
+        ? null
+        : (orderedFlat[0]?.terminal.address ?? null);
 
   const selectedTerminal = activeAddress
     ? (filteredTerminals.find((term) => term.address === activeAddress) ?? null)
@@ -697,6 +703,7 @@ export function HerdrCoreWorkbench({
     return (
       <TerminalWorkspace
         storageKey={projectKey}
+        onOpenWorkItem={onOpenWorkItem}
         coreId={coreId}
         client={client}
         roomId={roomId}
@@ -1089,9 +1096,14 @@ export function HerdrCoreWorkbench({
                         </span>
                       ) : null}
                       {selectedWorkItem ? (
-                        <span className="rounded bg-[var(--app-card-info-surface)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--app-card-info-text)]">
+                        <button
+                          type="button"
+                          disabled={!onOpenWorkItem}
+                          onClick={() => onOpenWorkItem?.(selectedWorkItem)}
+                          className="rounded bg-[var(--app-card-info-surface)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--app-card-info-text)] enabled:hover:underline"
+                        >
                           {selectedWorkItem}
-                        </span>
+                        </button>
                       ) : null}
                       {selectedSpace ? (
                         <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground">
@@ -1168,7 +1180,13 @@ export function HerdrCoreWorkbench({
               </>
             ) : (
               <div className="grid flex-1 place-items-center px-4 text-center text-xs text-muted-foreground">
-                {t(m.selectTerminalPrompt)}
+                {t(
+                  initialAddress
+                    ? m.unreachablePane
+                    : defaultWorkItemId
+                      ? m.emptyListTitle
+                      : m.selectTerminalPrompt,
+                )}
               </div>
             )}
           </section>

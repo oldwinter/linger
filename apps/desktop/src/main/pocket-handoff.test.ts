@@ -956,7 +956,7 @@ describe("PocketHandoffModule", () => {
         primaryLabel: "Builder",
         terminals: [
           {
-            address: "builder-1",
+            address: "deploy-1",
             label: "Builder",
             status: "working",
             detail: "Running tests in /Users/alice/repo",
@@ -984,6 +984,7 @@ describe("PocketHandoffModule", () => {
     expect(snap.activeAgents).toEqual([
       {
         id: "comp-remote/deploy-1",
+        terminal: { computerId: "comp-remote", address: "deploy-1" },
         label: "Release Ops",
         status: "blocked",
         detail: "Waiting for confirmation",
@@ -992,7 +993,8 @@ describe("PocketHandoffModule", () => {
         roomId: "room-ops",
       },
       {
-        id: "builder-1",
+        id: "deploy-1",
+        terminal: { computerId: COMPUTER, address: "deploy-1" },
         label: "Builder",
         status: "working",
         detail: "Running tests in",

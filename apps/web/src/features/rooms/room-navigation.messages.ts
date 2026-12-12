@@ -3,6 +3,7 @@ import { defineMessages } from "@/i18n/messages";
 /** The rail and the shell around it. */
 export const navigationMessages = defineMessages("navigation", {
   terminal: "Terminal",
+  terminalWaiting: "Terminal needs input",
   terminalShortcut: "Project terminal (Ctrl + `)",
   sidebar: "Collaboration sidebar",
   primary: "Primary navigation",
