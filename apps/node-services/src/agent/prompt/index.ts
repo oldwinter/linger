@@ -16,10 +16,14 @@ export {
 } from "./environment-knowledge.js";
 export {
   COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+  DEFAULT_CLOUD_INSTRUCTION_TIER,
   MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   instructionTierForContextWindow,
 } from "./instruction-tier.js";
-export type { InstructionTier } from "./instruction-tier.js";
+export type {
+  InstructionTier,
+  InstructionTierOptions,
+} from "./instruction-tier.js";
 export { renderStaticPrefixBundle } from "./static-prefixes.js";
 export type {
   RenderStaticPrefixBundleOptions,

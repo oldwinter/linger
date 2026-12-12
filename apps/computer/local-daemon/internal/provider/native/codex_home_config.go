@@ -273,8 +273,9 @@ func codexBindingFingerprint(home, configDigest, modelProvider string, launchCon
 	field(spec.Model)
 	field(spec.Effort)
 	field(fmt.Sprint(toolOutputTokenLimit(spec.ContextWindow)))
-	optional(spec.BaseInstructions)
-	optional(codexDeveloperInstructions(spec))
+	baseInstructions, developerInstructions := codexEffectiveInstructions(spec)
+	optional(baseInstructions)
+	optional(developerInstructions)
 	field(spec.Title)
 	reviewHook := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReviewPermissions
 	stopHook := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.StopHook
@@ -290,14 +291,86 @@ func codexBindingFingerprint(home, configDigest, modelProvider string, launchCon
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// codexDeveloperInstructions is the effective developerInstructions value.
-func codexDeveloperInstructions(spec RunSpec) *string {
+// codexStaticPrefixEndMarker must match StaticPrefixEndMarker in
+// apps/computer/local-daemon/internal/linger/context/resolver.go and
+// STATIC_PREFIX_END_MARKER in apps/node-services/src/agent/prompt/prefix-boundary.ts.
+const codexStaticPrefixEndMarker = "<!-- LINGER_STATIC_PREFIX_END -->"
+
+func codexJoinSections(parts ...string) string {
+	nonEmpty := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			nonEmpty = append(nonEmpty, trimmed)
+		}
+	}
+	return strings.Join(nonEmpty, "\n\n")
+}
+
+func codexStripPrefixMarker(text string) string {
+	if !strings.Contains(text, codexStaticPrefixEndMarker) {
+		return text
+	}
+	before, after, _ := strings.Cut(text, codexStaticPrefixEndMarker)
+	after = strings.ReplaceAll(after, codexStaticPrefixEndMarker, "")
+	return codexJoinSections(before, after)
+}
+
+// codexEffectiveInstructions returns the cache-friendly (baseInstructions,
+// developerInstructions) pair sent to Codex thread/start and thread/resume.
+// Whenever shared developer instructions coexist with per-Agent base
+// instructions (with or without StaticPrefixEndMarker), the shared static
+// prefix is placed first in baseInstructions ahead of per-Agent instructions
+// and the dynamic tail so cross-agent Prompt Cache prefixes stay aligned.
+// StaticPrefixEndMarker is always consumed and never emitted to Codex.
+func codexEffectiveInstructions(spec RunSpec) (*string, *string) {
+	base := ""
+	if spec.BaseInstructions != nil {
+		base = strings.TrimSpace(*spec.BaseInstructions)
+	}
+	dev := ""
+	if spec.DeveloperInstructions != nil {
+		dev = strings.TrimSpace(*spec.DeveloperInstructions)
+	}
+	if dev != "" && strings.Contains(dev, codexStaticPrefixEndMarker) {
+		staticPart, dynamicPart, _ := strings.Cut(dev, codexStaticPrefixEndMarker)
+		dynamicPart = strings.ReplaceAll(dynamicPart, codexStaticPrefixEndMarker, "")
+		merged := codexJoinSections(staticPart, codexStripPrefixMarker(base), dynamicPart)
+		if merged == "" {
+			return nil, nil
+		}
+		return &merged, nil
+	}
+	if base != "" && strings.Contains(base, codexStaticPrefixEndMarker) {
+		cleanBase := codexStripPrefixMarker(base)
+		cleanDev := codexStripPrefixMarker(dev)
+		if cleanDev != "" {
+			merged := codexJoinSections(cleanBase, cleanDev)
+			return &merged, nil
+		}
+		if cleanBase == "" {
+			return nil, nil
+		}
+		return &cleanBase, nil
+	}
+	if base != "" && dev != "" {
+		merged := codexJoinSections(dev, base)
+		return &merged, nil
+	}
 	if spec.BaseInstructions != nil || spec.DeveloperInstructions != nil {
-		return spec.DeveloperInstructions
+		var resolvedBase, resolvedDev *string
+		if spec.BaseInstructions != nil {
+			value := codexStripPrefixMarker(*spec.BaseInstructions)
+			resolvedBase = &value
+		}
+		if spec.DeveloperInstructions != nil {
+			value := codexStripPrefixMarker(*spec.DeveloperInstructions)
+			resolvedDev = &value
+		}
+		return resolvedBase, resolvedDev
 	}
 	if spec.SystemPrompt != "" {
-		value := spec.SystemPrompt
-		return &value
+		value := codexStripPrefixMarker(spec.SystemPrompt)
+		return nil, &value
 	}
-	return nil
+	return nil, nil
 }

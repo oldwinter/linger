@@ -29,9 +29,9 @@ func uiExecDescription(targetOS string) string {
 		"First call returns the full OS playbook in ui_guide (ui.help('guide') reloads it; ui.help('computer'), ui.help('browser'), or ui.help() lists schemas). Never replay an unknown write."
 }
 
-// uiExecCompactDescription returns an ultra-lean ui_exec tool description for
-// constrained local model windows (<= 64K), delegating all detailed examples
-// and method signatures to lazy ui.help() calls.
+// uiExecCompactDescription returns the default ultra-lean ui_exec tool
+// description across all context windows, delegating detailed examples and
+// method signatures to the lazy first-call OS-scoped ui_guide and ui.help().
 func uiExecCompactDescription(targetOS string) string {
 	var desktopHint string
 	switch targetOS {

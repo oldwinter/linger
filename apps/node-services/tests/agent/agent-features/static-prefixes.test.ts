@@ -11,6 +11,7 @@ import { createUserMemoryTracker } from "../../../src/agent/agent-features/user-
 import type { AgentLogger } from "../../../src/agent/observability/agent-log.js";
 import {
   COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
+  DEFAULT_CLOUD_INSTRUCTION_TIER,
   MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
   STATIC_PREFIX_END_MARKER,
   type InstructionTier,
@@ -178,6 +179,8 @@ describe("renderStaticPrefixBundle", () => {
     });
     expect(bundle.version).toBe(1);
     expect(bundle.marker).toBe(STATIC_PREFIX_END_MARKER);
+    expect(bundle.default_tier).toBe(DEFAULT_CLOUD_INSTRUCTION_TIER);
+    expect(bundle.default_tier).toBe("compact");
     expect(bundle.compact_max_context_tokens).toBe(
       COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     );
@@ -188,13 +191,28 @@ describe("renderStaticPrefixBundle", () => {
     expect(bundle.minimal_max_context_tokens).toBe(64 * 1024);
   });
 
-  it("maps 16K-64K local windows to minimal while keeping 128K compact and frontier cloud windows full", () => {
+  it("maps <=64K windows to minimal and >64K cloud/unknown windows to compact by default, with explicit full escape hatch", () => {
     expect(instructionTierForContextWindow(16 * 1024)).toBe("minimal");
     expect(instructionTierForContextWindow(32 * 1024)).toBe("minimal");
     expect(instructionTierForContextWindow(64 * 1024)).toBe("minimal");
     expect(instructionTierForContextWindow(128 * 1024)).toBe("compact");
-    expect(instructionTierForContextWindow(200_000)).toBe("full");
-    expect(instructionTierForContextWindow(undefined)).toBe("full");
+    expect(instructionTierForContextWindow(200_000)).toBe("compact");
+    expect(instructionTierForContextWindow(1_000_000)).toBe("compact");
+    expect(instructionTierForContextWindow(undefined)).toBe("compact");
+
+    // Explicit escape hatch restores full tier above 128K when requested.
+    expect(
+      instructionTierForContextWindow(64 * 1024, { defaultCloudTier: "full" }),
+    ).toBe("minimal");
+    expect(
+      instructionTierForContextWindow(128 * 1024, { defaultCloudTier: "full" }),
+    ).toBe("compact");
+    expect(
+      instructionTierForContextWindow(200_000, { defaultCloudTier: "full" }),
+    ).toBe("full");
+    expect(
+      instructionTierForContextWindow(undefined, { defaultCloudTier: "full" }),
+    ).toBe("full");
   });
 
   it("pins the 64K minimal threshold to the Daemon Pi skills threshold", () => {
@@ -226,7 +244,14 @@ describe("renderStaticPrefixBundle", () => {
         4_200,
       );
       expect(bundle.prefixes.meta.minimal.length).toBeLessThan(
-        bundle.prefixes.meta.compact.length * 0.5,
+        bundle.prefixes.meta.compact.length * 0.6,
+      );
+      // Default cloud compact static prefix cuts >60% of the legacy full static prompt.
+      expect(bundle.prefixes.meta.compact.length).toBeLessThan(
+        bundle.prefixes.meta.full.length * 0.4,
+      );
+      expect(bundle.prefixes.alter_ego.compact.length).toBeLessThan(
+        bundle.prefixes.alter_ego.full.length * 0.35,
       );
     },
   );

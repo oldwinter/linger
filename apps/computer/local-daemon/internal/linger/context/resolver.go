@@ -375,7 +375,13 @@ func (r ExecutionResolver) Resolve(ctx context.Context, command protocol.Command
 	if baseHadMarker {
 		spec.BaseInstructions = &resolvedBase
 	}
-	if devHadMarker || (!baseHadMarker && len(daemonStaticGuides) > 0) {
+	if devHadMarker && command.RuntimeType == "codex" {
+		// Place the shared static prefix + Daemon guides ahead of per-Agent
+		// base instructions and the dynamic tail so Codex shares a common
+		// Prompt Cache prefix across Agents and turns, matching Pi/Claude.
+		spec.BaseInstructions = &systemPrompt
+		spec.DeveloperInstructions = nil
+	} else if devHadMarker || (!baseHadMarker && len(daemonStaticGuides) > 0) {
 		spec.DeveloperInstructions = &resolvedDeveloper
 	}
 	if policyMode == permission.PolicyModeReadOnlySweep {

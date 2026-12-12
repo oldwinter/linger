@@ -60,14 +60,12 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 // RAM / SSD KV cache.
 func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...PiOMLXWarmupOptions) error {
 	extraEnv := map[string]string{
-		piOMLXWarmupEnvKey: "1",
-		piStrataPinEnvKey:  "",
+		piOMLXWarmupEnvKey:       "1",
+		piStrataPinEnvKey:        "",
+		piDeferExternalMCPEnvKey: "1",
 	}
 	prompt := "."
 	if len(opts) > 0 {
-		if opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
-			extraEnv[piDeferExternalMCPEnvKey] = "1"
-		}
 		if trimmed := strings.TrimSpace(opts[0].Prompt); trimmed != "" {
 			prompt = trimmed
 		}

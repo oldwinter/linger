@@ -185,7 +185,11 @@ func claudeSettings(contextWindow int) string {
 	// system prompt, so no CLAUDE.md is read. An empty attribution stops
 	// Claude from telling the model to sign commits and PRs as Claude Code,
 	// which is wrong for an Agent and for any non-Claude model.
-	settingsEnv := map[string]string{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+	settingsEnv := map[string]string{
+		"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+		"CLAUDE_CODE_DISABLE_CLAUDE_MDS":       "1",
+		"ENABLE_TOOL_SEARCH":                   "true",
+	}
 	settings := map[string]any{
 		"disableBundledSkills": true, "syncClaudeAiSkills": false, "syncClaudeAiPlugins": false,
 		"disableAgentView": true, "disableRemoteControl": true, "autoMemoryEnabled": false,
@@ -278,12 +282,25 @@ func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string
 // it only inside the prompt this replaces.
 func claudeInitializeFrame(spec RunSpec) []byte {
 	skills := []string{}
-	if spec.ClaudePolicy != nil && !spec.ClaudePolicy.ReadOnlySweep {
-		skills = append(skills, spec.ClaudePolicy.SkillNames...)
-	}
 	systemPrompt := spec.SystemPrompt
 	if spec.Dir != "" {
 		systemPrompt = strings.TrimSpace(systemPrompt + "\n\nCurrent working directory: " + spec.Dir)
+	}
+	if spec.ClaudePolicy != nil && !spec.ClaudePolicy.ReadOnlySweep {
+		if !spec.DisableMicroPrefix && len(spec.ClaudePolicy.SkillNames) > 0 {
+			if index, indexed := compactSkillIndexForAllowed(spec.Dir, spec.ClaudePolicy.SkillNames); index != "" {
+				systemPrompt = strings.TrimSpace(systemPrompt + "\n\n" + index)
+				for _, name := range spec.ClaudePolicy.SkillNames {
+					if !indexed[name] {
+						skills = append(skills, name)
+					}
+				}
+			} else {
+				skills = append(skills, spec.ClaudePolicy.SkillNames...)
+			}
+		} else {
+			skills = append(skills, spec.ClaudePolicy.SkillNames...)
+		}
 	}
 	encoded, _ := json.Marshal(map[string]any{
 		"type":       "control_request",

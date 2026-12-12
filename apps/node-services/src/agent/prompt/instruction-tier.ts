@@ -2,26 +2,48 @@
  * Prompt sizing tier for the Runtime's placed model context window:
  * - "minimal": up to 64K tokens (covers 16K-64K local models on 24 GB Apple Silicon),
  *   preserving identity, delivery, core teamhub signatures, and strict rules
- * - "compact": up to 128K tokens, condensing prose while keeping detail
- * - "full": above 128K tokens or unknown context window (cloud frontier models)
+ * - "compact": default tier above 64K (including 128K/200K/1M cloud models and
+ *   unknown context windows), preserving all core behaviors while using concise
+ *   lazy CLI/policy routing stubs for cache-friendly cold starts
+ * - "full": explicit escape hatch for verbose inline policy manuals
  */
 export type InstructionTier = "full" | "compact" | "minimal";
 
 // Must stay equal to piMinimalSkillsMaxContextWindow in
 // apps/computer/local-daemon/internal/provider/native/pi_skills.go so the 64K
-// minimal prompt tier and minimal Pi skill index switch at the same window.
+// minimal prompt tier and minimal Pi threshold stay aligned across TS and Go.
 export const MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW = 64 * 1024;
 export const COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW = 128 * 1024;
 
+/** Default instruction tier for cloud and large-window (>64K) models. */
+export const DEFAULT_CLOUD_INSTRUCTION_TIER: InstructionTier = "compact";
+
+export interface InstructionTierOptions {
+  /**
+   * Explicit escape hatch for callers or tests that want `"full"` above 128K
+   * (or another tier above 64K). Defaults to `DEFAULT_CLOUD_INSTRUCTION_TIER`.
+   */
+  readonly defaultCloudTier?: InstructionTier;
+}
+
 export function instructionTierForContextWindow(
   contextWindow: number | undefined,
+  options?: InstructionTierOptions,
 ): InstructionTier {
-  if (contextWindow === undefined) return "full";
-  if (contextWindow <= MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW) {
+  const defaultCloudTier =
+    options?.defaultCloudTier ?? DEFAULT_CLOUD_INSTRUCTION_TIER;
+  if (
+    contextWindow !== undefined &&
+    contextWindow <= MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW
+  ) {
     return "minimal";
   }
-  if (contextWindow <= COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW) {
+  if (
+    defaultCloudTier === "full" &&
+    contextWindow !== undefined &&
+    contextWindow <= COMPACT_INSTRUCTIONS_MAX_CONTEXT_WINDOW
+  ) {
     return "compact";
   }
-  return "full";
+  return defaultCloudTier;
 }

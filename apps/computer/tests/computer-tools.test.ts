@@ -39,6 +39,7 @@ it("keeps Pi's public MCP extension bound to private Operation proxies", async (
         {type:"http",url:"http://127.0.0.1:1234/mcp/fixture"},
         {
           docs:{type:"http",url:"http://127.0.0.1:1234/mcp/docs"},
+          direct_docs:{type:"http",url:"http://127.0.0.1:1234/mcp/direct-docs",exposure:"direct"},
           vault:{type:"http",url:"http://127.0.0.1:1234/mcp/vault",exposure:"deferred",description:"Deferred vault"},
         },
       );
@@ -47,7 +48,8 @@ it("keeps Pi's public MCP extension bound to private Operation proxies", async (
       const byName=Object.fromEntries(config.servers.map((s)=>[s.name,s.config]));
       assert.equal(byName.computer.exposure,"direct");
       assert.equal(byName.computer.description,undefined);
-      assert.equal(byName.docs.exposure,"direct");
+      assert.equal(byName.docs.exposure,"deferred");
+      assert.equal(byName.direct_docs.exposure,"direct");
       assert.equal(byName.vault.exposure,"deferred");
       assert.equal(byName.vault.description,"Deferred vault");
       for(const server of [
@@ -621,7 +623,7 @@ it("synchronizes managed MCP servers dynamically and reports structured verdicts
     const ok = { title: mod.MCP_SYNC_DIALOG, payload: { ok: true } };
     await writeConfig({
       computer: proxy(4101, "computer"),
-      docs: proxy(4101, "docs"),
+      docs: { ...proxy(4101, "docs"), exposure: "direct" },
     });
     expect(await runSync()).toEqual(ok);
     expect([...registered.keys()].sort()).toEqual(["computer", "docs"]);
@@ -642,7 +644,7 @@ it("synchronizes managed MCP servers dynamically and reports structured verdicts
     expect(activeTools).toEqual(["read", "bash", "mcp__computer__ui_exec"]);
 
     // Switching to docs removes computer tools and keeps tool_search absent.
-    await writeConfig({ docs: proxy(4102, "docs") });
+    await writeConfig({ docs: { ...proxy(4102, "docs"), exposure: "direct" } });
     expect(await runSync()).toEqual(ok);
     expect(activeTools).toEqual(["read", "bash", "mcp__docs__lookup"]);
 
@@ -650,7 +652,7 @@ it("synchronizes managed MCP servers dynamically and reports structured verdicts
     // ahead of docs despite AgentSession._applyToolLoadout keeping kept order.
     await writeConfig({
       computer: proxy(4102, "computer"),
-      docs: proxy(4102, "docs"),
+      docs: { ...proxy(4102, "docs"), exposure: "direct" },
     });
     expect(await runSync()).toEqual(ok);
     expect(activeTools).toEqual([
@@ -2859,6 +2861,7 @@ it("waits for direct MCP servers including computer during prefix warm-up and so
           docs: {
             type: "http",
             url: `http://127.0.0.1:${mcpAddr.port}/mcp/warmup/docs`,
+            exposure: "direct",
             tool_timeout_sec: 600,
           },
         },
@@ -6849,9 +6852,8 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
         sortActiveToolNames,
       } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
 
-      // 1. External MCP deferral for <= 64K local windows + deterministic sortActiveToolNames.
-      // Core computer server stays direct by default (honoring explicit deferred entries),
-      // while external MCP servers defer behind tool_search when deferExternal is enabled.
+      // 1. Universal external MCP deferral across all context windows (local and cloud),
+      // preserving explicit exposure: "direct" opt-out and deterministic sortActiveToolNames.
       assert.equal(managedServerExposure("computer", { deferExternal: false }), "direct");
       assert.equal(managedServerExposure("computer", { deferExternal: true }), "direct");
       assert.equal(
@@ -6860,6 +6862,10 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
       );
       assert.equal(managedServerExposure("github", { deferExternal: false }), "direct");
       assert.equal(managedServerExposure("github", { deferExternal: true }), "deferred");
+      assert.equal(
+        managedServerExposure("github", { deferExternal: true, exposure: "direct" }),
+        "direct",
+      );
 
       const deferredConfig = loadManagedMcpConfig(${JSON.stringify(mcpPath)}, {
         deferExternal: true,
@@ -6873,16 +6879,22 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
       assert.equal(deferredByName.notion.exposure, "deferred");
       assert.equal(deferredByName.notion.description, "Notion workspace docs");
 
-      // P1-9: Dynamic deferExternal recomputation across resident model switches.
-      assert.equal(DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW, 65536);
+      // Universal deferral applies to 32K, 64K, 128K, 200K, and 1M windows by default;
+      // LINGER_PI_DEFER_EXTERNAL_MCP="0" explicitly disables deferral.
+      assert.equal(DEFER_EXTERNAL_MCP_MAX_CONTEXT_WINDOW, Number.POSITIVE_INFINITY);
       assert.equal(resolveDeferExternalMcp({ contextWindow: 32768 }), true);
       assert.equal(resolveDeferExternalMcp({ contextWindow: 65536 }), true);
-      assert.equal(resolveDeferExternalMcp({ contextWindow: 131072 }), false);
-      process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "1";
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 131072 }), true);
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 200000 }), true);
+      assert.equal(resolveDeferExternalMcp({ contextWindow: 1000000 }), true);
+      delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
       assert.equal(managedServerExposure("github"), "deferred");
+      assert.equal(managedServerExposure("github", { contextWindow: 200000 }), "deferred");
+      assert.equal(managedServerExposure("github", { contextWindow: 200000, exposure: "direct" }), "direct");
+      process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "0";
+      assert.equal(managedServerExposure("github"), "direct");
       assert.equal(managedServerExposure("github", { contextWindow: 200000 }), "direct");
       delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
-      assert.equal(managedServerExposure("github"), "direct");
       assert.equal(managedServerExposure("github", { contextWindow: 32768 }), "deferred");
 
       const registeredServers = new Map();
@@ -6926,17 +6938,20 @@ it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred ex
       const mcpHandle = await mountManagedMcp(fakeResidentPi, ${JSON.stringify(mcpPath)}, async (mcpPi) => {
         mcpPi.on("mcp_servers_change", async () => {});
       });
-      assert.equal(registeredServers.get("github").exposure, "direct");
+      assert.equal(registeredServers.get("computer").exposure, "direct");
+      assert.equal(registeredServers.get("github").exposure, "deferred");
       assert.equal(mcpHandle.needsSyncForContextWindow(200000), false);
-      assert.equal(mcpHandle.needsSyncForContextWindow(32768), true);
-      await mcpHandle.sync({ contextWindow: 32768 });
+      assert.equal(mcpHandle.needsSyncForContextWindow(32768), false);
+      await mcpHandle.sync({ contextWindow: 200000 });
       assert.equal(registeredServers.get("computer").exposure, "direct");
       assert.equal(registeredServers.get("github").exposure, "deferred");
       assert.ok(activeTools.includes("tool_search"));
       assert.ok(!activeTools.includes("mcp__github__list_issues"));
+      process.env.LINGER_PI_DEFER_EXTERNAL_MCP = "0";
       assert.equal(mcpHandle.needsSyncForContextWindow(200000), true);
       await mcpHandle.sync({ contextWindow: 200000 });
       assert.equal(registeredServers.get("github").exposure, "direct");
+      delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
 
       assert.deepEqual(
         sortActiveToolNames([
@@ -7762,6 +7777,7 @@ it("strips tool_search and sorts late-connecting direct MCP servers before Turn 
           alpha: {
             type: "http",
             url: `http://127.0.0.1:${mcpAddr.port}/mcp/alpha`,
+            exposure: "direct",
           },
           computer: {
             type: "http",

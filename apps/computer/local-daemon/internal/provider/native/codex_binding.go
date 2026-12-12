@@ -278,10 +278,11 @@ func (op *codexOperation) openThread(ctx context.Context, expectedProvider strin
 	if spec.ResumeID != "" {
 		method = "thread/resume"
 	}
+	baseInstructions, developerInstructions := codexEffectiveInstructions(spec)
 	params := map[string]any{
 		"cwd":                   spec.Dir,
-		"baseInstructions":      codexOptional(spec.BaseInstructions),
-		"developerInstructions": codexOptional(codexDeveloperInstructions(spec)),
+		"baseInstructions":      codexOptional(baseInstructions),
+		"developerInstructions": codexOptional(developerInstructions),
 	}
 	if spec.Model != "" {
 		params["model"] = spec.Model
