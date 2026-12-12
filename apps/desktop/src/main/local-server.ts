@@ -874,7 +874,7 @@ export class LocalServerModule implements Module {
   #offRetry: (() => void) | undefined;
   #offUnreachable: (() => void) | undefined;
   #watch: ReturnType<typeof setInterval> | undefined;
-  #recovering = false;
+  #recovering: { retry: boolean } | undefined;
   #recoveredAt: number | undefined;
   #recoverySuspendCount = 0;
   #beforeResumeBlocked = false;
@@ -6551,13 +6551,16 @@ export class LocalServerModule implements Module {
     graceMs: number,
     throttled: boolean,
   ): Promise<void> {
+    if (this.#recovering) {
+      if (trigger === "retry") this.#recovering.retry = true;
+      return;
+    }
     // A V2 release transition or background reconcile owns service lifecycle;
     // resuming now would race pre-backup stop, write-fence, health probe, or
     // rollback and could revive the previous release mid-switch.
     if (
       this.#beforeResumeBlocked ||
       this.#recoverySuspendCount > 0 ||
-      this.#recovering ||
       this.#resuming ||
       this.#reconcileAbort ||
       this.#phase !== "ready"
@@ -6569,7 +6572,8 @@ export class LocalServerModule implements Module {
       Date.now() - this.#recoveredAt < RECOVERY_INTERVAL_MS
     )
       return;
-    this.#recovering = true;
+    const recovery = { retry: trigger === "retry" };
+    this.#recovering = recovery;
     const graceAbort = new AbortController();
     this.#recoveryGraceAbort = graceAbort;
     const graceSignal = AbortSignal.any([
@@ -6578,53 +6582,46 @@ export class LocalServerModule implements Module {
     ]);
     const run = (async () => {
       try {
-        let record = await this.#windowRecord();
-        if (
-          this.#recoverySuspendCount > 0 ||
-          graceSignal.aborted ||
-          !record ||
-          (await this.#stillAnswers(record.origin, graceSignal))
-        )
-          return;
         const checks = graceMs > 0 ? UNREACHABLE_PROBES - 1 : 0;
-        for (let check = 0; check < checks; check++) {
-          await delay(graceMs / checks, undefined, {
-            signal: graceSignal,
-          });
+        for (let check = 0; ; check++) {
+          if (check > 0)
+            await delay(graceMs / checks, undefined, { signal: graceSignal });
+          const record = await this.#windowRecord();
+          if (!record || graceSignal.aborted) return;
+          const ready = await this.#stillAnswers(record.origin, graceSignal);
+          const config = this.#ctx?.config.get();
           if (
+            graceSignal.aborted ||
             this.#recoverySuspendCount > 0 ||
             this.#resuming ||
             this.#reconcileAbort ||
-            this.#phase !== "ready"
+            this.#phase !== "ready" ||
+            !config?.serverUrl ||
+            !sameOrigin(record.origin, config.serverUrl)
           )
             return;
-          record = await this.#windowRecord();
-          if (
-            this.#recoverySuspendCount > 0 ||
-            graceSignal.aborted ||
-            !record ||
-            (await this.#stillAnswers(record.origin, graceSignal))
-          )
+          if (ready) {
+            // A supervisor may have revived the server while the offline
+            // page stayed open. A healthy watch alone needs no navigation.
+            if (recovery.retry || (trigger === "load_failed" && check > 0))
+              this.#ctx
+                ?.get<WindowManagerModule>("WindowManager")
+                ?.loadServer("resume_ready");
             return;
-        }
-        if (
-          this.#recoverySuspendCount > 0 ||
-          graceSignal.aborted ||
-          this.#resuming ||
-          this.#reconcileAbort ||
-          this.#phase !== "ready"
-        )
+          }
+          if (check < checks) continue;
+          this.#recoveredAt = Date.now();
+          this.#ctx?.log.warn("local_server.unreachable_resume", { trigger });
+          await this.#resume(record, this.#abort.signal);
           return;
-        this.#recoveredAt = Date.now();
-        this.#ctx?.log.warn("local_server.unreachable_resume", { trigger });
-        await this.#resume(record, this.#abort.signal);
+        }
       } catch {
         // Aborted by stop or recovery suspension.
       } finally {
         if (this.#recoveryGraceAbort === graceAbort) {
           this.#recoveryGraceAbort = undefined;
         }
-        this.#recovering = false;
+        this.#recovering = undefined;
       }
     })();
     this.#recoveryPromise = run;

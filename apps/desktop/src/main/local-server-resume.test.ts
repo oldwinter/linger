@@ -900,13 +900,17 @@ describe("LocalServerModule resume coordination", () => {
         .filter((entry) => entry.event === "local_server.unreachable_resume")
         .map((entry) => entry.fields);
 
-    it("Retry resumes it again although the last resume succeeded", async () => {
-      const server = answering();
-      const f = setupResumeFixture(counting, { fetch: server.fetch });
+    const startReady = async (f: ReturnType<typeof setupResumeFixture>) => {
       await f.host.start();
       await waitForInstaller(() =>
         expect(f.module.status().phase).toBe("ready"),
       );
+    };
+
+    it("Retry resumes it again although the last resume succeeded", async () => {
+      const server = answering();
+      const f = setupResumeFixture(counting, { fetch: server.fetch });
+      await startReady(f);
       expect(runs(f)).toBe(1);
       server.state.up = false;
       f.bus.emit("local-server.retry");
@@ -919,19 +923,21 @@ describe("LocalServerModule resume coordination", () => {
       await f.host.stop("quit");
     });
 
-    it("Retry leaves a ready server that answers alone", async () => {
-      const server = answering();
-      const f = setupResumeFixture(counting, { fetch: server.fetch });
-      await f.host.start();
-      await waitForInstaller(() =>
-        expect(f.module.status().phase).toBe("ready"),
-      );
-      f.bus.emit("local-server.retry");
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(runs(f)).toBe(1);
-      expect(recoveries(f)).toEqual([]);
-      await f.host.stop("quit");
-    });
+    it.each([false, true])(
+      "Retry reloads a ready server without restarting it (probe in progress=%s)",
+      async (overlap) => {
+        const server = answering();
+        const f = setupResumeFixture(counting, { fetch: server.fetch });
+        await startReady(f);
+        if (overlap) f.bus.emit("local-server.unreachable");
+        f.bus.emit("local-server.retry");
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(f.loadServer).toHaveBeenCalledExactlyOnceWith("resume_ready");
+        expect(runs(f)).toBe(1);
+        expect(recoveries(f)).toEqual([]);
+        await f.host.stop("quit");
+      },
+    );
 
     it("a failed load resumes it once its supervisor had time to restart it", async () => {
       const server = answering();
@@ -939,10 +945,7 @@ describe("LocalServerModule resume coordination", () => {
         fetch: server.fetch,
         unreachableGraceMs: 100,
       });
-      await f.host.start();
-      await waitForInstaller(() =>
-        expect(f.module.status().phase).toBe("ready"),
-      );
+      await startReady(f);
       server.state.up = false;
       f.bus.emit("local-server.unreachable");
       // Further failed loads while it waits change nothing.
@@ -965,16 +968,14 @@ describe("LocalServerModule resume coordination", () => {
         fetch: server.fetch,
         unreachableGraceMs: 150,
       });
-      await f.host.start();
-      await waitForInstaller(() =>
-        expect(f.module.status().phase).toBe("ready"),
-      );
+      await startReady(f);
       server.state.up = false;
       f.bus.emit("local-server.unreachable");
       setTimeout(() => {
         server.state.up = true;
       }, 50);
       await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(f.loadServer).toHaveBeenCalledExactlyOnceWith("resume_ready");
       expect(runs(f)).toBe(1);
       expect(recoveries(f)).toEqual([]);
       await f.host.stop("quit");
@@ -987,10 +988,7 @@ describe("LocalServerModule resume coordination", () => {
         watchMs: 30,
         unreachableGraceMs: 30,
       });
-      await f.host.start();
-      await waitForInstaller(() =>
-        expect(f.module.status().phase).toBe("ready"),
-      );
+      await startReady(f);
       await new Promise((resolve) => setTimeout(resolve, 150));
       expect(runs(f)).toBe(1);
       server.state.up = false;
