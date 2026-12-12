@@ -50,6 +50,7 @@ import {
   logoutDedicatedSession,
 } from "./companion/standalone.js";
 import { ensureTlsMaterial, type TlsMaterial } from "./companion/tls.js";
+import { probeTailscaleStatus } from "./mesh/tailscale-status.js";
 import type { MobileCompanionConfig } from "./config.js";
 import type { HerdrCoreBridgeModule } from "./herdr-core/module.js";
 import {
@@ -159,6 +160,7 @@ export class MobileCompanionModule implements Module {
   #gateway: CompanionGateway | undefined;
   #pendingGateway: CompanionGateway | undefined;
   #mdns: MdnsResponder | undefined;
+  #tailscaleDnsNames: string[] = [];
   #localEndpoints: ResolvedLocalEndpoints | undefined;
   #lastError: string | undefined;
   #lastErrorCode: "EADDRINUSE" | undefined;
@@ -658,11 +660,28 @@ export class MobileCompanionModule implements Module {
     this.#lastError = undefined;
     this.#lastErrorCode = undefined;
     this.#lastErrorPort = undefined;
+    if (this.#discoverAddresses().tailscale.length > 0) {
+      void probeTailscaleStatus({
+        discover: () => this.#discoverAddresses(),
+      })
+        .then((status) => {
+          if (this.#stopping) return;
+          const dns = status.dnsName?.trim().toLowerCase().replace(/\.$/u, "");
+          if (dns && !this.#tailscaleDnsNames.includes(dns)) {
+            this.#tailscaleDnsNames = [dns];
+          }
+        })
+        .catch(() => undefined);
+    }
+
     if (cfg.tls) {
       try {
         this.#tlsMaterial = ensureTlsMaterial(this.#companionDir, {
           hostname: os.hostname(),
           ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+          ...(this.#tailscaleDnsNames.length > 0
+            ? { extraDnsNames: this.#tailscaleDnsNames }
+            : {}),
         });
       } catch (error) {
         this.#lastError =
@@ -686,6 +705,7 @@ export class MobileCompanionModule implements Module {
       getHostName: () => this.#hostName(),
       desktopVersion: this.#options.version,
       ...(cfg.customHost ? { customHost: cfg.customHost } : {}),
+      getTailscaleDnsNames: () => this.#tailscaleDnsNames,
       getTeamHubBaseUrl: () => this.#teamHubBaseUrl(),
       getDocumentRuntimeUrl: () => this.#documentRuntimeUrl(),
       getStatusSnapshot: () => this.#runtimeStatusSnapshot(),

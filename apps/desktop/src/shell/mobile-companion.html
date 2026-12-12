@@ -2091,7 +2091,7 @@
         if (copyTlsInFlight || !currentState || !currentState.config.tls)
           return;
         const pinValue =
-          currentState.shortFingerprint || currentState.tlsFingerprint;
+          currentState.tlsFingerprint || currentState.shortFingerprint;
         if (!pinValue) return;
         localError = null;
         showBanner();

@@ -31,6 +31,8 @@ const SAMPLE: MdnsAnnouncement = {
 class FakeUdpSocket extends EventEmitter {
   readonly sent: { payload: Buffer; port: number; address: string }[] = [];
   readonly memberships: string[] = [];
+  readonly membershipInterfaces: (string | undefined)[] = [];
+  readonly multicastInterfaces: string[] = [];
   bindShouldFail = false;
   closed = false;
 
@@ -42,8 +44,13 @@ class FakeUdpSocket extends EventEmitter {
     queueMicrotask(() => cb?.());
   }
 
-  addMembership(addr: string): void {
+  addMembership(addr: string, iface?: string): void {
     this.memberships.push(addr);
+    this.membershipInterfaces.push(iface);
+  }
+
+  setMulticastInterface(iface: string): void {
+    this.multicastInterfaces.push(iface);
   }
 
   setMulticastTTL(): void {}
@@ -217,5 +224,26 @@ describe("mDNS packet codec and responder", () => {
     expect(await starting).toBe(false);
     expect(responder.active()).toBe(false);
     expect(delayedSocket.closed).toBe(true);
+  });
+
+  it("pins outbound multicast interface to the primary LAN IPv4 on start and refresh", async () => {
+    const fakeSocket = new FakeUdpSocket();
+    const responder = new MdnsResponder({
+      log: silentLog,
+      socketFactory: () => fakeSocket as unknown as Socket,
+    });
+
+    await responder.start(SAMPLE);
+    expect(fakeSocket.multicastInterfaces).toEqual(["192.168.1.50"]);
+    expect(fakeSocket.memberships[0]).toBe(MDNS_ADDRESS);
+    expect(fakeSocket.membershipInterfaces[0]).toBe("192.168.1.50");
+
+    responder.update({ ...SAMPLE, addresses: ["192.168.1.99"] });
+    expect(fakeSocket.multicastInterfaces).toEqual([
+      "192.168.1.50",
+      "192.168.1.99",
+    ]);
+
+    await responder.stop();
   });
 });

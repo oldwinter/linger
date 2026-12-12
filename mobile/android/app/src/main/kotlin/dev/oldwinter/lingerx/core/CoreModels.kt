@@ -13,6 +13,7 @@ import kotlinx.serialization.json.contentOrNull
  */
 val CoreBridgeJson: Json = Json {
     ignoreUnknownKeys = true
+    encodeDefaults = true
     explicitNulls = false
     coerceInputValues = true
     isLenient = false
@@ -65,6 +66,7 @@ data class StartConfigDto(
     @SerialName("app_version") val appVersion: String = "",
     @SerialName("version_code") val versionCode: Long = 0L,
     val platform: String = "android",
+    @SerialName("device_name") val deviceName: String = "",
     val locale: String = "",
     @SerialName("is_dark") val isDark: Boolean = false,
     @SerialName("auto_connect") val autoConnect: Boolean = true,
@@ -218,6 +220,7 @@ data class CoreScopeDto(
     @SerialName("active_route_tier") val activeRouteTier: String? = null,
     @SerialName("active_endpoint") val activeEndpoint: String? = null,
     @SerialName("relay_encrypted") val relayEncrypted: Boolean = false,
+    @SerialName("relay_pending_code") val relayPendingCode: String = "",
     @SerialName("tenant_id") val tenantId: String? = null,
     val identity: CurrentIdentityDto? = null,
     @SerialName("needs_you_available") val needsYouAvailable: Boolean = false,
@@ -729,3 +732,143 @@ data class QrDecodeResultDto(
     @SerialName("host_name") val hostName: String? = null,
     val error: String? = null,
 )
+
+private val API_ERROR_PREFIX_RE = Regex("""^(?:api\s+\d{3}\s+[A-Z0-9_]+:\s*|api\s+\d{3}:\s*|corebridge:\s*|state:\s*|discovery:\s*)""", RegexOption.IGNORE_CASE)
+private val DETAILS_INTERNAL_PREFIX_RE = Regex("""\bDetails:\s*(?:discovery|api|state|corebridge):\s*""", RegexOption.IGNORE_CASE)
+private val MD_LINK_RE = Regex("""\[([^\]]+)]\([^)]*\)""")
+private val MD_HEADING_RE = Regex("""(?m)^\s{0,3}#{1,6}\s+""")
+private val MD_BLOCKQUOTE_RE = Regex("""(?m)^\s*>\s?""")
+private val MD_FENCE_RE = Regex("""```[a-zA-Z0-9_-]*""")
+private val MD_INLINE_MARKERS_RE = Regex("""(\*\*|__|~~|`)""")
+private val MULTI_SPACE_RE = Regex("""\s+""")
+
+/**
+ * Strips raw Go transport/API error prefixes (such as `api 401 INVALID_CODE:`,
+ * `api 403 FORBIDDEN_PATH:`, `Details: discovery:`) into clean user-facing copy.
+ */
+fun sanitizeCoreErrorMessage(raw: String?): String? {
+    var text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return null
+    text = DETAILS_INTERNAL_PREFIX_RE.replace(text, "")
+    // Unwrap nested internal prefixes at most 3 times.
+    repeat(3) {
+        val stripped = API_ERROR_PREFIX_RE.replaceFirst(text, "").trim()
+        if (stripped == text) return@repeat
+        text = stripped
+    }
+    return text.ifEmpty { null }
+}
+
+/**
+ * Preserves an active UI action error banner across background `snapshot.changed`
+ * events whose `core.transient_error` did not actually change.
+ */
+fun resolveBannerErrorOnCoreSnapshot(
+    previousBannerError: String?,
+    previousCoreError: String?,
+    incomingCoreError: String?,
+): String? = if (incomingCoreError != previousCoreError) {
+    incomingCoreError
+} else {
+    previousBannerError
+}
+
+/**
+ * Auto-normalizes bare `host:port` / `hostname` input on the PIN pairing sheet to
+ * `https://<host>` while keeping explicit `http://` or `https://` schemes untouched.
+ */
+fun normalizePinHostUrl(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val lower = trimmed.lowercase(java.util.Locale.ROOT)
+    if (lower.startsWith("https://") || lower.startsWith("http://")) {
+        return trimmed.trimEnd('/')
+    }
+    return "https://${trimmed.trimEnd('/')}"
+}
+
+/**
+ * Formats a 6-digit Noise_XK Relay confirmation code for high-legibility visual comparison
+ * (e.g. `"886200"` -> `"886 200"`).
+ */
+fun formatRelayConfirmationCode(raw: String): String {
+    val digits = raw.filter { it.isDigit() }
+    return if (digits.length == 6) {
+        "${digits.substring(0, 3)} ${digits.substring(3, 6)}"
+    } else {
+        raw.trim()
+    }
+}
+
+/**
+ * Strips common Markdown markers from room list message previews so chat rows
+ * render clean single-line text instead of raw `##`, `**`, or backticks.
+ */
+fun stripMarkdownPreview(raw: String): String {
+    var out = raw
+    out = MD_FENCE_RE.replace(out, " ")
+    out = MD_LINK_RE.replace(out, "$1")
+    out = MD_HEADING_RE.replace(out, "")
+    out = MD_BLOCKQUOTE_RE.replace(out, "")
+    out = MD_INLINE_MARKERS_RE.replace(out, "")
+    out = MULTI_SPACE_RE.replace(out, " ").trim()
+    return out
+}
+
+private val KNOWN_CONNECTOR_LABELS: Map<String, String> = mapOf(
+    "google_calendar" to "Google Calendar",
+    "google_drive" to "Google Drive",
+    "google_mail" to "Gmail",
+    "gmail" to "Gmail",
+    "github" to "GitHub",
+    "gitlab" to "GitLab",
+    "linear" to "Linear",
+    "notion" to "Notion",
+    "slack" to "Slack",
+    "feishu" to "Feishu",
+    "lark" to "Lark",
+    "outlook" to "Outlook",
+    "jira" to "Jira",
+    "confluence" to "Confluence",
+    "discord" to "Discord",
+    "telegram" to "Telegram",
+)
+
+/**
+ * Humanizes connector/provider slugs (e.g. `google_calendar` -> `Google Calendar`).
+ */
+fun formatConnectorDisplayName(slug: String): String {
+    val trimmed = slug.trim()
+    if (trimmed.isEmpty()) return ""
+    val key = trimmed.lowercase(java.util.Locale.ROOT)
+    KNOWN_CONNECTOR_LABELS[key]?.let { return it }
+    if (!trimmed.contains('_') && !trimmed.contains('-')) return trimmed
+    return trimmed
+        .split('_', '-')
+        .filter { it.isNotBlank() }
+        .joinToString(" ") { part ->
+            part.replaceFirstChar { ch ->
+                if (ch.isLowerCase()) ch.titlecase(java.util.Locale.ROOT) else ch.toString()
+            }
+        }
+}
+
+/**
+ * Builds a clean human-readable Android device name from Build.MANUFACTURER and Build.MODEL
+ * (never emitting `"localhost"`).
+ */
+fun formatAndroidDeviceName(manufacturer: String?, model: String?): String {
+    val cleanMfg = manufacturer?.trim().orEmpty()
+        .takeUnless { it.equals("unknown", ignoreCase = true) || it.equals("localhost", ignoreCase = true) }
+        .orEmpty()
+    val cleanModel = model?.trim().orEmpty()
+        .takeUnless { it.equals("unknown", ignoreCase = true) || it.equals("localhost", ignoreCase = true) }
+        .orEmpty()
+    val combined = when {
+        cleanModel.isEmpty() -> cleanMfg
+        cleanMfg.isEmpty() -> cleanModel
+        cleanModel.startsWith(cleanMfg, ignoreCase = true) -> cleanModel
+        else -> "$cleanMfg $cleanModel"
+    }
+    return combined.replace(MULTI_SPACE_RE, " ").trim().take(64)
+}

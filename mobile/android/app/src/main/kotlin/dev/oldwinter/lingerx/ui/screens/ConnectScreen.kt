@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -98,7 +99,9 @@ import dev.oldwinter.lingerx.core.PairProbeDto
 import dev.oldwinter.lingerx.core.QrDecodeResultDto
 import dev.oldwinter.lingerx.core.QrFrameSampler
 import dev.oldwinter.lingerx.core.QrScanCooldown
+import dev.oldwinter.lingerx.core.formatRelayConfirmationCode
 import dev.oldwinter.lingerx.core.isRelayPairing
+import dev.oldwinter.lingerx.core.normalizePinHostUrl
 import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
 import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -147,10 +150,15 @@ fun ConnectScreen(
     isDark: Boolean,
     busy: Boolean,
     errorMessage: String?,
+    relayPendingCode: String = "",
+    canNavigateBack: Boolean = false,
     pinProbe: PairProbeDto? = null,
     pinProbeBusy: Boolean = false,
     cameraPermissionGranted: Boolean = false,
     isActiveDestination: Boolean = true,
+    onNavigateBack: () -> Unit = {},
+    onClearError: () -> Unit = {},
+    onCancelRelayPairing: () -> Unit = {},
     onPairHost: (DiscoveredHostDto) -> Unit,
     onPairWithPin: (baseUrl: String, pin: String, confirmedFp: String, allowPlainHttp: Boolean) -> Unit,
     onProbePin: (baseUrl: String, allowPlainHttp: Boolean) -> Unit = { _, _ -> },
@@ -180,6 +188,35 @@ fun ConnectScreen(
         if (scanNotice != QrScanNotice.NONE) {
             delay(2_400L)
             scanNotice = QrScanNotice.NONE
+        }
+    }
+
+    LaunchedEffect(relayPendingCode) {
+        if (relayPendingCode.isNotBlank()) {
+            activeSheet = ConnectSheetMode.NONE
+        }
+    }
+
+    // Hold a reference-counted Wi-Fi multicast lock while ConnectScreen is active
+    // so Android devices receive LAN mDNS _linger._tcp broadcasts (#AUDIT-07).
+    DisposableEffect(context, isActiveDestination) {
+        val lock = if (isActiveDestination) {
+            runCatching {
+                val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                wifi?.createMulticastLock("lingerx_mdns_connect")?.apply {
+                    setReferenceCounted(true)
+                    acquire()
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        onDispose {
+            runCatching {
+                if (lock != null && lock.isHeld) {
+                    lock.release()
+                }
+            }
         }
     }
 
@@ -261,34 +298,48 @@ fun ConnectScreen(
                     .fillMaxSize()
                     .statusBarsPadding(),
             ) {
-                // Top overlay chrome: brand pill + flash & paste-link utility buttons
+                // Top overlay chrome: optional back + brand pill + flash & paste-link utility buttons
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
+                        .padding(start = if (canNavigateBack) 8.dp else 16.dp, end = 12.dp, top = 6.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(colors.viewfinderInk.copy(alpha = 0.11f))
-                            .padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Image(
-                            painter = painterResource(R.drawable.linger_brand_mark),
-                            contentDescription = stringResource(R.string.app_name),
+                        if (canNavigateBack) {
+                            ViewfinderCircleButton(
+                                iconRes = R.drawable.ic_town_back,
+                                contentDescription = stringResource(R.string.common_back),
+                                active = false,
+                                enabled = !busy,
+                                onClick = onNavigateBack,
+                            )
+                        }
+                        Row(
                             modifier = Modifier
-                                .size(24.dp)
-                                .clip(RoundedCornerShape(7.dp)),
-                        )
-                        Text(
-                            text = stringResource(R.string.app_name),
-                            style = TownTheme.typography.button,
-                            color = colors.viewfinderInk,
-                        )
+                                .clip(CircleShape)
+                                .background(colors.viewfinderInk.copy(alpha = 0.11f))
+                                .padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.linger_brand_mark),
+                                contentDescription = stringResource(R.string.app_name),
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(7.dp)),
+                            )
+                            Text(
+                                text = stringResource(R.string.app_name),
+                                style = TownTheme.typography.button,
+                                color = colors.viewfinderInk,
+                            )
+                        }
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -303,7 +354,10 @@ fun ConnectScreen(
                             iconRes = R.drawable.ic_town_link,
                             contentDescription = stringResource(R.string.connect_paste_link),
                             active = false,
-                            onClick = { activeSheet = ConnectSheetMode.MANUAL_URL },
+                            onClick = {
+                                onClearError()
+                                activeSheet = ConnectSheetMode.MANUAL_URL
+                            },
                         )
                     }
                 }
@@ -442,6 +496,15 @@ fun ConnectScreen(
 
                     Spacer(Modifier.height(8.dp))
 
+                    // Prominent Noise_XK 6-digit Relay confirmation card when awaiting computer approval.
+                    if (relayPendingCode.isNotBlank()) {
+                        RelayPendingVerificationCard(
+                            code = relayPendingCode,
+                            onCancel = onCancelRelayPairing,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+
                     // Every mDNS-discovered desktop; tapping one prefills and probes PIN pairing.
                     if (discovered.isNotEmpty()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -458,6 +521,7 @@ fun ConnectScreen(
                                         ) {
                                             onPairHost(found)
                                         } else {
+                                            onClearError()
                                             autoProbePin = true
                                             activeSheet = ConnectSheetMode.PIN
                                         }
@@ -465,7 +529,7 @@ fun ConnectScreen(
                                 )
                             }
                         }
-                    } else {
+                    } else if (relayPendingCode.isBlank()) {
                         Text(
                             text = stringResource(R.string.connect_title),
                             style = TownTheme.typography.meta,
@@ -474,7 +538,7 @@ fun ConnectScreen(
                         )
                     }
 
-                    if (!errorMessage.isNullOrBlank()) {
+                    if (!errorMessage.isNullOrBlank() && activeSheet == ConnectSheetMode.NONE) {
                         Spacer(Modifier.height(8.dp))
                         TownNoticeBanner(
                             message = errorMessage,
@@ -490,6 +554,7 @@ fun ConnectScreen(
                         label = stringResource(R.string.connect_pair_code),
                         trailingHint = "PIN",
                         onClick = {
+                            onClearError()
                             selectedPinHost = primaryHost
                             autoProbePin = false
                             activeSheet = ConnectSheetMode.PIN
@@ -500,14 +565,20 @@ fun ConnectScreen(
                         iconRes = R.drawable.ic_town_globe,
                         label = stringResource(R.string.connect_manual_url),
                         trailingHint = "ts.net",
-                        onClick = { activeSheet = ConnectSheetMode.MANUAL_URL },
+                        onClick = {
+                            onClearError()
+                            activeSheet = ConnectSheetMode.MANUAL_URL
+                        },
                     )
                     TownHairline(startInset = 44.dp)
                     ConnectActionRow(
                         iconRes = R.drawable.ic_town_shield,
                         label = stringResource(R.string.connect_direct_login),
                         trailingHint = null,
-                        onClick = { activeSheet = ConnectSheetMode.DIRECT_LOGIN },
+                        onClick = {
+                            onClearError()
+                            activeSheet = ConnectSheetMode.DIRECT_LOGIN
+                        },
                     )
                     TownHairline(startInset = 44.dp)
                     ConnectActionRow(
@@ -1345,17 +1416,24 @@ private fun PinPairSheet(
     var pin by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(false) }
     var probedUrl by remember { mutableStateOf<String?>(null) }
+    val normalizedUrl = normalizePinHostUrl(url)
     // Fingerprint verification is a trust-on-first-use step: only the probe for
     // the address currently in the field may be confirmed (#620 item 3).
-    val verified = probe?.takeIf { probedUrl != null && probedUrl == url.trim() }
-    val isPlainHttp = url.trim().lowercase().startsWith("http://")
+    val verified = probe?.takeIf { probedUrl != null && probedUrl == normalizedUrl }
+    val isPlainHttp = normalizedUrl.lowercase().startsWith("http://")
     val needsProbe = !isPlainHttp && verified == null
+    val pairingWindowClosed = verified != null && !verified.pairingOpen
     val plainHttpAllowed = !isPlainHttp || allowHttp
-    val canSubmit = url.isNotBlank() && pin.length == 6 && !busy && !needsProbe && plainHttpAllowed
+    val canSubmit = normalizedUrl.isNotBlank() &&
+        pin.length == 6 &&
+        !busy &&
+        !needsProbe &&
+        !pairingWindowClosed &&
+        plainHttpAllowed
 
     // A discovered desktop already supplied the address, so verify it right away.
     LaunchedEffect(Unit) {
-        val target = url.trim()
+        val target = normalizePinHostUrl(url)
         if (autoProbe && target.isNotEmpty() && !target.lowercase().startsWith("http://")) {
             probedUrl = target
             onProbe(target, false)
@@ -1397,8 +1475,12 @@ private fun PinPairSheet(
                 enabled = !busy && !probeBusy && url.isNotBlank(),
                 leadingIconRes = R.drawable.ic_town_shield,
                 onClick = {
-                    probedUrl = url.trim()
-                    onProbe(url.trim(), allowHttp)
+                    val target = normalizePinHostUrl(url)
+                    if (target.isNotBlank()) {
+                        url = target
+                        probedUrl = target
+                        onProbe(target, allowHttp)
+                    }
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1428,6 +1510,12 @@ private fun PinPairSheet(
                         color = colors.inkMuted,
                     )
                 }
+                if (pairingWindowClosed) {
+                    TownNoticeBanner(
+                        message = stringResource(R.string.connect_pin_window_closed),
+                        isError = true,
+                    )
+                }
             } else if (!isPlainHttp) {
                 Text(
                     text = stringResource(R.string.connect_pin_verify_required),
@@ -1448,7 +1536,7 @@ private fun PinPairSheet(
                 ),
                 keyboardActions = KeyboardActions(
                     onDone = {
-                        if (canSubmit) onConfirm(url, pin, verified?.observedFingerprint.orEmpty(), allowHttp)
+                        if (canSubmit) onConfirm(normalizedUrl, pin, verified?.observedFingerprint.orEmpty(), allowHttp)
                     },
                 ),
             )
@@ -1480,7 +1568,7 @@ private fun PinPairSheet(
                 )
                 TownPrimaryButton(
                     label = stringResource(R.string.connect_pin_confirm_action),
-                    onClick = { onConfirm(url, pin, verified?.observedFingerprint.orEmpty(), allowHttp) },
+                    onClick = { onConfirm(normalizedUrl, pin, verified?.observedFingerprint.orEmpty(), allowHttp) },
                     enabled = canSubmit,
                     loading = busy,
                     modifier = Modifier.weight(1f),
@@ -1535,7 +1623,7 @@ private fun ManualUriSheet(
                 value = uri,
                 onValueChange = { uri = it },
                 label = stringResource(R.string.connect_manual_label),
-                placeholder = "linger://pair?...",
+                placeholder = "lingerx://pair?...",
                 enabled = !busy,
                 keyboardOptions = KeyboardOptions(
                     keyboardType = KeyboardType.Uri,
@@ -1675,6 +1763,90 @@ private fun DirectLoginSheet(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun RelayPendingVerificationCard(
+    code: String,
+    onCancel: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val formatted = formatRelayConfirmationCode(code)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.muted)
+            .border(1.dp, colors.ink.copy(alpha = 0.20f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownIcon(
+                resId = R.drawable.ic_town_shield,
+                contentDescription = null,
+                size = 16.dp,
+                tint = colors.ink,
+            )
+            Text(
+                text = stringResource(R.string.connect_relay_verify_title),
+                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
+                color = colors.ink,
+                modifier = Modifier.weight(1f),
+            )
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = colors.inkMuted,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.surface)
+                .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                .padding(vertical = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = formatted,
+                style = TownTheme.typography.code.copy(
+                    fontSize = 28.sp,
+                    lineHeight = 32.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 4.sp,
+                ),
+                color = colors.ink,
+            )
+        }
+        Text(
+            text = stringResource(R.string.connect_relay_verify_hint),
+            style = TownTheme.typography.meta,
+            color = colors.inkSecondary,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.connect_relay_verify_waiting),
+                style = TownTheme.typography.badge,
+                color = colors.inkMuted,
+            )
+            TownCompactButton(
+                label = stringResource(R.string.common_cancel),
+                destructive = true,
+                fillWidth = false,
+                onClick = onCancel,
+            )
         }
     }
 }

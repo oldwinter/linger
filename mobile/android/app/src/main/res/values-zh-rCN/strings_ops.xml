@@ -91,6 +91,7 @@
     <string name="ops_compute_url_unconfigured">未配置</string>
     <string name="ops_compute_awake_guard">防休眠已开启</string>
     <string name="ops_compute_models_degraded">本地模型已降级</string>
+    <string name="ops_compute_paired_device_one">%1$d 台已配对设备</string>
     <string name="ops_compute_paired_devices">%1$d 台已配对设备</string>
     <string name="ops_compute_host_telemetry">%1$d 核 CPU · 负载 %2$s · 内存 %3$s / %4$s</string>
 
@@ -251,4 +252,7 @@
     <string name="ops_browser_notice_pairing_started">已发起 Chrome 配对，请在 Chrome 中输入 4 位配对码。</string>
     <string name="ops_browser_notice_connected">桌面端 Chrome 连接已更新。</string>
     <string name="ops_browser_dismiss">关闭</string>
+    <string name="ops_compute_computer_meta_singular">%1$d 个活跃任务 &#183; %2$d 个运行时</string>
+    <string name="ops_compute_computer_meta_task_plural_runtime_singular">%1$d 个活跃任务 &#183; %2$d 个运行时</string>
+    <string name="ops_compute_computer_meta_task_singular_runtime_plural">%1$d 个活跃任务 &#183; %2$d 个运行时</string>
 </resources>

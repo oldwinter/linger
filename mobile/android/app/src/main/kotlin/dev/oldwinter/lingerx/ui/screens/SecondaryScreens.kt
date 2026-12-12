@@ -282,6 +282,15 @@ fun LibraryScreen(
     }
     val wikiUi by effectiveWikiMemory.wiki.collectAsState()
     val memoryUi by effectiveWikiMemory.memory.collectAsState()
+    val docsTreeUi = docsController?.treeState?.collectAsState()?.value
+    val activeDocsTree = docsTreeUi?.activeTree()
+    val docsBadgeCount = if (activeDocsTree != null) {
+        val treeCount = activeDocsTree.documents.size.takeIf { it > 0 }
+            ?: activeDocsTree.nodes.count { !it.isFolder }
+        maxOf(treeCount, docs.size)
+    } else {
+        docs.size
+    }
 
     val tabs = listOf(
         TownTabItem(
@@ -292,7 +301,7 @@ fun LibraryScreen(
         TownTabItem(
             key = "docs",
             label = stringResource(R.string.library_tab_docs),
-            count = docs.size,
+            count = docsBadgeCount,
         ),
         TownTabItem(
             key = "wiki",

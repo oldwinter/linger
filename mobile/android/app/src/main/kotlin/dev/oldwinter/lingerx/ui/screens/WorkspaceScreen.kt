@@ -191,7 +191,14 @@ fun WorkspaceScreen(
                 }
                 if (ui.accessState == WorkspaceAccessState.READY && ui.workspaces.isNotEmpty()) {
                     Text(
-                        text = stringResource(R.string.workspace_count_subtitle, ui.workspaces.size),
+                        text = stringResource(
+                            if (ui.workspaces.size == 1) {
+                                R.string.workspace_count_subtitle_singular
+                            } else {
+                                R.string.workspace_count_subtitle
+                            },
+                            ui.workspaces.size,
+                        ),
                         style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                         color = colors.inkMuted,
                         maxLines = 1,

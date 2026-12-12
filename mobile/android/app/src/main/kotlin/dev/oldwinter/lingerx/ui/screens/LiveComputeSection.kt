@@ -505,9 +505,13 @@ private fun DesktopCompanionHostCard(
             }
         }
 
-        if ((status?.pairedDevicesCount ?: 0) > 0) {
+        val pairedCount = status?.pairedDevicesCount ?: 0
+        if (pairedCount > 0) {
             Text(
-                text = stringResource(R.string.ops_compute_paired_devices, status?.pairedDevicesCount ?: 0),
+                text = stringResource(
+                    if (pairedCount == 1) R.string.ops_compute_paired_device_one else R.string.ops_compute_paired_devices,
+                    pairedCount,
+                ),
                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                 color = colors.inkSubtle,
             )
@@ -636,9 +640,18 @@ private fun LocalComputersCard(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val computerMetaRes = when {
+                            comp.activeOperations == 1 && comp.runtimes.size == 1 ->
+                                R.string.ops_compute_computer_meta_singular
+                            comp.activeOperations == 1 ->
+                                R.string.ops_compute_computer_meta_task_singular_runtime_plural
+                            comp.runtimes.size == 1 ->
+                                R.string.ops_compute_computer_meta_task_plural_runtime_singular
+                            else -> R.string.ops_compute_computer_meta
+                        }
                         Text(
                             text = stringResource(
-                                R.string.ops_compute_computer_meta,
+                                computerMetaRes,
                                 comp.activeOperations,
                                 comp.runtimes.size,
                             ),

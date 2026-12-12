@@ -322,4 +322,13 @@
     <string name="decisions_jury_section_divergences">Divergences</string>
     <string name="decisions_jury_section_next_steps">Next steps</string>
     <string name="decisions_jury_guard_card_footnote">%1$s - %2$dx concurrency - KV delta %3$s</string>
+    <string name="decisions_intent_decision_requested">Approval requested</string>
+    <string name="decisions_intent_connection_auth">App authorization</string>
+    <string name="decisions_intent_connector_write">Connector action</string>
+    <string name="decisions_intent_runtime_permission">Runtime permission</string>
+    <string name="decisions_intent_agent_change">Agent configuration</string>
+    <string name="decisions_intent_room_creation">Room creation</string>
+    <string name="decisions_conn_auth_select_label">Choose connected account</string>
+    <string name="decisions_conn_auth_none_hint">No connected account found for %1$s. Connect it in Connectors &amp; Keys before approving.</string>
+    <string name="decisions_conn_auth_open_connectors">Open Connectors &amp; Keys</string>
 </resources>

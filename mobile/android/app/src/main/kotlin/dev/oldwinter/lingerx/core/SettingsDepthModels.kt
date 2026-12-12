@@ -205,7 +205,7 @@ data class ExternalConnectionDto(
 ) {
     val displayTitle: String
         get() = buildString {
-            append(provider)
+            append(formatConnectorDisplayName(provider))
             val ident = identityLabel?.trim().orEmpty()
             if (ident.isNotEmpty()) {
                 append(" · ")

@@ -37,6 +37,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,6 +51,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -78,7 +80,10 @@ import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
+import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownNavigationRail
 import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.components.TownTwoPaneLayout
@@ -195,8 +200,11 @@ class MainActivity : FragmentActivity() {
                 enableEdgeToEdge(statusBarStyle = statusStyle, navigationBarStyle = navStyle)
             }
 
-            val interceptBack = state.route !is AppRoute.Main ||
-                (state.route as? AppRoute.Main)?.tab != RootTab.ROOMS
+            val interceptBack = when (val currentRoute = state.route) {
+                is AppRoute.Main -> currentRoute.tab != RootTab.ROOMS
+                is AppRoute.Connect -> state.connectReturnRoute != null || state.core.isConnected
+                else -> true
+            }
             BackHandler(enabled = interceptBack) {
                 viewModel.navigateBack()
             }
@@ -234,6 +242,11 @@ class MainActivity : FragmentActivity() {
                         animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
                         label = "toast_bottom_padding",
                     )
+
+                    val showSessionExpiredBanner = !state.core.demoMode &&
+                        state.core.phase == "expired" &&
+                        state.route !is AppRoute.Connect &&
+                        state.route !is AppRoute.Voice
 
                     Box(modifier = Modifier.fillMaxSize()) {
                         Column(modifier = Modifier.fillMaxSize()) {
@@ -283,12 +296,20 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
 
+                            if (showSessionExpiredBanner) {
+                                SessionExpiredRecoveryBanner(
+                                    applyStatusBarPadding = !showMinimizedVoice,
+                                    onRePair = { viewModel.openConnect(returnTo = state.route) },
+                                    onReconnect = { viewModel.reconnectActiveHost() },
+                                )
+                            }
+
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
                                     .then(
-                                        if (showMinimizedVoice) {
+                                        if (showMinimizedVoice || showSessionExpiredBanner) {
                                             Modifier.consumeWindowInsets(WindowInsets.statusBars)
                                         } else {
                                             Modifier
@@ -1272,10 +1293,15 @@ private fun RenderConnectDestination(
         isDark = isDark,
         busy = state.busy,
         errorMessage = state.bannerError,
+        relayPendingCode = state.core.relayPendingCode,
+        canNavigateBack = state.connectReturnRoute != null,
         pinProbe = state.pinProbe,
         pinProbeBusy = state.pinProbeBusy,
         cameraPermissionGranted = cameraGranted,
         isActiveDestination = state.route is AppRoute.Connect,
+        onNavigateBack = { viewModel.navigateBack() },
+        onClearError = { viewModel.clearBannerError() },
+        onCancelRelayPairing = { viewModel.cancelRelayPairing() },
         onPairHost = { viewModel.enableDemoAndEnter() },
         onPairWithPin = { url, pin, confirmedFp, allowHttp ->
             viewModel.pairWithPin(url, pin, confirmedFp, allowHttp)
@@ -1308,6 +1334,7 @@ private fun RenderRoomsDestination(
     RoomsScreen(
         hostName = state.core.activeHost?.name.orEmpty(),
         online = state.core.online,
+        connectionPhase = state.core.phase,
         isDemo = state.core.demoMode,
         isRefreshing = state.isRefreshing,
         scope = state.roomsScope,
@@ -1322,7 +1349,7 @@ private fun RenderRoomsDestination(
         onSetParticipation = { id, status -> viewModel.setRoomParticipation(id, status) },
         onOpenGlobalSearch = { q -> viewModel.openSearch(RootTab.ROOMS, q) },
         onOpenLiveApprovals = { viewModel.selectTab(RootTab.LIVE) },
-        onOpenHostConnect = { viewModel.openConnect() },
+        onOpenHostConnect = { viewModel.openConnect(returnTo = state.route) },
         onShowToast = { msg, actionLabel, onAction ->
             viewModel.showToast(
                 message = msg,
@@ -1556,7 +1583,8 @@ private fun RenderMoreDestination(
         onSelectLanguage = { viewModel.setLanguagePreference(it) },
         onToggleHaptics = { viewModel.setHapticsEnabled(it) },
         onRefresh = { viewModel.refreshAll() },
-        onOpenConnect = { viewModel.openConnect() },
+        onReconnect = { viewModel.reconnectActiveHost() },
+        onOpenConnect = { viewModel.openConnect(returnTo = state.route) },
         onOpenWorkspace = { viewModel.openWorkspace() },
         onOpenTerminals = { viewModel.openTerminals(RootTab.MORE) },
         onOpenBriefing = { viewModel.openBriefing() },
@@ -1721,4 +1749,59 @@ private fun RenderVoiceDestination(
         onEndCall = { viewModel.endVoice() },
         onRetry = { viewModel.openVoice(roomId) },
     )
+}
+
+@Composable
+private fun SessionExpiredRecoveryBanner(
+    applyStatusBarPadding: Boolean,
+    onRePair: () -> Unit,
+    onReconnect: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.dangerSoft)
+            .then(if (applyStatusBarPadding) Modifier.statusBarsPadding() else Modifier)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownIcon(
+                resId = R.drawable.ic_town_alert,
+                contentDescription = null,
+                size = 16.dp,
+                tint = colors.danger,
+            )
+            Text(
+                text = stringResource(R.string.session_expired_banner),
+                style = TownTheme.typography.meta,
+                color = colors.danger,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownCompactButton(
+                label = stringResource(R.string.session_expired_repair_action),
+                primary = true,
+                fillWidth = true,
+                onClick = onRePair,
+                modifier = Modifier.weight(1f),
+            )
+            TownCompactButton(
+                label = stringResource(R.string.session_expired_reconnect_action),
+                fillWidth = true,
+                onClick = onReconnect,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+    TownHairline(color = colors.danger.copy(alpha = 0.25f))
 }

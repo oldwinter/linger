@@ -297,15 +297,51 @@ func (g *Gateway) ServeLAN(ctx context.Context, listener net.Listener) {
 	}
 }
 
+var virtualNonLanInterfacePrefixes = []string{
+	"utun",
+	"tun",
+	"tap",
+	"awdl",
+	"llw",
+	"bridge",
+	"br-",
+	"anpi",
+	"docker",
+	"veth",
+	"virbr",
+	"vmnet",
+	"vmenet",
+	"vboxnet",
+	"cni",
+	"podman",
+	"tailscale",
+	"wg",
+}
+
+func isVirtualOrNonLanInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range virtualNonLanInterfacePrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+type namedInterfaceAddr struct {
+	ifaceName string
+	addr      net.Addr
+}
+
 // lanURLs lists ws:// origins on every direct IPv4 address of this machine:
-// RFC 1918 LAN addresses first, then RFC 6598 shared/overlay addresses
-// (100.64.0.0/10, such as Tailscale).
+// RFC 1918 LAN addresses on physical interfaces first, then RFC 6598
+// shared/overlay addresses (100.64.0.0/10, such as Tailscale).
 func lanURLs(port int) []string {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return []string{}
 	}
-	var addrs []net.Addr
+	var named []namedInterfaceAddr
 	for _, iface := range interfaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
@@ -314,9 +350,11 @@ func lanURLs(port int) []string {
 		if err != nil {
 			continue
 		}
-		addrs = append(addrs, ifaceAddrs...)
+		for _, addr := range ifaceAddrs {
+			named = append(named, namedInterfaceAddr{ifaceName: iface.Name, addr: addr})
+		}
 	}
-	return directURLsFromAddrs(addrs, port)
+	return directURLsFromNamedAddrs(named, port)
 }
 
 func isCGNATIPv4(ip net.IP) bool {
@@ -324,23 +362,39 @@ func isCGNATIPv4(ip net.IP) bool {
 	return ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
+func isBenchmarkOrProxyTunIPv4(ip net.IP) bool {
+	ip4 := ip.To4()
+	return ip4 != nil && ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
+}
+
 func directURLsFromAddrs(addrs []net.Addr, port int) []string {
+	named := make([]namedInterfaceAddr, 0, len(addrs))
+	for _, addr := range addrs {
+		named = append(named, namedInterfaceAddr{addr: addr})
+	}
+	return directURLsFromNamedAddrs(named, port)
+}
+
+func directURLsFromNamedAddrs(addrs []namedInterfaceAddr, port int) []string {
 	lan := []string{}
 	overlay := []string{}
 	seen := map[string]struct{}{}
 	portStr := strconv.Itoa(port)
-	for _, address := range addrs {
-		ipNet, ok := address.(*net.IPNet)
+	for _, entry := range addrs {
+		ipNet, ok := entry.addr.(*net.IPNet)
 		if !ok {
 			continue
 		}
 		ip := ipNet.IP.To4()
-		if ip == nil {
+		if ip == nil || isBenchmarkOrProxyTunIPv4(ip) {
 			continue
 		}
 		private := ip.IsPrivate()
 		cgnat := !private && isCGNATIPv4(ip)
 		if !private && !cgnat {
+			continue
+		}
+		if private && isVirtualOrNonLanInterface(entry.ifaceName) {
 			continue
 		}
 		host := ip.String()
@@ -435,10 +489,17 @@ func (g *Gateway) runRelayLink(ctx context.Context, link *relayLink) {
 		if time.Since(started) > time.Minute {
 			attempt = 0
 		}
-		ceiling := time.Second << min(attempt, 5)
+		// Back off gently (up to ~8m) for persistently failing relays (e.g. TLS
+		// handshake mismatch or offline hosts) and downgrade repeated identical
+		// failures to Debug so teamhub logs are not spammed every few seconds.
+		ceiling := time.Second << min(attempt, 9)
 		wait := ceiling/2 + rand.N(ceiling/2+1) //nolint:gosec // retry jitter needs no secrecy
+		if attempt == 0 || attempt%10 == 0 {
+			g.logger.Warn("mobile.relay_disconnected", "relay", link.url, "error", err, "retry_in", wait.String(), "attempt", attempt+1)
+		} else {
+			g.logger.Debug("mobile.relay_disconnected", "relay", link.url, "error", err, "retry_in", wait.String(), "attempt", attempt+1)
+		}
 		attempt++
-		g.logger.Warn("mobile.relay_disconnected", "relay", link.url, "error", err, "retry_in", wait.String())
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

@@ -628,6 +628,24 @@ describe("Settings › Phones", () => {
         screen.getByRole("button", { name: "Open Companion Window" }),
       );
       expect(openWindow).toHaveBeenCalledOnce();
+
+      // Desktop users can switch to the Remote Relay (Away from Wi-Fi) tab to
+      // manage Relay nodes and pair via Noise_XK without leaving Desktop Settings.
+      runtime.server.on("GET", "/v0/mobile/relays", () => ({
+        enabled: true,
+        items: officialNodes,
+        links_off: false,
+      }));
+      fireEvent.click(
+        screen.getByRole("tab", { name: "Remote Relay (Away from Wi-Fi)" }),
+      );
+      expect(
+        await screen.findByRole("button", { name: "Pair a phone" }),
+      ).toBeVisible();
+      expect(
+        await screen.findByRole("switch", { name: "Use Relay" }),
+      ).toBeVisible();
+      expect(listPhones).toHaveBeenCalled();
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }

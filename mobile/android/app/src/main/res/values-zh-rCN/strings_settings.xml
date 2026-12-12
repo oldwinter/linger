@@ -95,4 +95,5 @@
     <!-- Connect: discovered hosts and relay pairing -->
     <string name="settings_connect_nearby_count">附近 %1$d 台</string>
     <string name="settings_connect_pairing_closed">未开放配对</string>
+    <string name="settings_device_meta_singular">%1$s \u00B7 %2$d 个连接</string>
 </resources>

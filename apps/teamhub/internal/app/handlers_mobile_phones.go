@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -141,10 +142,37 @@ func (a *App) approvePairedPhone(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
+	if err != nil {
+		host = strings.Trim(strings.TrimSpace(remoteAddr), "[]")
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // callingPhone returns the Paired Phone whose device Session made the
-// request; a browser Session gets 403 PHONE_ONLY.
+// request; a browser Session gets 403 PHONE_ONLY. Requests proxied from the
+// local Desktop Companion Gateway over loopback carry trusted
+// X-Linger-Companion-* headers and are bound to a companion paired_phones row.
 func (a *App) callingPhone(c *gin.Context) (string, bool) {
-	phoneID, err := a.pairedPhones.PhoneForSession(c.Request.Context(), currentPrincipal(c).Session.ID)
+	principal := currentPrincipal(c)
+	phoneID, err := a.pairedPhones.PhoneForSession(c.Request.Context(), principal.Session.ID)
+	if errors.Is(err, pairedphone.ErrNotFound) && isLoopbackRemoteAddr(c.Request.RemoteAddr) {
+		deviceID := strings.TrimSpace(c.GetHeader("X-Linger-Companion-Device-Id"))
+		platform := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Linger-Companion-Platform")))
+		deviceName := strings.TrimSpace(c.GetHeader("X-Linger-Companion-Device-Name"))
+		if deviceID != "" && (platform == "ios" || platform == "android") {
+			phoneID, err = a.pairedPhones.EnsureCompanionPhone(
+				c.Request.Context(),
+				principal.Session.AccountID,
+				principal.Session.ID,
+				deviceID,
+				deviceName,
+				platform,
+			)
+		}
+	}
 	if errors.Is(err, pairedphone.ErrNotFound) {
 		a.writeError(c, http.StatusForbidden, "PHONE_ONLY", "Only a paired phone can manage its push grant")
 		return "", false

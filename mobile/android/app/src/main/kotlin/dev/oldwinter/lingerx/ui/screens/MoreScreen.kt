@@ -109,6 +109,7 @@ fun MoreScreen(
     onSelectLanguage: (String) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
     onRefresh: () -> Unit,
+    onReconnect: () -> Unit = onRefresh,
     onOpenConnect: () -> Unit,
     onOpenWorkspace: () -> Unit = {},
     onDisconnect: () -> Unit,
@@ -133,13 +134,39 @@ fun MoreScreen(
 
     LaunchedEffect(host?.id, core.phase) { controller.refreshDevices() }
 
-    val hostSubtitle = if (core.demoMode) {
-        stringResource(R.string.more_host_demo_subtitle)
-    } else {
-        buildString {
+    val isActuallyConnected = core.demoMode || (core.online && core.phase == "connected")
+    val hostSubtitle = when {
+        core.demoMode -> stringResource(R.string.more_host_demo_subtitle)
+        !core.online -> stringResource(R.string.status_offline)
+        core.phase == "connected" -> buildString {
             append(stringResource(R.string.more_host_connected_subtitle))
             if (core.rttMs > 0) append(" · ${core.rttMs} ms")
         }
+        core.phase == "connecting" || core.phase == "reconnecting" ->
+            stringResource(R.string.more_host_reconnecting_subtitle)
+        core.phase == "expired" ->
+            stringResource(R.string.more_host_expired_subtitle)
+        else -> stringResource(R.string.more_host_disconnected_subtitle)
+    }
+    val statusBadgeLabel = when {
+        core.demoMode -> stringResource(R.string.connect_demo_badge)
+        !core.online -> stringResource(R.string.status_offline)
+        core.phase == "connected" -> stringResource(R.string.status_online)
+        core.phase == "connecting" || core.phase == "reconnecting" -> stringResource(R.string.status_reconnecting)
+        core.phase == "expired" -> stringResource(R.string.status_expired)
+        else -> stringResource(R.string.status_disconnected)
+    }
+    val statusBadgeDot = when {
+        core.demoMode -> colors.inkSubtle
+        !core.online -> colors.dangerDot
+        core.phase == "connected" -> colors.successDot
+        core.phase == "connecting" || core.phase == "reconnecting" -> colors.warn
+        else -> colors.dangerDot
+    }
+    val refreshOrReconnectLabel = if (!isActuallyConnected) {
+        stringResource(R.string.more_reconnect_action)
+    } else {
+        stringResource(R.string.common_refresh)
     }
 
     Box(
@@ -190,8 +217,8 @@ fun MoreScreen(
                     )
                 }
                 TownBadge(
-                    label = stringResource(if (core.online) R.string.status_online else R.string.status_offline),
-                    dotColor = if (core.online) colors.successDot else colors.inkSubtle,
+                    label = statusBadgeLabel,
+                    dotColor = statusBadgeDot,
                 )
             }
             TownHairline()
@@ -206,11 +233,15 @@ fun MoreScreen(
                                 modifier = Modifier.weight(1f),
                             )
                             TownCompactButton(
-                                label = stringResource(R.string.common_refresh),
+                                label = refreshOrReconnectLabel,
                                 fillWidth = true,
                                 onClick = {
-                                    onRefresh()
-                                    onShowToast(refreshedToast)
+                                    if (!isActuallyConnected) {
+                                        onReconnect()
+                                    } else {
+                                        onRefresh()
+                                        onShowToast(refreshedToast)
+                                    }
                                 },
                                 modifier = Modifier.weight(1f),
                             )
@@ -236,11 +267,15 @@ fun MoreScreen(
                             modifier = Modifier.weight(if (compactRow) 0.8f else 1f),
                         )
                         TownCompactButton(
-                            label = stringResource(R.string.common_refresh),
+                            label = refreshOrReconnectLabel,
                             fillWidth = true,
                             onClick = {
-                                onRefresh()
-                                onShowToast(refreshedToast)
+                                if (!isActuallyConnected) {
+                                    onReconnect()
+                                } else {
+                                    onRefresh()
+                                    onShowToast(refreshedToast)
+                                }
                             },
                             modifier = Modifier.weight(1f),
                         )
@@ -1030,7 +1065,11 @@ private fun DeviceRow(
                 if (device.isCurrent) TownBadge(label = stringResource(R.string.settings_device_this))
             }
             Text(
-                text = stringResource(R.string.settings_device_meta, device.platform, device.activeConnections),
+                text = stringResource(
+                    if (device.activeConnections == 1) R.string.settings_device_meta_singular else R.string.settings_device_meta,
+                    device.platform,
+                    device.activeConnections,
+                ),
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
                 color = colors.inkMuted,
                 maxLines = 1,

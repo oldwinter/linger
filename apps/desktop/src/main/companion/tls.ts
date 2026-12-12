@@ -39,6 +39,7 @@ export interface GenerateCertificateOptions {
   readonly dnsNames?: readonly string[];
   readonly ipAddresses?: readonly string[];
   readonly now?: Date;
+  readonly existingPrivateKey?: KeyObject;
 }
 
 export interface EnsureTlsMaterialOptions {
@@ -298,9 +299,16 @@ export function generateSelfSignedCertificate(
   const notBefore = new Date(now.getTime() - FIVE_MINUTES_MS);
   const notAfter = new Date(now.getTime() + TEN_YEARS_MS);
 
-  const { privateKey, publicKey } = generateKeyPairSync("ec", {
-    namedCurve: "P-256",
-  });
+  const { privateKey, publicKey } = options.existingPrivateKey
+    ? {
+        privateKey: options.existingPrivateKey,
+        publicKey: createPublicKey(
+          options.existingPrivateKey.export({ type: "pkcs8", format: "pem" }),
+        ),
+      }
+    : generateKeyPairSync("ec", {
+        namedCurve: "P-256",
+      });
 
   const serial = randomBytes(16);
   serial[0] = (serial[0]! & 0x7f) | 0x01;
@@ -384,18 +392,72 @@ function writeAtomicPrivate(filePath: string, content: string): void {
   renameSync(tempPath, filePath);
 }
 
+function canonicalizeIpSan(ip: string): string | null {
+  const cleaned = ip.trim().split("%", 1)[0]?.toLowerCase() ?? "";
+  if (!cleaned) return null;
+  const v4 = parseIpv4Bytes(cleaned);
+  if (v4) return v4.join(".");
+  const v6 = parseIpv6Bytes(cleaned);
+  if (!v6) return null;
+  const groups: string[] = [];
+  for (let i = 0; i < 16; i += 2) {
+    groups.push(v6.readUInt16BE(i).toString(16));
+  }
+  return groups.join(":");
+}
+
+export function certificateCoversSans(
+  cert: X509Certificate,
+  dnsNames: readonly string[],
+  ipAddresses: readonly string[],
+): boolean {
+  const existingDns = new Set<string>();
+  const existingIps = new Set<string>();
+  const rawSan = cert.subjectAltName ?? "";
+  for (const part of rawSan.split(",")) {
+    const entry = part.trim();
+    if (entry.startsWith("DNS:")) {
+      const dns = entry.slice(4).trim().toLowerCase().replace(/\.$/u, "");
+      if (dns) existingDns.add(dns);
+    } else if (entry.startsWith("IP Address:")) {
+      const canonical = canonicalizeIpSan(entry.slice("IP Address:".length));
+      if (canonical) existingIps.add(canonical);
+    }
+  }
+
+  for (const raw of dnsNames) {
+    const dns = raw.trim().toLowerCase().replace(/\.$/u, "");
+    if (!dns || !isValidDnsName(dns)) continue;
+    if (!existingDns.has(dns)) return false;
+  }
+  for (const raw of ipAddresses) {
+    const canonical = canonicalizeIpSan(raw);
+    if (!canonical) continue;
+    if (!existingIps.has(canonical)) return false;
+  }
+  return true;
+}
+
+interface LoadedTlsMaterial {
+  readonly material: TlsMaterial;
+  readonly cert: X509Certificate;
+  readonly privateKey: KeyObject;
+}
+
 function loadExistingTlsMaterial(
   certPath: string,
   keyPath: string,
   now: Date,
-): TlsMaterial | undefined {
+): LoadedTlsMaterial | undefined {
   if (!existsSync(certPath) || !existsSync(keyPath)) return undefined;
   try {
     const certPem = readFileSync(certPath, "utf8");
     const keyPem = readFileSync(keyPath, "utf8");
     const cert = new X509Certificate(certPem);
-    createPrivateKey(keyPem);
-    const derivedPub = createPublicKey(keyPem);
+    const privateKey = createPrivateKey(keyPem);
+    const derivedPub = createPublicKey(
+      privateKey.export({ type: "pkcs8", format: "pem" }),
+    );
     const certSpki = cert.publicKey.export({ type: "spki", format: "der" });
     const keySpki = derivedPub.export({ type: "spki", format: "der" });
     if (!certSpki.equals(keySpki)) return undefined;
@@ -405,10 +467,14 @@ function loadExistingTlsMaterial(
 
     const fingerprint = computeSpkiFingerprint(cert);
     return {
-      certPem,
-      keyPem,
-      fingerprint,
-      shortFingerprint: shortFingerprint(fingerprint),
+      material: {
+        certPem,
+        keyPem,
+        fingerprint,
+        shortFingerprint: shortFingerprint(fingerprint),
+      },
+      cert,
+      privateKey,
     };
   } catch {
     return undefined;
@@ -422,11 +488,6 @@ export function ensureTlsMaterial(
   const certPath = path.join(directory, CERT_FILE);
   const keyPath = path.join(directory, KEY_FILE);
   const now = new Date();
-
-  if (!options.forceRegenerate) {
-    const existing = loadExistingTlsMaterial(certPath, keyPath, now);
-    if (existing) return existing;
-  }
 
   const machineHost = (options.hostname ?? os.hostname())
     .trim()
@@ -461,14 +522,27 @@ export function ensureTlsMaterial(
     }
   }
 
+  const existing = !options.forceRegenerate
+    ? loadExistingTlsMaterial(certPath, keyPath, now)
+    : undefined;
+  if (existing && certificateCoversSans(existing.cert, dnsNames, ipAddresses)) {
+    return existing.material;
+  }
+
+  // When SANs drifted (e.g. DHCP LAN IP change or customHost update), re-sign
+  // with the existing ECDSA private key so SPKI SHA-256 pins stay unchanged and
+  // already-paired mobile devices continue connecting without re-pairing.
   const material = generateSelfSignedCertificate({
     dnsNames,
     ipAddresses,
     now,
+    ...(existing ? { existingPrivateKey: existing.privateKey } : {}),
   });
 
   writeAtomicPrivate(certPath, material.certPem);
-  writeAtomicPrivate(keyPath, material.keyPem);
+  if (!existing) {
+    writeAtomicPrivate(keyPath, material.keyPem);
+  }
 
   return material;
 }

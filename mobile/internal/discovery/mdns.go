@@ -182,8 +182,9 @@ func ParseMDNSPacket(pkt []byte, now time.Time) ([]DiscoveredHost, error) {
 			}
 		case dnsTypeA:
 			if len(rr.rdata) == 4 {
-				ip := net.IP(rr.rdata).String()
-				addrsV4[rr.name] = ip
+				if ip := net.IP(rr.rdata).To4(); ip != nil {
+					addrsV4[rr.name] = pickPreferredMDNSIPv4(addrsV4[rr.name], ip)
+				}
 			}
 		case dnsTypeAAAA:
 			if len(rr.rdata) == 16 {
@@ -470,4 +471,41 @@ func (b *Browser) Run(ctx context.Context) error {
 			b.IngestPacket(buf[:n], time.Now())
 		}
 	}
+}
+
+func mdnsIPv4Priority(ip net.IP) int {
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+		return 0
+	}
+	// Exclude RFC 2544 benchmark / proxy TUN ranges (198.18.0.0/15).
+	if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+		return 0
+	}
+	// Prefer RFC 1918 private LAN addresses (192.168/16, 10/8, 172.16/12).
+	if ip4.IsPrivate() {
+		return 3
+	}
+	// Secondary preference: Tailscale / RFC 6598 CGNAT (100.64.0.0/10).
+	if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return 2
+	}
+	return 1
+}
+
+// pickPreferredMDNSIPv4 keeps the first highest-priority IPv4 A record so later
+// overlay/virtual A records in the same mDNS response cannot clobber the primary LAN IP.
+func pickPreferredMDNSIPv4(existing string, candidate net.IP) string {
+	candStr := candidate.String()
+	if existing == "" {
+		return candStr
+	}
+	existingIP := net.ParseIP(existing)
+	if existingIP == nil {
+		return candStr
+	}
+	if mdnsIPv4Priority(candidate) > mdnsIPv4Priority(existingIP) {
+		return candStr
+	}
+	return existing
 }

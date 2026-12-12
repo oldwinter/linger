@@ -322,4 +322,13 @@
     <string name="decisions_jury_section_divergences">主要分歧</string>
     <string name="decisions_jury_section_next_steps">建议下一步</string>
     <string name="decisions_jury_guard_card_footnote">%1$s · %2$dx 并发 · KV 增量 %3$s</string>
+    <string name="decisions_intent_decision_requested">请求审批</string>
+    <string name="decisions_intent_connection_auth">应用授权</string>
+    <string name="decisions_intent_connector_write">连接器操作</string>
+    <string name="decisions_intent_runtime_permission">运行权限</string>
+    <string name="decisions_intent_agent_change">智能体配置</string>
+    <string name="decisions_intent_room_creation">创建房间</string>
+    <string name="decisions_conn_auth_select_label">选择已连接账号</string>
+    <string name="decisions_conn_auth_none_hint">未找到已连接的 %1$s 账号。请先在「连接器与密钥」中完成连接后再批准。</string>
+    <string name="decisions_conn_auth_open_connectors">前往连接器与密钥</string>
 </resources>

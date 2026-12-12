@@ -80,7 +80,7 @@ class SettingsDepthModelsTest {
             }
             """.trimIndent(),
         )
-        assertEquals("github · @alex", integrations.connections.single().displayTitle)
+        assertEquals("GitHub · @alex", integrations.connections.single().displayTitle)
         assertTrue(integrations.webSearch.backends.single().hasSavedKey)
         assertTrue(integrations.webSearch.backends.single().canSelectAsDefault)
         assertTrue(integrations.voicePolicy?.xaiKey?.isEnvironmentManaged == true)

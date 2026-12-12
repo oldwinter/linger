@@ -95,4 +95,5 @@
     <!-- Connect: discovered hosts and relay pairing -->
     <string name="settings_connect_nearby_count">%1$d nearby</string>
     <string name="settings_connect_pairing_closed">Pairing closed</string>
+    <string name="settings_device_meta_singular">%1$s \u00B7 %2$d connection</string>
 </resources>

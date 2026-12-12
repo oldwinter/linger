@@ -43,6 +43,7 @@ func (s *AppStore) resetPinnedWidgetsLocked() {
 	s.pinnedWidgetsLoading = false
 	s.pinnedWidgetsErr = ""
 	s.pinnedWidgetsSyncedAt = time.Time{}
+	s.pinnedWidgetsMutGen++
 }
 
 // applyPinnedWidgetListLocked writes a fetched list response into memory. Caller holds s.mu.
@@ -98,6 +99,7 @@ func (s *AppStore) RefreshPinnedWidgets(ctx context.Context) error {
 		return err
 	}
 	s.applyPinnedWidgetListLocked(resp, time.Now().UTC())
+	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
 	s.notify()
 	return nil
@@ -142,6 +144,7 @@ func (s *AppStore) CreatePinnedWidget(ctx context.Context, req api.CreatePinnedW
 	}
 	s.pinnedWidgetsErr = ""
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
+	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
 	s.notify()
 	return created, nil
@@ -185,6 +188,7 @@ func (s *AppStore) UpdatePinnedWidget(ctx context.Context, widgetID string, req 
 	s.pinnedWidgetsDesktopCount = countDesktopPinnedWidgets(s.pinnedWidgets)
 	s.pinnedWidgetsErr = ""
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
+	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
 	s.notify()
 	return updated, nil
@@ -220,6 +224,7 @@ func (s *AppStore) DeletePinnedWidget(ctx context.Context, widgetID string) erro
 	s.pinnedWidgetsDesktopCount = countDesktopPinnedWidgets(s.pinnedWidgets)
 	s.pinnedWidgetsErr = ""
 	s.pinnedWidgetsSyncedAt = time.Now().UTC()
+	s.pinnedWidgetsMutGen++
 	s.mu.Unlock()
 	s.notify()
 	return nil

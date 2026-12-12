@@ -55,6 +55,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ATTACHMENT_FULL_MAX_SIDE
 import dev.oldwinter.lingerx.core.ATTACHMENT_THUMB_MAX_SIDE
+import dev.oldwinter.lingerx.core.CoreBridge
+import dev.oldwinter.lingerx.core.CoreBridgeJson
 import dev.oldwinter.lingerx.core.DecisionAnswerSubmission
 import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionCardPayload
@@ -64,11 +66,17 @@ import dev.oldwinter.lingerx.core.DecisionSubmission
 import dev.oldwinter.lingerx.core.DecisionVerb
 import dev.oldwinter.lingerx.core.DecodedDecisionCard
 import dev.oldwinter.lingerx.core.ExpiryUrgency
+import dev.oldwinter.lingerx.core.ExternalConnectionDto
+import dev.oldwinter.lingerx.core.SettingsIntegrationsResponseDto
 import dev.oldwinter.lingerx.core.decodeTyped
+import dev.oldwinter.lingerx.core.formatConnectorDisplayName
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.core.truncateCodePoints
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.decodeFromJsonElement
 import java.time.Instant
 import java.util.Locale
 
@@ -94,6 +102,42 @@ internal fun cliExpiredNoticeRes(decoded: DecodedDecisionCard): Int =
     } else {
         R.string.decisions_cli_expired_notice
     }
+
+@StringRes
+internal fun decisionIntentLabelRes(intent: String): Int? = when (intent.trim().lowercase(Locale.ROOT)) {
+    "decision_requested" -> R.string.decisions_intent_decision_requested
+    "connection_auth" -> R.string.decisions_intent_connection_auth
+    "connector_write" -> R.string.decisions_intent_connector_write
+    "runtime_permission" -> R.string.decisions_intent_runtime_permission
+    "agent_change" -> R.string.decisions_intent_agent_change
+    "room_creation" -> R.string.decisions_intent_room_creation
+    else -> null
+}
+
+internal fun matchConnectedExternalConnections(
+    appKey: String,
+    connections: List<ExternalConnectionDto>,
+): List<ExternalConnectionDto> {
+    val normalizedApp = appKey.trim().lowercase(Locale.ROOT)
+    return connections.filter { conn ->
+        conn.id.isNotBlank() &&
+            conn.status.equals("connected", ignoreCase = true) &&
+            (normalizedApp.isEmpty() || conn.provider.trim().equals(normalizedApp, ignoreCase = true))
+    }
+}
+
+internal fun buildConnectionAuthApproveSubmission(
+    selectedConnectionId: String?,
+    expectedVersion: Long,
+): DecisionSubmission? {
+    val cleanId = selectedConnectionId?.trim().orEmpty()
+    if (cleanId.isEmpty()) return null
+    return DecisionSubmission(
+        decision = DecisionVerb.APPROVE,
+        expectedVersion = expectedVersion,
+        connectionId = cleanId,
+    )
+}
 
 /**
  * Tracks lifecycle ON_RESUME transitions while ignoring the synchronous initial replay
@@ -245,11 +289,13 @@ fun DecisionCardView(
             if (card.requester.displayName.isNotBlank()) {
                 val actorName = decoded.safeRequesterDisplayName()
                 if (actorName.isNotEmpty()) {
+                    val localizedIntent = decisionIntentLabelRes(card.intent)?.let { stringResource(it) }
+                        ?: card.intent.trim()
                     val reqLine = buildString {
                         append(stringResource(R.string.decisions_requested_by, actorName))
-                        if (!isCliAction && card.intent.isNotBlank() && card.intent != card.title) {
+                        if (!isCliAction && localizedIntent.isNotBlank() && localizedIntent != card.title) {
                             append(" · ")
-                            append(card.intent)
+                            append(localizedIntent)
                         }
                     }
                     Text(
@@ -1277,6 +1323,7 @@ private fun RoomCreationBody(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ConnectionAuthBody(
     card: DecisionCardDto,
@@ -1285,10 +1332,13 @@ private fun ConnectionAuthBody(
     busy: Boolean,
     busyAction: String?,
     onDispatch: (String, DecisionSubmission) -> Unit,
+    availableConnections: List<ExternalConnectionDto> = emptyList(),
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val humanAppName = formatConnectorDisplayName(payload.appKey).ifBlank { payload.appKey }
     val appDisplay = buildString {
-        append(payload.appKey)
+        append(humanAppName)
         if (!payload.account.isNullOrBlank()) append(" (${payload.account})")
     }
     if (appDisplay.isNotBlank()) {
@@ -1298,19 +1348,114 @@ private fun ConnectionAuthBody(
             color = colors.ink,
         )
     }
-    if (pending) {
-        DecisionDesktopRequiredNote(text = stringResource(R.string.decisions_desktop_apps_note))
+
+    var fetchedConnections by remember(card.decisionId) { mutableStateOf(availableConnections) }
+    LaunchedEffect(card.decisionId, pending, availableConnections) {
+        if (availableConnections.isNotEmpty()) {
+            fetchedConnections = availableConnections
+            return@LaunchedEffect
+        }
+        if (!pending) return@LaunchedEffect
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val resp = CoreBridge.dispatch("settings.integrations.get", null)
+                if (resp.ok && resp.data != null) {
+                    CoreBridgeJson.decodeFromJsonElement<SettingsIntegrationsResponseDto>(resp.data).connections
+                } else {
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+        }
+        fetchedConnections = loaded
     }
-    ApproveDenyActionBar(
-        card = card,
-        pending = pending,
-        busy = busy,
-        busyAction = busyAction,
-        approveLabel = stringResource(R.string.decisions_approve_access),
-        denyLabel = stringResource(R.string.decisions_deny),
-        requireDenyReason = false,
-        onDispatch = onDispatch,
-    )
+
+    val matchingConnections = remember(payload.appKey, fetchedConnections) {
+        matchConnectedExternalConnections(payload.appKey, fetchedConnections)
+    }
+    var selectedConnectionId by remember(card.decisionId, matchingConnections) {
+        mutableStateOf(matchingConnections.firstOrNull()?.id)
+    }
+    val approveSubmission = buildConnectionAuthApproveSubmission(selectedConnectionId, card.version)
+
+    if (pending) {
+        if (matchingConnections.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.decisions_conn_auth_select_label),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                matchingConnections.forEach { conn ->
+                    val selected = conn.id == selectedConnectionId
+                    val chipShape = RoundedCornerShape(9.dp)
+                    Box(
+                        modifier = Modifier
+                            .clip(chipShape)
+                            .background(if (selected) colors.ink else colors.muted)
+                            .border(
+                                width = 0.75.dp,
+                                color = if (selected) colors.ink else colors.borderHairline,
+                                shape = chipShape,
+                            )
+                            .clickable(enabled = !busy, role = Role.RadioButton) {
+                                haptics?.tick()
+                                selectedConnectionId = conn.id
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = conn.displayTitle,
+                            style = TownTheme.typography.badge.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                            color = if (selected) colors.onPrimary else colors.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        } else {
+            DecisionDesktopRequiredNote(
+                text = stringResource(
+                    R.string.decisions_conn_auth_none_hint,
+                    humanAppName.ifBlank { stringResource(R.string.decisions_connected_apps_default) },
+                ),
+            )
+        }
+
+        // Never submit bare Approve without a selected connection_id (#AUDIT-10).
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownPrimaryButton(
+                label = stringResource(R.string.decisions_approve_access),
+                enabled = !busy && approveSubmission != null,
+                loading = busy && busyAction == DecisionVerb.APPROVE,
+                onClick = {
+                    val sub = approveSubmission ?: return@TownPrimaryButton
+                    onDispatch(DecisionVerb.APPROVE, sub)
+                },
+                modifier = Modifier.weight(1f),
+            )
+            TownSecondaryButton(
+                label = stringResource(R.string.decisions_deny),
+                enabled = !busy,
+                loading = busy && busyAction == DecisionVerb.DENY,
+                onClick = {
+                    onDispatch(
+                        DecisionVerb.DENY,
+                        DecisionSubmission(decision = DecisionVerb.DENY, expectedVersion = card.version),
+                    )
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
 }
 
 @Composable
@@ -1493,7 +1638,7 @@ private fun ProfileSetupAppsBody(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            payload.apps.forEach { appKey -> TownBadge(label = appKey) }
+            payload.apps.forEach { appKey -> TownBadge(label = formatConnectorDisplayName(appKey)) }
         }
     }
     if (!pending) return

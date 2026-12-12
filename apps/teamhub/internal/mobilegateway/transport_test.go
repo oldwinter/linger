@@ -70,6 +70,38 @@ func TestDirectURLsFromAddrs(t *testing.T) {
 	}
 }
 
+func TestDirectURLsFromNamedAddrsFiltersVirtualInterfaces(t *testing.T) {
+	t.Parallel()
+
+	toIPNet := func(cidr string) net.Addr {
+		t.Helper()
+		ip, network, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatalf("parse cidr %q: %v", cidr, err)
+		}
+		return &net.IPNet{IP: ip, Mask: network.Mask}
+	}
+
+	got := directURLsFromNamedAddrs([]namedInterfaceAddr{
+		{ifaceName: "utun3", addr: toIPNet("198.18.0.1/16")},
+		{ifaceName: "utun4", addr: toIPNet("100.88.12.34/32")},
+		{ifaceName: "vmenet0", addr: toIPNet("192.168.64.1/24")},
+		{ifaceName: "bridge100", addr: toIPNet("192.168.2.1/24")},
+		{ifaceName: "docker0", addr: toIPNet("172.17.0.1/16")},
+		{ifaceName: "br-9a1b2c", addr: toIPNet("172.18.0.1/16")},
+		{ifaceName: "tun0", addr: toIPNet("10.0.8.1/24")},
+		{ifaceName: "en0", addr: toIPNet("192.168.1.42/24")},
+	}, 39081)
+
+	want := []string{
+		"ws://192.168.1.42:39081",
+		"ws://100.88.12.34:39081",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("directURLsFromNamedAddrs() = %v, want %v", got, want)
+	}
+}
+
 func TestClassifyDirectAddresses(t *testing.T) {
 	t.Parallel()
 

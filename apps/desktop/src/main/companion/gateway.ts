@@ -49,6 +49,8 @@ export interface CompanionGatewayOptions {
   readonly customHost?: string;
   readonly hostname?: string;
   readonly getAddresses?: () => DiscoveredAddresses;
+  readonly getTailscaleDnsNames?: () => readonly string[];
+  readonly getLiveKitUpstreamUrl?: () => string | undefined;
   readonly getTeamHubBaseUrl: () => string | undefined;
   readonly getDocumentRuntimeUrl: () => string | undefined;
   readonly getStatusSnapshot: () => CompanionRuntimeStatusSnapshot;
@@ -231,6 +233,8 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["DELETE", "/v0/documents/:"],
   ["GET", "/v0/documents/:/downloads"],
   ["GET", "/v0/documents/:/versions"],
+  ["POST", "/v0/documents/:/versions"],
+  ["PATCH", "/v0/documents/:/draft-title"],
   ["GET", "/v0/documents/:/history"],
   ["POST", "/v0/documents/:/history/:/restore"],
   ["GET", "/v0/documents/:/comment-threads"],
@@ -894,6 +898,7 @@ export class CompanionGateway {
   #server: http.Server | https.Server | undefined;
   #listenPort: number | undefined;
   #startedAt = 0;
+  #livekitUpstreamUrl: string | undefined;
   #cachedAddresses:
     | { readonly at: number; readonly value: DiscoveredAddresses }
     | undefined;
@@ -1293,12 +1298,16 @@ export class CompanionGateway {
     // (DNS rebinding defense).
     const addresses = this.#addresses();
     const localIps = new Set<string>(addresses.allIps);
+    const tailscaleDnsNames = this.#options.getTailscaleDnsNames?.();
     if (
       !isAllowedHostHeader(req.headers.host, {
         localIps,
         hostname: this.#hostname,
         ...(this.#options.customHost
           ? { customHost: this.#options.customHost }
+          : {}),
+        ...(tailscaleDnsNames && tailscaleDnsNames.length > 0
+          ? { tailscaleDnsNames }
           : {}),
       })
     ) {
@@ -1696,6 +1705,15 @@ export class CompanionGateway {
       return;
     }
 
+    // Loopback LiveKit HTTP signaling proxy (e.g., /rtc/validate) over TLS-pinned Companion.
+    if (
+      pathname === "/companion/v1/livekit-rtc" ||
+      pathname.startsWith("/companion/v1/livekit-rtc/")
+    ) {
+      this.#handleLiveKitHttpProxy(req, res, pathname, search);
+      return;
+    }
+
     // TeamHub reverse proxy: only strictly allowlisted /v0/* and /v1/voice-companion/* mobile routes are exposed.
     const isV0Path = pathname === "/v0" || pathname.startsWith("/v0/");
     const isAllowedVoiceCompanionV1Path =
@@ -1752,7 +1770,7 @@ export class CompanionGateway {
       this.#proxyTeamHubRequest(
         req,
         res,
-        device.device_id,
+        device,
         session.session_cookie,
         teamhubBase,
         pathname,
@@ -1783,13 +1801,18 @@ export class CompanionGateway {
   #proxyTeamHubRequest(
     req: IncomingMessage,
     res: ServerResponse,
-    deviceId: string,
+    device: {
+      readonly device_id: string;
+      readonly device_name: string;
+      readonly platform: string;
+    },
     sessionCookie: string,
     teamhubBase: string,
     pathname: string,
     encodedPath: string,
     search: string,
   ): void {
+    const deviceId = device.device_id;
     const target = new URL(teamhubBase);
     const requester =
       target.protocol === "https:" ? https.request : http.request;
@@ -1809,9 +1832,19 @@ export class CompanionGateway {
       return;
     }
 
-    const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
+    const extraHeaders: Record<string, string | undefined> = {
       cookie: `teamhub_session=${sessionCookie}`,
-    });
+    };
+    if (pathname.startsWith("/v0/me/phone/")) {
+      extraHeaders["x-linger-companion-device-id"] = device.device_id;
+      extraHeaders["x-linger-companion-device-name"] = device.device_name;
+      extraHeaders["x-linger-companion-platform"] = device.platform;
+    }
+    const upstreamHeaders = buildUpstreamHeaders(
+      req,
+      target.host,
+      extraHeaders,
+    );
 
     let upstreamRes: IncomingMessage | undefined;
     let cleanedUp = false;
@@ -1935,6 +1968,62 @@ export class CompanionGateway {
         req.socket.setNoDelay(true);
       }
 
+      const isVoiceCreds =
+        (req.method ?? "GET").toUpperCase() === "POST" &&
+        /^\/v0\/voice-sessions\/[^/]+\/connection-credentials$/u.test(
+          pathname,
+        ) &&
+        reply.statusCode !== undefined &&
+        reply.statusCode >= 200 &&
+        reply.statusCode < 300 &&
+        contentType.toLowerCase().includes("application/json");
+
+      if (isVoiceCreds) {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const maxBytes = 64 * 1024;
+        let overflowed = false;
+        reply.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total <= maxBytes) {
+            chunks.push(chunk);
+          } else {
+            overflowed = true;
+          }
+        });
+        reply.on("end", () => {
+          cleanup();
+          if (res.destroyed || res.headersSent) return;
+          if (overflowed) {
+            writeError(
+              res,
+              502,
+              "UPSTREAM_ERROR",
+              "Voice credential response exceeded size limit.",
+            );
+            return;
+          }
+          const raw = Buffer.concat(chunks);
+          const rewritten = this.#maybeRewriteLoopbackLiveKitCredentials(
+            raw,
+            req.headers.host,
+          );
+          delete outHeaders["transfer-encoding"];
+          outHeaders["content-length"] = Buffer.byteLength(rewritten);
+          res.writeHead(
+            reply.statusCode ?? 200,
+            reply.statusMessage,
+            outHeaders,
+          );
+          res.end(rewritten);
+        });
+        reply.on("error", () => {
+          cleanup();
+          if (!res.destroyed) res.destroy();
+        });
+        return;
+      }
+
       res.writeHead(reply.statusCode ?? 502, reply.statusMessage, outHeaders);
       if (isSse) {
         res.flushHeaders();
@@ -2042,6 +2131,14 @@ export class CompanionGateway {
       socket.once("close", untrack);
       socket.once("error", untrack);
       bridge.handleDelegatedUpgrade(req, socket, head, "/attach", search);
+      return;
+    }
+
+    if (
+      pathname === "/companion/v1/livekit-rtc" ||
+      pathname.startsWith("/companion/v1/livekit-rtc/")
+    ) {
+      this.#handleLiveKitUpgrade(req, socket, head, pathname, search);
       return;
     }
 
@@ -2214,6 +2311,276 @@ export class CompanionGateway {
       }
     });
 
+    upstreamReq.end();
+  }
+
+  #resolveLoopbackLiveKitTarget(): URL | undefined {
+    const raw =
+      this.#options.getLiveKitUpstreamUrl?.() ?? this.#livekitUpstreamUrl;
+    if (!raw) return undefined;
+    try {
+      const parsed = new URL(raw);
+      const scheme = parsed.protocol.toLowerCase();
+      if (
+        scheme !== "ws:" &&
+        scheme !== "wss:" &&
+        scheme !== "http:" &&
+        scheme !== "https:"
+      ) {
+        return undefined;
+      }
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
+        return undefined;
+      }
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #maybeRewriteLoopbackLiveKitCredentials(
+    rawBody: Buffer,
+    requestHost: string | undefined,
+  ): Buffer {
+    const trimmedHost = requestHost?.trim();
+    if (!trimmedHost) return rawBody;
+    try {
+      const parsed = JSON.parse(rawBody.toString("utf8")) as Record<
+        string,
+        unknown
+      >;
+      const endpoint =
+        typeof parsed.endpoint === "string" ? parsed.endpoint.trim() : "";
+      if (!endpoint) return rawBody;
+      const endpointUrl = new URL(endpoint);
+      const host = endpointUrl.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+      const isLoopback =
+        host === "127.0.0.1" || host === "localhost" || host === "::1";
+      if (!isLoopback) return rawBody;
+      const scheme = endpointUrl.protocol.toLowerCase();
+      if (scheme !== "ws:" && scheme !== "wss:") return rawBody;
+
+      // Record loopback target so Companion's /companion/v1/livekit-rtc proxy
+      // forwards signaling WS + /rtc/validate over the TLS-pinned gateway.
+      this.#livekitUpstreamUrl = `${scheme}//${endpointUrl.host}`;
+      const proxyScheme = this.#options.tls ? "wss:" : "ws:";
+      const basePath = endpointUrl.pathname.replace(/\/+$/u, "");
+      parsed.endpoint = `${proxyScheme}//${trimmedHost}/companion/v1/livekit-rtc${basePath}`;
+      return Buffer.from(JSON.stringify(parsed), "utf8");
+    } catch {
+      return rawBody;
+    }
+  }
+
+  #authenticateLiveKitProxyRequest(
+    req: IncomingMessage,
+    search: string,
+  ): string | undefined {
+    const token = parseBearerToken(req);
+    if (token) {
+      const device = this.#options.pairing.authenticateToken(token);
+      if (device) {
+        this.#options.pairing.touchDevice(device.device_id);
+        return device.device_id;
+      }
+    }
+    const params = new URLSearchParams(
+      search.startsWith("?") ? search.slice(1) : search,
+    );
+    const accessToken = params.get("access_token")?.trim();
+    if (accessToken && accessToken.length >= 16) {
+      return "livekit-rtc";
+    }
+    return undefined;
+  }
+
+  #handleLiveKitHttpProxy(
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+    search: string,
+  ): void {
+    const deviceId = this.#authenticateLiveKitProxyRequest(req, search);
+    if (!deviceId) {
+      writeError(
+        res,
+        401,
+        "UNAUTHORIZED",
+        "Valid companion token or LiveKit access_token required.",
+      );
+      return;
+    }
+    const target = this.#resolveLoopbackLiveKitTarget();
+    if (!target) {
+      writeError(
+        res,
+        503,
+        "LIVEKIT_UNAVAILABLE",
+        "Local LiveKit signaling server is not configured.",
+      );
+      return;
+    }
+    const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
+    const isHttps = target.protocol === "https:" || target.protocol === "wss:";
+    const requester = isHttps ? https.request : http.request;
+    const upstreamHeaders = buildUpstreamHeaders(req, target.host, {});
+    const upstreamReq = requester({
+      protocol: isHttps ? "https:" : "http:",
+      hostname: target.hostname,
+      port: target.port || (isHttps ? 443 : 80),
+      method: req.method ?? "GET",
+      path: `${subPath}${search}`,
+      headers: upstreamHeaders,
+    });
+    const connId = this.#trackConnection({
+      deviceId,
+      kind: "http",
+      destroy: () => {
+        upstreamReq.destroy();
+        if (!res.destroyed) res.destroy();
+      },
+    });
+    const cleanup = (): void => this.#untrackConnection(connId);
+    upstreamReq.on("response", (reply) => {
+      const outHeaders: OutgoingHttpHeaders = {};
+      for (const [k, v] of Object.entries(reply.headers)) {
+        if (k.toLowerCase() === "set-cookie" || v === undefined) continue;
+        outHeaders[k.toLowerCase()] = v;
+      }
+      res.writeHead(reply.statusCode ?? 502, reply.statusMessage, outHeaders);
+      reply.pipe(res);
+      reply.on("end", cleanup);
+      reply.on("close", cleanup);
+      reply.on("error", () => {
+        cleanup();
+        if (!res.destroyed) res.destroy();
+      });
+    });
+    upstreamReq.on("error", () => {
+      cleanup();
+      if (!res.headersSent) {
+        writeError(
+          res,
+          502,
+          "UPSTREAM_ERROR",
+          "Upstream LiveKit signaling request failed.",
+        );
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
+    res.on("close", () => {
+      cleanup();
+      if (!res.writableEnded) upstreamReq.destroy();
+    });
+    req.pipe(upstreamReq);
+  }
+
+  #handleLiveKitUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    pathname: string,
+    search: string,
+  ): void {
+    const deviceId = this.#authenticateLiveKitProxyRequest(req, search);
+    if (!deviceId) {
+      rejectUpgrade(socket, 401, "Unauthorized");
+      return;
+    }
+    const target = this.#resolveLoopbackLiveKitTarget();
+    if (!target) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
+    if (socket.destroyed) return;
+
+    const subPath = pathname.slice("/companion/v1/livekit-rtc".length) || "/";
+    const isHttps = target.protocol === "https:" || target.protocol === "wss:";
+    const requester = isHttps ? https.request : http.request;
+    const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
+      connection: "Upgrade",
+      upgrade: "websocket",
+    });
+
+    const upstreamReq = requester({
+      protocol: isHttps ? "https:" : "http:",
+      hostname: target.hostname,
+      port: target.port || (isHttps ? 443 : 80),
+      method: req.method ?? "GET",
+      path: `${subPath}${search}`,
+      headers: upstreamHeaders,
+      agent: false,
+    });
+
+    let upstreamSocketRef: Duplex | undefined;
+    let upgraded = false;
+    let cleanedUp = false;
+    const cleanup = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      this.#untrackConnection(connId);
+    };
+    const teardown = (): void => {
+      cleanup();
+      if (!upstreamReq.destroyed) upstreamReq.destroy();
+      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
+        upstreamSocketRef.destroy();
+      }
+      if (!socket.destroyed) socket.destroy();
+    };
+    const connId = this.#trackConnection({
+      deviceId,
+      kind: "ws",
+      destroy: teardown,
+    });
+    socket.once("close", teardown);
+    socket.once("error", teardown);
+
+    upstreamReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
+      if (cleanedUp || socket.destroyed) {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        teardown();
+        return;
+      }
+      upgraded = true;
+      upstreamSocketRef = upstreamSocket;
+      const lines = [
+        `HTTP/1.1 101 ${reply.statusMessage || "Switching Protocols"}`,
+      ];
+      for (let i = 0; i < reply.rawHeaders.length; i += 2) {
+        const name = reply.rawHeaders[i]!;
+        const value = reply.rawHeaders[i + 1]!;
+        if (name.toLowerCase() === "set-cookie") continue;
+        lines.push(`${name}: ${value}`);
+      }
+      socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+      if (upstreamHead.length > 0) socket.write(upstreamHead);
+      if (head.length > 0) upstreamSocket.write(head);
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+      upstreamSocket.once("close", teardown);
+      upstreamSocket.once("error", teardown);
+    });
+    upstreamReq.on("response", (reply) => {
+      reply.resume();
+      if (cleanedUp) return;
+      cleanup();
+      rejectUpgrade(
+        socket,
+        reply.statusCode ?? 502,
+        reply.statusMessage ?? "Bad Gateway",
+      );
+    });
+    upstreamReq.on("error", () => {
+      if (cleanedUp) return;
+      cleanup();
+      rejectUpgrade(socket, 502, "Bad Gateway");
+    });
+    upstreamReq.once("close", () => {
+      if (!upgraded && !cleanedUp) teardown();
+    });
     upstreamReq.end();
   }
 }

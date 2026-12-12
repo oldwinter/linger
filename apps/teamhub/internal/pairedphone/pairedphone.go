@@ -311,6 +311,82 @@ func (s *Service) PhoneForSession(ctx context.Context, sessionID string) (string
 	return row.ID, nil
 }
 
+// EnsureCompanionPhone binds a Desktop Companion paired device's dedicated
+// session to an approved paired_phones row so push grants, push preferences,
+// and Live Activity grants work over Desktop Companion without weakening the
+// browser PHONE_ONLY boundary.
+func (s *Service) EnsureCompanionPhone(ctx context.Context, accountID, sessionID, deviceID, deviceName, platform string) (string, error) {
+	if existing, err := s.PhoneForSession(ctx, sessionID); err == nil {
+		return existing, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return "", err
+	}
+	if platform != "ios" && platform != "android" {
+		return "", ErrNotFound
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" || len(deviceID) > 128 {
+		return "", ErrNotFound
+	}
+	name := strings.TrimSpace(deviceName)
+	if name == "" || utf8.RuneCountInString(name) > maxNameLength {
+		name = "Phone"
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return "", fmt.Errorf("begin ensure companion phone: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	q := store.New(tx)
+
+	if row, err := q.GetPairedPhoneBySession(ctx, pgtype.Text{String: sessionID, Valid: true}); err == nil {
+		return row.ID, nil
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return "", fmt.Errorf("read companion phone by session: %w", err)
+	}
+
+	keyDigest := sha256.Sum256([]byte("companion:" + accountID + ":" + deviceID))
+	row, err := q.GetPairedPhoneByKey(ctx, keyDigest[:])
+	switch {
+	case err == nil && row.AccountID == accountID && !row.RemovedAt.Valid && row.ApprovedAt.Valid:
+		if err := q.ReplacePairedPhoneSession(ctx, store.ReplacePairedPhoneSessionParams{
+			ID: row.ID, SessionID: pgtype.Text{String: sessionID, Valid: true},
+		}); err != nil {
+			return "", fmt.Errorf("bind companion phone session: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return "", fmt.Errorf("commit companion phone bind: %w", err)
+		}
+		return row.ID, nil
+	case err == nil:
+		// Previous record was removed or unapproved; mint a fresh synthetic key
+		// scoped to this session so re-paired Companion devices never collide.
+		keyDigest = sha256.Sum256([]byte("companion:" + accountID + ":" + deviceID + ":" + sessionID))
+	case !errors.Is(err, pgx.ErrNoRows):
+		return "", fmt.Errorf("read companion phone by key: %w", err)
+	}
+
+	phoneID, err := q.CreatePendingPairedPhone(ctx, store.CreatePendingPairedPhoneParams{
+		ID: idgen.New("phone"), AccountID: accountID, PublicKey: keyDigest[:],
+		Name: name, Platform: platform, ConfirmationCode: "000000",
+	})
+	if err != nil {
+		return "", fmt.Errorf("create companion phone: %w", err)
+	}
+	if _, err := q.ApprovePairedPhone(ctx, store.ApprovePairedPhoneParams{
+		ID: phoneID, AccountID: accountID,
+		SessionID:       pgtype.Text{String: sessionID, Valid: true},
+		PendingLifetime: interval(PendingLifetime),
+	}); err != nil {
+		return "", fmt.Errorf("approve companion phone: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("commit companion phone: %w", err)
+	}
+	return phoneID, nil
+}
+
 // SetPushGrant saves or clears (empty grant) the push grant a phone obtained
 // from the Push Service at serviceURL for this computer.
 func (s *Service) SetPushGrant(ctx context.Context, phoneID, grant, serviceURL string) error {

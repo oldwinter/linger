@@ -225,4 +225,20 @@
     <string name="avatar_family_note">Notes</string>
     <string name="avatar_family_beat">Beats</string>
     <string name="avatar_family_band">Band</string>
+
+    <!-- Pairing verification, connection status & session recovery -->
+    <string name="connect_relay_verify_title">Verify on your computer</string>
+    <string name="connect_relay_verify_hint">Open Settings &#8594; Phones on your computer and click Approve only if it shows this exact code.</string>
+    <string name="connect_relay_verify_waiting">Waiting for approval…</string>
+    <string name="connect_pin_window_closed">Pairing window is closed on your computer. Open Settings &#8594; Phones to enable pairing.</string>
+    <string name="status_reconnecting">Reconnecting</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_expired">Expired</string>
+    <string name="more_host_reconnecting_subtitle">Reconnecting to host…</string>
+    <string name="more_host_disconnected_subtitle">Not connected to host</string>
+    <string name="more_host_expired_subtitle">Session expired or device revoked</string>
+    <string name="more_reconnect_action">Reconnect</string>
+    <string name="session_expired_banner">This device was revoked or its session expired.</string>
+    <string name="session_expired_repair_action">Re-pair Device</string>
+    <string name="session_expired_reconnect_action">Reconnect</string>
 </resources>

@@ -225,4 +225,20 @@
     <string name="avatar_family_note">音符</string>
     <string name="avatar_family_beat">节拍</string>
     <string name="avatar_family_band">乐队</string>
+
+    <!-- Pairing verification, connection status & session recovery -->
+    <string name="connect_relay_verify_title">在电脑上核对确认码</string>
+    <string name="connect_relay_verify_hint">在电脑上打开「设置 → 手机」，仅当显示的确认码完全一致时点击「批准」。</string>
+    <string name="connect_relay_verify_waiting">正在等待电脑批准…</string>
+    <string name="connect_pin_window_closed">电脑端的配对窗口已关闭，请打开「设置 → 手机」开启配对。</string>
+    <string name="status_reconnecting">重连中</string>
+    <string name="status_disconnected">未连接</string>
+    <string name="status_expired">已失效</string>
+    <string name="more_host_reconnecting_subtitle">正在重新连接主机…</string>
+    <string name="more_host_disconnected_subtitle">尚未连接到主机</string>
+    <string name="more_host_expired_subtitle">会话已过期或设备已被撤销</string>
+    <string name="more_reconnect_action">重新连接</string>
+    <string name="session_expired_banner">此设备已被撤销或会话已过期。</string>
+    <string name="session_expired_repair_action">重新配对</string>
+    <string name="session_expired_reconnect_action">重连</string>
 </resources>

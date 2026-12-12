@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   discoverAddresses,
   extractHostName,
+  isAllowedHostHeader,
   isBenchmarkOrProxyTunIpv4,
   isIpv6LinkLocal,
   isIpv6Loopback,
@@ -185,5 +186,43 @@ describe("companion network address discovery", () => {
     expect(isIpv6Loopback("::1")).toBe(true);
     expect(isIpv6Loopback("0:0:0:0:0:0:0:1")).toBe(true);
     expect(isIpv6Loopback("::2")).toBe(false);
+  });
+
+  it("filters vmenet/br-/tun/tap/cni/podman/vboxnet/tailscale/wg interfaces and honors discovered Tailscale MagicDNS names", () => {
+    for (const name of [
+      "vmenet0",
+      "br-a1b2c3d4",
+      "tun0",
+      "tap0",
+      "cni0",
+      "podman0",
+      "vboxnet0",
+      "tailscale0",
+      "wg0",
+    ]) {
+      expect(isVirtualOrNonLanInterface(name)).toBe(true);
+    }
+
+    const discovered = discoverAddresses({
+      en0: [iface("192.168.0.100", "IPv4")],
+      vmenet0: [iface("192.168.64.2", "IPv4")],
+      "br-1234abcd": [iface("172.19.0.1", "IPv4")],
+      tailscale0: [iface("100.69.249.28", "IPv4")],
+      podman0: [iface("10.88.0.1", "IPv4")],
+    });
+    expect(discovered.lan).toEqual(["192.168.0.100"]);
+    expect(discovered.tailscale).toEqual(["100.69.249.28"]);
+
+    const opts = {
+      localIps: new Set<string>(["127.0.0.1", "100.69.249.28"]),
+      hostname: "Cdds-MacBook-Pro.local",
+      tailscaleDnsNames: ["mac-studio.tail1234.ts.net"],
+    };
+    expect(isAllowedHostHeader("mac-studio.tail1234.ts.net:48210", opts)).toBe(
+      true,
+    );
+    expect(isAllowedHostHeader("other-box.tail1234.ts.net:48210", opts)).toBe(
+      false,
+    );
   });
 });

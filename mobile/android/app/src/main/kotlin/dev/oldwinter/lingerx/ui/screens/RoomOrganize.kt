@@ -55,6 +55,7 @@ import dev.oldwinter.lingerx.core.RoomSectionKind
 import dev.oldwinter.lingerx.core.RoomSectionUi
 import dev.oldwinter.lingerx.core.RoomSidebarOrganizationDto
 import dev.oldwinter.lingerx.core.RoomSortMode
+import dev.oldwinter.lingerx.core.stripMarkdownPreview
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
@@ -337,7 +338,8 @@ internal fun ArchivedRoomRow(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val preview = room.latestMessage?.let { msg ->
-        if (room.isGroup && msg.author.displayName.isNotBlank()) "${msg.author.displayName}: ${msg.rawMessage}" else msg.rawMessage
+        val body = stripMarkdownPreview(msg.rawMessage)
+        if (room.isGroup && msg.author.displayName.isNotBlank()) "${msg.author.displayName}: $body" else body
     }.orEmpty()
 
     Row(
