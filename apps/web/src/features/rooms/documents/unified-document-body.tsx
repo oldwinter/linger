@@ -248,7 +248,7 @@ function UnifiedDocumentEditorLayout({
         onCanvasSentChange={onCanvasSentChange}
         onCanvasTargetChange={onCanvasTargetChange}
         onCommentsOpenChange={setCommentsOpen}
-        onHeadingsChange={setHeadings}
+        onHeadingsChange={model.tocOpen ? setHeadings : undefined}
         onReadOnlySessionResync={resyncSession}
         roomId={roomId}
         session={session}
@@ -496,7 +496,7 @@ function ActiveRoomDocumentEditor({
   editorRef: MutableRefObject<RoomDocumentEditor | null>;
   onCanvasSentChange: (sent: boolean) => void;
   onCanvasTargetChange: (target?: string) => void;
-  onHeadingsChange: (headings: RoomDocumentHeading[]) => void;
+  onHeadingsChange?: (headings: RoomDocumentHeading[]) => void;
   onCommentsOpenChange: (open: boolean) => void;
   onReadOnlySessionResync: () => void;
   roomId?: string;

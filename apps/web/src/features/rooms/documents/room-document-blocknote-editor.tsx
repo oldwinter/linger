@@ -452,6 +452,25 @@ export function RoomDocumentBlockNoteEditor({
     }, TEXT_COUNT_INTERVAL_MS - elapsed);
   };
   const knowledgeTitle = editable ? undefined : knowledgeDocumentTitle;
+  const reportHeadings = useCallback(
+    (target: RoomDocumentEditor) => {
+      if (!onHeadingsChange) return;
+      const nextHeadings = extractDocumentHeadings(
+        target.document,
+        knowledgeTitle === undefined
+          ? undefined
+          : knowledgeHiddenBlockIds(target.document, knowledgeTitle),
+      );
+      if (
+        lastReportedHeadingsRef.current === null ||
+        !documentHeadingsEqual(lastReportedHeadingsRef.current, nextHeadings)
+      ) {
+        lastReportedHeadingsRef.current = nextHeadings;
+        onHeadingsChange(nextHeadings);
+      }
+    },
+    [knowledgeTitle, onHeadingsChange],
+  );
   const knowledge = useKnowledgePresentation(editor, knowledgeTitle);
   const { agentEditing, canvas } = useCanvas(editor, session.awareness);
   const canvasRule = canvasHiddenBlockRule(knowledge.scope, canvas);
@@ -466,7 +485,6 @@ export function RoomDocumentBlockNoteEditor({
   useLayoutEffect(() => {
     editorRef.current = editor;
     if (surfaceEditorRef) surfaceEditorRef.current = editor;
-    lastReportedHeadingsRef.current = null;
     setIsEmptyDocument(roomDocumentBlocksAreEmpty(editor.document));
     // The mount count is not a typing update, so it leaves the throttle window
     // open and the first edit after opening still counts at once.
@@ -483,6 +501,10 @@ export function RoomDocumentBlockNoteEditor({
       }
     };
   }, [editor, surfaceEditorRef]);
+  useLayoutEffect(() => {
+    lastReportedHeadingsRef.current = null;
+    reportHeadings(editor);
+  }, [editor, reportHeadings]);
 
   return (
     <section
@@ -592,27 +614,7 @@ export function RoomDocumentBlockNoteEditor({
             roomDocumentBlocksAreEmpty(changedEditor.document),
           );
           scheduleTextCount(changedEditor);
-          if (onHeadingsChange) {
-            const nextHeadings = extractDocumentHeadings(
-              changedEditor.document,
-              knowledgeTitle === undefined
-                ? undefined
-                : knowledgeHiddenBlockIds(
-                    changedEditor.document,
-                    knowledgeTitle,
-                  ),
-            );
-            if (
-              lastReportedHeadingsRef.current === null ||
-              !documentHeadingsEqual(
-                lastReportedHeadingsRef.current,
-                nextHeadings,
-              )
-            ) {
-              lastReportedHeadingsRef.current = nextHeadings;
-              onHeadingsChange(nextHeadings);
-            }
-          }
+          reportHeadings(changedEditor);
         }}
         slashMenu={false}
         theme={resolvedTheme}
