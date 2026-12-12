@@ -783,6 +783,7 @@ function MessageComposerView({
             <Button
               size="compact"
               tone="ghost"
+              data-voice-risk="never"
               aria-label={t(composerMessages.removeFile, {
                 name: reference.token,
               })}

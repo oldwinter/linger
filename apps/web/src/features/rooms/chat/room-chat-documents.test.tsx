@@ -629,6 +629,7 @@ describe("Room Chat", () => {
       const remove = await screen.findByRole("button", {
         name: "Remove @plan",
       });
+      expect(remove).toHaveAttribute("data-voice-risk", "never");
       if (status === 503) {
         fireEvent.click(screen.getByRole("button", { name: "Retry" }));
         await waitFor(() => expect(remove).not.toBeInTheDocument());
