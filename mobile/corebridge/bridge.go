@@ -169,6 +169,7 @@ func StartWithOptions(cfgJSON []byte, host HostBridge, opts StartOptions) (*Runt
 		DataDir:                 dataDir,
 		DeviceName:              strings.TrimSpace(cfg.DeviceName),
 		CacheOpener:             opts.CacheOpener,
+		OnPocketSync:            rt.syncPendingPocket,
 		Updater:                 updMgr,
 		PushProvider:            rt.pushProv,
 		AndroidProgressNotifier: progressNotifier,

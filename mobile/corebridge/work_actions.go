@@ -107,17 +107,19 @@ type workPocketOutboxPayload struct {
 	ExpectedUpdatedAt *string `json:"expected_updated_at,omitempty"`
 }
 
-type workPocketMemJob struct {
-	IdempotencyKey string
-	Payload        workPocketOutboxPayload
+type pocketDraft struct {
+	workPocketOutboxPayload
+	id        int64
+	createdAt time.Time
 }
 
 type workActionState struct {
 	mu             sync.Mutex
 	pocketMu       sync.Mutex
-	memOutbox      []workPocketMemJob
+	pocketCache    *cache.Store
+	pocketTenant   string
 	pocketToday    string
-	pocketExpected map[string]*string // tenantID -> expected_updated_at
+	pocketExpected *string
 	demo           *workDemoData
 }
 
@@ -148,9 +150,7 @@ func (r *Runtime) workState() *workActionState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.work == nil {
-		r.work = &workActionState{
-			pocketExpected: map[string]*string{},
-		}
+		r.work = &workActionState{}
 	}
 	return r.work
 }
@@ -1553,126 +1553,106 @@ func (r *Runtime) handleWorkPocketList(ctx context.Context, payload json.RawMess
 	ws.pocketMu.Lock()
 	defer ws.pocketMu.Unlock()
 
-	snap := r.store.Snapshot()
-	tenantID := strings.TrimSpace(snap.TenantID)
-	client := r.store.Client()
-
-	if p.ReloadLatest {
-		r.clearPocketOutbox(ctx, tenantID)
+	session := r.store.OutboxSession()
+	ws.bindPocketSession(session)
+	drafts, err := loadPocketDrafts(ctx, session)
+	if err != nil {
+		return nil, "ACTION_FAILED", err
 	}
-
-	if client == nil || tenantID == "" || !snap.Online {
-		return r.buildOfflinePocketList(ctx, tenantID, snap), "", nil
+	var page api.PocketNoteRecordPage
+	var listErr error
+	if session.Client != nil && session.TenantID != "" && session.Online {
+		page, listErr = session.Client.ListPocketNotesC2(ctx, session.TenantID, limit, strings.TrimSpace(p.Cursor))
 	}
-
-	var drainErr error
-	var drainConflict bool
-	if syncOutbox && !p.ReloadLatest {
-		drainErr, drainConflict = r.drainPocketOutboxLocked(ctx, client, tenantID)
+	online := strings.TrimSpace(page.Today) != "" && listErr == nil
+	if online {
+		ws.pocketToday = page.Today
+	} else {
+		if session.Cache != nil && session.TenantID != "" {
+			notes, err := session.Cache.ListPocketNotes(ctx, session.TenantID)
+			if err != nil {
+				return nil, "ACTION_FAILED", err
+			}
+			for _, note := range notes {
+				page.Items = append(page.Items, api.PocketNoteRecord{Date: note.NoteDate, Text: note.Body, UpdatedAt: note.UpdatedAt})
+			}
+		}
+		// During offline cold start the last known server day can differ from the phone's day.
+		if ws.pocketToday == "" && len(drafts) > 0 {
+			last := drafts[len(drafts)-1]
+			if last.createdAt.Local().Format(time.DateOnly) == time.Now().Format(time.DateOnly) {
+				ws.pocketToday = last.Date
+			}
+		}
 	}
-
-	np, listErr := client.ListPocketNotesC2(ctx, tenantID, limit, strings.TrimSpace(p.Cursor))
+	today := ws.today()
+	serverText, expected := findTodayPocketMeta(page.Items, today)
+	out := WorkPocketListResultDTO{Today: today, TodayText: serverText, ServerText: serverText, ExpectedUpdatedAt: expected, SaveState: "saved", Offline: !online}
 	if listErr != nil {
-		out := r.buildOfflinePocketList(ctx, tenantID, snap)
-		if out.Error == "" {
-			out.Error = api.PresentError(listErr)
-		}
-		return out, "", nil
+		out.Error = api.PresentError(listErr)
 	}
-
-	today := strings.TrimSpace(np.Today)
-	if today == "" {
-		today = r.pocketTodayDate()
-	}
-	ws.mu.Lock()
-	ws.pocketToday = today
-	ws.mu.Unlock()
-
-	pendingCount, latestOutbox := r.inspectPocketOutbox(ctx, tenantID)
-	serverTodayText, serverExpected := findTodayPocketMeta(np.Items, today)
-
-	if pendingCount > 0 || drainConflict {
-		// Preserve unsynced or conflicted local today draft while refreshing past days cleanly.
-		localText := serverTodayText
-		var localExpected *string
-		if latestOutbox != nil {
-			localText = latestOutbox.Text
-			localExpected = cloneWorkStringPtr(latestOutbox.ExpectedUpdatedAt)
+	for _, draft := range drafts {
+		local := api.PocketNoteRecord{Date: draft.Date, Text: draft.Text, UpdatedAt: draft.createdAt}
+		if draft.Date != today {
+			// TeamHub only supports PUT /today. Keep older drafts visible in history.
+			page.Items = mergePocketRecord(page.Items, local)
+			continue
 		}
-		merged := make([]api.PocketNoteRecord, 0, len(np.Items)+1)
-		merged = append(merged, api.PocketNoteRecord{
-			Date:      today,
-			Text:      localText,
-			UpdatedAt: time.Now().UTC(),
-		})
-		pastCache := make([]api.PocketNote, 0, len(np.Items))
-		for _, it := range np.Items {
-			if it.Date == today {
+		if online && p.Cursor == "" && (p.ReloadLatest || syncOutbox) {
+			// A lost PUT response may have left a committed note and an unacknowledged job.
+			// Only discard after reading the server's current page or completing the PUT.
+			var putErr error
+			if !p.ReloadLatest && serverText != draft.Text {
+				var saved api.PocketNoteRecord
+				revision := draft.ExpectedUpdatedAt
+				if revision == nil {
+					// Even an explicit overwrite should only replace the version we just read.
+					revision = expected
+				}
+				saved, putErr = session.Client.PutTodayPocketNoteWithExpected(ctx, session.TenantID, draft.Text, revision)
+				if putErr == nil {
+					page.Items = mergePocketRecord(page.Items, saved)
+					out.TodayText, out.ExpectedUpdatedAt = findTodayPocketMeta(page.Items, today)
+					out.ServerText = out.TodayText
+				}
+			}
+			if putErr == nil {
+				if err := session.Cache.AckOutbox(ctx, draft.id); err != nil {
+					return nil, "ACTION_FAILED", err
+				}
 				continue
 			}
-			merged = append(merged, it)
-			pastCache = append(pastCache, it.ToPocketNote())
-		}
-		if cs := r.store.Cache(); cs != nil && len(pastCache) > 0 {
-			_ = cs.UpsertPocketNotes(ctx, tenantID, pastCache)
-		}
-		saveState := "saved_offline"
-		errMsg := ""
-		if drainConflict {
-			saveState = "conflict"
-			if drainErr != nil {
-				errMsg = api.PresentError(drainErr)
+			// Conflicts require an explicit user decision and never expire after N retries.
+			out.Error = api.PresentError(putErr)
+			out.Conflict = isPocketNoteConflictErr(putErr)
+			out.SaveState = "error"
+			if out.Conflict {
+				out.SaveState = "conflict"
 			}
-		} else if drainErr != nil {
-			saveState = "error"
-			errMsg = api.PresentError(drainErr)
+			_ = session.Cache.MarkOutboxAttempt(ctx, draft.id, out.Error)
+		} else {
+			out.SaveState = "saved_offline"
 		}
-		ws.mu.Lock()
-		if localExpected != nil {
-			ws.pocketExpected[tenantID] = cloneWorkStringPtr(localExpected)
-		}
-		ws.mu.Unlock()
-		return WorkPocketListResultDTO{
-			Today:             today,
-			Items:             nonNilSlice(merged),
-			TodayText:         localText,
-			ServerText:        serverTodayText,
-			ExpectedUpdatedAt: localExpected,
-			SaveState:         saveState,
-			OutboxPending:     pendingCount,
-			Conflict:          drainConflict,
-			Error:             errMsg,
-		}, "", nil
+		out.OutboxPending++
+		out.TodayText = draft.Text
+		out.ExpectedUpdatedAt = draft.ExpectedUpdatedAt
+		page.Items = mergePocketRecord(page.Items, local)
 	}
-
-	// Clean server sync: persist all notes to local cache and update precondition.
-	if cs := r.store.Cache(); cs != nil {
-		conv := make([]api.PocketNote, 0, len(np.Items)+1)
+	if online && session.Cache != nil {
+		notes := make([]api.PocketNote, 0, len(page.Items)+1)
 		hasToday := false
-		for _, it := range np.Items {
-			if it.Date == today {
-				hasToday = true
-			}
-			conv = append(conv, it.ToPocketNote())
+		for _, it := range page.Items {
+			hasToday = hasToday || it.Date == today
+			notes = append(notes, it.ToPocketNote())
 		}
-		if !hasToday && today != "" {
-			conv = append(conv, api.PocketNote{NoteDate: today, Body: ""})
+		if !hasToday && p.Cursor == "" {
+			notes = append(notes, api.PocketNote{NoteDate: today})
 		}
-		_ = cs.UpsertPocketNotes(ctx, tenantID, conv)
+		_ = session.Cache.UpsertPocketNotes(ctx, session.TenantID, notes)
 	}
-	ws.mu.Lock()
-	ws.pocketExpected[tenantID] = cloneWorkStringPtr(serverExpected)
-	ws.mu.Unlock()
-
-	return WorkPocketListResultDTO{
-		Today:             today,
-		Items:             nonNilSlice(np.Items),
-		TodayText:         serverTodayText,
-		ServerText:        serverTodayText,
-		ExpectedUpdatedAt: serverExpected,
-		SaveState:         "saved",
-		OutboxPending:     0,
-	}, "", nil
+	ws.pocketExpected = cloneWorkStringPtr(out.ExpectedUpdatedAt)
+	out.Items = nonNilSlice(page.Items)
+	return out, "", nil
 }
 
 func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -1729,95 +1709,85 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 	ws.pocketMu.Lock()
 	defer ws.pocketMu.Unlock()
 
-	snap := r.store.Snapshot()
-	tenantID := strings.TrimSpace(snap.TenantID)
-	today := r.pocketTodayDate()
-
+	session := r.store.OutboxSession()
+	ws.bindPocketSession(session)
+	tenantID, client := session.TenantID, session.Client
+	if tenantID == "" {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: pocket note tenant unavailable")
+	}
+	today := ws.today()
+	drafts, err := loadPocketDrafts(ctx, session)
+	if err != nil {
+		return nil, "ACTION_FAILED", err
+	}
+	var previous pocketDraft
+	for _, draft := range drafts {
+		if draft.Date == today {
+			previous = draft
+		}
+	}
 	finalText := p.Text
 	if p.Append {
-		existing := r.currentLocalTodayPocketText(ctx, tenantID, today, snap)
+		existing := previous.Text
+		if previous.id == 0 && session.Cache != nil {
+			cached, err := session.Cache.ListPocketNotes(ctx, tenantID)
+			if err != nil {
+				return nil, "ACTION_FAILED", err
+			}
+			for _, note := range cached {
+				if note.NoteDate == today {
+					existing = note.Body
+					break
+				}
+			}
+		}
 		finalText = appendPocketLine(existing, p.Text)
 	}
-
 	var expected *string
 	if !p.ForceOverwrite {
-		if p.ExpectedUpdatedAt != nil {
-			expected = cloneWorkStringPtr(p.ExpectedUpdatedAt)
-		} else {
-			ws.mu.Lock()
-			expected = cloneWorkStringPtr(ws.pocketExpected[tenantID])
-			ws.mu.Unlock()
+		expected = p.ExpectedUpdatedAt
+		if expected == nil {
+			expected = ws.pocketExpected
+		}
+		if expected == nil && previous.id != 0 {
+			expected = previous.ExpectedUpdatedAt
 		}
 	}
-
-	// Always persist immediately into local SQLite pocket_notes cache so drafts survive restarts.
-	localUpdatedAt := time.Now().UTC()
-	if expected != nil && *expected != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, *expected); err == nil {
-			localUpdatedAt = parsed
+	var saved api.PocketNoteRecord
+	if session.Online && client != nil {
+		saved, err = client.PutTodayPocketNoteWithExpected(ctx, tenantID, finalText, expected)
+	}
+	if !session.Online || client == nil || err != nil {
+		if session.Cache == nil {
+			return nil, "ACTION_FAILED", errors.New("corebridge: offline storage unavailable")
 		}
-	}
-	localNote := api.PocketNoteRecord{
-		Date:      today,
-		Text:      finalText,
-		UpdatedAt: localUpdatedAt,
-	}
-	if cs := r.store.Cache(); cs != nil && tenantID != "" {
-		_ = cs.UpsertPocketNotes(ctx, tenantID, []api.PocketNote{localNote.ToPocketNote()})
-	}
-
-	client := r.store.Client()
-	if !snap.Online || client == nil || tenantID == "" {
-		count := r.enqueuePocketOutbox(ctx, tenantID, today, finalText, expected)
+		note := api.PocketNoteRecord{Date: today, Text: finalText, UpdatedAt: time.Now().UTC()}
+		pl := workPocketOutboxPayload{TenantID: tenantID, Date: today, Text: finalText, ExpectedUpdatedAt: expected}
+		if qErr := session.Cache.QueuePocketDraft(ctx, tenantID, note.ToPocketNote(), previous.id, newWorkOutboxKey(), workPocketOutboxKind, pl); qErr != nil {
+			return nil, "ACTION_FAILED", qErr
+		}
+		out := WorkPocketSaveResultDTO{Note: note, SaveState: "saved_offline", ExpectedUpdatedAt: expected, OutboxPending: 1, QueuedOffline: true}
+		if err != nil && !api.IsHostUnreachableError(err) {
+			out.Error = api.PresentError(err)
+			out.SaveState = "error"
+			if isPocketNoteConflictErr(err) {
+				out.Conflict = true
+				out.QueuedOffline = false
+				out.SaveState = "conflict"
+				out.ServerText, out.ServerUpdatedAt = r.fetchLatestServerPocketToday(ctx, client, tenantID, today)
+			}
+		}
 		r.coalescer.MarkDirty("work")
-		return WorkPocketSaveResultDTO{
-			Note:              localNote,
-			SaveState:         "saved_offline",
-			ExpectedUpdatedAt: expected,
-			OutboxPending:     count,
-			QueuedOffline:     true,
-		}, "", nil
+		return out, "", nil
 	}
-
-	saved, err := client.PutTodayPocketNoteWithExpected(ctx, tenantID, finalText, expected)
-	if err != nil {
-		if isPocketNoteConflictErr(err) {
-			count := r.enqueuePocketOutbox(ctx, tenantID, today, finalText, expected)
-			serverText, serverUpdated := r.fetchLatestServerPocketToday(ctx, client, tenantID, today)
-			return WorkPocketSaveResultDTO{
-				Note:              localNote,
-				SaveState:         "conflict",
-				ExpectedUpdatedAt: expected,
-				ServerText:        serverText,
-				ServerUpdatedAt:   serverUpdated,
-				OutboxPending:     count,
-				Conflict:          true,
-				Error:             api.PresentError(err),
-			}, "", nil
+	if session.Cache != nil {
+		if previous.id != 0 {
+			if err := session.Cache.AckOutbox(ctx, previous.id); err != nil {
+				return nil, "ACTION_FAILED", err
+			}
 		}
-
-		// Queue in outbox on network or transient server failure so edits are never lost.
-		count := r.enqueuePocketOutbox(ctx, tenantID, today, finalText, expected)
-		saveState := "saved_offline"
-		errMsg := ""
-		if r.store.Snapshot().Online {
-			saveState = "error"
-			errMsg = api.PresentError(err)
-		}
-		return WorkPocketSaveResultDTO{
-			Note:              localNote,
-			SaveState:         saveState,
-			ExpectedUpdatedAt: expected,
-			OutboxPending:     count,
-			QueuedOffline:     true,
-			Error:             errMsg,
-		}, "", nil
+		_ = session.Cache.UpsertPocketNotes(ctx, tenantID, []api.PocketNote{saved.ToPocketNote()})
 	}
-
-	if cs := r.store.Cache(); cs != nil {
-		_ = cs.UpsertPocketNotes(ctx, tenantID, []api.PocketNote{saved.ToPocketNote()})
-	}
-	r.clearPocketOutbox(ctx, tenantID)
 
 	var nextExpected *string
 	if finalText == "" {
@@ -1827,12 +1797,10 @@ func (r *Runtime) handleWorkPocketSave(ctx context.Context, payload json.RawMess
 		ts := saved.UpdatedAt.UTC().Format(time.RFC3339Nano)
 		nextExpected = &ts
 	}
-	ws.mu.Lock()
-	ws.pocketExpected[tenantID] = cloneWorkStringPtr(nextExpected)
+	ws.pocketExpected = cloneWorkStringPtr(nextExpected)
 	if saved.Date != "" {
 		ws.pocketToday = saved.Date
 	}
-	ws.mu.Unlock()
 	r.coalescer.MarkDirty("work")
 
 	return WorkPocketSaveResultDTO{
@@ -1977,182 +1945,80 @@ func (r *Runtime) handleWorkPocketSendToAnotherMe(ctx context.Context, payload j
 
 // --- Pocket Outbox & Cache Helpers ---
 
-func (r *Runtime) drainPocketOutboxLocked(ctx context.Context, client *api.Client, tenantID string) (error, bool) {
-	ws := r.workState()
-	if cs := r.store.Cache(); cs != nil {
-		_, err := cs.DrainOutboxByKind(ctx, workPocketOutboxKind, func(dCtx context.Context, item cache.OutboxItem) error {
-			var pl workPocketOutboxPayload
-			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
-				return uErr
-			}
-			tid := strings.TrimSpace(pl.TenantID)
-			if tid == "" {
-				tid = tenantID
-			}
-			saved, putErr := client.PutTodayPocketNoteWithExpected(dCtx, tid, pl.Text, pl.ExpectedUpdatedAt)
-			if putErr != nil {
-				return putErr
-			}
-			_ = cs.UpsertPocketNotes(dCtx, tid, []api.PocketNote{saved.ToPocketNote()})
-			r.recordPocketExpected(tid, pl.Text, saved.UpdatedAt)
-			return nil
-		})
-		if err != nil {
-			return err, isPocketNoteConflictErr(err)
-		}
+// Reconnect can happen without the Work tab being visible. Avoid a network
+// round trip when there is nothing to replay.
+func (r *Runtime) syncPendingPocket(ctx context.Context) {
+	if !r.beginOp() {
+		return
 	}
-
-	ws.mu.Lock()
-	mem := append([]workPocketMemJob(nil), ws.memOutbox...)
-	ws.mu.Unlock()
-	for _, job := range mem {
-		tid := strings.TrimSpace(job.Payload.TenantID)
-		if tid == "" {
-			tid = tenantID
-		}
-		saved, putErr := client.PutTodayPocketNoteWithExpected(ctx, tid, job.Payload.Text, job.Payload.ExpectedUpdatedAt)
-		if putErr != nil {
-			return putErr, isPocketNoteConflictErr(putErr)
-		}
-		if cs := r.store.Cache(); cs != nil {
-			_ = cs.UpsertPocketNotes(ctx, tid, []api.PocketNote{saved.ToPocketNote()})
-		}
-		r.recordPocketExpected(tid, job.Payload.Text, saved.UpdatedAt)
-		ws.mu.Lock()
-		kept := ws.memOutbox[:0]
-		for _, cur := range ws.memOutbox {
-			if cur.IdempotencyKey != job.IdempotencyKey {
-				kept = append(kept, cur)
-			}
-		}
-		ws.memOutbox = kept
-		ws.mu.Unlock()
+	defer r.inflight.Done()
+	session := r.store.OutboxSession()
+	if !session.Online || session.Client == nil {
+		return
 	}
-	return nil, false
+	drafts, err := loadPocketDrafts(ctx, session)
+	if err != nil || len(drafts) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultDispatchTimeout)
+	defer cancel()
+	if _, _, err := r.handleWorkPocketList(ctx, nil); err == nil {
+		r.coalescer.MarkDirty("work")
+	}
 }
 
-func (r *Runtime) enqueuePocketOutbox(ctx context.Context, tenantID, noteDate, text string, expected *string) int {
-	pl := workPocketOutboxPayload{
-		TenantID:          tenantID,
-		Date:              noteDate,
-		Text:              text,
-		ExpectedUpdatedAt: cloneWorkStringPtr(expected),
+// Call with pocketMu held. A previous host's server date or revision must
+// never be used for a different host, even when the tenant ID is the same.
+func (ws *workActionState) bindPocketSession(session state.OutboxSession) {
+	if ws.pocketCache != session.Cache || ws.pocketTenant != session.TenantID {
+		ws.pocketCache, ws.pocketTenant = session.Cache, session.TenantID
+		ws.pocketToday, ws.pocketExpected = "", nil
 	}
-	if cs := r.store.Cache(); cs != nil {
-		if existing, err := cs.ListOutboxByKind(ctx, workPocketOutboxKind); err == nil {
-			for _, it := range existing {
-				if it.TargetID == tenantID {
-					_ = cs.AckOutbox(ctx, it.ID)
-				}
-			}
-		}
-		_ = cs.EnqueueOutbox(ctx, newWorkOutboxKey(), workPocketOutboxKind, tenantID, pl)
-		if items, err := cs.ListOutboxByKind(ctx, workPocketOutboxKind); err == nil {
-			return len(items)
-		}
-		return 1
-	}
-	ws := r.workState()
-	ws.mu.Lock()
-	ws.memOutbox = []workPocketMemJob{{IdempotencyKey: newWorkOutboxKey(), Payload: pl}}
-	n := len(ws.memOutbox)
-	ws.mu.Unlock()
-	return n
 }
 
-func (r *Runtime) clearPocketOutbox(ctx context.Context, tenantID string) {
-	if cs := r.store.Cache(); cs != nil {
-		if existing, err := cs.ListOutboxByKind(ctx, workPocketOutboxKind); err == nil {
-			for _, it := range existing {
-				if tenantID == "" || it.TargetID == tenantID {
-					_ = cs.AckOutbox(ctx, it.ID)
-				}
-			}
-		}
+func (ws *workActionState) today() string {
+	if ws.pocketToday != "" {
+		return ws.pocketToday
 	}
-	ws := r.workState()
-	ws.mu.Lock()
-	ws.memOutbox = nil
-	ws.mu.Unlock()
+	return time.Now().Format(time.DateOnly)
 }
 
-func (r *Runtime) inspectPocketOutbox(ctx context.Context, tenantID string) (int, *workPocketOutboxPayload) {
-	var latest *workPocketOutboxPayload
-	count := 0
-	if cs := r.store.Cache(); cs != nil {
-		if items, err := cs.ListOutboxByKind(ctx, workPocketOutboxKind); err == nil {
-			for _, it := range items {
-				if tenantID != "" && it.TargetID != "" && it.TargetID != tenantID {
-					continue
-				}
-				count++
-				var pl workPocketOutboxPayload
-				if json.Unmarshal([]byte(it.PayloadJSON), &pl) == nil {
-					cp := pl
-					latest = &cp
-				}
-			}
-		}
+func loadPocketDrafts(ctx context.Context, session state.OutboxSession) ([]pocketDraft, error) {
+	if session.Cache == nil || session.TenantID == "" {
+		return nil, nil
 	}
-	ws := r.workState()
-	ws.mu.Lock()
-	for _, job := range ws.memOutbox {
-		if tenantID != "" && job.Payload.TenantID != "" && job.Payload.TenantID != tenantID {
+	items, err := session.Cache.ListOutboxByKind(ctx, workPocketOutboxKind)
+	if err != nil {
+		return nil, err
+	}
+	var drafts []pocketDraft
+	for _, item := range items {
+		if item.TargetID != session.TenantID {
 			continue
 		}
-		count++
-		cp := job.Payload
-		latest = &cp
+		draft := pocketDraft{id: item.ID, createdAt: item.CreatedAt}
+		if err := json.Unmarshal([]byte(item.PayloadJSON), &draft.workPocketOutboxPayload); err != nil {
+			return nil, err
+		}
+		if draft.TenantID != session.TenantID || draft.Date == "" {
+			return nil, errors.New("corebridge: invalid pocket draft")
+		}
+		drafts = append(drafts, draft)
 	}
-	ws.mu.Unlock()
-	return count, latest
+	return drafts, nil
 }
 
-func (r *Runtime) buildOfflinePocketList(ctx context.Context, tenantID string, snap state.Snapshot) WorkPocketListResultDTO {
-	today := r.pocketTodayDate()
-	var records []api.PocketNoteRecord
-	if cs := r.store.Cache(); cs != nil && tenantID != "" {
-		if cached, err := cs.ListPocketNotes(ctx, tenantID); err == nil {
-			for _, n := range cached {
-				records = append(records, api.PocketNoteRecord{
-					Date:      n.NoteDate,
-					Text:      n.Body,
-					UpdatedAt: n.UpdatedAt,
-				})
-			}
+func mergePocketRecord(items []api.PocketNoteRecord, note api.PocketNoteRecord) []api.PocketNoteRecord {
+	for i, it := range items {
+		if it.Date == note.Date {
+			items[i] = note
+			return items
+		}
+		if it.Date < note.Date {
+			return slices.Insert(items, i, note)
 		}
 	}
-	if len(records) == 0 {
-		for _, n := range snap.PocketNotes {
-			records = append(records, api.PocketNoteRecord{
-				Date:      n.NoteDate,
-				Text:      n.Body,
-				UpdatedAt: n.UpdatedAt,
-			})
-		}
-	}
-	pending, latestOutbox := r.inspectPocketOutbox(ctx, tenantID)
-	if latestOutbox != nil && latestOutbox.Date != "" {
-		today = latestOutbox.Date
-	}
-	todayText, expected := findTodayPocketMeta(records, today)
-	saveState := "saved"
-	if pending > 0 && latestOutbox != nil {
-		saveState = "saved_offline"
-		todayText = latestOutbox.Text
-		if latestOutbox.ExpectedUpdatedAt != nil {
-			expected = cloneWorkStringPtr(latestOutbox.ExpectedUpdatedAt)
-		}
-	}
-	return WorkPocketListResultDTO{
-		Today:             today,
-		Items:             nonNilSlice(records),
-		TodayText:         todayText,
-		ExpectedUpdatedAt: expected,
-		SaveState:         saveState,
-		OutboxPending:     pending,
-		Offline:           true,
-	}
+	return append(items, note)
 }
 
 func (r *Runtime) fetchLatestServerPocketToday(ctx context.Context, client *api.Client, tenantID, today string) (string, *string) {
@@ -2165,52 +2031,6 @@ func (r *Runtime) fetchLatestServerPocketToday(ctx context.Context, client *api.
 		target = today
 	}
 	return findTodayPocketMeta(np.Items, target)
-}
-
-func (r *Runtime) currentLocalTodayPocketText(ctx context.Context, tenantID, today string, snap state.Snapshot) string {
-	_, latestOutbox := r.inspectPocketOutbox(ctx, tenantID)
-	if latestOutbox != nil && (latestOutbox.Date == "" || latestOutbox.Date == today) {
-		return latestOutbox.Text
-	}
-	if cs := r.store.Cache(); cs != nil && tenantID != "" {
-		if notes, err := cs.ListPocketNotes(ctx, tenantID); err == nil {
-			for _, n := range notes {
-				if n.NoteDate == today {
-					return n.Body
-				}
-			}
-		}
-	}
-	for _, n := range snap.PocketNotes {
-		if n.NoteDate == today {
-			return n.Body
-		}
-	}
-	return ""
-}
-
-func (r *Runtime) recordPocketExpected(tenantID, text string, updatedAt time.Time) {
-	ws := r.workState()
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-	if text == "" {
-		empty := ""
-		ws.pocketExpected[tenantID] = &empty
-	} else if !updatedAt.IsZero() {
-		ts := updatedAt.UTC().Format(time.RFC3339Nano)
-		ws.pocketExpected[tenantID] = &ts
-	}
-}
-
-func (r *Runtime) pocketTodayDate() string {
-	ws := r.workState()
-	ws.mu.Lock()
-	td := ws.pocketToday
-	ws.mu.Unlock()
-	if td != "" {
-		return td
-	}
-	return time.Now().Format("2006-01-02")
 }
 
 // --- General Helpers ---

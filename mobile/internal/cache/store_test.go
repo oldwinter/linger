@@ -285,3 +285,35 @@ func TestOutboxPoisonPillQuarantineAndMaxAttempts(t *testing.T) {
 		t.Fatalf("expected empty outbox after quarantine, remaining=%+v", rem)
 	}
 }
+
+func TestPocketDraftReplacementRollsBackOnInsertFailure(t *testing.T) {
+	ctx := t.Context()
+	store, err := cache.Open(ctx, filepath.Join(t.TempDir(), "host.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	note := api.PocketNote{NoteDate: "2026-11-24", Body: "original"}
+	if err := store.QueuePocketDraft(ctx, "ten_1", note, 0, "first", "pocket_note.put", note); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := store.ListOutbox(ctx)
+	if err != nil || len(initial) != 1 {
+		t.Fatalf("initial: %v %v", initial, err)
+	}
+	if err := store.EnqueueOutbox(ctx, "used", "other", "ten_2", nil); err != nil {
+		t.Fatal(err)
+	}
+	note.Body = "new version"
+	if err := store.QueuePocketDraft(ctx, "ten_1", note, initial[0].ID, "used", "pocket_note.put", note); err == nil {
+		t.Fatal("expected duplicate key error")
+	}
+	got, err := store.ListOutbox(ctx)
+	if err != nil || len(got) != 2 || got[0] != initial[0] {
+		t.Fatalf("outbox: %v %v", got, err)
+	}
+	notes, err := store.ListPocketNotes(ctx, "ten_1")
+	if err != nil || len(notes) != 1 || notes[0].Body != "original" {
+		t.Fatalf("notes: %v %v", notes, err)
+	}
+}

@@ -89,10 +89,9 @@ func TestQuickAskConcurrentDrainDedupIdempotencyKeyAndPoisonPillIsolation(t *tes
 func TestInMemoryOutboxFallbacksAreBounded(t *testing.T) {
 	ctx := context.Background()
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
-	// No host connected -> no SQLite cache open -> exercises in-memory fallback slices.
+	// Only a store without a data directory can use the in-memory fallback.
 	store := state.NewAppStore(state.Options{
 		ConfigStore: cfgStore,
-		DataDir:     t.TempDir(),
 	})
 	defer store.Disconnect()
 

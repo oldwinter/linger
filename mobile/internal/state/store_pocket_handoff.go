@@ -24,10 +24,12 @@ const OutboxKindQuickAsk = "pocket_handoff.quick_ask"
 const maxMemOutboxItems = 64
 
 type quickAskOutboxPayload struct {
-	TenantID  string    `json:"tenant_id"`
-	Utterance string    `json:"utterance"`
-	Source    string    `json:"source"`
-	QueuedAt  time.Time `json:"queued_at"`
+	TenantID     string    `json:"tenant_id"`
+	Utterance    string    `json:"utterance"`
+	Source       string    `json:"source"`
+	QueuedAt     time.Time `json:"queued_at"`
+	IncludeAudio bool      `json:"include_audio,omitempty"`
+	TimeoutMs    int       `json:"timeout_ms,omitempty"`
 }
 
 type quickAskMemJob struct {
@@ -220,30 +222,46 @@ func (s *AppStore) SwitchHostByRelayOrID(ctx context.Context, hostID string) (bo
 }
 
 // QueueQuickAsk persists an offline Quick-Talk utterance into the SQLite outbox
-// (falling back to in-memory storage when no cache DB is open) so it drains
+// (in-memory only for stores without a data directory) so it drains
 // automatically to POST /v0/tenants/{tenantId}/quick-ask when the Mac wakes.
 func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) (int, error) {
-	utt := strings.TrimSpace(utterance)
+	return s.QueueQuickAskRequest(ctx, s.OutboxSession(), api.TenantQuickAskRequest{
+		Utterance:      utterance,
+		Source:         source,
+		IdempotencyKey: fmt.Sprintf("quickask_%d", time.Now().UnixNano()),
+	})
+}
+
+// QueueQuickAskRequest keeps the original request identity and parameters on ambiguous network failures.
+func (s *AppStore) QueueQuickAskRequest(ctx context.Context, session OutboxSession, req api.TenantQuickAskRequest) (int, error) {
+	utt := strings.TrimSpace(req.Utterance)
+	ikey := req.IdempotencyKey
 	if utt == "" {
 		return 0, errors.New("state: quick-ask utterance is empty")
 	}
-	snap := s.Snapshot()
 	pl := quickAskOutboxPayload{
-		TenantID:  snap.TenantID,
-		Utterance: utt,
-		Source:    api.NormalizeQuickAskSource(source),
-		QueuedAt:  time.Now().UTC(),
+		TenantID:     session.TenantID,
+		Utterance:    utt,
+		Source:       api.NormalizeQuickAskSource(req.Source),
+		IncludeAudio: req.IncludeAudio,
+		TimeoutMs:    req.TimeoutMs,
+		QueuedAt:     time.Now().UTC(),
 	}
-	ikey := fmt.Sprintf("quickask_%d", time.Now().UnixNano())
-
-	cs := s.Cache()
+	cs := session.Cache
 	if cs != nil {
-		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindQuickAsk, snap.TenantID, pl); err != nil {
+		if session.TenantID == "" {
+			return 0, errors.New("state: quick-ask tenant unavailable")
+		}
+		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindQuickAsk, session.TenantID, pl); err != nil {
 			return 0, err
 		}
 		s.refreshQuickAskCount(ctx)
 	} else {
 		s.mu.Lock()
+		if s.dataDir != "" {
+			s.mu.Unlock()
+			return 0, errors.New("state: offline storage unavailable")
+		}
 		if len(s.memQuickAsks) >= maxMemOutboxItems {
 			s.memQuickAsks = append([]quickAskMemJob(nil), s.memQuickAsks[len(s.memQuickAsks)-maxMemOutboxItems+1:]...)
 		}
@@ -264,11 +282,12 @@ func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) 
 // PendingQuickAskItems returns a snapshot of queued Quick-Talk prompts waiting for Mac wake.
 func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedItem {
 	var out []QuickAskQueuedItem
-	if cs := s.Cache(); cs != nil {
+	session := s.OutboxSession()
+	if cs := session.Cache; cs != nil {
 		if rows, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk); err == nil {
 			for _, row := range rows {
 				var pl quickAskOutboxPayload
-				if json.Unmarshal([]byte(row.PayloadJSON), &pl) != nil {
+				if row.TargetID != session.TenantID || json.Unmarshal([]byte(row.PayloadJSON), &pl) != nil || pl.TenantID != session.TenantID {
 					continue
 				}
 				out = append(out, QuickAskQueuedItem{
@@ -299,19 +318,16 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 	s.quickAskDrainMu.Lock()
 	defer s.quickAskDrainMu.Unlock()
 
-	client := s.Client()
-	if client == nil {
-		return 0, nil
-	}
-	snap := s.Snapshot()
-	if !snap.Online {
+	session := s.OutboxSession()
+	client := session.Client
+	if client == nil || !session.Online || session.TenantID == "" {
 		return 0, nil
 	}
 
 	sendOne := func(dCtx context.Context, ikey string, pl quickAskOutboxPayload) error {
 		tid := strings.TrimSpace(pl.TenantID)
 		if tid == "" {
-			tid = s.Snapshot().TenantID
+			tid = session.TenantID
 		}
 		if tid == "" {
 			return errors.New("state: missing tenant ID for quick-ask flush")
@@ -319,8 +335,8 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 		_, err := client.SubmitQuickAsk(dCtx, tid, api.TenantQuickAskRequest{
 			Utterance:      pl.Utterance,
 			Source:         api.NormalizeQuickAskSource(pl.Source),
-			IncludeAudio:   false,
-			TimeoutMs:      15000,
+			IncludeAudio:   pl.IncludeAudio,
+			TimeoutMs:      pl.TimeoutMs,
 			IdempotencyKey: ikey,
 		})
 		return classifyOutboxSendError(err)
@@ -328,11 +344,14 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 
 	totalSent := 0
 	var lastErr error
-	if cs := s.Cache(); cs != nil {
-		sent, err := cs.DrainOutboxByKind(ctx, OutboxKindQuickAsk, func(dCtx context.Context, item cache.OutboxItem) error {
+	if cs := session.Cache; cs != nil {
+		sent, err := cs.DrainOutboxForTarget(ctx, OutboxKindQuickAsk, session.TenantID, func(dCtx context.Context, item cache.OutboxItem) error {
 			var pl quickAskOutboxPayload
 			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
 				return cache.PermanentOutboxError(uErr)
+			}
+			if pl.TenantID != session.TenantID {
+				return cache.PermanentOutboxError(errors.New("state: invalid quick-ask tenant"))
 			}
 			return sendOne(dCtx, item.IdempotencyKey, pl)
 		})
@@ -413,9 +432,23 @@ func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
 	}
 	st, stErr := cs.Stats(ctx)
 	s.mu.Lock()
-	s.pendingQuickAsks = len(items)
+	if s.cacheStore != cs {
+		s.mu.Unlock()
+		return
+	}
+	s.pendingQuickAsks = countQuickAsks(items, s.tenantID)
 	if stErr == nil {
 		s.cacheStats = st
 	}
 	s.mu.Unlock()
+}
+
+func countQuickAsks(items []cache.OutboxItem, tenantID string) int {
+	n := 0
+	for _, item := range items {
+		if item.TargetID == tenantID {
+			n++
+		}
+	}
+	return n
 }

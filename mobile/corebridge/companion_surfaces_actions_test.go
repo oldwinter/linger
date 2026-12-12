@@ -371,20 +371,13 @@ func TestQuickTalkTranscribeConfinementAndSubmitOfflineFallback(t *testing.T) {
 		t.Fatalf("unexpected flush result: %+v", flushed)
 	}
 
-	// 9. Completely disconnected runtime also queues cleanly without error.
+	// 9. A runtime without a host cannot claim reliable offline delivery.
 	offRT, _ := startCompanionOfflineRuntime(t)
-	offResp, offRaw, err := dispatchCompanionAction(t, offRT, "quicktalk.submit", map[string]any{
+	offResp, _, err := dispatchCompanionAction(t, offRT, "quicktalk.submit", map[string]any{
 		"utterance": "Ask while disconnected",
 	})
-	if err != nil || !offResp.OK {
-		t.Fatalf("disconnected quicktalk.submit failed: %v (%+v)", err, offResp)
-	}
-	var offSub QuickTalkSubmitResultDTO
-	if err := json.Unmarshal(offRaw, &offSub); err != nil {
-		t.Fatalf("decode disconnected submit: %v", err)
-	}
-	if !offSub.OfflineQueued || offSub.PendingCount != 1 {
-		t.Fatalf("expected disconnected submit queued, got %+v", offSub)
+	if err == nil || offResp.OK || offResp.Code != "ACTION_FAILED" {
+		t.Fatalf("expected disconnected submit to fail, got %+v", offResp)
 	}
 }
 

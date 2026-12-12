@@ -747,12 +747,18 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 		return res, "", nil
 	}
 
-	client := r.store.Client()
-	snap := r.store.Snapshot()
-	tenantID := strings.TrimSpace(snap.TenantID)
+	session := r.store.OutboxSession()
+	client, tenantID := session.Client, session.TenantID
+	req := api.TenantQuickAskRequest{
+		IdempotencyKey: newWorkOutboxKey(),
+		Utterance:      utterance,
+		Source:         source,
+		IncludeAudio:   p.IncludeAudio,
+		TimeoutMs:      timeoutMs,
+	}
 
 	queueOffline := func() (any, string, error) {
-		count, qErr := r.store.QueueQuickAsk(ctx, utterance, source)
+		count, qErr := r.store.QueueQuickAskRequest(ctx, session, req)
 		if qErr != nil {
 			return nil, "ACTION_FAILED", qErr
 		}
@@ -764,16 +770,11 @@ func (r *Runtime) handleQuickTalkSubmit(ctx context.Context, payload json.RawMes
 		}, "", nil
 	}
 
-	if client == nil || tenantID == "" || !snap.Online {
+	if client == nil || tenantID == "" || !session.Online {
 		return queueOffline()
 	}
 
-	resp, err := client.SubmitQuickAsk(ctx, tenantID, api.TenantQuickAskRequest{
-		Utterance:    utterance,
-		Source:       source,
-		IncludeAudio: p.IncludeAudio,
-		TimeoutMs:    timeoutMs,
-	})
+	resp, err := client.SubmitQuickAsk(ctx, tenantID, req)
 	if err != nil {
 		if api.IsHostUnreachableError(err) {
 			return queueOffline()
