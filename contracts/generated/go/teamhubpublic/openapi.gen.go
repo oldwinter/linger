@@ -452,6 +452,21 @@ func (e AgentRuntimeActivityOutcome) Valid() bool {
 	}
 }
 
+// Defines values for AgentRuntimeEstimatedContextBreakdownMethod.
+const (
+	CharEstimateV1 AgentRuntimeEstimatedContextBreakdownMethod = "char_estimate_v1"
+)
+
+// Valid indicates whether the value is a known member of the AgentRuntimeEstimatedContextBreakdownMethod enum.
+func (e AgentRuntimeEstimatedContextBreakdownMethod) Valid() bool {
+	switch e {
+	case CharEstimateV1:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentRuntimeExecutionFailureCode.
 const (
 	AgentRuntimeExecutionFailureCodeAuthenticationRequired   AgentRuntimeExecutionFailureCode = "authentication_required"
@@ -7406,6 +7421,21 @@ func (e RoomChannel) Valid() bool {
 	}
 }
 
+// Defines values for RoomContextEstimatedBreakdownMethod.
+const (
+	RoomContextEstimatedBreakdownMethodCharEstimateV1 RoomContextEstimatedBreakdownMethod = "char_estimate_v1"
+)
+
+// Valid indicates whether the value is a known member of the RoomContextEstimatedBreakdownMethod enum.
+func (e RoomContextEstimatedBreakdownMethod) Valid() bool {
+	switch e {
+	case RoomContextEstimatedBreakdownMethodCharEstimateV1:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomContextInstructionTier.
 const (
 	RoomContextInstructionTierCompact RoomContextInstructionTier = "compact"
@@ -9129,6 +9159,7 @@ func (e TenantUsageRecentRunStatus) Valid() bool {
 const (
 	TenantUsageSummaryRange30d TenantUsageSummaryRange = "30d"
 	TenantUsageSummaryRange7d  TenantUsageSummaryRange = "7d"
+	TenantUsageSummaryRange90d TenantUsageSummaryRange = "90d"
 )
 
 // Valid indicates whether the value is a known member of the TenantUsageSummaryRange enum.
@@ -9137,6 +9168,8 @@ func (e TenantUsageSummaryRange) Valid() bool {
 	case TenantUsageSummaryRange30d:
 		return true
 	case TenantUsageSummaryRange7d:
+		return true
+	case TenantUsageSummaryRange90d:
 		return true
 	default:
 		return false
@@ -11298,6 +11331,21 @@ type AgentRuntimeConfig struct {
 	ReasoningEffort *AgentReasoningEffort  `json:"reasoning_effort,omitempty"`
 }
 
+// AgentRuntimeEstimatedContextBreakdown defines model for AgentRuntimeEstimatedContextBreakdown.
+type AgentRuntimeEstimatedContextBreakdown struct {
+	Estimated                bool                                        `json:"estimated"`
+	HistoryAndInboxTokens    int64                                       `json:"history_and_inbox_tokens"`
+	McpToolsTokens           int64                                       `json:"mcp_tools_tokens"`
+	MemoryTokens             int64                                       `json:"memory_tokens"`
+	Method                   AgentRuntimeEstimatedContextBreakdownMethod `json:"method"`
+	SkillsTokens             int64                                       `json:"skills_tokens"`
+	SystemInstructionsTokens int64                                       `json:"system_instructions_tokens"`
+	TotalEstimatedTokens     int64                                       `json:"total_estimated_tokens"`
+}
+
+// AgentRuntimeEstimatedContextBreakdownMethod defines model for AgentRuntimeEstimatedContextBreakdown.Method.
+type AgentRuntimeEstimatedContextBreakdownMethod string
+
 // AgentRuntimeExecutionFailure Public classified failure; contains no credentials, raw secrets, or task input. Each code is set where the failure is observed, from structured signals only. detail is an optional redacted, single-line diagnostic summary for Activity display. byok_authentication_failed means a BYOK model endpoint rejected the Computer's configured API key, so the person can check or update the API key in Settings > Models rather than signing in to the AI app again. model_unavailable means the model service refused the selected model for the Runtime's account, so the Agent needs another model or another sign-in. model_not_offered means the Agent's Computer does not offer the selected model for its Runtime, or the model does not support the selected reasoning effort, so the Runtime could not start; the Agent needs a model and reasoning effort that Computer offers. local_model_unavailable means the Agent's Computer could not load the Agent's local model (not enough free memory, not fully downloaded, or loading took too long), so the Runtime did not start; the person can manage it on the Computer's Models page or choose another model. model_gateway_unavailable means the Agent's Computer could not start or reach its local model gateway (such as Bifrost for BYOK), so the Runtime did not start; the person can check the Computer's Models page or Local Computer diagnostics before retrying. context_too_long means the conversation no longer fits the model's context window. model_service_error means the model service reported a server-side error. timeout means the Runtime hit its local execution deadline. execution_outcome_unknown means a command was dispatched but no validated exit was observed before unexpected transport or Runtime failure. Intentional cancellation, authorization loss or unavailability, and normal retirement do not create this classification. Authorization loss or unavailability includes explicit revocation, authorization checks that fail or time out, and authorization expiry. This code does not currently cover unknown effects caused by control-plane disconnection. It remains a failed Run and must not be automatically replayed; verify its effects before starting another Run. reply_undelivered means a Room Run finished while a Human who mentioned the Agent waited for its reply, every message write the Agent tried to post failed, and no reply reached the Room. reply_not_sent means a Room Run finished while a Human who mentioned the Agent waited for its reply and no reply reached the Room without any failed message write attempt (for instance, the Runtime ended the turn in text nobody sees, which is not posted for it). interrupted means the Run stopped before it finished for a reason other than a user cancellation, such as a restart or a Runner stopped on its Computer; part of its work may have taken effect and it is not replayed. computer_unavailable means the Agent's Computer could not run it: the Computer is unreachable, the Agent's Runner is stopped there, or the Runtime is not enabled. cleanup_unconfirmed means the Runtime process could not be confirmed stopped. response_too_large means the reply exceeded the Room's size limit. unclassified means no structured signal identified the cause. runtime_type is present when the failure belongs to a selected Runtime; it is absent for failures the Agent Service or TeamHub observes without one.
 type AgentRuntimeExecutionFailure struct {
 	Code AgentRuntimeExecutionFailureCode `json:"code"`
@@ -11419,10 +11467,11 @@ type AgentRuntimeUsageTokenCounts struct {
 
 // AgentRuntimeUsageUpdatedEvent defines model for AgentRuntimeUsageUpdatedEvent.
 type AgentRuntimeUsageUpdatedEvent struct {
-	CumulativeKvHitRatio *float64                     `json:"cumulative_kv_hit_ratio,omitempty"`
-	CumulativeUsage      AgentRuntimeUsageTokenCounts `json:"cumulative_usage"`
-	Final                *bool                        `json:"final,omitempty"`
-	FirstItemAtUnixMs    *int64                       `json:"first_item_at_unix_ms,omitempty"`
+	CumulativeKvHitRatio      *float64                               `json:"cumulative_kv_hit_ratio,omitempty"`
+	CumulativeUsage           AgentRuntimeUsageTokenCounts           `json:"cumulative_usage"`
+	EstimatedContextBreakdown *AgentRuntimeEstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
+	Final                     *bool                                  `json:"final,omitempty"`
+	FirstItemAtUnixMs         *int64                                 `json:"first_item_at_unix_ms,omitempty"`
 
 	// Granularity Granularity of the Runtime's first observable output: delta (true TTFT on Pi/Antigravity), block (first content block on Claude), or item (whole message item on Codex).
 	Granularity       *AgentRuntimeTurnMetricsGranularity `json:"granularity,omitempty"`
@@ -19250,6 +19299,9 @@ type RoomAgentContextTelemetry struct {
 	// ContextWindow Resolved effective context window size in tokens; omitted when unknown.
 	ContextWindow *int64 `json:"context_window,omitempty"`
 
+	// EstimatedContextBreakdown Pre-send byte-derived estimate of context composition across semantic sources. Strictly separated from exact provider-reported token counts and occupancy percentages.
+	EstimatedContextBreakdown *RoomContextEstimatedBreakdown `json:"estimated_context_breakdown,omitempty"`
+
 	// InstructionTier Prompt sizing tier derived from the resolved context window.
 	InstructionTier RoomContextInstructionTier `json:"instruction_tier"`
 	IsLocal         bool                       `json:"is_local"`
@@ -19308,6 +19360,22 @@ type RoomContextCompactionState struct {
 	PeriodStartedAtMs *int64     `json:"period_started_at_ms,omitempty"`
 	SucceededRuns     *int32     `json:"succeeded_runs,omitempty"`
 }
+
+// RoomContextEstimatedBreakdown Pre-send byte-derived estimate of context composition across semantic sources. Strictly separated from exact provider-reported token counts and occupancy percentages.
+type RoomContextEstimatedBreakdown struct {
+	// Estimated Always true; indicates a pre-send byte/token estimate separate from provider billing counts.
+	Estimated                bool                                `json:"estimated"`
+	HistoryAndInboxTokens    int64                               `json:"history_and_inbox_tokens"`
+	McpToolsTokens           int64                               `json:"mcp_tools_tokens"`
+	MemoryTokens             int64                               `json:"memory_tokens"`
+	Method                   RoomContextEstimatedBreakdownMethod `json:"method"`
+	SkillsTokens             int64                               `json:"skills_tokens"`
+	SystemInstructionsTokens int64                               `json:"system_instructions_tokens"`
+	TotalEstimatedTokens     int64                               `json:"total_estimated_tokens"`
+}
+
+// RoomContextEstimatedBreakdownMethod defines model for RoomContextEstimatedBreakdown.Method.
+type RoomContextEstimatedBreakdownMethod string
 
 // RoomContextInstructionTier Prompt sizing tier derived from the resolved context window.
 type RoomContextInstructionTier string
@@ -21654,14 +21722,22 @@ type TenantUsageKpiSummary struct {
 
 // TenantUsageModelBreakdown defines model for TenantUsageModelBreakdown.
 type TenantUsageModelBreakdown struct {
-	CacheHitPct           float64 `json:"cache_hit_pct"`
-	EstimatedCloudCostUsd float64 `json:"estimated_cloud_cost_usd"`
-	IsLocal               bool    `json:"is_local"`
-	LocalSavingsUsd       float64 `json:"local_savings_usd"`
-	Model                 string  `json:"model"`
-	Provider              string  `json:"provider"`
-	Runs                  int64   `json:"runs"`
-	TotalTokens           int64   `json:"total_tokens"`
+	CacheHitPct              float64  `json:"cache_hit_pct"`
+	CachedInputTokens        *int64   `json:"cached_input_tokens,omitempty"`
+	EstimatedCachedCostUsd   *float64 `json:"estimated_cached_cost_usd,omitempty"`
+	EstimatedCloudCostUsd    float64  `json:"estimated_cloud_cost_usd"`
+	EstimatedUncachedCostUsd *float64 `json:"estimated_uncached_cost_usd,omitempty"`
+	IsLocal                  bool     `json:"is_local"`
+	LocalSavingsUsd          float64  `json:"local_savings_usd"`
+	Model                    string   `json:"model"`
+	OutputTokens             *int64   `json:"output_tokens,omitempty"`
+
+	// PricingEstimated True when cost was computed with a fallback rate because no explicit pricing catalog rule matched the model.
+	PricingEstimated    *bool  `json:"pricing_estimated,omitempty"`
+	Provider            string `json:"provider"`
+	Runs                int64  `json:"runs"`
+	TotalTokens         int64  `json:"total_tokens"`
+	UncachedInputTokens *int64 `json:"uncached_input_tokens,omitempty"`
 }
 
 // TenantUsageRecentRun defines model for TenantUsageRecentRun.
@@ -21697,6 +21773,9 @@ type TenantUsageSummary struct {
 	// GeneratedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	GeneratedAt Timestamp             `json:"generated_at"`
 	Kpi         TenantUsageKpiSummary `json:"kpi"`
+
+	// PricingCatalogVersion Version tag of the reference cloud pricing catalog used for cost and savings estimates.
+	PricingCatalogVersion *string `json:"pricing_catalog_version,omitempty"`
 
 	// Range Time window for Tenant usage aggregation.
 	Range      TenantUsageSummaryRange `json:"range"`
@@ -24046,7 +24125,7 @@ type GetLiveStudioTimelapseParams struct {
 
 // GetTenantUsageSummaryParams defines parameters for GetTenantUsageSummary.
 type GetTenantUsageSummaryParams struct {
-	// Range Time window to aggregate (7d or 30d; defaults to 7d).
+	// Range Time window to aggregate (7d, 30d, or 90d; defaults to 7d).
 	Range *TenantUsageSummaryRange `form:"range,omitempty" json:"range,omitempty"`
 
 	// AgentActorId Optional Agent actor ID filter.

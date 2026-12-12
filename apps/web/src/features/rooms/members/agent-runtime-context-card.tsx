@@ -34,6 +34,7 @@ import { tenantUsageSummaryQueryOptions as agentUsageSummaryQuery } from "@/feat
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { EstimatedContextSourcesSection } from "../chat/estimated-context-sources";
 import { roomContextTelemetryQueryOptions } from "../room-queries";
 import { agentInfoMessages as m } from "./agent-info.messages";
 
@@ -323,6 +324,12 @@ export function AgentRuntimeContextCard({
               </div>
             </div>
           </div>
+
+          {roomTelemetry?.estimated_context_breakdown ? (
+            <EstimatedContextSourcesSection
+              breakdown={roomTelemetry.estimated_context_breakdown}
+            />
+          ) : null}
 
           {/* Last 10 Runs Mini Bar Sparkline */}
           <div className="border-t border-border/70 pt-2.5">

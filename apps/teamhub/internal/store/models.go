@@ -212,6 +212,7 @@ type AgentLocalRun struct {
 	ContextID                  pgtype.Text        `json:"context_id"`
 	PolicyMode                 string             `json:"policy_mode"`
 	ExternalTaint              []byte             `json:"external_taint"`
+	EstimatedContextBreakdown  []byte             `json:"estimated_context_breakdown"`
 }
 
 type AgentLocalRunInput struct {
@@ -454,6 +455,30 @@ type AgentSuggestion struct {
 	PromotedWorkItemID pgtype.Text        `json:"promoted_work_item_id"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+type AgentUsageBucket struct {
+	TenantID              string             `json:"tenant_id"`
+	BucketDay             pgtype.Date        `json:"bucket_day"`
+	AgentActorID          string             `json:"agent_actor_id"`
+	RoomID                string             `json:"room_id"`
+	WorkloadKind          string             `json:"workload_kind"`
+	Provider              string             `json:"provider"`
+	Model                 string             `json:"model"`
+	InputTokens           int64              `json:"input_tokens"`
+	CacheReadTokens       int64              `json:"cache_read_tokens"`
+	CacheWriteTokens      int64              `json:"cache_write_tokens"`
+	OutputTokens          int64              `json:"output_tokens"`
+	ReasoningTokens       int64              `json:"reasoning_tokens"`
+	LocalTokens           int64              `json:"local_tokens"`
+	CloudTokens           int64              `json:"cloud_tokens"`
+	RunCount              int64              `json:"run_count"`
+	SucceededCount        int64              `json:"succeeded_count"`
+	FailedCount           int64              `json:"failed_count"`
+	CanceledCount         int64              `json:"canceled_count"`
+	CompactionCount       int64              `json:"compaction_count"`
+	EstimatedCostMicrousd int64              `json:"estimated_cost_microusd"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 }
 
 type AgentUsageTotal struct {

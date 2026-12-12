@@ -19,6 +19,9 @@ const (
 	// RunUsage item provider. Older services reject unknown providers and close
 	// the connection, so Daemon downgrades to "unknown" when absent.
 	serviceFeaturePiUsageProvider = "pi_usage_provider"
+	// serviceFeatureBYORUsageProvider says the Agent Service accepts BYOR ACP
+	// runtime provider names ("gemini", "cursor", "opencode", "hermes") on RunUsage.
+	serviceFeatureBYORUsageProvider = "byor_usage_provider"
 	// serviceFeatureModelInvokeUsageDetails says the Agent Service accepts
 	// optional cache_write_input_tokens, input_includes_cached, and
 	// reasoning_tokens on ModelInvoked.usage.
@@ -31,6 +34,7 @@ const (
 type usageProviderFeatures struct {
 	antigravity bool
 	pi          bool
+	byor        bool
 }
 
 // canonicalUsageProviderFeatures records native provider identifiers into the
@@ -38,12 +42,14 @@ type usageProviderFeatures struct {
 var canonicalUsageProviderFeatures = usageProviderFeatures{
 	antigravity: true,
 	pi:          true,
+	byor:        true,
 }
 
 func (d *Daemon) usageProviderFeatures() usageProviderFeatures {
 	return usageProviderFeatures{
 		antigravity: d.antigravityUsageProvider.Load(),
 		pi:          d.piUsageProvider.Load(),
+		byor:        d.byorUsageProvider.Load(),
 	}
 }
 
@@ -129,8 +135,13 @@ func reportedRunUsage(spec provider.OperationSpec, result provider.Result, featu
 		if features.pi {
 			providerName = "pi"
 		}
+	case "gemini", "cursor", "opencode", "hermes":
+		if features.byor {
+			providerName = spec.Provider
+		}
 	}
-	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude"
+	includeReasoning := spec.Provider == "codex" || spec.Provider == "antigravity" || spec.Provider == "pi" || spec.Provider == "claude" ||
+		spec.Provider == "gemini" || spec.Provider == "cursor" || spec.Provider == "opencode" || spec.Provider == "hermes"
 	models := make([]string, 0, len(result.Usage))
 	for model := range result.Usage {
 		models = append(models, model)
@@ -189,6 +200,10 @@ func downgradeUnsupportedUsageProviders(event protocol.Event, features usageProv
 	case "pi":
 		if !features.pi {
 			targetProvider = "pi"
+		}
+	case "gemini", "cursor", "opencode", "hermes":
+		if !features.byor {
+			targetProvider = event.RuntimeType
 		}
 	}
 	if targetProvider == "" || len(event.Payload) == 0 {

@@ -276,4 +276,61 @@ describe("ComposerContextGauge", () => {
     ).toHaveTextContent("Local KV prefix cache evicted (16% hit)");
     expect(popover).toHaveTextContent("25K / 32.8K tokens · 76%");
   });
+
+  it("renders collapsible dotted Estimated Context Sources bar without corrupting BYOR unavailable occupancy", async () => {
+    renderGauge({
+      room_id: "room-1",
+      items: [
+        {
+          agent_actor_id: "actor-agent-1",
+          runtime_type: "gemini",
+          model: "gemini-2.5-pro",
+          availability: "unavailable",
+          compaction_count: 0,
+          instruction_tier: "full",
+          is_local: false,
+          estimated_context_breakdown: {
+            system_instructions_tokens: 1_200,
+            memory_tokens: 800,
+            skills_tokens: 400,
+            mcp_tools_tokens: 600,
+            history_and_inbox_tokens: 1_500,
+            total_estimated_tokens: 4_500,
+            method: "char_estimate_v1",
+            estimated: true,
+          },
+        },
+      ],
+    });
+
+    const trigger = await screen.findByTestId("composer-context-gauge-trigger");
+    // Strict honesty: estimated breakdown never turns unavailable into exact or shows fake %.
+    expect(trigger).toHaveAttribute("data-availability", "unavailable");
+    expect(
+      screen.queryByTestId("composer-context-gauge-pct"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(trigger);
+    const popover = screen.getByTestId("composer-context-popover");
+    expect(popover).toHaveTextContent("Context unavailable (BYOR)");
+
+    const toggle = screen.getByTestId("estimated-context-sources-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByTestId("estimated-context-badge")).toHaveTextContent(
+      "Estimated",
+    );
+    expect(
+      screen.queryByTestId("estimated-context-sources-panel"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const panel = screen.getByTestId("estimated-context-sources-panel");
+    expect(panel.querySelector('[data-bar-variant="dotted"]')).not.toBeNull();
+    expect(panel).toHaveTextContent("System");
+    expect(panel).toHaveTextContent("Memory");
+    expect(panel).toHaveTextContent("Skills");
+    expect(panel).toHaveTextContent("MCP Tools");
+    expect(panel).toHaveTextContent("History & Inbox");
+  });
 });

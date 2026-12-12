@@ -10,6 +10,7 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   rangeLabel: "Usage time range",
   range7d: "7d",
   range30d: "30d",
+  range90d: "90d",
   refresh: "Refresh",
   loading: "Loading usage telemetry",
   loadFailedTitle: "Could not load usage summary",
@@ -59,6 +60,13 @@ export const usageTelemetryMessages = defineMessages("usageTelemetry", {
   colCostSavings: "Est. Cost / Saved",
   badgeLocal: "Local",
   badgeCloud: "Cloud",
+  badgeEstimatedRate: "Est.",
+  badgeEstimatedRateTooltip:
+    "Estimated using a fallback cloud pricing tier because this model is not in the built-in catalog.",
+  costBreakdownSplit: "{uncached} base · {cached} cache",
+  costBreakdownTooltip:
+    "Estimated cloud cost split between uncached prompt/output ({uncached}) and prompt cache read/write ({cached}).",
+  pricingCatalogVersion: "Pricing catalog {version}",
   savedPrefix: "Saved {amount}",
   noBreakdownData: "No recorded token usage yet.",
 });

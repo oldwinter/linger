@@ -166,6 +166,12 @@ export async function startAgentService(host: AgentRoleHost): Promise<{
                 runtime_type: record.runtimeType,
                 ...(record.turnId ? { turn_id: record.turnId } : {}),
                 ...(record.usage ? { usage: [...record.usage] } : {}),
+                ...(record.estimatedContextBreakdown
+                  ? {
+                      estimated_context_breakdown:
+                        record.estimatedContextBreakdown,
+                    }
+                  : {}),
               });
               if (record.usage && record.usage.length > 0) {
                 const effort = normalizeHybridReasoningEffort(

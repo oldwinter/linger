@@ -34,10 +34,10 @@ func (a *App) getTenantUsageSummary(c *gin.Context) {
 	rangeVal := httpapi.TenantUsageSummaryRange7d
 	if params.Range != nil && strings.TrimSpace(string(*params.Range)) != "" {
 		switch *params.Range {
-		case httpapi.TenantUsageSummaryRange7d, httpapi.TenantUsageSummaryRange30d:
+		case httpapi.TenantUsageSummaryRange7d, httpapi.TenantUsageSummaryRange30d, httpapi.TenantUsageSummaryRange90d:
 			rangeVal = *params.Range
 		default:
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "range must be 7d or 30d")
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "range must be 7d, 30d, or 90d")
 			return
 		}
 	}

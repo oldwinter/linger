@@ -78,6 +78,11 @@ func TerminateLocalRuns(ctx context.Context, queries *store.Queries, runIDs []st
 	slices.SortFunc(terminated, func(left, right store.TerminateAgentLocalRunsRow) int {
 		return strings.Compare(left.RunID, right.RunID)
 	})
+	for _, run := range terminated {
+		if err := recordTerminalRunBucket(ctx, queries, run.RunID, stop.status); err != nil {
+			return nil, err
+		}
+	}
 	if err := stopRunStatuses(ctx, queries, terminated, stop); err != nil {
 		return nil, err
 	}

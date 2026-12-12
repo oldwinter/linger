@@ -173,6 +173,7 @@ export interface ModelPricingRate {
   readonly inputUsdPerMillion: number;
   readonly outputUsdPerMillion: number;
   readonly cachedInputUsdPerMillion?: number;
+  readonly cacheWriteUsdPerMillion?: number;
 }
 
 export interface TokenUsageRecord {
@@ -181,6 +182,7 @@ export interface TokenUsageRecord {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly cachedInputTokens?: number;
+  readonly cacheWriteTokens?: number;
   readonly localModelId?: string;
   readonly referenceCloudModelId?: string;
   readonly escalatedFromLocal?: boolean;

@@ -36,6 +36,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/rooms/:/message-attachment-uploads"],
   ["DELETE", "/v0/rooms/:/message-attachment-uploads/:"],
   ["GET", "/v0/rooms/:/run-statuses"],
+  ["GET", "/v0/rooms/:/context-telemetry"],
   ["GET", "/v0/rooms/:/runtime-presentation-runs"],
   ["GET", "/v0/rooms/:/runs/:/runtime-presentation-events"],
   ["POST", "/v0/rooms/:/runs/:/cancel"],
@@ -207,6 +208,7 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/tenants/:/local-computers/:/skill-scans"],
   ["GET", "/v0/tenants/:/local-computers/:/system-telemetry"],
   ["GET", "/v0/tenants/:/local-computers/:/system-telemetry/stream"],
+  ["GET", "/v0/tenants/:/usage-summary"],
   // Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
   ["GET", "/v1/voice-companion/briefings/latest"],
   ["POST", "/v1/voice-companion/briefings/generate"],

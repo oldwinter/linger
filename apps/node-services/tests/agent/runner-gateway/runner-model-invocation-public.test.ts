@@ -1678,6 +1678,7 @@ describe("RunnerGateway model invocation", () => {
           kind: "memory",
           runtimeType: "claude",
           model: "claude-sonnet-4-6",
+          tenantId: "tenant-acme",
           outcome: "completed",
           usage: {
             input_tokens: 550,
@@ -1692,6 +1693,7 @@ describe("RunnerGateway model invocation", () => {
           kind: "agent_memory",
           runtimeType: "claude",
           model: "claude-haiku-4-5",
+          tenantId: "tenant-acme",
           outcome: "completed",
           usage: {
             input_tokens: 120,
@@ -1703,6 +1705,7 @@ describe("RunnerGateway model invocation", () => {
         {
           kind: "wiki",
           runtimeType: "claude",
+          tenantId: "tenant-acme",
           outcome: "canceled",
           usage: {
             input_tokens: 300,

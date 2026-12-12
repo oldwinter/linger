@@ -512,23 +512,24 @@ type usageUpdatedStep struct {
 }
 
 type usageUpdatedEvent struct {
-	Type                 string                  `json:"type"`
-	Model                *string                 `json:"model,omitempty"`
-	Granularity          *string                 `json:"granularity,omitempty"`
-	StartedAtUnixMs      *int64                  `json:"started_at_unix_ms,omitempty"`
-	FirstItemAtUnixMs    *int64                  `json:"first_item_at_unix_ms,omitempty"`
-	RespondedAtUnixMs    *int64                  `json:"responded_at_unix_ms,omitempty"`
-	LastUsage            usageUpdatedTokenCounts `json:"last_usage"`
-	CumulativeUsage      usageUpdatedTokenCounts `json:"cumulative_usage"`
-	RequestCount         int32                   `json:"request_count"`
-	ToolCount            int32                   `json:"tool_count"`
-	ToolErrorCount       int32                   `json:"tool_error_count"`
-	ToolTotalMs          int64                   `json:"tool_total_ms"`
-	KVHitRatio           *float64                `json:"kv_hit_ratio,omitempty"`
-	CumulativeKVHitRatio *float64                `json:"cumulative_kv_hit_ratio,omitempty"`
-	KVDegradedReason     *string                 `json:"kv_degraded_reason,omitempty"`
-	Final                *bool                   `json:"final,omitempty"`
-	Steps                []usageUpdatedStep      `json:"steps,omitempty"`
+	Type                      string                     `json:"type"`
+	Model                     *string                    `json:"model,omitempty"`
+	Granularity               *string                    `json:"granularity,omitempty"`
+	StartedAtUnixMs           *int64                     `json:"started_at_unix_ms,omitempty"`
+	FirstItemAtUnixMs         *int64                     `json:"first_item_at_unix_ms,omitempty"`
+	RespondedAtUnixMs         *int64                     `json:"responded_at_unix_ms,omitempty"`
+	LastUsage                 usageUpdatedTokenCounts    `json:"last_usage"`
+	CumulativeUsage           usageUpdatedTokenCounts    `json:"cumulative_usage"`
+	RequestCount              int32                      `json:"request_count"`
+	ToolCount                 int32                      `json:"tool_count"`
+	ToolErrorCount            int32                      `json:"tool_error_count"`
+	ToolTotalMs               int64                      `json:"tool_total_ms"`
+	KVHitRatio                *float64                   `json:"kv_hit_ratio,omitempty"`
+	CumulativeKVHitRatio      *float64                   `json:"cumulative_kv_hit_ratio,omitempty"`
+	KVDegradedReason          *string                    `json:"kv_degraded_reason,omitempty"`
+	Final                     *bool                      `json:"final,omitempty"`
+	Steps                     []usageUpdatedStep         `json:"steps,omitempty"`
+	EstimatedContextBreakdown *EstimatedContextBreakdown `json:"estimated_context_breakdown,omitempty"`
 }
 
 func normalizeOfferedPresentationEvent(raw json.RawMessage) (normalizedPresentationEvent, error) {
@@ -664,6 +665,9 @@ func validUsageUpdatedEvent(event usageUpdatedEvent) bool {
 		if step.KVDegradedReason != nil && (strings.TrimSpace(*step.KVDegradedReason) == "" || len([]rune(*step.KVDegradedReason)) > 64) {
 			return false
 		}
+	}
+	if event.EstimatedContextBreakdown != nil && !validEstimatedContextBreakdown(*event.EstimatedContextBreakdown) {
+		return false
 	}
 	return true
 }

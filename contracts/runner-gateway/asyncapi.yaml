@@ -203,10 +203,13 @@ info:
     local_ai_control in runner.welcome's service_features.
     Antigravity RunUsage entries report provider "antigravity" (instead of
     "unknown") only after a runner.welcome whose service_features names
-    antigravity_usage_provider, and Pi RunUsage entries report provider "pi"
+    antigravity_usage_provider, Pi RunUsage entries report provider "pi"
     (instead of "unknown") only after a runner.welcome whose service_features
-    names pi_usage_provider, so older Agent Services that do not accept those
-    provider values never close the connection.
+    names pi_usage_provider, and BYOR ACP RunUsage entries report their runtime
+    provider ("gemini", "cursor", "opencode", or "hermes") only after a
+    runner.welcome whose service_features names byor_usage_provider, so older
+    Agent Services that do not accept those provider values never close the
+    connection.
     ModelInvoked.usage carries optional input_includes_cached,
     cache_write_input_tokens, and reasoning_tokens only after a runner.welcome
     whose service_features names model_invoke_usage_details. SessionCompacted

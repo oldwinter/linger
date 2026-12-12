@@ -557,6 +557,8 @@ async function activateLocalContextRuntime(
       withContextView: (operation, signal) =>
         withContextView(() => operation(), signal),
       currentContextViewRef: contextViewRef,
+      currentContextViewByteSummary: () => current.byteSummary,
+      mountedSkills: () => request.resources.skills,
       async resolve(context, signal): Promise<LocalRunResources> {
         const resolveSignal = AbortSignal.any([
           request.signal,

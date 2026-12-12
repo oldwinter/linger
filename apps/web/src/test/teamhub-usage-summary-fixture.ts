@@ -8,7 +8,7 @@ export function emptyTenantUsageSummary(
 ): TeamHubTenantUsageSummary {
   return {
     tenant_id: tenantId,
-    range: range === "30d" ? "30d" : "7d",
+    range: range === "90d" ? "90d" : range === "30d" ? "30d" : "7d",
     generated_at: new Date().toISOString(),
     kpi: {
       total_tokens: 0,

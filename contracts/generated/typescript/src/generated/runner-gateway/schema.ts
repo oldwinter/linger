@@ -375,6 +375,7 @@ export const runnerGatewayEnvelopeSchema = {
         "antigravity_usage_provider",
         "herdr_core_status_kind",
         "pi_usage_provider",
+        "byor_usage_provider",
         "model_invoke_usage_details",
         "session_compact_usage",
         "local_voice_asr",
@@ -11159,7 +11160,17 @@ export const runnerGatewayEnvelopeSchema = {
             maxLength: 128,
           },
           provider: {
-            enum: ["openai", "anthropic", "antigravity", "pi", "unknown"],
+            enum: [
+              "openai",
+              "anthropic",
+              "antigravity",
+              "pi",
+              "gemini",
+              "cursor",
+              "opencode",
+              "hermes",
+              "unknown",
+            ],
           },
           last: {
             $ref: "#/$defs/RunTokenCounts",

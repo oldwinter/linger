@@ -58,6 +58,14 @@ func TestAgentRuntimeRunnerOperationUsageLandsOnTheRunOnce(t *testing.T) {
 	if err := env.pool.QueryRow(t.Context(), `SELECT input_tokens FROM agent_usage_totals WHERE provider='openai' AND model='usage-test-model'`).Scan(&durableTotal); err != nil || durableTotal != 11 {
 		t.Fatalf("durable total=%d %v", durableTotal, err)
 	}
+	var bucketInput, bucketCompactions, bucketCostMicro int64
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(compaction_count), 0), COALESCE(SUM(estimated_cost_microusd), 0)
+		FROM agent_usage_buckets
+		WHERE provider='openai' AND model='usage-test-model'
+	`).Scan(&bucketInput, &bucketCompactions, &bucketCostMicro); err != nil || bucketInput != 11 || bucketCompactions != 1 || bucketCostMicro <= 0 {
+		t.Fatalf("usage bucket=(input=%d compactions=%d cost_micro=%d) err=%v", bucketInput, bucketCompactions, bucketCostMicro, err)
+	}
 	if err := env.service.RecordRunOperation(t.Context(), agentruntimestate.RecordRunOperationInput{
 		ContextKey: env.contextKey, Epoch: "epoch-earlier", RunID: submitted.RunID, OperationID: "operation-fenced", RuntimeType: "codex",
 	}); !errors.Is(err, agentruntimestate.ErrFenced) {
@@ -67,6 +75,14 @@ func TestAgentRuntimeRunnerOperationUsageLandsOnTheRunOnce(t *testing.T) {
 		Terminal: json.RawMessage(`{"type":"canceled","reason":"finished locally"}`),
 	}); err != nil {
 		t.Fatal(err)
+	}
+	var bucketRuns, bucketCanceled int64
+	if err := env.pool.QueryRow(t.Context(), `
+		SELECT COALESCE(SUM(run_count), 0), COALESCE(SUM(canceled_count), 0)
+		FROM agent_usage_buckets
+		WHERE provider='openai' AND model='usage-test-model'
+	`).Scan(&bucketRuns, &bucketCanceled); err != nil || bucketRuns != 1 || bucketCanceled != 1 {
+		t.Fatalf("terminal usage bucket=(runs=%d canceled=%d) err=%v", bucketRuns, bucketCanceled, err)
 	}
 	// Message activities resolve both native Operations after the terminal commit.
 	nativeOperations, err := store.New(env.pool).ListAgentRuntimeNativeOperationIDs(t.Context(), submitted.RunID)

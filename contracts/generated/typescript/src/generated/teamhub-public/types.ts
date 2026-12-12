@@ -12256,7 +12256,7 @@ export interface components {
      * @description Time window for Tenant usage aggregation.
      * @enum {string}
      */
-    TenantUsageSummaryRange: "7d" | "30d";
+    TenantUsageSummaryRange: "7d" | "30d" | "90d";
     TenantUsageKpiSummary: {
       /** Format: int64 */
       total_tokens: number;
@@ -12341,6 +12341,18 @@ export interface components {
       estimated_cloud_cost_usd: number;
       /** Format: double */
       local_savings_usd: number;
+      /** Format: int64 */
+      cached_input_tokens?: number;
+      /** Format: int64 */
+      uncached_input_tokens?: number;
+      /** Format: int64 */
+      output_tokens?: number;
+      /** Format: double */
+      estimated_cached_cost_usd?: number;
+      /** Format: double */
+      estimated_uncached_cost_usd?: number;
+      /** @description True when cost was computed with a fallback rate because no explicit pricing catalog rule matched the model. */
+      pricing_estimated?: boolean;
     };
     TenantUsageFailureCodeCount: {
       code: string;
@@ -12378,6 +12390,8 @@ export interface components {
       by_model: components["schemas"]["TenantUsageModelBreakdown"][];
       by_failure_code: components["schemas"]["TenantUsageFailureCodeCount"][];
       recent_runs?: components["schemas"]["TenantUsageRecentRun"][];
+      /** @description Version tag of the reference cloud pricing catalog used for cost and savings estimates. */
+      pricing_catalog_version?: string;
     };
     /**
      * @description Ordering strategy for the Messages sidebar room list.
@@ -12531,6 +12545,25 @@ export interface components {
      * @enum {string}
      */
     RoomContextInstructionTier: "full" | "compact" | "minimal";
+    /** @description Pre-send byte-derived estimate of context composition across semantic sources. Strictly separated from exact provider-reported token counts and occupancy percentages. */
+    RoomContextEstimatedBreakdown: {
+      /** Format: int64 */
+      system_instructions_tokens: number;
+      /** Format: int64 */
+      memory_tokens: number;
+      /** Format: int64 */
+      skills_tokens: number;
+      /** Format: int64 */
+      mcp_tools_tokens: number;
+      /** Format: int64 */
+      history_and_inbox_tokens: number;
+      /** Format: int64 */
+      total_estimated_tokens: number;
+      /** @enum {string} */
+      method: "char_estimate_v1";
+      /** @description Always true; indicates a pre-send byte/token estimate separate from provider billing counts. */
+      estimated: boolean;
+    };
     RoomAgentContextTelemetry: {
       agent_actor_id: components["schemas"]["Id"];
       agent_display_name?: string;
@@ -12555,6 +12588,7 @@ export interface components {
       compaction_state?: components["schemas"]["RoomContextCompactionState"];
       instruction_tier: components["schemas"]["RoomContextInstructionTier"];
       is_local: boolean;
+      estimated_context_breakdown?: components["schemas"]["RoomContextEstimatedBreakdown"];
       updated_at?: components["schemas"]["Timestamp"];
     };
     RoomContextTelemetryList: {
@@ -13437,6 +13471,23 @@ export interface components {
       cumulative_kv_hit_ratio?: number;
       kv_degraded_reason?: string;
     };
+    AgentRuntimeEstimatedContextBreakdown: {
+      /** Format: int64 */
+      system_instructions_tokens: number;
+      /** Format: int64 */
+      memory_tokens: number;
+      /** Format: int64 */
+      skills_tokens: number;
+      /** Format: int64 */
+      mcp_tools_tokens: number;
+      /** Format: int64 */
+      history_and_inbox_tokens: number;
+      /** Format: int64 */
+      total_estimated_tokens: number;
+      /** @enum {string} */
+      method: "char_estimate_v1";
+      estimated: boolean;
+    };
     AgentRuntimeUsageUpdatedEvent: {
       /** @constant */
       type: "usage.updated";
@@ -13465,6 +13516,7 @@ export interface components {
       kv_degraded_reason?: string;
       final?: boolean;
       steps?: components["schemas"]["AgentRuntimeTurnMetricsStep"][];
+      estimated_context_breakdown?: components["schemas"]["AgentRuntimeEstimatedContextBreakdown"];
     };
     AgentRuntimePersistedPresentationEvent:
       | components["schemas"]["AgentRuntimeWorkingStatusChangedEvent"]
@@ -21755,7 +21807,7 @@ export interface operations {
   getTenantUsageSummary: {
     parameters: {
       query?: {
-        /** @description Time window to aggregate (7d or 30d; defaults to 7d). */
+        /** @description Time window to aggregate (7d, 30d, or 90d; defaults to 7d). */
         range?: components["schemas"]["TenantUsageSummaryRange"];
         /** @description Optional Agent actor ID filter. */
         agent_actor_id?: string;

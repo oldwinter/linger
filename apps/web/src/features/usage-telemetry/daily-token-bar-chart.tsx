@@ -93,19 +93,24 @@ export function DailyTokenBarChart({
 
   const count = Math.max(1, buckets.length);
   const slotWidth = INNER_WIDTH / count;
-  const barWidth = Math.max(
-    4,
-    Math.min(34, slotWidth * (count > 14 ? 0.66 : 0.56)),
-  );
+  const isDense = count > 35;
+  const barWidth = isDense
+    ? Math.max(3, Math.min(8, slotWidth * 0.68))
+    : Math.max(4, Math.min(34, slotWidth * (count > 14 ? 0.66 : 0.56)));
 
-  const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : 5;
+  const labelStep = count <= 10 ? 1 : count <= 18 ? 2 : count <= 35 ? 5 : 14;
+  const minEndGap = Math.max(2, Math.ceil(labelStep * 0.6));
   const hoveredBucket =
     activeIndex !== null && activeIndex >= 0 && activeIndex < buckets.length
       ? buckets[activeIndex]
       : null;
 
   return (
-    <div className={cn("w-full", className)} data-testid="daily-token-chart">
+    <div
+      className={cn("w-full", className)}
+      data-bucket-count={buckets.length}
+      data-testid="daily-token-chart"
+    >
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11px] text-muted-foreground">
           {seriesMeta.map((series) => (
@@ -231,10 +236,11 @@ export function DailyTokenBarChart({
             ].filter((seg) => seg.value > 0);
 
             let cursorY = PAD_TOP + INNER_HEIGHT;
+            const lastIndex = buckets.length - 1;
             const showDateLabel =
               index === 0 ||
-              index === buckets.length - 1 ||
-              index % labelStep === 0;
+              index === lastIndex ||
+              (index % labelStep === 0 && lastIndex - index >= minEndGap);
             const isHovered = activeIndex === index;
 
             return (
@@ -252,9 +258,9 @@ export function DailyTokenBarChart({
                     isHovered ? "hsl(var(--town-muted) / 0.55)" : "transparent"
                   }
                   height={INNER_HEIGHT}
-                  rx={3}
-                  width={Math.max(slotWidth - 2, barWidth)}
-                  x={PAD_LEFT + index * slotWidth + 1}
+                  rx={isDense ? 1.5 : 3}
+                  width={Math.max(slotWidth - (isDense ? 0 : 2), barWidth)}
+                  x={PAD_LEFT + index * slotWidth + (isDense ? 0 : 1)}
                   y={PAD_TOP}
                 />
                 {segments.map((seg, segIdx) => {
@@ -269,7 +275,7 @@ export function DailyTokenBarChart({
                       height={clampedH}
                       key={seg.id}
                       opacity={activeIndex === null || isHovered ? 0.94 : 0.65}
-                      rx={isTop ? 2 : 0}
+                      rx={isTop ? (isDense ? 1 : 2) : 0}
                       width={barWidth}
                       x={barX}
                       y={y}
@@ -281,19 +287,35 @@ export function DailyTokenBarChart({
                     cx={centerX}
                     cy={Math.max(PAD_TOP + 3, cursorY - 5)}
                     fill="var(--telemetry-bad)"
-                    r={2.5}
+                    r={isDense ? 1.8 : 2.5}
                   />
                 ) : null}
                 {showDateLabel ? (
                   <text
+                    data-testid="daily-token-chart-x-tick"
                     fill={
                       isHovered
                         ? "hsl(var(--town-foreground))"
                         : "hsl(var(--town-muted-foreground))"
                     }
                     fontSize="10"
-                    textAnchor="middle"
-                    x={centerX}
+                    textAnchor={
+                      index === 0
+                        ? "start"
+                        : index === lastIndex
+                          ? "end"
+                          : "middle"
+                    }
+                    x={
+                      index === 0
+                        ? Math.max(PAD_LEFT, centerX - barWidth / 2)
+                        : index === lastIndex
+                          ? Math.min(
+                              CHART_WIDTH - PAD_RIGHT,
+                              centerX + barWidth / 2,
+                            )
+                          : centerX
+                    }
                     y={CHART_HEIGHT - 8}
                   >
                     {formatShortDate(bucket.date)}

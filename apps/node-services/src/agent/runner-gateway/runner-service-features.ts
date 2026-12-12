@@ -28,6 +28,7 @@ export const UNGATED_WELCOME_SERVICE_FEATURES: readonly WelcomeServiceFeature[] 
     "antigravity_usage_provider",
     "herdr_core_status_kind",
     "pi_usage_provider",
+    "byor_usage_provider",
     "model_invoke_usage_details",
     "session_compact_usage",
     "local_models_admission_v2",
