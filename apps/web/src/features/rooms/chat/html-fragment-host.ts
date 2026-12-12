@@ -1,4 +1,5 @@
 export const htmlFragmentSizeMessageType = "linger-html-fragment-size";
+export const htmlFragmentThemeMessageType = "linger-html-fragment-theme";
 export const htmlFragmentFramePrefix = "linger-html-fragment:";
 
 export const htmlFragmentContentSecurityPolicy =
@@ -240,8 +241,29 @@ export function cageHtmlFragmentDocument(
       if (!payload || !frame) return;
       const innerDoc = payload.value;
       payload.remove();
+      let latestTheme = null;
+      const forwardTheme = (theme) => {
+        if (!theme || !frame.contentWindow) return;
+        frame.contentWindow.postMessage(
+          { type: "${htmlFragmentThemeMessageType}", theme },
+          "*",
+        );
+      };
+      frame.addEventListener("load", () => {
+        if (latestTheme) forwardTheme(latestTheme);
+      });
       frame.srcdoc = innerDoc;
       window.addEventListener("message", (event) => {
+        if (
+          event.source === parent &&
+          event.data?.type === "${htmlFragmentThemeMessageType}" &&
+          event.data.theme &&
+          typeof event.data.theme === "object"
+        ) {
+          latestTheme = event.data.theme;
+          forwardTheme(latestTheme);
+          return;
+        }
         if (event.source !== frame.contentWindow) return;
         const data = event.data;
         if (!data || data.type !== "${htmlFragmentSizeMessageType}") return;
@@ -387,6 +409,7 @@ export function extractWidgetBody(html: string): string {
  * fallback is used where no app stylesheet is loaded (tests, exports).
  */
 const fragmentThemeTokens = [
+  ["color-scheme", "color-scheme", "light"],
   ["--color-text-primary", "--app-ink", "#1a1a17"],
   ["--color-text-secondary", "--app-body", "#414038"],
   ["--color-text-tertiary", "--app-muted", "#726f66"],
@@ -452,14 +475,17 @@ export function currentFragmentTheme(
   root: Element = document.documentElement,
 ): FragmentTheme {
   const style = getComputedStyle(root);
+  const colorScheme = resolveFragmentColorScheme(root, style);
   return {
     ...(Object.fromEntries(
       fragmentThemeTokens.map(([name, token, fallback]) => [
         name,
-        style.getPropertyValue(token).trim() || fallback,
+        name === "color-scheme"
+          ? colorScheme
+          : style.getPropertyValue(token).trim() || fallback,
       ]),
     ) as Record<(typeof fragmentThemeTokens)[number][0], string>),
-    colorScheme: resolveFragmentColorScheme(root, style),
+    colorScheme,
   };
 }
 
@@ -493,18 +519,18 @@ export function appFontFaces(root: Document = document): string {
 }
 
 function fragmentThemeDeclarations(theme: FragmentTheme): string {
-  const colorScheme: FragmentColorScheme =
-    theme.colorScheme === "dark" ? "dark" : "light";
-  return [
-    `      color-scheme: ${colorScheme};`,
-    ...Object.entries(theme)
-      .filter(([name]) => name.startsWith("--"))
-      .map(
-        // A value never closes the declaration or the style element.
-        ([name, value]) =>
-          `      ${name}: ${String(value).replace(/[;{}<>]/g, "")};`,
-      ),
-  ].join("\n");
+  const resolvedScheme: FragmentColorScheme =
+    theme.colorScheme === "dark" || theme["color-scheme"] === "dark"
+      ? "dark"
+      : "light";
+  return fragmentThemeTokens
+    .map(([name]) => {
+      const rawValue =
+        name === "color-scheme" ? resolvedScheme : String(theme[name]);
+      // A value never closes the declaration or the style element.
+      return `      ${name}: ${rawValue.replace(/[;{}<>]/g, "")};`;
+    })
+    .join("\n");
 }
 
 export function wrapHtmlFragment(
@@ -522,6 +548,15 @@ export function wrapHtmlFragment(
   <meta charset="utf-8" />
   ${htmlFragmentCspMetaTag}
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script>
+    window.addEventListener("message", (event) => {
+      if (event.source !== parent || event.data?.type !== "${htmlFragmentThemeMessageType}") return;
+      const theme = event.data.theme;
+      for (const name of ${JSON.stringify(fragmentThemeTokens.map(([name]) => name))}) {
+        if (typeof theme?.[name] === "string") document.documentElement.style.setProperty(name, theme[name]);
+      }
+    });
+  </script>
   ${safePresentationHead}
   ${safeFontFaces ? `<style>${safeFontFaces}</style>` : ""}
   <style>

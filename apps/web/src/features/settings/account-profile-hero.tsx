@@ -189,7 +189,7 @@ export function AccountProfileHero({
         />
         <div className="absolute right-3.5 top-3">
           <Button
-            className="!border-border/80 !bg-card/95 !text-foreground shadow-md backdrop-blur-md hover:!bg-card"
+            tone="surface"
             disabled={busy}
             onClick={() => backgroundInput.current?.click()}
             size="compact"

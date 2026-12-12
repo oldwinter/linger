@@ -10,3 +10,4 @@ React/Vite Product Client; active product data comes from TeamHub.
 - Keep the UI library footprint minimal—do not adopt a broad external component framework.
 - Browser and Desktop floating voice UI must avoid Document PiP, and tab visibility or focus changes must never end an active voice session.
 - Check `pnpm --filter @linger/web run build:assets` when adding static imports to the Room or initial app graph.
+- Restore `localStorage["linger.theme"]` in `index.html` before first paint, push palette changes to sandboxed chat fragments via `postMessage` so form input and scripts survive theme switches, and use `visual-theme.css` tokens or `useTheme()`.
