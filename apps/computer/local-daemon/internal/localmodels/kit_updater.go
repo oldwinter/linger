@@ -732,42 +732,53 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 		firstErrCode     string
 	)
 
-	evalFetched := func(ch string, rawManifest []byte, sig string, manifestSource KitManifestSource) (eligible, alreadyAtOrAbove bool) {
+	type kitEvalOutcome int
+	const (
+		kitEvalFailed kitEvalOutcome = iota
+		kitEvalEligible
+		kitEvalAlreadyAtOrAbove
+		kitEvalIncompatible
+		kitEvalRolloutKillSwitch
+		kitEvalRolloutPartialExcluded
+		kitEvalRejected
+	)
+
+	evalFetched := func(ch string, rawManifest []byte, sig string, manifestSource KitManifestSource) kitEvalOutcome {
 		manifest, verifyErr := VerifyKitManifestV2(rawManifest, sig, verifyOpts)
 		if verifyErr != nil {
 			if firstErr == nil {
 				firstErr = verifyErr
 				firstErrCode = errorCodeFor(verifyErr, "manifest_verification_failed")
 			}
-			return false, false
+			return kitEvalFailed
 		}
 		if requestedChannel != "" && manifest.Channel != requestedChannel {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("manifest channel %q does not match requested channel %q", manifest.Channel, requestedChannel)
 				firstErrCode = "channel_mismatch"
 			}
-			return false, false
+			return kitEvalFailed
 		}
 		if manifestSource == KitManifestSourceChannel && manifest.Channel != ch {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("channel feed %q returned manifest for channel %q", ch, manifest.Channel)
 				firstErrCode = "channel_mismatch"
 			}
-			return false, false
+			return kitEvalFailed
 		}
 		if !isDirectManifest && ch == KitChannelStable && manifest.Channel != KitChannelStable {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("stable channel fallback returned non-stable manifest channel %q", manifest.Channel)
 				firstErrCode = "channel_mismatch"
 			}
-			return false, false
+			return kitEvalFailed
 		}
 		if !IsChannelAllowedForBaseline(manifest.Channel, manifest.Version, baselineVer) {
 			if requestedChannel != "" && firstErr == nil {
 				firstErr = fmt.Errorf("channel %q version %s is not allowed for stable baseline %s", manifest.Channel, manifest.Version, baselineVer)
 				firstErrCode = "channel_disallowed"
 			}
-			return false, false
+			return kitEvalFailed
 		}
 
 		versionCmp := 1
@@ -778,7 +789,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 					firstErr = cmpErr
 					firstErrCode = "invalid_version"
 				}
-				return false, false
+				return kitEvalFailed
 			}
 			versionCmp = cmp
 		}
@@ -797,19 +808,19 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 					"active_sequence", activeSeq,
 				)
 				sawValidResponse = true
-				return false, true
+				return kitEvalAlreadyAtOrAbove
 			}
 			seqErr := fmt.Errorf("manifest sequence %d is older than active sequence %d", manifest.Sequence, activeSeq)
 			if firstErr == nil {
 				firstErr = seqErr
 				firstErrCode = "sequence_rollback"
 			}
-			return false, false
+			return kitEvalFailed
 		}
 
 		sawValidResponse = true
 		if versionCmp <= 0 {
-			return false, true
+			return kitEvalAlreadyAtOrAbove
 		}
 
 		kitTarget, compatErr := ValidateKitManifestCompatibility(manifest, verifyOpts)
@@ -827,13 +838,13 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 				if bestIncompat == nil || compareKitVersionGT(cand.version, bestIncompat.version) {
 					bestIncompat = cand
 				}
-				return false, false
+				return kitEvalIncompatible
 			}
 			if firstErr == nil {
 				firstErr = compatErr
 				firstErrCode = errorCodeFor(compatErr, "manifest_validation_failed")
 			}
-			return false, false
+			return kitEvalFailed
 		}
 
 		// Rollout gate: percent == 0 is an instant kill-switch even on manual checks.
@@ -843,7 +854,10 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 				"channel", manifest.Channel,
 				"percent", manifest.Rollout.Percent,
 			)
-			return false, false
+			if manifest.Rollout.Percent <= 0 {
+				return kitEvalRolloutKillSwitch
+			}
+			return kitEvalRolloutPartialExcluded
 		}
 
 		// Skip versions previously rolled back in rejected.json unless explicitly forced.
@@ -852,7 +866,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 				"version", manifest.Version,
 				"sha256", kitTarget.SHA256,
 			)
-			return false, false
+			return kitEvalRejected
 		}
 
 		cand := &verifiedKitCandidate{
@@ -869,7 +883,7 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 		if bestCandidate == nil || candidateBetter(cand, bestCandidate) {
 			bestCandidate = cand
 		}
-		return true, false
+		return kitEvalEligible
 	}
 
 	trimmedFeed := strings.TrimRight(feedURL, "/")
@@ -888,11 +902,13 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 		}
 
 		// Evaluate contract-major split-track feed (channels/v4/<ch>) first.
-		// Fall back to the root feed (channels/<ch>) when v4 is unpublished
-		// (HTTP 404/403) or produces no eligible candidate (e.g. partial rollout,
-		// kill-switch, rejected.json, or higher version floor). Skip probing the
-		// same CDN host twice on non-404/403 transport/timeout/5xx errors so
-		// npm fallback runs within the check timeout budget.
+		// Fall back to the root feed (channels/<ch>) only when v4 is unpublished
+		// (HTTP 404/403) or ineligible for non-kill-switch reasons (partial
+		// rollout exclusion or higher version floor). An explicit kill-switch
+		// (rollout.percent == 0) or a locally rejected version in rejected.json
+		// stops immediately without falling back to the root track or npm. Skip
+		// probing the same CDN host twice on non-404/403 transport/timeout/5xx
+		// errors so npm fallback runs within the check timeout budget.
 		v4URL := fmt.Sprintf("%s/channels/v%d/%s/manifest.json", trimmedFeed, SupportedKitCLIContractMajorV4, ch)
 		rootURL := fmt.Sprintf("%s/channels/%s/manifest.json", trimmedFeed, ch)
 
@@ -905,8 +921,8 @@ func (u *KitUpdater) checkLocked(ctx context.Context, opts KitCheckOptions) (Kit
 		v4Raw, v4Sig, v4Err := u.fetchManifestPair(ctx, v4URL, v4URL+".sig")
 		if v4Err == nil {
 			v4PrimaryReachable = true
-			eligible, alreadyAtOrAbove := evalFetched(ch, v4Raw, v4Sig, KitManifestSourceChannel)
-			if eligible || alreadyAtOrAbove {
+			switch evalFetched(ch, v4Raw, v4Sig, KitManifestSourceChannel) {
+			case kitEvalEligible, kitEvalAlreadyAtOrAbove, kitEvalRolloutKillSwitch, kitEvalRejected:
 				continue
 			}
 		} else if !isTrackNotPublishedError(v4Err) {
@@ -1338,6 +1354,24 @@ func (u *KitUpdater) commitActivationLocked(
 		return u.failStatus("canceled", err.Error(), prevVersion, prevOrigin), err
 	}
 
+	var (
+		prevAvailable  bool
+		prevModelCount int
+		stopGenBefore  uint64
+	)
+	if u.library != nil {
+		if snap := u.library.Snapshot(); snap != nil {
+			prevAvailable = snap.Available
+			prevModelCount = len(snap.Models)
+		}
+		var stopping bool
+		stopping, stopGenBefore = u.library.stopState()
+		if stopping {
+			err := errors.New("local models library is stopping")
+			return u.failStatus("library_stopping", err.Error(), prevVersion, prevOrigin), err
+		}
+	}
+
 	// Capture any existing verified active.json record for previous rollback snapshot.
 	var (
 		hadPriorActive    bool
@@ -1406,18 +1440,103 @@ func (u *KitUpdater) commitActivationLocked(
 		BaseDirectory:   baseDir,
 	}
 
-	// Atomically hot-swap ToolHandle without restarting Daemon or touching active LLM leases.
-	u.toolHandle.SwapWithOrigin(newTool, KitOriginActive)
-	newTool.ClearVersionCache()
-	u.speech.ResetKitCaches()
-	u.tts.ResetKitCaches()
+	swapped := false
+	activateSwappedTool := func() {
+		if swapped {
+			return
+		}
+		swapped = true
+		// Atomically hot-swap ToolHandle without restarting Daemon or touching active LLM leases.
+		u.toolHandle.SwapWithOrigin(newTool, KitOriginActive)
+		newTool.ClearVersionCache()
+		u.speech.ResetKitCaches()
+		u.tts.ResetKitCaches()
+	}
 
-	// Run `localmodels kit migrate --base-dir <real-base-dir> --json` (never kills running processes).
+	rollbackActivation := func(failureCode string, failureErr error) (KitUpdateStatus, error) {
+		var abortErr *liveVerifyAbortError
+		aborted := errors.As(failureErr, &abortErr)
+
+		u.logger.Warn("localmodels.kit_update.live_verify_failed_rolling_back",
+			"version", cand.manifest.Version,
+			"sha256", cand.kit.SHA256,
+			"code", failureCode,
+			"aborted", aborted,
+			"error", failureErr,
+		)
+		if swapped {
+			u.toolHandle.SwapWithOrigin(prevTool, prevOrigin)
+			if prevTool != nil {
+				prevTool.ClearVersionCache()
+			}
+			u.speech.ResetKitCaches()
+			u.tts.ResetKitCaches()
+		}
+		u.restoreActiveRecordBestEffort(hadPriorActive, priorActiveRecord)
+		if u.updateComputerConfig != nil && prevTool != nil {
+			if cfgErr := u.updateComputerConfig(prevTool.Python, prevTool.ModuleDirectory); cfgErr != nil {
+				u.logger.Warn("localmodels.kit_update.rollback_config_failed", "error", cfgErr)
+			}
+		}
+		if !aborted {
+			if rejErr := RecordRejectedKit(u.toolsRoot, RejectedKitEntry{
+				Version:    cand.manifest.Version,
+				SHA256:     cand.kit.SHA256,
+				Reason:     failureErr.Error(),
+				RejectedAt: u.now().UTC().Format(time.RFC3339),
+			}); rejErr != nil {
+				u.logger.Warn("localmodels.kit_update.record_rejected_failed", "error", rejErr)
+			}
+		}
+		if u.library != nil && !u.library.isStoppingOrClosed() && u.ctx.Err() == nil {
+			restoreCtx, restoreCancel := context.WithTimeout(u.ctx, u.liveVerifyTimeout)
+			_ = u.library.Refresh(restoreCtx)
+			restoreCancel()
+		}
+		u.mu.Lock()
+		u.candidate = nil
+		u.mu.Unlock()
+		if aborted {
+			snap := u.failStatus(abortErr.code, abortErr.Error(), prevVersion, prevOrigin)
+			return snap, fmt.Errorf("kit activation aborted and restored to %s: %w", prevVersion, failureErr)
+		}
+		restoredEngines := u.inspectCurrentEngines()
+		snap := u.updateStatus(func(s *KitUpdateStatus) {
+			s.State = KitUpdateStateRolledBack
+			s.CurrentVersion = prevVersion
+			s.CurrentOrigin = prevOrigin
+			s.CurrentEngines = restoredEngines
+			s.AvailableVersion = ""
+			s.AvailableEngines = nil
+			s.ReleaseNotes = nil
+			s.DownloadBytes = 0
+			s.DownloadedBytes = 0
+			s.SpeedBps = 0
+			s.RolledBackFrom = cand.manifest.Version
+			s.RolledBackTo = prevVersion
+			s.ErrorCode = failureCode
+			s.ErrorMessage = clip(failureErr.Error(), 1000)
+		})
+		return snap, fmt.Errorf("kit activation rolled back from %s to %s: %w", cand.manifest.Version, prevVersion, failureErr)
+	}
+
+	// Run `localmodels kit migrate --base-dir <real-base-dir> --json` against newTool
+	// before exposing it on ToolHandle (never kills running processes).
 	skipPrune := false
 	if newTool.BaseDirectory != "" {
 		migrateRes, migrateErr := runKitMigrate(ctx, newTool, u.environment, "", u.migrateTimeout)
+		if u.library != nil {
+			if stoppingAfter, stopGenAfter := u.library.stopState(); stoppingAfter || stopGenAfter != stopGenBefore {
+				return rollbackActivation("library_stopping", &liveVerifyAbortError{
+					code: "library_stopping",
+					err:  errors.New("local models library is stopping"),
+				})
+			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return rollbackActivation("canceled", &liveVerifyAbortError{code: "canceled", err: ctxErr})
+		}
 		if migrateErr != nil {
-			skipPrune = true
 			warnAttrs := []any{
 				"from_version", prevVersion,
 				"to_version", cand.manifest.Version,
@@ -1437,99 +1556,48 @@ func (u *KitUpdater) commitActivationLocked(
 				)
 			}
 			u.logger.Warn("localmodels.kit_migrate.failed", warnAttrs...)
-		} else {
-			logFields := []any{
-				"from_version", prevVersion,
-				"to_version", cand.manifest.Version,
-				"version", cand.manifest.Version,
-				"tool_version", migrateRes.ToolVersion,
-				"schema", migrateRes.Schema,
-				"source", newRecord.EffectiveSource(),
-				"ok", migrateRes.isOK(),
-				"migrated", len(migrateRes.Migrated),
-				"skipped_running", len(migrateRes.SkippedRunning),
-				"unchanged", len(migrateRes.Unchanged),
-				"foundations", len(migrateRes.Foundations),
-				"errors", len(migrateRes.Errors),
-			}
-			if summary := summarizeKitMigrateEntries(migrateRes.SkippedRunning); summary != "" {
-				logFields = append(logFields, "skipped_running_summary", summary)
-			}
-			if summary := summarizeKitMigrateEntries(migrateRes.Errors); summary != "" {
-				logFields = append(logFields, "error_summary", summary)
-			}
-			u.logger.Info("localmodels.kit_migrate.completed", logFields...)
-			if len(migrateRes.SkippedRunning) > 0 || len(migrateRes.Errors) > 0 || !migrateRes.isOK() {
-				skipPrune = true
-			}
+			return rollbackActivation("kit_migrate_failed", migrateErr)
 		}
-	}
-
-	// Post-swap live verification: refresh live Library (or run live status in standalone mode).
-	liveErr := u.verifyLiveSwap(ctx, newTool)
-	if liveErr != nil {
-		var abortErr *liveVerifyAbortError
-		aborted := errors.As(liveErr, &abortErr)
-
-		u.logger.Warn("localmodels.kit_update.live_verify_failed_rolling_back",
+		logFields := []any{
+			"from_version", prevVersion,
+			"to_version", cand.manifest.Version,
 			"version", cand.manifest.Version,
-			"sha256", cand.kit.SHA256,
-			"aborted", aborted,
-			"error", liveErr,
-		)
-		u.toolHandle.SwapWithOrigin(prevTool, prevOrigin)
-		if prevTool != nil {
-			prevTool.ClearVersionCache()
+			"tool_version", migrateRes.ToolVersion,
+			"schema", migrateRes.Schema,
+			"source", newRecord.EffectiveSource(),
+			"ok", migrateRes.isOK(),
+			"migrated", len(migrateRes.Migrated),
+			"skipped_running", len(migrateRes.SkippedRunning),
+			"unchanged", len(migrateRes.Unchanged),
+			"foundations", len(migrateRes.Foundations),
+			"errors", len(migrateRes.Errors),
 		}
-		u.speech.ResetKitCaches()
-		u.tts.ResetKitCaches()
-		u.restoreActiveRecordBestEffort(hadPriorActive, priorActiveRecord)
-		if u.updateComputerConfig != nil && prevTool != nil {
-			if cfgErr := u.updateComputerConfig(prevTool.Python, prevTool.ModuleDirectory); cfgErr != nil {
-				u.logger.Warn("localmodels.kit_update.rollback_config_failed", "error", cfgErr)
+		if summary := summarizeKitMigrateEntries(migrateRes.SkippedRunning); summary != "" {
+			logFields = append(logFields, "skipped_running_summary", summary)
+		}
+		if summary := summarizeKitMigrateEntries(migrateRes.Errors); summary != "" {
+			logFields = append(logFields, "error_summary", summary)
+		}
+		if len(migrateRes.Errors) > 0 || !migrateRes.isOK() {
+			u.logger.Warn("localmodels.kit_migrate.failed", logFields...)
+			detail := summarizeKitMigrateEntries(migrateRes.Errors)
+			if detail == "" {
+				detail = fmt.Sprintf("kit migrate reported %d error(s)", len(migrateRes.Errors))
 			}
+			return rollbackActivation("kit_migrate_failed", fmt.Errorf("kit migrate reported errors: %s", detail))
 		}
-		if !aborted {
-			if rejErr := RecordRejectedKit(u.toolsRoot, RejectedKitEntry{
-				Version:    cand.manifest.Version,
-				SHA256:     cand.kit.SHA256,
-				Reason:     liveErr.Error(),
-				RejectedAt: u.now().UTC().Format(time.RFC3339),
-			}); rejErr != nil {
-				u.logger.Warn("localmodels.kit_update.record_rejected_failed", "error", rejErr)
-			}
+		u.logger.Info("localmodels.kit_migrate.completed", logFields...)
+		if len(migrateRes.SkippedRunning) > 0 {
+			skipPrune = true
 		}
-		if u.library != nil && !u.library.isStoppingOrClosed() && u.ctx.Err() == nil {
-			restoreCtx, restoreCancel := context.WithTimeout(u.ctx, u.liveVerifyTimeout)
-			_ = u.library.Refresh(restoreCtx)
-			restoreCancel()
-		}
-		u.mu.Lock()
-		u.candidate = nil
-		u.mu.Unlock()
-		if aborted {
-			snap := u.failStatus(abortErr.code, abortErr.Error(), prevVersion, prevOrigin)
-			return snap, fmt.Errorf("kit activation aborted and restored to %s: %w", prevVersion, liveErr)
-		}
-		restoredEngines := u.inspectCurrentEngines()
-		snap := u.updateStatus(func(s *KitUpdateStatus) {
-			s.State = KitUpdateStateRolledBack
-			s.CurrentVersion = prevVersion
-			s.CurrentOrigin = prevOrigin
-			s.CurrentEngines = restoredEngines
-			s.AvailableVersion = ""
-			s.AvailableEngines = nil
-			s.ReleaseNotes = nil
-			s.DownloadBytes = 0
-			s.DownloadedBytes = 0
-			s.SpeedBps = 0
-			s.RolledBackFrom = cand.manifest.Version
-			s.RolledBackTo = prevVersion
-			s.ErrorCode = "live_verify_failed"
-			s.ErrorMessage = liveErr.Error()
-		})
-		return snap, fmt.Errorf("kit activation rolled back from %s to %s: %w", cand.manifest.Version, prevVersion, liveErr)
 	}
+
+	// Live verification runs a single `library status` against newTool and only
+	// swaps ToolHandle + commits Pi/snapshot state after validation passes.
+	if liveErr := u.verifyLiveSwap(ctx, newTool, prevAvailable, prevModelCount, stopGenBefore, activateSwappedTool); liveErr != nil {
+		return rollbackActivation("live_verify_failed", liveErr)
+	}
+	activateSwappedTool()
 
 	if forceRetry {
 		_ = ClearRejectedKit(u.toolsRoot, cand.manifest.Version, cand.kit.SHA256)
@@ -1611,15 +1679,20 @@ func (e *liveVerifyAbortError) Unwrap() error {
 	return e.err
 }
 
-func (u *KitUpdater) verifyLiveSwap(ctx context.Context, newTool *Tool) error {
+func (u *KitUpdater) verifyLiveSwap(
+	ctx context.Context,
+	newTool *Tool,
+	prevAvailable bool,
+	prevModelCount int,
+	stopGenBefore uint64,
+	onVerified func(),
+) error {
 	if err := ctx.Err(); err != nil {
 		return &liveVerifyAbortError{code: "canceled", err: err}
 	}
-	var stopGenBefore uint64
 	if u.library != nil {
-		var stopping bool
-		stopping, stopGenBefore = u.library.stopState()
-		if stopping {
+		stopping, stopGenNow := u.library.stopState()
+		if stopping || stopGenNow != stopGenBefore {
 			return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
 		}
 	}
@@ -1628,37 +1701,11 @@ func (u *KitUpdater) verifyLiveSwap(ctx context.Context, newTool *Tool) error {
 	defer cancel()
 
 	if u.library != nil {
-		snap := u.library.Refresh(verifyCtx)
-		stoppingAfter, stopGenAfter := u.library.stopState()
-		if stoppingAfter || stopGenAfter != stopGenBefore {
-			return &liveVerifyAbortError{code: "library_stopping", err: errors.New("local models library is stopping")}
-		}
-		if err := ctx.Err(); err != nil {
-			return &liveVerifyAbortError{code: "canceled", err: err}
-		}
-		if verifyCtx.Err() != nil {
-			return fmt.Errorf("post-swap library refresh timed out: %w", verifyCtx.Err())
-		}
-		if !snap.Available {
-			code := CodeToolFailed
-			detail := "library snapshot unavailable after kit swap"
-			if snap.Reason != nil {
-				if snap.Reason.Code != "" {
-					code = snap.Reason.Code
-				}
-				if snap.Reason.Detail != "" {
-					detail = snap.Reason.Detail
-				}
-			}
-			if code == CodeToolFailed || code == CodeToolNotInstalled {
-				return fmt.Errorf("%s: %s", code, detail)
-			}
-		}
-		return nil
+		return u.library.refreshForKitSwap(ctx, verifyCtx, newTool, prevAvailable, prevModelCount, stopGenBefore, onVerified)
 	}
 
 	// Standalone CLI mode: validate live `library status` against real state/base dir.
-	if newTool == nil || strings.TrimSpace(newTool.BaseDirectory) == "" {
+	if newTool == nil || !newTool.installed() || strings.TrimSpace(newTool.BaseDirectory) == "" {
 		return nil
 	}
 	stdout, stderr, exitCode, err := newTool.runBuffered(
@@ -1679,11 +1726,8 @@ func (u *KitUpdater) verifyLiveSwap(ctx context.Context, newTool *Tool) error {
 	if exitCode != 0 {
 		return fmt.Errorf("post-swap live status exited %d: %s", exitCode, summarizeSmokeStderr(stderr))
 	}
-	var doc struct {
-		Schema string `json:"schema"`
-	}
-	if err := json.Unmarshal(stdout, &doc); err != nil || doc.Schema != statusSchema {
-		return errors.New("post-swap live status returned invalid schema")
+	if _, _, mapErr := mapStatusWithSpecs(stdout, u.now()); mapErr != nil {
+		return fmt.Errorf("post-swap live status failed mapping: %w", mapErr)
 	}
 	return nil
 }

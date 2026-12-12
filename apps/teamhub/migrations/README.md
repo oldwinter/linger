@@ -72,6 +72,7 @@ whitelist function that uses the resulting schema.
 | 00921            | 00968        | im_channel_bindings                       |
 | 00922            | 00970        | migrate_agent_avatars_to_music            |
 | 00923            | 00971        | mobile_relay_settings                     |
+| 00924            | 00973        | rerun_agent_avatar_music_migration        |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

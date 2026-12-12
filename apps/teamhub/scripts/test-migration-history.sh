@@ -302,7 +302,8 @@ expect_rejected 'missing published migration: apps/teamhub/migrations/00853_afte
 # unchanged since merge-base once the target carries the correction.
 for corrected_migration in \
   apps/teamhub/migrations/00904_voice_settings.sql \
-  apps/teamhub/migrations/00913_mobile_preview_handoff_repair.sql; do
+  apps/teamhub/migrations/00913_mobile_preview_handoff_repair.sql \
+  apps/teamhub/migrations/00971_mobile_relay_settings.sql; do
   corrected_name=$(basename "$corrected_migration" .sql)
   new_repository "corrected_${corrected_name}"
   printf '%s\n' '-- +goose Up' 'SELECT 1;' >"$fixture_repository/$corrected_migration"

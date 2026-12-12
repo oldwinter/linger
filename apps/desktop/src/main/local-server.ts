@@ -2235,6 +2235,8 @@ export class LocalServerModule implements Module {
       return;
     this.#check = { state: "checking" };
     this.#checkedAt = undefined;
+    this.#modelCheck = undefined;
+    this.#pickedModel = undefined;
     this.#ctx?.bus.emit("local-server.changed");
     void this.refreshLocationSpace();
     const started = Date.now();
@@ -2773,31 +2775,6 @@ export class LocalServerModule implements Module {
       typeof value === "number" && value >= 0 ? value : null;
     const gpuTotalMemoryBytes = bytes(selectedGpu?.totalMemoryBytes);
     const gpuFreeMemoryBytes = bytes(selectedGpu?.freeMemoryBytes);
-    const name =
-      typeof estimate?.model === "string" && estimate.model
-        ? estimate.model
-        : undefined;
-    // A blocked-now report holds local models even when no plan could be built
-    // yet (for example gateway-port-in-use or harness-unavailable).
-    const blockedNow = report.localModels.state === "blocked-now";
-    const eligible = report.localModels.eligible && !!name && !blockedNow;
-    const memory = report.localModels.memory;
-    const freeMemory: SetupMemory | undefined =
-      blockedNow &&
-      bytes(memory?.ramAvailableBytes) !== null &&
-      bytes(memory?.ramRequiredBytes) !== null
-        ? {
-            ramAvailableBytes: memory!.ramAvailableBytes as number,
-            ramRequiredBytes: memory!.ramRequiredBytes as number,
-            ...(bytes(memory?.vramFreeBytes) !== null &&
-            bytes(memory?.vramRequiredBytes) !== null
-              ? {
-                  vramFreeBytes: memory!.vramFreeBytes as number,
-                  vramRequiredBytes: memory!.vramRequiredBytes as number,
-                }
-              : {}),
-          }
-        : undefined;
     const rawReasons = (entries: unknown): Record<string, unknown>[] =>
       Array.isArray(entries)
         ? (entries as Record<string, unknown>[]).filter(
@@ -2805,13 +2782,6 @@ export class LocalServerModule implements Module {
           )
         : [];
     const listed = rawReasons(report.localModels.reasons);
-    const upgradeListed = eligible
-      ? rawReasons(report.localModels.upgrade?.reasons).filter(
-          (reason) =>
-            reason.code === "free-memory-required" ||
-            reason.code === "gpu-memory-required",
-        )
-      : [];
     // The page words each reason by its code and counts, never the tool's.
     const version = (value: unknown) =>
       typeof value === "string" && /^\d+(?:\.\d+){0,2}$/.test(value)
@@ -2838,6 +2808,39 @@ export class LocalServerModule implements Module {
         ...(vendor !== undefined ? { gpuVendor: vendor } : {}),
       };
     };
+    const models = setupModelOptions(report.localModels.models);
+    const name =
+      typeof estimate?.model === "string" && estimate.model
+        ? estimate.model
+        : undefined;
+    // A blocked-now report holds local models even when no plan could be built
+    // yet (for example gateway-port-in-use or harness-unavailable).
+    const blockedNow = report.localModels.state === "blocked-now";
+    const eligible = report.localModels.eligible && !!name && !blockedNow;
+    const memory = report.localModels.memory;
+    const freeMemory: SetupMemory | undefined =
+      blockedNow &&
+      bytes(memory?.ramAvailableBytes) !== null &&
+      bytes(memory?.ramRequiredBytes) !== null
+        ? {
+            ramAvailableBytes: memory!.ramAvailableBytes as number,
+            ramRequiredBytes: memory!.ramRequiredBytes as number,
+            ...(bytes(memory?.vramFreeBytes) !== null &&
+            bytes(memory?.vramRequiredBytes) !== null
+              ? {
+                  vramFreeBytes: memory!.vramFreeBytes as number,
+                  vramRequiredBytes: memory!.vramRequiredBytes as number,
+                }
+              : {}),
+          }
+        : undefined;
+    const upgradeListed = eligible
+      ? rawReasons(report.localModels.upgrade?.reasons).filter(
+          (reason) =>
+            reason.code === "free-memory-required" ||
+            reason.code === "gpu-memory-required",
+        )
+      : [];
     const reasons = [
       ...listed.map(parseReason),
       ...upgradeListed
@@ -2853,7 +2856,19 @@ export class LocalServerModule implements Module {
         ? `${codeText}: ${message}`
         : codeText;
     });
-    const models = setupModelOptions(report.localModels.models);
+    const model: LocalModel | undefined =
+      (eligible || blockedNow) && name
+        ? {
+            name,
+            downloadBytes: bytes(estimate?.downloadBytes),
+            diskBytes: bytes(estimate?.diskBytes),
+            memoryBytes: bytes(estimate?.memoryBytes),
+            ...(typeof report.localModels.libraryModel === "string" &&
+            LIBRARY_MODEL_ID.test(report.localModels.libraryModel)
+              ? { library: report.localModels.libraryModel }
+              : {}),
+          }
+        : undefined;
     const pick = report.recommendation;
     // The local model is recommended only with a model the page can show.
     const recommendation =
@@ -2895,9 +2910,6 @@ export class LocalServerModule implements Module {
           ];
         })
       : [];
-    // Only expose a concrete model when local models are eligible right now:
-    // blocked-now reports carry capacity-only fallbacks that do not predict
-    // which model will fit once memory frees up.
     const check: LocalModelsCheck = {
       state: "checked",
       eligible,
@@ -2915,20 +2927,7 @@ export class LocalServerModule implements Module {
         : {}),
       ...(blockedNow ? { blockedNow } : {}),
       ...(freeMemory ? { freeMemory } : {}),
-      ...(eligible && name
-        ? {
-            model: {
-              name,
-              downloadBytes: bytes(estimate?.downloadBytes),
-              diskBytes: bytes(estimate?.diskBytes),
-              memoryBytes: bytes(estimate?.memoryBytes),
-              ...(typeof report.localModels.libraryModel === "string" &&
-              LIBRARY_MODEL_ID.test(report.localModels.libraryModel)
-                ? { library: report.localModels.libraryModel }
-                : {}),
-            },
-          }
-        : {}),
+      ...(model ? { model } : {}),
       ...(reasons.length ? { reasons } : {}),
       ...(recommendation ? { recommendation } : {}),
       ...(models.length ? { models } : {}),

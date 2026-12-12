@@ -3213,6 +3213,7 @@ describe("LocalServerModule", () => {
           ramAvailableBytes: 2899102924,
           ramRequiredBytes: 13689304433,
         },
+        model: { name: "qwen3-8b" },
         reasons: [
           {
             code: "free-memory-required",
@@ -3223,9 +3224,6 @@ describe("LocalServerModule", () => {
         recommendation: "codex",
       }),
     );
-    // Capacity-only models from blocked-now checks must not be exposed as the
-    // held install pick, because freeing memory re-plans against live RAM.
-    expect(f.module.status().localModels).not.toHaveProperty("model");
     expect(info).toHaveBeenCalledWith(
       "local_server.inspected",
       expect.objectContaining({ eligible: false, blocked_now: true }),
@@ -3293,6 +3291,71 @@ describe("LocalServerModule", () => {
     );
     expect(f.module.status().localModels).not.toHaveProperty("model");
     await f.host.stop("quit");
+  });
+
+  it("forwards blocked-now from setup-plan without duplicating promotion logic", async () => {
+    const GIB = 1024 ** 3;
+    const fLow = fixture({ checkout: "/src" }, {}, (home) => {
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, "low-memory"), "");
+      writeFileSync(
+        path.join(home, "library-models"),
+        JSON.stringify([
+          {
+            library: "spark-x2.6-4b-q4km:Q4_K_M",
+            name: "Spark X2.6 4B (Q4_K_M)",
+            displayName: "Spark X2.6 4B",
+            quant: "Q4_K_M",
+            downloadBytes: Math.round(2.8 * GIB),
+            memoryBytes: Math.round(4.8 * GIB),
+            fits: false,
+            needsMemoryBytes: Math.round(6.2 * GIB),
+          },
+        ]),
+      );
+    });
+    await fLow.host.start();
+    fLow.module.inspect();
+    await waitForInstaller(() =>
+      expect(fLow.module.status().localModels).toMatchObject({
+        state: "checked",
+        eligible: false,
+        blockedNow: true,
+        recommendation: "codex",
+      }),
+    );
+    await fLow.host.stop("quit");
+
+    const fPort = fixture({ checkout: "/src" }, {}, (home) => {
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, "port-in-use"), "");
+      writeFileSync(
+        path.join(home, "library-models"),
+        JSON.stringify([
+          {
+            library: "spark-x2.6-4b-q4km:Q4_K_M",
+            name: "Spark X2.6 4B (Q4_K_M)",
+            displayName: "Spark X2.6 4B",
+            quant: "Q4_K_M",
+            downloadBytes: Math.round(2.8 * GIB),
+            memoryBytes: Math.round(4.8 * GIB),
+            fits: true,
+          },
+        ]),
+      );
+    });
+    await fPort.host.start();
+    fPort.module.inspect();
+    await waitForInstaller(() =>
+      expect(fPort.module.status().localModels).toMatchObject({
+        state: "checked",
+        eligible: false,
+        blockedNow: true,
+        reasons: [{ code: "gateway-port-in-use" }],
+        recommendation: "codex",
+      }),
+    );
+    await fPort.host.stop("quit");
   });
 
   it("approves the deployment of the chosen local model", async () => {
@@ -13515,6 +13578,14 @@ describe("LocalServerModule setup sources", () => {
       fits: false,
       code: "MEMORY_INSUFFICIENT",
     });
+    f.module.recheck();
+    expect(f.module.status().modelCheck).toBeUndefined();
+    await waitForInstaller(() =>
+      expect(f.module.status().localModels).toMatchObject({
+        state: "checked",
+      }),
+    );
+    expect(f.module.status().modelCheck).toBeUndefined();
     await f.module.beginSetup({ runtime: "local", localModel: "other:Q4" });
     expect(f.api.created[0]).not.toHaveProperty("localModel");
     await f.host.stop("quit");
