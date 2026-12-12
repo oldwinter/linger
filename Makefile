@@ -275,6 +275,8 @@ check-scripts-heavy:
 check-docs:
 	node scripts/check-doc-links.mjs
 	node scripts/ci/changelog.mjs validate
+	node scripts/ci/readiness-gates.mjs all
+	node scripts/ci/coverage-threshold.mjs
 
 check-repository-gate:
 	@test -n "$(strip $(BASE))" || { echo "Usage: make check-repository-gate BASE=<target-ref>" >&2; exit 2; }

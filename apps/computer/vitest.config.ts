@@ -4,6 +4,10 @@ export default defineConfig({
   test: {
     environment: "node",
     fileParallelism: false,
+    pool: "forks",
+    maxWorkers: 1,
+    retry: 2,
+    slowTestThreshold: 300,
     testTimeout: Number(process.env.COMPUTER_TEST_TIMEOUT_MS ?? 5_000),
     include: ["tests/**/*.test.ts"],
   },

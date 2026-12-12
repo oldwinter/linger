@@ -10,6 +10,13 @@ export {
   type JsonLoggerOptions,
 } from "./json-logger.js";
 export {
+  REQUEST_ID_HEADER,
+  createServiceLogger,
+  logHttpRequest,
+  requestIdFromHeader,
+  type RequestLogEvent,
+} from "./request-log.js";
+export {
   applyLiveKitProxyEnv,
   isLoopbackLiveKitUrl,
   sanitizeLiveKitProxyEnv,

@@ -1,0 +1,65 @@
+{
+  "apps": {
+    "apps/web": {
+      "evidence": [
+        "apps/web/src/platform/client-log.ts",
+        "apps/web/src/platform/client-log.test.ts",
+        "contracts/openapi/teamhub-public/teamhub-api.openapi.yaml"
+      ]
+    },
+    "apps/desktop": {
+      "evidence": [
+        "apps/desktop/src/main/desktop-log.ts",
+        "apps/desktop/src/main/desktop-log.test.ts"
+      ]
+    },
+    "apps/node-services": {
+      "evidence": [
+        "packages/service-kit/src/json-logger.ts",
+        "apps/node-services/src/main.ts"
+      ]
+    },
+    "apps/teamhub": {
+      "evidence": [
+        "apps/teamhub/internal/platform/requestlog/requestlog.go",
+        "apps/teamhub/internal/platform/requestlog/requestlog_test.go"
+      ]
+    },
+    "apps/computer": {
+      "evidence": [
+        "apps/computer/computer-log.ts",
+        "apps/computer/tests/computer-log.test.ts"
+      ]
+    },
+    "apps/chrome-extension": {
+      "evidence": [
+        "apps/chrome-extension/src/extension-log.ts",
+        "apps/chrome-extension/tests/extension-log.test.ts"
+      ]
+    },
+    "apps/voice-runtime": {
+      "evidence": [
+        "apps/voice-runtime/src/main.ts",
+        "packages/service-kit/src/json-logger.ts"
+      ]
+    },
+    "apps/relay": {
+      "evidence": [
+        "apps/relay/internal/platform/requestlog/requestlog.go",
+        "apps/relay/internal/platform/requestlog/requestlog_test.go"
+      ]
+    },
+    "apps/teamhub-cli": {
+      "evidence": [
+        "apps/teamhub-cli/src/cli-log.ts",
+        "apps/teamhub-cli/src/cli-log.test.ts"
+      ]
+    },
+    "mobile": {
+      "evidence": [
+        "mobile/internal/platform/requestlog/requestlog.go",
+        "mobile/internal/platform/requestlog/requestlog_test.go"
+      ]
+    }
+  }
+}
