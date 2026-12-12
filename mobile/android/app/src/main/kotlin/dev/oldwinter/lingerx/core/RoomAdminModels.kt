@@ -141,6 +141,7 @@ data class RoomInspectDto(
     val documents: List<RemoteDocumentDto> = emptyList(),
     @SerialName("team_md") val teamMd: TeamMdDocumentDto? = null,
     val shares: List<RoomHistoryShareDto> = emptyList(),
+    @SerialName("context_telemetry") val contextTelemetry: RoomContextTelemetryListDto? = null,
     @SerialName("actor_avatars") val actorAvatars: Map<String, ResolvedAvatarDto> = emptyMap(),
     val errors: RoomInspectErrorsDto = RoomInspectErrorsDto(),
 )

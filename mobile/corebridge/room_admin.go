@@ -45,15 +45,16 @@ type RoomHistoryShareDTO struct {
 
 // RoomInspectDTO is returned by rooms.inspect.
 type RoomInspectDTO struct {
-	RoomID       string                    `json:"room_id"`
-	Room         *api.RoomListItem         `json:"room,omitempty"`
-	Members      []api.RoomMember          `json:"members"`
-	Pins         []api.Message             `json:"pins"`
-	Documents    []api.Document            `json:"documents"`
-	TeamMd       *api.TeamMdDocument       `json:"team_md,omitempty"`
-	Shares       []RoomHistoryShareDTO     `json:"shares"`
-	ActorAvatars map[string]ResolvedAvatar `json:"actor_avatars"`
-	Errors       RoomInspectErrorsDTO      `json:"errors,omitempty"`
+	RoomID           string                        `json:"room_id"`
+	Room             *api.RoomListItem             `json:"room,omitempty"`
+	Members          []api.RoomMember              `json:"members"`
+	Pins             []api.Message                 `json:"pins"`
+	Documents        []api.Document                `json:"documents"`
+	TeamMd           *api.TeamMdDocument           `json:"team_md,omitempty"`
+	Shares           []RoomHistoryShareDTO         `json:"shares"`
+	ContextTelemetry *api.RoomContextTelemetryList `json:"context_telemetry,omitempty"`
+	ActorAvatars     map[string]ResolvedAvatar     `json:"actor_avatars"`
+	Errors           RoomInspectErrorsDTO          `json:"errors,omitempty"`
 }
 
 // roomInspectClient captures the *api.Client surface rooms.inspect queries concurrently.
@@ -65,6 +66,7 @@ type roomInspectClient interface {
 	ListRoomDocuments(ctx context.Context, roomID string, limit int, cursor string) (api.DocumentPage, error)
 	GetRoomTeamMd(ctx context.Context, roomID string) (api.TeamMdDocument, error)
 	ListRoomHistoryShares(ctx context.Context, roomID string) ([]api.RoomHistoryShare, error)
+	GetRoomContextTelemetry(ctx context.Context, roomID, sideChatID string) (api.RoomContextTelemetryList, error)
 }
 
 func (r *Runtime) dispatchRoomAdminAction(
@@ -172,22 +174,23 @@ func inspectRoomConcurrently(
 	}
 
 	var (
-		wg          sync.WaitGroup
-		fetchedRoom *api.Room
-		roomErr     string
-		members     []api.RoomMember
-		membersErr  string
-		pins        []api.Message
-		pinsErr     string
-		docs        []api.Document
-		docsErr     string
-		teamMd      *api.TeamMdDocument
-		teamMdErr   string
-		rawShares   []api.RoomHistoryShare
-		sharesErr   string
+		wg               sync.WaitGroup
+		fetchedRoom      *api.Room
+		roomErr          string
+		members          []api.RoomMember
+		membersErr       string
+		pins             []api.Message
+		pinsErr          string
+		docs             []api.Document
+		docsErr          string
+		teamMd           *api.TeamMdDocument
+		teamMdErr        string
+		rawShares        []api.RoomHistoryShare
+		sharesErr        string
+		contextTelemetry *api.RoomContextTelemetryList
 	)
 
-	wg.Add(6)
+	wg.Add(7)
 
 	go func() {
 		defer wg.Done()
@@ -251,6 +254,17 @@ func inspectRoomConcurrently(
 		rawShares = items
 	}()
 
+	go func() {
+		defer wg.Done()
+		ct, err := client.GetRoomContextTelemetry(ctx, roomID, "")
+		if err != nil {
+			// Best-effort: older TeamHub servers or restricted gateway proxies omit this endpoint.
+			return
+		}
+		cp := ct
+		contextTelemetry = &cp
+	}()
+
 	wg.Wait()
 
 	mergedRoom := mergeRoomListItem(snapRoom, fetchedRoom)
@@ -275,14 +289,15 @@ func inspectRoomConcurrently(
 	}
 
 	return RoomInspectDTO{
-		RoomID:       roomID,
-		Room:         mergedRoom,
-		Members:      nonNilSlice(members),
-		Pins:         nonNilSlice(pins),
-		Documents:    nonNilSlice(docs),
-		TeamMd:       teamMd,
-		Shares:       shares,
-		ActorAvatars: BuildActorAvatarMap(snap.Agents, actors, roomSlice, pins),
+		RoomID:           roomID,
+		Room:             mergedRoom,
+		Members:          nonNilSlice(members),
+		Pins:             nonNilSlice(pins),
+		Documents:        nonNilSlice(docs),
+		TeamMd:           teamMd,
+		Shares:           shares,
+		ContextTelemetry: contextTelemetry,
+		ActorAvatars:     BuildActorAvatarMap(snap.Agents, actors, roomSlice, pins),
 		Errors: RoomInspectErrorsDTO{
 			Room:      roomErr,
 			Members:   membersErr,
@@ -907,15 +922,17 @@ func (d *demoState) inspectRoom(roomID string) RoomInspectDTO {
 	if rmCopy != nil {
 		roomSlice = []api.RoomListItem{*rmCopy}
 	}
+	demoCtx := demoRoomContextTelemetry(roomID, "")
 	return RoomInspectDTO{
-		RoomID:       roomID,
-		Room:         rmCopy,
-		Members:      members,
-		Pins:         pins,
-		Documents:    docs,
-		TeamMd:       teamMd,
-		Shares:       shares,
-		ActorAvatars: BuildActorAvatarMap(agents, actors, roomSlice, pins),
+		RoomID:           roomID,
+		Room:             rmCopy,
+		Members:          members,
+		Pins:             pins,
+		Documents:        docs,
+		TeamMd:           teamMd,
+		Shares:           shares,
+		ContextTelemetry: &api.RoomContextTelemetryList{RoomID: roomID, Items: demoCtx.Items},
+		ActorAvatars:     BuildActorAvatarMap(agents, actors, roomSlice, pins),
 	}
 }
 

@@ -77,6 +77,7 @@ import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
+import dev.oldwinter.lingerx.core.ContextGaugeMapper
 import dev.oldwinter.lingerx.core.DecisionCardDto
 import dev.oldwinter.lingerx.core.DecisionKind
 import dev.oldwinter.lingerx.core.DecisionSubmission
@@ -100,6 +101,7 @@ import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.ComposerUploadChipRow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
+import dev.oldwinter.lingerx.ui.components.DesktopMinimalComposer
 import dev.oldwinter.lingerx.ui.components.HtmlFragmentPreviewSheet
 import dev.oldwinter.lingerx.ui.components.HtmlPreviewTarget
 import dev.oldwinter.lingerx.ui.components.InlineSkillSuggestionStrip
@@ -108,6 +110,7 @@ import dev.oldwinter.lingerx.ui.components.JurySlashQuickBar
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
+import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownAvatars
@@ -125,6 +128,7 @@ import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.components.rememberComposerAttachmentPickers
+import dev.oldwinter.lingerx.ui.components.rememberRoomContextTelemetry
 import dev.oldwinter.lingerx.ui.theme.BotBubblePalette
 import dev.oldwinter.lingerx.ui.theme.BotBubbleTheme
 import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
@@ -245,6 +249,11 @@ fun RoomChatScreen(
     var forwardTargetMessage by remember(detail.roomId) { mutableStateOf<MessageDto?>(null) }
     var htmlPreviewTarget by remember { mutableStateOf<HtmlPreviewTarget?>(null) }
     var showJurySheet by remember { mutableStateOf(false) }
+    var showContextSheet by remember(detail.roomId) { mutableStateOf(false) }
+    val contextTelemetryItems = rememberRoomContextTelemetry(detail = detail, nativeCoreActive = nativeCoreActive)
+    val composerContextGauge = remember(contextTelemetryItems) {
+        ContextGaugeMapper.selectPrimaryAgent(contextTelemetryItems)?.let { ContextGaugeMapper.fromAgent(it) }
+    }
     val mailController = remember(nativeCoreActive) { MailCanvasController(coroutineScope, runCoreGateway(nativeCoreActive)) }
     val mailUi by mailController.state.collectAsState()
     val juryController = remember(nativeCoreActive) { JuryRunnerController(coroutineScope, runCoreGateway(nativeCoreActive)) }
@@ -911,6 +920,8 @@ fun RoomChatScreen(
                     onOpenAttach = { showAttachSheet = true },
                     onStartVoice = onStartVoice,
                     onSend = { sendCurrentDraft() },
+                    contextGauge = composerContextGauge,
+                    onOpenContextSheet = { showContextSheet = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()
@@ -954,6 +965,15 @@ fun RoomChatScreen(
             chatHeaderAndStream(Modifier.weight(1f))
             composerDeck()
         }
+    }
+
+    if (showContextSheet && contextTelemetryItems.isNotEmpty()) {
+        RoomContextSheet(
+            roomName = room?.name,
+            items = contextTelemetryItems,
+            onDismiss = { showContextSheet = false },
+            onOpenInspector = onOpenInspector,
+        )
     }
 
     if (showOptionsSheet) {
@@ -1856,161 +1876,6 @@ private fun InlineMentionSuggestionStrip(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun DesktopMinimalComposer(
-    draft: String,
-    canSend: Boolean,
-    returnKeySends: Boolean,
-    onDraftChange: (String) -> Unit,
-    onOpenAttach: () -> Unit,
-    onStartVoice: () -> Unit,
-    onSend: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val shape = TownTheme.shapes.composer
-
-    Column(
-        modifier = modifier
-            .shadow(
-                elevation = if (colors.isDark) 6.dp else 3.dp,
-                shape = shape,
-                ambientColor = colors.ink.copy(alpha = 0.08f),
-                spotColor = colors.ink.copy(alpha = 0.08f),
-            )
-            .clip(shape)
-            .background(colors.surface)
-            .border(1.dp, colors.borderHairline, shape)
-            .padding(start = 14.dp, end = 6.dp, top = 11.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(end = 8.dp),
-        ) {
-            if (draft.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.chat_composer_placeholder),
-                    style = TownTheme.typography.body,
-                    color = colors.inkSubtle,
-                )
-            }
-            BasicTextField(
-                value = draft,
-                onValueChange = onDraftChange,
-                textStyle = TownTheme.typography.body.copy(color = colors.ink),
-                cursorBrush = SolidColor(colors.ink),
-                maxLines = 5,
-                // Return sends only when the user opted in (prefs.composer_return_sends);
-                // otherwise Return inserts a newline and the send button sends.
-                keyboardOptions = KeyboardOptions(
-                    imeAction = if (returnKeySends) ImeAction.Send else ImeAction.Default,
-                ),
-                keyboardActions = KeyboardActions(
-                    onSend = {
-                        if (canSend) {
-                            haptics?.tick()
-                            onSend()
-                        }
-                    },
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ComposerCircleButton(
-                iconRes = R.drawable.ic_town_plus,
-                contentDescription = stringResource(R.string.chat_attach_a11y),
-                containerColor = colors.muted,
-                tint = colors.ink,
-                onClick = onOpenAttach,
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            // Single dark circular waveform smoothly morphing into solid-ink send arrow when drafting or attached.
-            Box(
-                modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        if (canSend) onSend() else onStartVoice()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(colors.ink),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    AnimatedContent(
-                        targetState = canSend,
-                        transitionSpec = {
-                            (fadeIn(tween(130)) + scaleIn(initialScale = 0.82f, animationSpec = tween(130)))
-                                .togetherWith(fadeOut(tween(100)) + scaleOut(targetScale = 0.82f, animationSpec = tween(100)))
-                        },
-                        label = "composer_primary_action",
-                    ) { sending ->
-                        TownIcon(
-                            resId = if (sending) R.drawable.ic_town_send_up else R.drawable.ic_town_waveform,
-                            contentDescription = stringResource(
-                                if (sending) R.string.chat_send_a11y else R.string.chat_voice_a11y,
-                            ),
-                            size = 17.dp,
-                            tint = colors.onPrimary,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ComposerCircleButton(
-    @DrawableRes iconRes: Int,
-    contentDescription: String,
-    containerColor: Color,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    val haptics = TownTheme.haptics
-    Box(
-        modifier = Modifier
-            .size(TownTheme.spacing.touchTarget)
-            .clip(CircleShape)
-            .clickable(role = Role.Button) {
-                haptics?.tick()
-                onClick()
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(containerColor),
-            contentAlignment = Alignment.Center,
-        ) {
-            TownIcon(
-                resId = iconRes,
-                contentDescription = contentDescription,
-                size = 17.dp,
-                tint = tint,
-            )
         }
     }
 }

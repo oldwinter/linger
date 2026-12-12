@@ -78,16 +78,18 @@ type OpsComputeErrorsDTO struct {
 
 // OpsComputeSnapshotDTO is returned by ops.compute.refresh.
 type OpsComputeSnapshotDTO struct {
-	Computers          []api.LocalComputer  `json:"computers"`
-	SelectedComputerID string               `json:"selected_computer_id,omitempty"`
-	LocalModels        *api.LocalModelsView `json:"local_models,omitempty"`
-	ModelSource        *api.ModelSourceView `json:"model_source,omitempty"`
-	CompanionStatus    *api.CompanionStatus `json:"companion_status,omitempty"`
-	CompanionHealth    *api.CompanionHealth `json:"companion_health,omitempty"`
-	RTTMs              int                  `json:"rtt_ms"`
-	Errors             OpsComputeErrorsDTO  `json:"errors,omitempty"`
-	Offline            bool                 `json:"offline,omitempty"`
-	Demo               bool                 `json:"demo,omitempty"`
+	Computers          []api.LocalComputer      `json:"computers"`
+	SelectedComputerID string                   `json:"selected_computer_id,omitempty"`
+	LocalModels        *api.LocalModelsView     `json:"local_models,omitempty"`
+	ModelSource        *api.ModelSourceView     `json:"model_source,omitempty"`
+	SystemTelemetry    *api.SystemTelemetryView `json:"system_telemetry,omitempty"`
+	UsageSummary       *api.TenantUsageSummary  `json:"usage_summary,omitempty"`
+	CompanionStatus    *api.CompanionStatus     `json:"companion_status,omitempty"`
+	CompanionHealth    *api.CompanionHealth     `json:"companion_health,omitempty"`
+	RTTMs              int                      `json:"rtt_ms"`
+	Errors             OpsComputeErrorsDTO      `json:"errors,omitempty"`
+	Offline            bool                     `json:"offline,omitempty"`
+	Demo               bool                     `json:"demo,omitempty"`
 }
 
 // OpsPermissionsDTO is returned by ops.computer.permissions.{get,act}.
@@ -176,10 +178,11 @@ type OpsByokTestDTO struct {
 
 // OpsByokModelsDTO is returned by ops.modelSource.byokModels.
 type OpsByokModelsDTO struct {
-	ComputerID string          `json:"computer_id"`
-	Models     []api.ByokModel `json:"models"`
-	URL        string          `json:"url,omitempty"`
-	Demo       bool            `json:"demo,omitempty"`
+	ComputerID      string          `json:"computer_id"`
+	Models          []api.ByokModel `json:"models"`
+	URL             string          `json:"url,omitempty"`
+	DetectedBackend *string         `json:"detected_backend,omitempty"`
+	Demo            bool            `json:"demo,omitempty"`
 }
 
 // --- Dispatch Router ---
@@ -263,7 +266,7 @@ func (r *Runtime) dispatchOpsAction(
 		data, code, err := r.handleOpsModelSourceByokModels(ctx, payload)
 		return data, code, true, err
 	default:
-		return nil, "", false, nil
+		return r.dispatchTelemetryAction(ctx, actionType, payload)
 	}
 }
 
@@ -762,15 +765,16 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 
 	tenantID := snap.TenantID
 	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		computers  []api.LocalComputer
-		compStatus *api.CompanionStatus
-		compHealth *api.CompanionHealth
-		errs       OpsComputeErrorsDTO
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		computers    []api.LocalComputer
+		compStatus   *api.CompanionStatus
+		compHealth   *api.CompanionHealth
+		usageSummary *api.TenantUsageSummary
+		errs         OpsComputeErrorsDTO
 	)
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		items, err := client.ListLocalComputers(ctx, tenantID)
@@ -813,16 +817,24 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		cp := h
 		compHealth = &cp
 	}()
+	go func() {
+		defer wg.Done()
+		u := fetchOptionalUsageSummary(ctx, client, tenantID)
+		mu.Lock()
+		usageSummary = u
+		mu.Unlock()
+	}()
 	wg.Wait()
 
 	selectedID := resolveSelectedComputerID(requestedID, computers, snap.LocalModels)
 	var (
-		localModels *api.LocalModelsView
-		modelSource *api.ModelSourceView
+		localModels     *api.LocalModelsView
+		modelSource     *api.ModelSourceView
+		systemTelemetry *api.SystemTelemetryView
 	)
 
 	if selectedID != "" {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			lm, err := client.GetLocalComputerModels(ctx, tenantID, selectedID)
@@ -853,6 +865,13 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 			cp := ms
 			modelSource = &cp
 		}()
+		go func() {
+			defer wg.Done()
+			st := fetchOptionalSystemTelemetry(ctx, client, tenantID, selectedID)
+			mu.Lock()
+			systemTelemetry = st
+			mu.Unlock()
+		}()
 		wg.Wait()
 	}
 
@@ -861,6 +880,8 @@ func (r *Runtime) handleOpsComputeRefresh(ctx context.Context, payload json.RawM
 		SelectedComputerID: selectedID,
 		LocalModels:        localModels,
 		ModelSource:        modelSource,
+		SystemTelemetry:    systemTelemetry,
+		UsageSummary:       usageSummary,
 		CompanionStatus:    compStatus,
 		CompanionHealth:    compHealth,
 		RTTMs:              snap.RTTMs,
@@ -1419,10 +1440,11 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 	if d := r.demoRef(); d != nil {
 		list := opsDemoFor(d).listByokModels(byok)
 		return OpsByokModelsDTO{
-			ComputerID: computerID,
-			Models:     nonNilSlice(list.Models),
-			URL:        list.URL,
-			Demo:       true,
+			ComputerID:      computerID,
+			Models:          nonNilSlice(list.Models),
+			URL:             list.URL,
+			DetectedBackend: list.DetectedBackend,
+			Demo:            true,
 		}, "", nil
 	}
 	client, tenantID, err := r.requireOpsClient()
@@ -1434,9 +1456,10 @@ func (r *Runtime) handleOpsModelSourceByokModels(ctx context.Context, payload js
 		return nil, "", err
 	}
 	return OpsByokModelsDTO{
-		ComputerID: computerID,
-		Models:     nonNilSlice(list.Models),
-		URL:        list.URL,
+		ComputerID:      computerID,
+		Models:          nonNilSlice(list.Models),
+		URL:             list.URL,
+		DetectedBackend: list.DetectedBackend,
 	}, "", nil
 }
 
@@ -2097,6 +2120,7 @@ func newOpsDemoState(d *demoState) *opsDemoState {
 		ObservedAt:    &now,
 		ViewerIsOwner: true,
 	}
+	enrichDemoMacLocalModels(&macModels)
 
 	linuxPoolID := "system_ram"
 	linuxModels := api.LocalModelsView{
@@ -2473,6 +2497,8 @@ func (s *opsDemoState) computeSnapshot(requestedID string) OpsComputeSnapshotDTO
 		SelectedComputerID: selected,
 		LocalModels:        lmPtr,
 		ModelSource:        msPtr,
+		SystemTelemetry:    demoSystemTelemetry(selected),
+		UsageSummary:       demoUsageSummary("7d"),
 		CompanionStatus:    &cs,
 		CompanionHealth:    &ch,
 		RTTMs:              12,
@@ -2941,40 +2967,6 @@ func cloneBrowserStatus(st api.BrowserConnectionStatus) api.BrowserConnectionSta
 	if st.Pairing != nil {
 		p := *st.Pairing
 		out.Pairing = &p
-	}
-	return out
-}
-
-func cloneLocalModelsView(in api.LocalModelsView) api.LocalModelsView {
-	out := in
-	out.Pools = slices.Clone(in.Pools)
-	out.Models = make([]api.LocalModelView, len(in.Models))
-	for i, mv := range in.Models {
-		cp := mv
-		cp.UsedBy = slices.Clone(mv.UsedBy)
-		if mv.Model.Download != nil {
-			dl := *mv.Model.Download
-			cp.Model.Download = &dl
-		}
-		if mv.Model.Error != nil {
-			e := *mv.Model.Error
-			cp.Model.Error = &e
-		}
-		if mv.Model.Storage != nil {
-			st := *mv.Model.Storage
-			st.Files = slices.Clone(mv.Model.Storage.Files)
-			cp.Model.Storage = &st
-		}
-		out.Models[i] = cp
-	}
-	return out
-}
-
-func cloneModelSourceView(in api.ModelSourceView) api.ModelSourceView {
-	out := in
-	if in.Status != nil {
-		st := *in.Status
-		out.Status = &st
 	}
 	return out
 }

@@ -364,10 +364,11 @@ type AgentRuntimeExecutionFailure struct {
 	RuntimeVersion *string `json:"runtime_version,omitempty"`
 }
 
-// ParsedPresentationEvent unifies all 6 TeamHub AgentRuntime* persisted event kinds.
+// ParsedPresentationEvent unifies TeamHub AgentRuntime* persisted event kinds
+// including usage.updated turn telemetry.
 type ParsedPresentationEvent struct {
 	Ordinal             int64
-	Type                string // working_status_changed | stopped_status_changed | plan_updated | activity_started | activity_updated | activity_finished | presentation_output_created
+	Type                string // working_status_changed | stopped_status_changed | status.changed | plan_updated | plan.updated | activity_started | activity.started | activity_updated | activity.updated | activity_finished | activity.finished | presentation_output_created | presentation.output_created | usage.updated
 	Status              string
 	Stage               string
 	Outcome             string
@@ -384,6 +385,7 @@ type ParsedPresentationEvent struct {
 	Continues           bool
 	UnconfirmedInputIDs []string
 	Failure             *AgentRuntimeExecutionFailure
+	Usage               *AgentRuntimeUsageUpdated
 	Raw                 json.RawMessage
 }
 
@@ -495,6 +497,12 @@ func ParsePresentationEvent(ev RuntimePresentationEvent) ParsedPresentationEvent
 		out.Continues = wire.Continues
 		out.UnconfirmedInputIDs = wire.UnconfirmedInputIDs
 		out.Failure = wire.Failure
+		if out.Type == "usage.updated" || out.Type == "usage_updated" {
+			var usageEv AgentRuntimeUsageUpdated
+			if json.Unmarshal(payload, &usageEv) == nil {
+				out.Usage = &usageEv
+			}
+		}
 	}
 	return out
 }
@@ -602,20 +610,37 @@ type ByokInput struct {
 }
 
 type ByokTestResult struct {
-	Ok            bool   `json:"ok"`
-	ModelID       string `json:"model_id"`
-	Protocol      string `json:"protocol"`
-	URL           string `json:"url"`
-	ContextWindow int    `json:"context_window"`
+	Ok              bool       `json:"ok"`
+	ModelID         string     `json:"model_id"`
+	Protocol        string     `json:"protocol"`
+	URL             string     `json:"url"`
+	ContextWindow   int        `json:"context_window"`
+	DetectedBackend *string    `json:"detected_backend,omitempty"`
+	ModelInfo       *ByokModel `json:"model_info,omitempty"`
 }
 
 type ByokModel struct {
-	ID            string  `json:"id"`
-	Name          *string `json:"name,omitempty"`
-	ContextWindow *int    `json:"context_window,omitempty"`
+	ID                  string   `json:"id"`
+	Name                *string  `json:"name,omitempty"`
+	ContextWindow       *int     `json:"context_window,omitempty"`
+	DetectedBackend     *string  `json:"detected_backend,omitempty"`
+	State               *string  `json:"state,omitempty"`
+	LoadedContextWindow *int     `json:"loaded_context_window,omitempty"`
+	MaxContextWindow    *int     `json:"max_context_window,omitempty"`
+	SizeBytes           *int64   `json:"size_bytes,omitempty"`
+	VramBytes           *int64   `json:"vram_bytes,omitempty"`
+	Quantization        *string  `json:"quantization,omitempty"`
+	Architecture        *string  `json:"architecture,omitempty"`
+	ParameterSize       *string  `json:"parameter_size,omitempty"`
+	Publisher           *string  `json:"publisher,omitempty"`
+	ModelType           *string  `json:"model_type,omitempty"`
+	Capabilities        []string `json:"capabilities,omitempty"`
+	ExpiresAt           *string  `json:"expires_at,omitempty"`
+	BuildInfo           *string  `json:"build_info,omitempty"`
 }
 
 type ByokModelList struct {
-	Models []ByokModel `json:"models"`
-	URL    string      `json:"url"`
+	Models          []ByokModel `json:"models"`
+	URL             string      `json:"url"`
+	DetectedBackend *string     `json:"detected_backend,omitempty"`
 }

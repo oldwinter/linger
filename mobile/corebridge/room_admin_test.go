@@ -32,6 +32,8 @@ type fakeRoomInspectClient struct {
 	teamMdErr  error
 	shares     []api.RoomHistoryShare
 	sharesErr  error
+	ctxTel     api.RoomContextTelemetryList
+	ctxTelErr  error
 }
 
 func (f *fakeRoomInspectClient) BaseURL() string { return f.baseURL }
@@ -58,6 +60,16 @@ func (f *fakeRoomInspectClient) GetRoomTeamMd(_ context.Context, _ string) (api.
 
 func (f *fakeRoomInspectClient) ListRoomHistoryShares(_ context.Context, _ string) ([]api.RoomHistoryShare, error) {
 	return f.shares, f.sharesErr
+}
+
+func (f *fakeRoomInspectClient) GetRoomContextTelemetry(_ context.Context, roomID, _ string) (api.RoomContextTelemetryList, error) {
+	if f.ctxTelErr != nil {
+		return api.RoomContextTelemetryList{}, f.ctxTelErr
+	}
+	if f.ctxTel.RoomID == "" && len(f.ctxTel.Items) == 0 {
+		return api.RoomContextTelemetryList{RoomID: roomID, Items: []api.RoomAgentContextTelemetry{}}, nil
+	}
+	return f.ctxTel, nil
 }
 
 func TestInspectRoomConcurrentlyReportsPartialFailuresAndIgnores404TeamMd(t *testing.T) {

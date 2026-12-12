@@ -45,11 +45,17 @@ import dev.oldwinter.lingerx.core.LocalModelPoolDto
 import dev.oldwinter.lingerx.core.LocalModelViewDto
 import dev.oldwinter.lingerx.core.LocalModelsViewDto
 import dev.oldwinter.lingerx.core.MakeRoomDialogState
+import dev.oldwinter.lingerx.core.MemoryLedgerMapper
 import dev.oldwinter.lingerx.core.OpsController
 import dev.oldwinter.lingerx.core.OpsMemoryMath
 import dev.oldwinter.lingerx.core.OpsModelSourceHelper
 import dev.oldwinter.lingerx.core.OpsUiState
 import dev.oldwinter.lingerx.core.RemoveModelDialogState
+import dev.oldwinter.lingerx.core.SystemTelemetryViewDto
+import dev.oldwinter.lingerx.core.TelemetryFormat
+import dev.oldwinter.lingerx.ui.components.HardwareMemoryLedgerSection
+import dev.oldwinter.lingerx.ui.components.LocalModelSpecChips
+import dev.oldwinter.lingerx.ui.components.OmlxCacheStrip
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
@@ -60,6 +66,9 @@ import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.UsageSummaryStrip
+import dev.oldwinter.lingerx.ui.components.formatByokBackendLabel
+import dev.oldwinter.lingerx.ui.components.inferLocalByokBackend
 import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -133,6 +142,13 @@ fun LiveComputeSection(
                 }
             }
 
+            // 1b. 7-Day Usage & Local Savings Summary Strip
+            ui.usageSummary?.let { summary ->
+                item(key = "usage_summary") {
+                    UsageSummaryStrip(summary = summary)
+                }
+            }
+
             // 2. Local Computers Selector & Cards
             item(key = "local_computers") {
                 LocalComputersCard(
@@ -192,6 +208,7 @@ fun LiveComputeSection(
                 item(key = "local_models") {
                     LocalModelsCard(
                         view = localModels,
+                        systemTelemetry = ui.systemTelemetry,
                         recheckBusy = ui.recheckBusy,
                         modelBusyActions = ui.modelBusyActions,
                         onRecheck = {
@@ -299,6 +316,7 @@ fun LiveComputeSection(
             testResult = ui.byokTestResult,
             error = ui.byokError,
             providerModels = ui.byokProviderModels,
+            detectedBackend = ui.byokDetectedBackend,
             browserOpen = ui.byokBrowserSheetOpen,
             onDismiss = { controller.dismissByokSheet() },
             onDismissBrowser = { controller.dismissByokBrowserSheet() },
@@ -787,6 +805,17 @@ private fun ModelSourceCard(
             )
         }
 
+        if (msMode == "byok") {
+            val detected = ui.byokDetectedBackend?.takeIf { it.isNotBlank() }
+                ?: inferLocalByokBackend(ui.modelSource?.status?.byok?.baseUrl)
+            if (!detected.isNullOrBlank()) {
+                TownBadge(
+                    label = stringResource(R.string.telemetry_byok_backend_badge, formatByokBackendLabel(detected)),
+                    dotColor = TownTheme.telemetry.weights,
+                )
+            }
+        }
+
         TownSecondaryButton(
             label = stringResource(R.string.ops_compute_configure_byok),
             leadingIconRes = R.drawable.ic_town_settings,
@@ -806,6 +835,7 @@ private fun ModelSourceCard(
 @Composable
 private fun LocalModelsCard(
     view: LocalModelsViewDto,
+    systemTelemetry: SystemTelemetryViewDto?,
     recheckBusy: Boolean,
     modelBusyActions: Map<String, String>,
     onRecheck: () -> Unit,
@@ -816,6 +846,21 @@ private fun LocalModelsCard(
 ) {
     val colors = TownTheme.colors
     val loadedModels = remember(view) { OpsMemoryMath.loadedModels(view) }
+    val memoryLedger = remember(systemTelemetry, view.pools) {
+        val hw = systemTelemetry?.telemetry?.hardware
+        val isUnifiedHint = hw?.architecture.equals("unified", ignoreCase = true) ||
+            view.pools.firstOrNull()?.kind.equals("unified", ignoreCase = true)
+        MemoryLedgerMapper.build(
+            memory = hw?.memory,
+            pools = view.pools,
+            isUnifiedHint = isUnifiedHint,
+        )
+    }
+    val omlxModels = remember(systemTelemetry) {
+        systemTelemetry?.telemetry?.inference?.loadedModels
+            .orEmpty()
+            .filter { it.hasOmlxCacheTelemetry }
+    }
 
     OpsComputeCard(
         title = stringResource(R.string.ops_models_title),
@@ -836,9 +881,23 @@ private fun LocalModelsCard(
             )
         },
     ) {
-        // Memory pool utilization bars
-        view.pools.forEach { pool ->
-            MemoryPoolBar(pool = pool)
+        // Reconciled Hardware & Unified Memory / VRAM SegmentedBar
+        if (memoryLedger != null) {
+            HardwareMemoryLedgerSection(ledger = memoryLedger)
+            if (view.pools.size > 1) {
+                view.pools.drop(1).forEach { pool ->
+                    MemoryPoolBar(pool = pool)
+                }
+            }
+        } else {
+            view.pools.forEach { pool ->
+                MemoryPoolBar(pool = pool)
+            }
+        }
+
+        // Live oMLX Prefix Cache & Accelerator Telemetry
+        omlxModels.forEach { omlx ->
+            OmlxCacheStrip(model = omlx)
         }
 
         if (view.models.isEmpty()) {
@@ -850,7 +909,7 @@ private fun LocalModelsCard(
             return@OpsComputeCard
         }
 
-        if (view.pools.isNotEmpty()) {
+        if (memoryLedger != null || view.pools.isNotEmpty() || omlxModels.isNotEmpty()) {
             TownHairline(color = colors.borderHairline)
         }
 
@@ -1002,6 +1061,8 @@ private fun LocalModelItemRow(
             )
         }
 
+        LocalModelSpecChips(item = item)
+
         if (item.usedBy.isNotEmpty()) {
             Text(
                 text = stringResource(
@@ -1015,7 +1076,7 @@ private fun LocalModelItemRow(
             )
         }
 
-        val hasDegraded = mod.degraded == true
+        val hasDegraded = mod.hasPostureStepDown
         val hasForced = mod.forced == true
         val hasPressure = mod.memoryPressureWarning != null
         if (hasDegraded || hasForced || hasPressure) {
@@ -1024,11 +1085,16 @@ private fun LocalModelItemRow(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 if (hasDegraded) {
-                    val ctx = mod.effectivePosture?.contextTokens ?: 0L
-                    val lbl = if (ctx > 0L) {
-                        stringResource(R.string.ops_models_badge_degraded_ctx, ctx)
-                    } else {
-                        stringResource(R.string.ops_models_badge_degraded)
+                    val reqCtx = mod.requestedPosture?.contextTokens ?: 0L
+                    val effCtx = mod.effectivePosture?.contextTokens ?: 0L
+                    val lbl = when {
+                        reqCtx > 0L && effCtx > 0L && reqCtx > effCtx -> stringResource(
+                            R.string.telemetry_model_posture_stepdown,
+                            TelemetryFormat.compactTokens(reqCtx),
+                            TelemetryFormat.compactTokens(effCtx),
+                        )
+                        effCtx > 0L -> stringResource(R.string.ops_models_badge_degraded_ctx, effCtx)
+                        else -> stringResource(R.string.ops_models_badge_degraded)
                     }
                     TownBadge(
                         label = lbl,

@@ -69,6 +69,7 @@ import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
+import dev.oldwinter.lingerx.ui.components.TurnTelemetryStrip
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.delay
@@ -259,6 +260,13 @@ fun RunWatchScreen(
                 TownHairline(startInset = 16.dp, endInset = 16.dp)
             }
 
+            model.turnTelemetry?.let { turnTel ->
+                item(key = "turn_telemetry") {
+                    TurnTelemetryStrip(telemetry = turnTel)
+                    TownHairline(startInset = 16.dp, endInset = 16.dp)
+                }
+            }
+
             if (model.planSteps.isNotEmpty()) {
                 item(key = "plan") {
                     RunSection(title = stringResource(R.string.runwatch_plan_title)) {
@@ -355,14 +363,18 @@ fun RunWatchScreen(
                     RunEmptyLine(stringResource(R.string.runwatch_filter_empty))
                 }
                 else -> items(items = visibleActivities, key = { "act_${it.id}" }) { act ->
-                    ActivityRow(
-                        activity = act,
-                        expanded = expanded[act.id] == true,
-                        onToggle = {
-                            haptics?.tick()
-                            expanded[act.id] = expanded[act.id] != true
-                        },
-                    )
+                    if (act.isCompactionMilestone || act.isKvDegradedNotice) {
+                        RunMilestoneRow(activity = act)
+                    } else {
+                        ActivityRow(
+                            activity = act,
+                            expanded = expanded[act.id] == true,
+                            onToggle = {
+                                haptics?.tick()
+                                expanded[act.id] = expanded[act.id] != true
+                            },
+                        )
+                    }
                     TownHairline(startInset = 16.dp, endInset = 16.dp)
                 }
             }
@@ -542,6 +554,42 @@ private fun PlanStepRow(step: AgentRuntimePlanStepDto) {
             color = if (step.status == "completed") colors.inkMuted else colors.ink,
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+@Composable
+private fun RunMilestoneRow(activity: RunActivity) {
+    val colors = TownTheme.colors
+    val isCompaction = activity.isCompactionMilestone
+    val label = stringResource(
+        if (isCompaction) R.string.telemetry_turn_compaction_milestone else R.string.telemetry_turn_kv_milestone,
+    )
+    val dotColor = if (isCompaction) TownTheme.telemetry.weights else colors.warn
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownHairline(modifier = Modifier.weight(1f), color = colors.borderHairline)
+            TownBadge(label = label, dotColor = dotColor)
+            TownHairline(modifier = Modifier.weight(1f), color = colors.borderHairline)
+        }
+        if (activity.detail.isNotBlank()) {
+            Text(
+                text = activity.detail,
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 

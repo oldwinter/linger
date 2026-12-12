@@ -44,25 +44,31 @@ type SystemTelemetryGpu struct {
 	InUseSystemBytes *int64   `json:"in_use_system_bytes,omitempty"`
 }
 
-// SystemTelemetryMemory describes RAM, UMA/VRAM, model weights, and KV cache footprint.
+// SystemTelemetryMemory describes RAM, UMA/VRAM, reconciled AI workloads, model weights, and KV cache footprint.
 type SystemTelemetryMemory struct {
-	TotalBytes              int64    `json:"total_bytes"`
-	UsedBytes               int64    `json:"used_bytes"`
-	FreeHeadroomBytes       int64    `json:"free_headroom_bytes"`
-	ActiveAppsBytes         int64    `json:"active_apps_bytes"`
-	ModelWeightsBytes       int64    `json:"model_weights_bytes"`
-	KvCacheBytes            int64    `json:"kv_cache_bytes"`
-	ComputeBufferBytes      int64    `json:"compute_buffer_bytes"`
-	SystemRamTotalBytes     int64    `json:"system_ram_total_bytes"`
-	SystemRamUsedBytes      int64    `json:"system_ram_used_bytes"`
-	SystemRamAvailableBytes int64    `json:"system_ram_available_bytes"`
-	VramTotalBytes          *int64   `json:"vram_total_bytes,omitempty"`
-	VramUsedBytes           *int64   `json:"vram_used_bytes,omitempty"`
-	VramFreeBytes           *int64   `json:"vram_free_bytes,omitempty"`
-	SwapTotalBytes          *int64   `json:"swap_total_bytes,omitempty"`
-	SwapUsedBytes           *int64   `json:"swap_used_bytes,omitempty"`
-	MemoryPressure          *string  `json:"memory_pressure,omitempty"`
-	SwapIoMbS               *float32 `json:"swap_io_mb_s,omitempty"`
+	TotalBytes                 int64    `json:"total_bytes"`
+	UsedBytes                  int64    `json:"used_bytes"`
+	RecommendedWorkingSetBytes *int64   `json:"recommended_working_set_bytes,omitempty"`
+	FreeHeadroomBytes          int64    `json:"free_headroom_bytes"`
+	ActiveAppsBytes            int64    `json:"active_apps_bytes"`
+	ModelWeightsBytes          int64    `json:"model_weights_bytes"`
+	KvCacheBytes               int64    `json:"kv_cache_bytes"`
+	ComputeBufferBytes         int64    `json:"compute_buffer_bytes"`
+	PinnedRetrievalBytes       *int64   `json:"pinned_retrieval_bytes,omitempty"`
+	MultimodalBytes            *int64   `json:"multimodal_bytes,omitempty"`
+	VoiceBytes                 *int64   `json:"voice_bytes,omitempty"`
+	OsWiredBytes               *int64   `json:"os_wired_bytes,omitempty"`
+	CompressedBytes            *int64   `json:"compressed_bytes,omitempty"`
+	SystemRamTotalBytes        int64    `json:"system_ram_total_bytes"`
+	SystemRamUsedBytes         int64    `json:"system_ram_used_bytes"`
+	SystemRamAvailableBytes    int64    `json:"system_ram_available_bytes"`
+	VramTotalBytes             *int64   `json:"vram_total_bytes,omitempty"`
+	VramUsedBytes              *int64   `json:"vram_used_bytes,omitempty"`
+	VramFreeBytes              *int64   `json:"vram_free_bytes,omitempty"`
+	SwapTotalBytes             *int64   `json:"swap_total_bytes,omitempty"`
+	SwapUsedBytes              *int64   `json:"swap_used_bytes,omitempty"`
+	MemoryPressure             *string  `json:"memory_pressure,omitempty"`
+	SwapIoMbS                  *float32 `json:"swap_io_mb_s,omitempty"`
 }
 
 // SystemTelemetryThermal describes thermal headroom, temperatures, and fan speed.
@@ -97,10 +103,11 @@ type SystemTelemetryDisk struct {
 
 // SystemTelemetryBandwidth describes memory bandwidth saturation.
 type SystemTelemetryBandwidth struct {
-	EffectiveGbS   *float32 `json:"effective_gb_s,omitempty"`
-	TheoreticalGbS *float32 `json:"theoretical_gb_s,omitempty"`
-	UtilizationPct *float32 `json:"utilization_pct,omitempty"`
-	Source         string   `json:"source,omitempty"`
+	EffectiveDecodeGbS *float32 `json:"effective_decode_gb_s,omitempty"`
+	EffectiveGbS       *float32 `json:"effective_gb_s,omitempty"`
+	TheoreticalGbS     *float32 `json:"theoretical_gb_s,omitempty"`
+	UtilizationPct     *float32 `json:"utilization_pct,omitempty"`
+	Source             string   `json:"source,omitempty"`
 }
 
 // SystemTelemetryHardware aggregates host hardware telemetry.
@@ -133,20 +140,43 @@ type SystemTelemetryBottleneck struct {
 
 // SystemTelemetryLoadedModel summarizes one loaded local LLM inside telemetry.
 type SystemTelemetryLoadedModel struct {
-	ID                    string   `json:"id"`
-	Name                  string   `json:"name"`
-	Quant                 string   `json:"quant"`
-	Engine                string   `json:"engine"`
-	Status                string   `json:"status"`
-	Slots                 int      `json:"slots"`
-	ActiveSlots           int      `json:"active_slots"`
-	ContextWindow         int64    `json:"context_window"`
-	VramBytes             int64    `json:"vram_bytes"`
-	RamBytes              *int64   `json:"ram_bytes,omitempty"`
-	KvBytes               *int64   `json:"kv_bytes,omitempty"`
-	WarmDecodeTokS        *float32 `json:"warm_decode_tok_s,omitempty"`
-	WarmPrefillTokS       *float32 `json:"warm_prefill_tok_s,omitempty"`
-	KeepAliveRemainingSec *int64   `json:"keep_alive_remaining_sec,omitempty"`
+	ID                     string   `json:"id"`
+	Name                   string   `json:"name"`
+	Quant                  string   `json:"quant"`
+	Engine                 string   `json:"engine"`
+	Status                 string   `json:"status"`
+	Slots                  int      `json:"slots"`
+	ActiveSlots            int      `json:"active_slots"`
+	ContextWindow          int64    `json:"context_window"`
+	VramBytes              int64    `json:"vram_bytes"`
+	RamBytes               *int64   `json:"ram_bytes,omitempty"`
+	KvBytes                *int64   `json:"kv_bytes,omitempty"`
+	WarmDecodeTokS         *float32 `json:"warm_decode_tok_s,omitempty"`
+	WarmPrefillTokS        *float32 `json:"warm_prefill_tok_s,omitempty"`
+	KeepAliveRemainingSec  *int64   `json:"keep_alive_remaining_sec,omitempty"`
+	TrainedContextTokens   *int64   `json:"trained_context_tokens,omitempty"`
+	KvCacheUsageRatio      *float64 `json:"kv_cache_usage_ratio,omitempty"`
+	RequestsDeferred       *int     `json:"requests_deferred,omitempty"`
+	HotCacheUsedBytes      *int64   `json:"hot_cache_used_bytes,omitempty"`
+	HotCacheMaxBytes       *int64   `json:"hot_cache_max_bytes,omitempty"`
+	PagedSsdCacheUsedBytes *int64   `json:"paged_ssd_cache_used_bytes,omitempty"`
+	PagedSsdCacheMaxBytes  *int64   `json:"paged_ssd_cache_max_bytes,omitempty"`
+	CacheEfficiency        *float64 `json:"cache_efficiency,omitempty"`
+	AvgPrefillTps          *float64 `json:"avg_prefill_tps,omitempty"`
+	AvgGenerationTps       *float64 `json:"avg_generation_tps,omitempty"`
+	AnePrefillAvailable    *bool    `json:"ane_prefill_available,omitempty"`
+	NativeKernelActive     *bool    `json:"native_kernel_active,omitempty"`
+	CustomKernelsAvailable *int     `json:"custom_kernels_available,omitempty"`
+	CustomKernelsTotal     *int     `json:"custom_kernels_total,omitempty"`
+	WaitingRequests        *int     `json:"waiting_requests,omitempty"`
+	PrefillingRequests     *int     `json:"prefilling_requests,omitempty"`
+	GeneratingRequests     *int     `json:"generating_requests,omitempty"`
+	PreflightRejections    *int64   `json:"preflight_rejections,omitempty"`
+	OldestActiveSeconds    *float64 `json:"oldest_active_seconds,omitempty"`
+	Stalled                *bool    `json:"stalled,omitempty"`
+	MemoryGuardMode        *string  `json:"memory_guard_mode,omitempty"`
+	MemoryGuardGb          *int     `json:"memory_guard_gb,omitempty"`
+	MemoryPressureLevel    *string  `json:"memory_pressure_level,omitempty"`
 }
 
 // SystemTelemetryRequest describes one in-flight or recent inference request's timings.
@@ -164,23 +194,27 @@ type SystemTelemetryRequest struct {
 
 // SystemTelemetryInference aggregates local LLM runtime throughput and slot occupancy.
 type SystemTelemetryInference struct {
-	ActiveRequestsCount   int                          `json:"active_requests_count"`
-	QueuedRequestsCount   int                          `json:"queued_requests_count"`
-	ActiveSlots           int                          `json:"active_slots"`
-	TotalSlots            int                          `json:"total_slots"`
-	DecodeTokS            float32                      `json:"decode_tok_s"`
-	PrefillTokS           float32                      `json:"prefill_tok_s"`
-	KvCacheTokensUsed     int64                        `json:"kv_cache_tokens_used"`
-	KvCacheTokensCapacity int64                        `json:"kv_cache_tokens_capacity"`
-	KvCacheUsedPct        *float32                     `json:"kv_cache_used_pct,omitempty"`
-	PrefixCacheHitRatePct *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
-	TtftLiveMs            *float32                     `json:"ttft_live_ms,omitempty"`
-	TtftP50Ms             *float32                     `json:"ttft_p50_ms,omitempty"`
-	TtftP95Ms             *float32                     `json:"ttft_p95_ms,omitempty"`
-	TotalTokensSession    int64                        `json:"total_tokens_session"`
-	Bottleneck            SystemTelemetryBottleneck    `json:"bottleneck"`
-	LoadedModels          []SystemTelemetryLoadedModel `json:"loaded_models,omitempty"`
-	Requests              []SystemTelemetryRequest     `json:"requests,omitempty"`
+	ActiveRequestsCount    int                          `json:"active_requests_count"`
+	QueuedRequestsCount    int                          `json:"queued_requests_count"`
+	RequestsDeferred       *int                         `json:"requests_deferred,omitempty"`
+	ActiveSlots            int                          `json:"active_slots"`
+	TotalSlots             int                          `json:"total_slots"`
+	DecodeTokS             float32                      `json:"decode_tok_s"`
+	PrefillTokS            float32                      `json:"prefill_tok_s"`
+	DecodeCeilingTokS      *float64                     `json:"theoretical_decode_ceiling_tok_s,omitempty"`
+	BandwidthEfficiencyPct *float64                     `json:"bandwidth_efficiency_pct,omitempty"`
+	KvCacheTokensUsed      int64                        `json:"kv_cache_tokens_used"`
+	KvCacheTokensCapacity  int64                        `json:"kv_cache_tokens_capacity"`
+	KvCacheUsedPct         *float32                     `json:"kv_cache_used_pct,omitempty"`
+	KvCacheUsageRatio      *float64                     `json:"kv_cache_usage_ratio,omitempty"`
+	PrefixCacheHitRatePct  *float32                     `json:"prefix_cache_hit_rate_pct,omitempty"`
+	TtftLiveMs             *float32                     `json:"ttft_live_ms,omitempty"`
+	TtftP50Ms              *float32                     `json:"ttft_p50_ms,omitempty"`
+	TtftP95Ms              *float32                     `json:"ttft_p95_ms,omitempty"`
+	TotalTokensSession     int64                        `json:"total_tokens_session"`
+	Bottleneck             SystemTelemetryBottleneck    `json:"bottleneck"`
+	LoadedModels           []SystemTelemetryLoadedModel `json:"loaded_models,omitempty"`
+	Requests               []SystemTelemetryRequest     `json:"requests,omitempty"`
 }
 
 // SystemTelemetrySnapshot is one point-in-time hardware + inference telemetry sample.

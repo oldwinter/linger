@@ -97,6 +97,8 @@ type AgentModel struct {
 	IsDefault              *bool    `json:"is_default,omitempty"`
 	AllowedReasoningEffort []string `json:"allowed_reasoning_effort,omitempty"`
 	DefaultReasoningEffort *string  `json:"default_reasoning_effort,omitempty"`
+	ContextWindow          *int64   `json:"context_window,omitempty"`
+	Link                   *string  `json:"link,omitempty"`
 }
 
 type LocalComputerRuntime struct {
@@ -216,49 +218,86 @@ type LocalModelsViewUnavailableReason struct {
 	Detail *string `json:"detail,omitempty"`
 }
 
+type LocalModelPoolExternalHolder struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+}
+
 type LocalModelPool struct {
-	ID         string            `json:"id"`
-	Kind       string            `json:"kind,omitempty"`
-	GpuIndex   *int              `json:"gpu_index,omitempty"`
-	Label      string            `json:"label,omitempty"`
-	TotalBytes int64             `json:"total_bytes"`
-	UsedBytes  int64             `json:"used_bytes"`
-	Holders    []json.RawMessage `json:"holders,omitempty"`
+	ID              string                         `json:"id"`
+	Kind            string                         `json:"kind,omitempty"`
+	GpuIndex        *int                           `json:"gpu_index,omitempty"`
+	Label           string                         `json:"label,omitempty"`
+	TotalBytes      int64                          `json:"total_bytes"`
+	UsedBytes       int64                          `json:"used_bytes"`
+	Holders         []json.RawMessage              `json:"holders,omitempty"`
+	ExternalHolders []LocalModelPoolExternalHolder `json:"external_holders,omitempty"`
+}
+
+type LocalModelBaselineComparison struct {
+	ReferenceQuant     string `json:"reference_quant"`
+	DownloadSavedBytes int64  `json:"download_saved_bytes"`
+	MemorySavedBytes   int64  `json:"memory_saved_bytes"`
+	ContextDeltaTokens int64  `json:"context_delta_tokens"`
 }
 
 type LocalModel struct {
-	ID                    string                           `json:"id"`
-	Name                  string                           `json:"name"`
-	Description           string                           `json:"description"`
-	Quant                 string                           `json:"quant"`
-	Fit                   string                           `json:"fit"`
-	State                 string                           `json:"state"` // "absent" | "idle" | "loading" | "loaded" | "downloading" | "failed"
-	Parameters            *string                          `json:"parameters,omitempty"`
-	ActiveParameters      *string                          `json:"active_parameters,omitempty"`
-	Publisher             *string                          `json:"publisher,omitempty"`
-	Family                *string                          `json:"family,omitempty"`
-	Pool                  *string                          `json:"pool,omitempty"`
-	PiModel               *string                          `json:"pi_model,omitempty"`
-	ContextTokens         int64                            `json:"context_tokens"`
-	DownloadBytes         int64                            `json:"download_bytes"`
-	MemoryBytes           int64                            `json:"memory_bytes"`
-	MinimumMemoryBytes    *int64                           `json:"minimum_memory_bytes,omitempty"`
-	Degraded              *bool                            `json:"degraded,omitempty"`
-	RequestedPosture      *LocalModelPosture               `json:"requested_posture,omitempty"`
-	EffectivePosture      *LocalModelPosture               `json:"effective_posture,omitempty"`
-	DegradationReason     *string                          `json:"degradation_reason,omitempty"`
-	MemoryPressureWarning *LocalModelMemoryPressureWarning `json:"memory_pressure_warning,omitempty"`
-	OomRetries            *int                             `json:"oom_retries,omitempty"`
-	Forced                *bool                            `json:"forced,omitempty"`
-	Vision                bool                             `json:"vision"`
-	Recommended           bool                             `json:"recommended"`
-	TokensPerSecond       *float32                         `json:"tokens_per_second,omitempty"`
-	PromptTokensPerSecond *float32                         `json:"prompt_tokens_per_second,omitempty"`
-	Availability          LocalModelAvailability           `json:"availability"`
-	Download              *LocalModelDownloadProgress      `json:"download,omitempty"`
-	Storage               *LocalModelStorage               `json:"storage,omitempty"`
-	Error                 *LocalModelError                 `json:"error,omitempty"`
-	Note                  *LocalModelNote                  `json:"note,omitempty"`
+	ID                       string                           `json:"id"`
+	Name                     string                           `json:"name"`
+	DisplayName              *string                          `json:"display_name,omitempty"`
+	GroupID                  *string                          `json:"group_id,omitempty"`
+	Description              string                           `json:"description"`
+	Quant                    string                           `json:"quant"`
+	QuantMethod              *string                          `json:"quant_method,omitempty"`
+	BitsPerWeight            *float64                         `json:"bits_per_weight,omitempty"`
+	QuantFidelity            *string                          `json:"quant_fidelity,omitempty"`
+	Fit                      string                           `json:"fit"`
+	FitsNow                  *bool                            `json:"fits_now,omitempty"`
+	State                    string                           `json:"state"` // "absent" | "idle" | "loading" | "loaded" | "downloading" | "failed"
+	Architecture             *string                          `json:"architecture,omitempty"`
+	Parameters               *string                          `json:"parameters,omitempty"`
+	ActiveParameters         *string                          `json:"active_parameters,omitempty"`
+	Capabilities             []string                         `json:"capabilities,omitempty"`
+	License                  *string                          `json:"license,omitempty"`
+	SourceURL                *string                          `json:"source_url,omitempty"`
+	Publisher                *string                          `json:"publisher,omitempty"`
+	Family                   *string                          `json:"family,omitempty"`
+	Engine                   *string                          `json:"engine,omitempty"`
+	EngineLabel              *string                          `json:"engine_label,omitempty"`
+	EngineDisplayName        *string                          `json:"engine_display_name,omitempty"`
+	OffloadMode              *string                          `json:"offload_mode,omitempty"`
+	Concurrency              *int                             `json:"concurrency,omitempty"`
+	ConcurrencyProbing       *bool                            `json:"concurrency_probing,omitempty"`
+	HostRamBytes             *int64                           `json:"host_ram_bytes,omitempty"`
+	Pool                     *string                          `json:"pool,omitempty"`
+	PiModel                  *string                          `json:"pi_model,omitempty"`
+	ContextTokens            int64                            `json:"context_tokens"`
+	DownloadBytes            int64                            `json:"download_bytes"`
+	MemoryBytes              int64                            `json:"memory_bytes"`
+	MinimumMemoryBytes       *int64                           `json:"minimum_memory_bytes,omitempty"`
+	Degraded                 *bool                            `json:"degraded,omitempty"`
+	RequestedPosture         *LocalModelPosture               `json:"requested_posture,omitempty"`
+	EffectivePosture         *LocalModelPosture               `json:"effective_posture,omitempty"`
+	DegradationReason        *string                          `json:"degradation_reason,omitempty"`
+	MemoryPressureWarning    *LocalModelMemoryPressureWarning `json:"memory_pressure_warning,omitempty"`
+	OomRetries               *int                             `json:"oom_retries,omitempty"`
+	Forced                   *bool                            `json:"forced,omitempty"`
+	Vision                   bool                             `json:"vision"`
+	Recommended              bool                             `json:"recommended"`
+	BestForHost              *bool                            `json:"best_for_host,omitempty"`
+	BestForTier              *bool                            `json:"best_for_tier,omitempty"`
+	SuitabilityRank          *int64                           `json:"suitability_rank,omitempty"`
+	RecommendationReasons    []string                         `json:"recommendation_reasons,omitempty"`
+	BaselineComparison       *LocalModelBaselineComparison    `json:"baseline_comparison,omitempty"`
+	QualityScore             *int                             `json:"quality_score,omitempty"`
+	TokensPerSecond          *float32                         `json:"tokens_per_second,omitempty"`
+	PromptTokensPerSecond    *float32                         `json:"prompt_tokens_per_second,omitempty"`
+	EstimatedTokensPerSecond *float64                         `json:"estimated_tokens_per_second,omitempty"`
+	Availability             LocalModelAvailability           `json:"availability"`
+	Download                 *LocalModelDownloadProgress      `json:"download,omitempty"`
+	Storage                  *LocalModelStorage               `json:"storage,omitempty"`
+	Error                    *LocalModelError                 `json:"error,omitempty"`
+	Note                     *LocalModelNote                  `json:"note,omitempty"`
 }
 
 type LocalModelUser struct {
@@ -307,6 +346,7 @@ type ModelSourceStatus struct {
 	RuntimeModel    string      `json:"runtime_model"`
 	ReasoningEffort *string     `json:"reasoning_effort,omitempty"`
 	GatewayURL      *string     `json:"gateway_url,omitempty"`
+	DirectPi        *bool       `json:"direct_pi,omitempty"`
 	Byok            ByokSummary `json:"byok"`
 }
 

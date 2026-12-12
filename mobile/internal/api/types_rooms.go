@@ -238,15 +238,23 @@ type RoomRunStatusAgentRef struct {
 
 // RoomRunStatus represents an active/completed/aborted Agent Run in a Room.
 type RoomRunStatus struct {
-	RunID        string                `json:"run_id"`
-	RoomID       string                `json:"room_id"`
-	Agent        RoomRunStatusAgentRef `json:"agent"`
-	Status       string                `json:"status"` // "active" | "completed" | "aborted"
-	EventOrdinal int64                 `json:"event_ordinal"`
-	Replied      bool                  `json:"replied"`
-	StopReason   *string               `json:"stop_reason,omitempty"`
-	CreatedAt    time.Time             `json:"created_at"`
-	UpdatedAt    time.Time             `json:"updated_at"`
+	RunID           string                        `json:"run_id"`
+	RoomID          string                        `json:"room_id"`
+	Agent           RoomRunStatusAgentRef         `json:"agent"`
+	Status          string                        `json:"status"` // "active" | "completed" | "aborted"
+	Queued          *bool                         `json:"queued,omitempty"`
+	VisibilityKind  *string                       `json:"visibility_kind,omitempty"`
+	QueueAhead      *int32                        `json:"queue_ahead,omitempty"`
+	VisibilityTitle *string                       `json:"visibility_title,omitempty"`
+	EventOrdinal    int64                         `json:"event_ordinal"`
+	Replied         bool                          `json:"replied"`
+	StopReason      *string                       `json:"stop_reason,omitempty"`
+	AttemptCount    *int32                        `json:"attempt_count,omitempty"`
+	FinishedAt      *time.Time                    `json:"finished_at,omitempty"`
+	Failure         *AgentRuntimeExecutionFailure `json:"failure,omitempty"`
+	Usage           *RoomRunUsageSummary          `json:"usage,omitempty"`
+	CreatedAt       time.Time                     `json:"created_at"`
+	UpdatedAt       time.Time                     `json:"updated_at"`
 }
 
 // RoomRunStatusList wraps GET /v0/rooms/:roomId/run-statuses.
