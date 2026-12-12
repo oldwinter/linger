@@ -23,8 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,7 +35,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -54,10 +57,11 @@ import dev.oldwinter.lingerx.core.RoomSidebarOrganizationDto
 import dev.oldwinter.lingerx.core.RoomSortMode
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
@@ -108,7 +112,7 @@ internal fun OrganizeTriggerIconButton(
                     .background(colors.canvasFlush)
                     .padding(1.2.dp)
                     .clip(CircleShape)
-                    .background(colors.infoDot),
+                    .background(colors.ink),
             )
         }
     }
@@ -136,7 +140,7 @@ internal fun ActiveSortModeStrip(
         ) {
             TownBadge(
                 label = stringResource(R.string.room_admin_org_active_sort_pill, modeLabel),
-                dotColor = colors.infoDot,
+                dotColor = colors.ink,
             )
             Box(
                 modifier = Modifier
@@ -430,15 +434,34 @@ internal fun RoomOrganizeSheet(
     onRenameSection: (RoomCustomSectionDto) -> Unit,
     onDeleteSection: (RoomCustomSectionDto) -> Unit,
     onMoveSection: (sectionId: String, direction: String) -> Unit,
+    organizeUi: RoomOrganizeUiState = RoomOrganizeUiState(),
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val activeSort = RoomSortMode.normalize(organization.sortMode)
-    val canAddMore = organization.customSections.size < RoomSectionIds.MAX_CUSTOM_SECTIONS
+    val canAddMore = organization.customSections.size < RoomSectionIds.MAX_CUSTOM_SECTIONS && !organizeUi.busy
+    val sheetError = when (organizeUi.editorErrorCode) {
+        RoomSectionErrorCode.NAME_EMPTY -> stringResource(R.string.room_admin_org_err_name_empty)
+        RoomSectionErrorCode.NAME_DUPLICATE -> stringResource(R.string.room_admin_org_err_name_duplicate)
+        RoomSectionErrorCode.LIMIT_REACHED -> stringResource(R.string.room_admin_org_err_limit_reached)
+        RoomSectionErrorCode.NOT_FOUND -> stringResource(R.string.room_admin_org_err_not_found)
+        else -> organizeUi.editorErrorMessage?.takeIf { it.isNotBlank() }
+    }
 
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.room_admin_org_sheet_title),
+        trailingHeader = if (organizeUi.busy) {
+            {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 1.8.dp,
+                    color = colors.inkMuted,
+                )
+            }
+        } else {
+            null
+        },
         contentPadding = PaddingValues(top = 8.dp, bottom = 16.dp),
     ) {
         Column(
@@ -446,6 +469,13 @@ internal fun RoomOrganizeSheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
+            if (!sheetError.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = sheetError,
+                    isError = true,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
             Text(
                 text = stringResource(R.string.room_admin_org_sort_heading),
                 style = TownTheme.typography.eyebrow,
@@ -462,7 +492,7 @@ internal fun RoomOrganizeSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 48.dp)
-                        .clickable(role = Role.RadioButton) {
+                        .clickable(enabled = !organizeUi.busy, role = Role.RadioButton) {
                             haptics?.tick()
                             onSelectSortMode(mode)
                         }
@@ -475,7 +505,7 @@ internal fun RoomOrganizeSheet(
                         style = TownTheme.typography.rowTitle.copy(
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                         ),
-                        color = colors.ink,
+                        color = if (organizeUi.busy) colors.inkMuted else colors.ink,
                         modifier = Modifier.weight(1f),
                     )
                     if (selected) {
@@ -558,7 +588,7 @@ internal fun RoomOrganizeSheet(
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable(role = Role.Button) {
+                                .clickable(enabled = !organizeUi.busy, role = Role.Button) {
                                     haptics?.tick()
                                     onRenameSection(sec)
                                 }
@@ -581,12 +611,11 @@ internal fun RoomOrganizeSheet(
                         if (organization.customSections.size > 1) {
                             if (idx > 0) {
                                 TownCompactIconButton(
-                                    iconRes = R.drawable.ic_town_chevron_down,
+                                    iconRes = R.drawable.ic_town_chevron_up,
                                     contentDescription = stringResource(R.string.room_admin_org_move_up),
                                     iconSize = 15.dp,
-                                    tint = colors.inkMuted,
-                                    modifier = Modifier.rotate(180f),
-                                    onClick = { onMoveSection(sec.id, "up") },
+                                    tint = if (organizeUi.busy) colors.inkSubtle else colors.inkMuted,
+                                    onClick = { if (!organizeUi.busy) onMoveSection(sec.id, "up") },
                                 )
                             }
                             if (idx < organization.customSections.lastIndex) {
@@ -594,8 +623,8 @@ internal fun RoomOrganizeSheet(
                                     iconRes = R.drawable.ic_town_chevron_down,
                                     contentDescription = stringResource(R.string.room_admin_org_move_down),
                                     iconSize = 15.dp,
-                                    tint = colors.inkMuted,
-                                    onClick = { onMoveSection(sec.id, "down") },
+                                    tint = if (organizeUi.busy) colors.inkSubtle else colors.inkMuted,
+                                    onClick = { if (!organizeUi.busy) onMoveSection(sec.id, "down") },
                                 )
                             }
                         }
@@ -603,15 +632,15 @@ internal fun RoomOrganizeSheet(
                             iconRes = R.drawable.ic_town_compose,
                             contentDescription = stringResource(R.string.room_admin_org_rename_section),
                             iconSize = 16.dp,
-                            tint = colors.inkMuted,
-                            onClick = { onRenameSection(sec) },
+                            tint = if (organizeUi.busy) colors.inkSubtle else colors.inkMuted,
+                            onClick = { if (!organizeUi.busy) onRenameSection(sec) },
                         )
                         TownCompactIconButton(
                             iconRes = R.drawable.ic_town_trash,
                             contentDescription = stringResource(R.string.room_admin_org_delete_section),
                             iconSize = 16.dp,
-                            tint = colors.danger,
-                            onClick = { onDeleteSection(sec) },
+                            tint = if (organizeUi.busy) colors.danger.copy(alpha = 0.45f) else colors.danger,
+                            onClick = { if (!organizeUi.busy) onDeleteSection(sec) },
                         )
                     }
                 }
@@ -681,7 +710,7 @@ internal fun CustomSectionActionsSheet(
     ) {
         if (canMoveUp) {
             TownSheetActionRow(
-                iconRes = R.drawable.ic_town_chevron_down,
+                iconRes = R.drawable.ic_town_chevron_up,
                 label = stringResource(R.string.room_admin_org_move_up),
                 showChevron = false,
                 onClick = onMoveUp,
@@ -723,6 +752,10 @@ internal fun SectionNameEditorSheet(
 ) {
     val colors = TownTheme.colors
     var name by remember(isRename, initialName) { mutableStateOf(initialName) }
+    val nameFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { nameFocusRequester.requestFocus() }
+    }
     val errorText = when (organizeUi.editorErrorCode) {
         RoomSectionErrorCode.NAME_EMPTY -> stringResource(R.string.room_admin_org_err_name_empty)
         RoomSectionErrorCode.NAME_DUPLICATE -> stringResource(R.string.room_admin_org_err_name_duplicate)
@@ -754,6 +787,7 @@ internal fun SectionNameEditorSheet(
                         if (name.isNotBlank() && !organizeUi.busy) onConfirm(name)
                     },
                 ),
+                modifier = Modifier.focusRequester(nameFocusRequester),
             )
             if (errorText != null) {
                 Text(
@@ -791,33 +825,14 @@ internal fun DeleteSectionConfirmSheet(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
+    TownConfirmSheet(
         title = stringResource(R.string.room_admin_org_delete_confirm_title, section.name),
-    ) {
-        Text(
-            text = stringResource(R.string.room_admin_org_delete_confirm_body),
-            style = TownTheme.typography.meta,
-            color = colors.inkMuted,
-            modifier = Modifier.padding(bottom = 16.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TownSecondaryButton(
-                label = stringResource(R.string.common_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            TownDestructiveButton(
-                label = stringResource(R.string.room_admin_org_delete_section),
-                onClick = onConfirm,
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
+        body = stringResource(R.string.room_admin_org_delete_confirm_body),
+        confirmLabel = stringResource(R.string.room_admin_org_delete_section),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        destructive = true,
+    )
 }
 
 private fun compactBadgeCount(count: Long): String = if (count > 99L) "99+" else count.toString()

@@ -6,7 +6,7 @@ set -euo pipefail
 #   2. Race-enabled Go unit tests across shared mobile packages and corebridge
 #   3. Host C ABI shared library smoke build (./cmd/liblingercore)
 #   4. Android EN vs zh-rCN strings.xml key/format parity & ASCII-clean base strings
-#   5. Canonical 24 agent avatars present under mobile/android/app/src/main/res/drawable-nodpi/
+#   5. Canonical 81 music agent avatar VectorDrawables under mobile/android/app/src/main/res/drawable/ (and zero retired .webp avatars)
 #
 # Optional standalone modes:
 #   --verify-elf <path.so>   Verify ELF64 PT_LOAD p_align >= 16384 (16 KB Android page alignment)
@@ -297,27 +297,50 @@ for key in sorted(en):
 print(f"OK: {len(en)} Android strings verified in strict 1:1 EN/zh-rCN parity")
 PY
 
-echo "==> [5/5] Checking canonical 24 Android agent avatar assets..."
+echo "==> [5/5] Checking canonical 81 Android music agent avatar VectorDrawables..."
 python3 - "${REPO_ROOT}" <<'PY'
-import os, sys
+import glob, os, sys
+import xml.etree.ElementTree as ET
 
 repo_root = sys.argv[1]
-dst_dir = os.path.join(repo_root, "mobile/android/app/src/main/res/drawable-nodpi")
+dst_dir = os.path.join(repo_root, "mobile/android/app/src/main/res/drawable")
+legacy_dir = os.path.join(repo_root, "mobile/android/app/src/main/res/drawable-nodpi")
 src_dir = os.path.join(repo_root, "apps/web/public/agent-avatars")
+
+families = ("note", "beat", "band")
 canonical = [
-    "panther", "pelican", "chameleon", "dandelion", "hermit_crab", "polar_bear",
-    "giraffe", "fox", "stingray", "kiwi", "lavender", "moose",
-    "axolotl", "crane", "narwhal", "cotton_boll", "octopus", "pitcher_plant",
-    "zebra", "whale", "broccoli", "meerkat", "starfish", "frog",
+    f"{families[i % len(families)]}_{(i // len(families)) + 1:02d}"
+    for i in range(len(families) * 27)
 ]
+expected_xmls = {f"avatar_{name}.xml" for name in canonical}
+
+retired_webps = sorted(glob.glob(os.path.join(legacy_dir, "avatar_*.webp")))
+if retired_webps:
+    sys.exit(f"ERROR: Retired WebP agent avatars still present: {retired_webps[:5]}")
+
+actual_xmls = {
+    os.path.basename(p)
+    for p in glob.glob(os.path.join(dst_dir, "avatar_*.xml"))
+}
+extra_xmls = sorted(actual_xmls - expected_xmls)
+if extra_xmls:
+    sys.exit(f"ERROR: Unexpected non-canonical avatar drawables in {dst_dir}: {extra_xmls[:5]}")
+
 for name in canonical:
-    dst = os.path.join(dst_dir, f"avatar_{name}.webp")
+    src = os.path.join(src_dir, f"{name}.svg")
+    if not os.path.isfile(src) or os.path.getsize(src) == 0:
+        sys.exit(f"ERROR: Missing or empty source Web avatar SVG: {src}")
+    dst = os.path.join(dst_dir, f"avatar_{name}.xml")
     if not os.path.isfile(dst) or os.path.getsize(dst) == 0:
-        sys.exit(f"ERROR: Missing or empty Android avatar asset: {dst}")
-    src = os.path.join(src_dir, f"{name}.webp")
-    if os.path.isfile(src) and os.path.getsize(src) != os.path.getsize(dst):
-        sys.exit(f"ERROR: Avatar asset drift for {name}: web={os.path.getsize(src)}B vs android={os.path.getsize(dst)}B")
-print(f"OK: {len(canonical)} canonical agent avatar assets verified")
+        sys.exit(f"ERROR: Missing or empty Android avatar VectorDrawable: {dst}")
+    try:
+        root = ET.parse(dst).getroot()
+    except ET.ParseError as exc:
+        sys.exit(f"ERROR: Invalid XML in Android avatar VectorDrawable {dst}: {exc}")
+    if root.tag != "vector" or not list(root.iter("path")):
+        sys.exit(f"ERROR: Malformed VectorDrawable (missing <vector> or <path>) in {dst}")
+
+print(f"OK: {len(canonical)} canonical music agent avatar VectorDrawables verified (0 retired .webp files)")
 PY
 
 echo "All Mobile Hybrid v2 checks passed."

@@ -12,6 +12,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,9 +22,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -53,7 +59,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -72,10 +77,15 @@ import dev.oldwinter.lingerx.core.SkillManifestDto
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownAvatars
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -86,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun LiveAgentsSection(
@@ -95,7 +106,6 @@ fun LiveAgentsSection(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
 
     val createdToastPattern = stringResource(R.string.ops_agents_toast_created)
     val savedToastPattern = stringResource(R.string.ops_agents_toast_saved)
@@ -121,14 +131,11 @@ fun LiveAgentsSection(
                     color = colors.inkMuted,
                     modifier = Modifier.weight(1f),
                 )
-                OpsCompactHeaderAction(
+                TownCompactButton(
                     label = stringResource(R.string.ops_agents_new_short),
-                    iconRes = R.drawable.ic_town_plus,
+                    leadingIconRes = R.drawable.ic_town_plus,
                     primary = true,
-                    onClick = {
-                        haptics?.tick()
-                        controller.openCreateAgent()
-                    },
+                    onClick = { controller.openCreateAgent() },
                 )
             }
             TownHairline(color = colors.borderHairline)
@@ -136,7 +143,7 @@ fun LiveAgentsSection(
 
         if (!ui.agentsError.isNullOrBlank()) {
             item(key = "agents_error") {
-                OpsInlineNoticeBanner(
+                TownNoticeBanner(
                     message = ui.agentsError,
                     isError = true,
                     actionLabel = stringResource(R.string.ops_agents_retry),
@@ -163,50 +170,14 @@ fun LiveAgentsSection(
             }
         } else if (ui.agents.isEmpty()) {
             item(key = "agents_empty") {
-                Box(
-                    modifier = Modifier
-                        .fillParentMaxWidth()
-                        .padding(horizontal = 32.dp, vertical = 48.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(CircleShape)
-                                .background(colors.muted),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            TownIcon(
-                                resId = R.drawable.ic_town_sparkles,
-                                contentDescription = null,
-                                size = 24.dp,
-                                tint = colors.inkMuted,
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.ops_agents_empty_title),
-                            style = TownTheme.typography.cardTitle,
-                            color = colors.ink,
-                            textAlign = TextAlign.Center,
-                        )
-                        Text(
-                            text = stringResource(R.string.ops_agents_empty_body),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        TownPrimaryButton(
-                            label = stringResource(R.string.ops_agents_create_btn),
-                            leadingIconRes = R.drawable.ic_town_plus,
-                            onClick = { controller.openCreateAgent() },
-                        )
-                    }
-                }
+                TownEmptyState(
+                    iconRes = R.drawable.ic_town_sparkles,
+                    title = stringResource(R.string.ops_agents_empty_title),
+                    subtitle = stringResource(R.string.ops_agents_empty_body),
+                    actionLabel = stringResource(R.string.ops_agents_create_btn),
+                    onAction = { controller.openCreateAgent() },
+                    primaryAction = true,
+                )
             }
         } else {
             itemsIndexed(
@@ -281,9 +252,13 @@ fun LiveAgentsSection(
     }
 
     if (ui.deleteAgentConfirmOpen && selectedAgent != null) {
-        DeleteAgentConfirmSheet(
-            agentName = selectedAgent.displayName,
-            busy = ui.agentBusy,
+        TownConfirmSheet(
+            title = stringResource(R.string.ops_agents_delete_title, selectedAgent.displayName),
+            body = stringResource(R.string.ops_agents_delete_body),
+            confirmLabel = stringResource(R.string.ops_agents_delete_btn),
+            cancelLabel = stringResource(R.string.ops_agents_cancel),
+            destructive = true,
+            loading = ui.agentBusy,
             onDismiss = { controller.setDeleteAgentConfirmOpen(false) },
             onConfirm = {
                 controller.deleteSelectedAgent(
@@ -356,12 +331,12 @@ private fun OpsAgentRow(
                         resId = R.drawable.ic_town_rooms,
                         contentDescription = null,
                         size = 16.dp,
-                        tint = Color.White,
+                        tint = colors.onFill,
                     )
                     Text(
                         text = stringResource(R.string.ops_agents_dm_btn),
                         style = TownTheme.typography.button.copy(fontWeight = FontWeight.SemiBold),
-                        color = Color.White,
+                        color = colors.onFill,
                     )
                 }
             }
@@ -499,16 +474,40 @@ private fun AgentDetailEditorSheet(
     var editDesc by remember(agent.id) { mutableStateOf(agent.description) }
     var editModel by remember(agent.id) { mutableStateOf(agent.runtime.model) }
     var editInstructions by remember(agent.id) { mutableStateOf(agent.instructions) }
+    var dirty by remember(agent.id) { mutableStateOf(false) }
+    var awaitingSaveReset by remember(agent.id) { mutableStateOf(false) }
+    var sawBusyWhileSaving by remember(agent.id) { mutableStateOf(false) }
 
-    LaunchedEffect(agent.id, agent.configurationRevision) {
-        editName = agent.displayName
-        editDesc = agent.description
-        editModel = agent.runtime.model
-        editInstructions = agent.instructions
+    // Only sync server fields into local draft when the user has no unsaved edits,
+    // or right after a save completes cleanly, so live skill toggles never wipe edits.
+    LaunchedEffect(agent.id, agent.configurationRevision, busy, error) {
+        if (awaitingSaveReset && busy) {
+            sawBusyWhileSaving = true
+        } else if (awaitingSaveReset && sawBusyWhileSaving && !busy) {
+            awaitingSaveReset = false
+            sawBusyWhileSaving = false
+            if (error.isNullOrBlank()) {
+                dirty = false
+                editName = agent.displayName
+                editDesc = agent.description
+                editModel = agent.runtime.model
+                editInstructions = agent.instructions
+            }
+        } else if (!dirty) {
+            editName = agent.displayName
+            editDesc = agent.description
+            editModel = agent.runtime.model
+            editInstructions = agent.instructions
+        }
     }
 
     val enabledSkills = remember(agent, fetchedBindings) {
         OpsAgentSkillsHelper.effectiveEnabledSkillIds(agent, fetchedBindings)
+    }
+    val agentTypeLabel = if (agent.agentType.isBlank() || agent.agentType.equals("specialist", ignoreCase = true)) {
+        stringResource(R.string.ops_agents_type_specialist)
+    } else {
+        agent.agentType
     }
 
     TownModalSheet(
@@ -516,9 +515,9 @@ private fun AgentDetailEditorSheet(
         title = agent.displayName,
         subtitle = stringResource(R.string.ops_agents_editor_subtitle),
         trailingHeader = {
-            OpsCompactHeaderAction(
+            TownCompactButton(
                 label = stringResource(R.string.ops_agents_dm_btn),
-                iconRes = R.drawable.ic_town_rooms,
+                leadingIconRes = R.drawable.ic_town_rooms,
                 primary = true,
                 onClick = onOpenDm,
             )
@@ -528,7 +527,8 @@ private fun AgentDetailEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -548,37 +548,36 @@ private fun AgentDetailEditorSheet(
                     ),
                 )
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text(
-                        text = agent.displayName,
-                        style = TownTheme.typography.cardTitle,
-                        color = colors.ink,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = agent.agentType.ifBlank { "specialist" },
-                        style = TownTheme.typography.badge,
-                        color = colors.inkMuted,
-                    )
+                    TownBadge(label = agentTypeLabel)
+                    if (enabledSkills.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.ops_agents_skills_count, enabledSkills.size),
+                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                        )
+                    }
                 }
-                OpsCompactHeaderAction(
+                TownCompactButton(
                     label = stringResource(R.string.ops_agents_avatar_edit_btn),
-                    iconRes = R.drawable.ic_town_plus,
-                    primary = false,
+                    leadingIconRes = R.drawable.ic_town_image,
+                    enabled = !busy,
                     onClick = onEditAvatar,
                 )
             }
 
             if (!error.isNullOrBlank()) {
-                OpsInlineNoticeBanner(message = error, isError = true)
+                TownNoticeBanner(message = error, isError = true)
             }
 
             TownTextField(
                 value = editName,
-                onValueChange = { editName = it },
+                onValueChange = {
+                    editName = it
+                    dirty = true
+                },
                 label = stringResource(R.string.ops_agents_name_label),
                 placeholder = stringResource(R.string.ops_agents_name_placeholder),
                 enabled = !busy,
@@ -586,7 +585,10 @@ private fun AgentDetailEditorSheet(
 
             TownTextField(
                 value = editDesc,
-                onValueChange = { editDesc = it },
+                onValueChange = {
+                    editDesc = it
+                    dirty = true
+                },
                 label = stringResource(R.string.ops_agents_desc_label),
                 placeholder = stringResource(R.string.ops_agents_desc_placeholder),
                 enabled = !busy,
@@ -594,7 +596,10 @@ private fun AgentDetailEditorSheet(
 
             TownTextField(
                 value = editModel,
-                onValueChange = { editModel = it },
+                onValueChange = {
+                    editModel = it
+                    dirty = true
+                },
                 label = stringResource(R.string.ops_agents_model_label),
                 placeholder = stringResource(R.string.ops_agents_model_placeholder),
                 enabled = !busy,
@@ -602,7 +607,10 @@ private fun AgentDetailEditorSheet(
 
             TownTextField(
                 value = editInstructions,
-                onValueChange = { editInstructions = it },
+                onValueChange = {
+                    editInstructions = it
+                    dirty = true
+                },
                 label = stringResource(R.string.ops_agents_instructions_label),
                 placeholder = stringResource(R.string.ops_agents_instructions_placeholder),
                 singleLine = false,
@@ -617,7 +625,11 @@ private fun AgentDetailEditorSheet(
                 ),
                 loading = busy,
                 enabled = !busy && editName.trim().isNotEmpty(),
-                onClick = { onSave(editName, editDesc, editModel, editInstructions) },
+                onClick = {
+                    awaitingSaveReset = true
+                    sawBusyWhileSaving = false
+                    onSave(editName, editDesc, editModel, editInstructions)
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -763,7 +775,6 @@ private fun CreateAgentSheet(
     onCreate: (AgentDraft) -> Unit,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     var draft by remember { mutableStateOf(AgentDraft()) }
 
     TownModalSheet(
@@ -775,11 +786,12 @@ private fun CreateAgentSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                OpsInlineNoticeBanner(message = error, isError = true)
+                TownNoticeBanner(message = error, isError = true)
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -796,11 +808,10 @@ private fun CreateAgentSheet(
                 ) {
                     AgentTemplateCatalog.templates.forEach { tpl ->
                         val selected = draft.templateId == tpl.id
-                        OpsFilterChip(
+                        TownFilterChip(
                             label = agentTemplateLabel(tpl),
                             selected = selected,
                             onClick = {
-                                haptics?.tick()
                                 draft = AgentTemplateCatalog.applyTemplate(tpl)
                             },
                         )
@@ -856,48 +867,6 @@ private fun CreateAgentSheet(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun DeleteAgentConfirmSheet(
-    agentName: String,
-    busy: Boolean,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.ops_agents_delete_title, agentName),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(
-                text = stringResource(R.string.ops_agents_delete_body),
-                style = TownTheme.typography.body,
-                color = colors.inkSecondary,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.ops_agents_cancel),
-                    enabled = !busy,
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.ops_agents_delete_btn),
-                    loading = busy,
-                    enabled = !busy,
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
 @Composable
 private fun agentTemplateLabel(tpl: AgentStarterTemplate): String = when (tpl.id) {
     AgentTemplateCatalog.RELEASE_REVIEWER_ID -> stringResource(R.string.ops_agents_tpl_release_reviewer)
@@ -931,165 +900,31 @@ internal fun opsToneDotColor(tone: OpsStatusTone): Color {
     }
 }
 
-@Composable
-internal fun OpsCompactHeaderAction(
-    label: String,
-    iconRes: Int? = null,
-    primary: Boolean = false,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val bg = when {
-        !enabled -> colors.muted
-        primary -> colors.ink
-        else -> colors.muted
-    }
-    val fg = when {
-        !enabled -> colors.inkSubtle
-        primary -> colors.onPrimary
-        else -> colors.ink
-    }
-    Box(
-        modifier = Modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .clickable(enabled = enabled, role = Role.Button) {
-                haptics?.tick()
-                onClick()
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(bg)
-                .then(
-                    if (!primary) {
-                        Modifier.border(0.75.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(horizontal = 11.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (iconRes != null) {
-                TownIcon(
-                    resId = iconRes,
-                    contentDescription = null,
-                    size = 14.dp,
-                    tint = fg,
-                )
-            }
-            Text(
-                text = label,
-                style = TownTheme.typography.button.copy(fontWeight = FontWeight.SemiBold),
-                color = fg,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-internal fun OpsFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
-    Box(
-        modifier = modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .clickable(role = Role.Tab, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(shape)
-                .background(if (selected) colors.ink else colors.muted)
-                .border(
-                    width = 0.75.dp,
-                    color = if (selected) colors.ink else colors.borderHairline,
-                    shape = shape,
-                )
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                color = if (selected) colors.onPrimary else colors.inkSecondary,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
-internal fun OpsInlineNoticeBanner(
-    message: String,
-    isError: Boolean,
-    modifier: Modifier = Modifier,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(10.dp)
-    val bg = if (isError) colors.dangerSoft else colors.successSoft
-    val fg = if (isError) colors.danger else colors.successText
-    val borderColor = if (isError) colors.danger.copy(alpha = 0.25f) else colors.successDot.copy(alpha = 0.25f)
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(bg)
-            .border(0.75.dp, borderColor, shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(if (isError) colors.dangerDot else colors.successDot),
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = fg,
-            modifier = Modifier.weight(1f),
-        )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
-            Text(
-                text = actionLabel,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = fg,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-        }
-    }
-}
-
 private const val AVATAR_UPLOAD_EDGE_PX = 256
 private const val AVATAR_DATA_URL_MAX_CHARS = 131_072
+private const val AVATAR_GRID_COLUMNS = 5
 
-private val AVATAR_COLOR_SWATCHES: List<String> = listOf(
-    "3B6969", "3D618B", "AC5E4F", "5A7D7B", "BA8C3E", "BA4734",
-    "4E6488", "356B70", "35558A", "415E4A", "576C88", "3C5C44",
-    "4B6188", "744C3B", "317277", "69898C", "7C4B56", "8B4543",
-    "D2A356", "216A7A", "A6483D", "4D747B", "3A629A", "4A644E",
+private enum class AvatarFamilyFilter(val familyKey: String?) {
+    ALL(null),
+    NOTES("note"),
+    BEATS("beat"),
+    BAND("band"),
+}
+
+@Composable
+private fun avatarFamilyLabel(filter: AvatarFamilyFilter): String = when (filter) {
+    AvatarFamilyFilter.ALL -> stringResource(R.string.avatar_family_all)
+    AvatarFamilyFilter.NOTES -> stringResource(R.string.avatar_family_note)
+    AvatarFamilyFilter.BEATS -> stringResource(R.string.avatar_family_beat)
+    AvatarFamilyFilter.BAND -> stringResource(R.string.avatar_family_band)
+}
+
+private fun Color.toUpperHex6(): String = String.format(
+    Locale.ROOT,
+    "%02X%02X%02X",
+    (red * 255f).roundToInt().coerceIn(0, 255),
+    (green * 255f).roundToInt().coerceIn(0, 255),
+    (blue * 255f).roundToInt().coerceIn(0, 255),
 )
 
 @Composable
@@ -1101,6 +936,7 @@ private fun AgentAvatarPickerSheet(
     onSave: (avatarKey: String, avatarImage: String?) -> Unit,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val readErrorText = stringResource(R.string.ops_agents_avatar_read_error)
@@ -1111,13 +947,20 @@ private fun AgentAvatarPickerSheet(
     val initialHex = remember(currentAvatar, initialColor) {
         currentAvatar?.bgHex?.trim()?.removePrefix("#")?.uppercase(Locale.ROOT)
             ?.takeIf { it.length == 6 }
-            ?: String.format(
-                Locale.ROOT,
-                "%02X%02X%02X",
-                (initialColor.red * 255f).toInt(),
-                (initialColor.green * 255f).toInt(),
-                (initialColor.blue * 255f).toInt(),
-            )
+            ?: initialColor.toUpperHex6()
+    }
+    val colorSwatches = remember {
+        TownAvatars.paletteSwatches
+            .map { swatch -> swatch.toUpperHex6() to swatch }
+    }
+    var selectedFamily by remember(agent.id) { mutableStateOf(AvatarFamilyFilter.ALL) }
+    val filteredGallery = remember(selectedFamily) {
+        val familyKey = selectedFamily.familyKey
+        if (familyKey == null) TownAvatars.gallery else TownAvatars.gallery.filter { it.family == familyKey }
+    }
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(selectedFamily) {
+        gridState.scrollToItem(0)
     }
     var selectedFigure by remember(agent.id) { mutableStateOf(initialEntry.figure) }
     var selectedHex by remember(agent.id) { mutableStateOf(initialHex) }
@@ -1178,7 +1021,8 @@ private fun AgentAvatarPickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
@@ -1218,100 +1062,130 @@ private fun AgentAvatarPickerSheet(
             }
 
             if (!imageReadError.isNullOrBlank()) {
-                OpsInlineNoticeBanner(message = imageReadError!!, isError = true)
+                TownNoticeBanner(message = imageReadError!!, isError = true)
             }
 
-            // Primary color swatches
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Primary color swatches from canonical TownAvatars gallery inside 44dp hit targets
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = stringResource(R.string.ops_agents_avatar_color_label),
                     style = TownTheme.typography.cardTitle,
                     color = colors.ink,
                 )
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                 ) {
-                    AVATAR_COLOR_SWATCHES.forEach { hex ->
+                    colorSwatches.forEach { (hex, swatchColor) ->
                         val isSelected = selectedHex.equals(hex, ignoreCase = true)
-                        val swatchColor = Color(0xFF000000L or hex.toLong(16))
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(TownTheme.spacing.touchTarget)
                                 .clip(CircleShape)
-                                .background(swatchColor)
-                                .then(
-                                    if (isSelected) {
-                                        Modifier.border(2.5.dp, colors.ink, CircleShape)
-                                    } else {
-                                        Modifier.border(0.75.dp, colors.borderHairline, CircleShape)
-                                    },
-                                )
                                 .clickable(enabled = !busy, role = Role.RadioButton) {
+                                    haptics?.tick()
                                     selectedHex = hex
                                 },
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(swatchColor)
+                                    .then(
+                                        if (isSelected) {
+                                            Modifier.border(2.5.dp, colors.ink, CircleShape)
+                                        } else {
+                                            Modifier.border(0.75.dp, colors.borderHairline, CircleShape)
+                                        },
+                                    ),
+                            )
+                        }
                     }
                 }
             }
 
-            // 24 curated mascots in 6-column rows
+            // 81 curated music characters with family filters in a scrollable 5-column grid
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.ops_agents_avatar_figures_label),
                     style = TownTheme.typography.cardTitle,
                     color = colors.ink,
                 )
-                TownAvatars.gallery.chunked(6).forEach { rowEntries ->
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        rowEntries.forEach { entry ->
-                            val entryHex = String.format(
-                                Locale.ROOT,
-                                "%02X%02X%02X",
-                                (entry.defaultBg.red * 255f).toInt(),
-                                (entry.defaultBg.green * 255f).toInt(),
-                                (entry.defaultBg.blue * 255f).toInt(),
-                            )
-                            val isSelected = !useCustomImage && selectedFigure == entry.figure
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .aspectRatio(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .then(
-                                        if (isSelected) {
-                                            Modifier.border(2.dp, colors.ink, RoundedCornerShape(10.dp))
-                                        } else {
-                                            Modifier
-                                        },
-                                    )
-                                    .clickable(enabled = !busy, role = Role.RadioButton) {
-                                        selectedFigure = entry.figure
-                                        selectedHex = entryHex
-                                        useCustomImage = false
-                                        uploadedImageDataUrl = null
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AvatarFamilyFilter.entries.forEach { filter ->
+                        val count = if (filter.familyKey == null) {
+                            TownAvatars.gallery.size
+                        } else {
+                            TownAvatars.gallery.count { it.family == filter.familyKey }
+                        }
+                        TownFilterChip(
+                            label = avatarFamilyLabel(filter),
+                            selected = selectedFamily == filter,
+                            count = count,
+                            onClick = { selectedFamily = filter },
+                        )
+                    }
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(AVATAR_GRID_COLUMNS),
+                    state = gridState,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 200.dp, max = 280.dp),
+                ) {
+                    items(
+                        items = filteredGallery,
+                        key = { it.figure },
+                    ) { entry ->
+                        val entryHex = entry.defaultBg.toUpperHex6()
+                        val isSelected = !useCustomImage && selectedFigure == entry.figure
+                        BoxWithConstraints(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .then(
+                                    if (isSelected) {
+                                        Modifier.border(2.dp, colors.ink, RoundedCornerShape(10.dp))
+                                    } else {
+                                        Modifier
                                     },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TownAgentAvatar(
-                                    resolved = ResolvedAvatarDto(
-                                        key = "figure:${entry.figure}:$entryHex",
-                                        kind = "figure",
-                                        figure = entry.figure,
-                                        drawable = "avatar_${entry.figure}",
-                                        bgHex = "#$entryHex",
-                                    ),
-                                    fallbackSeed = entry.figure,
-                                    contentDescription = entry.figure,
-                                    size = 44.dp,
-                                    cornerRadius = 9.dp,
                                 )
-                            }
+                                .clickable(enabled = !busy, role = Role.RadioButton) {
+                                    haptics?.tick()
+                                    selectedFigure = entry.figure
+                                    selectedHex = entryHex
+                                    useCustomImage = false
+                                    uploadedImageDataUrl = null
+                                }
+                                .padding(3.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val tileSize = minOf(maxWidth, maxHeight).coerceAtLeast(32.dp)
+                            TownAgentAvatar(
+                                resolved = ResolvedAvatarDto(
+                                    key = "figure:${entry.figure}:$entryHex",
+                                    kind = "figure",
+                                    figure = entry.figure,
+                                    drawable = "avatar_${entry.figure}",
+                                    bgHex = "#$entryHex",
+                                ),
+                                fallbackSeed = entry.figure,
+                                contentDescription = entry.figure,
+                                size = tileSize,
+                                cornerRadius = 9.dp,
+                            )
                         }
                     }
                 }

@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
@@ -24,9 +26,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,6 +45,7 @@ import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -67,6 +72,8 @@ fun TerminalLaunchSheet(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
 
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.85f).dp.coerceAtLeast(360.dp)
+
     TownModalSheet(
         onDismissRequest = { if (!state.busy) onDismiss() },
         title = stringResource(R.string.terminals_launch_sheet_title),
@@ -76,7 +83,8 @@ fun TerminalLaunchSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp),
+                .heightIn(max = maxSheetHeight)
+                .imePadding(),
         ) {
             Column(
                 modifier = Modifier
@@ -87,29 +95,10 @@ fun TerminalLaunchSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 if (!state.error.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.dangerSoft)
-                            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_alert,
-                            contentDescription = null,
-                            size = 16.dp,
-                            tint = colors.danger,
-                        )
-                        Text(
-                            text = state.error,
-                            style = TownTheme.typography.meta,
-                            color = colors.danger,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
+                    TownNoticeBanner(
+                        message = state.error,
+                        isError = true,
+                    )
                 }
 
                 // Mode selector: Preset / Template vs Custom Command
@@ -126,6 +115,7 @@ fun TerminalLaunchSheet(
                             )
                         }
                     },
+                    width = null,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -187,6 +177,7 @@ fun TerminalLaunchSheet(
                         onValueChange = onUpdateCommand,
                         label = stringResource(R.string.terminals_launch_cmd_label),
                         placeholder = stringResource(R.string.terminals_launch_cmd_placeholder),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         enabled = !state.busy,
                         leadingIconRes = R.drawable.ic_town_terminal,
                     )
@@ -241,6 +232,7 @@ fun TerminalLaunchSheet(
                     onValueChange = onUpdateCwd,
                     label = stringResource(R.string.terminals_launch_cwd_label),
                     placeholder = stringResource(R.string.terminals_launch_cwd_placeholder),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     enabled = !state.busy,
                     leadingIconRes = R.drawable.ic_town_folder,
                 )
@@ -250,6 +242,7 @@ fun TerminalLaunchSheet(
                     onValueChange = onUpdateName,
                     label = stringResource(R.string.terminals_launch_name_label),
                     placeholder = stringResource(R.string.terminals_launch_name_placeholder),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     enabled = !state.busy,
                 )
 
@@ -474,11 +467,17 @@ private fun LaunchMachineChip(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (isRemote) {
+                val dotColor = when {
+                    selected && online -> colors.onPrimarySuccessDot
+                    selected -> colors.onPrimaryWarnDot
+                    online -> colors.successDot
+                    else -> colors.warn
+                }
                 Box(
                     modifier = Modifier
                         .size(6.dp)
                         .clip(CircleShape)
-                        .background(if (online) colors.successDot else colors.warn),
+                        .background(dotColor),
                 )
             }
             Text(

@@ -227,4 +227,28 @@ class TierCEntrySanitizationAndWhisperTest {
         assertEquals("Model Ops", nonCritPres.requesterName)
         assertFalse(nonCritPres.isDanger)
     }
+
+    @Test
+    fun inlineMentionHelpers_detectFilterAndInsertRoomMentions() {
+        assertNull(findActiveMentionQuery(""))
+        assertNull(findActiveMentionQuery("hello world"))
+        assertNull(findActiveMentionQuery("contact user@example.com"))
+
+        val qStart = findActiveMentionQuery("@sc")
+        assertEquals(AtMentionQuery(startIndex = 0, query = "sc"), qStart)
+
+        val qMid = findActiveMentionQuery("please check @mod")
+        assertEquals(AtMentionQuery(startIndex = 13, query = "mod"), qMid)
+
+        val members = listOf(
+            ActorRefDto(id = "ag_1", kind = "agent", displayName = "Deal Modeler"),
+            ActorRefDto(id = "ag_2", kind = "agent", displayName = "Scout"),
+            ActorRefDto(id = "ag_3", kind = "agent", displayName = "Moderator"),
+        )
+        val filtered = filterMentionMembers(members, "mod")
+        assertEquals(listOf("Moderator", "Deal Modeler"), filtered.map { it.displayName })
+
+        val replaced = insertMentionIntoDraft("please check @mod", "Moderator", qMid!!)
+        assertEquals("please check @Moderator ", replaced)
+    }
 }

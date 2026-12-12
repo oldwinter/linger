@@ -11,9 +11,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -25,6 +27,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,7 +37,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
@@ -41,14 +45,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -64,23 +70,44 @@ import dev.oldwinter.lingerx.core.TerminalsController
 import dev.oldwinter.lingerx.core.TerminalsLogic
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownModalSheet
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.launch
+
+private const val TERMINAL_OUTPUT_CHUNK_LINES = 40
+
+private fun chunkTerminalOutput(
+    text: String,
+    linesPerChunk: Int = TERMINAL_OUTPUT_CHUNK_LINES,
+): List<String> {
+    if (text.isBlank()) return emptyList()
+    val rawLines = text.split('\n')
+    if (rawLines.size <= linesPerChunk) return listOf(text)
+    val chunks = ArrayList<String>((rawLines.size + linesPerChunk - 1) / linesPerChunk)
+    var index = 0
+    while (index < rawLines.size) {
+        val end = minOf(index + linesPerChunk, rawLines.size)
+        chunks.add(rawLines.subList(index, end).joinToString("\n"))
+        index = end
+    }
+    return chunks
+}
 
 private enum class TerminalConfirmDialog {
     INTERRUPT,
     KILL,
     REMOVE,
     HIGH_RISK_ENTER,
+    HIGH_RISK_YES,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +120,7 @@ fun TerminalDetailScreen(
     onShowToast: (String) -> Unit,
     modifier: Modifier = Modifier,
     showBackButton: Boolean = true,
+    onOpenWorkspace: ((cwd: String?) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -118,12 +146,56 @@ fun TerminalDetailScreen(
     val copiedToast = stringResource(R.string.terminals_toast_copied)
     val (statusLabel, statusDot) = terminalStatusPresentation(term)
 
-    val verticalScroll = rememberScrollState()
-    val horizontalScroll = rememberScrollState()
+    val filtered = detail.filteredOutput
+    val displayed = filtered.text
+    val outputChunks = remember(displayed) { chunkTerminalOutput(displayed) }
 
-    LaunchedEffect(detail.scrollBottomSeq, detail.output.length) {
-        if (detail.scrollBottomSeq > 0L) {
-            verticalScroll.scrollTo(verticalScroll.maxValue)
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    var autoFollow by remember(address, computerId) { mutableStateOf(true) }
+    var userScrolled by remember(address, computerId) { mutableStateOf(false) }
+    var sharedHScrollPx by remember(address, computerId, detail.wrapLines) { mutableIntStateOf(0) }
+    var activeHScrollChunk by remember(address, computerId, detail.wrapLines) { mutableStateOf<Int?>(null) }
+
+    val isUserDragging by listState.interactionSource.collectIsDraggedAsState()
+    val isAtBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) return@derivedStateOf true
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+            lastVisible.index >= total - 1
+        }
+    }
+
+    LaunchedEffect(isUserDragging) {
+        if (isUserDragging) {
+            userScrolled = true
+        }
+    }
+    LaunchedEffect(isAtBottom, isUserDragging, userScrolled) {
+        if (userScrolled && !isAtBottom) {
+            autoFollow = false
+        } else if (isAtBottom && !isUserDragging) {
+            autoFollow = true
+            userScrolled = false
+        }
+    }
+    LaunchedEffect(detail.scrollBottomSeq, outputChunks.size, autoFollow) {
+        if (autoFollow && outputChunks.isNotEmpty() && detail.scrollBottomSeq > 0L) {
+            listState.scrollToItem(outputChunks.size)
+        }
+    }
+
+    val jumpToBottom: () -> Unit = {
+        haptics?.tick()
+        autoFollow = true
+        userScrolled = false
+        controller.requestScrollToBottom()
+        if (outputChunks.isNotEmpty()) {
+            coroutineScope.launch {
+                listState.animateScrollToItem(outputChunks.size)
+            }
         }
     }
 
@@ -149,7 +221,7 @@ fun TerminalDetailScreen(
                     if (showBackButton) {
                         TownCompactIconButton(
                             iconRes = R.drawable.ic_town_back,
-                            contentDescription = stringResource(R.string.common_close),
+                            contentDescription = stringResource(R.string.common_back),
                             onClick = {
                                 haptics?.tick()
                                 onBack()
@@ -201,6 +273,17 @@ fun TerminalDetailScreen(
                     },
                 )
                 Spacer(Modifier.weight(1f))
+                if (onOpenWorkspace != null) {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_folder,
+                        contentDescription = stringResource(R.string.terminals_open_workspace_a11y),
+                        tint = colors.inkMuted,
+                        onClick = {
+                            haptics?.tick()
+                            onOpenWorkspace(term.cwd.takeIf { it.isNotBlank() })
+                        },
+                    )
+                }
                 if (detail.output.isNotBlank()) {
                     TownCompactIconButton(
                         iconRes = R.drawable.ic_town_copy,
@@ -314,47 +397,21 @@ fun TerminalDetailScreen(
             }
 
             if (!detail.error.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.dangerSoft)
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = detail.error.orEmpty(),
-                        style = TownTheme.typography.badge,
-                        color = colors.danger,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = stringResource(R.string.common_retry),
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.danger,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(role = Role.Button) { controller.refreshDetail() }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                    )
-                }
+                TownNoticeBanner(
+                    message = detail.error.orEmpty(),
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = { controller.refreshDetail() },
+                    modifier = Modifier.padding(start = 10.dp),
+                )
             }
 
             if (!detail.complete && detail.readWhy.isNotBlank()) {
-                Text(
-                    text = stringResource(R.string.terminals_detail_partial_hint, detail.readHow, detail.readWhy),
-                    style = TownTheme.typography.badge,
-                    color = colors.warnText,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.warnSoft)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                TownNoticeBanner(
+                    message = stringResource(R.string.terminals_detail_partial_hint, detail.readHow, detail.readWhy),
+                    isError = false,
+                    isWarning = true,
+                    modifier = Modifier.padding(start = 10.dp),
                 )
             }
         }
@@ -461,16 +518,12 @@ fun TerminalDetailScreen(
                         )
                         PlateToolbarPill(
                             label = "\u2193 " + stringResource(R.string.terminals_detail_jump_bottom),
-                            active = false,
-                            onClick = {
-                                haptics?.tick()
-                                controller.requestScrollToBottom()
-                            },
+                            active = !autoFollow,
+                            onClick = jumpToBottom,
                         )
                     }
 
                     // Optional inline output filter strip inside plate header
-                    val filtered = detail.filteredOutput
                     AnimatedVisibility(
                         visible = detail.searchOpen,
                         enter = expandVertically() + fadeIn(),
@@ -481,14 +534,15 @@ fun TerminalDetailScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 BasicTextField(
                                     value = detail.searchQuery,
                                     onValueChange = { controller.setDetailSearchQuery(it) },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                     textStyle = TownTheme.typography.code.copy(
                                         fontSize = 12.sp,
                                         color = colors.codePlateInk,
@@ -522,6 +576,18 @@ fun TerminalDetailScreen(
                                         color = colors.codePlateMuted,
                                     )
                                 }
+                                if (detail.searchQuery.isNotEmpty()) {
+                                    TownCompactIconButton(
+                                        iconRes = R.drawable.ic_town_close,
+                                        contentDescription = stringResource(R.string.common_clear),
+                                        tint = colors.codePlateMuted,
+                                        iconSize = 15.dp,
+                                        onClick = {
+                                            haptics?.tick()
+                                            controller.setDetailSearchQuery("")
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -529,10 +595,8 @@ fun TerminalDetailScreen(
                     TownHairline(color = colors.codePlateBorder)
                 }
 
-                // Terminal screen / scrollback output viewport
-                val filtered = detail.filteredOutput
-                val displayed = filtered.text
-                if (displayed.isBlank()) {
+                // Virtualized terminal screen / scrollback output viewport
+                if (outputChunks.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -550,23 +614,75 @@ fun TerminalDetailScreen(
                         )
                     }
                 } else {
-                    val viewportMod = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(verticalScroll)
-                        .then(if (detail.wrapLines) Modifier else Modifier.horizontalScroll(horizontalScroll))
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                    SelectionContainer {
-                        Box(modifier = viewportMod) {
-                            Text(
-                                text = displayed,
-                                style = TownTheme.typography.code.copy(
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 17.5.sp,
-                                ),
-                                color = colors.codePlateInk,
-                                softWrap = detail.wrapLines,
-                            )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(vertical = 10.dp),
+                        ) {
+                            itemsIndexed(
+                                items = outputChunks,
+                                key = { idx, _ -> "term_chunk_$idx" },
+                            ) { idx, chunkText ->
+                                TerminalOutputChunk(
+                                    text = chunkText,
+                                    wrapLines = detail.wrapLines,
+                                    sharedHScrollPx = sharedHScrollPx,
+                                    isHorizontalDriver = activeHScrollChunk == idx,
+                                    onBecomeHorizontalDriver = { activeHScrollChunk = idx },
+                                    onHorizontalScrollChanged = { sharedHScrollPx = it },
+                                )
+                            }
+                            item(key = "__bottom_sentinel__") {
+                                Spacer(Modifier.height(1.dp))
+                            }
+                        }
+
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = !autoFollow,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(
+                                        minWidth = TownTheme.spacing.touchTarget,
+                                        minHeight = TownTheme.spacing.touchTarget,
+                                    )
+                                    .clip(TownTheme.shapes.pill)
+                                    .clickable(role = Role.Button, onClick = jumpToBottom),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(32.dp)
+                                        .clip(TownTheme.shapes.pill)
+                                        .background(colors.codePlateHeader)
+                                        .border(0.75.dp, colors.codePlateBorder, TownTheme.shapes.pill)
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = "\u2193",
+                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.codePlateInk,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.terminals_detail_jump_bottom),
+                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.codePlateInk,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -617,6 +733,10 @@ fun TerminalDetailScreen(
                                     qk.key == "enter" && isBlocked && isDestructiveBlock -> {
                                         haptics?.confirm()
                                         confirmDialog = TerminalConfirmDialog.HIGH_RISK_ENTER
+                                    }
+                                    qk.key == "y" && isBlocked && isDestructiveBlock -> {
+                                        haptics?.confirm()
+                                        confirmDialog = TerminalConfirmDialog.HIGH_RISK_YES
                                     }
                                     else -> {
                                         haptics?.tick()
@@ -786,51 +906,138 @@ fun TerminalDetailScreen(
     val dismissConfirm = { confirmDialog = null }
     when (confirmDialog) {
         null -> Unit
-        TerminalConfirmDialog.INTERRUPT -> TerminalConfirmSheet(
+        TerminalConfirmDialog.INTERRUPT -> TownConfirmSheet(
             title = stringResource(R.string.terminals_confirm_interrupt_title, term.resolvedDisplayName),
             body = stringResource(R.string.terminals_confirm_interrupt_body),
             confirmLabel = stringResource(R.string.terminals_confirm_interrupt_cta),
             destructive = true,
+            loading = detail.actionBusy,
             onDismiss = dismissConfirm,
             onConfirm = {
                 dismissConfirm()
                 controller.interrupt()
             },
         )
-        TerminalConfirmDialog.KILL -> TerminalConfirmSheet(
+        TerminalConfirmDialog.KILL -> TownConfirmSheet(
             title = stringResource(R.string.terminals_confirm_kill_title, term.resolvedDisplayName),
             body = stringResource(R.string.terminals_confirm_kill_body),
             confirmLabel = stringResource(R.string.terminals_confirm_kill_cta),
             destructive = true,
+            loading = detail.actionBusy,
             onDismiss = dismissConfirm,
             onConfirm = {
                 dismissConfirm()
                 controller.kill()
             },
         )
-        TerminalConfirmDialog.REMOVE -> TerminalConfirmSheet(
+        TerminalConfirmDialog.REMOVE -> TownConfirmSheet(
             title = stringResource(R.string.terminals_confirm_remove_title, term.resolvedDisplayName),
             body = stringResource(R.string.terminals_confirm_remove_body),
             confirmLabel = stringResource(R.string.terminals_confirm_remove_cta),
             destructive = true,
+            loading = detail.actionBusy,
             onDismiss = dismissConfirm,
             onConfirm = {
                 dismissConfirm()
                 controller.remove(onRemoved = onBack)
             },
         )
-        TerminalConfirmDialog.HIGH_RISK_ENTER -> TerminalConfirmSheet(
+        TerminalConfirmDialog.HIGH_RISK_ENTER -> TownConfirmSheet(
             title = stringResource(R.string.terminals_confirm_enter_title),
             body = term.status?.msg?.takeIf { it.isNotBlank() }
                 ?: stringResource(R.string.terminals_detail_blocked_fallback),
             confirmLabel = stringResource(R.string.terminals_confirm_enter_cta),
             destructive = true,
+            loading = detail.actionBusy,
             onDismiss = dismissConfirm,
             onConfirm = {
                 dismissConfirm()
                 controller.sendKeys(listOf("enter"), "Enter")
             },
         )
+        TerminalConfirmDialog.HIGH_RISK_YES -> TownConfirmSheet(
+            title = stringResource(R.string.terminals_confirm_enter_title),
+            body = term.status?.msg?.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.terminals_detail_blocked_fallback),
+            confirmLabel = stringResource(R.string.terminals_confirm_key_cta, "y"),
+            destructive = true,
+            loading = detail.actionBusy,
+            onDismiss = dismissConfirm,
+            onConfirm = {
+                dismissConfirm()
+                controller.sendKeys(listOf("y"), "y")
+            },
+        )
+    }
+}
+
+@Composable
+private fun TerminalOutputChunk(
+    text: String,
+    wrapLines: Boolean,
+    sharedHScrollPx: Int,
+    isHorizontalDriver: Boolean,
+    onBecomeHorizontalDriver: () -> Unit,
+    onHorizontalScrollChanged: (Int) -> Unit,
+) {
+    val colors = TownTheme.colors
+    if (wrapLines) {
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = text,
+                    style = TownTheme.typography.code.copy(
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.5.sp,
+                    ),
+                    color = colors.codePlateInk,
+                    softWrap = true,
+                )
+            }
+        }
+    } else {
+        val hScroll = rememberScrollState()
+        val isDragged by hScroll.interactionSource.collectIsDraggedAsState()
+        LaunchedEffect(isDragged) {
+            if (isDragged) {
+                onBecomeHorizontalDriver()
+            }
+        }
+        LaunchedEffect(hScroll.value, isHorizontalDriver) {
+            if (isHorizontalDriver) {
+                onHorizontalScrollChanged(hScroll.value)
+            }
+        }
+        LaunchedEffect(sharedHScrollPx, hScroll.maxValue, isHorizontalDriver) {
+            if (!isHorizontalDriver) {
+                val target = sharedHScrollPx.coerceAtMost(hScroll.maxValue)
+                if (hScroll.value != target) {
+                    hScroll.scrollTo(target)
+                }
+            }
+        }
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(hScroll)
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = text,
+                    style = TownTheme.typography.code.copy(
+                        fontSize = 11.5.sp,
+                        lineHeight = 17.5.sp,
+                    ),
+                    color = colors.codePlateInk,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 
@@ -856,9 +1063,9 @@ private fun LiveAttachPill(
         else -> colors.ink
     }
     val dotColor = when (mode) {
-        "websocket" -> colors.diffAdd
-        "polling" -> colors.diffHunk
-        else -> colors.successDot
+        "websocket" -> colors.onPrimarySuccessDot
+        "polling" -> colors.onPrimaryInfoDot
+        else -> colors.onPrimarySuccessDot
     }
 
     Box(
@@ -987,49 +1194,6 @@ private fun DetailKeycapButton(
                 color = fg,
                 maxLines = 1,
             )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TerminalConfirmSheet(
-    title: String,
-    body: String,
-    confirmLabel: String,
-    destructive: Boolean,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    TownModalSheet(onDismissRequest = onDismiss, title = title) {
-        Text(
-            text = body,
-            style = TownTheme.typography.meta,
-            color = TownTheme.colors.inkSecondary,
-            modifier = Modifier.padding(bottom = 14.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TownSecondaryButton(
-                label = stringResource(R.string.common_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            if (destructive) {
-                TownDestructiveButton(
-                    label = confirmLabel,
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                TownPrimaryButton(
-                    label = confirmLabel,
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            }
         }
     }
 }

@@ -26,6 +26,7 @@
     <string name="room_admin_members_empty">暂无成员。</string>
     <string name="room_admin_members_add_title">添加成员与智能体</string>
     <string name="room_admin_members_add_search">筛选工作区成员和智能体</string>
+    <string name="room_admin_members_search_empty">没有匹配的成员</string>
     <string name="room_admin_members_add_btn">添加</string>
     <string name="room_admin_members_remove_btn">移除</string>
     <string name="room_admin_members_remove_title">移除 %1$s？</string>
@@ -40,6 +41,7 @@
     <string name="room_admin_pins_empty">暂无置顶消息。</string>
     <string name="room_admin_pins_copy_a11y">复制置顶消息</string>
     <string name="room_admin_pins_jump">跳转</string>
+    <string name="room_admin_pins_unpin">取消置顶</string>
     <string name="room_admin_pins_not_loaded_toast">置顶消息不在当前已加载的消息范围内。</string>
 
     <string name="room_admin_docs_title">房间文档（%1$d）</string>

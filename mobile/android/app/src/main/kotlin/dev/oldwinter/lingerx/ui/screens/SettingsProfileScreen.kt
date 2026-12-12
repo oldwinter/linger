@@ -1,13 +1,10 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,7 +14,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -25,8 +21,11 @@ import dev.oldwinter.lingerx.core.PersonalInsightDto
 import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsProfileState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -71,6 +70,12 @@ fun SettingsProfileScreen(
         }
     }
 
+    val accountDirty = state.account?.let { acct ->
+        nameDraft.trim() != acct.name.trim() ||
+            orgDraft.trim() != acct.organization.trim() ||
+            bioDraft.trim() != acct.bio.trim()
+    } ?: (nameDraft.isNotBlank() || orgDraft.isNotBlank() || bioDraft.isNotBlank())
+
     SettingsDepthScaffold(
         title = stringResource(R.string.sdepth_profile_title),
         subtitle = state.account?.email?.takeIf { it.isNotBlank() },
@@ -83,8 +88,9 @@ fun SettingsProfileScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadProfile() },
             )
@@ -123,7 +129,7 @@ fun SettingsProfileScreen(
             TownPrimaryButton(
                 label = stringResource(R.string.sdepth_profile_save_account),
                 loading = state.savingAccount,
-                enabled = !state.savingAccount,
+                enabled = !state.savingAccount && accountDirty,
                 onClick = {
                     controller.saveAccountProfile(
                         name = nameDraft,
@@ -143,7 +149,7 @@ fun SettingsProfileScreen(
             subtitle = stringResource(R.string.sdepth_profile_personal_sub),
             trailingHeader = {
                 if (currentRev != null) {
-                    SettingsDepthCompactButton(
+                    TownCompactButton(
                         label = stringResource(
                             if (editingPersonal) R.string.common_cancel else R.string.sdepth_common_edit,
                         ),
@@ -207,10 +213,11 @@ fun SettingsProfileScreen(
             }
         }
 
-        // 3. Personal Insights
+        // 3. Personal Insights — clean flush rows separated by hairlines
         SettingsDepthCard(
             title = stringResource(R.string.sdepth_profile_insights_title, state.insights.size),
             subtitle = stringResource(R.string.sdepth_profile_insights_sub),
+            spacing = 8.dp,
         ) {
             if (state.insights.isEmpty()) {
                 Text(
@@ -219,17 +226,16 @@ fun SettingsProfileScreen(
                     color = colors.inkMuted,
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    state.insights.forEach { insight ->
-                        val shape = RoundedCornerShape(10.dp)
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    state.insights.forEachIndexed { index, insight ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         val busy = state.deletingInsightId == insight.id
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(shape)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, shape)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
@@ -240,7 +246,6 @@ fun SettingsProfileScreen(
                                 TownBadge(
                                     label = insight.dimension.ifBlank { stringResource(R.string.sdepth_profile_insight_general) },
                                     dotColor = colors.infoDot,
-                                    backgroundColor = colors.surface,
                                 )
                                 Text(
                                     text = insight.statement,
@@ -248,9 +253,10 @@ fun SettingsProfileScreen(
                                     color = colors.ink,
                                 )
                             }
-                            SettingsDepthCompactButton(
+                            TownCompactButton(
                                 label = stringResource(R.string.sdepth_profile_prune),
                                 destructive = true,
+                                loading = busy,
                                 enabled = !busy && state.deletingInsightId == null,
                                 fillWidth = false,
                                 onClick = { confirmDeleteInsight = insight },
@@ -263,17 +269,16 @@ fun SettingsProfileScreen(
     }
 
     confirmDeleteInsight?.let { insight ->
-        SettingsDepthConfirmSheet(
+        SettingsDepthAsyncConfirmSheet(
+            sheetKey = "insight:${insight.id}",
             title = stringResource(R.string.sdepth_profile_prune_title),
             body = insight.statement,
             confirmLabel = stringResource(R.string.sdepth_profile_prune_confirm),
             destructive = true,
-            loading = state.deletingInsightId == insight.id,
+            isBusy = state.deletingInsightId == insight.id,
+            isStillBusyNow = { controller.state.value.profile.deletingInsightId == insight.id },
             onDismiss = { confirmDeleteInsight = null },
-            onConfirm = {
-                confirmDeleteInsight = null
-                controller.deleteInsight(insight.id, prunedToast)
-            },
+            onConfirm = { controller.deleteInsight(insight.id, prunedToast) },
         )
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -37,22 +38,24 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.PocketDisplaySaveStatus
 import dev.oldwinter.lingerx.core.PocketSaveStatus
 import dev.oldwinter.lingerx.core.StructuredPocketNoteDto
 import dev.oldwinter.lingerx.core.WorkController
 import dev.oldwinter.lingerx.core.WorkPocketLogic
 import dev.oldwinter.lingerx.core.WorkUiState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -98,7 +101,7 @@ internal fun WorkPocketSegment(
             modifier = paneMod.padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Header row: Today's title + date + durability status pill
+            // Header row: Today's title + proportional tabular date + durability status pills
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -112,128 +115,137 @@ internal fun WorkPocketSegment(
                     )
                     Text(
                         text = ui.pocketToday,
-                        style = TownTheme.typography.badge.tabular().copy(fontFamily = FontFamily.Monospace),
+                        style = TownTheme.typography.badge.tabular(),
                         color = colors.inkSubtle,
                     )
                 }
-                PocketStatusPill(status = ui.pocketSaveStatus)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (ui.pocketOutboxPending > 0 && ui.pocketSaveStatus != PocketSaveStatus.SAVED_OFFLINE) {
+                        TownBadge(
+                            label = stringResource(
+                                R.string.work_pocket_outbox_pending_badge,
+                                ui.pocketOutboxPending,
+                            ),
+                            dotColor = colors.warn,
+                        )
+                    }
+                    PocketStatusPill(status = ui.pocketDisplaySaveStatus)
+                }
             }
 
-            // Conflict / Offline / Error banners
-            when (ui.pocketSaveStatus) {
-                PocketSaveStatus.CONFLICT -> {
-                    WorkInlineBanner(
-                        text = stringResource(R.string.work_pocket_conflict_banner),
-                        isError = false,
+            // Conflict / Offline outbox / Error banners
+            if (ui.pocketSaveStatus == PocketSaveStatus.CONFLICT) {
+                TownNoticeBanner(
+                    message = stringResource(R.string.work_pocket_conflict_banner),
+                    isError = false,
+                    isWarning = true,
+                )
+                // Collapsible server preview (>= 44dp touch target)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TownTheme.spacing.touchTarget)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.muted)
+                        .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            showServerPreview = !showServerPreview
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (showServerPreview) {
+                            stringResource(R.string.work_pocket_conflict_preview_hide)
+                        } else {
+                            stringResource(R.string.work_pocket_conflict_preview_show)
+                        },
+                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.ink,
                     )
-                    // Collapsible server preview
-                    Row(
+                    TownIcon(
+                        resId = if (showServerPreview) {
+                            R.drawable.ic_town_chevron_up
+                        } else {
+                            R.drawable.ic_town_chevron_down
+                        },
+                        contentDescription = null,
+                        size = 15.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+                if (showServerPreview) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(colors.muted)
-                            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                            .clickable(role = Role.Button) {
-                                haptics?.tick()
-                                showServerPreview = !showServerPreview
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .background(colors.surface)
+                            .border(0.75.dp, colors.borderStrong, RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = if (showServerPreview) {
-                                stringResource(R.string.work_pocket_conflict_preview_hide)
-                            } else {
-                                stringResource(R.string.work_pocket_conflict_preview_show)
+                            text = stringResource(R.string.work_pocket_conflict_server_label),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        Text(
+                            text = ui.pocketServerText.trim().ifEmpty {
+                                stringResource(R.string.work_pocket_conflict_server_empty)
                             },
-                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                            style = TownTheme.typography.body,
                             color = colors.ink,
-                        )
-                        TownIcon(
-                            resId = if (showServerPreview) {
-                                R.drawable.ic_town_chevron_down
-                            } else {
-                                R.drawable.ic_town_chevron_right
-                            },
-                            contentDescription = null,
-                            size = 14.dp,
-                            tint = colors.inkMuted,
-                        )
-                    }
-                    if (showServerPreview) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.canvas)
-                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.work_pocket_conflict_server_label),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkSubtle,
-                            )
-                            Text(
-                                text = ui.pocketServerText.trim().ifEmpty {
-                                    stringResource(R.string.work_pocket_conflict_server_empty)
-                                },
-                                style = TownTheme.typography.meta,
-                                color = colors.ink,
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TownSecondaryButton(
-                            label = stringResource(R.string.work_pocket_reload_latest),
-                            modifier = Modifier.weight(1f),
-                            onClick = { conflictConfirmKind = "reload" },
-                        )
-                        TownDestructiveButton(
-                            label = stringResource(R.string.work_pocket_keep_mine),
-                            modifier = Modifier.weight(1f),
-                            onClick = { conflictConfirmKind = "overwrite" },
                         )
                     }
                 }
-
-                PocketSaveStatus.SAVED_OFFLINE -> {
-                    WorkInlineBanner(
-                        text = stringResource(
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.work_pocket_reload_latest),
+                        modifier = Modifier.weight(1f),
+                        onClick = { conflictConfirmKind = "reload" },
+                    )
+                    TownDestructiveButton(
+                        label = stringResource(R.string.work_pocket_keep_mine),
+                        modifier = Modifier.weight(1f),
+                        onClick = { conflictConfirmKind = "overwrite" },
+                    )
+                }
+            } else {
+                // Show pending outbox sync banner whenever any outbox edits are queued,
+                // regardless of today's current save status.
+                if (ui.pocketOutboxPending > 0 || ui.pocketSaveStatus == PocketSaveStatus.SAVED_OFFLINE) {
+                    TownNoticeBanner(
+                        message = stringResource(
                             R.string.work_pocket_offline_banner,
                             ui.pocketOutboxPending.coerceAtLeast(1),
                         ),
                         isError = false,
+                        isWarning = true,
                         actionLabel = stringResource(R.string.work_pocket_retry_sync),
                         onAction = { controller.refreshPocketNotes(syncOutbox = true) },
                     )
                 }
-
-                PocketSaveStatus.ERROR -> {
-                    if (!ui.pocketError.isNullOrBlank()) {
-                        WorkInlineBanner(
-                            text = ui.pocketError,
-                            isError = true,
-                            actionLabel = stringResource(R.string.work_pocket_retry_sync),
-                            onAction = { controller.refreshPocketNotes(syncOutbox = true) },
-                        )
-                    }
-                }
-
-                else -> {
-                    if (!ui.pocketError.isNullOrBlank()) {
-                        WorkInlineBanner(
-                            text = ui.pocketError,
-                            isError = true,
-                            actionLabel = stringResource(R.string.work_dismiss),
-                            onAction = { controller.clearPocketError() },
-                        )
-                    }
+                if (ui.pocketSaveStatus == PocketSaveStatus.ERROR && !ui.pocketError.isNullOrBlank()) {
+                    TownNoticeBanner(
+                        message = ui.pocketError,
+                        isError = true,
+                        actionLabel = stringResource(R.string.work_pocket_retry_sync),
+                        onAction = { controller.refreshPocketNotes(syncOutbox = true) },
+                    )
+                } else if (!ui.pocketError.isNullOrBlank()) {
+                    TownNoticeBanner(
+                        message = ui.pocketError,
+                        isError = true,
+                        onDismiss = { controller.clearPocketError() },
+                    )
                 }
             }
 
@@ -325,8 +337,8 @@ internal fun WorkPocketSegment(
                                 haptics?.tick()
                                 expandedDate = if (expanded) "" else note.date
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                            .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -336,7 +348,6 @@ internal fun WorkPocketSegment(
                             Text(
                                 text = note.date,
                                 style = TownTheme.typography.badge.tabular().copy(
-                                    fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
                                 ),
                                 color = colors.ink,
@@ -344,10 +355,7 @@ internal fun WorkPocketSegment(
                             WorkInlineActionText(
                                 label = stringResource(R.string.work_delete),
                                 color = colors.danger,
-                                onClick = {
-                                    haptics?.tick()
-                                    deleteDateTarget = note.date
-                                },
+                                onClick = { deleteDateTarget = note.date },
                             )
                         }
                         Text(
@@ -356,6 +364,7 @@ internal fun WorkPocketSegment(
                             color = colors.inkSecondary,
                             maxLines = if (expanded) Int.MAX_VALUE else 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = 6.dp),
                         )
                     }
                     if (idx < pastNotes.lastIndex) {
@@ -367,7 +376,11 @@ internal fun WorkPocketSegment(
         }
     }
 
-    Column(modifier = modifier.fillMaxSize()) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .imePadding(),
+    ) {
         // Quick-add bar
         Row(
             modifier = Modifier
@@ -441,70 +454,52 @@ internal fun WorkPocketSegment(
     // Conflict confirmation sheet
     conflictConfirmKind?.let { kind ->
         val isReload = kind == "reload"
-        TownModalSheet(
-            onDismissRequest = { conflictConfirmKind = null },
+        TownConfirmSheet(
             title = if (isReload) {
                 stringResource(R.string.work_pocket_confirm_reload_title)
             } else {
                 stringResource(R.string.work_pocket_confirm_keep_title)
             },
-            subtitle = if (isReload) {
+            body = if (isReload) {
                 stringResource(R.string.work_pocket_confirm_reload_body)
             } else {
                 stringResource(R.string.work_pocket_confirm_keep_body)
             },
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_cancel),
-                    modifier = Modifier.weight(1f),
-                    onClick = { conflictConfirmKind = null },
-                )
-                TownDestructiveButton(
-                    label = if (isReload) {
-                        stringResource(R.string.work_pocket_reload_latest)
-                    } else {
-                        stringResource(R.string.work_pocket_keep_mine)
-                    },
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        conflictConfirmKind = null
-                        showServerPreview = false
-                        if (isReload) {
-                            controller.reloadLatestPocketNote()
-                        } else {
-                            controller.forceOverwritePocketNote()
-                        }
-                    },
-                )
-            }
-        }
+            confirmLabel = if (isReload) {
+                stringResource(R.string.work_pocket_reload_latest)
+            } else {
+                stringResource(R.string.work_pocket_keep_mine)
+            },
+            cancelLabel = stringResource(R.string.work_cancel),
+            destructive = true,
+            onDismiss = { conflictConfirmKind = null },
+            onConfirm = {
+                conflictConfirmKind = null
+                showServerPreview = false
+                if (isReload) {
+                    controller.reloadLatestPocketNote()
+                } else {
+                    controller.forceOverwritePocketNote()
+                }
+            },
+        )
     }
 
     // Delete past pocket note confirmation sheet
     deleteDateTarget?.let { dateStr ->
         val deletedToast = stringResource(R.string.work_pocket_toast_deleted, dateStr)
-        TownModalSheet(
-            onDismissRequest = { deleteDateTarget = null },
+        TownConfirmSheet(
             title = stringResource(R.string.work_pocket_delete_title),
-            subtitle = stringResource(R.string.work_pocket_delete_body, dateStr),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_cancel),
-                    modifier = Modifier.weight(1f),
-                    onClick = { deleteDateTarget = null },
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.work_pocket_delete_confirm),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        deleteDateTarget = null
-                        controller.deletePocketNote(dateStr, deletedToast)
-                    },
-                )
-            }
-        }
+            body = stringResource(R.string.work_pocket_delete_body, dateStr),
+            confirmLabel = stringResource(R.string.work_pocket_delete_confirm),
+            cancelLabel = stringResource(R.string.work_cancel),
+            destructive = true,
+            onDismiss = { deleteDateTarget = null },
+            onConfirm = {
+                deleteDateTarget = null
+                controller.deletePocketNote(dateStr, deletedToast)
+            },
+        )
     }
 }
 
@@ -523,7 +518,7 @@ private fun WorkPocketStructuredPreviewSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 520.dp)
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -567,7 +562,7 @@ private fun WorkPocketStructuredPreviewSheet(
                         .background(colors.canvas)
                         .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = stringResource(R.string.work_pocket_structure_todos_label, note.todos.size),
@@ -575,11 +570,25 @@ private fun WorkPocketStructuredPreviewSheet(
                         color = colors.inkMuted,
                     )
                     note.todos.forEach { todo ->
-                        Text(
-                            text = "- [ ] $todo",
-                            style = TownTheme.typography.meta.copy(fontFamily = FontFamily.Monospace),
-                            color = colors.ink,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .border(1.2.dp, colors.inkSubtle, RoundedCornerShape(4.dp)),
+                            )
+                            Text(
+                                text = todo,
+                                style = TownTheme.typography.meta,
+                                color = colors.ink,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }
@@ -623,21 +632,23 @@ private fun WorkPocketStructuredPreviewSheet(
 }
 
 @Composable
-private fun PocketStatusPill(status: PocketSaveStatus) {
+private fun PocketStatusPill(status: PocketDisplaySaveStatus) {
     val colors = TownTheme.colors
     val label = when (status) {
-        PocketSaveStatus.SAVED -> stringResource(R.string.work_pocket_status_saved)
-        PocketSaveStatus.SAVING -> stringResource(R.string.work_pocket_status_saving)
-        PocketSaveStatus.SAVED_OFFLINE -> stringResource(R.string.work_pocket_status_offline)
-        PocketSaveStatus.CONFLICT -> stringResource(R.string.work_pocket_status_conflict)
-        PocketSaveStatus.ERROR -> stringResource(R.string.work_pocket_status_error)
+        PocketDisplaySaveStatus.SAVED -> stringResource(R.string.work_pocket_status_saved)
+        PocketDisplaySaveStatus.DIRTY -> stringResource(R.string.work_pocket_status_unsaved)
+        PocketDisplaySaveStatus.SAVING -> stringResource(R.string.work_pocket_status_saving)
+        PocketDisplaySaveStatus.SAVED_OFFLINE -> stringResource(R.string.work_pocket_status_offline)
+        PocketDisplaySaveStatus.CONFLICT -> stringResource(R.string.work_pocket_status_conflict)
+        PocketDisplaySaveStatus.ERROR -> stringResource(R.string.work_pocket_status_error)
     }
     val dot: Color = when (status) {
-        PocketSaveStatus.SAVED -> colors.successDot
-        PocketSaveStatus.SAVING -> colors.infoDot
-        PocketSaveStatus.SAVED_OFFLINE -> colors.warn
-        PocketSaveStatus.CONFLICT -> colors.warn
-        PocketSaveStatus.ERROR -> colors.dangerDot
+        PocketDisplaySaveStatus.SAVED -> colors.successDot
+        PocketDisplaySaveStatus.DIRTY -> colors.inkSubtle
+        PocketDisplaySaveStatus.SAVING -> colors.infoDot
+        PocketDisplaySaveStatus.SAVED_OFFLINE -> colors.warn
+        PocketDisplaySaveStatus.CONFLICT -> colors.warn
+        PocketDisplaySaveStatus.ERROR -> colors.dangerDot
     }
     TownBadge(label = label, dotColor = dot)
 }

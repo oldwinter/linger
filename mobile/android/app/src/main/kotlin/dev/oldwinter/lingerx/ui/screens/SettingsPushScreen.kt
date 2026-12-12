@@ -1,19 +1,23 @@
 package dev.oldwinter.lingerx.ui.screens
 
 import android.Manifest
+import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,11 +25,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.PushBridgeHost
 import dev.oldwinter.lingerx.core.PushTransportMode
@@ -33,14 +43,18 @@ import dev.oldwinter.lingerx.core.RoutePreference
 import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsPushUiState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 /**
- * Push Notifications & Relay Route settings + GMS-free Android NotificationChannel bridge.
+ * Push Notifications & Relay Route settings + Android NotificationChannel bridge.
  * Ports legacy `screens/settings/preferences.go` (`viewRelayAndPushCard`) + `internal/pushbridge`.
  */
 @Composable
@@ -53,13 +67,18 @@ fun SettingsPushScreen(
 ) {
     val colors = TownTheme.colors
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val data = state.data
     val pushStatus = data.status
 
     var serviceUrlDraft by remember { mutableStateOf("") }
     var serviceDraftHostId by remember { mutableStateOf<String?>(null) }
     var manualTokenDraft by remember { mutableStateOf("") }
+    var activePushAction by remember { mutableStateOf<String?>(null) }
     var notificationsEnabled by remember { mutableStateOf(PushBridgeHost.areNotificationsEnabled(context)) }
+    LaunchedEffect(state.busy) {
+        if (!state.busy) activePushAction = null
+    }
 
     val savedToast = stringResource(R.string.sdepth_push_toast_saved)
     val testSentToast = stringResource(R.string.sdepth_push_toast_test_sent)
@@ -74,6 +93,17 @@ fun SettingsPushScreen(
         if (granted) {
             PushBridgeHost.ensureChannels(context)
         }
+    }
+
+    // Re-check OS notification permission whenever returning from Android System Settings.
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsEnabled = PushBridgeHost.areNotificationsEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(controller) {
@@ -107,8 +137,9 @@ fun SettingsPushScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadPushState() },
             )
@@ -125,11 +156,18 @@ fun SettingsPushScreen(
             ) {
                 if (data.routeOptions.size > 1) {
                     SettingsDepthEyebrow(stringResource(R.string.settings_route_label))
-                    SettingsDepthSegmentedBar(
+                    TownSegmentedPill(
                         options = data.routeOptions.map { key -> key to pushRouteLabel(key) },
                         selectedKey = data.preferredRoute,
-                        enabled = !state.busy,
-                        onSelect = { nextRoute -> controller.setPreferredRoute(nextRoute) },
+                        onSelect = { nextRoute ->
+                            if (!state.busy && nextRoute != data.preferredRoute) {
+                                controller.setPreferredRoute(nextRoute)
+                            }
+                        },
+                        width = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alpha(if (!state.busy) 1f else 0.55f),
                     )
                 }
             }
@@ -157,7 +195,6 @@ fun SettingsPushScreen(
                     enabled = !state.busy,
                     onCheckedChange = { enabled ->
                         val tok = manualTokenDraft.trim()
-                        manualTokenDraft = ""
                         controller.configurePush(
                             enabled = enabled,
                             replies = data.pushReplies,
@@ -166,6 +203,9 @@ fun SettingsPushScreen(
                             serviceUrl = serviceUrlDraft,
                             manualToken = tok,
                             successToast = savedToast,
+                            onDone = {
+                                if (tok.isNotEmpty()) manualTokenDraft = ""
+                            },
                         )
                     },
                 )
@@ -193,26 +233,13 @@ fun SettingsPushScreen(
                     }
                 }
 
-                if (!data.pushEnabled) {
-                    TownPrimaryButton(
-                        label = stringResource(R.string.sdepth_push_enable_register_btn),
-                        loading = state.busy,
-                        enabled = !state.busy,
-                        onClick = {
-                            controller.configurePush(
-                                enabled = true,
-                                replies = data.pushReplies,
-                                decisions = data.pushDecisions,
-                                whenActive = data.pushWhenActive,
-                                serviceUrl = serviceUrlDraft,
-                                successToast = savedToast,
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
+                if (data.pushEnabled) {
                     if (pushStatus.statusHint.isNotBlank()) {
-                        SettingsDepthWarningBanner(message = pushStatus.statusHint)
+                        TownNoticeBanner(
+                            message = pushStatus.statusHint,
+                            isError = false,
+                            isWarning = true,
+                        )
                     }
 
                     TownHairline()
@@ -290,19 +317,26 @@ fun SettingsPushScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        SettingsDepthCompactButton(
+                        TownCompactButton(
                             label = stringResource(R.string.sdepth_push_register_os_btn),
+                            loading = state.busy && activePushAction == "register",
                             enabled = !state.busy,
-                            onClick = { controller.registerOsPush(savedToast) },
+                            fillWidth = true,
+                            onClick = {
+                                activePushAction = "register"
+                                controller.registerOsPush(savedToast)
+                            },
                             modifier = Modifier.weight(1f),
                         )
-                        SettingsDepthCompactButton(
+                        TownCompactButton(
                             label = stringResource(R.string.sdepth_push_sync_btn),
                             primary = true,
+                            loading = state.busy && activePushAction == "sync",
                             enabled = !state.busy,
+                            fillWidth = true,
                             onClick = {
+                                activePushAction = "sync"
                                 val tok = manualTokenDraft.trim()
-                                manualTokenDraft = "" // immediately wipe token from UI buffer
                                 controller.configurePush(
                                     enabled = true,
                                     replies = data.pushReplies,
@@ -311,6 +345,9 @@ fun SettingsPushScreen(
                                     serviceUrl = serviceUrlDraft,
                                     manualToken = tok,
                                     successToast = savedToast,
+                                    onDone = {
+                                        if (tok.isNotEmpty()) manualTokenDraft = ""
+                                    },
                                 )
                             },
                             modifier = Modifier.weight(1f),
@@ -320,7 +357,7 @@ fun SettingsPushScreen(
             }
         }
 
-        // 3. Android Notification Channels & GMS-free Bridge
+        // 3. Android Notification Channels
         val provider = PushBridgeHost.currentProvider()
         SettingsDepthCard(
             title = stringResource(R.string.sdepth_push_android_title),
@@ -334,26 +371,26 @@ fun SettingsPushScreen(
                 )
             },
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 ChannelSummaryRow(
                     title = stringResource(R.string.sdepth_push_channel_alerts_name),
-                    channelId = PushBridgeHost.CHANNEL_ALERTS,
+                    description = stringResource(R.string.sdepth_push_channel_alerts_desc),
+                    onClick = { openChannelNotificationSettings(context, PushBridgeHost.CHANNEL_ALERTS) },
                 )
+                TownHairline()
                 ChannelSummaryRow(
                     title = stringResource(R.string.sdepth_push_channel_progress_name),
-                    channelId = PushBridgeHost.CHANNEL_PROGRESS,
+                    description = stringResource(R.string.sdepth_push_channel_progress_desc),
+                    onClick = { openChannelNotificationSettings(context, PushBridgeHost.CHANNEL_PROGRESS) },
                 )
             }
 
             Text(
-                text = stringResource(
-                    if (provider.isAvailable) {
-                        R.string.sdepth_push_provider_connected
-                    } else {
-                        R.string.sdepth_push_gms_free_note
-                    },
-                    provider.providerName,
-                ),
+                text = if (provider.isAvailable) {
+                    stringResource(R.string.sdepth_push_provider_connected, provider.providerName)
+                } else {
+                    stringResource(R.string.sdepth_push_gms_free_note)
+                },
                 style = TownTheme.typography.meta,
                 color = colors.inkMuted,
             )
@@ -403,31 +440,61 @@ fun SettingsPushScreen(
 @Composable
 private fun ChannelSummaryRow(
     title: String,
-    channelId: String,
+    description: String,
+    onClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
+    val haptics = TownTheme.haptics
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(colors.muted)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            }
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = title,
-            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-            color = colors.ink,
-        )
-        Text(
-            text = channelId,
-            style = TownTheme.typography.code,
-            color = colors.inkMuted,
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = title,
+                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = description,
+                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                color = colors.inkMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        TownIcon(
+            resId = R.drawable.ic_town_chevron_right,
+            contentDescription = null,
+            size = 15.dp,
+            tint = colors.inkSubtle,
         )
     }
+}
+
+private fun openChannelNotificationSettings(context: Context, channelId: String) {
+    val app = context.applicationContext
+    val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName)
+        putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { app.startActivity(intent) }
+        .onFailure { PushBridgeHost.openNotificationSettings(app) }
 }
 
 @Composable

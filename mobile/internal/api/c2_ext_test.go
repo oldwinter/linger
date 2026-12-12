@@ -187,3 +187,114 @@ func TestPutTodayPocketNoteExpectedUpdatedAtTriStateWire(t *testing.T) {
 		t.Fatalf("timestamp expected mismatch: got %v", rawBodies[2])
 	}
 }
+
+func TestUploadDocumentVersionAndDraftTitle(t *testing.T) {
+	var (
+		gotIdemKey      string
+		gotExpectedVer  string
+		gotFilename     string
+		gotReprFormat   string
+		gotMediaType    string
+		gotPartCT       string
+		gotContentBytes []byte
+		gotDraftTitle   string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v0/documents/doc_42/versions":
+			gotIdemKey = r.Header.Get("Idempotency-Key")
+			if len(gotIdemKey) < 8 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"INVALID_REQUEST","message":"Idempotency-Key too short"}`))
+				return
+			}
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				t.Fatalf("ParseMultipartForm: %v", err)
+			}
+			gotExpectedVer = r.FormValue("expected_current_version_id")
+			gotFilename = r.FormValue("filename")
+			gotReprFormat = r.FormValue("representation_format")
+			gotMediaType = r.FormValue("media_type")
+			f, hdr, err := r.FormFile("content")
+			if err != nil {
+				t.Fatalf("FormFile(content): %v", err)
+			}
+			gotPartCT = hdr.Header.Get("Content-Type")
+			gotContentBytes, _ = io.ReadAll(f)
+			_ = f.Close()
+
+			w.Header().Set("Content-Type", "application/json")
+			if gotExpectedVer == "dv_stale" {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"DOCUMENT_VERSION_CONFLICT","message":"Document current Version changed"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"dv_2","document_id":"doc_42","version_number":2,"filename":"Notes.md","representation_format":"md","media_type":"text/markdown","size_bytes":16,"source":"replacement_upload","created_at":"2026-12-12T06:00:00Z"}`))
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/v0/documents/doc_42/draft-title":
+			var body struct {
+				Title string `json:"title"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatalf("decode draft-title: %v", err)
+			}
+			gotDraftTitle = body.Title
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"doc_42","tenant_id":"ten_1","title":"Updated Draft","format":"blocknote","representation_format":"markdown","status":"active"}`))
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_tok",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	ctx := context.Background()
+
+	ver, err := cl.UploadDocumentVersion(ctx, "doc_42", "dv_1", "Notes.md", "md", "text/markdown", []byte("# Updated Notes\n"), "idem_save_0001")
+	if err != nil {
+		t.Fatalf("UploadDocumentVersion: %v", err)
+	}
+	if ver.ID != "dv_2" || ver.VersionNumber != 2 || ver.Filename != "Notes.md" {
+		t.Fatalf("unexpected decoded version: %+v", ver)
+	}
+	if gotIdemKey != "idem_save_0001" {
+		t.Fatalf("expected Idempotency-Key idem_save_0001, got %q", gotIdemKey)
+	}
+	if gotExpectedVer != "dv_1" || gotFilename != "Notes.md" || gotReprFormat != "md" || gotMediaType != "text/markdown" || gotPartCT != "text/markdown" {
+		t.Fatalf("unexpected multipart fields: expected=%q filename=%q repr=%q media=%q partCT=%q", gotExpectedVer, gotFilename, gotReprFormat, gotMediaType, gotPartCT)
+	}
+	if string(gotContentBytes) != "# Updated Notes\n" {
+		t.Fatalf("unexpected content bytes: %q", string(gotContentBytes))
+	}
+
+	// Empty / short idempotency key must auto-generate >= 8 chars and 409 Conflict must propagate as APIError.
+	_, conflictErr := cl.UploadDocumentVersion(ctx, "doc_42", "dv_stale", "Notes.md", "md", "text/markdown", []byte("stale"), "")
+	if len(gotIdemKey) < 8 {
+		t.Fatalf("expected auto-generated Idempotency-Key len >= 8, got %q", gotIdemKey)
+	}
+	var apiErr *api.APIError
+	if !errors.As(conflictErr, &apiErr) || apiErr.StatusCode != http.StatusConflict || !apiErr.IsConflict() {
+		t.Fatalf("expected 409 conflict APIError, got %v", conflictErr)
+	}
+
+	// PATCH draft-title
+	doc, err := cl.UpdateDocumentDraftTitle(ctx, "doc_42", "Updated Draft")
+	if err != nil {
+		t.Fatalf("UpdateDocumentDraftTitle: %v", err)
+	}
+	if gotDraftTitle != "Updated Draft" || doc.Title != "Updated Draft" {
+		t.Fatalf("unexpected draft title update: req=%q doc=%+v", gotDraftTitle, doc)
+	}
+}

@@ -64,6 +64,7 @@
     <string name="terminals_detail_wrap_off">平移</string>
     <string name="terminals_detail_jump_bottom">底部</string>
     <string name="terminals_detail_copy_output">复制输出</string>
+    <string name="terminals_open_workspace_a11y">打开工作区文件</string>
     <string name="terminals_detail_screen_empty">暂未捕获到终端输出。</string>
     <string name="terminals_detail_blocked_label">等待输入</string>
     <string name="terminals_detail_blocked_fallback">终端正在等待你的确认</string>
@@ -87,6 +88,7 @@
     <string name="terminals_confirm_remove_cta">确认移除</string>
     <string name="terminals_confirm_enter_title">确认高风险操作</string>
     <string name="terminals_confirm_enter_cta">发送 Enter</string>
+    <string name="terminals_confirm_key_cta">发送 %1$s</string>
 
     <!-- Launch Sheet -->
     <string name="terminals_launch_sheet_title">启动终端</string>

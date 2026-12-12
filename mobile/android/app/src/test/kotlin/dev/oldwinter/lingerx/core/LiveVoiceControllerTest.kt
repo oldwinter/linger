@@ -447,4 +447,18 @@ class LiveVoiceControllerTest {
         assertEquals(UpdateBannerKind.READY_TO_INSTALL, ready!!.kind)
         assertEquals("ready:0.6.0", ready.dismissKey)
     }
+
+    @Test
+    fun `voice live state defaults micPermanentlyDenied to false and resets on disconnect`() {
+        val initial = VoiceLiveState()
+        assertFalse(initial.micPermanentlyDenied)
+        val denied = initial.copy(phase = VoiceSessionPhase.PERMISSION_DENIED, micPermanentlyDenied = true)
+        assertTrue(denied.micPermanentlyDenied)
+
+        val preview = PreviewVoiceMediaController()
+        preview.connect(VoicePreparedSessionDto(allowed = true, roomId = "room_1", demo = true))
+        assertFalse(preview.state.value.micPermanentlyDenied)
+        preview.disconnect()
+        assertFalse(preview.state.value.micPermanentlyDenied)
+    }
 }

@@ -1,23 +1,15 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.core.RoomParticipation
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
-import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 /** Fraction of the row width an end-to-start swipe must pass to trigger Leave / Rejoin instead of Read. */
 internal const val ROOM_DEEP_SWIPE_FRACTION: Float = 0.5f
@@ -62,7 +54,7 @@ internal fun RoomRowActionsSheet(
     ) {
         if (onMoveUp != null) {
             TownSheetActionRow(
-                iconRes = R.drawable.ic_town_chevron_down,
+                iconRes = R.drawable.ic_town_chevron_up,
                 label = stringResource(R.string.room_admin_org_move_up),
                 showChevron = false,
                 onClick = onMoveUp,
@@ -117,7 +109,7 @@ internal fun RoomRowActionsSheet(
         }
         if (!room.isArchived) {
             TownSheetActionRow(
-                iconRes = if (room.isLeft) R.drawable.ic_town_refresh else R.drawable.ic_town_archive,
+                iconRes = if (room.isLeft) R.drawable.ic_town_refresh else R.drawable.ic_town_leave,
                 label = stringResource(
                     if (room.isLeft) R.string.participation_rejoin_action else R.string.participation_leave_action,
                 ),
@@ -136,31 +128,12 @@ internal fun LeaveRoomConfirmSheet(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
+    TownConfirmSheet(
         title = stringResource(R.string.participation_leave_title, room.name),
-    ) {
-        Text(
-            text = stringResource(R.string.participation_leave_body),
-            style = TownTheme.typography.meta,
-            color = colors.inkMuted,
-            modifier = Modifier.padding(bottom = 16.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TownSecondaryButton(
-                label = stringResource(R.string.common_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            TownDestructiveButton(
-                label = stringResource(R.string.participation_leave_confirm),
-                onClick = onConfirm,
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
+        body = stringResource(R.string.participation_leave_body),
+        confirmLabel = stringResource(R.string.participation_leave_confirm),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        destructive = true,
+    )
 }

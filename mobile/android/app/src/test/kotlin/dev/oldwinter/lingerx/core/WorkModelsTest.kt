@@ -418,4 +418,108 @@ class WorkModelsTest {
         assertEquals("Server authoritative text", controller.state.value.pocketDraft)
         assertTrue(dispatched.any { it.first == "work.pocket.structure" })
     }
+
+    @Test
+    fun `work controller distinguishes dirty debounce from saving and handles archive undo and routine toggle rollback`() = runBlocking {
+        var failRoutineUpdate = false
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+        val gateway = object : WorkCoreGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto = when (type) {
+                "work.pocket.save" -> {
+                    val text = (payload as? JsonObject)?.get("text")?.jsonPrimitive?.content.orEmpty()
+                    ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"note":{"date":"2026-12-09","text":"$text"},"save_state":"saved","server_text":"$text","outbox_pending":0}""",
+                        ),
+                    )
+                }
+
+                "work.archive" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"work_item":{"id":"wi_1","number":1,"title":"Ship","state":"open","version":2,"archived_at":"2026-12-10T00:00:00Z"}}""",
+                    ),
+                )
+
+                "work.unarchive" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"work_item":{"id":"wi_1","number":1,"title":"Ship","state":"open","version":3}}""",
+                    ),
+                )
+
+                "work.routine.list" -> ActionResponseDto(
+                    ok = true,
+                    data = CoreBridgeJson.parseToJsonElement(
+                        """{"items":[{"id":"rt_1","room_id":"room_1","name":"Digest","instruction":"Check","enabled":true,"revision":1}]}""",
+                    ),
+                )
+
+                "work.routine.update" -> if (failRoutineUpdate) {
+                    ActionResponseDto(ok = false, code = "FAILED", message = "Server error")
+                } else {
+                    ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"routine":{"id":"rt_1","room_id":"room_1","name":"Digest","instruction":"Check","enabled":false,"revision":2}}""",
+                        ),
+                    )
+                }
+
+                else -> ActionResponseDto(ok = true, data = buildJsonObject { put("ok", true) })
+            }
+        }
+
+        val controller = WorkController(
+            scope = this,
+            gateway = gateway,
+            onToast = { msg, err -> toasts.add(msg to err) },
+            ioDispatcher = Dispatchers.Unconfined,
+            mainDispatcher = Dispatchers.Unconfined,
+            pocketDebounceMs = 60_000L,
+        )
+
+        // 1. Typing enters DIRTY without setting SAVING until flush/debounce fires
+        controller.onPocketDraftChanged("Draft in progress")
+        assertTrue(controller.state.value.pocketDirty)
+        assertEquals(PocketSaveStatus.SAVED, controller.state.value.pocketSaveStatus)
+        assertEquals(PocketDisplaySaveStatus.DIRTY, controller.state.value.pocketDisplaySaveStatus)
+
+        controller.flushPocketDraft()
+        assertFalse(controller.state.value.pocketDirty)
+        assertEquals(PocketDisplaySaveStatus.SAVED, controller.state.value.pocketDisplaySaveStatus)
+
+        // 2. Archive emits pendingArchiveUndo; undoing restores item and clears pendingArchiveUndo
+        val openItem = WorkItemRecordDto(id = "wi_1", number = 1L, title = "Ship", state = "open", version = 1L)
+        controller.toggleArchiveIssue(
+            item = openItem,
+            successToast = "Issue archived",
+            undoLabel = "Undo",
+            undoSuccessToast = "Issue restored",
+        )
+        val archived = controller.state.value.pendingArchiveUndo
+        assertNotNull(archived)
+        assertTrue(archived!!.isArchived)
+
+        controller.toggleArchiveIssue(archived, successToast = "Issue restored")
+        assertNull(controller.state.value.pendingArchiveUndo)
+        assertTrue(toasts.any { it.first == "Issue restored" && !it.second })
+
+        // 3. Routine toggle rolls back optimistic state on error, succeeds with toast when ok
+        controller.refreshRoutines()
+        val rt = controller.state.value.routines.single()
+        assertTrue(rt.enabled)
+
+        failRoutineUpdate = true
+        controller.toggleRoutineEnabled(rt, enabled = false, successToast = "Routine paused")
+        assertTrue(controller.state.value.routines.single().enabled)
+        assertTrue(toasts.any { it.first == "Server error" && it.second })
+
+        failRoutineUpdate = false
+        controller.toggleRoutineEnabled(rt, enabled = false, successToast = "Routine paused")
+        assertFalse(controller.state.value.routines.single().enabled)
+        assertTrue(toasts.any { it.first == "Routine paused" && !it.second })
+    }
 }

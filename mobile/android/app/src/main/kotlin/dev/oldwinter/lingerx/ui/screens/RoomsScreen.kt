@@ -55,7 +55,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalFocusManager
@@ -63,7 +62,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -87,7 +85,9 @@ import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
+import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
@@ -169,8 +169,10 @@ fun RoomsScreen(
     }
     val unreadCount = remember(activeRooms) { activeRooms.count { it.unreadMessageCount > 0L } }
 
-    if (filter == RoomsFilter.ARCHIVED && allArchivedRooms.isEmpty()) {
-        filter = RoomsFilter.ALL
+    LaunchedEffect(filter, allArchivedRooms.isEmpty()) {
+        if (filter == RoomsFilter.ARCHIVED && allArchivedRooms.isEmpty()) {
+            filter = RoomsFilter.ALL
+        }
     }
 
     val filteredActiveRooms = remember(activeRooms, scope.workingRoomIds, scope.runningTasksByRoom, pendingRoomIds, filter, searchQuery) {
@@ -441,7 +443,7 @@ fun RoomsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .height(40.dp)
+                        .heightIn(min = TownTheme.spacing.touchTarget)
                         .clip(RoundedCornerShape(10.dp))
                         .background(colors.muted)
                         .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
@@ -610,37 +612,81 @@ fun RoomsScreen(
                             Box(
                                 modifier = Modifier
                                     .fillParentMaxSize()
-                                    .padding(32.dp),
+                                    .padding(16.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (searchQuery.isNotBlank()) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.rooms_search_empty),
-                                            style = TownTheme.typography.meta,
-                                            color = colors.inkMuted,
-                                            textAlign = TextAlign.Center,
-                                        )
-                                        TownSecondaryButton(
-                                            label = stringResource(R.string.rooms_search_clear),
-                                            onClick = { searchQuery = "" },
-                                        )
-                                        TownSecondaryButton(
-                                            label = stringResource(R.string.search_everywhere),
-                                            leadingIconRes = R.drawable.ic_town_search,
-                                            onClick = { onOpenGlobalSearch(searchQuery) },
+                                when {
+                                    searchQuery.isNotBlank() -> {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            TownEmptyState(
+                                                iconRes = R.drawable.ic_town_search,
+                                                title = stringResource(R.string.rooms_search_empty),
+                                                actionLabel = stringResource(R.string.rooms_search_clear),
+                                                onAction = { searchQuery = "" },
+                                            )
+                                            TownSecondaryButton(
+                                                label = stringResource(R.string.search_everywhere),
+                                                leadingIconRes = R.drawable.ic_town_search,
+                                                onClick = { onOpenGlobalSearch(searchQuery) },
+                                            )
+                                        }
+                                    }
+                                    filter == RoomsFilter.UNREAD -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_check,
+                                            title = stringResource(R.string.rooms_empty_unread_title),
+                                            subtitle = stringResource(R.string.rooms_empty_unread_body),
+                                            actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
+                                            onAction = { filter = RoomsFilter.ALL },
                                         )
                                     }
-                                } else {
-                                    Text(
-                                        text = stringResource(R.string.rooms_empty),
-                                        style = TownTheme.typography.meta,
-                                        color = colors.inkMuted,
-                                        textAlign = TextAlign.Center,
-                                    )
+                                    filter == RoomsFilter.WORKING -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_sparkles,
+                                            title = stringResource(R.string.rooms_empty_working_title),
+                                            subtitle = stringResource(R.string.rooms_empty_working_body),
+                                            actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
+                                            onAction = { filter = RoomsFilter.ALL },
+                                        )
+                                    }
+                                    filter == RoomsFilter.DIRECT -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_rooms,
+                                            title = stringResource(R.string.rooms_empty_direct_title),
+                                            subtitle = stringResource(R.string.rooms_empty_direct_body),
+                                            actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
+                                            onAction = { filter = RoomsFilter.ALL },
+                                        )
+                                    }
+                                    filter == RoomsFilter.GROUPS -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_rooms,
+                                            title = stringResource(R.string.rooms_empty_groups_title),
+                                            subtitle = stringResource(R.string.rooms_empty_groups_body),
+                                            actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
+                                            onAction = { filter = RoomsFilter.ALL },
+                                        )
+                                    }
+                                    filter == RoomsFilter.ARCHIVED -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_archive,
+                                            title = stringResource(R.string.rooms_empty_archived_title),
+                                            actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
+                                            onAction = { filter = RoomsFilter.ALL },
+                                        )
+                                    }
+                                    else -> {
+                                        TownEmptyState(
+                                            iconRes = R.drawable.ic_town_rooms,
+                                            title = stringResource(R.string.rooms_empty),
+                                            actionLabel = stringResource(R.string.rooms_create_title),
+                                            onAction = { showCreateSheet = true },
+                                            primaryAction = true,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -860,6 +906,7 @@ fun RoomsScreen(
         if (showOrganizeSheet) {
             RoomOrganizeSheet(
                 organization = scope.organization,
+                organizeUi = organizeUi,
                 onDismiss = { showOrganizeSheet = false },
                 onSelectSortMode = { mode ->
                     roomAdmin.setSortMode(mode, visibleUnpinnedIds)
@@ -1044,7 +1091,7 @@ private fun SwipeableRoomRow(
                 endAction == RoomEndSwipeAction.PARTICIPATION
             val bg = when {
                 direction == SwipeToDismissBoxValue.StartToEnd -> colors.swipePin
-                deep -> if (room.isLeft) colors.ok else colors.danger
+                deep -> if (room.isLeft) colors.swipeOk else colors.swipeDanger
                 direction == SwipeToDismissBoxValue.EndToStart -> colors.swipeRead
                 else -> colors.muted
             }
@@ -1064,13 +1111,13 @@ private fun SwipeableRoomRow(
                         resId = when {
                             isStart -> R.drawable.ic_town_pin
                             deep && room.isLeft -> R.drawable.ic_town_refresh
-                            deep -> R.drawable.ic_town_archive
+                            deep -> R.drawable.ic_town_leave
                             isUnread -> R.drawable.ic_town_check
                             else -> R.drawable.ic_town_rooms
                         },
                         contentDescription = null,
                         size = 16.dp,
-                        tint = Color.White,
+                        tint = colors.onFill,
                     )
                     Text(
                         text = when {
@@ -1081,7 +1128,7 @@ private fun SwipeableRoomRow(
                             else -> stringResource(if (isUnread) R.string.rooms_swipe_read else R.string.rooms_swipe_unread)
                         },
                         style = TownTheme.typography.badge,
-                        color = Color.White,
+                        color = colors.onFill,
                     )
                 }
             }
@@ -1244,7 +1291,7 @@ private fun FlushRoomRow(
                                 fontWeight = FontWeight.SemiBold,
                                 fontSize = 10.5.sp,
                             ),
-                            color = if (urgent) Color.White else colors.onPrimary,
+                            color = if (urgent) colors.onFill else colors.onPrimary,
                         )
                     }
                 }
@@ -1302,8 +1349,6 @@ private fun AmbientApprovalWhisperBar(
     } else {
         colors.borderHairline
     }
-    val badgeBg = if (presentation.isDanger) colors.dangerSoft else colors.warnSoft
-    val badgeInk = if (presentation.isDanger) colors.danger else colors.warnText
 
     Row(
         modifier = modifier
@@ -1313,8 +1358,8 @@ private fun AmbientApprovalWhisperBar(
             .shadow(
                 elevation = if (colors.isDark) 10.dp else 5.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.08f),
-                spotColor = Color.Black.copy(alpha = 0.08f),
+                ambientColor = colors.ink.copy(alpha = 0.08f),
+                spotColor = colors.ink.copy(alpha = 0.08f),
             )
             .clip(shape)
             .background(colors.surface)
@@ -1360,18 +1405,10 @@ private fun AmbientApprovalWhisperBar(
             )
         }
         if (pendingCount > 0) {
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(badgeBg)
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = pendingCount.toString(),
-                    style = TownTheme.typography.badge.tabular(),
-                    color = badgeInk,
-                )
-            }
+            TownBadge(
+                label = pendingCount.toString(),
+                dotColor = if (presentation.isDanger) colors.dangerDot else colors.warn,
+            )
         }
         TownIcon(
             resId = R.drawable.ic_town_chevron_right,

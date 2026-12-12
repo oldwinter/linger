@@ -17,8 +17,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,9 +28,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +57,10 @@ fun SkillPickerSheet(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { searchFocusRequester.requestFocus() }
+    }
     val filtered = remember(skills, query) { SkillPickerLogic.filterSkills(skills, query) }
 
     TownModalSheet(
@@ -65,7 +74,11 @@ fun SkillPickerSheet(
             placeholder = stringResource(R.string.room_admin_skill_picker_search),
             leadingIconRes = R.drawable.ic_town_search,
             singleLine = true,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            showClearButton = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            modifier = Modifier
+                .padding(horizontal = 20.dp, vertical = 4.dp)
+                .focusRequester(searchFocusRequester),
         )
 
         if (filtered.isEmpty()) {
@@ -199,18 +212,23 @@ fun InlineSkillSuggestionStrip(
                     color = colors.inkMuted,
                 )
                 if (matches.size > 4) {
-                    Text(
-                        text = stringResource(R.string.room_admin_skill_picker_browse, matches.size),
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                        color = colors.inkSecondary,
+                    Box(
                         modifier = Modifier
+                            .heightIn(min = TownTheme.spacing.touchTarget)
                             .clip(RoundedCornerShape(6.dp))
                             .clickable(role = Role.Button) {
                                 haptics?.tick()
                                 onOpenPicker(query.query)
                             }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
+                            .padding(horizontal = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.room_admin_skill_picker_browse, matches.size),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
+                            color = colors.inkSecondary,
+                        )
+                    }
                 }
             }
             Row(

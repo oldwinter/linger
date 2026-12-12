@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,18 +23,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,6 +48,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +68,7 @@ import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
@@ -78,7 +83,7 @@ import kotlinx.coroutines.delay
  * prev/next, speed), Markdown chapter summary via [TownMarkdown], and docked
  * Another Me barge-in question composer with receipt handoff.
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun BriefingScreen(
     controller: CompanionSurfacesController,
@@ -251,6 +256,21 @@ fun BriefingScreen(
         }
     }
 
+    fun seekToPosition(targetMs: Long) {
+        val clamped = targetMs.coerceAtLeast(0L)
+        val mp = player
+        if (mp != null && prepared) {
+            val maxDur = durationMs.takeIf { it > 0 }?.toLong() ?: clamped
+            val safeTarget = clamped.coerceIn(0L, maxDur)
+            runCatching {
+                mp.seekTo(safeTarget.toInt())
+                positionMs = safeTarget.toInt()
+            }
+        } else {
+            positionMs = clamped.toInt()
+        }
+    }
+
     fun submitBargeIn() {
         val text = bargeInDraft.trim()
         if (text.isEmpty() || state.bargeInSubmitting) return
@@ -322,30 +342,39 @@ fun BriefingScreen(
         }
         TownHairline(color = colors.borderHairline)
 
-        // Scrollable content
-        Box(
+        // Scrollable content with pull-to-refresh
+        PullToRefreshBox(
+            isRefreshing = state.loading && (manifest != null || state.context != null),
+            onRefresh = { controller.loadBriefingLatest() },
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .fillMaxWidth(),
         ) {
-            TownReadableContainer {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = TownTheme.adaptive.pageHorizontalPadding, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                TownReadableContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = TownTheme.adaptive.pageHorizontalPadding, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
             // Status & error banners
             if (state.hostOffline) {
-                BriefingBanner(
+                TownNoticeBanner(
                     message = stringResource(R.string.companion_briefing_host_offline),
                     isError = false,
+                    isWarning = true,
                 )
             } else if (!state.error.isNullOrBlank()) {
-                BriefingBanner(
+                TownNoticeBanner(
                     message = state.error.orEmpty(),
                     isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = { controller.loadBriefingLatest() },
                 )
             }
 
@@ -447,6 +476,12 @@ fun BriefingScreen(
                         audioLoading = state.audioLoading,
                         playbackRate = state.playbackRate,
                         audioError = state.audioError ?: localPlaybackError,
+                        canSeek = prepared && !state.audioPath.isNullOrBlank(),
+                        onSeekTo = { targetMs -> seekToPosition(targetMs) },
+                        onRetryAudio = {
+                            localPlaybackError = null
+                            controller.loadBriefingChapterAudio(chapterIndex = state.chapterIndex, autoPlay = true)
+                        },
                         onPrevious = {
                             haptics?.tick()
                             controller.previousBriefingChapter(positionMs.toLong(), autoPlay = state.isPlaying)
@@ -525,6 +560,7 @@ fun BriefingScreen(
                     )
                 }
             }
+                    }
                 }
             }
         }
@@ -705,17 +741,31 @@ private fun BriefingNowPlayingCard(
     audioLoading: Boolean,
     playbackRate: Float,
     audioError: String?,
+    canSeek: Boolean,
+    onSeekTo: (Long) -> Unit,
+    onRetryAudio: () -> Unit,
     onPrevious: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onNext: () -> Unit,
     onCycleSpeed: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val progress = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val hasAudio = manifest.hasSynthesizedAudio
     val roleLabel = speakerRoleLabel(chapter.speakerRole)
     val rateText = BriefingPlaybackHelpers.formatPlaybackRate(playbackRate)
+    val speedA11y = stringResource(R.string.companion_briefing_speed_a11y, rateText)
     val markdownSummary = remember(manifest.id, chapterIndex, chapter.text) {
         BriefingPlaybackHelpers.buildChapterSummaryMarkdown(manifest, chapterIndex)
+    }
+
+    var isScrubbing by remember(manifest.id, chapterIndex) { mutableStateOf(false) }
+    var scrubFraction by remember(manifest.id, chapterIndex) { mutableFloatStateOf(0f) }
+    val liveFraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val sliderFraction = if (isScrubbing) scrubFraction else liveFraction
+    val displayPositionMs = if (isScrubbing && durationMs > 0L) {
+        (scrubFraction * durationMs).toLong().coerceIn(0L, durationMs)
+    } else {
+        positionMs
     }
 
     Column(
@@ -761,123 +811,232 @@ private fun BriefingNowPlayingCard(
             )
         }
 
-        if (!audioError.isNullOrBlank()) {
-            Text(
-                text = audioError,
-                style = TownTheme.typography.badge,
-                color = colors.warnText,
-            )
-        }
-
-        // Progress track & tabular clock
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            LinearProgressIndicator(
-                progress = { progress },
+        if (!hasAudio) {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(5.dp)
-                    .clip(CircleShape),
-                color = colors.ink,
-                trackColor = colors.muted,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = BriefingPlaybackHelpers.formatDurationClock(positionMs),
-                    style = TownTheme.typography.badge.tabular(),
-                    color = colors.inkMuted,
-                )
-                Text(
-                    text = BriefingPlaybackHelpers.formatDurationClock(durationMs),
-                    style = TownTheme.typography.badge.tabular(),
-                    color = colors.inkMuted,
-                )
-            }
-        }
-
-        // Transport controls (Prev / Play-Pause / Next / Speed)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            val canPrev = chapterIndex > 0 || positionMs > 0L
-            Box(
-                modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .clip(CircleShape)
+                    .clip(TownTheme.shapes.control)
                     .background(colors.muted)
-                    .clickable(enabled = canPrev, role = Role.Button, onClick = onPrevious),
-                contentAlignment = Alignment.Center,
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TownIcon(
-                    resId = R.drawable.ic_town_back,
-                    contentDescription = stringResource(R.string.companion_briefing_prev_a11y),
-                    size = 18.dp,
-                    tint = if (canPrev) colors.ink else colors.inkSubtle,
+                    resId = R.drawable.ic_town_subtitles,
+                    contentDescription = null,
+                    size = 16.dp,
+                    tint = colors.inkMuted,
+                )
+                Text(
+                    text = stringResource(R.string.companion_briefing_script_only_notice),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        } else {
+            if (!audioError.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = audioError,
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = onRetryAudio,
                 )
             }
 
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(colors.ink)
-                    .clickable(enabled = !audioLoading, role = Role.Button, onClick = onTogglePlayPause),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (audioLoading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.onPrimary,
+            // Interactive scrubbable slider & tabular clock
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Slider(
+                    value = sliderFraction,
+                    onValueChange = { next ->
+                        isScrubbing = true
+                        scrubFraction = next.coerceIn(0f, 1f)
+                    },
+                    onValueChangeFinished = {
+                        val target = if (durationMs > 0L) (scrubFraction * durationMs).toLong() else 0L
+                        isScrubbing = false
+                        onSeekTo(target)
+                    },
+                    enabled = canSeek && durationMs > 0L,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TownTheme.spacing.touchTarget),
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.ink,
+                        activeTrackColor = colors.ink,
+                        inactiveTrackColor = colors.muted,
+                        disabledThumbColor = colors.inkSubtle,
+                        disabledActiveTrackColor = colors.inkSubtle,
+                        disabledInactiveTrackColor = colors.muted,
+                    ),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = BriefingPlaybackHelpers.formatDurationClock(displayPositionMs),
+                        style = TownTheme.typography.badge.tabular(),
+                        color = if (isScrubbing) colors.ink else colors.inkMuted,
                     )
-                } else {
-                    TownIcon(
-                        resId = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play,
-                        contentDescription = stringResource(
-                            if (isPlaying) R.string.companion_briefing_pause_a11y else R.string.companion_briefing_play_a11y,
-                        ),
-                        size = 22.dp,
-                        tint = colors.onPrimary,
+                    // 44dp accessible hit zone wrapping a crisp 28dp playback speed pill
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clip(TownTheme.shapes.pill)
+                            .semantics { contentDescription = speedA11y }
+                            .clickable(role = Role.Button, onClick = onCycleSpeed),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(28.dp)
+                                .clip(TownTheme.shapes.pill)
+                                .background(colors.muted)
+                                .border(0.75.dp, colors.borderHairline, TownTheme.shapes.pill)
+                                .padding(horizontal = 11.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = rateText,
+                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                            )
+                        }
+                    }
+                    Text(
+                        text = BriefingPlaybackHelpers.formatDurationClock(durationMs),
+                        style = TownTheme.typography.badge.tabular(),
+                        color = colors.inkMuted,
                     )
                 }
             }
 
-            val canNext = chapterIndex < totalChapters - 1
-            Box(
-                modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .clip(CircleShape)
-                    .background(colors.muted)
-                    .clickable(enabled = canNext, role = Role.Button, onClick = onNext),
-                contentAlignment = Alignment.Center,
+            // Transport controls (Prev / -15s / Play-Pause / +15s / Next)
+            val transportHaptics = TownTheme.haptics
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_right,
-                    contentDescription = stringResource(R.string.companion_briefing_next_a11y),
-                    size = 18.dp,
-                    tint = if (canNext) colors.ink else colors.inkSubtle,
-                )
-            }
+                val canPrev = chapterIndex > 0 || positionMs > 0L
+                Box(
+                    modifier = Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .clickable(enabled = canPrev, role = Role.Button, onClick = onPrevious),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.muted),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_skip_prev,
+                            contentDescription = stringResource(R.string.companion_briefing_prev_a11y),
+                            size = 18.dp,
+                            tint = if (canPrev) colors.ink else colors.inkSubtle,
+                        )
+                    }
+                }
 
-            Box(
-                modifier = Modifier
-                    .height(TownTheme.spacing.touchTarget)
-                    .clip(TownTheme.shapes.pill)
-                    .background(colors.muted)
-                    .border(0.75.dp, colors.borderHairline, TownTheme.shapes.pill)
-                    .clickable(role = Role.Button, onClick = onCycleSpeed)
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = rateText,
-                    style = TownTheme.typography.button.tabular().copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                )
+                Box(
+                    modifier = Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .clickable(
+                            enabled = canSeek && positionMs > 0L,
+                            role = Role.Button,
+                            onClick = {
+                                transportHaptics?.tick()
+                                onSeekTo((positionMs - 15_000L).coerceAtLeast(0L))
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_rewind_15,
+                        contentDescription = stringResource(R.string.companion_briefing_rewind_15_a11y),
+                        size = 20.dp,
+                        tint = if (canSeek && positionMs > 0L) colors.ink else colors.inkSubtle,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(colors.ink)
+                        .clickable(enabled = !audioLoading, role = Role.Button, onClick = onTogglePlayPause),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (audioLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.onPrimary,
+                        )
+                    } else {
+                        TownIcon(
+                            resId = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play,
+                            contentDescription = stringResource(
+                                if (isPlaying) R.string.companion_briefing_pause_a11y else R.string.companion_briefing_play_a11y,
+                            ),
+                            size = 22.dp,
+                            tint = colors.onPrimary,
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .clickable(
+                            enabled = canSeek && durationMs > 0L,
+                            role = Role.Button,
+                            onClick = {
+                                transportHaptics?.tick()
+                                onSeekTo((positionMs + 15_000L).coerceAtMost(durationMs))
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_forward_15,
+                        contentDescription = stringResource(R.string.companion_briefing_forward_15_a11y),
+                        size = 20.dp,
+                        tint = if (canSeek && durationMs > 0L) colors.ink else colors.inkSubtle,
+                    )
+                }
+
+                val canNext = chapterIndex < totalChapters - 1
+                Box(
+                    modifier = Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .clickable(enabled = canNext, role = Role.Button, onClick = onNext),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(colors.muted),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_skip_next,
+                            contentDescription = stringResource(R.string.companion_briefing_next_a11y),
+                            size = 18.dp,
+                            tint = if (canNext) colors.ink else colors.inkSubtle,
+                        )
+                    }
+                }
             }
         }
     }
@@ -966,8 +1125,8 @@ private fun BriefingBargeInReceiptCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(TownTheme.shapes.card)
-            .background(colors.successSoft)
-            .border(0.75.dp, colors.successDot.copy(alpha = 0.35f), TownTheme.shapes.card)
+            .background(colors.surface)
+            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -979,8 +1138,6 @@ private fun BriefingBargeInReceiptCard(
             TownBadge(
                 label = stringResource(R.string.companion_briefing_barge_title),
                 dotColor = colors.successDot,
-                backgroundColor = colors.surface,
-                textColor = colors.successText,
             )
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_close,
@@ -1011,14 +1168,6 @@ private fun BriefingBargeInReceiptCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (hasManifest) {
-                TownPrimaryButton(
-                    label = stringResource(R.string.companion_briefing_barge_resume),
-                    onClick = onResume,
-                    leadingIconRes = R.drawable.ic_town_play,
-                    modifier = Modifier.weight(1f),
-                )
-            }
             if (receipt.roomId.isNotBlank()) {
                 TownSecondaryButton(
                     label = stringResource(R.string.companion_briefing_barge_open_room),
@@ -1027,39 +1176,18 @@ private fun BriefingBargeInReceiptCard(
                     modifier = Modifier.weight(1f),
                 )
             }
+            if (hasManifest) {
+                TownPrimaryButton(
+                    label = stringResource(R.string.companion_briefing_barge_resume),
+                    onClick = onResume,
+                    leadingIconRes = R.drawable.ic_town_play,
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }
 
-@Composable
-private fun BriefingBanner(
-    message: String,
-    isError: Boolean,
-) {
-    val colors = TownTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(TownTheme.shapes.control)
-            .background(if (isError) colors.dangerSoft else colors.warnSoft)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TownIcon(
-            resId = R.drawable.ic_town_alert,
-            contentDescription = null,
-            size = 16.dp,
-            tint = if (isError) colors.danger else colors.warn,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = if (isError) colors.danger else colors.warnText,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
 
 @Composable
 private fun speakerRoleLabel(role: String): String = when (role) {

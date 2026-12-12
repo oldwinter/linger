@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,15 +51,20 @@ import dev.oldwinter.lingerx.core.OpsModelSourceHelper
 import dev.oldwinter.lingerx.core.OpsUiState
 import dev.oldwinter.lingerx.core.RemoveModelDialogState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun LiveComputeSection(
@@ -85,13 +89,15 @@ fun LiveComputeSection(
     val sourceByokLabel = stringResource(R.string.ops_compute_source_byok)
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.canvas),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (!ui.computeError.isNullOrBlank()) {
             item(key = "compute_error") {
-                OpsInlineNoticeBanner(
+                TownNoticeBanner(
                     message = ui.computeError,
                     isError = true,
                     actionLabel = stringResource(R.string.ops_agents_retry),
@@ -318,6 +324,7 @@ fun LiveComputeSection(
     ui.makeRoomDialog?.let { dlg ->
         MakeRoomLoadSheet(
             dialog = dlg,
+            busy = ui.modelBusyActions.containsKey(dlg.modelId),
             onDismiss = { controller.dismissMakeRoomDialog() },
             onConfirm = {
                 controller.actOnLocalModel(
@@ -336,6 +343,7 @@ fun LiveComputeSection(
     ui.forceLoadDialog?.let { dlg ->
         ForceLoadConfirmSheet(
             dialog = dlg,
+            busy = ui.modelBusyActions.containsKey(dlg.modelId),
             onDismiss = { controller.dismissForceLoadDialog() },
             onConfirm = {
                 controller.actOnLocalModel(
@@ -354,6 +362,7 @@ fun LiveComputeSection(
     ui.removeModelDialog?.let { dlg ->
         RemoveModelConfirmSheet(
             dialog = dlg,
+            busy = ui.modelBusyActions.containsKey(dlg.modelId),
             onDismiss = { controller.dismissRemoveModelDialog() },
             onConfirm = {
                 controller.actOnLocalModel(
@@ -571,7 +580,7 @@ private fun LocalComputersCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 computers.forEach { comp ->
-                    OpsFilterChip(
+                    TownFilterChip(
                         label = comp.displayName.ifBlank { comp.computerId },
                         selected = comp.computerId == selectedComputerId,
                         onClick = { onSelectComputer(comp.computerId) },
@@ -650,29 +659,31 @@ private fun LocalComputersCard(
                 FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    OpsCompactHeaderAction(
+                    TownCompactButton(
                         label = stringResource(R.string.ops_compute_permissions_btn),
-                        iconRes = R.drawable.ic_town_shield,
+                        leadingIconRes = R.drawable.ic_town_shield,
                         onClick = { onOpenPermissions(comp.computerId) },
                     )
-                    OpsCompactHeaderAction(
+                    TownCompactButton(
                         label = stringResource(R.string.ops_compute_chrome_link_btn),
-                        iconRes = R.drawable.ic_town_globe,
+                        leadingIconRes = R.drawable.ic_town_globe,
                         onClick = { onOpenBrowser(comp.computerId) },
                     )
-                    OpsCompactHeaderAction(
+                    TownCompactButton(
                         label = stringResource(
                             if (scanning) R.string.ops_compute_scanning_skills else R.string.ops_compute_scan_skills_btn,
                         ),
-                        iconRes = R.drawable.ic_town_sparkles,
+                        leadingIconRes = R.drawable.ic_town_sparkles,
+                        loading = scanning,
                         enabled = !scanning,
                         onClick = { onScanSkills(comp.computerId) },
                     )
-                    OpsCompactHeaderAction(
+                    TownCompactButton(
                         label = stringResource(R.string.ops_compute_remove_computer_btn),
-                        iconRes = R.drawable.ic_town_trash,
+                        leadingIconRes = R.drawable.ic_town_trash,
+                        destructive = true,
                         onClick = { onRemoveComputer(comp) },
                     )
                 }
@@ -742,6 +753,7 @@ private fun ModelSourceCard(
                     else -> if (msMode != "local") onSwitchLocal()
                 }
             },
+            width = null,
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -757,6 +769,7 @@ private fun ModelSourceCard(
                         onSwitchSubscription(nextRt)
                     }
                 },
+                width = null,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -771,7 +784,7 @@ private fun ModelSourceCard(
         )
 
         if (!ui.modelSourceError.isNullOrBlank()) {
-            OpsInlineNoticeBanner(message = ui.modelSourceError, isError = true)
+            TownNoticeBanner(message = ui.modelSourceError, isError = true)
         }
     }
 }
@@ -799,11 +812,12 @@ private fun LocalModelsCard(
             view.models.size,
         ),
         trailing = {
-            OpsCompactHeaderAction(
+            TownCompactButton(
                 label = stringResource(
                     if (recheckBusy) R.string.ops_models_checking else R.string.ops_models_recheck,
                 ),
-                iconRes = R.drawable.ic_town_refresh,
+                leadingIconRes = R.drawable.ic_town_refresh,
+                loading = recheckBusy,
                 enabled = !recheckBusy,
                 onClick = onRecheck,
             )
@@ -823,19 +837,28 @@ private fun LocalModelsCard(
             return@OpsComputeCard
         }
 
-        view.models.forEach { mv ->
-            LocalModelItemCard(
-                item = mv,
-                pools = view.pools,
-                loadedModels = loadedModels,
-                inFlightAction = modelBusyActions[mv.model.id],
-                onAction = { action -> onModelAction(mv.model, action) },
-                onRequestMakeRoom = { ids, names, shortfall ->
-                    onRequestMakeRoom(mv.model, ids, names, shortfall)
-                },
-                onRequestForceLoad = { onRequestForceLoad(mv.model) },
-                onRequestRemove = { onRequestRemove(mv.model) },
-            )
+        if (view.pools.isNotEmpty()) {
+            TownHairline(color = colors.borderHairline)
+        }
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            view.models.forEachIndexed { idx, mv ->
+                if (idx > 0) {
+                    TownHairline(color = colors.dividerInset)
+                }
+                LocalModelItemRow(
+                    item = mv,
+                    pools = view.pools,
+                    loadedModels = loadedModels,
+                    inFlightAction = modelBusyActions[mv.model.id],
+                    onAction = { action -> onModelAction(mv.model, action) },
+                    onRequestMakeRoom = { ids, names, shortfall ->
+                        onRequestMakeRoom(mv.model, ids, names, shortfall)
+                    },
+                    onRequestForceLoad = { onRequestForceLoad(mv.model) },
+                    onRequestRemove = { onRequestRemove(mv.model) },
+                )
+            }
         }
     }
 }
@@ -844,10 +867,11 @@ private fun LocalModelsCard(
 private fun MemoryPoolBar(pool: LocalModelPoolDto) {
     val colors = TownTheme.colors
     val frac = OpsMemoryMath.poolUtilization(pool)
+    val pct = (frac * 100f).roundToInt().coerceIn(0, 100)
     val fillColor = when {
         frac >= 0.90f -> colors.danger
         frac >= 0.75f -> colors.warn
-        else -> colors.ink
+        else -> TownNaturePalette.Lake
     }
 
     Column(
@@ -868,11 +892,13 @@ private fun MemoryPoolBar(pool: LocalModelPoolDto) {
                 modifier = Modifier.weight(1f),
             )
             Text(
-                text = stringResource(
-                    R.string.ops_models_mem_used,
-                    OpsMemoryMath.formatBytes(pool.usedBytes),
-                    OpsMemoryMath.formatBytes(pool.totalBytes),
-                ),
+                text = "${
+                    stringResource(
+                        R.string.ops_models_mem_used,
+                        OpsMemoryMath.formatBytes(pool.usedBytes),
+                        OpsMemoryMath.formatBytes(pool.totalBytes),
+                    )
+                } \u00B7 $pct%",
                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                 color = colors.inkMuted,
             )
@@ -897,7 +923,7 @@ private fun MemoryPoolBar(pool: LocalModelPoolDto) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LocalModelItemCard(
+private fun LocalModelItemRow(
     item: LocalModelViewDto,
     pools: List<LocalModelPoolDto>,
     loadedModels: List<LocalModelDto>,
@@ -925,10 +951,7 @@ private fun LocalModelItemCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.muted)
-            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-            .padding(12.dp),
+            .padding(vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -963,7 +986,6 @@ private fun LocalModelItemCard(
             TownBadge(
                 label = localModelStateLabel(mod.state),
                 dotColor = stateDot,
-                backgroundColor = colors.surface,
             )
         }
 
@@ -998,24 +1020,18 @@ private fun LocalModelItemCard(
                     TownBadge(
                         label = lbl,
                         dotColor = colors.warn,
-                        backgroundColor = colors.warnSoft,
-                        textColor = colors.warnText,
                     )
                 }
                 if (hasForced) {
                     TownBadge(
                         label = stringResource(R.string.ops_models_badge_forced),
                         dotColor = colors.warn,
-                        backgroundColor = colors.warnSoft,
-                        textColor = colors.warnText,
                     )
                 }
                 if (hasPressure) {
                     TownBadge(
                         label = stringResource(R.string.ops_models_badge_mem_pressure),
                         dotColor = colors.dangerDot,
-                        backgroundColor = colors.dangerSoft,
-                        textColor = colors.danger,
                     )
                 }
             }
@@ -1031,7 +1047,7 @@ private fun LocalModelItemCard(
                         .fillMaxWidth()
                         .height(6.dp)
                         .clip(CircleShape)
-                        .background(colors.surface),
+                        .background(colors.muted),
                 ) {
                     Box(
                         modifier = Modifier
@@ -1055,7 +1071,7 @@ private fun LocalModelItemCard(
         }
 
         if (mod.error != null && mod.error.displayMessage.isNotBlank()) {
-            OpsInlineNoticeBanner(message = mod.error.displayMessage, isError = true)
+            TownNoticeBanner(message = mod.error.displayMessage, isError = true)
         }
 
         if (mod.state.equals("idle", ignoreCase = true) && !fit.fitsDirectly) {
@@ -1105,6 +1121,26 @@ private fun LocalModelItemCard(
                         enabled = !busy,
                         onClick = { onAction("cancel") },
                     )
+                }
+                "loading" -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.infoDot,
+                        )
+                        Text(
+                            text = stringResource(R.string.ops_models_loading_status),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                        )
+                    }
                 }
                 "idle" -> {
                     TownPrimaryButton(

@@ -29,6 +29,8 @@
     <string name="docs_create_in_folder">Saving in %1$s</string>
     <string name="docs_title_label">Title</string>
     <string name="docs_create_placeholder">e.g. Architecture Notes.md</string>
+    <string name="docs_create_body_label">Notes (optional)</string>
+    <string name="docs_create_body_placeholder">Optional starting notes...</string>
     <string name="docs_create_submit">Create</string>
     <string name="docs_rename_sheet_title">Rename document</string>
     <string name="docs_rename_placeholder">Document title</string>
@@ -44,6 +46,8 @@
     <string name="docs_reader_truncated_banner">Showing the first part of a large file. Export a copy to view the full file.</string>
     <string name="docs_reader_viewing_version">Viewing v%1$d (%2$s)</string>
     <string name="docs_reader_back_to_latest">Latest</string>
+    <string name="docs_reader_edit_btn">Edit</string>
+    <string name="docs_reader_collab_desktop_only">Live collaborative doc · edit on Desktop</string>
     <string name="docs_reader_versions_btn">Versions (%1$d)</string>
     <string name="docs_reader_comments_btn">Comments (%1$d)</string>
     <string name="docs_reader_share_btn">Share copy</string>
@@ -63,17 +67,35 @@
     <string name="docs_reader_more_a11y">Document options</string>
     <string name="docs_reader_partial_err_banner">Some details could not be loaded: %1$s</string>
 
+    <!-- Document Editor -->
+    <string name="docs_editor_cancel_a11y">Exit editor</string>
+    <string name="docs_editor_editing">Editing</string>
+    <string name="docs_editor_unsaved">Unsaved</string>
+    <string name="docs_editor_tab_write">Write</string>
+    <string name="docs_editor_tab_preview">Preview</string>
+    <string name="docs_editor_stats">%1$d lines · %2$d chars</string>
+    <string name="docs_editor_placeholder_markdown">Write Markdown notes here...</string>
+    <string name="docs_editor_placeholder_code">Edit file contents here...</string>
+    <string name="docs_editor_preview_empty">Nothing to preview yet.</string>
+    <string name="docs_editor_discard_title">Discard unsaved changes?</string>
+    <string name="docs_editor_discard_body">Your edits to this document will be lost if you leave without saving.</string>
+    <string name="docs_editor_keep_editing">Keep editing</string>
+    <string name="docs_editor_discard_btn">Discard</string>
+    <string name="docs_editor_reload_latest">Reload latest</string>
+
     <!-- Versions & History sheet -->
     <string name="docs_versions_sheet_title">Versions &amp; History</string>
     <string name="docs_versions_section">Versions (%1$d)</string>
     <string name="docs_versions_empty">No saved file versions yet.</string>
     <string name="docs_version_row_title">v%1$d - %2$s</string>
     <string name="docs_version_row_meta">%1$s - %2$s</string>
+    <string name="docs_version_source_file">file</string>
     <string name="docs_version_view_btn">View</string>
     <string name="docs_version_viewing_badge">Viewing</string>
     <string name="docs_history_section">Checkpoints (%1$d)</string>
     <string name="docs_history_empty">No revision checkpoints recorded.</string>
     <string name="docs_history_row_title">Revision #%1$d - %2$s</string>
+    <string name="docs_history_trigger_checkpoint">checkpoint</string>
     <string name="docs_history_restore_btn">Restore</string>
     <string name="docs_history_restore_confirm_title">Restore revision #%1$d?</string>
     <string name="docs_history_restore_confirm_body">The document content will be restored to this checkpoint.</string>
@@ -87,12 +109,15 @@
     <string name="docs_comments_resolve_btn">Resolve</string>
     <string name="docs_comments_reopen_btn">Reopen</string>
     <string name="docs_comments_reply_btn">Reply</string>
+    <string name="docs_comments_replying_to">Replying to %1$s</string>
+    <string name="docs_comments_cancel_reply_a11y">Cancel reply</string>
     <string name="docs_comments_reply_placeholder">Write a reply...</string>
     <string name="docs_comments_new_placeholder">Add a comment on this document...</string>
     <string name="docs_comments_post_btn">Post comment</string>
 
     <!-- Toasts & Errors -->
     <string name="docs_toast_created">Document created</string>
+    <string name="docs_toast_saved">Document saved</string>
     <string name="docs_toast_uploaded">Document uploaded</string>
     <string name="docs_toast_renamed">Document renamed</string>
     <string name="docs_toast_deleted">Document deleted</string>
@@ -105,6 +130,8 @@
     <string name="docs_err_restore">Could not restore checkpoint.</string>
     <string name="docs_err_comment">Could not update comment.</string>
     <string name="docs_err_create">Could not create document.</string>
+    <string name="docs_err_save">Could not save document.</string>
+    <string name="docs_err_save_conflict">This document was updated elsewhere. Reload the latest version before saving.</string>
     <string name="docs_err_rename">Could not rename document.</string>
     <string name="docs_err_delete">Could not delete document.</string>
     <string name="docs_err_upload">Could not upload document.</string>

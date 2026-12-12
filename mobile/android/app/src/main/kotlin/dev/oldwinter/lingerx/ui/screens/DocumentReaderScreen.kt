@@ -6,6 +6,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,6 +15,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -21,12 +23,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -44,7 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -65,6 +72,7 @@ import dev.oldwinter.lingerx.core.AttachmentImageLoader
 import dev.oldwinter.lingerx.core.DocCommentThreadDto
 import dev.oldwinter.lingerx.core.DocContentClassifier
 import dev.oldwinter.lingerx.core.DocContentDto
+import dev.oldwinter.lingerx.core.DocEditSupport
 import dev.oldwinter.lingerx.core.DocHistoryEntryDto
 import dev.oldwinter.lingerx.core.DocMediaKind
 import dev.oldwinter.lingerx.core.DocReaderUiState
@@ -73,24 +81,28 @@ import dev.oldwinter.lingerx.core.DocsController
 import dev.oldwinter.lingerx.core.HtmlFragmentSandboxPolicy
 import dev.oldwinter.lingerx.core.formatAttachmentSize
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownImageLightbox
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.theme.TownColors
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.delay
 import java.io.ByteArrayInputStream
+import java.util.Locale
 
 /**
  * Full-screen Document Reader supporting Markdown, source code plates, zoomable
@@ -120,15 +132,18 @@ fun DocumentReaderScreen(
     var restoreConfirmTarget by remember(docId) { mutableStateOf<DocHistoryEntryDto?>(null) }
     var renameDraft by remember(docId) { mutableStateOf("") }
 
+    var isEditing by remember(docId) { mutableStateOf(false) }
+    var editDraft by remember(docId) { mutableStateOf("") }
+    var editBaseline by remember(docId) { mutableStateOf("") }
+    var editorTab by remember(docId) { mutableStateOf("write") }
+    var discardConfirmOpen by remember(docId) { mutableStateOf(false) }
+    var pendingReloadReset by remember(docId) { mutableStateOf(false) }
+
+    val isDirty = isEditing && editDraft != editBaseline
+
     LaunchedEffect(docId) {
         controller.loadDocument(docId, initialTitle)
     }
-
-    val shareChooserTitle = stringResource(R.string.docs_reader_share_chooser)
-    val shareEmptyMsg = stringResource(R.string.docs_err_share_empty)
-    val shareFailedMsg = stringResource(R.string.docs_err_share_failed)
-    val copiedMsg = stringResource(R.string.common_copied)
-    val justNowLabel = stringResource(R.string.common_just_now)
 
     val detail = ui.detail?.takeIf { it.docId == docId || it.docId.isBlank() }
     val doc = detail?.document
@@ -137,6 +152,51 @@ fun DocumentReaderScreen(
     val history = detail?.history.orEmpty()
     val comments = detail?.comments.orEmpty()
     val totalHistoryCount = versions.size + history.size
+    val canEditOnMobile = DocEditSupport.canEditOnMobile(detail, ui.viewingVersion, ui.mediaKind)
+    val isCollaborativeOnly = DocEditSupport.isNativeCollaborativeOnly(detail)
+
+    LaunchedEffect(pendingReloadReset, ui.loading, detail?.effectiveCurrentVersionId(), content?.text) {
+        if (pendingReloadReset && !ui.loading && ui.error == null && detail != null) {
+            val fresh = content?.text.orEmpty()
+            editBaseline = fresh
+            editDraft = fresh
+            pendingReloadReset = false
+        }
+    }
+
+    fun enterEditMode() {
+        val initialText = content?.text.orEmpty()
+        editBaseline = initialText
+        editDraft = initialText
+        editorTab = "write"
+        pendingReloadReset = false
+        controller.clearSaveError()
+        isEditing = true
+    }
+
+    fun requestExitEditMode() {
+        if (ui.savingContent) return
+        if (isDirty) {
+            discardConfirmOpen = true
+        } else {
+            controller.clearSaveError()
+            isEditing = false
+        }
+    }
+
+    BackHandler(enabled = ui.viewingVersion != null && !isEditing) {
+        controller.showLatestContent()
+    }
+
+    BackHandler(enabled = isEditing) {
+        requestExitEditMode()
+    }
+
+    val shareChooserTitle = stringResource(R.string.docs_reader_share_chooser)
+    val shareEmptyMsg = stringResource(R.string.docs_err_share_empty)
+    val shareFailedMsg = stringResource(R.string.docs_err_share_failed)
+    val copiedMsg = stringResource(R.string.common_copied)
+    val justNowLabel = stringResource(R.string.common_just_now)
 
     fun triggerShare() {
         haptics?.tick()
@@ -153,257 +213,309 @@ fun DocumentReaderScreen(
             .fillMaxSize()
             .background(colors.canvasFlush),
     ) {
-        // Header bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.canvasFlush)
-                .statusBarsPadding()
-                .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_back,
-                contentDescription = stringResource(R.string.chat_back_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onBack()
+        if (isEditing) {
+            DocumentEditorSurface(
+                title = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
+                mediaKind = ui.mediaKind,
+                languageLabel = remember(content?.filename, ui.title, doc?.format) {
+                    DocContentClassifier.codeLanguageLabel(
+                        filename = content?.filename?.ifBlank { ui.title } ?: ui.title,
+                        format = doc?.format,
+                    )
                 },
-            )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
-                    style = TownTheme.typography.subScreenTitle,
-                    color = colors.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                val metaParts = buildList {
-                    doc?.displayFormat?.takeIf { it.isNotBlank() }?.let { add(it) }
-                    content?.sizeBytes?.takeIf { it > 0L }?.let { add(formatAttachmentSize(it)) }
-                    doc?.updatedAt?.takeIf { it.isNotBlank() }?.let {
-                        val ts = formatCompactTimestamp(it, justNowLabel = justNowLabel)
-                        if (ts.isNotBlank()) add(ts)
+                draft = editDraft,
+                isDirty = isDirty,
+                editorTab = editorTab,
+                saving = ui.savingContent,
+                saveConflict = ui.saveConflict,
+                error = ui.error,
+                onDraftChange = { editDraft = it },
+                onSelectTab = { editorTab = it },
+                onCancel = { requestExitEditMode() },
+                onSave = {
+                    controller.saveDocumentContent(docId = docId, content = editDraft) {
+                        isEditing = false
                     }
-                }
-                if (metaParts.isNotEmpty()) {
+                },
+                onReloadLatest = {
+                    pendingReloadReset = true
+                    controller.loadDocument(docId, ui.title)
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            // Header bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.canvasFlush)
+                    .statusBarsPadding()
+                    .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_back,
+                    contentDescription = stringResource(R.string.chat_back_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        onBack()
+                    },
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
-                        text = metaParts.joinToString(" · "),
-                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkMuted,
+                        text = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
+                        style = TownTheme.typography.subScreenTitle,
+                        color = colors.ink,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val metaParts = buildList {
+                        doc?.displayFormat?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        content?.sizeBytes?.takeIf { it > 0L }?.let { add(formatAttachmentSize(it)) }
+                        doc?.updatedAt?.takeIf { it.isNotBlank() }?.let {
+                            val ts = formatCompactTimestamp(it, justNowLabel = justNowLabel)
+                            if (ts.isNotBlank()) add(ts)
+                        }
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-            }
-            if (ui.loading) {
-                Box(
-                    modifier = Modifier.size(TownTheme.spacing.touchTarget),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 1.8.dp,
-                        color = colors.inkMuted,
+                if (ui.loading) {
+                    Box(
+                        modifier = Modifier.size(TownTheme.spacing.touchTarget),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 1.8.dp,
+                            color = colors.inkMuted,
+                        )
+                    }
+                } else {
+                    TownCompactIconButton(
+                        iconRes = R.drawable.ic_town_refresh,
+                        contentDescription = stringResource(R.string.docs_refresh_a11y),
+                        iconSize = 17.dp,
+                        tint = colors.inkMuted,
+                        onClick = {
+                            haptics?.tick()
+                            controller.loadDocument(docId, ui.title)
+                        },
                     )
                 }
-            } else {
                 TownCompactIconButton(
-                    iconRes = R.drawable.ic_town_refresh,
-                    contentDescription = stringResource(R.string.docs_refresh_a11y),
-                    iconSize = 17.dp,
-                    tint = colors.inkMuted,
+                    iconRes = R.drawable.ic_town_more_horiz,
+                    contentDescription = stringResource(R.string.docs_reader_more_a11y),
+                    iconSize = 18.dp,
+                    tint = colors.inkSecondary,
                     onClick = {
                         haptics?.tick()
-                        controller.loadDocument(docId, ui.title)
+                        optionsSheetOpen = true
                     },
                 )
             }
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_more_horiz,
-                contentDescription = stringResource(R.string.docs_reader_more_a11y),
-                iconSize = 18.dp,
-                tint = colors.inkSecondary,
-                onClick = {
-                    haptics?.tick()
-                    optionsSheetOpen = true
-                },
-            )
-        }
 
-        // Toolbar strip: Versions, Comments, Share copy, Rename, Delete
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ReaderToolbarChip(
-                label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
-                iconRes = R.drawable.ic_town_refresh,
-                onClick = {
-                    haptics?.tick()
-                    versionsSheetOpen = true
-                },
-            )
-            ReaderToolbarChip(
-                label = stringResource(R.string.docs_reader_comments_btn, comments.size),
-                iconRes = R.drawable.ic_town_rooms,
-                onClick = {
-                    haptics?.tick()
-                    commentsSheetOpen = true
-                },
-            )
-            ReaderToolbarChip(
-                label = stringResource(R.string.docs_reader_share_btn),
-                iconRes = R.drawable.ic_town_send_up,
-                loading = ui.sharing,
-                enabled = content != null && !ui.sharing,
-                onClick = { triggerShare() },
-            )
-            ReaderToolbarChip(
-                label = stringResource(R.string.docs_row_action_rename),
-                iconRes = R.drawable.ic_town_compose,
-                onClick = {
-                    haptics?.tick()
-                    renameDraft = ui.title
-                    renameSheetOpen = true
-                },
-            )
-            ReaderToolbarChip(
-                label = stringResource(R.string.docs_row_action_delete),
-                iconRes = R.drawable.ic_town_trash,
-                destructive = true,
-                onClick = {
-                    haptics?.tick()
-                    deleteSheetOpen = true
-                },
-            )
-        }
-
-        TownHairline(color = colors.borderHairline)
-
-        // Banners: viewing older version, errors, partial errors, truncation
-        ui.viewingVersion?.let { ver ->
-            ReaderNoticeBanner(
-                message = stringResource(
-                    R.string.docs_reader_viewing_version,
-                    ver.versionNumber,
-                    ver.filename.ifBlank { ver.id },
-                ),
-                isError = false,
-                actionLabel = stringResource(R.string.docs_reader_back_to_latest),
-                onAction = {
-                    haptics?.tick()
-                    controller.showLatestContent()
-                },
-            )
-        }
-
-        if (!ui.error.isNullOrBlank()) {
-            ReaderNoticeBanner(
-                message = ui.error.orEmpty(),
-                isError = true,
-                actionLabel = stringResource(R.string.common_retry),
-                onAction = { controller.loadDocument(docId, ui.title) },
-            )
-        } else if (detail != null && detail.errors.hasAny) {
-            val parts = listOfNotNull(
-                detail.errors.document.takeIf { it.isNotBlank() },
-                detail.errors.content.takeIf { it.isNotBlank() },
-                detail.errors.versions.takeIf { it.isNotBlank() },
-                detail.errors.history.takeIf { it.isNotBlank() },
-                detail.errors.comments.takeIf { it.isNotBlank() },
-            ).joinToString("; ")
-            if (parts.isNotBlank()) {
-                ReaderNoticeBanner(
-                    message = stringResource(R.string.docs_reader_partial_err_banner, parts),
-                    isError = false,
-                    actionLabel = stringResource(R.string.common_retry),
-                    onAction = { controller.loadDocument(docId, ui.title) },
+            // Calm high-frequency reader actions: Edit (when supported), Versions, Comments, Share copy
+            // (Rename & Delete live exclusively in the overflow options sheet).
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (canEditOnMobile) {
+                    TownCompactButton(
+                        label = stringResource(R.string.docs_reader_edit_btn),
+                        leadingIconRes = R.drawable.ic_town_compose,
+                        primary = true,
+                        onClick = { enterEditMode() },
+                    )
+                }
+                TownCompactButton(
+                    label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
+                    leadingIconRes = R.drawable.ic_town_history,
+                    onClick = { versionsSheetOpen = true },
+                )
+                TownCompactButton(
+                    label = stringResource(R.string.docs_reader_comments_btn, comments.size),
+                    leadingIconRes = R.drawable.ic_town_rooms,
+                    onClick = { commentsSheetOpen = true },
+                )
+                TownCompactButton(
+                    label = stringResource(R.string.docs_reader_share_btn),
+                    leadingIconRes = R.drawable.ic_town_send_up,
+                    loading = ui.sharing,
+                    enabled = content != null && !ui.sharing,
+                    onClick = { triggerShare() },
                 )
             }
-        }
 
-        if (content?.truncated == true) {
-            ReaderNoticeBanner(
-                message = stringResource(R.string.docs_reader_truncated_banner),
-                isError = false,
-            )
-        }
+            TownHairline(color = colors.borderHairline)
 
-        // Main content area
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        ) {
-            when {
-                ui.loading && content == null -> {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+            if (isCollaborativeOnly) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TownBadge(
+                        label = stringResource(R.string.docs_reader_collab_desktop_only),
+                        dotColor = colors.infoDot,
+                    )
+                }
+            }
+
+            // Banners: viewing older version, errors, partial errors, truncation
+            ui.viewingVersion?.let { ver ->
+                TownNoticeBanner(
+                    message = stringResource(
+                        R.string.docs_reader_viewing_version,
+                        ver.versionNumber,
+                        ver.filename.ifBlank { ver.id },
+                    ),
+                    isError = false,
+                    isWarning = false,
+                    actionLabel = stringResource(R.string.docs_reader_back_to_latest),
+                    onAction = { controller.showLatestContent() },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+
+            if (!ui.error.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = ui.error.orEmpty(),
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = { controller.loadDocument(docId, ui.title) },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            } else if (detail != null && detail.errors.hasAny) {
+                val parts = listOfNotNull(
+                    detail.errors.document.takeIf { it.isNotBlank() },
+                    detail.errors.content.takeIf { it.isNotBlank() },
+                    detail.errors.versions.takeIf { it.isNotBlank() },
+                    detail.errors.history.takeIf { it.isNotBlank() },
+                    detail.errors.comments.takeIf { it.isNotBlank() },
+                ).joinToString("; ")
+                if (parts.isNotBlank()) {
+                    TownNoticeBanner(
+                        message = stringResource(R.string.docs_reader_partial_err_banner, parts),
+                        isError = false,
+                        isWarning = true,
+                        actionLabel = stringResource(R.string.common_retry),
+                        onAction = { controller.loadDocument(docId, ui.title) },
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (content?.truncated == true) {
+                TownNoticeBanner(
+                    message = stringResource(R.string.docs_reader_truncated_banner),
+                    isError = false,
+                    isWarning = true,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+
+            // Main content area
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            ) {
+                when {
+                    ui.loading && content == null -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.dp,
-                                color = colors.inkMuted,
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.inkMuted,
+                                )
+                                Text(
+                                    text = stringResource(R.string.docs_reader_loading),
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    content == null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
-                                text = stringResource(R.string.docs_reader_loading),
+                                text = stringResource(R.string.docs_reader_empty_body),
                                 style = TownTheme.typography.meta,
                                 color = colors.inkMuted,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        TownReadableContainer(modifier = Modifier.fillMaxSize()) {
+                            DocumentContentBody(
+                                ui = ui,
+                                content = content,
+                                latestVersionId = versions.firstOrNull()?.id.orEmpty(),
+                                onLoadSignedHtmlPreview = { verId ->
+                                    controller.loadHtmlPreviewSession(docId, verId)
+                                },
+                                onCopyCode = {
+                                    onShowToast(copiedMsg, false)
+                                },
+                                onShareCopy = { triggerShare() },
                             )
                         }
                     }
                 }
-
-                content == null -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(32.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.docs_reader_empty_body),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
-                }
-
-                else -> {
-                    TownReadableContainer(modifier = Modifier.fillMaxSize()) {
-                        DocumentContentBody(
-                            ui = ui,
-                            content = content,
-                            latestVersionId = versions.firstOrNull()?.id.orEmpty(),
-                            onLoadSignedHtmlPreview = { verId ->
-                                controller.loadHtmlPreviewSession(docId, verId)
-                            },
-                            onCopyCode = {
-                                onShowToast(copiedMsg, false)
-                            },
-                            onShareCopy = { triggerShare() },
-                        )
-                    }
-                }
             }
         }
+    }
+
+    // Discard unsaved edits confirmation sheet
+    if (discardConfirmOpen) {
+        TownConfirmSheet(
+            title = stringResource(R.string.docs_editor_discard_title),
+            body = stringResource(R.string.docs_editor_discard_body),
+            cancelLabel = stringResource(R.string.docs_editor_keep_editing),
+            confirmLabel = stringResource(R.string.docs_editor_discard_btn),
+            destructive = true,
+            onDismiss = { discardConfirmOpen = false },
+            onConfirm = {
+                discardConfirmOpen = false
+                controller.clearSaveError()
+                isEditing = false
+            },
+        )
     }
 
     // Versions & History sheet
@@ -429,28 +541,19 @@ fun DocumentReaderScreen(
 
     // Restore history confirmation sheet
     restoreConfirmTarget?.let { entry ->
-        TownModalSheet(
-            onDismissRequest = { restoreConfirmTarget = null },
+        val restoring = ui.restoringHistoryId == entry.id
+        TownConfirmSheet(
             title = stringResource(R.string.docs_history_restore_confirm_title, entry.persistedSeq),
-            subtitle = stringResource(R.string.docs_history_restore_confirm_body),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownPrimaryButton(
-                    label = stringResource(R.string.docs_history_restore_confirm_btn),
-                    loading = ui.restoringHistoryId == entry.id,
-                    onClick = {
-                        restoreConfirmTarget = null
-                        controller.restoreHistory(docId, entry)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.common_cancel),
-                    onClick = { restoreConfirmTarget = null },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
+            body = stringResource(R.string.docs_history_restore_confirm_body),
+            confirmLabel = stringResource(R.string.docs_history_restore_confirm_btn),
+            loading = restoring,
+            onDismiss = { if (!restoring) restoreConfirmTarget = null },
+            onConfirm = {
+                controller.restoreHistory(docId, entry) {
+                    restoreConfirmTarget = null
+                }
+            },
+        )
     }
 
     // Comments sheet
@@ -471,68 +574,41 @@ fun DocumentReaderScreen(
         )
     }
 
-    // Overflow options sheet
+    // Overflow options sheet: Rename & destructive Delete live exclusively here
     if (optionsSheetOpen) {
         TownModalSheet(
             onDismissRequest = { optionsSheetOpen = false },
             title = ui.title.ifBlank { stringResource(R.string.docs_reader_title) },
+            contentPadding = PaddingValues(vertical = 8.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.docs_reader_versions_btn, totalHistoryCount),
-                    leadingIconRes = R.drawable.ic_town_refresh,
-                    onClick = {
-                        optionsSheetOpen = false
-                        versionsSheetOpen = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.docs_reader_comments_btn, comments.size),
-                    leadingIconRes = R.drawable.ic_town_rooms,
-                    onClick = {
-                        optionsSheetOpen = false
-                        commentsSheetOpen = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.docs_reader_share_btn),
-                    leadingIconRes = R.drawable.ic_town_send_up,
-                    enabled = content != null && !ui.sharing,
-                    onClick = {
-                        optionsSheetOpen = false
-                        triggerShare()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.docs_row_action_rename),
-                    leadingIconRes = R.drawable.ic_town_compose,
-                    onClick = {
-                        optionsSheetOpen = false
-                        renameDraft = ui.title
-                        renameSheetOpen = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.docs_row_action_delete),
-                    leadingIconRes = R.drawable.ic_town_trash,
-                    onClick = {
-                        optionsSheetOpen = false
-                        deleteSheetOpen = true
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_compose,
+                label = stringResource(R.string.docs_row_action_rename),
+                showChevron = false,
+                onClick = {
+                    optionsSheetOpen = false
+                    renameDraft = ui.title
+                    renameSheetOpen = true
+                },
+            )
+            TownHairline(startInset = 62.dp)
+            TownSheetActionRow(
+                iconRes = R.drawable.ic_town_trash,
+                label = stringResource(R.string.docs_row_action_delete),
+                destructive = true,
+                showChevron = false,
+                onClick = {
+                    optionsSheetOpen = false
+                    deleteSheetOpen = true
+                },
+            )
         }
     }
 
     // Rename sheet
     if (renameSheetOpen) {
         TownModalSheet(
-            onDismissRequest = { renameSheetOpen = false },
+            onDismissRequest = { if (!ui.mutating) renameSheetOpen = false },
             title = stringResource(R.string.docs_rename_sheet_title),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -545,10 +621,11 @@ fun DocumentReaderScreen(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(
                         onDone = {
-                            if (renameDraft.isNotBlank()) {
+                            if (renameDraft.isNotBlank() && !ui.mutating) {
                                 val next = renameDraft.trim()
-                                renameSheetOpen = false
-                                controller.renameDocument(docId, next)
+                                controller.renameDocument(docId, next) {
+                                    renameSheetOpen = false
+                                }
                             }
                         },
                     ),
@@ -559,8 +636,9 @@ fun DocumentReaderScreen(
                     loading = ui.mutating,
                     onClick = {
                         val next = renameDraft.trim()
-                        renameSheetOpen = false
-                        controller.renameDocument(docId, next)
+                        controller.renameDocument(docId, next) {
+                            renameSheetOpen = false
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -570,27 +648,256 @@ fun DocumentReaderScreen(
 
     // Delete confirm sheet
     if (deleteSheetOpen) {
-        TownModalSheet(
-            onDismissRequest = { deleteSheetOpen = false },
+        TownConfirmSheet(
             title = stringResource(R.string.docs_delete_confirm_title, ui.title),
-            subtitle = stringResource(R.string.docs_delete_confirm_body),
+            body = stringResource(R.string.docs_delete_confirm_body),
+            confirmLabel = stringResource(R.string.docs_delete_confirm_btn),
+            destructive = true,
+            loading = ui.mutating,
+            onDismiss = { if (!ui.mutating) deleteSheetOpen = false },
+            onConfirm = {
+                controller.deleteDocument(docId) {
+                    deleteSheetOpen = false
+                    onDeleted()
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DocumentEditorSurface(
+    title: String,
+    mediaKind: DocMediaKind,
+    languageLabel: String,
+    draft: String,
+    isDirty: Boolean,
+    editorTab: String,
+    saving: Boolean,
+    saveConflict: Boolean,
+    error: String?,
+    onDraftChange: (String) -> Unit,
+    onSelectTab: (String) -> Unit,
+    onCancel: () -> Unit,
+    onSave: () -> Unit,
+    onReloadLatest: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val isMarkdown = mediaKind == DocMediaKind.MARKDOWN
+    val lineCount = remember(draft) {
+        if (draft.isEmpty()) 0 else draft.count { it == '\n' } + 1
+    }
+    val charCount = draft.length
+
+    Column(
+        modifier = modifier
+            .background(colors.canvasFlush)
+            .navigationBarsPadding()
+            .imePadding(),
+    ) {
+        // Focused editorial top bar: Cancel, Title + Dirty indicator, Save
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.canvasFlush)
+                .statusBarsPadding()
+                .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownDestructiveButton(
-                    label = stringResource(R.string.docs_delete_confirm_btn),
-                    leadingIconRes = R.drawable.ic_town_trash,
-                    loading = ui.mutating,
-                    onClick = {
-                        deleteSheetOpen = false
-                        controller.deleteDocument(docId, onDeleted = onDeleted)
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_close,
+                contentDescription = stringResource(R.string.docs_editor_cancel_a11y),
+                tint = colors.inkSecondary,
+                onClick = {
+                    haptics?.tick()
+                    onCancel()
+                },
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = TownTheme.typography.subScreenTitle,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (isDirty) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(colors.warn),
+                        )
+                        Text(
+                            text = stringResource(R.string.docs_editor_unsaved),
+                            style = TownTheme.typography.badge,
+                            color = colors.warnText,
+                            maxLines = 1,
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.docs_editor_editing),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                            color = colors.inkMuted,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            TownCompactButton(
+                label = stringResource(R.string.common_save),
+                leadingIconRes = R.drawable.ic_town_check,
+                primary = true,
+                loading = saving,
+                enabled = isDirty && !saving,
+                onClick = onSave,
+            )
+        }
+
+        // Sub-bar: Write/Preview pill (Markdown) or language badge (Code) + tabular line/char count
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (isMarkdown) {
+                TownSegmentedPill(
+                    options = listOf(
+                        "write" to stringResource(R.string.docs_editor_tab_write),
+                        "preview" to stringResource(R.string.docs_editor_tab_preview),
+                    ),
+                    selectedKey = editorTab,
+                    onSelect = onSelectTab,
+                    width = null,
+                    modifier = Modifier.widthIn(min = 140.dp, max = 164.dp),
+                )
+            } else {
+                TownBadge(
+                    label = languageLabel,
+                    dotColor = colors.inkSubtle,
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = stringResource(R.string.docs_editor_stats, lineCount, charCount),
+                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                color = colors.inkMuted,
+                maxLines = 1,
+            )
+        }
+
+        TownHairline(color = colors.borderHairline)
+
+        // Non-destructive conflict / save error banner (preserves user draft below)
+        if (saveConflict || !error.isNullOrBlank()) {
+            TownNoticeBanner(
+                message = error.orEmpty().ifBlank { stringResource(R.string.docs_err_save) },
+                isError = true,
+                actionLabel = if (saveConflict) stringResource(R.string.docs_editor_reload_latest) else null,
+                onAction = if (saveConflict) onReloadLatest else null,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
+
+        // Editor / Preview canvas
+        TownReadableContainer(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (isMarkdown && editorTab == "preview") {
+                if (draft.isBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.docs_editor_preview_empty),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
+                    val mdStyle = TownMarkdownDefaults.peer().copy(surface = colors.canvasFlush)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                    ) {
+                        TownMarkdown(
+                            markdown = draft,
+                            style = mdStyle,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(24.dp))
+                    }
+                }
+            } else {
+                val editorTextStyle = if (mediaKind == DocMediaKind.CODE) {
+                    TownTheme.typography.code.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp,
+                        color = colors.ink,
+                    )
+                } else {
+                    TownTheme.typography.body.copy(color = colors.ink)
+                }
+                val placeholderText = stringResource(
+                    if (mediaKind == DocMediaKind.CODE) {
+                        R.string.docs_editor_placeholder_code
+                    } else {
+                        R.string.docs_editor_placeholder_markdown
                     },
-                    modifier = Modifier.fillMaxWidth(),
                 )
-                TownSecondaryButton(
-                    label = stringResource(R.string.common_cancel),
-                    onClick = { deleteSheetOpen = false },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(colors.canvasFlush)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                ) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        enabled = !saving,
+                        textStyle = editorTextStyle,
+                        cursorBrush = SolidColor(colors.ink),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 320.dp),
+                        decorationBox = { innerTextField ->
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                if (draft.isEmpty()) {
+                                    Text(
+                                        text = placeholderText,
+                                        style = editorTextStyle,
+                                        color = colors.inkSubtle,
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        },
+                    )
+                    Spacer(Modifier.height(48.dp))
+                }
             }
         }
     }
@@ -722,7 +1029,7 @@ private fun DocumentCodePlate(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.codePlateHeader)
-                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                .padding(start = 12.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -732,10 +1039,10 @@ private fun DocumentCodePlate(
                 maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
-            Row(
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 36.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(TownTheme.shapes.thumb)
                     .clickable(
                         role = Role.Button,
                         onClickLabel = stringResource(R.string.docs_reader_copy_code_a11y),
@@ -745,21 +1052,25 @@ private fun DocumentCodePlate(
                         copied = true
                         onCopied()
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                TownIcon(
-                    resId = if (copied) R.drawable.ic_town_check else R.drawable.ic_town_copy,
-                    contentDescription = null,
-                    size = 14.dp,
-                    tint = colors.codePlateMuted,
-                )
-                Text(
-                    text = stringResource(if (copied) R.string.common_copied else R.string.docs_reader_copy_code),
-                    style = TownTheme.typography.badge,
-                    color = colors.codePlateMuted,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    TownIcon(
+                        resId = if (copied) R.drawable.ic_town_check else R.drawable.ic_town_copy,
+                        contentDescription = null,
+                        size = 14.dp,
+                        tint = colors.codePlateMuted,
+                    )
+                    Text(
+                        text = stringResource(if (copied) R.string.common_copied else R.string.docs_reader_copy_code),
+                        style = TownTheme.typography.badge,
+                        color = colors.codePlateMuted,
+                    )
+                }
             }
         }
         Text(
@@ -927,7 +1238,6 @@ private fun DocumentHtmlView(
     onCopySource: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     var mode by remember(content.versionId) { mutableStateOf("preview") }
     val htmlToRender = previewSession?.html?.takeIf { it.isNotBlank() } ?: content.text
 
@@ -942,18 +1252,25 @@ private fun DocumentHtmlView(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TownSegmentedPill(
-                options = listOf(
-                    "preview" to stringResource(R.string.docs_reader_html_tab_preview),
-                    "source" to stringResource(R.string.docs_reader_html_tab_source),
-                ),
-                selectedKey = mode,
-                onSelect = { mode = it },
-                width = 148.dp,
-            )
-            Spacer(Modifier.weight(1f))
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                TownSegmentedPill(
+                    options = listOf(
+                        "preview" to stringResource(R.string.docs_reader_html_tab_preview),
+                        "source" to stringResource(R.string.docs_reader_html_tab_source),
+                    ),
+                    selectedKey = mode,
+                    onSelect = { mode = it },
+                    width = null,
+                    modifier = Modifier
+                        .widthIn(min = 136.dp, max = 200.dp)
+                        .fillMaxWidth(),
+                )
+            }
             if (versionIdForPreview.isNotBlank()) {
-                ReaderToolbarChip(
+                TownCompactButton(
                     label = stringResource(
                         if (previewSession != null) {
                             R.string.docs_reader_html_signed_active
@@ -961,25 +1278,22 @@ private fun DocumentHtmlView(
                             R.string.docs_reader_html_signed_btn
                         },
                     ),
-                    iconRes = R.drawable.ic_town_shield,
+                    leadingIconRes = R.drawable.ic_town_shield,
                     loading = previewLoading,
                     enabled = !previewLoading,
-                    onClick = {
-                        haptics?.tick()
-                        onLoadSignedPreview(versionIdForPreview)
-                    },
+                    onClick = { onLoadSignedPreview(versionIdForPreview) },
                 )
             }
         }
 
         if (!previewError.isNullOrBlank()) {
-            ReaderNoticeBanner(message = previewError, isError = true)
+            TownNoticeBanner(message = previewError, isError = true)
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(TownTheme.shapes.control)
                 .background(colors.muted)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1033,6 +1347,10 @@ private fun SandboxedDocumentHtmlWebView(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
+    val surfaceArgb = colors.surface.toArgb()
+    val renderedHtml = remember(html, colors.isDark, colors.surface, colors.ink) {
+        prepareSandboxedHtml(html, colors)
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     DisposableEffect(Unit) {
@@ -1059,20 +1377,55 @@ private fun SandboxedDocumentHtmlWebView(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT,
                     )
+                    setBackgroundColor(surfaceArgb)
                     configureSandboxedDocWebView(this)
-                    tag = html
-                    loadDataWithBaseURL("about:blank", html, "text/html", "utf-8", null)
+                    tag = renderedHtml
+                    loadDataWithBaseURL("about:blank", renderedHtml, "text/html", "utf-8", null)
                     webViewRef = this
                 }
             },
             update = { view ->
-                if (view.tag != html) {
-                    view.tag = html
-                    view.loadDataWithBaseURL("about:blank", html, "text/html", "utf-8", null)
+                view.setBackgroundColor(surfaceArgb)
+                if (view.tag != renderedHtml) {
+                    view.tag = renderedHtml
+                    view.loadDataWithBaseURL("about:blank", renderedHtml, "text/html", "utf-8", null)
                 }
             },
             modifier = Modifier.fillMaxSize(),
         )
+    }
+}
+
+private fun Color.toCssHex(): String =
+    String.format(Locale.US, "#%06X", toArgb() and 0xFFFFFF)
+
+private fun prepareSandboxedHtml(html: String, colors: TownColors): String {
+    if (!colors.isDark) return html
+    val bg = colors.surface.toCssHex()
+    val ink = colors.ink.toCssHex()
+    val muted = colors.inkMuted.toCssHex()
+    val link = colors.info.toCssHex()
+    val surfaceMuted = colors.muted.toCssHex()
+    val border = colors.borderHairline.toCssHex()
+    val darkStyle = """
+        <style id="town-dark-scheme">
+        :root { color-scheme: dark; }
+        html, body { background-color: $bg; color: $ink; }
+        a { color: $link; }
+        pre, code, blockquote { background-color: $surfaceMuted; color: $ink; border-color: $border; }
+        hr, table, th, td { border-color: $border; }
+        small, figcaption { color: $muted; }
+        </style>
+    """.trimIndent()
+    val headCloseIdx = html.indexOf("</head>", ignoreCase = true)
+    return if (headCloseIdx >= 0) {
+        buildString(html.length + darkStyle.length) {
+            append(html, 0, headCloseIdx)
+            append(darkStyle)
+            append(html, headCloseIdx, html.length)
+        }
+    } else {
+        "$darkStyle\n$html"
     }
 }
 
@@ -1147,7 +1500,7 @@ private fun DocumentBinaryCard(
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(TownTheme.shapes.card)
                     .background(colors.muted),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1201,39 +1554,41 @@ private fun DocVersionsAndHistorySheet(
 ) {
     val colors = TownTheme.colors
     val justNowLabel = stringResource(R.string.common_just_now)
+    val defaultSourceLabel = stringResource(R.string.docs_version_source_file)
+    val defaultTriggerLabel = stringResource(R.string.docs_history_trigger_checkpoint)
 
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.docs_versions_sheet_title),
+        contentPadding = PaddingValues(vertical = 12.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(max = 520.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = stringResource(R.string.docs_versions_section, versions.size),
                 style = TownTheme.typography.eyebrow,
                 color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
             )
             if (versions.isEmpty()) {
                 Text(
                     text = stringResource(R.string.docs_versions_empty),
                     style = TownTheme.typography.meta,
                     color = colors.inkMuted,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
             } else {
-                versions.forEach { ver ->
+                versions.forEachIndexed { idx, ver ->
                     val isViewing = viewingVersionId == ver.id
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(TownTheme.shapes.card)
-                            .background(colors.muted)
-                            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .background(if (isViewing) colors.selectedRow else Color.Transparent)
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -1255,7 +1610,7 @@ private fun DocVersionsAndHistorySheet(
                             val ts = formatCompactTimestamp(ver.createdAt, justNowLabel = justNowLabel)
                             val meta = stringResource(
                                 R.string.docs_version_row_meta,
-                                ver.source.ifBlank { "file" },
+                                ver.source.ifBlank { defaultSourceLabel },
                                 formatAttachmentSize(ver.sizeBytes),
                             )
                             Text(
@@ -1263,6 +1618,7 @@ private fun DocVersionsAndHistorySheet(
                                 style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                                 color = colors.inkMuted,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         if (isViewing) {
@@ -1271,7 +1627,7 @@ private fun DocVersionsAndHistorySheet(
                                 dotColor = colors.infoDot,
                             )
                         } else {
-                            ReaderToolbarChip(
+                            TownCompactButton(
                                 label = stringResource(R.string.docs_version_view_btn),
                                 loading = loadingVersionId == ver.id,
                                 enabled = loadingVersionId == null,
@@ -1279,31 +1635,35 @@ private fun DocVersionsAndHistorySheet(
                             )
                         }
                     }
+                    if (idx < versions.lastIndex) {
+                        TownHairline(startInset = 20.dp, endInset = 20.dp)
+                    }
                 }
             }
 
+            Spacer(Modifier.height(8.dp))
             TownHairline(color = colors.borderHairline)
+            Spacer(Modifier.height(8.dp))
 
             Text(
                 text = stringResource(R.string.docs_history_section, history.size),
                 style = TownTheme.typography.eyebrow,
                 color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
             )
             if (history.isEmpty()) {
                 Text(
                     text = stringResource(R.string.docs_history_empty),
                     style = TownTheme.typography.meta,
                     color = colors.inkMuted,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                 )
             } else {
-                history.forEach { entry ->
+                history.forEachIndexed { idx, entry ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(TownTheme.shapes.card)
-                            .background(colors.muted)
-                            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -1315,7 +1675,7 @@ private fun DocVersionsAndHistorySheet(
                                 text = stringResource(
                                     R.string.docs_history_row_title,
                                     entry.persistedSeq,
-                                    entry.trigger.ifBlank { "checkpoint" },
+                                    entry.trigger.ifBlank { defaultTriggerLabel },
                                 ),
                                 style = TownTheme.typography.rowTitle.copy(fontSize = 14.sp),
                                 color = colors.ink,
@@ -1331,15 +1691,19 @@ private fun DocVersionsAndHistorySheet(
                                     style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
                                     color = colors.inkMuted,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        ReaderToolbarChip(
+                        TownCompactButton(
                             label = stringResource(R.string.docs_history_restore_btn),
                             loading = restoringHistoryId == entry.id,
                             enabled = restoringHistoryId == null,
                             onClick = { onRequestRestore(entry) },
                         )
+                    }
+                    if (idx < history.lastIndex) {
+                        TownHairline(startInset = 20.dp, endInset = 20.dp)
                     }
                 }
             }
@@ -1359,42 +1723,43 @@ private fun DocCommentsSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     val justNowLabel = stringResource(R.string.common_just_now)
-    var newCommentDraft by remember { mutableStateOf("") }
+    var composerDraft by remember { mutableStateOf("") }
     var replyingThreadId by remember { mutableStateOf<String?>(null) }
-    var replyDraft by remember { mutableStateOf("") }
+
+    val activeReplyThread = threads.firstOrNull { it.id == replyingThreadId }
+    val activeReplyAuthor = activeReplyThread?.let { thread ->
+        thread.comments.firstOrNull()?.author?.let { it.displayName.ifBlank { it.id } }
+            ?: thread.createdBy.displayName.ifBlank { thread.createdBy.id }
+    }?.takeIf { it.isNotBlank() } ?: activeReplyThread?.id.orEmpty()
 
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.docs_comments_sheet_title, threads.size),
+        contentPadding = PaddingValues(vertical = 12.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 360.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (threads.isEmpty()) {
                     Text(
                         text = stringResource(R.string.docs_comments_empty),
                         style = TownTheme.typography.meta,
                         color = colors.inkMuted,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     )
                 } else {
-                    threads.forEach { thread ->
+                    threads.forEachIndexed { threadIdx, thread ->
+                        val isReplyingToThis = activeReplyThread?.id == thread.id
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(TownTheme.shapes.card)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
-                                .padding(12.dp),
+                                .background(if (isReplyingToThis) colors.selectedRow else Color.Transparent)
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
@@ -1412,24 +1777,36 @@ private fun DocCommentsSheet(
                                     ),
                                     dotColor = if (thread.resolved) colors.successDot else colors.infoDot,
                                 )
-                                ReaderToolbarChip(
-                                    label = stringResource(
-                                        if (thread.resolved) {
-                                            R.string.docs_comments_reopen_btn
-                                        } else {
-                                            R.string.docs_comments_resolve_btn
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    TownCompactButton(
+                                        label = stringResource(R.string.docs_comments_reply_btn),
+                                        primary = isReplyingToThis,
+                                        enabled = !busy,
+                                        onClick = {
+                                            replyingThreadId = if (isReplyingToThis) null else thread.id
                                         },
-                                    ),
-                                    enabled = !busy,
-                                    onClick = {
-                                        haptics?.tick()
-                                        onSetResolved(thread.id, !thread.resolved)
-                                    },
-                                )
+                                    )
+                                    TownCompactButton(
+                                        label = stringResource(
+                                            if (thread.resolved) {
+                                                R.string.docs_comments_reopen_btn
+                                            } else {
+                                                R.string.docs_comments_resolve_btn
+                                            },
+                                        ),
+                                        enabled = !busy,
+                                        onClick = { onSetResolved(thread.id, !thread.resolved) },
+                                    )
+                                }
                             }
 
                             thread.comments.forEachIndexed { idx, cm ->
-                                if (idx > 0) TownHairline(color = colors.dividerInset)
+                                if (idx > 0) {
+                                    TownHairline(startInset = 12.dp, color = colors.dividerInset)
+                                }
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -1456,51 +1833,9 @@ private fun DocCommentsSheet(
                                     )
                                 }
                             }
-
-                            if (replyingThreadId == thread.id) {
-                                TownTextField(
-                                    value = replyDraft,
-                                    onValueChange = { replyDraft = it },
-                                    placeholder = stringResource(R.string.docs_comments_reply_placeholder),
-                                    singleLine = false,
-                                    maxLines = 3,
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    TownPrimaryButton(
-                                        label = stringResource(R.string.docs_comments_reply_btn),
-                                        enabled = replyDraft.isNotBlank() && !busy,
-                                        loading = busy,
-                                        onClick = {
-                                            val text = replyDraft.trim()
-                                            onReplyThread(thread.id, text) {
-                                                replyDraft = ""
-                                                replyingThreadId = null
-                                            }
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TownSecondaryButton(
-                                        label = stringResource(R.string.common_cancel),
-                                        onClick = {
-                                            replyDraft = ""
-                                            replyingThreadId = null
-                                        },
-                                    )
-                                }
-                            } else {
-                                ReaderToolbarChip(
-                                    label = stringResource(R.string.docs_comments_reply_btn),
-                                    enabled = !busy,
-                                    onClick = {
-                                        haptics?.tick()
-                                        replyingThreadId = thread.id
-                                        replyDraft = ""
-                                    },
-                                )
-                            }
+                        }
+                        if (threadIdx < threads.lastIndex) {
+                            TownHairline(color = colors.borderHairline)
                         }
                     }
                 }
@@ -1508,116 +1843,80 @@ private fun DocCommentsSheet(
 
             TownHairline(color = colors.borderHairline)
 
-            TownTextField(
-                value = newCommentDraft,
-                onValueChange = { newCommentDraft = it },
-                placeholder = stringResource(R.string.docs_comments_new_placeholder),
-                singleLine = false,
-                maxLines = 3,
-            )
-            TownPrimaryButton(
-                label = stringResource(R.string.docs_comments_post_btn),
-                enabled = newCommentDraft.isNotBlank() && !busy,
-                loading = busy,
-                onClick = {
-                    val text = newCommentDraft.trim()
-                    onCreateThread(text) {
-                        newCommentDraft = ""
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
-}
-
-// --- Shared small reader primitives ---
-
-@Composable
-private fun ReaderToolbarChip(
-    label: String,
-    iconRes: Int? = null,
-    destructive: Boolean = false,
-    loading: Boolean = false,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
-    val bg = if (destructive) colors.dangerSoft else colors.muted
-    val fg = if (destructive) colors.danger else colors.ink
-    val borderColor = if (destructive) colors.danger.copy(alpha = 0.25f) else colors.borderHairline
-    Row(
-        modifier = Modifier
-            .heightIn(min = 34.dp)
-            .clip(shape)
-            .background(if (enabled) bg else bg.copy(alpha = 0.5f))
-            .border(0.75.dp, borderColor, shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (loading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(13.dp),
-                strokeWidth = 1.6.dp,
-                color = fg,
-            )
-        } else if (iconRes != null) {
-            TownIcon(resId = iconRes, contentDescription = null, size = 14.dp, tint = fg)
-        }
-        Text(
-            text = label,
-            style = TownTheme.typography.badge,
-            color = fg,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun ReaderNoticeBanner(
-    message: String,
-    isError: Boolean,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    val colors = TownTheme.colors
-    val bg = if (isError) colors.dangerSoft else colors.warnSoft
-    val fg = if (isError) colors.danger else colors.warnText
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TownIcon(
-            resId = if (isError) R.drawable.ic_town_alert else R.drawable.ic_town_info,
-            contentDescription = null,
-            size = 15.dp,
-            tint = fg,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = fg,
-            modifier = Modifier.weight(1f),
-        )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
-            Text(
-                text = actionLabel,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = fg,
+            Column(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 20.dp, top = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (activeReplyThread != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(TownTheme.shapes.control)
+                            .background(colors.muted)
+                            .padding(start = 12.dp, end = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.docs_comments_replying_to, activeReplyAuthor),
+                            style = TownTheme.typography.badge,
+                            color = colors.inkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TownCompactIconButton(
+                            iconRes = R.drawable.ic_town_close,
+                            contentDescription = stringResource(R.string.docs_comments_cancel_reply_a11y),
+                            iconSize = 14.dp,
+                            tint = colors.inkMuted,
+                            onClick = { replyingThreadId = null },
+                        )
+                    }
+                }
+
+                TownTextField(
+                    value = composerDraft,
+                    onValueChange = { composerDraft = it },
+                    placeholder = stringResource(
+                        if (activeReplyThread != null) {
+                            R.string.docs_comments_reply_placeholder
+                        } else {
+                            R.string.docs_comments_new_placeholder
+                        },
+                    ),
+                    singleLine = false,
+                    maxLines = 3,
+                )
+                TownPrimaryButton(
+                    label = stringResource(
+                        if (activeReplyThread != null) {
+                            R.string.docs_comments_reply_btn
+                        } else {
+                            R.string.docs_comments_post_btn
+                        },
+                    ),
+                    enabled = composerDraft.isNotBlank() && !busy,
+                    loading = busy,
+                    onClick = {
+                        val text = composerDraft.trim()
+                        val targetThread = activeReplyThread
+                        if (targetThread != null) {
+                            onReplyThread(targetThread.id, text) {
+                                composerDraft = ""
+                                replyingThreadId = null
+                            }
+                        } else {
+                            onCreateThread(text) {
+                                composerDraft = ""
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
     }
 }

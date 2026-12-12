@@ -7,6 +7,7 @@ import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import dev.oldwinter.lingerx.R
 
 /**
  * App Lock glue around androidx BiometricPrompt. The Go core owns the lock state
@@ -23,14 +24,18 @@ object BiometricLock {
     /**
      * Shows the system unlock prompt. [onResult] is true only on successful
      * authentication; cancellation and errors keep the app locked (fail closed).
+     * Non-cancellation errors (lockout, hardware unavailable, missing screen lock)
+     * are surfaced via [onError] so the lock screen can show inline guidance.
      */
     fun prompt(
         activity: FragmentActivity,
         title: String,
         subtitle: String,
+        onError: ((String) -> Unit)? = null,
         onResult: (Boolean) -> Unit,
     ) {
         if (!isAvailable(activity)) {
+            onError?.invoke(activity.getString(R.string.settings_lock_unavailable_error))
             onResult(false)
             return
         }
@@ -43,16 +48,41 @@ object BiometricLock {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    val userCanceled = errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_CANCELED ||
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                    if (!userCanceled) {
+                        val fallback = when (errorCode) {
+                            BiometricPrompt.ERROR_LOCKOUT,
+                            BiometricPrompt.ERROR_LOCKOUT_PERMANENT,
+                            -> activity.getString(R.string.settings_lock_error_lockout)
+
+                            BiometricPrompt.ERROR_HW_UNAVAILABLE,
+                            BiometricPrompt.ERROR_HW_NOT_PRESENT,
+                            -> activity.getString(R.string.settings_lock_error_hw_unavailable)
+
+                            else -> activity.getString(R.string.settings_lock_unavailable_error)
+                        }
+                        val message = errString.toString().trim().ifBlank { fallback }
+                        onError?.invoke(message)
+                    }
                     onResult(false)
                 }
             },
         )
-        prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setAllowedAuthenticators(AUTHENTICATORS)
-                .build(),
-        )
+        runCatching {
+            prompt.authenticate(
+                BiometricPrompt.PromptInfo.Builder()
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                    .setAllowedAuthenticators(AUTHENTICATORS)
+                    .build(),
+            )
+        }.onFailure { err ->
+            val msg = err.message?.trim()?.takeIf { it.isNotEmpty() }
+                ?: activity.getString(R.string.settings_lock_unavailable_error)
+            onError?.invoke(msg)
+            onResult(false)
+        }
     }
 }

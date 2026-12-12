@@ -17,6 +17,7 @@
     <string name="voice_live_perm_allow">允许麦克风</string>
     <string name="voice_live_perm_denied_title">麦克风权限未开启</string>
     <string name="voice_live_perm_denied_body">麦克风访问已关闭。请在系统设置中开启权限或重试。</string>
+    <string name="voice_live_perm_permanently_denied_body">系统设置中已关闭麦克风权限。请前往系统设置开启，或返回文字聊天。</string>
     <string name="voice_live_perm_open_settings">打开设置</string>
 
     <!-- Voice Media Policy blocked states -->

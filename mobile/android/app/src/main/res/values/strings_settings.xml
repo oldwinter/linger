@@ -7,7 +7,7 @@
     <string name="settings_host_actions_title">Computer</string>
     <string name="settings_host_mode_companion">Desktop pairing</string>
     <string name="settings_host_mode_relay">Relay</string>
-    <string name="settings_host_mode_direct">Direct login</string>
+    <string name="settings_host_mode_direct">Account sign-in</string>
     <string name="settings_host_relay_ready">Relay ready</string>
     <string name="settings_route_label">Preferred route</string>
     <string name="settings_route_auto">Auto</string>
@@ -21,6 +21,8 @@
     <string name="settings_unpair">Unpair</string>
     <string name="settings_unpair_title">Unpair %1$s?</string>
     <string name="settings_unpair_body">This device loses access to the computer. You will need to pair again to reconnect.</string>
+    <string name="settings_disconnect_title">Disconnect from host?</string>
+    <string name="settings_disconnect_body">Your saved computer pairing stays on this device. You can reconnect anytime from Connect.</string>
     <string name="settings_diag_export">Export diagnostics</string>
     <string name="settings_diag_share_title">Share diagnostics</string>
     <string name="settings_diag_empty">No diagnostics available yet</string>
@@ -82,6 +84,13 @@
     <string name="settings_lock_title">LingerX is locked</string>
     <string name="settings_lock_subtitle">Unlock to continue</string>
     <string name="settings_lock_unlock">Unlock</string>
+    <string name="settings_lock_unavailable_subtitle">Device screen lock is no longer configured.</string>
+    <string name="settings_lock_unavailable_body">Set up a PIN, pattern, or biometric screen lock in security settings, or unlock below to turn off App lock.</string>
+    <string name="settings_lock_open_security_settings">Open security settings</string>
+    <string name="settings_lock_recover_unlock">Unlock without screen lock</string>
+    <string name="settings_lock_unavailable_error">Screen lock or biometrics are unavailable on this device.</string>
+    <string name="settings_lock_error_lockout">Too many failed attempts. Try again later or use your screen lock.</string>
+    <string name="settings_lock_error_hw_unavailable">Biometric sensor is temporarily unavailable. Try again.</string>
 
     <!-- Connect: discovered hosts and relay pairing -->
     <string name="settings_connect_nearby_count">%1$d nearby</string>

@@ -79,6 +79,7 @@
 
     <string name="work_issues_transition_sheet_title">Change status</string>
     <string name="work_issues_transition_current">Current status: %1$s</string>
+    <string name="work_issues_transition_current_tag">Current</string>
     <string name="work_issues_res_completed">Resolved (Completed)</string>
     <string name="work_issues_res_not_planned">Resolved (Not planned)</string>
 
@@ -101,8 +102,41 @@
     <string name="work_issues_task_gen">Gen %1$d</string>
     <string name="work_issues_task_control">Control: %1$s</string>
     <string name="work_issues_task_exec_empty">No active task execution yet.</string>
-    <string name="work_issues_task_inputs_cards">%1$d inputs - %2$d cards</string>
-    <string name="work_issues_task_runs">%1$d active runs - %2$d history</string>
+    <string name="work_issues_task_inputs_cards">%1$d inputs · %2$d cards</string>
+    <string name="work_issues_task_runs">%1$d active runs · %2$d history</string>
+
+    <string name="work_exec_status_running">Running</string>
+    <string name="work_exec_status_waiting_approval">Waiting for approval</string>
+    <string name="work_exec_status_waiting">Waiting</string>
+    <string name="work_exec_status_pending">Pending</string>
+    <string name="work_exec_status_idle">Idle</string>
+    <string name="work_exec_status_paused">Paused</string>
+    <string name="work_exec_status_completed">Completed</string>
+    <string name="work_exec_status_failed">Failed</string>
+    <string name="work_exec_status_canceled">Canceled</string>
+
+    <string name="work_control_run">Run</string>
+    <string name="work_control_pause">Pause</string>
+    <string name="work_control_stop">Stop</string>
+    <string name="work_control_cancel">Cancel</string>
+    <string name="work_control_resume">Resume</string>
+    <string name="work_control_none">None</string>
+
+    <string name="work_activity_created">created this item</string>
+    <string name="work_activity_metadata_updated">updated details</string>
+    <string name="work_activity_state_transitioned">changed status</string>
+    <string name="work_activity_archived">archived this item</string>
+    <string name="work_activity_unarchived">restored this item</string>
+    <string name="work_activity_assignment_added">added an assignee</string>
+    <string name="work_activity_assignment_removed">removed an assignee</string>
+    <string name="work_activity_access_grant_added">granted access</string>
+    <string name="work_activity_access_grant_removed">revoked access</string>
+    <string name="work_activity_comment_edited">edited a comment</string>
+    <string name="work_activity_comment_deleted">deleted a comment</string>
+    <string name="work_activity_work_room_created">created work room</string>
+    <string name="work_activity_execution_control_requested">requested execution control</string>
+    <string name="work_activity_task_recovery_decision">recorded recovery decision</string>
+    <string name="work_activity_mandate_recorded">recorded mandate</string>
 
     <string name="work_issues_comments_section">Comments (%1$d)</string>
     <string name="work_issues_comments_empty">No comments yet.</string>
@@ -116,7 +150,7 @@
     <string name="work_issues_timeline_empty">No activity recorded yet.</string>
     <string name="work_issues_timeline_transition">%1$s moved status %2$s -> %3$s</string>
     <string name="work_issues_timeline_commented">%1$s commented</string>
-    <string name="work_issues_timeline_activity">%1$s - %2$s</string>
+    <string name="work_issues_timeline_activity">%1$s · %2$s</string>
 
     <!-- Routines Segment -->
     <string name="work_routines_all_rooms">All rooms</string>
@@ -131,8 +165,16 @@
     <string name="work_routines_run_now">Run Now</string>
     <string name="work_routines_running">Running...</string>
     <string name="work_routines_toast_saved">Routine saved</string>
+    <string name="work_routines_toast_enabled">Routine enabled</string>
+    <string name="work_routines_toast_paused">Routine paused</string>
     <string name="work_routines_toast_triggered">Triggered %1$s</string>
     <string name="work_routines_toast_deleted">Routine deleted</string>
+    <string name="work_routines_run_confirm_title">Run routine now?</string>
+    <string name="work_routines_run_confirm_body">Trigger \"%1$s\" immediately in its target room.</string>
+    <string name="work_routines_interval_hours_chip">%1$dh</string>
+    <string name="work_routines_interval_minutes_chip">%1$dm</string>
+    <string name="work_routines_decrement_a11y">Decrease %1$s</string>
+    <string name="work_routines_increment_a11y">Increase %1$s</string>
 
     <string name="work_routines_room_label">Room</string>
     <string name="work_routines_name_label">Name</string>
@@ -203,10 +245,12 @@
     <string name="work_pocket_sending">Sending...</string>
 
     <string name="work_pocket_status_saved">Saved</string>
+    <string name="work_pocket_status_unsaved">Unsaved</string>
     <string name="work_pocket_status_saving">Saving</string>
     <string name="work_pocket_status_offline">Queued offline</string>
     <string name="work_pocket_status_conflict">Conflict</string>
     <string name="work_pocket_status_error">Sync error</string>
+    <string name="work_pocket_outbox_pending_badge">%1$d pending</string>
 
     <string name="work_pocket_offline_banner">%1$d note edit queued offline. Will sync automatically when reconnected.</string>
     <string name="work_pocket_conflict_banner">Today\'s note changed on another device. Compare and choose which version to keep.</string>

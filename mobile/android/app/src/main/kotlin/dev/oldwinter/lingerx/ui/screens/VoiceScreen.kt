@@ -44,8 +44,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -450,6 +452,7 @@ fun VoiceScreen(
             when (liveState.phase) {
                 VoiceSessionPhase.PERMISSION_REQUIRED, VoiceSessionPhase.PERMISSION_DENIED -> {
                     val denied = liveState.phase == VoiceSessionPhase.PERMISSION_DENIED
+                    val permanentlyDenied = denied && liveState.micPermanentlyDenied
                     VoiceRecoveryCard(
                         iconRes = R.drawable.ic_town_mic_off,
                         accentColor = if (denied) colors.danger else colors.warnText,
@@ -457,23 +460,35 @@ fun VoiceScreen(
                             if (denied) R.string.voice_live_perm_denied_title else R.string.voice_live_perm_title,
                         ),
                         body = stringResource(
-                            if (denied) R.string.voice_live_perm_denied_body else R.string.voice_live_perm_body,
+                            when {
+                                permanentlyDenied -> R.string.voice_live_perm_permanently_denied_body
+                                denied -> R.string.voice_live_perm_denied_body
+                                else -> R.string.voice_live_perm_body
+                            },
                         ),
                         primaryLabel = stringResource(
-                            if (denied) R.string.common_retry else R.string.voice_live_perm_allow,
+                            when {
+                                permanentlyDenied -> R.string.voice_live_perm_open_settings
+                                denied -> R.string.common_retry
+                                else -> R.string.voice_live_perm_allow
+                            },
                         ),
                         onPrimary = {
-                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            if (permanentlyDenied) {
+                                openAppSystemSettings(context)
+                            } else {
+                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
                         },
-                        secondaryLabel = if (denied) {
-                            stringResource(R.string.voice_live_perm_open_settings)
-                        } else {
-                            null
+                        secondaryLabel = when {
+                            permanentlyDenied -> stringResource(R.string.voice_live_switch_to_chat)
+                            denied -> stringResource(R.string.voice_live_perm_open_settings)
+                            else -> null
                         },
-                        onSecondary = if (denied) {
-                            { openAppSystemSettings(context) }
-                        } else {
-                            null
+                        onSecondary = when {
+                            permanentlyDenied -> onSwitchToKeyboard
+                            denied -> ({ openAppSystemSettings(context) })
+                            else -> null
                         },
                     )
                 }
@@ -549,8 +564,14 @@ fun VoiceScreen(
                                     color = colors.inkMuted,
                                 )
                             } else {
+                                val captionScroll = rememberScrollState()
+                                LaunchedEffect(prevUser, activeAgent) {
+                                    captionScroll.animateScrollTo(captionScroll.maxValue)
+                                }
                                 Column(
-                                    modifier = Modifier.widthIn(max = 520.dp),
+                                    modifier = Modifier
+                                        .widthIn(max = 520.dp)
+                                        .verticalScroll(captionScroll),
                                     verticalArrangement = Arrangement.spacedBy(16.dp),
                                 ) {
                                     if (prevUser.isNotBlank()) {
@@ -577,6 +598,13 @@ fun VoiceScreen(
         }
     }
 
+    val controlsEnabled = liveState.phase !in setOf(
+        VoiceSessionPhase.ERROR,
+        VoiceSessionPhase.POLICY_BLOCKED,
+        VoiceSessionPhase.PERMISSION_REQUIRED,
+        VoiceSessionPhase.PERMISSION_DENIED,
+    )
+
     val callDock: @Composable (Modifier) -> Unit = { dockMod ->
         Box(
             modifier = dockMod.fillMaxWidth(),
@@ -586,6 +614,7 @@ fun VoiceScreen(
                 muted = liveState.muted,
                 speakerOn = liveState.speakerOn,
                 captionsVisible = liveState.captionsVisible,
+                controlsEnabled = controlsEnabled,
                 onToggleMute = {
                     haptics?.tick()
                     mediaController.setMuted(!liveState.muted)
@@ -854,11 +883,6 @@ private fun VoiceRecoveryCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            TownPrimaryButton(
-                label = primaryLabel,
-                onClick = onPrimary,
-                modifier = Modifier.weight(1f),
-            )
             if (!secondaryLabel.isNullOrBlank() && onSecondary != null) {
                 TownSecondaryButton(
                     label = secondaryLabel,
@@ -866,6 +890,11 @@ private fun VoiceRecoveryCard(
                     modifier = Modifier.weight(1f),
                 )
             }
+            TownPrimaryButton(
+                label = primaryLabel,
+                onClick = onPrimary,
+                modifier = Modifier.weight(1f),
+            )
         }
     }
 }
@@ -959,6 +988,7 @@ private fun VoiceCallDock(
     muted: Boolean,
     speakerOn: Boolean,
     captionsVisible: Boolean,
+    controlsEnabled: Boolean,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onToggleCaptions: () -> Unit,
@@ -967,6 +997,7 @@ private fun VoiceCallDock(
 ) {
     val colors = TownTheme.colors
     val dockShape = RoundedCornerShape(34.dp)
+    val labelAlpha = if (controlsEnabled) 1f else 0.38f
 
     Column(
         modifier = modifier,
@@ -979,8 +1010,8 @@ private fun VoiceCallDock(
                 .shadow(
                     elevation = if (colors.isDark) 12.dp else 6.dp,
                     shape = dockShape,
-                    ambientColor = Color.Black.copy(alpha = 0.08f),
-                    spotColor = Color.Black.copy(alpha = 0.08f),
+                    ambientColor = colors.ink.copy(alpha = 0.08f),
+                    spotColor = colors.ink.copy(alpha = 0.08f),
                 )
                 .clip(dockShape)
                 .background(colors.dockGlass)
@@ -993,6 +1024,7 @@ private fun VoiceCallDock(
                 iconRes = if (muted) R.drawable.ic_town_mic_off else R.drawable.ic_town_mic,
                 contentDescription = stringResource(R.string.voice_mute),
                 active = muted,
+                enabled = controlsEnabled,
                 activeContainer = colors.dangerSoft,
                 activeTint = colors.danger,
                 onClick = onToggleMute,
@@ -1001,6 +1033,7 @@ private fun VoiceCallDock(
                 iconRes = if (speakerOn) R.drawable.ic_town_speaker else R.drawable.ic_town_speaker_off,
                 contentDescription = stringResource(R.string.voice_speaker),
                 active = speakerOn,
+                enabled = controlsEnabled,
                 activeContainer = colors.ink,
                 activeTint = colors.onPrimary,
                 onClick = onToggleSpeaker,
@@ -1009,6 +1042,7 @@ private fun VoiceCallDock(
                 iconRes = R.drawable.ic_town_subtitles,
                 contentDescription = stringResource(R.string.voice_captions),
                 active = captionsVisible,
+                enabled = controlsEnabled,
                 activeContainer = colors.mutedHover,
                 activeTint = colors.ink,
                 onClick = onToggleCaptions,
@@ -1028,7 +1062,7 @@ private fun VoiceCallDock(
                     resId = R.drawable.ic_town_phone_off,
                     contentDescription = stringResource(R.string.voice_end),
                     size = 21.dp,
-                    tint = Color.White,
+                    tint = colors.onFill,
                 )
             }
         }
@@ -1044,12 +1078,14 @@ private fun VoiceCallDock(
             Text(
                 text = stringResource(R.string.voice_mute),
                 style = TownTheme.typography.navLabel,
-                color = if (muted) colors.danger else colors.inkMuted,
+                color = if (muted && controlsEnabled) colors.danger else colors.inkMuted,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
-                modifier = Modifier.width(50.dp),
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(min = 50.dp)
+                    .alpha(labelAlpha),
             )
             Text(
                 text = stringResource(R.string.voice_speaker),
@@ -1058,8 +1094,10 @@ private fun VoiceCallDock(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
-                modifier = Modifier.width(50.dp),
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(min = 50.dp)
+                    .alpha(labelAlpha),
             )
             Text(
                 text = stringResource(R.string.voice_captions),
@@ -1068,8 +1106,10 @@ private fun VoiceCallDock(
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Visible,
-                modifier = Modifier.width(50.dp),
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .widthIn(min = 50.dp)
+                    .alpha(labelAlpha),
             )
             Text(
                 text = stringResource(R.string.voice_end),
@@ -1077,6 +1117,7 @@ private fun VoiceCallDock(
                 color = colors.inkMuted,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -1088,6 +1129,7 @@ private fun MorphingCallCircle(
     @DrawableRes iconRes: Int,
     contentDescription: String,
     active: Boolean,
+    enabled: Boolean,
     activeContainer: Color,
     activeTint: Color,
     onClick: () -> Unit,
@@ -1098,9 +1140,10 @@ private fun MorphingCallCircle(
     Box(
         modifier = Modifier
             .size(50.dp)
+            .alpha(if (enabled) 1f else 0.38f)
             .clip(RoundedCornerShape(corner))
             .background(if (active) activeContainer else colors.muted)
-            .clickable(role = Role.Switch, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Switch, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         TownIcon(
@@ -1121,7 +1164,7 @@ private fun VoiceScreenDarkPreview() {
             roomName = "Acme Launch",
             agentId = "act_scout",
             agentName = "Scout",
-            agentAvatar = ResolvedAvatarDto("figure:polar_bear:BA4734", "figure", "polar_bear", "avatar_polar_bear", "#BA4734"),
+            agentAvatar = ResolvedAvatarDto("figure:note_18:DC785B", "figure", "note_18", "avatar_note_18", "#DC785B"),
             preparedSession = VoicePreparedSessionDto(allowed = true, roomId = "room_acme", demo = true),
             mediaController = controller,
             onMinimize = {},

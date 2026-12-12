@@ -1,13 +1,10 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,7 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -28,8 +25,11 @@ import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsEdgeState
 import dev.oldwinter.lingerx.core.formatByteSize
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -90,8 +90,9 @@ fun SettingsEdgeAiScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadEdge() },
             )
@@ -116,15 +117,15 @@ fun SettingsEdgeAiScreen(
                 TownHairline()
                 val backendTier = EdgeGuardrailRules.backendTier(prefs.backend)
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_edge_backend_label))
-                SettingsDepthSegmentedBar(
+                TownSegmentedPill(
                     options = listOf(
                         "auto" to stringResource(R.string.sdepth_edge_backend_auto),
                         "builtin" to stringResource(R.string.sdepth_edge_backend_builtin),
                         "bridge" to stringResource(R.string.sdepth_edge_backend_bridge),
                     ),
                     selectedKey = backendTier,
-                    enabled = !state.busy,
                     onSelect = { nextTier ->
+                        if (state.busy || nextTier == backendTier) return@TownSegmentedPill
                         val nextBackend = when (nextTier) {
                             "builtin" -> "builtin"
                             "bridge" -> "llama_cpp"
@@ -140,6 +141,10 @@ fun SettingsEdgeAiScreen(
                         }
                         controller.updateEdgePrefs(prefs.copy(backend = nextBackend, bridgeUrl = nextUrl))
                     },
+                    width = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (!state.busy) 1f else 0.55f),
                 )
 
                 val hintRes = when {
@@ -154,7 +159,7 @@ fun SettingsEdgeAiScreen(
                 )
 
                 if (backendTier == "auto" && !status.bridgeReachable) {
-                    SettingsDepthCompactButton(
+                    TownCompactButton(
                         label = stringResource(
                             if (bridgeAdvancedOpen) {
                                 R.string.sdepth_edge_bridge_hide
@@ -185,12 +190,14 @@ fun SettingsEdgeAiScreen(
                             color = colors.danger,
                         )
                     }
-                    SettingsDepthCompactButton(
+                    TownCompactButton(
                         label = stringResource(
                             if (state.probing) R.string.sdepth_edge_probing else R.string.sdepth_edge_probe_btn,
                         ),
                         leadingIconRes = R.drawable.ic_town_refresh,
+                        loading = state.probing,
                         enabled = !state.probing && isLoopback,
+                        fillWidth = true,
                         onClick = {
                             controller.probeEdgeBridge(bridgeDraft) { nextEdge ->
                                 if (nextEdge.status.bridgeReachable) {
@@ -215,15 +222,18 @@ fun SettingsEdgeAiScreen(
         }
 
         if (prefs.enabled) {
-            // 2. Curated 4-Model Catalog
+            // 2. Curated 4-Model Catalog — flush rows separated by hairlines
             SettingsDepthCard(
                 title = stringResource(R.string.sdepth_edge_models_title, status.models.size),
                 subtitle = stringResource(R.string.sdepth_edge_models_sub),
+                spacing = 8.dp,
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    status.models.forEach { model ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    status.models.forEachIndexed { index, model ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         val modelBusy = state.busyModelId == model.id
-                        val shape = RoundedCornerShape(10.dp)
                         val dot = when (model.state.lowercase()) {
                             "loaded" -> colors.successDot
                             "ready" -> colors.infoDot
@@ -233,16 +243,13 @@ fun SettingsEdgeAiScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(shape)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, shape)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Column(
                                 modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
                                     text = model.displayName.ifBlank { model.id },
@@ -265,14 +272,14 @@ fun SettingsEdgeAiScreen(
                                 TownBadge(
                                     label = edgeModelStateLabel(model.state),
                                     dotColor = dot,
-                                    backgroundColor = colors.surface,
                                 )
                             }
-                            SettingsDepthCompactButton(
+                            TownCompactButton(
                                 label = stringResource(
                                     if (model.isLoaded) R.string.sdepth_edge_unload_btn else R.string.sdepth_edge_load_btn,
                                 ),
                                 primary = !model.isLoaded,
+                                loading = modelBusy,
                                 enabled = !modelBusy && state.busyModelId == null,
                                 fillWidth = false,
                                 onClick = {
@@ -295,47 +302,59 @@ fun SettingsEdgeAiScreen(
             ) {
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_edge_memory_label))
                 val normMem = EdgeGuardrailRules.normalizeMaxMemoryMb(prefs.maxMemoryMb)
-                SettingsDepthSegmentedBar(
+                TownSegmentedPill(
                     options = EdgeGuardrailRules.MEMORY_PRESETS_MB.map { mb ->
                         mb.toString() to stringResource(R.string.sdepth_edge_mem_mb, mb)
                     },
                     selectedKey = normMem.toString(),
-                    enabled = !state.busy,
                     onSelect = { key ->
+                        if (state.busy || key == normMem.toString()) return@TownSegmentedPill
                         key.toIntOrNull()?.let { mb ->
                             controller.updateEdgePrefs(prefs.copy(maxMemoryMb = mb))
                         }
                     },
+                    width = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (!state.busy) 1f else 0.55f),
                 )
 
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_edge_battery_label))
                 val normBat = EdgeGuardrailRules.normalizeMinBatteryPercent(prefs.minBatteryPercent)
-                SettingsDepthSegmentedBar(
+                TownSegmentedPill(
                     options = EdgeGuardrailRules.BATTERY_PRESETS_PCT.map { pct ->
                         pct.toString() to stringResource(R.string.sdepth_edge_bat_pct, pct)
                     },
                     selectedKey = normBat.toString(),
-                    enabled = !state.busy,
                     onSelect = { key ->
+                        if (state.busy || key == normBat.toString()) return@TownSegmentedPill
                         key.toIntOrNull()?.let { pct ->
                             controller.updateEdgePrefs(prefs.copy(minBatteryPercent = pct))
                         }
                     },
+                    width = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (!state.busy) 1f else 0.55f),
                 )
 
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_edge_thermal_label))
                 val normThermal = EdgeGuardrailRules.normalizeThermalGuard(prefs.thermalGuard)
-                SettingsDepthSegmentedBar(
+                TownSegmentedPill(
                     options = listOf(
                         "strict" to stringResource(R.string.sdepth_edge_thermal_strict),
                         "balanced" to stringResource(R.string.sdepth_edge_thermal_balanced),
                         "off" to stringResource(R.string.sdepth_edge_thermal_off),
                     ),
                     selectedKey = normThermal,
-                    enabled = !state.busy,
                     onSelect = { next ->
+                        if (state.busy || next == normThermal) return@TownSegmentedPill
                         controller.updateEdgePrefs(prefs.copy(thermalGuard = next))
                     },
+                    width = null,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .alpha(if (!state.busy) 1f else 0.55f),
                 )
 
                 if (status.telemetry.batteryPercent > 0 || status.telemetry.availableMemoryMb > 0) {
@@ -391,15 +410,22 @@ fun SettingsEdgeAiScreen(
                     onCheckedChange = { on -> controller.updateEdgePrefs(prefs.copy(draftGuardDisabled = !on)) },
                 )
                 if (!prefs.draftGuardDisabled) {
-                    SettingsDepthSegmentedBar(
+                    val normSecretMode = EdgeGuardrailRules.normalizeSecretGuardMode(prefs.secretGuardMode)
+                    TownSegmentedPill(
                         options = listOf(
                             "block" to stringResource(R.string.sdepth_edge_secret_block),
                             "warn" to stringResource(R.string.sdepth_edge_secret_warn),
                         ),
-                        selectedKey = EdgeGuardrailRules.normalizeSecretGuardMode(prefs.secretGuardMode),
-                        enabled = !state.busy,
-                        onSelect = { next -> controller.updateEdgePrefs(prefs.copy(secretGuardMode = next)) },
-                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+                        selectedKey = normSecretMode,
+                        onSelect = { next ->
+                            if (state.busy || next == normSecretMode) return@TownSegmentedPill
+                            controller.updateEdgePrefs(prefs.copy(secretGuardMode = next))
+                        },
+                        width = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 6.dp)
+                            .alpha(if (!state.busy) 1f else 0.55f),
                     )
                 }
                 TownHairline()

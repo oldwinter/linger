@@ -24,9 +24,10 @@
     <string name="workspace_unavailable_title">Workspaces Unavailable</string>
     <string name="workspace_unavailable_body">This host does not expose the Companion Workspace endpoint yet. Update LingerX Desktop or refresh to retry.</string>
     <string name="workspace_empty_none_title">No Workspaces Exposed</string>
-    <string name="workspace_empty_none_body">Open a local terminal session on your desktop or pass --workspace to expose repositories read-only.</string>
+    <string name="workspace_empty_none_body">Open a folder or terminal session in LingerX Desktop to browse repositories read-only from this Mobile App.</string>
 
     <!-- Files browser -->
+    <string name="workspace_files_search_a11y">Search files</string>
     <string name="workspace_files_search_placeholder">Filter files by name...</string>
     <string name="workspace_files_up_dir">Up one folder</string>
     <string name="workspace_files_folder_kind">Folder</string>
@@ -57,6 +58,8 @@
     <string name="workspace_file_filter_no_matches">No lines match your filter.</string>
     <string name="workspace_file_empty_body">This file is empty.</string>
     <string name="workspace_file_sensitive_error">This file is blocked by Companion Gateway secret protection.</string>
+    <string name="workspace_file_load_failed_title">Could not open file</string>
+    <string name="workspace_file_protected_title">Protected file</string>
 
     <!-- Git overview & changes -->
     <string name="workspace_git_loading">Loading Git status...</string>
@@ -100,6 +103,8 @@
     <string name="workspace_commits_header">Recent Commits (%1$d)</string>
     <string name="workspace_commits_empty_title">No Commits Found</string>
     <string name="workspace_commits_empty_body">This workspace has no recorded Git commit history yet.</string>
+    <string name="workspace_commit_sha_copied_toast">Commit SHA copied</string>
+    <string name="workspace_commit_copy_sha_a11y">Copy commit SHA %1$s</string>
     <string name="workspace_rel_just_now">Just now</string>
     <string name="workspace_rel_minutes">%1$dm ago</string>
     <string name="workspace_rel_hours">%1$dh ago</string>

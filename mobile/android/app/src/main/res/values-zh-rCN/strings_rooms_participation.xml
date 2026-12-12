@@ -11,4 +11,16 @@
     <string name="participation_leave_confirm">退出房间</string>
     <string name="participation_left_toast">已退出“%1$s”</string>
     <string name="participation_rejoined_toast">已重新加入“%1$s”</string>
+
+    <!-- Contextual empty states for Rooms filter tabs -->
+    <string name="rooms_empty_filter_show_all">显示全部</string>
+    <string name="rooms_empty_unread_title">全部已读</string>
+    <string name="rooms_empty_unread_body">当前没有未读房间。</string>
+    <string name="rooms_empty_working_title">暂无进行中的工作</string>
+    <string name="rooms_empty_working_body">有智能体运行或待确认请求的房间会显示在这里。</string>
+    <string name="rooms_empty_direct_title">暂无私聊房间</string>
+    <string name="rooms_empty_direct_body">可以随时与智能体或成员发起私聊。</string>
+    <string name="rooms_empty_groups_title">暂无群组房间</string>
+    <string name="rooms_empty_groups_body">创建一个房间，与成员和智能体一起协作。</string>
+    <string name="rooms_empty_archived_title">暂无已归档房间</string>
 </resources>

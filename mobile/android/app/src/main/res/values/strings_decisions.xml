@@ -34,6 +34,10 @@
     <!-- Common decision labels and actions -->
     <string name="decisions_requested_by">Requested by %1$s</string>
     <string name="decisions_outcome">Outcome: %1$s</string>
+    <string name="decisions_outcome_cancelled">Cancelled</string>
+    <string name="decisions_outcome_completed">Completed</string>
+    <string name="decisions_changes_one">1 change</string>
+    <string name="decisions_changes_count">%1$d changes</string>
     <string name="decisions_approve">Approve</string>
     <string name="decisions_approving">Approving...</string>
     <string name="decisions_deny">Deny</string>
@@ -103,6 +107,8 @@
     <string name="decisions_browser_use_builtin">Use Built-in Browser</string>
     <string name="decisions_open_computer_perms">Open Computer Permissions</string>
     <string name="decisions_configure_on_desktop_toast">Configure this in Settings or on your paired Desktop host.</string>
+    <string name="decisions_desktop_required_note">Complete this setup on your paired Desktop computer.</string>
+    <string name="decisions_desktop_apps_note">Manage connected apps on your paired Desktop computer.</string>
     <string name="decisions_connected_btn">Connected</string>
     <string name="decisions_share_links_label">Share links (comma separated)</string>
     <string name="decisions_share_links_placeholder">https://github.com/...</string>
@@ -275,22 +281,23 @@
     <string name="decisions_jury_guard_badge">%1$d GB Memory Guard</string>
     <string name="decisions_jury_guard_active_ratio">%1$d/%2$d active - %3$dx conc</string>
     <string name="decisions_jury_guard_24gb_hint">24 GB unified-memory guard active: single local model shared across personas (KV ceiling %1$s).</string>
-    <string name="decisions_jury_topic_label">DECISION TOPIC</string>
+    <string name="decisions_jury_topic_label">Decision topic</string>
     <string name="decisions_jury_topic_placeholder">What trade-off should the panel weigh...</string>
-    <string name="decisions_jury_context_label">BRIEF CONTEXT (OPTIONAL)</string>
+    <string name="decisions_jury_context_label">Brief context (optional)</string>
     <string name="decisions_jury_context_placeholder">Constraints, deadline, or target environment...</string>
-    <string name="decisions_jury_mode_label">EXECUTION TOPOLOGY</string>
+    <string name="decisions_jury_mode_label">Execution topology</string>
     <string name="decisions_jury_mode_single_local">Single local</string>
     <string name="decisions_jury_mode_hybrid_cloud">Hybrid + Airlock</string>
     <string name="decisions_jury_mode_multi_local">Multi-local</string>
-    <string name="decisions_jury_jurors_label">JUROR PERSONAS (SELECT 2-4)</string>
+    <string name="decisions_jury_jurors_label">Juror personas (select 2-4)</string>
     <string name="decisions_jury_preset_architect">Pragmatic Architect</string>
     <string name="decisions_jury_preset_pm">Sharp PM</string>
     <string name="decisions_jury_preset_security">Security Auditor</string>
     <string name="decisions_jury_preset_cost">Cost Controller</string>
     <string name="decisions_jury_run_btn">Run /jury panel</string>
     <string name="decisions_jury_running_btn">Deliberating...</string>
-    <string name="decisions_jury_preview_label">SINGLE-CARD VERDICT PREVIEW</string>
+    <string name="decisions_jury_requires_host_note">Connect to a paired Desktop host to run live /jury deliberations.</string>
+    <string name="decisions_jury_preview_label">Single-card verdict preview</string>
     <string name="decisions_jury_post_card_btn">Post single card</string>
     <string name="decisions_jury_posting_btn">Posting...</string>
     <string name="decisions_jury_posted_toast">Posted /jury verdict card</string>
@@ -311,8 +318,8 @@
     <string name="decisions_jury_airlock_redacted_badge">Airlock redacted %1$d item(s)</string>
     <string name="decisions_jury_expand_details">Juror breakdown (%1$d rounds)</string>
     <string name="decisions_jury_collapse_details">Hide breakdown (%1$d rounds)</string>
-    <string name="decisions_jury_section_consensus">CONSENSUS</string>
-    <string name="decisions_jury_section_divergences">DIVERGENCES</string>
-    <string name="decisions_jury_section_next_steps">NEXT STEPS</string>
+    <string name="decisions_jury_section_consensus">Consensus</string>
+    <string name="decisions_jury_section_divergences">Divergences</string>
+    <string name="decisions_jury_section_next_steps">Next steps</string>
     <string name="decisions_jury_guard_card_footnote">%1$s - %2$dx concurrency - KV delta %3$s</string>
 </resources>

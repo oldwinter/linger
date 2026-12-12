@@ -2,6 +2,7 @@ package dev.oldwinter.lingerx.ui.screens
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -45,7 +47,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,6 +74,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.ActorRefDto
 import dev.oldwinter.lingerx.core.ChatActionsController
 import dev.oldwinter.lingerx.core.ChatActionsUiState
 import dev.oldwinter.lingerx.core.DecisionCardDto
@@ -113,6 +118,7 @@ import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownMarkdownStyle
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
@@ -125,13 +131,60 @@ import dev.oldwinter.lingerx.ui.theme.TownAdaptiveLayout
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneId
+import java.util.Locale
 import kotlin.math.abs
 
-private val DefaultMentionNames = listOf("Scout", "Deal Modeler", "Research Analyst")
+/** Active trailing `@query` token detected in a composer draft. */
+internal data class AtMentionQuery(
+    val startIndex: Int,
+    val query: String,
+)
+
+/**
+ * Detects a trailing `@...` mention trigger token when `@` is at the start of [draft]
+ * or preceded by whitespace, and contains no whitespace after `@`.
+ * Email addresses like `user@example.com` return null because `@` is not preceded by whitespace.
+ */
+internal fun findActiveMentionQuery(draft: String): AtMentionQuery? {
+    if (draft.isEmpty()) return null
+    var i = draft.lastIndex
+    while (i >= 0 && !draft[i].isWhitespace()) {
+        i--
+    }
+    val tokenStart = i + 1
+    if (tokenStart >= draft.length || draft[tokenStart] != '@') return null
+    val query = draft.substring(tokenStart + 1)
+    if (query.contains('@')) return null
+    return AtMentionQuery(startIndex = tokenStart, query = query)
+}
+
+internal fun filterMentionMembers(members: List<ActorRefDto>, query: String): List<ActorRefDto> {
+    val needle = query.trim().lowercase(Locale.ROOT)
+    val nonBlank = members.filter { it.displayName.isNotBlank() }
+    if (needle.isEmpty()) return nonBlank
+    return nonBlank
+        .filter { it.displayName.lowercase(Locale.ROOT).contains(needle) }
+        .sortedWith(
+            compareByDescending<ActorRefDto> {
+                it.displayName.trim().lowercase(Locale.ROOT).startsWith(needle)
+            }.thenBy { it.displayName.lowercase(Locale.ROOT) },
+        )
+}
+
+internal fun insertMentionIntoDraft(
+    draft: String,
+    displayName: String,
+    activeQuery: AtMentionQuery,
+): String {
+    val start = activeQuery.startIndex.coerceIn(0, draft.length)
+    val prefix = draft.substring(0, start)
+    return "$prefix@$displayName "
+}
 
 /**
  * Locked Hybrid v2 Room Chat screen (Arm A — pure Desktop Town faithful):
@@ -183,7 +236,6 @@ fun RoomChatScreen(
     val chatActionsState by (chatActions?.uiState ?: fallbackActionsFlow).collectAsState()
 
     var draft by remember(detail.roomId) { mutableStateOf(detail.draft) }
-    var webEnabled by remember { mutableStateOf(false) }
     var showOptionsSheet by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var showSkillPicker by remember { mutableStateOf(false) }
@@ -206,8 +258,6 @@ fun RoomChatScreen(
     val justNowLabel = stringResource(R.string.common_just_now)
     val copiedToast = stringResource(R.string.common_copied)
     val longPressHint = stringResource(R.string.chat_actions_long_press_hint)
-    val webOnToast = stringResource(R.string.chat_web_on_toast)
-    val webOffToast = stringResource(R.string.chat_web_off_toast)
     val approvedToast = stringResource(R.string.chat_approval_approved_toast)
     val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
     val pinnedToast = stringResource(R.string.rooms_pinned_toast)
@@ -228,23 +278,91 @@ fun RoomChatScreen(
     val pinNotLoadedToast = stringResource(R.string.room_admin_pins_not_loaded_toast)
     var consumedFocusId by remember(detail.roomId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(detail.messages.size, focusMessageId) {
+    val isNearBottom by remember(listState) {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            if (totalItems == 0) {
+                true
+            } else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+                lastVisible != null && lastVisible.index >= totalItems - 2
+            }
+        }
+    }
+    var hasInitialScrolled by remember(detail.roomId) { mutableStateOf(false) }
+    var lastSeenMessageCount by remember(detail.roomId) { mutableIntStateOf(0) }
+    var lastMessageId by remember(detail.roomId) { mutableStateOf<String?>(null) }
+    var forceScrollOnNextMessage by remember(detail.roomId) { mutableStateOf(false) }
+    var unseenBelowCount by remember(detail.roomId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(isNearBottom) {
+        if (isNearBottom) {
+            unseenBelowCount = 0
+        }
+    }
+
+    LaunchedEffect(detail.roomId, detail.messages.size, detail.messages.lastOrNull()?.id, focusMessageId) {
+        val newestId = detail.messages.lastOrNull()?.id
         val pendingFocus = focusMessageId?.takeIf { it.isNotBlank() && it != consumedFocusId }
         if (pendingFocus != null) {
             val targetIdx = detail.messages.indexOfFirst { it.id == pendingFocus }
             if (targetIdx >= 0) {
                 consumedFocusId = pendingFocus
+                hasInitialScrolled = true
+                lastSeenMessageCount = detail.messages.size
+                lastMessageId = newestId
+                unseenBelowCount = 0
                 listState.animateScrollToItem(targetIdx)
+                return@LaunchedEffect
             } else if (detail.messages.isNotEmpty()) {
                 consumedFocusId = pendingFocus
                 onShowToast(pinNotLoadedToast, null, null)
             }
-        } else if (detail.messages.isNotEmpty()) {
-            listState.animateScrollToItem(detail.messages.lastIndex)
         }
+        if (detail.messages.isEmpty()) {
+            lastSeenMessageCount = 0
+            lastMessageId = null
+            unseenBelowCount = 0
+            return@LaunchedEffect
+        }
+        if (!hasInitialScrolled) {
+            listState.scrollToItem(detail.messages.lastIndex)
+            hasInitialScrolled = true
+            lastSeenMessageCount = detail.messages.size
+            lastMessageId = newestId
+            unseenBelowCount = 0
+            forceScrollOnNextMessage = false
+            return@LaunchedEffect
+        }
+        val delta = (detail.messages.size - lastSeenMessageCount).coerceAtLeast(0)
+        val hasNewTail = newestId != lastMessageId || delta > 0
+        if (forceScrollOnNextMessage) {
+            forceScrollOnNextMessage = false
+            unseenBelowCount = 0
+            listState.animateScrollToItem(detail.messages.lastIndex)
+        } else if (hasNewTail) {
+            if (isNearBottom) {
+                unseenBelowCount = 0
+                listState.animateScrollToItem(detail.messages.lastIndex)
+            } else {
+                unseenBelowCount += delta.coerceAtLeast(1)
+            }
+        }
+        lastSeenMessageCount = detail.messages.size
+        lastMessageId = newestId
     }
 
     val room = detail.room
+    val mentionableMembers = remember(room, currentActorId) {
+        buildList {
+            room?.memberPreview?.forEach { if (it.displayName.isNotBlank()) add(it) }
+            room?.directPeer?.takeIf { it.displayName.isNotBlank() }?.let { add(it) }
+        }
+            .distinctBy { it.id.ifBlank { it.displayName } }
+            .filter { currentActorId.isBlank() || it.id != currentActorId }
+            .sortedBy { if (it.kind.equals("human", ignoreCase = true)) 1 else 0 }
+    }
     val effectiveParentId = parentRoomId ?: room?.parentRoomId
     val isThreadView = !effectiveParentId.isNullOrBlank() || room?.kind.equals("thread", ignoreCase = true)
     val resolvedParentName = parentRoomName
@@ -317,6 +435,13 @@ fun RoomChatScreen(
         val uploadIds = chatActions?.takeReadyUploadIds(detail.roomId).orEmpty()
         if (toSend.isEmpty() && uploadIds.isEmpty()) return
         draft = ""
+        forceScrollOnNextMessage = true
+        unseenBelowCount = 0
+        if (detail.messages.isNotEmpty()) {
+            coroutineScope.launch {
+                listState.animateScrollToItem(detail.messages.lastIndex)
+            }
+        }
         if (onSendMessageWithUploads != null) {
             onSendMessageWithUploads(toSend, uploadIds)
         } else {
@@ -632,6 +757,71 @@ fun RoomChatScreen(
                             }
                         }
                     }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isNearBottom && detail.messages.isNotEmpty(),
+                        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.90f, animationSpec = tween(150)),
+                        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.90f, animationSpec = tween(120)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp),
+                    ) {
+                        val pillShape = TownTheme.shapes.pill
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = TownTheme.spacing.touchTarget)
+                                .clip(pillShape)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClickLabel = stringResource(R.string.chat_actions_scroll_to_bottom_a11y),
+                                ) {
+                                    haptics?.tick()
+                                    unseenBelowCount = 0
+                                    coroutineScope.launch {
+                                        if (detail.messages.isNotEmpty()) {
+                                            listState.animateScrollToItem(detail.messages.lastIndex)
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .height(34.dp)
+                                    .shadow(
+                                        elevation = if (colors.isDark) 6.dp else 3.dp,
+                                        shape = pillShape,
+                                        ambientColor = colors.ink.copy(alpha = 0.08f),
+                                        spotColor = colors.ink.copy(alpha = 0.08f),
+                                    )
+                                    .clip(pillShape)
+                                    .background(colors.surface)
+                                    .border(0.75.dp, colors.borderHairline, pillShape)
+                                    .padding(horizontal = if (unseenBelowCount > 0) 12.dp else 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (unseenBelowCount > 0) {
+                                    Text(
+                                        text = stringResource(R.string.chat_actions_new_messages_count, unseenBelowCount),
+                                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                    )
+                                }
+                                TownIcon(
+                                    resId = R.drawable.ic_town_chevron_down,
+                                    contentDescription = if (unseenBelowCount > 0) {
+                                        null
+                                    } else {
+                                        stringResource(R.string.chat_actions_scroll_to_bottom_a11y)
+                                    },
+                                    size = 15.dp,
+                                    tint = colors.ink,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -640,6 +830,32 @@ fun RoomChatScreen(
     val composerDeck: @Composable () -> Unit = {
         TownReadableContainer(maxWidth = adaptive.readableMaxWidth) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                when {
+                    room?.isArchived == true -> {
+                        TownNoticeBanner(
+                            message = stringResource(R.string.chat_actions_archived_banner),
+                            isError = false,
+                            isWarning = true,
+                            actionLabel = stringResource(R.string.room_admin_inspector_open_action),
+                            onAction = onOpenInspector,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                    room?.isLeft == true -> {
+                        TownNoticeBanner(
+                            message = stringResource(R.string.chat_actions_left_banner),
+                            isError = false,
+                            isWarning = false,
+                            actionLabel = stringResource(R.string.participation_swipe_rejoin),
+                            onAction = {
+                                onSetParticipation(RoomParticipation.JOINED)
+                                onShowToast(rejoinedToastFmt.format(room.name), null, null)
+                            },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+
                 // Pending photo/file upload chips directly above the floating composer
                 ComposerUploadChipRow(
                     uploads = roomUploads,
@@ -658,6 +874,16 @@ fun RoomChatScreen(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
                 } else {
+                    InlineMentionSuggestionStrip(
+                        draft = draft,
+                        members = mentionableMembers,
+                        actorAvatars = detail.actorAvatars,
+                        onSelectMember = { member, activeQuery ->
+                            val updated = insertMentionIntoDraft(draft, member.displayName, activeQuery)
+                            draft = updated
+                            onDraftChange(updated)
+                        },
+                    )
                     InlineSkillSuggestionStrip(
                         draft = draft,
                         skills = skillManifests,
@@ -677,18 +903,12 @@ fun RoomChatScreen(
                 DesktopMinimalComposer(
                     draft = draft,
                     canSend = canSendNow,
-                    webEnabled = webEnabled,
                     returnKeySends = returnKeySends,
                     onDraftChange = {
                         draft = it
                         onDraftChange(it)
                     },
                     onOpenAttach = { showAttachSheet = true },
-                    onToggleWeb = {
-                        val next = !webEnabled
-                        webEnabled = next
-                        onShowToast(if (next) webOnToast else webOffToast, null, null)
-                    },
                     onStartVoice = onStartVoice,
                     onSend = { sendCurrentDraft() },
                     modifier = Modifier
@@ -1055,7 +1275,7 @@ private fun RoomOptionsSheet(
         )
         if (room != null) {
             TownSheetActionRow(
-                iconRes = if (room.isLeft) R.drawable.ic_town_refresh else R.drawable.ic_town_archive,
+                iconRes = if (room.isLeft) R.drawable.ic_town_refresh else R.drawable.ic_town_leave,
                 label = stringResource(
                     if (room.isLeft) R.string.participation_rejoin_action else R.string.participation_leave_action,
                 ),
@@ -1099,22 +1319,22 @@ private fun ComposerAttachSheet(
         title = stringResource(R.string.chat_attach_title),
         contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
     ) {
-        // Quick @Mention row
-        Text(
-            text = stringResource(R.string.chat_attach_mention),
-            style = TownTheme.typography.eyebrow,
-            color = colors.inkMuted,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (agentMembers.isNotEmpty()) {
+        // Quick @Mention row backed strictly by real room agent members
+        if (agentMembers.isNotEmpty()) {
+            Text(
+                text = stringResource(R.string.chat_attach_mention),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 agentMembers.forEach { agent ->
                     QuickInsertChip(
                         label = "@${agent.displayName}",
@@ -1134,21 +1354,10 @@ private fun ComposerAttachSheet(
                         },
                     )
                 }
-            } else {
-                DefaultMentionNames.forEach { name ->
-                    QuickInsertChip(
-                        label = "@$name",
-                        isCode = false,
-                        onClick = {
-                            haptics?.tick()
-                            onInsertMention(name)
-                        },
-                    )
-                }
             }
-        }
 
-        Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(10.dp))
+        }
 
         // Quick /Skill row backed by libraryScope.skillManifests
         Text(
@@ -1302,6 +1511,8 @@ private fun OwnMessageBubble(
                         },
                     )
                     .combinedClickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
                         onClick = {},
                         onLongClickLabel = longPressHint,
                         onLongClick = onLongPress,
@@ -1420,6 +1631,8 @@ private fun PeerMessageRow(
                     .clip(TownTheme.shapes.bubble)
                     .background(colors.bubblePeer)
                     .combinedClickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
                         onClick = {},
                         onLongClickLabel = longPressHint,
                         onLongClick = onLongPress,
@@ -1580,14 +1793,80 @@ fun InlineApprovalMessageRow(
 }
 
 @Composable
+private fun InlineMentionSuggestionStrip(
+    draft: String,
+    members: List<ActorRefDto>,
+    actorAvatars: Map<String, ResolvedAvatarDto>,
+    onSelectMember: (ActorRefDto, AtMentionQuery) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeQuery = remember(draft) { findActiveMentionQuery(draft) }
+    val matches = remember(members, activeQuery) {
+        if (activeQuery == null) emptyList() else filterMentionMembers(members, activeQuery.query)
+    }
+    val visible = activeQuery != null && matches.isNotEmpty()
+
+    AnimatedVisibility(visible = visible, modifier = modifier.fillMaxWidth()) {
+        val colors = TownTheme.colors
+        val haptics = TownTheme.haptics
+        val query = activeQuery ?: return@AnimatedVisibility
+        val shape = RoundedCornerShape(12.dp)
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .clip(shape)
+                .background(colors.surface)
+                .border(0.75.dp, colors.borderHairline, shape)
+                .padding(vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_actions_mention_inline_label),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                matches.take(8).forEach { member ->
+                    QuickInsertChip(
+                        label = "@${member.displayName}",
+                        isCode = false,
+                        leading = {
+                            TownActorAvatar(
+                                actor = member,
+                                actorAvatars = actorAvatars,
+                                size = 20.dp,
+                                cornerRadius = 5.dp,
+                                cutoutColor = colors.muted,
+                            )
+                        },
+                        onClick = {
+                            haptics?.tick()
+                            onSelectMember(member, query)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DesktopMinimalComposer(
     draft: String,
     canSend: Boolean,
-    webEnabled: Boolean,
     returnKeySends: Boolean,
     onDraftChange: (String) -> Unit,
     onOpenAttach: () -> Unit,
-    onToggleWeb: () -> Unit,
     onStartVoice: () -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1601,8 +1880,8 @@ private fun DesktopMinimalComposer(
             .shadow(
                 elevation = if (colors.isDark) 6.dp else 3.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.05f),
-                spotColor = Color.Black.copy(alpha = 0.05f),
+                ambientColor = colors.ink.copy(alpha = 0.08f),
+                spotColor = colors.ink.copy(alpha = 0.08f),
             )
             .clip(shape)
             .background(colors.surface)
@@ -1649,24 +1928,13 @@ private fun DesktopMinimalComposer(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ComposerCircleButton(
-                    iconRes = R.drawable.ic_town_plus,
-                    contentDescription = stringResource(R.string.chat_attach_a11y),
-                    containerColor = colors.muted,
-                    tint = colors.ink,
-                    onClick = onOpenAttach,
-                )
-                ComposerCircleButton(
-                    iconRes = R.drawable.ic_town_globe,
-                    contentDescription = stringResource(R.string.chat_web_a11y),
-                    containerColor = if (webEnabled) colors.mutedHover else Color.Transparent,
-                    tint = if (webEnabled) colors.ink else colors.inkMuted,
-                    onClick = onToggleWeb,
-                )
-            }
+            ComposerCircleButton(
+                iconRes = R.drawable.ic_town_plus,
+                contentDescription = stringResource(R.string.chat_attach_a11y),
+                containerColor = colors.muted,
+                tint = colors.ink,
+                onClick = onOpenAttach,
+            )
 
             Spacer(Modifier.weight(1f))
 

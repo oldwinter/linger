@@ -23,6 +23,8 @@
     <string name="wiki_graph_empty_title">No graph nodes yet</string>
     <string name="wiki_graph_empty_body">Refresh your Personal Wiki to extract entity nodes and cross-links.</string>
     <string name="wiki_pages_empty">No Personal Wiki pages published yet. Tap Refresh Wiki to build your knowledge base.</string>
+    <string name="wiki_pages_filtered_empty">No wiki pages in this category.</string>
+    <string name="wiki_format_markdown">Markdown</string>
     <string name="wiki_connected_pages">Connected Pages</string>
     <string name="wiki_jump_a11y">Jump to %1$s</string>
     <string name="wiki_body_empty">No body content captured for this page yet.</string>
@@ -65,6 +67,8 @@
     <string name="memory_status_failed">Failed</string>
     <string name="memory_status_loading">Loading</string>
     <string name="memory_stop_capture">Stop Capture</string>
+    <string name="memory_stop_capture_confirm_title">Stop voice capture?</string>
+    <string name="memory_stop_capture_confirm_body">Live transcription and audio recording will end for this session.</string>
     <string name="memory_retry_recovery">Retry Transcript Recovery</string>
     <string name="memory_gaps_badge">%1$d gaps</string>
     <string name="memory_recorded_audio">Recorded Audio</string>
@@ -74,12 +78,16 @@
     <string name="memory_play">Play</string>
     <string name="memory_pause">Pause</string>
     <string name="memory_stop_audio">Stop</string>
+    <string name="memory_audio_rewind_15_a11y">Rewind 15 seconds</string>
+    <string name="memory_audio_forward_15_a11y">Forward 15 seconds</string>
+    <string name="memory_audio_speed_a11y">Playback speed %1$s</string>
     <string name="memory_status_playing">Playing recording</string>
     <string name="memory_status_paused">Paused</string>
     <string name="memory_status_stopped">Stopped</string>
     <string name="memory_status_ready">Ready to play</string>
     <string name="memory_err_audio_format">Audio format (%1$s) cannot play on this device. Transcript and Q&amp;A remain available below.</string>
     <string name="memory_err_playback">Audio playback unavailable: %1$s</string>
+    <string name="memory_err_unknown">unknown error</string>
     <string name="memory_transcript_title">Transcript (%1$d)</string>
     <string name="memory_transcript_live_badge">Live</string>
     <string name="memory_transcript_waiting">Waiting for speech transcript segments...</string>

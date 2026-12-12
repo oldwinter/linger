@@ -1,7 +1,9 @@
 package dev.oldwinter.lingerx.ui.components
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.Lifecycle
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DecisionCardDto
@@ -12,6 +14,7 @@ import dev.oldwinter.lingerx.ui.theme.TownLightColors
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -140,5 +143,35 @@ class DecisionCardViewsLogicTest {
                 btnBg != Color.Transparent && btnBg != colors.dangerSoft,
             )
         }
+    }
+
+    @Test
+    fun resolveOutcomeLabelRes_mapsKnownDecisionOutcomesAndReturnsNullForCustomValues() {
+        assertEquals(R.string.decisions_status_approved, resolveOutcomeLabelRes("approved"))
+        assertEquals(R.string.decisions_status_denied, resolveOutcomeLabelRes(" DENIED "))
+        assertEquals(R.string.decisions_status_skipped, resolveOutcomeLabelRes("skipped"))
+        assertEquals(R.string.decisions_status_expired, resolveOutcomeLabelRes("expired"))
+        assertEquals(R.string.decisions_outcome_cancelled, resolveOutcomeLabelRes("cancelled"))
+        assertEquals(R.string.decisions_outcome_cancelled, resolveOutcomeLabelRes("canceled"))
+        assertEquals(R.string.decisions_outcome_completed, resolveOutcomeLabelRes("completed"))
+        assertEquals(R.string.decisions_status_done, resolveOutcomeLabelRes("done"))
+        assertNull(resolveOutcomeLabelRes("custom_server_note"))
+    }
+
+    @Test
+    fun clampLightboxOffset_boundsZoomedPanAndResetsAtScaleOne() {
+        val box = IntSize(width = 1000, height = 2000)
+        assertEquals(Offset.Zero, clampLightboxOffset(Offset(120f, -80f), scale = 1f, containerSize = box))
+        assertEquals(Offset.Zero, clampLightboxOffset(Offset(120f, -80f), scale = 2f, containerSize = IntSize.Zero))
+
+        // At scale = 2.0, maxX = 500, maxY = 1000
+        assertEquals(
+            Offset(500f, -1000f),
+            clampLightboxOffset(Offset(900f, -1500f), scale = 2f, containerSize = box),
+        )
+        assertEquals(
+            Offset(-250f, 400f),
+            clampLightboxOffset(Offset(-250f, 400f), scale = 2f, containerSize = box),
+        )
     }
 }

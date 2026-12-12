@@ -3,7 +3,7 @@
  * Repeatable Android resource generator for LingerX Mobile (Option B / Hybrid v2).
  *
  * Syncs:
- *   1. All 24 curated 512x512 WebP agent avatars -> res/drawable-nodpi/avatar_<name>.webp
+ *   1. All 81 curated music SVG agent avatars     -> res/drawable/avatar_<name>.xml (48dp VectorDrawable)
  *   2. Brand mark & adaptive launcher icons       -> res/drawable-nodpi/, res/mipmap-*
  *   3. Curated @hugeicons/core-free-icons SVGs    -> res/drawable/ic_town_*.xml (24dp VectorDrawable)
  *   4. Base window / launcher color resources     -> res/values/colors.xml, res/values-night/colors.xml
@@ -44,36 +44,34 @@ const geistWoff2Src = path.join(
 );
 
 /**
- * Canonical 24-character gallery order matching:
+ * Canonical 81-character music gallery order matching:
  * - apps/web/src/features/rooms/members/agent-avatar.ts
- * - apps/teamhub/internal/studio/projection.go
+ * - mobile/corebridge/avatars.go
+ * Three families ("note", "beat", "band") x 27, interleaved (order is hash-significant).
  */
-const CANONICAL_AVATARS = [
-  "panther",
-  "pelican",
-  "chameleon",
-  "dandelion",
-  "hermit_crab",
-  "polar_bear",
-  "giraffe",
-  "fox",
-  "stingray",
-  "kiwi",
-  "lavender",
-  "moose",
-  "axolotl",
-  "crane",
-  "narwhal",
-  "cotton_boll",
-  "octopus",
-  "pitcher_plant",
-  "zebra",
-  "whale",
-  "broccoli",
-  "meerkat",
-  "starfish",
-  "frog",
-];
+const AVATAR_FAMILIES = ["note", "beat", "band"];
+const AVATAR_COUNT_PER_FAMILY = 27;
+const CANONICAL_AVATARS = Array.from(
+  { length: AVATAR_FAMILIES.length * AVATAR_COUNT_PER_FAMILY },
+  (_, index) => {
+    const family = AVATAR_FAMILIES[index % AVATAR_FAMILIES.length];
+    const num = String(Math.floor(index / AVATAR_FAMILIES.length) + 1).padStart(
+      2,
+      "0",
+    );
+    return `${family}_${num}`;
+  },
+);
+
+const MAX_ANDROID_PATH_DATA_BYTES = 32766;
+const SUPPORTED_AVATAR_SVG_TAGS = new Set([
+  "svg",
+  "defs",
+  "clipPath",
+  "rect",
+  "g",
+  "path",
+]);
 
 /**
  * Curated Town UI icons exported directly from @hugeicons/core-free-icons.
@@ -94,6 +92,7 @@ const TOWN_ICONS = [
   ["back", "ArrowLeft01Icon"],
   ["chevron_right", "ArrowRight01Icon"],
   ["chevron_down", "ArrowDown01Icon"],
+  ["chevron_up", "ArrowUp01Icon"],
   ["more_horiz", "MoreHorizontalIcon"],
   ["close", "Cancel01Icon"],
   ["check", "Tick02Icon"],
@@ -106,6 +105,9 @@ const TOWN_ICONS = [
   ["image", "Image01Icon"],
   ["keyboard", "KeyboardIcon"],
   ["copy", "Copy01Icon"],
+  ["link", "Link01Icon"],
+  ["eye", "ViewIcon"],
+  ["eye_off", "ViewOffIcon"],
   // Voice & media
   ["phone", "Call02Icon"],
   ["phone_off", "CallEnd01Icon"],
@@ -117,9 +119,15 @@ const TOWN_ICONS = [
   ["subtitles", "SubtitleIcon"],
   ["play", "PlayIcon"],
   ["pause", "PauseIcon"],
+  ["skip_prev", "PreviousIcon"],
+  ["skip_next", "NextIcon"],
+  ["rewind_15", "GoBackward15SecIcon"],
+  ["forward_15", "GoForward15SecIcon"],
   // Rooms & actions
   ["pin", "PinIcon"],
   ["archive", "ArchiveIcon"],
+  ["leave", "Logout01Icon"],
+  ["history", "Clock01Icon"],
   ["trash", "Delete02Icon"],
   ["sparkles", "SparklesIcon"],
   // Pairing, security & transport
@@ -276,28 +284,244 @@ function renderVectorDrawable(exportName, nodes) {
   ].join("\n");
 }
 
-function syncAvatars() {
-  const dstDir = path.join(resRoot, "drawable-nodpi");
-  ensureDir(dstDir);
-  const diskWebps = fs
-    .readdirSync(avatarsSrcDir)
-    .filter((f) => f.endsWith(".webp"))
-    .map((f) => f.replace(/\.webp$/, ""))
-    .sort();
-  const expected = [...CANONICAL_AVATARS].sort();
-  if (JSON.stringify(diskWebps) !== JSON.stringify(expected)) {
+function parseXmlAttrs(attrText) {
+  const attrs = {};
+  for (const match of attrText.matchAll(/([a-zA-Z0-9:_-]+)="([^"]*)"/g)) {
+    attrs[match[1]] = match[2];
+  }
+  return attrs;
+}
+
+function normalizeSvgFillColor(rawFill, fileName) {
+  const trimmed = String(rawFill ?? "").trim();
+  const six = /^#([0-9a-fA-F]{6})$/.exec(trimmed);
+  if (six) {
+    return `#FF${six[1].toUpperCase()}`;
+  }
+  const three = /^#([0-9a-fA-F]{3})$/.exec(trimmed);
+  if (three) {
+    const [r, g, b] = three[1].toUpperCase();
+    return `#FF${r}${r}${g}${g}${b}${b}`;
+  }
+  throw new Error(
+    `Unsupported SVG fill color "${rawFill}" in avatar ${fileName}.svg`,
+  );
+}
+
+function fmtTransformNum(n) {
+  const normalized = Object.is(n, -0) || Math.abs(n) < 1e-9 ? 0 : n;
+  return fmtNum(normalized);
+}
+
+function renderAvatarVectorDrawable(name, svgText) {
+  for (const tagMatch of svgText.matchAll(/<([a-zA-Z][a-zA-Z0-9:_-]*)\b/g)) {
+    const tag = tagMatch[1];
+    if (!SUPPORTED_AVATAR_SVG_TAGS.has(tag)) {
+      throw new Error(`Unsupported SVG tag <${tag}> in avatar ${name}.svg`);
+    }
+  }
+
+  const svgOpenMatch = /<svg\b([^>]*)>/.exec(svgText);
+  if (!svgOpenMatch) {
+    throw new Error(`Missing <svg> root in avatar ${name}.svg`);
+  }
+  const svgAttrs = parseXmlAttrs(svgOpenMatch[1]);
+  const viewBox = (svgAttrs.viewBox ?? "").trim().split(/\s+/).map(Number);
+  if (
+    viewBox.length !== 4 ||
+    viewBox[0] !== 0 ||
+    viewBox[1] !== 0 ||
+    !Number.isFinite(viewBox[2]) ||
+    !Number.isFinite(viewBox[3]) ||
+    viewBox[2] <= 0 ||
+    viewBox[3] <= 0
+  ) {
     throw new Error(
-      `Avatar catalog drift: expected ${expected.join(",")}, found ${diskWebps.join(",")}`,
+      `Unexpected viewBox "${svgAttrs.viewBox}" in avatar ${name}.svg`,
     );
   }
+  const [, , viewportWidth, viewportHeight] = viewBox;
+
+  const clipRectMatch =
+    /<clipPath\b[^>]*id="frame-clip"[^>]*>\s*<rect\b([^>]*?)\s*\/>\s*<\/clipPath>/.exec(
+      svgText,
+    );
+  if (!clipRectMatch) {
+    throw new Error(`Missing frame-clip <rect> in avatar ${name}.svg`);
+  }
+  const clipRectAttrs = parseXmlAttrs(clipRectMatch[1]);
+  const clipPathData = svgPrimitiveToPathData("rect", clipRectAttrs);
+
+  const gTags = [...svgText.matchAll(/<g\b([^>]*)>/g)].map((m) =>
+    parseXmlAttrs(m[1]),
+  );
+  if (gTags.length < 1 || gTags.length > 2) {
+    throw new Error(
+      `Expected 1 or 2 <g> groups in avatar ${name}.svg, found ${gTags.length}`,
+    );
+  }
+  let transform = null;
+  for (const gAttrs of gTags) {
+    if (!gAttrs.transform) continue;
+    const tMatch =
+      /^translate\(\s*([-+]?\d*\.?\d+)\s*,\s*([-+]?\d*\.?\d+)\s*\)\s+scale\(\s*([-+]?\d*\.?\d+)\s*\)$/.exec(
+        gAttrs.transform.trim(),
+      );
+    if (!tMatch) {
+      throw new Error(
+        `Unsupported <g> transform "${gAttrs.transform}" in avatar ${name}.svg`,
+      );
+    }
+    const tx = Number(tMatch[1]);
+    const ty = Number(tMatch[2]);
+    const scale = Number(tMatch[3]);
+    if (
+      !Number.isFinite(tx) ||
+      !Number.isFinite(ty) ||
+      !Number.isFinite(scale)
+    ) {
+      throw new Error(
+        `Non-finite transform "${gAttrs.transform}" in avatar ${name}.svg`,
+      );
+    }
+    transform = {
+      tx: Object.is(tx, -0) || Math.abs(tx) < 1e-9 ? 0 : tx,
+      ty: Object.is(ty, -0) || Math.abs(ty) < 1e-9 ? 0 : ty,
+      scale,
+    };
+  }
+
+  const allPathOpens = (svgText.match(/<path\b/g) ?? []).length;
+  const pathMatches = [...svgText.matchAll(/<path\b([^>]*?)\s*\/>/g)];
+  if (pathMatches.length === 0 || pathMatches.length !== allPathOpens) {
+    throw new Error(
+      `Unexpected <path> structure in avatar ${name}.svg (self-closing=${pathMatches.length}, total=${allPathOpens})`,
+    );
+  }
+
+  const hasNonIdentityTransform =
+    transform !== null &&
+    (transform.tx !== 0 || transform.ty !== 0 || transform.scale !== 1);
+  const pathIndent = hasNonIdentityTransform ? "            " : "        ";
+  const attrIndent = `${pathIndent}    `;
+
+  const pathElements = pathMatches.map((match) => {
+    const attrs = parseXmlAttrs(match[1]);
+    if (attrs.transform) {
+      throw new Error(
+        `Unexpected path-level transform "${attrs.transform}" in avatar ${name}.svg`,
+      );
+    }
+    const pathData = attrs.d;
+    if (!pathData) {
+      throw new Error(`Missing path d attribute in avatar ${name}.svg`);
+    }
+    const byteLen = Buffer.byteLength(pathData, "utf8");
+    if (byteLen > MAX_ANDROID_PATH_DATA_BYTES) {
+      throw new Error(
+        `Path data in avatar ${name}.svg exceeds Android AAPT2 limit (${byteLen} > ${MAX_ANDROID_PATH_DATA_BYTES} B)`,
+      );
+    }
+    const fillColor = normalizeSvgFillColor(attrs.fill, name);
+    const xmlAttrs = [`android:fillColor="${fillColor}"`];
+    if (attrs["fill-rule"] === "evenodd") {
+      xmlAttrs.push('android:fillType="evenOdd"');
+    } else if (attrs["fill-rule"] && attrs["fill-rule"] !== "nonzero") {
+      throw new Error(
+        `Unsupported fill-rule "${attrs["fill-rule"]}" in avatar ${name}.svg`,
+      );
+    }
+    xmlAttrs.push(`android:pathData="${escapeXml(pathData)}"`);
+    return `${pathIndent}<path\n${attrIndent}${xmlAttrs.join(`\n${attrIndent}`)} />`;
+  });
+
+  const groupLines = [
+    "    <group>",
+    "        <clip-path",
+    `            android:pathData="${escapeXml(clipPathData)}" />`,
+  ];
+  if (hasNonIdentityTransform) {
+    groupLines.push(
+      "        <group",
+      `            android:translateX="${fmtTransformNum(transform.tx)}"`,
+      `            android:translateY="${fmtTransformNum(transform.ty)}"`,
+      `            android:scaleX="${fmtTransformNum(transform.scale)}"`,
+      `            android:scaleY="${fmtTransformNum(transform.scale)}">`,
+      ...pathElements,
+      "        </group>",
+    );
+  } else {
+    groupLines.push(...pathElements);
+  }
+  groupLines.push("    </group>");
+
+  return [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    `<!-- Generated from apps/web/public/agent-avatars/${name}.svg by mobile/scripts/sync-android-assets.mjs -->`,
+    '<vector xmlns:android="http://schemas.android.com/apk/res/android"',
+    '    android:width="48dp"',
+    '    android:height="48dp"',
+    `    android:viewportWidth="${fmtNum(viewportWidth)}"`,
+    `    android:viewportHeight="${fmtNum(viewportHeight)}">`,
+    ...groupLines,
+    "</vector>",
+    "",
+  ].join("\n");
+}
+
+function syncAvatars() {
+  const dstDir = path.join(resRoot, "drawable");
+  const legacyNodpiDir = path.join(resRoot, "drawable-nodpi");
+  ensureDir(dstDir);
+
+  const diskSvgs = fs
+    .readdirSync(avatarsSrcDir)
+    .filter((f) => f.endsWith(".svg"))
+    .map((f) => f.replace(/\.svg$/, ""))
+    .sort();
+  const expected = [...CANONICAL_AVATARS].sort();
+  if (JSON.stringify(diskSvgs) !== JSON.stringify(expected)) {
+    throw new Error(
+      `Avatar catalog drift: expected ${expected.length} SVGs, found ${diskSvgs.length} (${diskSvgs.join(",")})`,
+    );
+  }
+
+  const canonicalXmlNames = new Set(
+    CANONICAL_AVATARS.map((name) => `avatar_${name}.xml`),
+  );
   let totalBytes = 0;
   for (const name of CANONICAL_AVATARS) {
-    const src = path.join(avatarsSrcDir, `${name}.webp`);
-    const dst = path.join(dstDir, `avatar_${name}.webp`);
-    fs.copyFileSync(src, dst);
+    const src = path.join(avatarsSrcDir, `${name}.svg`);
+    const dst = path.join(dstDir, `avatar_${name}.xml`);
+    const svgText = fs.readFileSync(src, "utf8");
+    const xml = renderAvatarVectorDrawable(name, svgText);
+    fs.writeFileSync(dst, xml, "utf8");
     totalBytes += fs.statSync(dst).size;
   }
-  return { count: CANONICAL_AVATARS.length, totalBytes };
+
+  // Remove any stale avatar_*.xml not in the canonical 81-character set.
+  for (const file of fs.readdirSync(dstDir)) {
+    if (
+      file.startsWith("avatar_") &&
+      file.endsWith(".xml") &&
+      !canonicalXmlNames.has(file)
+    ) {
+      fs.rmSync(path.join(dstDir, file), { force: true });
+    }
+  }
+
+  // Clean up retired 24 animal WebP avatars from drawable-nodpi.
+  let removedWebps = 0;
+  if (fs.existsSync(legacyNodpiDir)) {
+    for (const file of fs.readdirSync(legacyNodpiDir)) {
+      if (file.startsWith("avatar_") && file.endsWith(".webp")) {
+        fs.rmSync(path.join(legacyNodpiDir, file), { force: true });
+        removedWebps++;
+      }
+    }
+  }
+
+  return { count: CANONICAL_AVATARS.length, totalBytes, removedWebps };
 }
 
 function syncBrandAndLauncher() {
@@ -466,6 +690,15 @@ function trySyncGeistFont() {
 }
 
 function main() {
+  const iconsOnly = process.argv.includes("--icons-only");
+  if (iconsOnly) {
+    const icons = syncIcons();
+    process.stdout.write(
+      `Synced Android icons into ${path.relative(repoRoot, resRoot)}: ${icons.count} VectorDrawables (${icons.totalBytes} B)\n`,
+    );
+    return;
+  }
+
   const avatars = syncAvatars();
   const brand = syncBrandAndLauncher();
   const icons = syncIcons();
@@ -473,7 +706,7 @@ function main() {
 
   const summary = [
     `Synced Android resources into ${path.relative(repoRoot, resRoot)}:`,
-    `  avatars : ${avatars.count} files (${avatars.totalBytes} B)`,
+    `  avatars : ${avatars.count} VectorDrawables (${avatars.totalBytes} B, removed ${avatars.removedWebps} retired WebPs)`,
     `  brand   : ${brand.count} files (${brand.totalBytes} B)`,
     `  icons   : ${icons.count} VectorDrawables (${icons.totalBytes} B)`,
     font.status === "generated"

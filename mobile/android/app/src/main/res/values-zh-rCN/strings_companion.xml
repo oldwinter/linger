@@ -41,8 +41,10 @@
     <string name="companion_briefing_speaker_co_host">搭档</string>
     <string name="companion_briefing_speaker_another_me">Another Me</string>
     <string name="companion_briefing_prev_a11y">上一章</string>
+    <string name="companion_briefing_rewind_15_a11y">快退 15 秒</string>
     <string name="companion_briefing_play_a11y">播放本章节</string>
     <string name="companion_briefing_pause_a11y">暂停播放</string>
+    <string name="companion_briefing_forward_15_a11y">快进 15 秒</string>
     <string name="companion_briefing_next_a11y">下一章</string>
     <string name="companion_briefing_speed_a11y">播放倍速 %1$s</string>
     <string name="companion_briefing_barge_placeholder">就当前章节向 Another Me 插话提问…</string>
@@ -68,7 +70,11 @@
     <string name="companion_quicktalk_beat_queued">已排队</string>
     <string name="companion_quicktalk_tap_to_talk">点击开始录音</string>
     <string name="companion_quicktalk_tap_to_send">停止并提问</string>
+    <string name="companion_quicktalk_tap_to_transcribe">停止并转写</string>
+    <string name="companion_quicktalk_review_before_send">发送前先确认文字</string>
+    <string name="companion_quicktalk_open_settings">前往设置</string>
     <string name="companion_quicktalk_recording_hint">正在聆听… 再次点击即可转写并发送（最长 60 秒）</string>
+    <string name="companion_quicktalk_recording_review_hint">正在聆听… 点击「停止并转写」可先编辑再发送（最长 60 秒）</string>
     <string name="companion_quicktalk_transcribing_hint">正在转写语音片段…</string>
     <string name="companion_quicktalk_submitting_hint">正在向 Another Me 发送问题…</string>
     <string name="companion_quicktalk_text_placeholder">或直接输入想问的内容…</string>
@@ -93,7 +99,7 @@
 
     <!-- Pinned Widget Cards -->
     <string name="companion_pinned_title">置顶卡片</string>
-    <string name="companion_pinned_capacity">%1$d/%2$d 张卡片 - 桌面 %3$d/%4$d</string>
+    <string name="companion_pinned_capacity">%1$d/%2$d 张卡片 · 桌面 %3$d/%4$d</string>
     <string name="companion_pinned_create_a11y">新建置顶卡片</string>
     <string name="companion_pinned_filter_all">全部 (%1$d)</string>
     <string name="companion_pinned_filter_desktop">桌面置顶 (%1$d/%2$d)</string>
@@ -126,6 +132,8 @@
     <string name="companion_pinned_tone_danger">告警</string>
     <string name="companion_pinned_desktop_toggle">桌面悬浮置顶</string>
     <string name="companion_pinned_desktop_toggle_sub">已使用 %1$d / %2$d 个桌面名额</string>
+    <string name="companion_pinned_desktop_limit_reached">桌面置顶名额已满（%1$d/%2$d），请先取消其他卡片置顶。</string>
+    <string name="companion_pinned_metric_incomplete_warn">请为每条指标同时填写指标名和数值，或移除未填完整的指标行后再保存。</string>
     <string name="companion_pinned_save_btn">保存修改</string>
     <string name="companion_pinned_create_btn">创建卡片</string>
     <string name="companion_pinned_delete_btn">删除卡片</string>

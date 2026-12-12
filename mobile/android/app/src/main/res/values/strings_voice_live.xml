@@ -17,6 +17,7 @@
     <string name="voice_live_perm_allow">Allow microphone</string>
     <string name="voice_live_perm_denied_title">Microphone permission denied</string>
     <string name="voice_live_perm_denied_body">Microphone access is turned off. Allow it in system settings or try again.</string>
+    <string name="voice_live_perm_permanently_denied_body">Microphone access is disabled in system settings. Open settings to enable it, or switch back to chat.</string>
     <string name="voice_live_perm_open_settings">Open settings</string>
 
     <!-- Voice Media Policy blocked states -->

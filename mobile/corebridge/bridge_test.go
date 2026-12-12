@@ -99,17 +99,26 @@ func (f *fakeHostBridge) hasEvent(typ string) bool {
 }
 
 func TestAvatarCanonicalOrderAndDeterministicHash(t *testing.T) {
-	if len(CanonicalAgentAvatarKeys) != 24 {
-		t.Fatalf("expected 24 canonical avatars, got %d", len(CanonicalAgentAvatarKeys))
+	if len(CanonicalAgentAvatarKeys) != 81 {
+		t.Fatalf("expected 81 canonical avatars, got %d", len(CanonicalAgentAvatarKeys))
 	}
-	if CanonicalAgentAvatarKeys[0] != "figure:panther:3B6969" {
+	if CanonicalAgentAvatarKeys[0] != "figure:note_01:DA785A" {
 		t.Fatalf("unexpected first avatar: %s", CanonicalAgentAvatarKeys[0])
 	}
-	if CanonicalAgentAvatarKeys[5] != "figure:polar_bear:BA4734" {
-		t.Fatalf("unexpected polar_bear index 5: %s", CanonicalAgentAvatarKeys[5])
+	if CanonicalAgentAvatarKeys[1] != "figure:beat_01:DA785A" {
+		t.Fatalf("unexpected second avatar: %s", CanonicalAgentAvatarKeys[1])
 	}
-	if CanonicalAgentAvatarKeys[23] != "figure:frog:4A644E" {
-		t.Fatalf("unexpected last avatar: %s", CanonicalAgentAvatarKeys[23])
+	if CanonicalAgentAvatarKeys[2] != "figure:band_01:DA785A" {
+		t.Fatalf("unexpected third avatar: %s", CanonicalAgentAvatarKeys[2])
+	}
+	if CanonicalAgentAvatarKeys[39] != "figure:note_14:393A44" {
+		t.Fatalf("unexpected note_14 index 39: %s", CanonicalAgentAvatarKeys[39])
+	}
+	if CanonicalAgentAvatarKeys[79] != "figure:beat_27:698470" {
+		t.Fatalf("unexpected beat_27 index 79: %s", CanonicalAgentAvatarKeys[79])
+	}
+	if CanonicalAgentAvatarKeys[80] != "figure:band_27:5673B0" {
+		t.Fatalf("unexpected last avatar: %s", CanonicalAgentAvatarKeys[80])
 	}
 
 	// Verify exact hash*31 parity with apps/web/src/features/rooms/members/agent-avatar.ts.
@@ -118,29 +127,48 @@ func TestAvatarCanonicalOrderAndDeterministicHash(t *testing.T) {
 	for _, r := range seed {
 		expected = expected*31 + uint32(r)
 	}
-	wantKey := CanonicalAgentAvatarKeys[int(expected%24)]
+	wantKey := CanonicalAgentAvatarKeys[int(expected%81)]
 	if got := AvatarKeyFromSeed(seed); got != wantKey {
 		t.Fatalf("AvatarKeyFromSeed(%q) = %q, want %q", seed, got, wantKey)
 	}
 
-	// Explicit TenantAgent.AvatarKey overrides fallback hash; invalid key falls back.
-	configured := "figure:polar_bear:BA4734"
+	// Verify starter figures (note_14 at idx 39, beat_27 at idx 79) are skipped.
+	if got := AvatarKeyFromSeed("seed_43"); got != "figure:beat_14:5673B0" {
+		t.Fatalf("expected seed_43 to skip note_14 -> beat_14, got %q", got)
+	}
+	if got := AvatarKeyFromSeed("seed_80"); got != "figure:band_27:5673B0" {
+		t.Fatalf("expected seed_80 to skip beat_27 -> band_27, got %q", got)
+	}
+	for i := range 200 {
+		derived := AvatarKeyFromSeed(string(rune('a'+(i%26))) + "_" + string(rune('0'+(i%10))) + "_" + string(rune('A'+(i/10%26))))
+		if strings.HasPrefix(derived, "figure:beat_27:") || strings.HasPrefix(derived, "figure:note_14:") {
+			t.Fatalf("AvatarKeyFromSeed returned starter figure %q", derived)
+		}
+	}
+
+	// Explicit TenantAgent.AvatarKey overrides fallback hash; legacy animal key upgrades; invalid key falls back.
+	configured := "figure:note_18:DC785B"
+	legacy := "figure:fox:356B70"
 	invalid := "figure:unicorn:123456"
 	imgURL := "/v0/avatars/custom.webp"
 	agents := []api.TenantAgent{
 		{Actor: api.Actor{ID: "ag_1", Kind: "agent", DisplayName: "Scout"}, AvatarKey: &configured, AvatarImageURL: &imgURL},
 		{Actor: api.Actor{ID: "ag_2", Kind: "agent", DisplayName: "Fallback"}, AvatarKey: &invalid},
+		{Actor: api.Actor{ID: "ag_legacy", Kind: "agent", DisplayName: "Legacy"}, AvatarKey: &legacy},
 	}
 	actors := []api.Actor{
 		{ID: "hu_1", Kind: "human", DisplayName: "Alex"},
 		{ID: "ag_3", Kind: "agent", DisplayName: "Unlisted"},
 	}
 	m := BuildActorAvatarMap(agents, actors, nil, nil)
-	if m["ag_1"].Drawable != "avatar_polar_bear" || m["ag_1"].BgHex != "#BA4734" || m["ag_1"].ImageURL != imgURL {
+	if m["ag_1"].Drawable != "avatar_note_18" || m["ag_1"].BgHex != "#DC785B" || m["ag_1"].ImageURL != imgURL {
 		t.Fatalf("unexpected ag_1 avatar: %+v", m["ag_1"])
 	}
 	if m["ag_2"].Key != AvatarKeyFromSeed("ag_2") {
 		t.Fatalf("expected invalid key fallback for ag_2, got %+v", m["ag_2"])
+	}
+	if m["ag_legacy"].Key != "figure:beat_27:698470" || m["ag_legacy"].Drawable != "avatar_beat_27" || m["ag_legacy"].BgHex != "#698470" {
+		t.Fatalf("expected legacy fox upgrade for ag_legacy, got %+v", m["ag_legacy"])
 	}
 	if m["ag_3"].Key != AvatarKeyFromSeed("ag_3") {
 		t.Fatalf("expected deterministic hash for ag_3, got %+v", m["ag_3"])
@@ -189,8 +217,8 @@ func TestDemoModeSnapshotsAndInteractiveActions(t *testing.T) {
 	if len(snapResp.Data.Rooms.Rooms) < 4 {
 		t.Fatalf("expected >=4 demo rooms, got %d", len(snapResp.Data.Rooms.Rooms))
 	}
-	if av, ok := snapResp.Data.Rooms.ActorAvatars["act_scout"]; !ok || av.Drawable != "avatar_polar_bear" {
-		t.Fatalf("expected Scout polar_bear avatar, got %+v", av)
+	if av, ok := snapResp.Data.Rooms.ActorAvatars["act_scout"]; !ok || av.Drawable != "avatar_note_18" {
+		t.Fatalf("expected Scout note_18 avatar, got %+v", av)
 	}
 	if len(snapResp.Data.Live.PendingDecisions) != 1 || len(snapResp.Data.Live.BlockedTerminals) != 1 {
 		t.Fatalf("expected 1 demo pending decision and 1 blocked terminal, got %d / %d",

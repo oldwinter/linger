@@ -3,6 +3,7 @@ package corebridge
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -69,14 +70,15 @@ type DocDetailErrorsDTO struct {
 
 // DocDetailDTO is returned by docs.get.
 type DocDetailDTO struct {
-	DocID    string                      `json:"doc_id"`
-	Document *api.Document               `json:"document,omitempty"`
-	Content  *DocContentDTO              `json:"content,omitempty"`
-	Versions []api.DocumentVersion       `json:"versions"`
-	History  []api.DocumentHistoryEntry  `json:"history"`
-	Comments []api.DocumentCommentThread `json:"comments"`
-	Errors   DocDetailErrorsDTO          `json:"errors,omitempty"`
-	Demo     bool                        `json:"demo,omitempty"`
+	DocID            string                      `json:"doc_id"`
+	Document         *api.Document               `json:"document,omitempty"`
+	CurrentVersionID string                      `json:"current_version_id,omitempty"`
+	Content          *DocContentDTO              `json:"content,omitempty"`
+	Versions         []api.DocumentVersion       `json:"versions"`
+	History          []api.DocumentHistoryEntry  `json:"history"`
+	Comments         []api.DocumentCommentThread `json:"comments"`
+	Errors           DocDetailErrorsDTO          `json:"errors,omitempty"`
+	Demo             bool                        `json:"demo,omitempty"`
 }
 
 // DocPreviewSessionDTO is returned by docs.previewSession.
@@ -138,6 +140,10 @@ func (r *Runtime) dispatchDocsAction(
 
 	case "docs.update":
 		data, code, err := r.handleDocsUpdate(ctx, payload)
+		return data, code, true, err
+
+	case "docs.saveContent":
+		data, code, err := r.handleDocsSaveContent(ctx, payload)
 		return data, code, true, err
 
 	case "docs.delete":
@@ -320,25 +326,41 @@ func fetchDocDetailConcurrently(
 	}
 
 	var (
-		wg          sync.WaitGroup
-		fetchedDoc  *api.Document
-		docErr      string
-		rawBytes    []byte
-		rawCT       string
-		contentOK   bool
-		contentErr  string
-		versions    []api.DocumentVersion
-		versionsErr string
-		history     []api.DocumentHistoryEntry
-		historyErr  string
-		comments    []api.DocumentCommentThread
-		commentsErr string
+		wg                  sync.WaitGroup
+		fetchedDoc          *api.Document
+		fetchedCurrentVerID string
+		docErr              string
+		rawBytes            []byte
+		rawCT               string
+		contentOK           bool
+		contentErr          string
+		versions            []api.DocumentVersion
+		versionsErr         string
+		history             []api.DocumentHistoryEntry
+		historyErr          string
+		comments            []api.DocumentCommentThread
+		commentsErr         string
 	)
 
 	wg.Add(5)
 
 	go func() {
 		defer wg.Done()
+		if vc, ok := client.(interface {
+			GetDocumentWithVersion(ctx context.Context, docID string) (api.DocumentWithVersion, error)
+		}); ok {
+			dwv, err := vc.GetDocumentWithVersion(ctx, docID)
+			if err != nil {
+				docErr = api.PresentError(err)
+				return
+			}
+			doc := dwv.Document
+			fetchedDoc = &doc
+			if dwv.CurrentVersion != nil {
+				fetchedCurrentVerID = strings.TrimSpace(dwv.CurrentVersion.ID)
+			}
+			return
+		}
 		doc, err := client.GetDocument(ctx, docID)
 		if err != nil {
 			docErr = api.PresentError(err)
@@ -396,6 +418,14 @@ func fetchDocDetailConcurrently(
 		resolvedDoc = snapDoc
 	}
 
+	resolvedCurrentVerID := ""
+	if resolvedDoc == nil || !strings.EqualFold(resolvedDoc.Format, "blocknote") {
+		resolvedCurrentVerID = fetchedCurrentVerID
+		if resolvedCurrentVerID == "" && len(versions) > 0 {
+			resolvedCurrentVerID = strings.TrimSpace(versions[0].ID)
+		}
+	}
+
 	var content *DocContentDTO
 	if contentOK {
 		var docMeta api.Document
@@ -404,10 +434,12 @@ func fetchDocDetailConcurrently(
 		} else {
 			docMeta = api.Document{ID: docID}
 		}
-		latestVerID := ""
+		latestVerID := resolvedCurrentVerID
 		latestFilename := docMeta.Title
 		if len(versions) > 0 {
-			latestVerID = versions[0].ID
+			if latestVerID == "" {
+				latestVerID = versions[0].ID
+			}
 			if strings.TrimSpace(versions[0].Filename) != "" {
 				latestFilename = versions[0].Filename
 			}
@@ -421,12 +453,13 @@ func fetchDocDetailConcurrently(
 	}
 
 	return DocDetailDTO{
-		DocID:    docID,
-		Document: resolvedDoc,
-		Content:  content,
-		Versions: nonNilSlice(versions),
-		History:  nonNilSlice(history),
-		Comments: nonNilSlice(comments),
+		DocID:            docID,
+		Document:         resolvedDoc,
+		CurrentVersionID: resolvedCurrentVerID,
+		Content:          content,
+		Versions:         nonNilSlice(versions),
+		History:          nonNilSlice(history),
+		Comments:         nonNilSlice(comments),
 		Errors: DocDetailErrorsDTO{
 			Document: docErr,
 			Content:  contentErr,
@@ -634,11 +667,22 @@ func (r *Runtime) handleDocsCommentSetResolved(ctx context.Context, payload json
 	return map[string]any{"thread": th}, "", nil
 }
 
+func newDocIdempotencyKey(prefix string) string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + hex.EncodeToString(b[:])
+}
+
 func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage) (any, string, error) {
 	var p struct {
 		Title                string  `json:"title,omitempty"`
 		ParentID             *string `json:"parent_id,omitempty"`
 		RepresentationFormat string  `json:"representation_format,omitempty"`
+		InitialContent       string  `json:"initial_content,omitempty"`
+		EditableFile         bool    `json:"editable_file,omitempty"`
+		IdempotencyKey       string  `json:"idempotency_key,omitempty"`
 	}
 	if err := decodePayload(payload, &p); err != nil {
 		return nil, "INVALID_PAYLOAD", err
@@ -646,6 +690,12 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 	title := strings.TrimSpace(p.Title)
 	if len(title) > maxDocTitleBytes || containsControlChar(title) {
 		return nil, "INVALID_PAYLOAD", errors.New("corebridge: invalid document title")
+	}
+	if len(p.InitialContent) > maxInlineDocTextBytes {
+		return nil, "PAYLOAD_TOO_LARGE", fmt.Errorf("corebridge: initial content exceeds %d bytes", maxInlineDocTextBytes)
+	}
+	if !utf8.ValidString(p.InitialContent) {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: initial content must be valid UTF-8")
 	}
 	reprFormat := strings.TrimSpace(p.RepresentationFormat)
 	if reprFormat == "" {
@@ -657,9 +707,10 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 			parentPtr = &trimmed
 		}
 	}
+	isEditableFile := p.EditableFile || p.InitialContent != ""
 
 	if d := r.demoRef(); d != nil {
-		doc := d.docsCreate(title, parentPtr, reprFormat)
+		doc := d.docsCreate(title, parentPtr, reprFormat, p.InitialContent, isEditableFile)
 		r.coalescer.MarkDirty("library")
 		return map[string]any{"document": doc, "demo": true}, "", nil
 	}
@@ -669,6 +720,65 @@ func (r *Runtime) handleDocsCreate(ctx context.Context, payload json.RawMessage)
 	if client == nil || snap.TenantID == "" {
 		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
 	}
+
+	if isEditableFile {
+		filename := title
+		uploadFormat := reprFormat
+		mediaType := "text/markdown"
+		switch {
+		case strings.EqualFold(reprFormat, "markdown") || strings.EqualFold(reprFormat, "md"):
+			if filename == "" {
+				filename = "Untitled Note.md"
+			} else if filepath.Ext(filename) == "" {
+				filename += ".md"
+			}
+			// TeamHub converts representation_format="markdown" uploads into native BlockNote
+			// drafts without a current_version_id. Using "md" preserves an ordinary versioned
+			// Markdown file that is immediately editable on Mobile and labeled "md" on Desktop.
+			uploadFormat = "md"
+			mediaType = "text/markdown"
+		case strings.EqualFold(reprFormat, "plain_text"):
+			if filename == "" {
+				filename = "Untitled Note.txt"
+			} else if filepath.Ext(filename) == "" {
+				filename += ".txt"
+			}
+			uploadFormat = "plain_text"
+			mediaType = "text/plain"
+		default:
+			if filename == "" {
+				filename = "Untitled Note.md"
+			}
+			mediaType = normalizeDocMimeType("", filename, []byte(p.InitialContent))
+			if mediaType == "application/octet-stream" {
+				mediaType = "text/plain"
+			}
+		}
+
+		body := p.InitialContent
+		if body == "" {
+			stem := strings.TrimSuffix(filename, filepath.Ext(filename))
+			if stem == "" {
+				stem = "Untitled Note"
+			}
+			body = fmt.Sprintf("# %s\n\n", stem)
+		}
+		idemKey := strings.TrimSpace(p.IdempotencyKey)
+		if len(idemKey) < 8 {
+			idemKey = newDocIdempotencyKey("docnew_")
+		}
+
+		doc, err := client.UploadTenantDocument(ctx, snap.TenantID, filename, uploadFormat, mediaType, parentPtr, []byte(body), idemKey)
+		if err != nil {
+			return nil, "", err
+		}
+		if cs := r.store.Cache(); cs != nil {
+			_ = cs.UpsertDocuments(ctx, []api.Document{doc})
+		}
+		r.coalescer.MarkDirty("library")
+		return map[string]any{"document": doc}, "", nil
+	}
+
 	doc, err := client.CreateDocument(ctx, snap.TenantID, parentPtr, reprFormat)
 	if err != nil {
 		return nil, "", err
@@ -724,6 +834,192 @@ func (r *Runtime) handleDocsUpdate(ctx context.Context, payload json.RawMessage)
 	}
 	r.coalescer.MarkDirty("library")
 	return map[string]any{"document": updated}, "", nil
+}
+
+func (r *Runtime) handleDocsSaveContent(ctx context.Context, payload json.RawMessage) (any, string, error) {
+	var p struct {
+		DocID                    string `json:"doc_id"`
+		Content                  string `json:"content"`
+		ExpectedCurrentVersionID string `json:"expected_current_version_id"`
+		Filename                 string `json:"filename,omitempty"`
+		RepresentationFormat     string `json:"representation_format,omitempty"`
+		MediaType                string `json:"media_type,omitempty"`
+		IdempotencyKey           string `json:"idempotency_key,omitempty"`
+	}
+	if err := decodePayload(payload, &p); err != nil {
+		return nil, "INVALID_PAYLOAD", err
+	}
+	docID := strings.TrimSpace(p.DocID)
+	if docID == "" {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: docs.saveContent requires doc_id")
+	}
+	if len(p.Content) > maxInlineDocTextBytes {
+		return nil, "PAYLOAD_TOO_LARGE", fmt.Errorf("corebridge: document content exceeds %d bytes", maxInlineDocTextBytes)
+	}
+	if !utf8.ValidString(p.Content) {
+		return nil, "INVALID_PAYLOAD", errors.New("corebridge: document content must be valid UTF-8")
+	}
+	expectedVerID := strings.TrimSpace(p.ExpectedCurrentVersionID)
+
+	if d := r.demoRef(); d != nil {
+		updatedDoc, newVer, contentDTO, code, err := d.docsSaveContent(docID, p.Content, expectedVerID, r.cacheDocBytes)
+		if err != nil {
+			return nil, code, err
+		}
+		r.coalescer.MarkDirty("library")
+		return map[string]any{
+			"document": updatedDoc,
+			"version":  newVer,
+			"content":  contentDTO,
+			"demo":     true,
+		}, "", nil
+	}
+
+	client := r.store.Client()
+	if client == nil {
+		return nil, "NOT_CONNECTED", errors.New("corebridge: not connected")
+	}
+
+	snap := r.store.Snapshot()
+	var baseDoc *api.Document
+	for i := range snap.Documents {
+		if snap.Documents[i].ID == docID {
+			cp := snap.Documents[i]
+			baseDoc = &cp
+			break
+		}
+	}
+	filename := strings.TrimSpace(p.Filename)
+	reprFormat := strings.TrimSpace(p.RepresentationFormat)
+	mediaType := strings.TrimSpace(p.MediaType)
+
+	if expectedVerID == "" || filename == "" || reprFormat == "" {
+		if dwv, err := client.GetDocumentWithVersion(ctx, docID); err == nil {
+			docCp := dwv.Document
+			baseDoc = &docCp
+			if strings.EqualFold(dwv.Format, "blocknote") {
+				return nil, "EDIT_UNSUPPORTED", errors.New("corebridge: live collaborative documents must be edited on Desktop")
+			}
+			if expectedVerID == "" && dwv.CurrentVersion != nil {
+				expectedVerID = strings.TrimSpace(dwv.CurrentVersion.ID)
+			}
+			if filename == "" {
+				filename = strings.TrimSpace(dwv.Title)
+			}
+			if reprFormat == "" {
+				reprFormat = strings.TrimSpace(dwv.Format)
+				if reprFormat == "" {
+					reprFormat = strings.TrimSpace(dwv.RepresentationFormat)
+				}
+			}
+		}
+	}
+
+	if (baseDoc != nil && strings.EqualFold(baseDoc.Format, "blocknote")) || strings.EqualFold(reprFormat, "blocknote") {
+		return nil, "EDIT_UNSUPPORTED", errors.New("corebridge: live collaborative documents must be edited on Desktop")
+	}
+
+	if expectedVerID == "" {
+		if versions, err := client.ListDocumentVersions(ctx, docID); err == nil && len(versions) > 0 {
+			expectedVerID = strings.TrimSpace(versions[0].ID)
+			if filename == "" {
+				filename = strings.TrimSpace(versions[0].Filename)
+			}
+			if reprFormat == "" {
+				reprFormat = strings.TrimSpace(versions[0].RepresentationFormat)
+			}
+			if mediaType == "" {
+				mediaType = strings.TrimSpace(versions[0].MediaType)
+			}
+		}
+	}
+	if expectedVerID == "" {
+		return nil, "EDIT_UNSUPPORTED", errors.New("corebridge: document has no editable file version")
+	}
+
+	if filename == "" && baseDoc != nil {
+		filename = strings.TrimSpace(baseDoc.Title)
+	}
+	if filename == "" {
+		filename = "document.md"
+	}
+	if reprFormat == "" && baseDoc != nil {
+		reprFormat = strings.TrimSpace(baseDoc.Format)
+		if reprFormat == "" {
+			reprFormat = strings.TrimSpace(baseDoc.RepresentationFormat)
+		}
+	}
+	if reprFormat == "" {
+		reprFormat = "markdown"
+	}
+	if mediaType == "" {
+		ext := strings.ToLower(filepath.Ext(filename))
+		if ext == ".md" || ext == ".markdown" || ext == ".mdx" ||
+			strings.EqualFold(reprFormat, "markdown") || strings.EqualFold(reprFormat, "md") {
+			mediaType = "text/markdown"
+		} else {
+			mediaType = normalizeDocMimeType("", filename, []byte(p.Content))
+			if mediaType == "application/octet-stream" {
+				mediaType = "text/plain"
+			}
+		}
+	}
+
+	idemKey := strings.TrimSpace(p.IdempotencyKey)
+	if len(idemKey) < 8 {
+		idemKey = newDocIdempotencyKey("docsave_")
+	}
+
+	rawBytes := []byte(p.Content)
+	ver, err := client.UploadDocumentVersion(ctx, docID, expectedVerID, filename, reprFormat, mediaType, rawBytes, idemKey)
+	if err != nil {
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusConflict || apiErr.IsConflict()) {
+			return nil, "VERSION_CONFLICT", errors.New("document changed since you opened it; reload the latest version before saving")
+		}
+		return nil, "", err
+	}
+
+	var updatedDoc api.Document
+	if refreshed, rErr := client.GetDocument(ctx, docID); rErr == nil {
+		updatedDoc = refreshed
+	} else if baseDoc != nil {
+		updatedDoc = *baseDoc
+		if strings.TrimSpace(ver.Filename) != "" {
+			updatedDoc.Title = ver.Filename
+		}
+		if !ver.CreatedAt.IsZero() {
+			updatedDoc.UpdatedAt = ver.CreatedAt
+		}
+	} else {
+		updatedDoc = api.Document{
+			ID:                   docID,
+			Title:                ver.Filename,
+			Format:               reprFormat,
+			RepresentationFormat: reprFormat,
+			Status:               "active",
+			UpdatedAt:            ver.CreatedAt,
+		}
+	}
+	if cs := r.store.Cache(); cs != nil && updatedDoc.ID != "" {
+		_ = cs.UpsertDocuments(ctx, []api.Document{updatedDoc})
+	}
+
+	resolvedFilename := strings.TrimSpace(ver.Filename)
+	if resolvedFilename == "" {
+		resolvedFilename = filename
+	}
+	resolvedMediaType := strings.TrimSpace(ver.MediaType)
+	if resolvedMediaType == "" {
+		resolvedMediaType = mediaType
+	}
+	contentDTO := buildDocContent(updatedDoc, resolvedMediaType, rawBytes, ver.ID, resolvedFilename, "doc:"+docID+":"+ver.ID, r.cacheDocBytes)
+	r.coalescer.MarkDirty("library")
+	return map[string]any{
+		"document": updatedDoc,
+		"version":  ver,
+		"content":  contentDTO,
+	}, "", nil
 }
 
 func (r *Runtime) handleDocsDelete(ctx context.Context, payload json.RawMessage) (any, string, error) {
@@ -1204,19 +1500,20 @@ func (r *Runtime) upsertTreeDocsToCache(ctx context.Context, nodes []api.Documen
 // --- Demo mode support for Library Docs actions (isolated from demo.go) ---
 
 type demoDocsExtras struct {
-	mu          sync.Mutex
-	nextSeq     int
-	docs        map[string]api.Document
-	contents    map[string][]byte
-	mimes       map[string]string
-	versions    map[string][]api.DocumentVersion
-	verContents map[string][]byte
-	history     map[string][]api.DocumentHistoryEntry
-	histContent map[string][]byte
-	comments    map[string][]api.DocumentCommentThread
-	myTree      []api.DocumentTreeNode
-	sharedTree  []api.DocumentTreeNode
-	roomDocIDs  map[string][]string
+	mu                sync.Mutex
+	nextSeq           int
+	docs              map[string]api.Document
+	currentVersionIDs map[string]string
+	contents          map[string][]byte
+	mimes             map[string]string
+	versions          map[string][]api.DocumentVersion
+	verContents       map[string][]byte
+	history           map[string][]api.DocumentHistoryEntry
+	histContent       map[string][]byte
+	comments          map[string][]api.DocumentCommentThread
+	myTree            []api.DocumentTreeNode
+	sharedTree        []api.DocumentTreeNode
+	roomDocIDs        map[string][]string
 }
 
 var (
@@ -1323,6 +1620,13 @@ func newDemoDocsExtras(d *demoState) *demoDocsExtras {
 			docHTML.ID:   docHTML,
 			docShared.ID: docShared,
 		},
+		currentVersionIDs: map[string]string{
+			docArch.ID:   "dv_demo_arch_2",
+			docCode.ID:   "dv_demo_code_1",
+			docImg.ID:    "dv_demo_swatch_1",
+			docHTML.ID:   "dv_demo_report_1",
+			docShared.ID: "dv_demo_shared_1",
+		},
 		contents: map[string][]byte{
 			docArch.ID:   []byte(mdV2),
 			docCode.ID:   []byte(codeSrc),
@@ -1422,6 +1726,7 @@ func newDemoDocsExtras(d *demoState) *demoDocsExtras {
 			ex.versions[roomDocID] = []api.DocumentVersion{
 				{ID: "dv_" + roomDocID, DocumentID: roomDocID, VersionNumber: 1, Filename: rd.Title, MediaType: "text/markdown", RepresentationFormat: "markdown", SizeBytes: int64(len(body)), Source: "editor", CreatedAt: now},
 			}
+			ex.currentVersionIDs[roomDocID] = "dv_" + roomDocID
 			ex.verContents["dv_"+roomDocID] = []byte(body)
 			ex.roomDocIDs[rm.ID] = []string{roomDocID, docArch.ID}
 		}
@@ -1494,14 +1799,17 @@ func (d *demoState) docsGet(docID string, cacheFn docCacheWriter) (DocDetailDTO,
 	raw := slices.Clone(ex.contents[docID])
 	ct := ex.mimes[docID]
 	versions := slices.Clone(ex.versions[docID])
+	curVerID := ex.currentVersionIDs[docID]
 	history := slices.Clone(ex.history[docID])
 	threads := cloneDemoThreads(ex.comments[docID])
 	ex.mu.Unlock()
 
-	latestVerID := ""
+	latestVerID := curVerID
 	latestFilename := doc.Title
 	if len(versions) > 0 {
-		latestVerID = versions[0].ID
+		if latestVerID == "" {
+			latestVerID = versions[0].ID
+		}
 		if versions[0].Filename != "" {
 			latestFilename = versions[0].Filename
 		}
@@ -1509,13 +1817,14 @@ func (d *demoState) docsGet(docID string, cacheFn docCacheWriter) (DocDetailDTO,
 	content := buildDocContent(doc, ct, raw, latestVerID, latestFilename, "demo:"+docID+":"+latestVerID, cacheFn)
 	docCp := doc
 	return DocDetailDTO{
-		DocID:    docID,
-		Document: &docCp,
-		Content:  &content,
-		Versions: nonNilSlice(versions),
-		History:  nonNilSlice(history),
-		Comments: nonNilSlice(threads),
-		Demo:     true,
+		DocID:            docID,
+		Document:         &docCp,
+		CurrentVersionID: latestVerID,
+		Content:          &content,
+		Versions:         nonNilSlice(versions),
+		History:          nonNilSlice(history),
+		Comments:         nonNilSlice(threads),
+		Demo:             true,
 	}, true
 }
 
@@ -1661,7 +1970,7 @@ func (d *demoState) docsSetCommentResolved(threadID string, resolved bool) (api.
 	return api.DocumentCommentThread{}, false
 }
 
-func (d *demoState) docsCreate(title string, parentID *string, reprFormat string) api.Document {
+func (d *demoState) docsCreate(title string, parentID *string, reprFormat, initialContent string, editableFile bool) api.Document {
 	ex := demoDocsFor(d)
 	ex.mu.Lock()
 	defer ex.mu.Unlock()
@@ -1670,8 +1979,17 @@ func (d *demoState) docsCreate(title string, parentID *string, reprFormat string
 	id := fmt.Sprintf("doc_demo_%d", ex.nextSeq)
 	if title == "" {
 		title = "Untitled Note.md"
+	} else if editableFile && (strings.EqualFold(reprFormat, "markdown") || strings.EqualFold(reprFormat, "md")) && filepath.Ext(title) == "" {
+		title += ".md"
 	}
-	body := fmt.Sprintf("# %s\n\nStart writing your note here.\n", strings.TrimSuffix(title, ".md"))
+	body := initialContent
+	if body == "" {
+		stem := strings.TrimSuffix(title, filepath.Ext(title))
+		if stem == "" {
+			stem = "Untitled Note"
+		}
+		body = fmt.Sprintf("# %s\n\nStart writing your note here.\n", stem)
+	}
 	doc := api.Document{
 		ID:                   id,
 		TenantID:             demoTenantID,
@@ -1690,6 +2008,7 @@ func (d *demoState) docsCreate(title string, parentID *string, reprFormat string
 	ex.versions[id] = []api.DocumentVersion{
 		{ID: verID, DocumentID: id, VersionNumber: 1, Filename: title, MediaType: "text/markdown", RepresentationFormat: reprFormat, SizeBytes: int64(len(body)), Source: "editor", CreatedAt: now},
 	}
+	ex.currentVersionIDs[id] = verID
 	ex.verContents[verID] = []byte(body)
 	docCp := doc
 	ex.myTree = append([]api.DocumentTreeNode{{
@@ -1703,6 +2022,99 @@ func (d *demoState) docsCreate(title string, parentID *string, reprFormat string
 		UpdatedAt:  now,
 	}}, ex.myTree...)
 	return doc
+}
+
+func (d *demoState) docsSaveContent(docID, content, expectedVersionID string, cacheFn docCacheWriter) (api.Document, api.DocumentVersion, DocContentDTO, string, error) {
+	ex := demoDocsFor(d)
+	ex.mu.Lock()
+	doc, ok := ex.docs[docID]
+	if !ok {
+		ex.mu.Unlock()
+		return api.Document{}, api.DocumentVersion{}, DocContentDTO{}, "NOT_FOUND", fmt.Errorf("corebridge: demo document %q not found", docID)
+	}
+	if strings.EqualFold(doc.Format, "blocknote") {
+		ex.mu.Unlock()
+		return api.Document{}, api.DocumentVersion{}, DocContentDTO{}, "EDIT_UNSUPPORTED", errors.New("corebridge: live collaborative documents must be edited on Desktop")
+	}
+	curVerID := ex.currentVersionIDs[docID]
+	prevVersions := ex.versions[docID]
+	if curVerID == "" && len(prevVersions) > 0 {
+		curVerID = prevVersions[0].ID
+	}
+	if expectedVersionID != "" && curVerID != "" && curVerID != expectedVersionID {
+		ex.mu.Unlock()
+		return api.Document{}, api.DocumentVersion{}, DocContentDTO{}, "VERSION_CONFLICT", errors.New("document changed since you opened it; reload the latest version before saving")
+	}
+
+	nextVerNum := 1
+	filename := doc.Title
+	mediaType := ex.mimes[docID]
+	reprFormat := doc.RepresentationFormat
+	if reprFormat == "" {
+		reprFormat = doc.Format
+	}
+	if len(prevVersions) > 0 {
+		for _, v := range prevVersions {
+			if v.VersionNumber >= nextVerNum {
+				nextVerNum = v.VersionNumber + 1
+			}
+		}
+		if prevVersions[0].Filename != "" {
+			filename = prevVersions[0].Filename
+		}
+		if mediaType == "" && prevVersions[0].MediaType != "" {
+			mediaType = prevVersions[0].MediaType
+		}
+		if reprFormat == "" && prevVersions[0].RepresentationFormat != "" {
+			reprFormat = prevVersions[0].RepresentationFormat
+		}
+	}
+	if mediaType == "" {
+		mediaType = "text/markdown"
+	}
+	if reprFormat == "" {
+		reprFormat = "markdown"
+	}
+
+	ex.nextSeq++
+	now := time.Now().UTC()
+	newVerID := fmt.Sprintf("dv_demo_%d", ex.nextSeq)
+	raw := []byte(content)
+	sum := sha256.Sum256(raw)
+	newVer := api.DocumentVersion{
+		ID:                   newVerID,
+		DocumentID:           docID,
+		VersionNumber:        nextVerNum,
+		Filename:             filename,
+		MediaType:            mediaType,
+		RepresentationFormat: reprFormat,
+		SizeBytes:            int64(len(raw)),
+		SHA256:               hex.EncodeToString(sum[:]),
+		Source:               "editor",
+		CreatedAt:            now,
+	}
+	ex.versions[docID] = append([]api.DocumentVersion{newVer}, prevVersions...)
+	ex.currentVersionIDs[docID] = newVerID
+	ex.contents[docID] = slices.Clone(raw)
+	ex.verContents[newVerID] = slices.Clone(raw)
+	doc.UpdatedAt = now
+	ex.docs[docID] = doc
+	updateDemoTreeDoc(ex.myTree, doc)
+	updateDemoTreeDoc(ex.sharedTree, doc)
+	ex.mu.Unlock()
+
+	contentDTO := buildDocContent(doc, mediaType, raw, newVerID, filename, "demo:"+docID+":"+newVerID, cacheFn)
+	return doc, newVer, contentDTO, "", nil
+}
+
+func updateDemoTreeDoc(nodes []api.DocumentTreeNode, updated api.Document) {
+	for i := range nodes {
+		if nodes[i].DocumentID == updated.ID || (nodes[i].Document != nil && nodes[i].Document.ID == updated.ID) {
+			cp := updated
+			nodes[i].Document = &cp
+			nodes[i].UpdatedAt = updated.UpdatedAt
+		}
+	}
 }
 
 func (d *demoState) docsUpdate(docID, title string) (api.Document, bool) {
@@ -1727,6 +2139,7 @@ func (d *demoState) docsDelete(docID string) bool {
 		return false
 	}
 	delete(ex.docs, docID)
+	delete(ex.currentVersionIDs, docID)
 	delete(ex.contents, docID)
 	delete(ex.mimes, docID)
 	delete(ex.versions, docID)
@@ -1770,6 +2183,7 @@ func (d *demoState) docsUpload(filename, reprFormat, mediaType string, parentID 
 	ex.versions[id] = []api.DocumentVersion{
 		{ID: verID, DocumentID: id, VersionNumber: 1, Filename: filename, MediaType: mediaType, RepresentationFormat: reprFormat, SizeBytes: int64(len(data)), Source: "upload", CreatedAt: now},
 	}
+	ex.currentVersionIDs[id] = verID
 	ex.verContents[verID] = slices.Clone(data)
 	docCp := doc
 	ex.myTree = append([]api.DocumentTreeNode{{

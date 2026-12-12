@@ -1,9 +1,7 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
@@ -28,10 +27,13 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -49,13 +51,9 @@ import dev.oldwinter.lingerx.core.PreviewSettingsDepthGateway
 import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsDetailSection
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownHairline
-import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownModalSheet
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 private val LocalSettingsDetailShowBack = staticCompositionLocalOf { true }
@@ -300,78 +298,6 @@ internal fun SettingsDepthCard(
 }
 
 @Composable
-internal fun SettingsDepthErrorBanner(
-    message: String,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.dangerSoft)
-            .border(0.75.dp, colors.danger.copy(alpha = 0.28f), shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        TownIcon(
-            resId = R.drawable.ic_town_alert,
-            contentDescription = null,
-            size = 16.dp,
-            tint = colors.danger,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.danger,
-            modifier = Modifier.weight(1f),
-        )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
-            SettingsDepthCompactButton(
-                label = actionLabel,
-                onClick = onAction,
-                destructive = true,
-                fillWidth = false,
-            )
-        }
-    }
-}
-
-@Composable
-internal fun SettingsDepthWarningBanner(
-    message: String,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.warnSoft)
-            .border(0.75.dp, colors.warn.copy(alpha = 0.30f), shape)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        TownIcon(
-            resId = R.drawable.ic_town_info,
-            contentDescription = null,
-            size = 16.dp,
-            tint = colors.warnText,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.warnText,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
-@Composable
 internal fun SettingsDepthToggleRow(
     label: String,
     checked: Boolean,
@@ -385,6 +311,16 @@ internal fun SettingsDepthToggleRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(RoundedCornerShape(8.dp))
+            .toggleable(
+                value = checked,
+                enabled = enabled,
+                role = Role.Switch,
+                onValueChange = { next ->
+                    haptics?.tick()
+                    onCheckedChange(next)
+                },
+            )
             .padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -410,10 +346,7 @@ internal fun SettingsDepthToggleRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = { next ->
-                haptics?.tick()
-                onCheckedChange(next)
-            },
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = colors.onPrimary,
@@ -426,194 +359,54 @@ internal fun SettingsDepthToggleRow(
     }
 }
 
+/**
+ * Wraps [TownConfirmSheet] so async mutations keep the sheet open with a visible
+ * progress spinner until the operation finishes, while closing immediately in preview mode.
+ */
 @Composable
-internal fun SettingsDepthSegmentedBar(
-    options: List<Pair<String, String>>,
-    selectedKey: String,
-    onSelect: (String) -> Unit,
-    enabled: Boolean = true,
-    destructiveKey: String? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(9.dp))
-            .background(colors.muted)
-            .padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        options.forEach { (key, label) ->
-            val active = key == selectedKey
-            val isDanger = active && key == destructiveKey
-            val bg = when {
-                isDanger -> colors.dangerSoft
-                active -> colors.surface
-                else -> colors.muted
-            }
-            val fg = when {
-                !enabled -> colors.inkSubtle
-                isDanger -> colors.danger
-                active -> colors.ink
-                else -> colors.inkMuted
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 38.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(bg)
-                    .then(
-                        if (isDanger) {
-                            Modifier.border(0.75.dp, colors.danger.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .clickable(enabled = enabled, role = Role.RadioButton) {
-                        if (!active) {
-                            haptics?.tick()
-                            onSelect(key)
-                        }
-                    }
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    style = TownTheme.typography.badge.copy(
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    ),
-                    color = fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-internal fun SettingsDepthCompactButton(
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    primary: Boolean = false,
-    destructive: Boolean = false,
-    enabled: Boolean = true,
-    fillWidth: Boolean = true,
-    @DrawableRes leadingIconRes: Int? = null,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val shape = TownTheme.shapes.control
-    val bg = when {
-        destructive -> colors.dangerSoft
-        primary && enabled -> colors.ink
-        primary -> colors.ink.copy(alpha = 0.42f)
-        else -> colors.muted
-    }
-    val fg = when {
-        destructive && enabled -> colors.danger
-        destructive -> colors.danger.copy(alpha = 0.48f)
-        primary -> colors.onPrimary
-        enabled -> colors.ink
-        else -> colors.inkSubtle
-    }
-    Box(
-        modifier = modifier
-            .height(TownTheme.spacing.touchTarget)
-            .clip(shape)
-            .clickable(enabled = enabled, role = Role.Button) {
-                haptics?.tick()
-                onClick()
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
-                .height(34.dp)
-                .clip(shape)
-                .background(bg)
-                .then(
-                    if (destructive) {
-                        Modifier.border(0.75.dp, colors.danger.copy(alpha = 0.25f), shape)
-                    } else if (!primary) {
-                        Modifier.border(0.75.dp, colors.borderHairline, shape)
-                    } else {
-                        Modifier
-                    },
-                )
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-        ) {
-            if (leadingIconRes != null) {
-                TownIcon(
-                    resId = leadingIconRes,
-                    contentDescription = null,
-                    size = 14.dp,
-                    tint = fg,
-                )
-            }
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                color = fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-internal fun SettingsDepthConfirmSheet(
+internal fun SettingsDepthAsyncConfirmSheet(
+    sheetKey: Any,
     title: String,
     body: String,
     confirmLabel: String,
     destructive: Boolean,
-    loading: Boolean = false,
+    isBusy: Boolean,
+    isStillBusyNow: () -> Boolean,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    TownModalSheet(onDismissRequest = onDismiss, title = title) {
-        Text(
-            text = body,
-            style = TownTheme.typography.meta,
-            color = TownTheme.colors.inkSecondary,
-            modifier = Modifier.padding(bottom = 14.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TownSecondaryButton(
-                label = stringResource(R.string.common_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            if (destructive) {
-                TownDestructiveButton(
-                    label = confirmLabel,
-                    onClick = onConfirm,
-                    loading = loading,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                TownPrimaryButton(
-                    label = confirmLabel,
-                    onClick = onConfirm,
-                    loading = loading,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+    var submitted by remember(sheetKey) { mutableStateOf(false) }
+    var sawBusy by remember(sheetKey) { mutableStateOf(false) }
+
+    LaunchedEffect(submitted, isBusy) {
+        if (!submitted) return@LaunchedEffect
+        if (isBusy) {
+            sawBusy = true
+        } else if (sawBusy || !isStillBusyNow()) {
+            submitted = false
+            sawBusy = false
+            onDismiss()
         }
     }
+
+    TownConfirmSheet(
+        title = title,
+        body = body,
+        confirmLabel = confirmLabel,
+        destructive = destructive,
+        loading = isBusy || submitted,
+        onDismiss = {
+            if (!isBusy && !submitted) onDismiss()
+        },
+        onConfirm = {
+            onConfirm()
+            if (isStillBusyNow()) {
+                submitted = true
+            } else {
+                onDismiss()
+            }
+        },
+    )
 }
 
 @Composable

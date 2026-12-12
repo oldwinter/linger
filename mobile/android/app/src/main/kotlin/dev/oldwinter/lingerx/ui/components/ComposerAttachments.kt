@@ -128,11 +128,11 @@ private fun ComposerUploadChip(
 
     Row(
         modifier = Modifier
-            .heightIn(min = 42.dp)
+            .heightIn(min = TownTheme.spacing.touchTarget)
             .clip(shape)
             .background(bgColor)
             .border(0.75.dp, borderColor, shape)
-            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            .padding(start = 10.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -224,16 +224,21 @@ private fun ChipIconAction(
 ) {
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(TownTheme.spacing.touchTarget)
             .clip(CircleShape)
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        TownIcon(
-            resId = iconRes,
-            contentDescription = contentDescription,
-            size = 15.dp,
-            tint = tint,
-        )
+        Box(
+            modifier = Modifier.size(30.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = contentDescription,
+                size = 15.dp,
+                tint = tint,
+            )
+        }
     }
 }

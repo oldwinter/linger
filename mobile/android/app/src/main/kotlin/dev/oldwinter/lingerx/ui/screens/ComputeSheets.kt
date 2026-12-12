@@ -10,10 +10,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,6 +32,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,10 +52,13 @@ import dev.oldwinter.lingerx.core.OpsMemoryMath
 import dev.oldwinter.lingerx.core.OpsModelSourceHelper
 import dev.oldwinter.lingerx.core.RemoveModelDialogState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
@@ -60,6 +66,12 @@ import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
+
+private enum class ByokPendingAction {
+    TEST,
+    BROWSE,
+    APPLY,
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -91,7 +103,7 @@ fun ComputerPermissionsSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                OpsInlineNoticeBanner(message = error, isError = true)
+                TownNoticeBanner(message = error, isError = true)
             }
 
             if (loading && status == null) {
@@ -160,16 +172,16 @@ fun ComputerPermissionsSheet(
                                     val label = stringResource(
                                         if (perm.canPrompt) R.string.ops_perms_prompt_btn else R.string.ops_perms_settings_btn,
                                     )
-                                    OpsCompactHeaderAction(
+                                    TownCompactButton(
                                         label = label,
-                                        primary = false,
+                                        loading = isBusy,
                                         enabled = !isBusy,
                                         onClick = { onActPermission(subj.subject, perm.id, action) },
                                     )
                                 } else if (perm.relaunchRequired) {
-                                    OpsCompactHeaderAction(
+                                    TownCompactButton(
                                         label = stringResource(R.string.ops_perms_relaunch_btn),
-                                        primary = false,
+                                        loading = isBusy,
                                         enabled = !isBusy,
                                         onClick = { onActPermission(subj.subject, perm.id, "relaunch") },
                                     )
@@ -305,23 +317,22 @@ fun ComputerBrowserSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                OpsInlineNoticeBanner(
+                TownNoticeBanner(
                     message = error,
                     isError = true,
-                    actionLabel = stringResource(R.string.ops_browser_dismiss),
-                    onAction = onDismissBanners,
+                    onDismiss = onDismissBanners,
                 )
             }
             if (!notice.isNullOrBlank()) {
-                OpsInlineNoticeBanner(
+                TownNoticeBanner(
                     message = notice,
                     isError = false,
-                    actionLabel = stringResource(R.string.ops_browser_dismiss),
-                    onAction = onDismissBanners,
+                    onDismiss = onDismissBanners,
                 )
             }
 
@@ -395,7 +406,7 @@ fun ComputerBrowserSheet(
                         style = TownTheme.typography.code.copy(
                             fontSize = 28.sp,
                             lineHeight = 34.sp,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             letterSpacing = 4.sp,
                         ),
                         color = colors.ink,
@@ -494,7 +505,23 @@ fun ByokConfigSheet(
     onApplyByok: (ByokFormDraft) -> Unit,
 ) {
     val colors = TownTheme.colors
-    var draft by remember(status) { mutableStateOf(OpsModelSourceHelper.draftFromStatus(status)) }
+    // Key on upstream protocol rather than full status so background compute polls
+    // do not wipe in-progress edits while the user is typing.
+    var draft by remember(status?.byok?.protocol) { mutableStateOf(OpsModelSourceHelper.draftFromStatus(status)) }
+    var pendingAction by remember { mutableStateOf<ByokPendingAction?>(null) }
+    var sawBusy by remember { mutableStateOf(false) }
+
+    LaunchedEffect(busy) {
+        if (busy) {
+            sawBusy = true
+        } else if (sawBusy) {
+            if (pendingAction == ByokPendingAction.APPLY && error.isNullOrBlank()) {
+                draft = draft.copy(apiKey = "")
+            }
+            pendingAction = null
+            sawBusy = false
+        }
+    }
 
     // Wipe sensitive API key buffer when BYOK sheet closes.
     DisposableEffect(Unit) {
@@ -503,8 +530,10 @@ fun ByokConfigSheet(
 
     TownModalSheet(
         onDismissRequest = {
-            draft = draft.copy(apiKey = "")
-            onDismiss()
+            if (!busy) {
+                draft = draft.copy(apiKey = "")
+                onDismiss()
+            }
         },
         title = stringResource(R.string.ops_byok_title),
         subtitle = stringResource(R.string.ops_byok_subtitle),
@@ -513,11 +542,12 @@ fun ByokConfigSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                OpsInlineNoticeBanner(message = error, isError = true)
+                TownNoticeBanner(message = error, isError = true)
             }
             if (testResult != null) {
                 val msg = if (testResult.ok) {
@@ -529,7 +559,7 @@ fun ByokConfigSheet(
                 } else {
                     stringResource(R.string.ops_byok_test_not_ok)
                 }
-                OpsInlineNoticeBanner(message = msg, isError = !testResult.ok)
+                TownNoticeBanner(message = msg, isError = !testResult.ok)
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -546,6 +576,7 @@ fun ByokConfigSheet(
                     ),
                     selectedKey = draft.runtime,
                     onSelect = { draft = draft.copy(runtime = it) },
+                    width = null,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -564,6 +595,7 @@ fun ByokConfigSheet(
                     ),
                     selectedKey = draft.protocol,
                     onSelect = { draft = draft.copy(protocol = it) },
+                    width = null,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -573,6 +605,10 @@ fun ByokConfigSheet(
                 onValueChange = { draft = draft.copy(baseUrl = it) },
                 label = stringResource(R.string.ops_byok_base_url),
                 placeholder = stringResource(R.string.ops_byok_base_url_placeholder),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Uri,
+                    imeAction = ImeAction.Next,
+                ),
                 enabled = !busy,
             )
 
@@ -585,6 +621,10 @@ fun ByokConfigSheet(
                     onValueChange = { draft = draft.copy(path = it) },
                     label = stringResource(R.string.ops_byok_path),
                     placeholder = stringResource(R.string.ops_byok_path_placeholder),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Next,
+                    ),
                     enabled = !busy,
                     modifier = Modifier.weight(0.42f),
                 )
@@ -593,6 +633,10 @@ fun ByokConfigSheet(
                     onValueChange = { draft = draft.copy(endpoint = it) },
                     label = stringResource(R.string.ops_byok_endpoint),
                     placeholder = stringResource(R.string.ops_byok_endpoint_placeholder),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Next,
+                    ),
                     enabled = !busy,
                     modifier = Modifier.weight(0.58f),
                 )
@@ -603,6 +647,7 @@ fun ByokConfigSheet(
                 onValueChange = { draft = draft.copy(modelId = it) },
                 label = stringResource(R.string.ops_byok_model_id),
                 placeholder = stringResource(R.string.ops_byok_model_id_placeholder),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                 enabled = !busy,
             )
 
@@ -614,6 +659,10 @@ fun ByokConfigSheet(
                     if (draft.keySaved) R.string.ops_byok_api_key_saved_placeholder else R.string.ops_byok_api_key_placeholder,
                 ),
                 isPassword = true,
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
                 enabled = !busy,
             )
 
@@ -624,26 +673,32 @@ fun ByokConfigSheet(
                 TownSecondaryButton(
                     label = stringResource(R.string.ops_byok_test_btn),
                     enabled = !busy && draft.canTestOrApply,
-                    loading = busy,
-                    onClick = { onTestConnection(draft) },
+                    loading = busy && pendingAction == ByokPendingAction.TEST,
+                    onClick = {
+                        pendingAction = ByokPendingAction.TEST
+                        onTestConnection(draft)
+                    },
                     modifier = Modifier.weight(1f),
                 )
                 TownSecondaryButton(
                     label = stringResource(R.string.ops_byok_browse_models_btn),
                     enabled = !busy && draft.canBrowseModels,
-                    onClick = { onBrowseModels(draft) },
+                    loading = busy && pendingAction == ByokPendingAction.BROWSE,
+                    onClick = {
+                        pendingAction = ByokPendingAction.BROWSE
+                        onBrowseModels(draft)
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
 
             TownPrimaryButton(
                 label = stringResource(R.string.ops_byok_apply_btn),
-                loading = busy,
+                loading = busy && pendingAction == ByokPendingAction.APPLY,
                 enabled = !busy && draft.canTestOrApply,
                 onClick = {
-                    val snapshot = draft
-                    draft = draft.copy(apiKey = "")
-                    onApplyByok(snapshot)
+                    pendingAction = ByokPendingAction.APPLY
+                    onApplyByok(draft)
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -695,7 +750,8 @@ fun ByokProviderModelsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(rememberScrollState())
+                .imePadding(),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             TownTextField(
@@ -780,10 +836,11 @@ fun MakeRoomLoadSheet(
     dialog: MakeRoomDialogState,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    busy: Boolean = false,
 ) {
     val colors = TownTheme.colors
     TownModalSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = stringResource(R.string.ops_models_make_room_title, dialog.modelName),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
     ) {
@@ -813,135 +870,12 @@ fun MakeRoomLoadSheet(
             ) {
                 TownSecondaryButton(
                     label = stringResource(R.string.ops_agents_cancel),
+                    enabled = !busy,
                     onClick = onDismiss,
                     modifier = Modifier.weight(1f),
                 )
                 TownPrimaryButton(
                     label = stringResource(R.string.ops_models_make_room_confirm),
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun ForceLoadConfirmSheet(
-    dialog: ForceLoadDialogState,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.ops_models_force_load_title, dialog.modelName),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            val body = if (dialog.shortfallBytes > 0L) {
-                stringResource(
-                    R.string.ops_models_force_load_shortfall,
-                    OpsMemoryMath.formatBytes(dialog.shortfallBytes),
-                )
-            } else {
-                stringResource(R.string.ops_models_force_load_body)
-            }
-            Text(
-                text = body,
-                style = TownTheme.typography.body,
-                color = colors.inkSecondary,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.ops_agents_cancel),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.ops_models_load_anyway),
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RemoveModelConfirmSheet(
-    dialog: RemoveModelDialogState,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.ops_models_remove_title, dialog.modelName),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(
-                text = stringResource(R.string.ops_models_remove_body),
-                style = TownTheme.typography.body,
-                color = colors.inkSecondary,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.ops_agents_cancel),
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.ops_models_delete_weights),
-                    onClick = onConfirm,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun RemoveComputerConfirmSheet(
-    computer: LocalComputerDto,
-    busy: Boolean,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.ops_compute_remove_computer_title, computer.displayName),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text(
-                text = stringResource(R.string.ops_compute_remove_computer_body),
-                style = TownTheme.typography.body,
-                color = colors.inkSecondary,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.ops_agents_cancel),
-                    enabled = !busy,
-                    onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.ops_compute_remove_computer_confirm),
                     loading = busy,
                     enabled = !busy,
                     onClick = onConfirm,
@@ -950,6 +884,71 @@ fun RemoveComputerConfirmSheet(
             }
         }
     }
+}
+
+@Composable
+fun ForceLoadConfirmSheet(
+    dialog: ForceLoadDialogState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    busy: Boolean = false,
+) {
+    val body = if (dialog.shortfallBytes > 0L) {
+        stringResource(
+            R.string.ops_models_force_load_shortfall,
+            OpsMemoryMath.formatBytes(dialog.shortfallBytes),
+        )
+    } else {
+        stringResource(R.string.ops_models_force_load_body)
+    }
+    TownConfirmSheet(
+        title = stringResource(R.string.ops_models_force_load_title, dialog.modelName),
+        body = body,
+        confirmLabel = stringResource(R.string.ops_models_load_anyway),
+        cancelLabel = stringResource(R.string.ops_agents_cancel),
+        destructive = true,
+        loading = busy,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
+}
+
+@Composable
+fun RemoveModelConfirmSheet(
+    dialog: RemoveModelDialogState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    busy: Boolean = false,
+) {
+    TownConfirmSheet(
+        title = stringResource(R.string.ops_models_remove_title, dialog.modelName),
+        body = stringResource(R.string.ops_models_remove_body),
+        confirmLabel = stringResource(R.string.ops_models_delete_weights),
+        cancelLabel = stringResource(R.string.ops_agents_cancel),
+        destructive = true,
+        loading = busy,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
+}
+
+@Composable
+fun RemoveComputerConfirmSheet(
+    computer: LocalComputerDto,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    TownConfirmSheet(
+        title = stringResource(R.string.ops_compute_remove_computer_title, computer.displayName),
+        body = stringResource(R.string.ops_compute_remove_computer_body),
+        confirmLabel = stringResource(R.string.ops_compute_remove_computer_confirm),
+        cancelLabel = stringResource(R.string.ops_agents_cancel),
+        destructive = true,
+        loading = busy,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
 }
 
 @Composable

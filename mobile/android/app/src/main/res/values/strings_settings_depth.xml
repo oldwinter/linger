@@ -200,11 +200,11 @@
     <string name="sdepth_edge_sc_voice_label">Pocket Note structuring</string>
     <string name="sdepth_edge_sc_voice_sub">Clean transcripts into titles, tags, and TODO bullets offline.</string>
     <string name="sdepth_edge_sc_search_label">Hybrid offline search</string>
-    <string name="sdepth_edge_sc_search_sub">Combine FTS5 keyword search with local quantized embeddings.</string>
+    <string name="sdepth_edge_sc_search_sub">Combine full-text keyword search with local semantic matching.</string>
     <string name="sdepth_edge_sc_triage_label">Decision risk triage</string>
     <string name="sdepth_edge_sc_triage_sub">Highlight high-risk approval commands while commuting.</string>
     <string name="sdepth_edge_sc_guard_label">Pre-send secret guard</string>
-    <string name="sdepth_edge_sc_guard_sub">Scan outgoing drafts for leaked API keys, JWTs, and tokens.</string>
+    <string name="sdepth_edge_sc_guard_sub">Scan outgoing drafts for leaked API keys, passwords, and access tokens.</string>
     <string name="sdepth_edge_secret_block">Block send</string>
     <string name="sdepth_edge_secret_warn">Warn only</string>
     <string name="sdepth_edge_sc_assist_label">Offline emergency assist</string>
@@ -284,7 +284,6 @@
     <string name="sdepth_push_no_host">Connect to a host first to configure background push notifications.</string>
     <string name="sdepth_push_enable_label">Enable push notifications</string>
     <string name="sdepth_push_enable_sub">Wake this phone for approvals and replies while backgrounded.</string>
-    <string name="sdepth_push_enable_register_btn">Enable &amp; sync push</string>
     <string name="sdepth_push_transport_label">Delivery transport</string>
     <string name="sdepth_push_transport_apns">Direct APNs</string>
     <string name="sdepth_push_transport_fcm">Direct FCM</string>
@@ -295,7 +294,7 @@
     <string name="sdepth_push_when_active_label">Also alert while active on desktop</string>
     <string name="sdepth_push_service_url_label">Push service URL</string>
     <string name="sdepth_push_token_label">Manual push token (optional)</string>
-    <string name="sdepth_push_token_ph">fcm:... or ExpoPushToken[...]</string>
+    <string name="sdepth_push_token_ph">Paste your device push token</string>
     <string name="sdepth_push_token_saved">Saved device token: %1$s</string>
     <string name="sdepth_push_register_os_btn">Register device</string>
     <string name="sdepth_push_sync_btn">Save &amp; sync grant</string>
@@ -307,7 +306,7 @@
     <string name="sdepth_push_channel_alerts_desc">High-priority LingerX decision approvals and room replies.</string>
     <string name="sdepth_push_channel_progress_name">Pocket Handoff Progress</string>
     <string name="sdepth_push_channel_progress_desc">Ongoing status bar progress while agents work in the background.</string>
-    <string name="sdepth_push_gms_free_note">Provider: %1$s. This build is GMS-free (no bundled google-services.json); plug in an FCM/UnifiedPush provider or paste a push token above.</string>
+    <string name="sdepth_push_gms_free_note">This build uses local notifications without Google push services. Install a compatible push provider or paste a push token above for background alerts.</string>
     <string name="sdepth_push_provider_connected">Native push provider active: %1$s.</string>
     <string name="sdepth_push_request_perm_btn">Allow notifications</string>
     <string name="sdepth_push_open_os_settings_btn">Notification settings</string>

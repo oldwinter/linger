@@ -41,8 +41,10 @@
     <string name="companion_briefing_speaker_co_host">Co-host</string>
     <string name="companion_briefing_speaker_another_me">Another Me</string>
     <string name="companion_briefing_prev_a11y">Previous chapter</string>
+    <string name="companion_briefing_rewind_15_a11y">Rewind 15 seconds</string>
     <string name="companion_briefing_play_a11y">Play chapter</string>
     <string name="companion_briefing_pause_a11y">Pause playback</string>
+    <string name="companion_briefing_forward_15_a11y">Forward 15 seconds</string>
     <string name="companion_briefing_next_a11y">Next chapter</string>
     <string name="companion_briefing_speed_a11y">Playback speed %1$s</string>
     <string name="companion_briefing_barge_placeholder">Ask Another Me about this chapter...</string>
@@ -68,7 +70,11 @@
     <string name="companion_quicktalk_beat_queued">Queued</string>
     <string name="companion_quicktalk_tap_to_talk">Tap to record</string>
     <string name="companion_quicktalk_tap_to_send">Stop &amp; ask</string>
+    <string name="companion_quicktalk_tap_to_transcribe">Stop &amp; transcribe</string>
+    <string name="companion_quicktalk_review_before_send">Review before sending</string>
+    <string name="companion_quicktalk_open_settings">Open settings</string>
     <string name="companion_quicktalk_recording_hint">Listening... tap again to transcribe and send (max 60s)</string>
+    <string name="companion_quicktalk_recording_review_hint">Listening... tap Stop &amp; transcribe to review before sending (max 60s)</string>
     <string name="companion_quicktalk_transcribing_hint">Transcribing voice clip...</string>
     <string name="companion_quicktalk_submitting_hint">Sending your question to Another Me...</string>
     <string name="companion_quicktalk_text_placeholder">Or type a quick question...</string>
@@ -93,7 +99,7 @@
 
     <!-- Pinned Widget Cards -->
     <string name="companion_pinned_title">Pinned Cards</string>
-    <string name="companion_pinned_capacity">%1$d/%2$d cards - %3$d/%4$d desktop</string>
+    <string name="companion_pinned_capacity">%1$d/%2$d cards · %3$d/%4$d desktop</string>
     <string name="companion_pinned_create_a11y">Create pinned card</string>
     <string name="companion_pinned_filter_all">All (%1$d)</string>
     <string name="companion_pinned_filter_desktop">Desktop (%1$d/%2$d)</string>
@@ -126,6 +132,8 @@
     <string name="companion_pinned_tone_danger">Danger</string>
     <string name="companion_pinned_desktop_toggle">Pin to Desktop</string>
     <string name="companion_pinned_desktop_toggle_sub">%1$d of %2$d desktop slots used</string>
+    <string name="companion_pinned_desktop_limit_reached">Desktop limit reached (%1$d/%2$d). Unpin another card to enable.</string>
+    <string name="companion_pinned_metric_incomplete_warn">Fill in both label and value for each metric row, or remove incomplete rows before saving.</string>
     <string name="companion_pinned_save_btn">Save card</string>
     <string name="companion_pinned_create_btn">Create card</string>
     <string name="companion_pinned_delete_btn">Delete card</string>

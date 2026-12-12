@@ -29,6 +29,8 @@
     <string name="docs_create_in_folder">保存到 %1$s</string>
     <string name="docs_title_label">标题</string>
     <string name="docs_create_placeholder">例如：架构说明.md</string>
+    <string name="docs_create_body_label">正文（可选）</string>
+    <string name="docs_create_body_placeholder">可选的初始笔记内容…</string>
     <string name="docs_create_submit">创建</string>
     <string name="docs_rename_sheet_title">重命名文档</string>
     <string name="docs_rename_placeholder">文档标题</string>
@@ -44,6 +46,8 @@
     <string name="docs_reader_truncated_banner">文件较大，仅展示前半部分。请导出副本查看完整内容。</string>
     <string name="docs_reader_viewing_version">正在查看 v%1$d（%2$s）</string>
     <string name="docs_reader_back_to_latest">返回最新</string>
+    <string name="docs_reader_edit_btn">编辑</string>
+    <string name="docs_reader_collab_desktop_only">实时协作文档 · 请在桌面端编辑</string>
     <string name="docs_reader_versions_btn">版本 (%1$d)</string>
     <string name="docs_reader_comments_btn">评论 (%1$d)</string>
     <string name="docs_reader_share_btn">分享副本</string>
@@ -63,17 +67,35 @@
     <string name="docs_reader_more_a11y">文档选项</string>
     <string name="docs_reader_partial_err_banner">部分信息加载失败：%1$s</string>
 
+    <!-- Document Editor -->
+    <string name="docs_editor_cancel_a11y">退出编辑</string>
+    <string name="docs_editor_editing">编辑中</string>
+    <string name="docs_editor_unsaved">未保存</string>
+    <string name="docs_editor_tab_write">编写</string>
+    <string name="docs_editor_tab_preview">预览</string>
+    <string name="docs_editor_stats">%1$d 行 · %2$d 字</string>
+    <string name="docs_editor_placeholder_markdown">在此编写 Markdown 笔记…</string>
+    <string name="docs_editor_placeholder_code">在此编辑文件内容…</string>
+    <string name="docs_editor_preview_empty">暂无可预览内容。</string>
+    <string name="docs_editor_discard_title">放弃未保存的更改？</string>
+    <string name="docs_editor_discard_body">如果不保存直接退出，当前对文档的修改将会丢失。</string>
+    <string name="docs_editor_keep_editing">继续编辑</string>
+    <string name="docs_editor_discard_btn">放弃更改</string>
+    <string name="docs_editor_reload_latest">重新加载最新</string>
+
     <!-- Versions & History sheet -->
     <string name="docs_versions_sheet_title">版本与历史</string>
     <string name="docs_versions_section">文件版本 (%1$d)</string>
     <string name="docs_versions_empty">暂无历史文件版本。</string>
     <string name="docs_version_row_title">v%1$d - %2$s</string>
     <string name="docs_version_row_meta">%1$s - %2$s</string>
+    <string name="docs_version_source_file">文件</string>
     <string name="docs_version_view_btn">查看</string>
     <string name="docs_version_viewing_badge">当前查看</string>
     <string name="docs_history_section">修订检查点 (%1$d)</string>
     <string name="docs_history_empty">暂无修订检查点记录。</string>
     <string name="docs_history_row_title">修订 #%1$d - %2$s</string>
+    <string name="docs_history_trigger_checkpoint">检查点</string>
     <string name="docs_history_restore_btn">恢复</string>
     <string name="docs_history_restore_confirm_title">恢复修订 #%1$d？</string>
     <string name="docs_history_restore_confirm_body">文档内容将被恢复到此检查点。</string>
@@ -87,12 +109,15 @@
     <string name="docs_comments_resolve_btn">标记已解决</string>
     <string name="docs_comments_reopen_btn">重新打开</string>
     <string name="docs_comments_reply_btn">回复</string>
+    <string name="docs_comments_replying_to">正在回复 %1$s</string>
+    <string name="docs_comments_cancel_reply_a11y">取消回复</string>
     <string name="docs_comments_reply_placeholder">输入回复内容…</string>
     <string name="docs_comments_new_placeholder">针对此文档添加评论…</string>
     <string name="docs_comments_post_btn">发布评论</string>
 
     <!-- Toasts & Errors -->
     <string name="docs_toast_created">文档已创建</string>
+    <string name="docs_toast_saved">文档已保存</string>
     <string name="docs_toast_uploaded">文档已上传</string>
     <string name="docs_toast_renamed">文档已重命名</string>
     <string name="docs_toast_deleted">文档已删除</string>
@@ -105,6 +130,8 @@
     <string name="docs_err_restore">无法恢复检查点。</string>
     <string name="docs_err_comment">无法更新评论。</string>
     <string name="docs_err_create">无法创建文档。</string>
+    <string name="docs_err_save">无法保存文档。</string>
+    <string name="docs_err_save_conflict">该文档已在其他位置更新，请先重新加载最新版本后再保存。</string>
     <string name="docs_err_rename">无法重命名文档。</string>
     <string name="docs_err_delete">无法删除文档。</string>
     <string name="docs_err_upload">无法上传文档。</string>

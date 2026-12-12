@@ -4,12 +4,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,17 +21,20 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,12 +66,38 @@ import dev.oldwinter.lingerx.core.parseWorkspaceRelativeTime
 import dev.oldwinter.lingerx.core.workspaceFileBasename
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+
+private const val WORKSPACE_DIFF_MAX_CHUNK_LINES = 40
+
+private fun boundDiffChunks(
+    chunks: List<DiffChunk>,
+    maxLines: Int = WORKSPACE_DIFF_MAX_CHUNK_LINES,
+): List<DiffChunk> {
+    if (chunks.isEmpty()) return emptyList()
+    val out = ArrayList<DiffChunk>(chunks.size)
+    for (chunk in chunks) {
+        val lines = chunk.text.split('\n')
+        if (lines.size <= maxLines) {
+            out.add(chunk)
+        } else {
+            var idx = 0
+            while (idx < lines.size) {
+                val end = minOf(idx + maxLines, lines.size)
+                out.add(DiffChunk(chunk.kind, lines.subList(idx, end).joinToString("\n")))
+                idx = end
+            }
+        }
+    }
+    return out
+}
 
 /**
  * Git segment inside WorkspaceScreen: branch & ahead/behind/dirty summary header,
@@ -89,9 +118,13 @@ fun WorkspaceGitSection(
     onSwitchToFiles: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    onShowToast: ((message: String, isError: Boolean) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val copiedShaToast = stringResource(R.string.workspace_commit_sha_copied_toast)
 
     if (loading && git == null) {
         WorkspaceLoadingBody(
@@ -103,14 +136,27 @@ fun WorkspaceGitSection(
 
     val isGitRepo = workspace.isGit || (git?.isGit == true)
     if (!isGitRepo) {
-        WorkspaceEmptyState(
-            iconRes = R.drawable.ic_town_folder,
-            title = stringResource(R.string.workspace_git_not_repo_title),
-            body = stringResource(R.string.workspace_git_not_repo_body),
-            actionLabel = stringResource(R.string.workspace_git_browse_files_cta),
-            onAction = onSwitchToFiles,
-            modifier = modifier.fillMaxSize().navigationBarsPadding(),
-        )
+        LazyColumn(
+            modifier = modifier
+                .fillMaxSize()
+                .background(colors.canvasFlush)
+                .navigationBarsPadding(),
+        ) {
+            item(key = "__not_git_repo__") {
+                Box(
+                    modifier = Modifier.fillParentMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_folder,
+                        title = stringResource(R.string.workspace_git_not_repo_title),
+                        subtitle = stringResource(R.string.workspace_git_not_repo_body),
+                        actionLabel = stringResource(R.string.workspace_git_browse_files_cta),
+                        onAction = onSwitchToFiles,
+                    )
+                }
+            }
+        }
         return
     }
 
@@ -138,9 +184,11 @@ fun WorkspaceGitSection(
     ) {
         if (!error.isNullOrBlank()) {
             item(key = "__git_err__") {
-                WorkspaceErrorBanner(
-                    message = error,
-                    onRetry = onRefresh,
+                TownNoticeBanner(
+                    message = error.ifBlank { stringResource(R.string.workspace_err_generic) },
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = onRefresh,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
@@ -180,6 +228,7 @@ fun WorkspaceGitSection(
                             ?: WorkspaceGitSubTab.CHANGES
                         onSelectSubTab(next)
                     },
+                    width = null,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -203,6 +252,7 @@ fun WorkspaceGitSection(
                             ),
                             selectedKey = if (staged) "staged" else "unstaged",
                             onSelect = { key -> onSelectStaged(key == "staged") },
+                            width = null,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         if (dirtyCount > 0) {
@@ -218,22 +268,22 @@ fun WorkspaceGitSection(
 
                 if (allFiles.isEmpty()) {
                     item(key = "__git_clean__") {
-                        WorkspaceEmptyState(
+                        TownEmptyState(
                             iconRes = R.drawable.ic_town_check,
                             title = stringResource(R.string.workspace_git_clean_title),
-                            body = stringResource(R.string.workspace_git_clean_body),
+                            subtitle = stringResource(R.string.workspace_git_clean_body),
                             actionLabel = stringResource(R.string.common_refresh),
                             onAction = onRefresh,
                         )
                     }
                 } else if (visibleFiles.isEmpty()) {
                     item(key = "__git_stage_empty__") {
-                        WorkspaceEmptyState(
+                        TownEmptyState(
                             iconRes = R.drawable.ic_town_check,
                             title = stringResource(
                                 if (staged) R.string.workspace_git_no_staged_title else R.string.workspace_git_no_unstaged_title,
                             ),
-                            body = stringResource(
+                            subtitle = stringResource(
                                 if (staged) R.string.workspace_git_no_staged_body else R.string.workspace_git_no_unstaged_body,
                             ),
                             actionLabel = stringResource(
@@ -273,10 +323,10 @@ fun WorkspaceGitSection(
             WorkspaceGitSubTab.COMMITS -> {
                 if (commits.isEmpty()) {
                     item(key = "__commits_empty__") {
-                        WorkspaceEmptyState(
+                        TownEmptyState(
                             iconRes = R.drawable.ic_town_library,
                             title = stringResource(R.string.workspace_commits_empty_title),
-                            body = stringResource(R.string.workspace_commits_empty_body),
+                            subtitle = stringResource(R.string.workspace_commits_empty_body),
                             actionLabel = stringResource(R.string.common_refresh),
                             onAction = onRefresh,
                         )
@@ -298,7 +348,14 @@ fun WorkspaceGitSection(
                         if (idx > 0) {
                             TownHairline(startInset = 16.dp, color = colors.dividerInset)
                         }
-                        WorkspaceGitCommitRow(commit = commit)
+                        WorkspaceGitCommitRow(
+                            commit = commit,
+                            onCopySha = { sha ->
+                                clipboard.setText(AnnotatedString(sha))
+                                haptics?.confirm()
+                                onShowToast?.invoke(copiedShaToast, false)
+                            },
+                        )
                     }
                 }
             }
@@ -355,15 +412,11 @@ private fun WorkspaceGitSummaryCard(
                 TownBadge(
                     label = stringResource(R.string.workspace_git_clean),
                     dotColor = colors.successDot,
-                    backgroundColor = colors.successSoft,
-                    textColor = colors.successText,
                 )
             } else {
                 TownBadge(
                     label = stringResource(R.string.workspace_git_dirty_count, dirtyCount),
                     dotColor = colors.warn,
-                    backgroundColor = colors.warnSoft,
-                    textColor = colors.warnText,
                 )
             }
         }
@@ -382,15 +435,13 @@ private fun WorkspaceGitSummaryCard(
                 if (ahead > 0) {
                     TownBadge(
                         label = stringResource(R.string.workspace_git_ahead, ahead),
-                        backgroundColor = colors.successSoft,
-                        textColor = colors.successText,
+                        dotColor = colors.successDot,
                     )
                 }
                 if (behind > 0) {
                     TownBadge(
                         label = stringResource(R.string.workspace_git_behind, behind),
-                        backgroundColor = colors.warnSoft,
-                        textColor = colors.warnText,
+                        dotColor = colors.warn,
                     )
                 }
             }
@@ -415,12 +466,12 @@ private fun WorkspaceGitFileRow(
 ) {
     val colors = TownTheme.colors
     val classification = remember(file) { classifyGitFile(file) }
-    val (badgeBg, badgeFg) = when (classification.tone) {
-        WorkspaceGitTone.SUCCESS -> colors.successSoft to colors.successText
-        WorkspaceGitTone.DANGER -> colors.dangerSoft to colors.danger
-        WorkspaceGitTone.WARNING -> colors.warnSoft to colors.warnText
-        WorkspaceGitTone.INFO -> colors.info.copy(alpha = 0.14f) to colors.info
-        WorkspaceGitTone.BRAND -> colors.muted to colors.ink
+    val badgeDot = when (classification.tone) {
+        WorkspaceGitTone.SUCCESS -> colors.successDot
+        WorkspaceGitTone.DANGER -> colors.dangerDot
+        WorkspaceGitTone.WARNING -> colors.warn
+        WorkspaceGitTone.INFO -> colors.infoDot
+        WorkspaceGitTone.BRAND -> colors.inkSubtle
     }
     val openDiffA11y = stringResource(R.string.workspace_git_open_diff_a11y, file.path)
 
@@ -434,24 +485,10 @@ private fun WorkspaceGitFileRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .width(30.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(badgeBg)
-                .padding(vertical = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = classification.badge,
-                style = TownTheme.typography.code.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.5.sp,
-                ),
-                color = badgeFg,
-                maxLines = 1,
-            )
-        }
+        TownBadge(
+            label = classification.badge,
+            dotColor = badgeDot,
+        )
 
         Column(
             modifier = Modifier.weight(1f),
@@ -513,6 +550,7 @@ private fun WorkspaceGitFileRow(
 @Composable
 private fun WorkspaceGitCommitRow(
     commit: WorkspaceGitCommitDto,
+    onCopySha: (String) -> Unit,
 ) {
     val colors = TownTheme.colors
     val relTime = remember(commit.committedAt) { parseWorkspaceRelativeTime(commit.committedAt) }
@@ -524,10 +562,29 @@ private fun WorkspaceGitCommitRow(
         is WorkspaceRelativeTime.Days -> stringResource(R.string.workspace_rel_days, relTime.count)
         is WorkspaceRelativeTime.DateLabel -> relTime.isoDate
     }
+    val shortHash = commit.shortSha.ifBlank { commit.sha.take(8) }
+    val copyableSha = commit.sha.ifBlank { shortHash }
+    val copyShaA11y = if (shortHash.isNotBlank()) {
+        stringResource(R.string.workspace_commit_copy_sha_a11y, shortHash)
+    } else {
+        ""
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .then(
+                if (copyableSha.isNotBlank()) {
+                    Modifier
+                        .semantics {
+                            if (copyShaA11y.isNotBlank()) contentDescription = copyShaA11y
+                        }
+                        .clickable(role = Role.Button) { onCopySha(copyableSha) }
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
@@ -536,7 +593,6 @@ private fun WorkspaceGitCommitRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val shortHash = commit.shortSha.ifBlank { commit.sha.take(8) }
             if (shortHash.isNotBlank()) {
                 Box(
                     modifier = Modifier
@@ -547,7 +603,7 @@ private fun WorkspaceGitCommitRow(
                     Text(
                         text = shortHash,
                         style = TownTheme.typography.code.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.info,
+                        color = colors.inkSecondary,
                         maxLines = 1,
                     )
                 }
@@ -609,7 +665,9 @@ fun WorkspaceDiffViewer(
         if (diffPath.isBlank()) fullDiffTitle else workspaceFileBasename(diffPath).ifBlank { diffPath }
     }
     val rawDiff = diffData?.diff.orEmpty()
-    val chunks = remember(rawDiff) { groupDiffLines(rawDiff) }
+    val chunks = remember(rawDiff) { boundDiffChunks(groupDiffLines(rawDiff)) }
+    var sharedHScrollPx by remember(rawDiff, wrapLines) { mutableIntStateOf(0) }
+    var activeHScrollChunk by remember(rawDiff, wrapLines) { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = modifier
@@ -707,6 +765,7 @@ fun WorkspaceDiffViewer(
                 ),
                 selectedKey = if (staged) "staged" else "unstaged",
                 onSelect = { key -> onSelectStaged(key == "staged") },
+                width = null,
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -714,15 +773,18 @@ fun WorkspaceDiffViewer(
         TownHairline(color = colors.borderHairline)
 
         if (!error.isNullOrBlank()) {
-            WorkspaceErrorBanner(
-                message = error,
-                onRetry = onRefresh,
+            TownNoticeBanner(
+                message = error.ifBlank { stringResource(R.string.workspace_err_generic) },
+                isError = true,
+                actionLabel = stringResource(R.string.common_retry),
+                onAction = onRefresh,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
         if (diffData != null && diffData.diffTruncated) {
-            WorkspaceNoticeBanner(
+            TownNoticeBanner(
                 message = stringResource(R.string.workspace_diff_truncated_banner),
+                isError = false,
                 isWarning = true,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
@@ -743,12 +805,12 @@ fun WorkspaceDiffViewer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.codePlateHeader)
-                    .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 12.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "${stringResource(R.string.workspace_diff_plate_label)} - ${
+                    text = "${stringResource(R.string.workspace_diff_plate_label)} \u00B7 ${
                         stringResource(if (staged) R.string.workspace_git_mode_staged else R.string.workspace_git_mode_unstaged)
                     }",
                     style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
@@ -759,13 +821,13 @@ fun WorkspaceDiffViewer(
                 )
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = TownTheme.spacing.touchTarget)
                         .clip(RoundedCornerShape(7.dp))
                         .clickable(role = Role.Button) {
                             haptics?.tick()
                             onToggleWrap()
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -801,38 +863,23 @@ fun WorkspaceDiffViewer(
                     }
                 }
 
-                wrapLines -> {
-                    SelectionContainer {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(vertical = 8.dp),
-                        ) {
-                            itemsIndexed(
-                                items = chunks,
-                                key = { idx, chunk -> "${idx}_${chunk.kind.name}" },
-                            ) { _, chunk ->
-                                DiffChunkBlock(chunk = chunk, softWrap = true)
-                            }
-                        }
-                    }
-                }
-
                 else -> {
-                    val vScroll = rememberScrollState()
-                    val hScroll = rememberScrollState()
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(vScroll)
-                            .horizontalScroll(hScroll)
-                            .padding(vertical = 8.dp),
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 8.dp),
                     ) {
-                        SelectionContainer {
-                            Column(modifier = Modifier.width(IntrinsicSize.Max)) {
-                                chunks.forEach { chunk ->
-                                    DiffChunkBlock(chunk = chunk, softWrap = false)
-                                }
-                            }
+                        itemsIndexed(
+                            items = chunks,
+                            key = { idx, chunk -> "${idx}_${chunk.kind.name}" },
+                        ) { idx, chunk ->
+                            DiffChunkBlock(
+                                chunk = chunk,
+                                softWrap = wrapLines,
+                                sharedHScrollPx = sharedHScrollPx,
+                                isHorizontalDriver = activeHScrollChunk == idx,
+                                onBecomeHorizontalDriver = { activeHScrollChunk = idx },
+                                onHorizontalScrollChanged = { sharedHScrollPx = it },
+                            )
                         }
                     }
                 }
@@ -845,6 +892,10 @@ fun WorkspaceDiffViewer(
 private fun DiffChunkBlock(
     chunk: DiffChunk,
     softWrap: Boolean,
+    sharedHScrollPx: Int,
+    isHorizontalDriver: Boolean,
+    onBecomeHorizontalDriver: () -> Unit,
+    onHorizontalScrollChanged: (Int) -> Unit,
 ) {
     val colors = TownTheme.colors
     val (fg, bg) = when (chunk.kind) {
@@ -854,17 +905,63 @@ private fun DiffChunkBlock(
         DiffLineKind.HEADER -> colors.codePlateMuted to Color.Transparent
         DiffLineKind.CONTEXT -> colors.codePlateInk to Color.Transparent
     }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(bg)
-            .padding(horizontal = 10.dp, vertical = 1.dp),
-    ) {
-        Text(
-            text = chunk.text,
-            style = TownTheme.typography.code.copy(lineHeight = 17.5.sp),
-            color = fg,
-            softWrap = softWrap,
-        )
+    if (softWrap) {
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bg)
+                    .padding(horizontal = 10.dp, vertical = 1.dp),
+            ) {
+                Text(
+                    text = chunk.text,
+                    style = TownTheme.typography.code.copy(lineHeight = 17.5.sp),
+                    color = fg,
+                    softWrap = true,
+                )
+            }
+        }
+    } else {
+        val hScroll = rememberScrollState()
+        val isDragged by hScroll.interactionSource.collectIsDraggedAsState()
+        LaunchedEffect(isDragged) {
+            if (isDragged) {
+                onBecomeHorizontalDriver()
+            }
+        }
+        LaunchedEffect(hScroll.value, isHorizontalDriver) {
+            if (isHorizontalDriver) {
+                onHorizontalScrollChanged(hScroll.value)
+            }
+        }
+        LaunchedEffect(sharedHScrollPx, hScroll.maxValue, isHorizontalDriver) {
+            if (!isHorizontalDriver) {
+                val target = sharedHScrollPx.coerceAtMost(hScroll.maxValue)
+                if (hScroll.value != target) {
+                    hScroll.scrollTo(target)
+                }
+            }
+        }
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(bg),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(hScroll)
+                        .padding(horizontal = 10.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        text = chunk.text,
+                        style = TownTheme.typography.code.copy(lineHeight = 17.5.sp),
+                        color = fg,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
     }
 }

@@ -15,7 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -28,6 +28,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,9 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -54,18 +55,22 @@ import dev.oldwinter.lingerx.core.RoutineSummaryLabels
 import dev.oldwinter.lingerx.core.WorkController
 import dev.oldwinter.lingerx.core.WorkUiState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
-import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.time.ZoneId
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkRoutinesSegment(
     ui: WorkUiState,
@@ -91,15 +96,20 @@ internal fun WorkRoutinesSegment(
     }
 
     var formDraft by remember { mutableStateOf<RoutineFormDraft?>(null) }
+    var editingRoutine by remember { mutableStateOf<RoutineRecordDto?>(null) }
+    var runNowTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
     var deleteTarget by remember { mutableStateOf<RoutineRecordDto?>(null) }
 
     val summaryLabels = rememberRoutineSummaryLabels()
     val justNowLabel = stringResource(R.string.common_just_now)
     val savedToast = stringResource(R.string.work_routines_toast_saved)
+    val enabledToast = stringResource(R.string.work_routines_toast_enabled)
+    val pausedToast = stringResource(R.string.work_routines_toast_paused)
     val deletedToast = stringResource(R.string.work_routines_toast_deleted)
 
     fun openNewForm() {
         controller.clearRoutineError()
+        editingRoutine = null
         val defaultRoom = ui.routineRoomFilter.takeIf { it.isNotBlank() }
             ?: nonThreadRooms.firstOrNull()?.id.orEmpty()
         formDraft = RoutineCadenceCodec.defaultDraft(
@@ -109,11 +119,11 @@ internal fun WorkRoutinesSegment(
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // Room filter bar + "+ New" CTA
+        // Room filter bar + "+ New" CTA (all >= 44dp hit targets)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -124,147 +134,113 @@ internal fun WorkRoutinesSegment(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                WorkFilterChip(
+                TownFilterChip(
                     label = stringResource(R.string.work_routines_all_rooms),
                     selected = ui.routineRoomFilter.isEmpty(),
-                    onClick = {
-                        haptics?.tick()
-                        controller.setRoutineRoomFilter("")
-                    },
+                    onClick = { controller.setRoutineRoomFilter("") },
                 )
                 nonThreadRooms.forEach { rm ->
-                    WorkFilterChip(
+                    TownFilterChip(
                         label = rm.name,
                         selected = ui.routineRoomFilter == rm.id,
-                        onClick = {
-                            haptics?.tick()
-                            controller.setRoutineRoomFilter(rm.id)
-                        },
+                        onClick = { controller.setRoutineRoomFilter(rm.id) },
                     )
                 }
             }
-            WorkCompactPrimaryPill(
+            TownCompactButton(
                 label = stringResource(R.string.work_routines_new_short),
-                iconRes = R.drawable.ic_town_plus,
-                onClick = {
-                    haptics?.tick()
-                    openNewForm()
-                },
+                primary = true,
+                leadingIconRes = R.drawable.ic_town_plus,
+                onClick = { openNewForm() },
             )
         }
 
         if (!ui.routinesError.isNullOrBlank()) {
-            WorkInlineBanner(
-                text = ui.routinesError,
+            TownNoticeBanner(
+                message = ui.routinesError,
                 isError = true,
-                actionLabel = stringResource(R.string.work_dismiss),
-                onAction = { controller.clearRoutineError() },
+                onDismiss = { controller.clearRoutineError() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
         }
 
         TownHairline(color = colors.borderHairline)
 
-        if (ui.routinesLoading && !ui.routinesLoaded) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(22.dp),
-                    strokeWidth = 2.dp,
-                    color = colors.inkMuted,
-                )
-            }
-        } else if (filtered.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+        PullToRefreshBox(
+            isRefreshing = ui.routinesLoading && ui.routinesLoaded,
+            onRefresh = { controller.refreshRoutines() },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            if (ui.routinesLoading && !ui.routinesLoaded) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.muted),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_flash,
-                            contentDescription = null,
-                            size = 20.dp,
-                            tint = colors.inkMuted,
-                        )
-                    }
-                    Text(
-                        text = stringResource(R.string.work_routines_empty_title),
-                        style = TownTheme.typography.rowTitle,
-                        color = colors.ink,
-                    )
-                    Text(
-                        text = stringResource(R.string.work_routines_empty_body),
-                        style = TownTheme.typography.meta,
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
                         color = colors.inkMuted,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    TownPrimaryButton(
-                        label = stringResource(R.string.work_routines_create_btn),
-                        leadingIconRes = R.drawable.ic_town_plus,
-                        onClick = { openNewForm() },
                     )
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp),
-            ) {
-                itemsIndexed(
-                    items = filtered,
-                    key = { _, rt -> rt.id },
-                ) { index, rt ->
-                    val triggeredToast = stringResource(R.string.work_routines_toast_triggered, rt.name)
-                    WorkRoutineRow(
-                        routine = rt,
-                        roomName = roomNamesById[rt.roomId] ?: rt.roomId,
-                        cadenceSummary = RoutineCadenceCodec.formatSummary(rt, summaryLabels),
-                        updatedLabel = formatCompactTimestamp(rt.updatedAt, justNowLabel = justNowLabel),
-                        rowBusy = ui.routineBusyId == rt.id,
-                        runBusy = ui.routineRunBusyId == rt.id,
-                        onToggleEnabled = { enabled ->
-                            haptics?.tick()
-                            controller.toggleRoutineEnabled(rt, enabled)
-                        },
-                        onRunNow = {
-                            haptics?.confirm()
-                            controller.runRoutineNow(rt, triggeredToast)
-                        },
-                        onEdit = {
-                            haptics?.tick()
-                            controller.clearRoutineError()
-                            formDraft = RoutineCadenceCodec.fromRoutine(
-                                rt = rt,
-                                deviceTz = ZoneId.systemDefault().id,
-                            )
-                        },
-                        onDelete = {
-                            haptics?.tick()
-                            deleteTarget = rt
-                        },
+            } else if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_flash,
+                        title = stringResource(R.string.work_routines_empty_title),
+                        subtitle = stringResource(R.string.work_routines_empty_body),
+                        actionLabel = stringResource(R.string.work_routines_create_btn),
+                        onAction = { openNewForm() },
+                        primaryAction = true,
                     )
-                    if (index < filtered.lastIndex) {
-                        TownHairline(startInset = 16.dp)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 4.dp),
+                ) {
+                    itemsIndexed(
+                        items = filtered,
+                        key = { _, rt -> rt.id },
+                    ) { index, rt ->
+                        WorkRoutineRow(
+                            routine = rt,
+                            roomName = roomNamesById[rt.roomId] ?: rt.roomId,
+                            cadenceSummary = RoutineCadenceCodec.formatSummary(rt, summaryLabels),
+                            updatedLabel = formatCompactTimestamp(rt.updatedAt, justNowLabel = justNowLabel),
+                            rowBusy = ui.routineBusyId == rt.id,
+                            runBusy = ui.routineRunBusyId == rt.id,
+                            onToggleEnabled = { enabled ->
+                                haptics?.tick()
+                                controller.toggleRoutineEnabled(
+                                    rt = rt,
+                                    enabled = enabled,
+                                    successToast = if (enabled) enabledToast else pausedToast,
+                                )
+                            },
+                            onRequestRunNow = {
+                                haptics?.tick()
+                                runNowTarget = rt
+                            },
+                            onEdit = {
+                                haptics?.tick()
+                                controller.clearRoutineError()
+                                editingRoutine = rt
+                                formDraft = RoutineCadenceCodec.fromRoutine(
+                                    rt = rt,
+                                    deviceTz = ZoneId.systemDefault().id,
+                                )
+                            },
+                        )
+                        if (index < filtered.lastIndex) {
+                            TownHairline(startInset = 16.dp)
+                        }
                     }
                 }
             }
@@ -272,44 +248,65 @@ internal fun WorkRoutinesSegment(
     }
 
     formDraft?.let { initialDraft ->
+        val currentEditTarget = editingRoutine
         WorkRoutineFormSheet(
             initialDraft = initialDraft,
             availableRooms = nonThreadRooms,
             saving = ui.routineSaveBusy,
             serverError = ui.routineSaveError,
-            onDismiss = { formDraft = null },
+            onDismiss = {
+                formDraft = null
+                editingRoutine = null
+            },
             onSave = { updatedDraft ->
                 controller.saveRoutine(
                     draft = updatedDraft,
                     successToast = savedToast,
-                    onSuccess = { formDraft = null },
+                    onSuccess = {
+                        formDraft = null
+                        editingRoutine = null
+                    },
                 )
+            },
+            onRequestDelete = currentEditTarget?.let { rt ->
+                {
+                    formDraft = null
+                    editingRoutine = null
+                    deleteTarget = rt
+                }
+            },
+        )
+    }
+
+    runNowTarget?.let { rt ->
+        val triggeredToast = stringResource(R.string.work_routines_toast_triggered, rt.name)
+        TownConfirmSheet(
+            title = stringResource(R.string.work_routines_run_confirm_title),
+            body = stringResource(R.string.work_routines_run_confirm_body, rt.name),
+            confirmLabel = stringResource(R.string.work_routines_run_now),
+            destructive = false,
+            loading = ui.routineRunBusyId == rt.id,
+            onDismiss = { runNowTarget = null },
+            onConfirm = {
+                runNowTarget = null
+                controller.runRoutineNow(rt, triggeredToast)
             },
         )
     }
 
     deleteTarget?.let { rt ->
-        TownModalSheet(
-            onDismissRequest = { deleteTarget = null },
+        TownConfirmSheet(
             title = stringResource(R.string.work_routines_delete_title),
-            subtitle = stringResource(R.string.work_routines_delete_body, rt.name),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_cancel),
-                    modifier = Modifier.weight(1f),
-                    onClick = { deleteTarget = null },
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.work_routines_delete_confirm),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        deleteTarget = null
-                        controller.deleteRoutine(rt, deletedToast)
-                    },
-                )
-            }
-        }
+            body = stringResource(R.string.work_routines_delete_body, rt.name),
+            confirmLabel = stringResource(R.string.work_routines_delete_confirm),
+            destructive = true,
+            loading = ui.routineBusyId == rt.id,
+            onDismiss = { deleteTarget = null },
+            onConfirm = {
+                deleteTarget = null
+                controller.deleteRoutine(rt, deletedToast)
+            },
+        )
     }
 }
 
@@ -323,15 +320,15 @@ private fun WorkRoutineRow(
     rowBusy: Boolean,
     runBusy: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
-    onRunNow: () -> Unit,
+    onRequestRunNow: () -> Unit,
     onEdit: () -> Unit,
-    onDelete: () -> Unit,
 ) {
     val colors = TownTheme.colors
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .clickable(enabled = !rowBusy, role = Role.Button, onClick = onEdit)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -352,7 +349,7 @@ private fun WorkRoutineRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "$roomName - $cadenceSummary",
+                    text = "$roomName · $cadenceSummary",
                     style = TownTheme.typography.meta.tabular(),
                     color = colors.inkMuted,
                     maxLines = 2,
@@ -383,70 +380,50 @@ private fun WorkRoutineRow(
             )
         }
 
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            TownBadge(
-                label = if (routine.enabled) {
-                    stringResource(R.string.work_routines_enabled)
-                } else {
-                    stringResource(R.string.work_routines_paused)
-                },
-                dotColor = if (routine.enabled) colors.successDot else colors.inkSubtle,
-            )
-            routine.nextRunAt?.takeIf { it.isNotBlank() }?.let { nextIso ->
-                val formatted = RoutineCadenceCodec.formatIsoShortDateTime(nextIso)
-                if (formatted.isNotBlank()) {
-                    TownBadge(
-                        label = stringResource(R.string.work_routines_next_run, formatted),
-                        dotColor = colors.infoDot,
-                    )
-                }
-            }
-            if (updatedLabel.isNotBlank()) {
-                TownBadge(label = updatedLabel)
-            }
-        }
-
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            TownPrimaryButton(
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                TownBadge(
+                    label = if (routine.enabled) {
+                        stringResource(R.string.work_routines_enabled)
+                    } else {
+                        stringResource(R.string.work_routines_paused)
+                    },
+                    dotColor = if (routine.enabled) colors.successDot else colors.inkSubtle,
+                )
+                routine.nextRunAt?.takeIf { it.isNotBlank() }?.let { nextIso ->
+                    val formatted = RoutineCadenceCodec.formatIsoShortDateTime(nextIso)
+                    if (formatted.isNotBlank()) {
+                        TownBadge(
+                            label = stringResource(R.string.work_routines_next_run, formatted),
+                            dotColor = colors.infoDot,
+                        )
+                    }
+                }
+                if (updatedLabel.isNotBlank()) {
+                    TownBadge(label = updatedLabel)
+                }
+            }
+
+            TownCompactButton(
                 label = if (runBusy) {
                     stringResource(R.string.work_routines_running)
                 } else {
                     stringResource(R.string.work_routines_run_now)
                 },
+                primary = false,
                 leadingIconRes = R.drawable.ic_town_play,
                 enabled = !runBusy && !rowBusy,
                 loading = runBusy,
-                modifier = Modifier.weight(1f),
-                onClick = onRunNow,
+                onClick = onRequestRunNow,
             )
-            TownSecondaryButton(
-                label = stringResource(R.string.work_edit),
-                enabled = !rowBusy,
-                modifier = Modifier.weight(1f),
-                onClick = onEdit,
-            )
-            Box(
-                modifier = Modifier
-                    .size(TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.dangerSoft)
-                    .clickable(enabled = !rowBusy, role = Role.Button, onClick = onDelete),
-                contentAlignment = Alignment.Center,
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_trash,
-                    contentDescription = stringResource(R.string.work_delete),
-                    size = 17.dp,
-                    tint = colors.danger,
-                )
-            }
         }
     }
 }
@@ -460,9 +437,9 @@ private fun WorkRoutineFormSheet(
     serverError: String?,
     onDismiss: () -> Unit,
     onSave: (RoutineFormDraft) -> Unit,
+    onRequestDelete: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
 
     var draft by remember(initialDraft.editingId, initialDraft.roomId) { mutableStateOf(initialDraft) }
     var localError by remember(initialDraft.editingId) { mutableStateOf<RoutineFormError?>(null) }
@@ -494,17 +471,18 @@ private fun WorkRoutineFormSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 580.dp)
+                .weight(1f, fill = false)
+                .imePadding()
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!errorMessage.isNullOrBlank()) {
-                WorkInlineBanner(text = errorMessage, isError = true)
+                TownNoticeBanner(message = errorMessage, isError = true)
             }
 
             // Room selector when creating
             if (!draft.isEditing && availableRooms.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = stringResource(R.string.work_routines_room_label),
                         style = TownTheme.typography.eyebrow,
@@ -515,11 +493,10 @@ private fun WorkRoutineFormSheet(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         availableRooms.forEach { rm ->
-                            WorkFilterChip(
+                            TownFilterChip(
                                 label = rm.name,
                                 selected = draft.roomId == rm.id,
                                 onClick = {
-                                    haptics?.tick()
                                     localError = null
                                     draft = draft.copy(roomId = rm.id)
                                 },
@@ -555,7 +532,7 @@ private fun WorkRoutineFormSheet(
             )
 
             // Schedule kind chips
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = stringResource(R.string.work_routines_cadence_label),
                     style = TownTheme.typography.eyebrow,
@@ -563,14 +540,13 @@ private fun WorkRoutineFormSheet(
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
                 ) {
                     RoutineCadenceKind.entries.forEach { kind ->
-                        WorkFilterChip(
+                        TownFilterChip(
                             label = routineKindLabel(kind),
                             selected = draft.kind == kind,
                             onClick = {
-                                haptics?.tick()
                                 localError = null
                                 draft = draft.copy(kind = kind)
                             },
@@ -583,7 +559,7 @@ private fun WorkRoutineFormSheet(
             when (draft.kind) {
                 RoutineCadenceKind.DAILY, RoutineCadenceKind.WEEKLY -> {
                     if (draft.kind == RoutineCadenceKind.WEEKLY) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
                                 text = stringResource(R.string.work_routines_weekdays_label),
                                 style = TownTheme.typography.eyebrow,
@@ -591,15 +567,14 @@ private fun WorkRoutineFormSheet(
                             )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(0.dp),
                             ) {
                                 RoutineCadenceCodec.WEEKDAYS.forEach { day ->
                                     val selected = day in draft.weekdays
-                                    WorkFilterChip(
+                                    TownFilterChip(
                                         label = weekdayShortLabel(day),
                                         selected = selected,
                                         onClick = {
-                                            haptics?.tick()
                                             val next = if (selected) {
                                                 (draft.weekdays - day).ifEmpty { setOf(day) }
                                             } else {
@@ -622,7 +597,7 @@ private fun WorkRoutineFormSheet(
                 }
 
                 RoutineCadenceKind.EVERY_N_HOURS -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = stringResource(R.string.work_routines_interval_hours_label),
                             style = TownTheme.typography.eyebrow,
@@ -633,13 +608,10 @@ private fun WorkRoutineFormSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             RoutineCadenceCodec.HOUR_INTERVALS.forEach { h ->
-                                WorkFilterChip(
-                                    label = "${h}h",
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_interval_hours_chip, h),
                                     selected = draft.intervalHours == h,
-                                    onClick = {
-                                        haptics?.tick()
-                                        draft = draft.copy(intervalHours = h)
-                                    },
+                                    onClick = { draft = draft.copy(intervalHours = h) },
                                 )
                             }
                         }
@@ -647,7 +619,7 @@ private fun WorkRoutineFormSheet(
                 }
 
                 RoutineCadenceKind.EVERY_N_MINUTES -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = stringResource(R.string.work_routines_interval_minutes_label),
                             style = TownTheme.typography.eyebrow,
@@ -658,13 +630,10 @@ private fun WorkRoutineFormSheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             RoutineCadenceCodec.MINUTE_INTERVALS.forEach { m ->
-                                WorkFilterChip(
-                                    label = "${m}m",
+                                TownFilterChip(
+                                    label = stringResource(R.string.work_routines_interval_minutes_chip, m),
                                     selected = draft.intervalMinutes == m,
-                                    onClick = {
-                                        haptics?.tick()
-                                        draft = draft.copy(intervalMinutes = m)
-                                    },
+                                    onClick = { draft = draft.copy(intervalMinutes = m) },
                                 )
                             }
                         }
@@ -706,7 +675,7 @@ private fun WorkRoutineFormSheet(
             }
 
             // Timezone selector
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = stringResource(R.string.work_routines_timezone_label),
                     style = TownTheme.typography.eyebrow,
@@ -717,13 +686,10 @@ private fun WorkRoutineFormSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     tzOptions.forEach { tz ->
-                        WorkFilterChip(
+                        TownFilterChip(
                             label = tz,
                             selected = draft.timezone == tz,
-                            onClick = {
-                                haptics?.tick()
-                                draft = draft.copy(timezone = tz)
-                            },
+                            onClick = { draft = draft.copy(timezone = tz) },
                         )
                     }
                 }
@@ -748,6 +714,16 @@ private fun WorkRoutineFormSheet(
                     onSave(draft)
                 },
             )
+
+            if (draft.isEditing && onRequestDelete != null) {
+                TownDestructiveButton(
+                    label = stringResource(R.string.work_routines_delete_confirm),
+                    leadingIconRes = R.drawable.ic_town_trash,
+                    enabled = !saving,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onRequestDelete,
+                )
+            }
         }
     }
 }
@@ -817,28 +793,39 @@ private fun RoutineStepperBox(
 ) {
     val colors = TownTheme.colors
     val shape = RoundedCornerShape(10.dp)
+    val decA11y = stringResource(R.string.work_routines_decrement_a11y, label)
+    val incA11y = stringResource(R.string.work_routines_increment_a11y, label)
     Row(
         modifier = modifier
             .clip(shape)
             .background(colors.muted)
             .border(0.75.dp, colors.borderHairline, shape)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 2.dp, vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .size(TownTheme.spacing.touchTarget)
+                .clip(RoundedCornerShape(8.dp))
+                .semantics { contentDescription = decA11y }
                 .clickable(enabled = enabled, role = Role.Button, onClick = onDecrement),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = "-", style = TownTheme.typography.rowTitle, color = colors.ink)
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(colors.surface),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "-", style = TownTheme.typography.rowTitle, color = colors.ink)
+            }
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = display,
-                style = TownTheme.typography.rowTitle.tabular().copy(fontFamily = FontFamily.Monospace),
+                style = TownTheme.typography.rowTitle.tabular(),
                 color = colors.ink,
             )
             Text(
@@ -849,12 +836,21 @@ private fun RoutineStepperBox(
         }
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .size(TownTheme.spacing.touchTarget)
+                .clip(RoundedCornerShape(8.dp))
+                .semantics { contentDescription = incA11y }
                 .clickable(enabled = enabled, role = Role.Button, onClick = onIncrement),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = "+", style = TownTheme.typography.rowTitle, color = colors.ink)
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(colors.surface),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "+", style = TownTheme.typography.rowTitle, color = colors.ink)
+            }
         }
     }
 }

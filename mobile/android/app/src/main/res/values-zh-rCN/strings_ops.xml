@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Live root tabs -->
+    <string name="ops_live_tab_needs_you">待处理</string>
     <string name="ops_tab_agents">智能体</string>
     <string name="ops_tab_compute">算力</string>
 
@@ -67,6 +68,16 @@
     <string name="ops_agents_avatar_figures_label">内置形象</string>
     <string name="ops_agents_avatar_save_btn">保存头像</string>
     <string name="ops_agents_avatar_read_error">无法读取所选图片。</string>
+    <string name="ops_agents_type_specialist">专长智能体</string>
+
+    <!-- Live tab status & empty states -->
+    <string name="ops_live_offline_banner">桌面主机当前离线，正在显示上次同步的状态。</string>
+    <string name="ops_live_unavailable_banner">暂时无法连接实时收件箱，请下拉或点击重试以刷新。</string>
+    <string name="ops_live_offline_title">主机已离线</string>
+    <string name="ops_live_unavailable_title">实时收件箱暂不可用</string>
+    <string name="ops_live_section_approvals">待审批</string>
+    <string name="ops_live_section_blocked_terminals">待确认终端</string>
+    <string name="ops_live_open_all_terminals">查看全部终端</string>
 
     <!-- Compute: Desktop Companion Host -->
     <string name="ops_compute_desktop_title">桌面伴侣主机</string>
@@ -173,6 +184,7 @@
     <string name="ops_models_canceling">取消中…</string>
     <string name="ops_models_load">加载</string>
     <string name="ops_models_loading">加载中…</string>
+    <string name="ops_models_loading_status">正在将模型加载至内存…</string>
     <string name="ops_models_make_room_load">腾出空间并加载</string>
     <string name="ops_models_load_anyway">强制加载</string>
     <string name="ops_models_retry_download">重试下载</string>

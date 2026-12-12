@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -141,6 +142,7 @@ class MainActivity : FragmentActivity() {
     private val viewModel: LingerAppViewModel by viewModels()
     private var cameraGranted by mutableStateOf(false)
     private var biometricAvailable by mutableStateOf(false)
+    private var biometricError by mutableStateOf<String?>(null)
     private var unlocking = false
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -351,11 +353,26 @@ class MainActivity : FragmentActivity() {
                         val locked = state.core.biometricLocked && state.core.prefs.biometricLock
                         val lockTitle = stringResource(R.string.settings_lock_title)
                         val lockSubtitle = stringResource(R.string.settings_lock_subtitle)
-                        LaunchedEffect(locked) {
-                            if (locked) promptUnlock(lockTitle, lockSubtitle)
+                        LaunchedEffect(locked, biometricAvailable) {
+                            if (!locked) {
+                                biometricError = null
+                            } else if (biometricAvailable) {
+                                promptUnlock(lockTitle, lockSubtitle)
+                            }
                         }
                         if (locked) {
-                            BiometricLockScreen(onUnlock = { promptUnlock(lockTitle, lockSubtitle) })
+                            BiometricLockScreen(
+                                onUnlock = { promptUnlock(lockTitle, lockSubtitle) },
+                                biometricAvailable = biometricAvailable,
+                                errorMessage = biometricError,
+                                onDismissError = { biometricError = null },
+                                onOpenSecuritySettings = { openSecuritySettings() },
+                                onDisableLockAndUnlock = {
+                                    biometricError = null
+                                    viewModel.settings.setBiometricLock(false)
+                                    viewModel.settings.reportBiometricLocked(false)
+                                },
+                            )
                         }
                     }
                 }
@@ -383,17 +400,42 @@ class MainActivity : FragmentActivity() {
 
     private fun promptUnlock(title: String, subtitle: String) {
         if (unlocking) return
+        if (!BiometricLock.isAvailable(this)) {
+            biometricAvailable = false
+            return
+        }
+        biometricAvailable = true
+        biometricError = null
         unlocking = true
-        BiometricLock.prompt(this, title, subtitle) { success ->
+        BiometricLock.prompt(
+            activity = this,
+            title = title,
+            subtitle = subtitle,
+            onError = { msg ->
+                biometricError = msg
+                biometricAvailable = BiometricLock.isAvailable(this)
+            },
+        ) { success ->
             unlocking = false
-            if (success) viewModel.settings.reportBiometricLocked(false)
+            if (success) {
+                biometricError = null
+                viewModel.settings.reportBiometricLocked(false)
+            }
         }
     }
 
+    private fun openSecuritySettings() {
+        val intent = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { startActivity(intent) }
+    }
+
     override fun onResume() {
-        // Re-check CAMERA permission on every resume so Android 11+ one-time
-        // permission revocations and System Settings grants take effect immediately.
+        // Re-check CAMERA permission and device screen-lock availability on every resume so
+        // Android 11+ one-time revocations and System Settings changes take effect immediately.
         refreshCameraPermission()
+        biometricAvailable = BiometricLock.isAvailable(this)
         super.onResume()
     }
 
@@ -526,7 +568,7 @@ private fun TopLevelDestination.layerZIndex(): Float = when (this) {
     is TopLevelDestination.RunWatch -> 1.5f
     is TopLevelDestination.Search -> 1f
     is TopLevelDestination.DocumentReader -> 1.6f
-    is TopLevelDestination.Workspace -> 1.5f
+    is TopLevelDestination.Workspace -> 1.8f
     is TopLevelDestination.TerminalDetail -> 1.7f
     is TopLevelDestination.Voice -> 2f
     is TopLevelDestination.Connect -> 2f
@@ -1379,6 +1421,11 @@ private fun RenderRoomInspectorDestination(
         controller = viewModel.roomAdmin,
         onBack = { viewModel.navigateBack() },
         onJumpToMessage = { messageId -> viewModel.openRoom(roomId, focusMessageId = messageId) },
+        onUnpinPin = { messageId ->
+            viewModel.roomAdmin.unpinMessage(roomId, messageId) {
+                viewModel.chatActions.loadPins(roomId)
+            }
+        },
         onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
         onShowToast = { msg -> viewModel.showToast(msg) },
     )
@@ -1438,6 +1485,10 @@ private fun RenderLiveDestination(
             viewModel.openDirectRoomWithAgent(agentId, agentName)
         },
         dirtyScopes = viewModel.dirtyScopes,
+        online = state.core.online || state.core.demoMode,
+        errorMessage = state.core.statusMessage?.takeIf {
+            !state.core.demoMode && (!state.core.online || state.core.phase == "error")
+        },
     )
 }
 
@@ -1455,13 +1506,15 @@ private fun RenderWorkDestination(
         availableRooms = state.roomsScope.rooms,
         availableActors = mergedWorkActors,
         actorAvatars = mergedAvatars,
-        currentActorId = RoomOrganizationEngine.currentActorIdForTenant(state.core),
+        currentActorId = state.core.currentActorId(),
         nativeCoreActive = state.nativeCoreActive,
         dirtyScopes = viewModel.dirtyScopes,
         onOpenRoom = { viewModel.openRoom(it) },
         onShowToast = { msg, isError ->
             viewModel.showToast(message = msg, isError = isError)
         },
+        onOpenBriefing = { viewModel.openBriefing() },
+        onOpenPinnedCards = { viewModel.openPinnedCards() },
     )
 }
 
@@ -1545,6 +1598,7 @@ private fun RenderSearchDestination(
         nativeCoreActive = state.nativeCoreActive,
         onBack = { viewModel.navigateBack() },
         onOpenRoom = { viewModel.openRoom(it) },
+        onOpenRoomMessage = { rid, mid -> viewModel.openRoom(rid, focusMessageId = mid) },
         onOpenWork = { viewModel.selectTab(RootTab.WORK) },
         onOpenDocument = { docId, title -> viewModel.openDocument(docId, title) },
     )
@@ -1614,6 +1668,7 @@ private fun RenderTerminalDetailDestination(
         onBack = { viewModel.navigateBack() },
         onShowToast = { msg -> viewModel.showToast(msg) },
         showBackButton = showBackButton,
+        onOpenWorkspace = { cwd -> viewModel.openWorkspace(cwd) },
     )
 }
 

@@ -10,10 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -21,15 +19,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,7 +41,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,11 +53,11 @@ import dev.oldwinter.lingerx.core.WorkspaceSegment
 import dev.oldwinter.lingerx.core.WorkspaceSummaryDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -64,6 +67,7 @@ import dev.oldwinter.lingerx.ui.theme.tabular
  * Desktop Companion Workspace Explorer: workspace selector, confined Files browser +
  * File Reader (code plate & Markdown preview), and Git Changes / Diff / Commits inspector.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WorkspaceScreen(
     initialCwd: String? = null,
@@ -136,6 +140,8 @@ fun WorkspaceScreen(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val activeWorkspace = ui.activeWorkspace
+    var filesSearchOpen by rememberSaveable(activeWorkspace?.id) { mutableStateOf(false) }
+    val pullState = rememberPullToRefreshState()
 
     Column(
         modifier = modifier
@@ -193,6 +199,29 @@ fun WorkspaceScreen(
                     )
                 }
             }
+            if (ui.accessState == WorkspaceAccessState.READY &&
+                activeWorkspace != null &&
+                ui.segment == WorkspaceSegment.FILES
+            ) {
+                val searchActive = filesSearchOpen || ui.treeQuery.isNotBlank()
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_search,
+                    contentDescription = stringResource(R.string.workspace_files_search_a11y),
+                    tint = if (searchActive) colors.ink else colors.inkMuted,
+                    containerColor = if (searchActive) colors.muted else Color.Transparent,
+                    onClick = {
+                        haptics?.tick()
+                        if (filesSearchOpen) {
+                            filesSearchOpen = false
+                            if (ui.treeQuery.isNotEmpty()) {
+                                controller.setTreeQuery("")
+                            }
+                        } else {
+                            filesSearchOpen = true
+                        }
+                    },
+                )
+            }
             if (ui.loadingWorkspaces) {
                 Box(
                     modifier = Modifier.size(TownTheme.spacing.touchTarget),
@@ -221,41 +250,62 @@ fun WorkspaceScreen(
         when (ui.accessState) {
             WorkspaceAccessState.NOT_CONNECTED -> {
                 TownHairline(color = colors.borderHairline)
-                WorkspaceEmptyState(
-                    iconRes = R.drawable.ic_town_folder,
-                    title = stringResource(R.string.workspace_empty_connect_title),
-                    body = stringResource(R.string.workspace_empty_connect_body),
-                    actionLabel = stringResource(R.string.workspace_empty_connect_cta),
-                    onAction = onOpenConnect,
-                    primaryAction = true,
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_folder,
+                        title = stringResource(R.string.workspace_empty_connect_title),
+                        subtitle = stringResource(R.string.workspace_empty_connect_body),
+                        actionLabel = stringResource(R.string.workspace_empty_connect_cta),
+                        onAction = onOpenConnect,
+                        primaryAction = true,
+                    )
+                }
                 return
             }
 
             WorkspaceAccessState.COMPANION_REQUIRED -> {
                 TownHairline(color = colors.borderHairline)
-                WorkspaceEmptyState(
-                    iconRes = R.drawable.ic_town_shield,
-                    title = stringResource(R.string.workspace_unavailable_companion_title),
-                    body = stringResource(R.string.workspace_unavailable_companion_body),
-                    actionLabel = stringResource(R.string.common_refresh),
-                    onAction = { controller.loadWorkspaces() },
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_shield,
+                        title = stringResource(R.string.workspace_unavailable_companion_title),
+                        subtitle = stringResource(R.string.workspace_unavailable_companion_body),
+                        actionLabel = stringResource(R.string.common_refresh),
+                        onAction = { controller.loadWorkspaces() },
+                    )
+                }
                 return
             }
 
             WorkspaceAccessState.UNAVAILABLE -> {
                 TownHairline(color = colors.borderHairline)
-                WorkspaceEmptyState(
-                    iconRes = R.drawable.ic_town_shield,
-                    title = stringResource(R.string.workspace_unavailable_title),
-                    body = stringResource(R.string.workspace_unavailable_body),
-                    actionLabel = stringResource(R.string.common_refresh),
-                    onAction = { controller.loadWorkspaces() },
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_shield,
+                        title = stringResource(R.string.workspace_unavailable_title),
+                        subtitle = stringResource(R.string.workspace_unavailable_body),
+                        actionLabel = stringResource(R.string.common_refresh),
+                        onAction = { controller.loadWorkspaces() },
+                    )
+                }
                 return
             }
 
@@ -263,9 +313,11 @@ fun WorkspaceScreen(
         }
 
         if (!ui.workspacesError.isNullOrBlank()) {
-            WorkspaceErrorBanner(
-                message = ui.workspacesError.orEmpty(),
-                onRetry = { controller.loadWorkspaces() },
+            TownNoticeBanner(
+                message = ui.workspacesError.orEmpty().ifBlank { stringResource(R.string.workspace_err_generic) },
+                isError = true,
+                actionLabel = stringResource(R.string.common_retry),
+                onAction = { controller.loadWorkspaces() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
         }
@@ -281,14 +333,21 @@ fun WorkspaceScreen(
 
         if (ui.workspaces.isEmpty() || activeWorkspace == null) {
             TownHairline(color = colors.borderHairline)
-            WorkspaceEmptyState(
-                iconRes = R.drawable.ic_town_folder,
-                title = stringResource(R.string.workspace_empty_none_title),
-                body = stringResource(R.string.workspace_empty_none_body),
-                actionLabel = stringResource(R.string.common_refresh),
-                onAction = { controller.loadWorkspaces() },
-                modifier = Modifier.weight(1f).navigationBarsPadding(),
-            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+                contentAlignment = Alignment.Center,
+            ) {
+                TownEmptyState(
+                    iconRes = R.drawable.ic_town_folder,
+                    title = stringResource(R.string.workspace_empty_none_title),
+                    subtitle = stringResource(R.string.workspace_empty_none_body),
+                    actionLabel = stringResource(R.string.common_refresh),
+                    onAction = { controller.loadWorkspaces() },
+                )
+            }
             return
         }
 
@@ -322,40 +381,70 @@ fun WorkspaceScreen(
             },
         )
 
-        TownReadableContainer(
-            maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        ) {
-            when (ui.segment) {
-                WorkspaceSegment.FILES -> WorkspaceFilesBrowser(
-                    workspace = activeWorkspace,
-                    currentPath = ui.treePath,
-                    query = ui.treeQuery,
-                    tree = ui.treeData,
-                    loading = ui.treeLoading,
-                    error = ui.treeError,
-                    restrictedNoticeName = ui.restrictedNoticeName,
-                    onQueryChange = { controller.setTreeQuery(it) },
-                    onNavigateBreadcrumb = { controller.navigateToBreadcrumb(it) },
-                    onNavigateUp = { controller.navigateUp() },
-                    onClickEntry = { controller.onEntryClicked(it) },
-                    onDismissRestrictedNotice = { controller.dismissRestrictedNotice() },
-                    onRefresh = { controller.refreshTree() },
-                )
+        val segmentRefreshing = when (ui.segment) {
+            WorkspaceSegment.FILES -> ui.treeLoading && ui.treeData != null
+            WorkspaceSegment.GIT -> ui.gitLoading && ui.gitData != null
+        }
 
-                WorkspaceSegment.GIT -> WorkspaceGitSection(
-                    workspace = activeWorkspace,
-                    subTab = ui.gitSubTab,
-                    staged = ui.gitStaged,
-                    git = ui.gitData,
-                    loading = ui.gitLoading,
-                    error = ui.gitError,
-                    onSelectSubTab = { controller.selectGitSubTab(it) },
-                    onSelectStaged = { controller.setGitStaged(it) },
-                    onOpenDiff = { path, isStaged -> controller.openDiff(path, isStaged) },
-                    onSwitchToFiles = { controller.selectSegment(WorkspaceSegment.FILES) },
-                    onRefresh = { controller.refreshGit() },
+        PullToRefreshBox(
+            isRefreshing = segmentRefreshing,
+            onRefresh = {
+                when (ui.segment) {
+                    WorkspaceSegment.FILES -> controller.refreshTree()
+                    WorkspaceSegment.GIT -> controller.refreshGit()
+                }
+            },
+            state = pullState,
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    state = pullState,
+                    isRefreshing = segmentRefreshing,
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    containerColor = colors.surface,
+                    color = colors.ink,
                 )
+            },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            TownReadableContainer(
+                maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                when (ui.segment) {
+                    WorkspaceSegment.FILES -> WorkspaceFilesBrowser(
+                        workspace = activeWorkspace,
+                        currentPath = ui.treePath,
+                        query = ui.treeQuery,
+                        tree = ui.treeData,
+                        loading = ui.treeLoading,
+                        error = ui.treeError,
+                        restrictedNoticeName = ui.restrictedNoticeName,
+                        onQueryChange = { controller.setTreeQuery(it) },
+                        onNavigateBreadcrumb = { controller.navigateToBreadcrumb(it) },
+                        onNavigateUp = { controller.navigateUp() },
+                        onClickEntry = { controller.onEntryClicked(it) },
+                        onDismissRestrictedNotice = { controller.dismissRestrictedNotice() },
+                        onRefresh = { controller.refreshTree() },
+                        searchOpen = filesSearchOpen,
+                    )
+
+                    WorkspaceSegment.GIT -> WorkspaceGitSection(
+                        workspace = activeWorkspace,
+                        subTab = ui.gitSubTab,
+                        staged = ui.gitStaged,
+                        git = ui.gitData,
+                        loading = ui.gitLoading,
+                        error = ui.gitError,
+                        onSelectSubTab = { controller.selectGitSubTab(it) },
+                        onSelectStaged = { controller.setGitStaged(it) },
+                        onOpenDiff = { path, isStaged -> controller.openDiff(path, isStaged) },
+                        onSwitchToFiles = { controller.selectSegment(WorkspaceSegment.FILES) },
+                        onRefresh = { controller.refreshGit() },
+                        onShowToast = onShowToast,
+                    )
+                }
             }
         }
     }
@@ -382,11 +471,12 @@ private fun WorkspaceSelectorStrip(
             val bg = if (selected) colors.ink else colors.muted
             val fg = if (selected) colors.onPrimary else colors.inkSecondary
             val branchFg = if (selected) colors.onPrimary.copy(alpha = 0.78f) else colors.inkMuted
-            val dotColor = if (selected) colors.onPrimary else colors.warn
+            val dotColor = if (selected) colors.onPrimaryWarnDot else colors.warn
 
             Box(
                 modifier = Modifier
                     .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(TownTheme.shapes.pill)
                     .clickable(role = Role.Tab) {
                         if (!selected) {
                             haptics?.tick()
@@ -470,163 +560,6 @@ internal fun WorkspaceLoadingBody(
 }
 
 @Composable
-internal fun WorkspaceEmptyState(
-    @DrawableRes iconRes: Int,
-    title: String,
-    body: String,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-    primaryAction: Boolean = false,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 28.dp, vertical = 32.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.muted),
-                contentAlignment = Alignment.Center,
-            ) {
-                TownIcon(
-                    resId = iconRes,
-                    contentDescription = null,
-                    size = 21.dp,
-                    tint = colors.inkMuted,
-                )
-            }
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = title,
-                style = TownTheme.typography.cardTitle,
-                color = colors.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = body,
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                textAlign = TextAlign.Center,
-            )
-            if (!actionLabel.isNullOrBlank() && onAction != null) {
-                Spacer(Modifier.height(6.dp))
-                if (primaryAction) {
-                    TownPrimaryButton(label = actionLabel, onClick = onAction)
-                } else {
-                    TownSecondaryButton(label = actionLabel, onClick = onAction)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun WorkspaceErrorBanner(
-    message: String,
-    onRetry: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.dangerSoft)
-            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        TownIcon(
-            resId = R.drawable.ic_town_alert,
-            contentDescription = null,
-            size = 16.dp,
-            tint = colors.danger,
-        )
-        Text(
-            text = message.ifBlank { stringResource(R.string.workspace_err_generic) },
-            style = TownTheme.typography.meta,
-            color = colors.danger,
-            modifier = Modifier.weight(1f),
-        )
-        if (onRetry != null) {
-            Text(
-                text = stringResource(R.string.common_retry),
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.danger,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button) {
-                        haptics?.tick()
-                        onRetry()
-                    }
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            )
-        }
-    }
-}
-
-@Composable
-internal fun WorkspaceNoticeBanner(
-    message: String,
-    isWarning: Boolean = false,
-    onDismiss: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val bg = if (isWarning) colors.warnSoft else colors.muted
-    val fg = if (isWarning) colors.warnText else colors.inkSecondary
-    val border = if (isWarning) colors.warn.copy(alpha = 0.28f) else colors.borderHairline
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .border(0.75.dp, border, RoundedCornerShape(10.dp))
-            .padding(start = 12.dp, end = if (onDismiss != null) 4.dp else 12.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TownIcon(
-            resId = if (isWarning) R.drawable.ic_town_shield else R.drawable.ic_town_info,
-            contentDescription = null,
-            size = 15.dp,
-            tint = fg,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = fg,
-            modifier = Modifier.weight(1f),
-        )
-        if (onDismiss != null) {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_close,
-                contentDescription = stringResource(R.string.workspace_dismiss_a11y),
-                iconSize = 14.dp,
-                tint = fg,
-                onClick = {
-                    haptics?.tick()
-                    onDismiss()
-                },
-            )
-        }
-    }
-}
-
-@Composable
 internal fun WorkspaceToolbarChip(
     label: String,
     @DrawableRes iconRes: Int,
@@ -639,6 +572,7 @@ internal fun WorkspaceToolbarChip(
     Box(
         modifier = Modifier
             .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(TownTheme.shapes.control)
             .clickable(enabled = enabled, role = Role.Button) {
                 haptics?.tick()
                 onClick()

@@ -275,6 +275,7 @@ fun DecisionCardView(
                     pending = pending,
                     busy = busy,
                     busyAction = busyAction,
+                    defaultExpanded = defaultExpanded,
                     armedTwoStep = effectiveArmed,
                     onArmTwoStep = { armedTwoStep = it },
                     onCancelTwoStep = { armedTwoStep = null },
@@ -301,6 +302,7 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
+                    defaultExpanded = defaultExpanded,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -323,6 +325,7 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
+                    defaultExpanded = defaultExpanded,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -345,7 +348,6 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
-                    onOpenConfigureHint = onOpenConfigureHint,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -357,7 +359,6 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
-                    onOpenConfigureHint = onOpenConfigureHint,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -369,7 +370,6 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
-                    onOpenConfigureHint = onOpenConfigureHint,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -381,7 +381,6 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
-                    onOpenConfigureHint = onOpenConfigureHint,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -393,7 +392,7 @@ fun DecisionCardView(
                     pending = pending && decoded.renderable,
                     busy = busy,
                     busyAction = busyAction,
-                    onOpenConfigureHint = onOpenConfigureHint,
+                    defaultExpanded = defaultExpanded,
                     onDispatch = ::dispatchSubmission,
                 )
             }
@@ -468,8 +467,9 @@ fun DecisionCardView(
         }
 
         if (!pending && !card.outcome.isNullOrBlank()) {
+            val outcomeLabel = resolveOutcomeLabelRes(card.outcome)?.let { stringResource(it) } ?: card.outcome
             Text(
-                text = stringResource(R.string.decisions_outcome, card.outcome),
+                text = stringResource(R.string.decisions_outcome, outcomeLabel),
                 style = TownTheme.typography.badge,
                 color = colors.inkMuted,
             )
@@ -489,7 +489,6 @@ private fun RuntimePermissionBody(
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     var lightboxPreview by remember(card.decisionId) { mutableStateOf<ImageBitmap?>(null) }
     var showLightbox by remember(card.decisionId) { mutableStateOf(false) }
@@ -560,32 +559,11 @@ private fun RuntimePermissionBody(
     }
 
     if (payload.hasExpandableDetails) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = TownTheme.spacing.touchTarget)
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button) {
-                    haptics?.tick()
-                    expanded = !expanded
-                }
-                .padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.decisions_details),
-                style = TownTheme.typography.badge,
-                color = colors.inkMuted,
-            )
-            TownIcon(
-                resId = R.drawable.ic_town_chevron_down,
-                contentDescription = null,
-                size = 13.dp,
-                tint = colors.inkSubtle,
-                modifier = Modifier.rotate(if (expanded) 180f else 0f),
-            )
-        }
+        DecisionDetailsToggleRow(
+            label = stringResource(R.string.decisions_details),
+            expanded = expanded,
+            onToggle = { expanded = !expanded },
+        )
 
         AnimatedVisibility(visible = expanded) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -788,9 +766,13 @@ private fun ConnectorWriteBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
+    defaultExpanded: Boolean,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
+    var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
+    val msg = payload.message
+
     if (payload.app.isNotBlank() || payload.account.isNotBlank()) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -805,94 +787,175 @@ private fun ConnectorWriteBody(
         }
     }
 
-    payload.message?.let { msg ->
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.muted)
-                .padding(11.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            if (msg.to.isNotEmpty()) {
-                Text(
-                    text = stringResource(R.string.decisions_email_to, msg.to.joinToString(", ")),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                )
-            }
-            if (msg.cc.isNotEmpty()) {
-                Text(
-                    text = stringResource(R.string.decisions_email_cc, msg.cc.joinToString(", ")),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                )
-            }
-            if (msg.bcc.isNotEmpty()) {
-                Text(
-                    text = stringResource(R.string.decisions_email_bcc, msg.bcc.joinToString(", ")),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                )
-            }
-            if (!msg.destination.isNullOrBlank()) {
-                Text(
-                    text = stringResource(R.string.decisions_email_channel, msg.destination),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                )
-            }
-            if (!msg.subject.isNullOrBlank()) {
-                Text(
-                    text = stringResource(R.string.decisions_email_subject, msg.subject),
-                    style = TownTheme.typography.rowTitle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                )
-            }
-            if (msg.body.isNotBlank()) {
-                Text(
-                    text = msg.body,
-                    style = TownTheme.typography.meta.copy(fontSize = 13.sp),
-                    color = colors.ink,
-                )
-            }
-        }
+    val hasExpandableMsg = msg != null && (
+        msg.body.isNotBlank() || msg.cc.isNotEmpty() || msg.bcc.isNotEmpty()
+    )
+    val hasExpandableFields = payload.fields.size > 1 || payload.fields.any {
+        it.value.length > 48 || it.value.contains('\n')
     }
+    val hasExpandableInput = msg == null &&
+        payload.fields.isEmpty() &&
+        payload.input.isNotBlank() &&
+        (payload.input.contains('\n') || payload.input.length > 48)
+    val hasDetails = hasExpandableMsg || hasExpandableFields || hasExpandableInput
 
-    if (payload.fields.isNotEmpty()) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            payload.fields.forEach { f ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = "${f.label}:",
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.inkMuted,
-                    )
-                    Text(
-                        text = f.value,
-                        style = TownTheme.typography.badge,
-                        color = colors.ink,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
+    // Crisp 1-line summary above the fold so Approve / Don't send remain immediately visible.
+    if (msg != null) {
+        val summaryLine = when {
+            !msg.subject.isNullOrBlank() && msg.to.isNotEmpty() ->
+                "${msg.subject} · ${stringResource(R.string.decisions_email_to, msg.to.joinToString(", "))}"
+            !msg.subject.isNullOrBlank() && !msg.destination.isNullOrBlank() ->
+                "${msg.subject} · ${stringResource(R.string.decisions_email_channel, msg.destination)}"
+            !msg.subject.isNullOrBlank() -> stringResource(R.string.decisions_email_subject, msg.subject)
+            msg.to.isNotEmpty() -> stringResource(R.string.decisions_email_to, msg.to.joinToString(", "))
+            !msg.destination.isNullOrBlank() -> stringResource(R.string.decisions_email_channel, msg.destination)
+            else -> msg.body.replace('\n', ' ').trim()
         }
-    }
-
-    if (payload.message == null && payload.fields.isEmpty() && payload.input.isNotBlank()) {
+        if (summaryLine.isNotBlank()) {
+            Text(
+                text = summaryLine,
+                style = TownTheme.typography.meta,
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.muted)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+            )
+        }
+    } else if (payload.fields.isNotEmpty()) {
+        val firstField = payload.fields.first()
+        val summaryText = if (payload.fields.size > 1) {
+            "${firstField.label}: ${firstField.value} (+${payload.fields.size - 1})"
+        } else {
+            "${firstField.label}: ${firstField.value}"
+        }
         Text(
-            text = payload.input,
-            style = TownTheme.typography.code,
+            text = summaryText,
+            style = TownTheme.typography.meta,
             color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
                 .background(colors.muted)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 7.dp),
         )
+    } else if (payload.input.isNotBlank()) {
+        Text(
+            text = payload.input,
+            style = TownTheme.typography.code,
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.muted)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+    }
+
+    if (hasDetails) {
+        DecisionDetailsToggleRow(
+            label = stringResource(R.string.decisions_details),
+            expanded = expanded,
+            onToggle = { expanded = !expanded },
+        )
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                msg?.let { m ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.muted)
+                            .padding(11.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (m.to.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.decisions_email_to, m.to.joinToString(", ")),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        if (m.cc.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.decisions_email_cc, m.cc.joinToString(", ")),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        if (m.bcc.isNotEmpty()) {
+                            Text(
+                                text = stringResource(R.string.decisions_email_bcc, m.bcc.joinToString(", ")),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        if (!m.destination.isNullOrBlank()) {
+                            Text(
+                                text = stringResource(R.string.decisions_email_channel, m.destination),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        if (!m.subject.isNullOrBlank()) {
+                            Text(
+                                text = stringResource(R.string.decisions_email_subject, m.subject),
+                                style = TownTheme.typography.rowTitle.copy(fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold),
+                                color = colors.ink,
+                            )
+                        }
+                        if (m.body.isNotBlank()) {
+                            Text(
+                                text = m.body,
+                                style = TownTheme.typography.meta.copy(fontSize = 13.sp),
+                                color = colors.ink,
+                            )
+                        }
+                    }
+                }
+                if (payload.fields.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        payload.fields.forEach { f ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "${f.label}:",
+                                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = colors.inkMuted,
+                                )
+                                Text(
+                                    text = f.value,
+                                    style = TownTheme.typography.badge,
+                                    color = colors.ink,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (hasExpandableInput) {
+                    Text(
+                        text = payload.input,
+                        style = TownTheme.typography.code,
+                        color = colors.ink,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.muted)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
     }
 
     val approveLbl = stringResource(
@@ -1099,9 +1162,11 @@ private fun AgentChangeBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
+    defaultExpanded: Boolean,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
+    var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     if (payload.agentName.isNotBlank()) {
         Text(
             text = stringResource(
@@ -1113,25 +1178,50 @@ private fun AgentChangeBody(
             color = colors.ink,
         )
     }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        payload.changes.forEach { ch ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.muted)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                Text(
-                    text = ch.field.uppercase(Locale.ROOT),
-                    style = TownTheme.typography.badge.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
-                    color = colors.inkMuted,
-                )
-                if (!ch.before.isNullOrBlank()) {
-                    Text(text = "- ${ch.before}", style = TownTheme.typography.meta, color = colors.danger)
+    if (payload.changes.isNotEmpty()) {
+        val countLabel = if (payload.changes.size == 1) {
+            stringResource(R.string.decisions_changes_one)
+        } else {
+            stringResource(R.string.decisions_changes_count, payload.changes.size)
+        }
+        val fieldsSummary = payload.changes
+            .map { formatFieldLabel(it.field) }
+            .filter { it.isNotBlank() }
+            .joinToString(", ")
+        Text(
+            text = if (fieldsSummary.isNotBlank()) "$countLabel · $fieldsSummary" else countLabel,
+            style = TownTheme.typography.meta,
+            color = colors.inkMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        DecisionDetailsToggleRow(
+            label = stringResource(R.string.decisions_details),
+            expanded = expanded,
+            onToggle = { expanded = !expanded },
+        )
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                payload.changes.forEach { ch ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.muted)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = formatFieldLabel(ch.field),
+                            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.inkMuted,
+                        )
+                        if (!ch.before.isNullOrBlank()) {
+                            Text(text = "- ${ch.before}", style = TownTheme.typography.meta, color = colors.danger)
+                        }
+                        Text(text = "+ ${ch.after}", style = TownTheme.typography.meta, color = colors.successText)
+                    }
                 }
-                Text(text = "+ ${ch.after}", style = TownTheme.typography.meta, color = colors.successText)
             }
         }
     }
@@ -1194,7 +1284,6 @@ private fun ConnectionAuthBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    onOpenConfigureHint: ((String) -> Unit)?,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -1209,14 +1298,8 @@ private fun ConnectionAuthBody(
             color = colors.ink,
         )
     }
-    val configureMsg = stringResource(R.string.decisions_configure_on_desktop_toast)
-    if (pending && onOpenConfigureHint != null) {
-        TownSecondaryButton(
-            label = stringResource(R.string.decisions_manage_apps),
-            enabled = !busy,
-            onClick = { onOpenConfigureHint(configureMsg) },
-            modifier = Modifier.fillMaxWidth(),
-        )
+    if (pending) {
+        DecisionDesktopRequiredNote(text = stringResource(R.string.decisions_desktop_apps_note))
     }
     ApproveDenyActionBar(
         card = card,
@@ -1237,7 +1320,6 @@ private fun ProviderKeyBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    onOpenConfigureHint: ((String) -> Unit)?,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -1253,8 +1335,6 @@ private fun ProviderKeyBody(
         pending = pending,
         busy = busy,
         busyAction = busyAction,
-        openLabel = stringResource(R.string.decisions_configure_provider_key),
-        onOpenConfigureHint = onOpenConfigureHint,
         onDispatch = onDispatch,
     )
 }
@@ -1266,7 +1346,6 @@ private fun SearchKeyBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    onOpenConfigureHint: ((String) -> Unit)?,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -1280,8 +1359,6 @@ private fun SearchKeyBody(
         pending = pending,
         busy = busy,
         busyAction = busyAction,
-        openLabel = stringResource(R.string.decisions_configure_search_key),
-        onOpenConfigureHint = onOpenConfigureHint,
         onDispatch = onDispatch,
     )
 }
@@ -1293,7 +1370,6 @@ private fun BrowserConnectionBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    onOpenConfigureHint: ((String) -> Unit)?,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -1307,26 +1383,18 @@ private fun BrowserConnectionBody(
         pending = pending,
         busy = busy,
         busyAction = busyAction,
-        openLabel = stringResource(R.string.decisions_open_browser),
-        onOpenConfigureHint = onOpenConfigureHint,
+        secondaryActionLabel = stringResource(
+            if (busyAction == DecisionVerb.SKIPPED) R.string.decisions_saving else R.string.decisions_browser_use_builtin,
+        ),
+        secondaryActionLoading = busyAction == DecisionVerb.SKIPPED,
+        onSecondaryAction = {
+            onDispatch(
+                DecisionVerb.SKIPPED,
+                DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
+            )
+        },
         onDispatch = onDispatch,
     )
-    if (pending) {
-        TownSecondaryButton(
-            label = stringResource(
-                if (busyAction == DecisionVerb.SKIPPED) R.string.decisions_saving else R.string.decisions_browser_use_builtin,
-            ),
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.SKIPPED,
-            onClick = {
-                onDispatch(
-                    DecisionVerb.SKIPPED,
-                    DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1337,10 +1405,11 @@ private fun ComputerPermissionBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    onOpenConfigureHint: ((String) -> Unit)?,
+    defaultExpanded: Boolean,
     onDispatch: (String, DecisionSubmission) -> Unit,
 ) {
     val colors = TownTheme.colors
+    var expanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     if (payload.subject.isNotBlank() || payload.permissions.isNotEmpty()) {
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1357,11 +1426,15 @@ private fun ComputerPermissionBody(
     if (!payload.reason.isNullOrBlank()) {
         Text(text = payload.reason, style = TownTheme.typography.meta, color = colors.inkMuted)
     }
-    if (!payload.legacyCommand.isNullOrBlank()) {
+    val legacyCommand = payload.legacyCommand?.takeIf { it.isNotBlank() }
+    val legacyDiff = payload.legacyDiff?.takeIf { it.isNotBlank() }
+    if (legacyCommand != null) {
         Text(
-            text = payload.legacyCommand,
+            text = legacyCommand,
             style = TownTheme.typography.code,
             color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(8.dp))
@@ -1369,16 +1442,38 @@ private fun ComputerPermissionBody(
                 .padding(horizontal = 10.dp, vertical = 7.dp),
         )
     }
-    if (!payload.legacyDiff.isNullOrBlank()) {
-        DecisionDiffPlate(diff = payload.legacyDiff)
+    val hasExpandableLegacyCommand = legacyCommand != null && (legacyCommand.contains('\n') || legacyCommand.length > 48)
+    if (hasExpandableLegacyCommand || legacyDiff != null) {
+        DecisionDetailsToggleRow(
+            label = stringResource(R.string.decisions_details),
+            expanded = expanded,
+            onToggle = { expanded = !expanded },
+        )
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasExpandableLegacyCommand) {
+                    Text(
+                        text = legacyCommand,
+                        style = TownTheme.typography.code,
+                        color = colors.ink,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.muted)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+                if (legacyDiff != null) {
+                    DecisionDiffPlate(diff = legacyDiff)
+                }
+            }
+        }
     }
     SettingsOrDeclineBar(
         card = card,
         pending = pending,
         busy = busy,
         busyAction = busyAction,
-        openLabel = stringResource(R.string.decisions_open_computer_perms),
-        onOpenConfigureHint = onOpenConfigureHint,
         onDispatch = onDispatch,
     )
 }
@@ -1406,6 +1501,18 @@ private fun ProfileSetupAppsBody(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        TownSecondaryButton(
+            label = stringResource(R.string.decisions_skip),
+            enabled = !busy,
+            loading = busyAction == DecisionVerb.SKIPPED,
+            onClick = {
+                onDispatch(
+                    DecisionVerb.SKIPPED,
+                    DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
+                )
+            },
+            modifier = Modifier.weight(1f),
+        )
         TownPrimaryButton(
             label = stringResource(
                 if (busyAction == DecisionVerb.CONNECTED) R.string.decisions_saving else R.string.decisions_connected_btn,
@@ -1416,18 +1523,6 @@ private fun ProfileSetupAppsBody(
                 onDispatch(
                     DecisionVerb.CONNECTED,
                     DecisionSubmission(decision = DecisionVerb.CONNECTED, expectedVersion = card.version),
-                )
-            },
-            modifier = Modifier.weight(1f),
-        )
-        TownSecondaryButton(
-            label = stringResource(R.string.decisions_skip),
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.SKIPPED,
-            onClick = {
-                onDispatch(
-                    DecisionVerb.SKIPPED,
-                    DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
                 )
             },
             modifier = Modifier.weight(1f),
@@ -1457,6 +1552,18 @@ private fun ProfileSetupSourcesBody(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        TownSecondaryButton(
+            label = stringResource(R.string.decisions_skip),
+            enabled = !busy,
+            loading = busyAction == DecisionVerb.SKIPPED,
+            onClick = {
+                onDispatch(
+                    DecisionVerb.SKIPPED,
+                    DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
+                )
+            },
+            modifier = Modifier.weight(1f),
+        )
         TownPrimaryButton(
             label = stringResource(
                 if (busyAction == DecisionVerb.DONE) R.string.decisions_saving else R.string.decisions_done,
@@ -1472,18 +1579,6 @@ private fun ProfileSetupSourcesBody(
                         expectedVersion = card.version,
                         links = links,
                     ),
-                )
-            },
-            modifier = Modifier.weight(1f),
-        )
-        TownSecondaryButton(
-            label = stringResource(R.string.decisions_skip),
-            enabled = !busy,
-            loading = busyAction == DecisionVerb.SKIPPED,
-            onClick = {
-                onDispatch(
-                    DecisionVerb.SKIPPED,
-                    DecisionSubmission(decision = DecisionVerb.SKIPPED, expectedVersion = card.version),
                 )
             },
             modifier = Modifier.weight(1f),
@@ -1618,6 +1713,7 @@ private fun CliActionConfirmationBody(
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
+    defaultExpanded: Boolean,
     armedTwoStep: ArmedTwoStepAction?,
     onArmTwoStep: (ArmedTwoStepAction) -> Unit,
     onCancelTwoStep: () -> Unit,
@@ -1626,9 +1722,10 @@ private fun CliActionConfirmationBody(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val card = decoded.raw
+    var detailsExpanded by remember(card.decisionId) { mutableStateOf(defaultExpanded) }
     var rationaleExpanded by remember(card.decisionId) { mutableStateOf(false) }
 
-    // Layer 1: Risk & metadata pills derived strictly from server-frozen fields
+    // Layer 1: Neutral TownBadges with semantic 6dp dots derived strictly from server-frozen fields
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1638,23 +1735,17 @@ private fun CliActionConfirmationBody(
                 if (payload.critical) R.string.decisions_cli_risk_critical else R.string.decisions_cli_risk_high,
             ),
             dotColor = if (payload.critical) colors.dangerDot else colors.warn,
-            backgroundColor = if (payload.critical) colors.dangerSoft else colors.warnSoft,
-            textColor = if (payload.critical) colors.danger else colors.warnText,
         )
         if (payload.securityDowngrade) {
             TownBadge(
                 label = stringResource(R.string.decisions_cli_flag_security_downgrade),
                 dotColor = colors.dangerDot,
-                backgroundColor = colors.dangerSoft,
-                textColor = colors.danger,
             )
         }
         if (payload.irreversible) {
             TownBadge(
                 label = stringResource(R.string.decisions_cli_flag_irreversible),
                 dotColor = colors.dangerDot,
-                backgroundColor = colors.dangerSoft,
-                textColor = colors.danger,
             )
         }
         if (payload.actionCode.isNotEmpty()) {
@@ -1720,88 +1811,135 @@ private fun CliActionConfirmationBody(
         return
     }
 
-    // Layer 2: Server-frozen verified details
-    if (payload.targetSummary.isNotEmpty() || payload.frozenDiff.isNotEmpty() || payload.commandPreview.isNotEmpty()) {
-        Column(
+    // Layer 2: Server-frozen verified details — 1-line summary above + collapsible full diff/command slab
+    val hasExpandableCliDetails = payload.frozenDiff.isNotEmpty() ||
+        payload.commandPreview.isNotEmpty() ||
+        payload.targetSummary.length > 64 ||
+        payload.targetSummary.contains('\n')
+    if (payload.targetSummary.isNotEmpty()) {
+        Text(
+            text = stringResource(R.string.decisions_target_label, payload.targetSummary),
+            style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(colors.muted)
-                .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                .padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.decisions_cli_verified_details),
-                style = TownTheme.typography.eyebrow.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.inkMuted,
-            )
-            if (payload.targetSummary.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = stringResource(R.string.decisions_cli_target_label),
-                        style = TownTheme.typography.badge,
-                        color = colors.inkMuted,
-                    )
-                    Text(
-                        text = payload.targetSummary,
-                        style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-                        color = colors.ink,
-                    )
-                }
-            }
-            payload.frozenDiff.forEach { item ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.surface)
-                        .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    val fieldLbl = cliDiffFieldLabel(item.rawField)
-                    if (fieldLbl.isNotEmpty()) {
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+    } else if (payload.commandPreview.isNotEmpty()) {
+        Text(
+            text = payload.commandPreview,
+            style = TownTheme.typography.code,
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.muted)
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        )
+    } else if (payload.frozenDiff.isNotEmpty()) {
+        val countSummary = if (payload.frozenDiff.size == 1) {
+            stringResource(R.string.decisions_changes_one)
+        } else {
+            stringResource(R.string.decisions_changes_count, payload.frozenDiff.size)
+        }
+        Text(
+            text = countSummary,
+            style = TownTheme.typography.meta,
+            color = colors.inkMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+
+    if (hasExpandableCliDetails) {
+        DecisionDetailsToggleRow(
+            label = stringResource(R.string.decisions_cli_verified_details),
+            expanded = detailsExpanded,
+            onToggle = { detailsExpanded = !detailsExpanded },
+        )
+        AnimatedVisibility(visible = detailsExpanded) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.muted)
+                    .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (payload.targetSummary.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = fieldLbl,
+                            text = stringResource(R.string.decisions_cli_target_label),
                             style = TownTheme.typography.badge,
                             color = colors.inkMuted,
                         )
-                    }
-                    val beforeLbl = cliDiffValueLabel(item.rawField, item.before)
-                    if (beforeLbl.isNotEmpty()) {
-                        Text(text = "- $beforeLbl", style = TownTheme.typography.meta, color = colors.danger)
-                    }
-                    val afterLbl = cliDiffValueLabel(item.rawField, item.after)
-                    if (afterLbl.isNotEmpty()) {
                         Text(
-                            text = "+ $afterLbl",
+                            text = payload.targetSummary,
                             style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
-                            color = colors.successText,
+                            color = colors.ink,
                         )
                     }
                 }
-            }
-            if (payload.commandPreview.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.codePlateBg)
-                        .border(0.75.dp, colors.codePlateBorder, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.decisions_cli_command_preview),
-                        style = TownTheme.typography.badge,
-                        color = colors.codePlateMuted,
-                    )
-                    Text(
-                        text = payload.commandPreview,
-                        style = TownTheme.typography.code,
-                        color = colors.codePlateInk,
-                    )
+                payload.frozenDiff.forEach { item ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.surface)
+                            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        val fieldLbl = cliDiffFieldLabel(item.rawField)
+                        if (fieldLbl.isNotEmpty()) {
+                            Text(
+                                text = fieldLbl,
+                                style = TownTheme.typography.badge,
+                                color = colors.inkMuted,
+                            )
+                        }
+                        val beforeLbl = cliDiffValueLabel(item.rawField, item.before)
+                        if (beforeLbl.isNotEmpty()) {
+                            Text(text = "- $beforeLbl", style = TownTheme.typography.meta, color = colors.danger)
+                        }
+                        val afterLbl = cliDiffValueLabel(item.rawField, item.after)
+                        if (afterLbl.isNotEmpty()) {
+                            Text(
+                                text = "+ $afterLbl",
+                                style = TownTheme.typography.meta.copy(fontWeight = FontWeight.Medium),
+                                color = colors.successText,
+                            )
+                        }
+                    }
+                }
+                if (payload.commandPreview.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.codePlateBg)
+                            .border(0.75.dp, colors.codePlateBorder, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.decisions_cli_command_preview),
+                            style = TownTheme.typography.badge,
+                            color = colors.codePlateMuted,
+                        )
+                        Text(
+                            text = payload.commandPreview,
+                            style = TownTheme.typography.code,
+                            color = colors.codePlateInk,
+                        )
+                    }
                 }
             }
         }
@@ -2085,31 +2223,113 @@ private fun CliOwnerOnlyNotice(card: DecisionCardDto) {
 }
 
 @Composable
+private fun DecisionDetailsToggleRow(
+    label: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onToggle()
+            }
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.badge,
+            color = colors.inkMuted,
+        )
+        TownIcon(
+            resId = R.drawable.ic_town_chevron_down,
+            contentDescription = null,
+            size = 13.dp,
+            tint = colors.inkSubtle,
+            modifier = Modifier.rotate(if (expanded) 180f else 0f),
+        )
+    }
+}
+
+@Composable
+private fun DecisionDesktopRequiredNote(text: String) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.muted)
+            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TownIcon(
+            resId = R.drawable.ic_town_info,
+            contentDescription = null,
+            size = 15.dp,
+            tint = colors.inkMuted,
+        )
+        Text(
+            text = text,
+            style = TownTheme.typography.meta,
+            color = colors.inkSecondary,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
 private fun SettingsOrDeclineBar(
     card: DecisionCardDto,
     pending: Boolean,
     busy: Boolean,
     busyAction: String?,
-    openLabel: String,
-    onOpenConfigureHint: ((String) -> Unit)?,
     onDispatch: (String, DecisionSubmission) -> Unit,
+    secondaryActionLabel: String? = null,
+    secondaryActionLoading: Boolean = false,
+    onSecondaryAction: (() -> Unit)? = null,
 ) {
     if (!pending) return
-    val configureMsg = stringResource(R.string.decisions_configure_on_desktop_toast)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        TownPrimaryButton(
-            label = openLabel,
-            enabled = !busy,
-            onClick = { onOpenConfigureHint?.invoke(configureMsg) },
-            modifier = Modifier.weight(1f),
-        )
+    DecisionDesktopRequiredNote(text = stringResource(R.string.decisions_desktop_required_note))
+    val declineBtnLabel = stringResource(
+        if (busyAction == DecisionVerb.DENY) R.string.decisions_declining else R.string.decisions_decline,
+    )
+    if (!secondaryActionLabel.isNullOrBlank() && onSecondaryAction != null) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TownDestructiveButton(
+                label = declineBtnLabel,
+                enabled = !busy,
+                loading = busyAction == DecisionVerb.DENY,
+                onClick = {
+                    onDispatch(
+                        DecisionVerb.DENY,
+                        DecisionSubmission(decision = DecisionVerb.DENY, expectedVersion = card.version),
+                    )
+                },
+                modifier = Modifier.weight(1f),
+            )
+            TownSecondaryButton(
+                label = secondaryActionLabel,
+                enabled = !busy,
+                loading = secondaryActionLoading,
+                onClick = onSecondaryAction,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    } else {
         TownDestructiveButton(
-            label = stringResource(
-                if (busyAction == DecisionVerb.DENY) R.string.decisions_declining else R.string.decisions_decline,
-            ),
+            label = declineBtnLabel,
             enabled = !busy,
             loading = busyAction == DecisionVerb.DENY,
             onClick = {
@@ -2118,6 +2338,7 @@ private fun SettingsOrDeclineBar(
                     DecisionSubmission(decision = DecisionVerb.DENY, expectedVersion = card.version),
                 )
             },
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }
@@ -2339,6 +2560,30 @@ private fun DecisionStatusBadge(status: String) {
     }
     TownBadge(label = stringResource(labelRes), dotColor = dotColor)
 }
+
+@StringRes
+internal fun resolveOutcomeLabelRes(raw: String): Int? = when (raw.trim().lowercase(Locale.ROOT)) {
+    "approved" -> R.string.decisions_status_approved
+    "denied" -> R.string.decisions_status_denied
+    "skipped" -> R.string.decisions_status_skipped
+    "expired" -> R.string.decisions_status_expired
+    "cancelled", "canceled" -> R.string.decisions_outcome_cancelled
+    "completed" -> R.string.decisions_outcome_completed
+    "done" -> R.string.decisions_status_done
+    "answered" -> R.string.decisions_status_answered
+    "connected" -> R.string.decisions_status_connected
+    "granted" -> R.string.decisions_status_granted
+    "failed" -> R.string.decisions_status_failed
+    else -> null
+}
+
+private fun formatFieldLabel(rawField: String): String =
+    rawField.trim()
+        .replace('_', ' ')
+        .replace('-', ' ')
+        .split(' ')
+        .filter { it.isNotEmpty() }
+        .joinToString(" ") { part -> part.replaceFirstChar { it.titlecase(Locale.ROOT) } }
 
 @StringRes
 private fun decisionKindLabelRes(kind: DecisionKind): Int = when (kind) {

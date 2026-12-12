@@ -70,12 +70,12 @@ func newDemoState() *demoState {
 	}
 
 	agents := []api.TenantAgent{
-		makeAgent(scout, "figure:polar_bear:BA4734", "Alex's Another Me and triage coordinator"),
-		makeAgent(modeler, "figure:frog:4A644E", "Pricing and scenario modeling specialist"),
-		makeAgent(analyst, "figure:pelican:3D618B", "Market synthesis and benchmark analyst"),
-		makeAgent(ops, "figure:fox:356B70", "Build, CI, and Android release automation"),
-		makeAgent(notes, "figure:crane:744C3B", "Research notes and wiki librarian"),
-		makeAgent(design, "figure:axolotl:4B6188", "Visual craft and typography reviewer"),
+		makeAgent(scout, "figure:note_18:DC785B", "Alex's Another Me and triage coordinator"),
+		makeAgent(modeler, "figure:note_04:698470", "Pricing and scenario modeling specialist"),
+		makeAgent(analyst, "figure:note_03:2B476F", "Market synthesis and benchmark analyst"),
+		makeAgent(ops, "figure:beat_27:698470", "Build, CI, and Android release automation"),
+		makeAgent(notes, "figure:note_14:393A44", "Research notes and wiki librarian"),
+		makeAgent(design, "figure:beat_03:2B476F", "Visual craft and typography reviewer"),
 	}
 
 	actors := []api.Actor{
