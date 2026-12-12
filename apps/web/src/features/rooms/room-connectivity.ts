@@ -52,8 +52,6 @@ export interface RoomOutletContext {
   onForkToSideChat?: (message: TeamHubMessage) => void;
   /** Opens or focuses the in-place stealth /btw Side Cabin for this Room. */
   openBtwCabin?: (input?: OpenBtwCabinInput) => void;
-  /** Whether the in-place stealth /btw Side Cabin is currently open. */
-  btwCabinOpen?: boolean;
   /** Reports whether the main Room currently has an active steerable run. */
   reportMainRunSteerable?: (info: MainRunSteerableInfo | null) => void;
   recordMessagePresentation: (

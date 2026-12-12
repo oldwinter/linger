@@ -89,6 +89,12 @@ export const composerMessages = defineMessages("composer", {
 
   // The Skill picker & slash command menu.
   roomActions: "Room actions",
+  commandHintSlashLabel: "Commands",
+  commandHintSlashAria: "Insert / for commands",
+  commandHintSlashTooltip: "Type / for commands ({commands})",
+  commandHintMentionLabel: "Mention",
+  commandHintMentionAria: "Insert @ to mention people or Docs",
+  commandHintMentionTooltip: "Type @ to mention people, Agents, or Docs",
   skill: "Skill",
   skillToken: "Skill {token}",
   skillsFor: "Skills for {name}",

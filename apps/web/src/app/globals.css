@@ -3532,6 +3532,8 @@ a[href][aria-disabled="true"],
 }
 
 .message-composer-editor {
+  container-name: composer-editor;
+  container-type: inline-size;
   font-size: 15px;
   font-weight: 400;
   line-height: 1.375;
@@ -3542,6 +3544,22 @@ a[href][aria-disabled="true"],
 .message-composer-input,
 .message-composer-highlight-content {
   padding: 6px 8px;
+}
+
+.message-composer-input[data-command-hints="true"]:placeholder-shown {
+  padding-right: 176px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+@container composer-editor (max-width: 440px) {
+  .message-composer-input[data-command-hints="true"]:placeholder-shown {
+    padding-right: 76px;
+  }
+
+  .composer-command-hint-label {
+    display: none;
+  }
 }
 
 .message-composer-input {
