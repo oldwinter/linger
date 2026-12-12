@@ -14,7 +14,7 @@ import {
   useState,
 } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
-import { useTheme } from "@/app/theme";
+import { subscribeToTheme } from "@/app/theme";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -38,6 +38,7 @@ import {
   hostedFragmentDocument,
   htmlFragmentFramePrefix,
   htmlFragmentSizeMessageType,
+  htmlFragmentThemeMessageType,
 } from "./html-fragment-host";
 
 const minFragmentHeight = 48;
@@ -59,12 +60,6 @@ function downloadFragmentFile(title: string, html: string) {
   URL.revokeObjectURL(url);
 }
 
-function readDocumentThemeKey(): string {
-  if (typeof document === "undefined") return "light";
-  const root = document.documentElement;
-  return `${root.getAttribute("data-theme") ?? ""}|${root.className}|${root.style.colorScheme ?? ""}`;
-}
-
 export function MessageHtmlFragment({
   html,
   pinContext,
@@ -74,34 +69,11 @@ export function MessageHtmlFragment({
   pinContext?: FragmentPinContext;
   title: string;
 }) {
-  const { resolved: resolvedTheme } = useTheme();
-  const [domThemeKey, setDomThemeKey] = useState(readDocumentThemeKey);
-
-  useEffect(() => {
-    if (
-      typeof document === "undefined" ||
-      typeof MutationObserver !== "function"
-    ) {
-      return;
-    }
-    const target = document.documentElement;
-    const observer = new MutationObserver(() => {
-      setDomThemeKey(readDocumentThemeKey());
-    });
-    observer.observe(target, {
-      attributes: true,
-      attributeFilter: ["data-theme", "class", "style"],
-    });
-    return () => observer.disconnect();
-  }, []);
-
-  // The fragment takes the app's theme values, so its colors and font match
-  // and stay synchronized when the user switches light/dark mode.
-  const source = useMemo(() => {
-    void resolvedTheme;
-    void domThemeKey;
-    return hostedFragmentDocument(html, currentFragmentTheme(), appFontFaces());
-  }, [domThemeKey, html, resolvedTheme]);
+  // Changing srcDoc would discard form input and restart the widget's scripts.
+  const source = useMemo(
+    () => hostedFragmentDocument(html, currentFragmentTheme(), appFontFaces()),
+    [html],
+  );
   return (
     <HtmlFragmentFrame
       pinContext={pinContext}
@@ -147,6 +119,36 @@ export function HtmlFragmentFrame({
   const [nearViewport, setNearViewport] = useState(
     () => typeof IntersectionObserver === "undefined",
   );
+
+  function syncTheme() {
+    // A script-only sandbox has an opaque origin. Only send public style tokens.
+    const target = frameRef.current?.contentWindow;
+    if (typeof target?.postMessage !== "function") return;
+    target.postMessage(
+      { type: htmlFragmentThemeMessageType, theme: currentFragmentTheme() },
+      "*",
+    );
+  }
+
+  useEffect(() => {
+    if (!nearViewport) return;
+    const unsubscribe = subscribeToTheme(syncTheme);
+    if (
+      typeof document === "undefined" ||
+      typeof MutationObserver !== "function"
+    ) {
+      return unsubscribe;
+    }
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "class", "style"],
+    });
+    return () => {
+      unsubscribe();
+      observer.disconnect();
+    };
+  }, [nearViewport]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -233,6 +235,7 @@ export function HtmlFragmentFrame({
           className="block w-full rounded-xl border border-app-border bg-app-surface shadow-[var(--chat-card-shadow)]"
           data-html-fragment=""
           name={outerFrameName}
+          onLoad={syncTheme}
           ref={frameRef}
           sandbox="allow-scripts"
           srcDoc={cagedSource}

@@ -994,8 +994,8 @@ describe("annual-weight-scale interactive runtime behavior", () => {
     const weights = document.querySelectorAll(".bscale-weight");
     expect(weights).toHaveLength(1);
     expect(weights[0].textContent).toContain("Acme");
-    // Only the expected 3 scripts exist (scale-data JSON, template IIFE, host size reporter)
-    expect(document.querySelectorAll("script")).toHaveLength(3);
+    // Only the expected 4 scripts exist (host theme listener, scale-data JSON, template IIFE, host size reporter)
+    expect(document.querySelectorAll("script")).toHaveLength(4);
   });
 
   it("scrubs grouped cards, phones, Unicode dot masks, Chinese PII, API tokens, locks redactedBadge, and quotes draft prompt names", () => {

@@ -9,6 +9,7 @@ import {
   htmlFragmentContentSecurityPolicy,
   htmlFragmentFramePrefix,
   htmlFragmentSizeMessageType,
+  htmlFragmentThemeMessageType,
 } from "./html-fragment-host";
 import {
   maxFragmentHeight,
@@ -16,6 +17,44 @@ import {
 } from "./message-html-fragment";
 
 describe("MessageHtmlFragment", () => {
+  it("updates mounted frames in place and stops sending the palette on unmount", () => {
+    try {
+      const { unmount } = render(
+        <MessageHtmlFragment html="<input>" title="Calculator" />,
+      );
+      const frame = screen.getByTitle<HTMLIFrameElement>("Calculator");
+      const source = frame.srcdoc;
+      const post = vi.spyOn(frame.contentWindow!, "postMessage");
+      const root = document.documentElement;
+      root.style.colorScheme = "dark";
+      root.style.setProperty("--app-ink", "#eeeeee");
+      act(() => setThemePreference("dark"));
+      expect(post).toHaveBeenCalledWith(
+        {
+          type: htmlFragmentThemeMessageType,
+          theme: expect.objectContaining({
+            "color-scheme": "dark",
+            "--color-text-primary": "#eeeeee",
+          }),
+        },
+        "*",
+      );
+      expect(screen.getByTitle("Calculator")).toBe(frame);
+      expect(frame.srcdoc).toBe(source);
+      post.mockClear();
+      fireEvent.load(frame);
+      expect(post).toHaveBeenCalledTimes(1);
+      unmount();
+      act(() => setThemePreference("light"));
+      expect(post).toHaveBeenCalledTimes(1);
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+      document.documentElement.style.colorScheme = "";
+      document.documentElement.style.removeProperty("--app-ink");
+      resetThemeForTest();
+    }
+  });
+
   it("inlines hosted HTML in a script-only sandbox iframe", () => {
     render(
       <MessageHtmlFragment
@@ -342,7 +381,7 @@ describe("MessageHtmlFragment", () => {
     ).toBe(true);
   });
 
-  it("syncs iframe color-scheme when the app theme toggles or document data-theme mutates (#613)", async () => {
+  it("syncs iframe color-scheme in place when the app theme toggles or document data-theme mutates (#613)", async () => {
     try {
       setThemePreference("dark");
       render(
@@ -352,25 +391,41 @@ describe("MessageHtmlFragment", () => {
         />,
       );
 
-      const frame = screen.getByTitle("Theme-aware card");
-      expect(frame.getAttribute("srcdoc")).toContain("color-scheme: dark;");
-      expect(frame.getAttribute("srcdoc")).toContain(
-        htmlFragmentContentSecurityPolicy,
-      );
+      const frame = screen.getByTitle<HTMLIFrameElement>("Theme-aware card");
+      const initialSrcdoc = frame.getAttribute("srcdoc") ?? "";
+      expect(initialSrcdoc).toContain("color-scheme: dark;");
+      expect(initialSrcdoc).toContain(htmlFragmentContentSecurityPolicy);
+      expect(initialSrcdoc).toContain(htmlFragmentThemeMessageType);
 
+      const post = vi.spyOn(frame.contentWindow!, "postMessage");
       act(() => {
         setThemePreference("light");
       });
-      expect(frame.getAttribute("srcdoc")).toContain("color-scheme: light;");
+      expect(post).toHaveBeenCalledWith(
+        {
+          type: htmlFragmentThemeMessageType,
+          theme: expect.objectContaining({ "color-scheme": "light" }),
+        },
+        "*",
+      );
+      expect(frame.getAttribute("srcdoc")).toBe(initialSrcdoc);
 
-      // Direct attribute mutation (e.g., host chrome / DevTools toggle) also updates srcdoc.
+      post.mockClear();
+      // Direct attribute mutation (e.g., host chrome / DevTools toggle) also syncs in place.
       await act(async () => {
         document.documentElement.setAttribute("data-theme", "dark");
         await Promise.resolve();
       });
       await vi.waitFor(() => {
-        expect(frame.getAttribute("srcdoc")).toContain("color-scheme: dark;");
+        expect(post).toHaveBeenCalledWith(
+          {
+            type: htmlFragmentThemeMessageType,
+            theme: expect.objectContaining({ "color-scheme": "dark" }),
+          },
+          "*",
+        );
       });
+      expect(frame.getAttribute("srcdoc")).toBe(initialSrcdoc);
     } finally {
       document.documentElement.removeAttribute("data-theme");
       document.documentElement.style.colorScheme = "";
