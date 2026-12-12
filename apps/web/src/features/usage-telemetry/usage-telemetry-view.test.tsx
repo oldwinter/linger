@@ -88,22 +88,59 @@ function makeSummary(
         cache_hit_pct: 64.5,
         runs: 10,
         estimated_cloud_cost_usd: 1.42,
+        estimated_cached_cost_usd: 0.12,
+        estimated_uncached_cost_usd: 1.3,
+        pricing_estimated: false,
+        local_savings_usd: 0,
+      },
+      {
+        provider: "gemini",
+        model: "custom-gemini-preview",
+        is_local: false,
+        total_tokens: 40_000,
+        cache_hit_pct: 25.0,
+        runs: 3,
+        estimated_cloud_cost_usd: 0.48,
+        estimated_cached_cost_usd: 0.04,
+        estimated_uncached_cost_usd: 0.44,
+        pricing_estimated: true,
         local_savings_usd: 0,
       },
     ],
+    pricing_catalog_version: "2026-12-v1",
     by_failure_code: [{ code: "rate_limited", count: 2 }],
     ...overrides,
   };
 }
 
 describe("UsageTelemetryView", () => {
-  it("renders KPI ribbon, daily stacked SVG chart, run health failures, and breakdowns, and toggles 7d/30d", async () => {
+  it("renders KPI ribbon, daily stacked SVG chart, run health failures, expanded cost split, and toggles 7d/30d/90d", async () => {
     const requestedRanges: string[] = [];
     const runtime = createTestTeamHubRuntime();
     runtime.server.on("GET", "/v0/tenants/{tenantId}/usage-summary", (req) => {
-      const range: "7d" | "30d" =
-        req.query.get("range") === "30d" ? "30d" : "7d";
+      const raw = req.query.get("range");
+      const range: "7d" | "30d" | "90d" =
+        raw === "90d" ? "90d" : raw === "30d" ? "30d" : "7d";
       requestedRanges.push(range);
+      if (range === "90d") {
+        const startMs = Date.UTC(2026, 8, 14);
+        const daily = Array.from({ length: 90 }, (_, index) => {
+          const date = new Date(startMs + index * 86_400_000)
+            .toISOString()
+            .slice(0, 10);
+          return {
+            date,
+            local_tokens: 5_000 + (index % 7) * 1_000,
+            cloud_cached_tokens: 3_000,
+            cloud_uncached_tokens: 1_500,
+            output_tokens: 1_000,
+            runs: 2,
+            compactions: index % 15 === 0 ? 1 : 0,
+            failures: index % 30 === 0 ? 1 : 0,
+          };
+        });
+        return makeSummary({ range, daily });
+      }
       return makeSummary({ range });
     });
 
@@ -139,17 +176,37 @@ describe("UsageTelemetryView", () => {
     expect(screen.getByTestId("usage-by-agent-table")).toHaveTextContent(
       "Another Me",
     );
-    expect(screen.getByTestId("usage-by-model-table")).toHaveTextContent(
-      "claude-sonnet-4-5",
-    );
+    const modelTable = screen.getByTestId("usage-by-model-table");
+    expect(modelTable).toHaveTextContent("claude-sonnet-4-5");
+    expect(modelTable).toHaveTextContent("Pricing catalog 2026-12-v1");
+    expect(modelTable).toHaveTextContent("$1.30 base · $0.12 cache");
+    expect(
+      screen.getByTestId("usage-model-estimated-rate-badge"),
+    ).toHaveTextContent("Est.");
     expect(screen.getByTestId("usage-failure-code-badge")).toHaveTextContent(
       "rate limited",
     );
 
-    // Switch to 30d range tab and verify query re-fetches with range=30d.
+    // Switch to 30d and 90d range tabs and verify uncluttered 90-day SVG ticks.
     fireEvent.click(screen.getByRole("tab", { name: "30d" }));
     await waitFor(() => {
       expect(requestedRanges).toContain("30d");
     });
+
+    fireEvent.click(screen.getByRole("tab", { name: "90d" }));
+    await waitFor(() => {
+      expect(requestedRanges).toContain("90d");
+      expect(screen.getByTestId("daily-token-chart")).toHaveAttribute(
+        "data-bucket-count",
+        "90",
+      );
+    });
+    const chart90d = screen.getByTestId("daily-token-chart");
+    expect(chart90d.querySelectorAll("[data-day]")).toHaveLength(90);
+    const xTicks = chart90d.querySelectorAll(
+      '[data-testid="daily-token-chart-x-tick"]',
+    );
+    expect(xTicks.length).toBeGreaterThanOrEqual(5);
+    expect(xTicks.length).toBeLessThanOrEqual(10);
   });
 });

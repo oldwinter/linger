@@ -231,6 +231,17 @@ func (c *SnapshotLLMController) UnloadModel(ctx context.Context, modelID string)
 	return c.unloadFn(ctx, modelID)
 }
 
+// ArbiterEvent captures a structured MemoryArbiter lifecycle transition
+// (SoftYield or ExclusiveLease) for live incident timelines and eviction metrics.
+type ArbiterEvent struct {
+	Kind               string
+	Modality           Modality
+	ModelID            string
+	YieldedModels      []string
+	EstimatedPeakBytes uint64
+	Timestamp          time.Time
+}
+
 // ArbiterConfig configures a MemoryArbiter instance.
 type ArbiterConfig struct {
 	HostTotalMemoryBytes     uint64
@@ -240,6 +251,7 @@ type ArbiterConfig struct {
 	LLM                      LLMController
 	UnloadTimeout            time.Duration
 	Now                      func() time.Time
+	OnEvent                  func(ArbiterEvent)
 }
 
 // LeaseRequest specifies the unified memory requirements for one multimodal job.
@@ -323,6 +335,18 @@ type MemoryArbiter struct {
 	yieldedModels         []string
 	lastLoadedLLMBytes    uint64
 	lastPinnedBytes       uint64
+	onEvent               func(ArbiterEvent)
+}
+
+// SetOnEvent attaches an optional callback invoked off-lock when MemoryArbiter
+// executes a SoftYield or ExclusiveLease transition.
+func (a *MemoryArbiter) SetOnEvent(fn func(ArbiterEvent)) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.onEvent = fn
+	a.mu.Unlock()
 }
 
 // ComputeSafeMultimodalBudget derives the multimodal safe memory ceiling from
@@ -380,6 +404,7 @@ func NewMemoryArbiter(cfg ArbiterConfig) *MemoryArbiter {
 		unloadTimeout:        unloadTimeout,
 		now:                  nowFn,
 		lastPinnedBytes:      cfg.PinnedBytes,
+		onEvent:              cfg.OnEvent,
 	}
 }
 
@@ -677,7 +702,19 @@ func (a *MemoryArbiter) admitWithSlot(ctx context.Context, req LeaseRequest) (*L
 	a.yieldedModels = slices.Clone(yieldedModels)
 	a.lastLoadedLLMBytes = remainingLLMBs
 	a.lastPinnedBytes = pinnedBytes
+	onEvent := a.onEvent
 	a.mu.Unlock()
+
+	if onEvent != nil && (strategy == StrategySoftYield || strategy == StrategyExclusiveLease) {
+		onEvent(ArbiterEvent{
+			Kind:               string(strategy),
+			Modality:           req.Modality,
+			ModelID:            lease.ModelID,
+			YieldedModels:      slices.Clone(yieldedModels),
+			EstimatedPeakBytes: req.EstimatedPeakBytes,
+			Timestamp:          now,
+		})
+	}
 
 	return lease, nil
 }

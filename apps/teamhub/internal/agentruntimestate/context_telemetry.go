@@ -378,12 +378,13 @@ func SummarizeRunUsageJSON(raw []byte) *httpapi.RoomRunUsageSummary {
 // RoomContextRunUsageRow carries one persisted run's usage JSON and timestamps
 // for projecting room-level context telemetry.
 type RoomContextRunUsageRow struct {
-	RunID      string
-	Status     string
-	Usage      []byte
-	CreatedAt  pgtype.Timestamptz
-	FinishedAt pgtype.Timestamptz
-	UpdatedAt  pgtype.Timestamptz
+	RunID                     string
+	Status                    string
+	Usage                     []byte
+	EstimatedContextBreakdown []byte
+	CreatedAt                 pgtype.Timestamptz
+	FinishedAt                pgtype.Timestamptz
+	UpdatedAt                 pgtype.Timestamptz
 }
 
 // RoomAgentContextTelemetryInput holds the database facts for one Agent member
@@ -422,9 +423,13 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		latestUsageModel   string
 		latestUsageRunTime time.Time
 		hasLatestUsageTime bool
+		latestEstimated    *EstimatedContextBreakdown
 	)
 
 	for _, run := range input.Runs {
+		if parsedEst, ok := parseEstimatedContextBreakdown(run.EstimatedContextBreakdown); ok {
+			latestEstimated = parsedEst
+		}
 		byOp := decodeRunUsageMap(run.Usage)
 		if len(byOp) == 0 {
 			continue
@@ -659,6 +664,22 @@ func BuildRoomAgentContextTelemetry(input RoomAgentContextTelemetryInput) httpap
 		entry.CompactionState = &httpapi.RoomContextCompactionState{LastCompactedAt: &t}
 	}
 
+	if latestEstimated == nil {
+		latestEstimated = extractEstimatedBreakdownFromUsageUpdated(input.LatestUsageUpdatedPayload)
+	}
+	if latestEstimated != nil {
+		entry.EstimatedContextBreakdown = &httpapi.RoomContextEstimatedBreakdown{
+			SystemInstructionsTokens: latestEstimated.SystemInstructionsTokens,
+			MemoryTokens:             latestEstimated.MemoryTokens,
+			SkillsTokens:             latestEstimated.SkillsTokens,
+			McpToolsTokens:           latestEstimated.McpToolsTokens,
+			HistoryAndInboxTokens:    latestEstimated.HistoryAndInboxTokens,
+			TotalEstimatedTokens:     latestEstimated.TotalEstimatedTokens,
+			Method:                   httpapi.RoomContextEstimatedBreakdownMethodCharEstimateV1,
+			Estimated:                true,
+		}
+	}
+
 	var updatedAt time.Time
 	if hasLatestUsageTime {
 		updatedAt = latestUsageRunTime
@@ -762,4 +783,21 @@ func applyPersistedUsageUpdatedKV(last *httpapi.RoomContextLastUsage, raw []byte
 			last.KvDegradedReason = &reason
 		}
 	}
+}
+
+func extractEstimatedBreakdownFromUsageUpdated(raw []byte) *EstimatedContextBreakdown {
+	if len(raw) == 0 {
+		return nil
+	}
+	var payload struct {
+		EstimatedContextBreakdown json.RawMessage `json:"estimated_context_breakdown"`
+	}
+	if json.Unmarshal(raw, &payload) != nil || len(payload.EstimatedContextBreakdown) == 0 {
+		return nil
+	}
+	parsed, ok := parseEstimatedContextBreakdown(payload.EstimatedContextBreakdown)
+	if !ok {
+		return nil
+	}
+	return parsed
 }

@@ -11,11 +11,15 @@ import {
 } from "../src/usage-totals.js";
 
 describe("usage-totals helpers", () => {
-  it("maps runtimes to TeamHub providers", () => {
+  it("maps runtimes including BYOR providers to TeamHub providers", () => {
     expect(usageProviderForRuntime("codex")).toBe("openai");
     expect(usageProviderForRuntime("claude")).toBe("anthropic");
     expect(usageProviderForRuntime("antigravity")).toBe("antigravity");
     expect(usageProviderForRuntime("pi")).toBe("pi");
+    expect(usageProviderForRuntime("gemini")).toBe("gemini");
+    expect(usageProviderForRuntime("cursor")).toBe("cursor");
+    expect(usageProviderForRuntime("opencode")).toBe("opencode");
+    expect(usageProviderForRuntime("hermes")).toBe("hermes");
   });
 
   it("normalizes unified and legacy ModelInvoked usage to uncached RunUsage counts", () => {
@@ -335,6 +339,32 @@ describe("usage-totals helpers", () => {
           cache_read: 100,
           cache_write: 0,
           output: 10,
+        },
+      ],
+    });
+
+    // When tenantId is provided, standalone compaction reports tenant scope for daily usage buckets.
+    report({
+      runtimeType: "gemini",
+      outcome: "compacted",
+      model: "gemini-2.5-pro",
+      tenantId: "tenant-acme",
+      usage: { input: 50, cache_read: 10, cache_write: 0, output: 15 },
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(JSON.parse(fetch.mock.calls[1]![1]?.body as string)).toEqual({
+      runtime_type: "gemini",
+      tenant_id: "tenant-acme",
+      workload_kind: "compaction",
+      usage: [
+        {
+          provider: "gemini",
+          model: "gemini-2.5-pro",
+          input: 50,
+          cache_read: 10,
+          cache_write: 0,
+          output: 15,
+          compaction_count: 1,
         },
       ],
     });

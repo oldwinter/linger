@@ -86,6 +86,7 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 	streamCtx, cancelStream := a.streamContext(c.Request.Context())
 	defer cancelStream()
 
+	deltaState := &telemetryStreamDeltaState{}
 	writeFrame := func(ctx context.Context) bool {
 		// Refresh Computer online state from store on every tick so reconnects show immediately.
 		current, err := a.getLocalComputerForStream(ctx, computer.ComputerID)
@@ -105,6 +106,9 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 				Online:        localComputerOnline(current.Status, current.LastSeenAt, time.Now()),
 				Supported:     true,
 			}
+		}
+		if view.Telemetry != nil {
+			deltaState.apply(view.Telemetry)
 		}
 		return writer.writeEvent("telemetry", "", view)
 	}
@@ -254,4 +258,79 @@ func (a *App) writeSystemTelemetryError(c *gin.Context, code httpapi.SystemTelem
 		status = http.StatusBadGateway
 	}
 	a.writeError(c, status, string(code), systemTelemetryErrorMessages[code])
+}
+
+type telemetryStreamDeltaState struct {
+	initialSent   bool
+	lastHistoryTs int64
+	seenEventIDs  map[string]struct{}
+	seenEventOrd  []string
+}
+
+func (s *telemetryStreamDeltaState) apply(snap *httpapi.SystemTelemetrySnapshot) {
+	if s == nil || snap == nil {
+		return
+	}
+	if s.seenEventIDs == nil {
+		s.seenEventIDs = make(map[string]struct{}, 64)
+	}
+	if !s.initialSent {
+		s.initialSent = true
+		if snap.History != nil {
+			for _, item := range *snap.History {
+				if item.TimestampMs > s.lastHistoryTs {
+					s.lastHistoryTs = item.TimestampMs
+				}
+			}
+		}
+		if snap.Events != nil {
+			for _, ev := range *snap.Events {
+				s.rememberEventID(ev.Id)
+			}
+		}
+		deltaFalse := false
+		snap.HistoryDelta = &deltaFalse
+		snap.EventsDelta = &deltaFalse
+		return
+	}
+
+	deltaTrue := true
+	if snap.History != nil {
+		deltaHistory := make([]httpapi.SystemTelemetryHistorySample, 0, 2)
+		for _, item := range *snap.History {
+			if item.TimestampMs > s.lastHistoryTs {
+				deltaHistory = append(deltaHistory, item)
+				s.lastHistoryTs = item.TimestampMs
+			}
+		}
+		snap.History = &deltaHistory
+		snap.HistoryDelta = &deltaTrue
+	}
+	if snap.Events != nil {
+		deltaEvents := make([]httpapi.SystemTelemetryEvent, 0, 2)
+		for _, ev := range *snap.Events {
+			if _, seen := s.seenEventIDs[ev.Id]; !seen {
+				deltaEvents = append(deltaEvents, ev)
+				s.rememberEventID(ev.Id)
+			}
+		}
+		snap.Events = &deltaEvents
+		snap.EventsDelta = &deltaTrue
+	}
+}
+
+func (s *telemetryStreamDeltaState) rememberEventID(id string) {
+	if id == "" {
+		return
+	}
+	if _, exists := s.seenEventIDs[id]; exists {
+		return
+	}
+	s.seenEventIDs[id] = struct{}{}
+	s.seenEventOrd = append(s.seenEventOrd, id)
+	if len(s.seenEventOrd) > 256 {
+		oldest := s.seenEventOrd[0]
+		s.seenEventOrd = s.seenEventOrd[1:]
+		delete(s.seenEventIDs, oldest)
+	}
 }

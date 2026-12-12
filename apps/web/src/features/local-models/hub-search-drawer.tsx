@@ -1,0 +1,549 @@
+import {
+  ArrowUpRight01Icon,
+  RefreshIcon,
+  Search01Icon,
+} from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
+import { type FormEvent, useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
+import { Skeleton } from "@/components/ui/skeleton";
+import { systemTelemetryQueryOptions } from "@/features/system-monitor/system-monitor-queries";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
+import { useTranslation } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { HardwareBudgetBar } from "./hardware-budget-bar";
+import { localModelsMessages as m } from "./local-models.messages";
+import {
+  localModelsHubSearchQueryOptions,
+  type HubSearchFitGrade,
+  type HubSearchResult,
+  type LocalModelsView,
+  type LocalMultimodalStatusView,
+} from "./local-models-queries";
+import { formatGigabytes } from "./local-models-rules";
+
+type HubSource = "all" | "huggingface" | "modelscope";
+type HubFormat = "auto" | "mlx" | "gguf";
+
+const QUICK_QUERIES = ["Qwen3", "Llama 3.3", "Gemma 3", "DeepSeek"] as const;
+
+function safeExternalUrl(raw: string): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCompactCount(count: number, language: string): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  try {
+    return new Intl.NumberFormat(language === "zh-CN" ? "zh-CN" : "en-US", {
+      notation: "compact",
+      maximumFractionDigits: 1,
+    }).format(count);
+  } catch {
+    return String(count);
+  }
+}
+
+function fitBadgeClass(fit: HubSearchFitGrade | null | undefined): string {
+  switch (fit) {
+    case "fits_comfortably":
+      return "town-badge town-badge-success";
+    case "tight_fit":
+      return "town-badge town-badge-warning";
+    case "exceeds_budget":
+      return "town-badge town-badge-danger";
+    default:
+      return "town-badge town-badge-neutral";
+  }
+}
+
+export interface HubSearchDrawerProps {
+  readonly client: TeamHubClient;
+  readonly computerId: string;
+  readonly open: boolean;
+  readonly onClose: () => void;
+  readonly tenantId: string;
+}
+
+/**
+ * Community Hub Explorer Drawer (`Settings > Models`) browsing HuggingFace and
+ * ModelScope repositories graded against the host's 24 GiB / unified-memory budget.
+ */
+export function HubSearchDrawer({
+  client,
+  computerId,
+  onClose,
+  open,
+  tenantId,
+}: HubSearchDrawerProps) {
+  const { language, t } = useTranslation();
+  const [draftQuery, setDraftQuery] = useState("Qwen3");
+  const [submittedQuery, setSubmittedQuery] = useState("Qwen3");
+  const [hub, setHub] = useState<HubSource>("all");
+  const [format, setFormat] = useState<HubFormat>("auto");
+
+  const searchQuery = useQuery({
+    ...localModelsHubSearchQueryOptions(client, tenantId, computerId, {
+      query: submittedQuery,
+      hub,
+      format,
+      limit: 20,
+    }),
+    enabled: open && Boolean(tenantId && computerId),
+  });
+
+  if (!open) return null;
+
+  function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    setSubmittedQuery(draftQuery.trim());
+  }
+
+  function applyQuickQuery(term: string) {
+    setDraftQuery(term);
+    setSubmittedQuery(term);
+  }
+
+  function fitLabel(fit: HubSearchFitGrade | null | undefined): string {
+    switch (fit) {
+      case "fits_comfortably":
+        return t(m.hubSearchFitComfortable);
+      case "tight_fit":
+        return t(m.hubSearchFitTight);
+      case "exceeds_budget":
+        return t(m.hubSearchFitExceeds);
+      default:
+        return t(m.hubSearchFitUnknown);
+    }
+  }
+
+  const data = searchQuery.data;
+  const budget = data?.memory_budget ?? null;
+  const results: readonly HubSearchResult[] = data?.results ?? [];
+  const warnings = data?.warnings ?? [];
+
+  const sourceOptions: readonly {
+    readonly id: HubSource;
+    readonly label: string;
+  }[] = [
+    { id: "all", label: t(m.hubSearchSourceAll) },
+    { id: "huggingface", label: t(m.hubSearchSourceHuggingFace) },
+    { id: "modelscope", label: t(m.hubSearchSourceModelScope) },
+  ];
+
+  const formatOptions: readonly {
+    readonly id: HubFormat;
+    readonly label: string;
+  }[] = [
+    { id: "auto", label: t(m.hubSearchFormatAuto) },
+    { id: "mlx", label: t(m.hubSearchFormatMlx) },
+    { id: "gguf", label: t(m.hubSearchFormatGguf) },
+  ];
+
+  return (
+    <ModalDialog
+      closeOnBackdrop
+      description={t(m.hubSearchSubtitle)}
+      onClose={onClose}
+      size="xl"
+      title={t(m.hubSearchTitle)}
+    >
+      <div className="space-y-4 px-5 py-4" data-hub-search-drawer="">
+        {/* Search & Filter Toolbar */}
+        <form className="space-y-2.5" onSubmit={handleSubmit}>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Icon
+                className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground"
+                icon={Search01Icon}
+                size={14}
+              />
+              <input
+                aria-label={t(m.hubSearchPlaceholder)}
+                className="h-8 w-full rounded-lg border border-border bg-card pr-3 pl-8 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                maxLength={200}
+                onChange={(e) => setDraftQuery(e.target.value)}
+                placeholder={t(m.hubSearchPlaceholder)}
+                type="search"
+                value={draftQuery}
+              />
+            </div>
+            <Button
+              loading={searchQuery.isFetching}
+              size="compact"
+              tone="primary"
+              type="submit"
+            >
+              {t(m.hubSearchSubmit)}
+            </Button>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                aria-label={t(m.hubSearchSourceLabel)}
+                className={cn(
+                  "inline-flex rounded-lg border border-border",
+                  "bg-muted/60 p-0.5 text-xs",
+                )}
+                role="group"
+              >
+                {sourceOptions.map((opt) => (
+                  <button
+                    aria-pressed={hub === opt.id}
+                    className={cn(
+                      "rounded-md px-2.5 py-1 font-medium transition-colors",
+                      "focus-visible:outline-none focus-visible:ring-2",
+                      "focus-visible:ring-ring motion-reduce:transition-none",
+                      hub === opt.id
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-hub-source={opt.id}
+                    key={opt.id}
+                    onClick={() => setHub(opt.id)}
+                    type="button"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div
+                aria-label={t(m.hubSearchFormatLabel)}
+                className={cn(
+                  "inline-flex rounded-lg border border-border",
+                  "bg-muted/60 p-0.5 text-xs",
+                )}
+                role="group"
+              >
+                {formatOptions.map((opt) => (
+                  <button
+                    aria-pressed={format === opt.id}
+                    className={cn(
+                      "rounded-md px-2 py-1 font-medium transition-colors",
+                      "focus-visible:outline-none focus-visible:ring-2",
+                      "focus-visible:ring-ring motion-reduce:transition-none",
+                      format === opt.id
+                        ? "bg-card text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                    data-hub-format={opt.id}
+                    key={opt.id}
+                    onClick={() => setFormat(opt.id)}
+                    type="button"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1">
+              {QUICK_QUERIES.map((term) => (
+                <button
+                  className="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  key={term}
+                  onClick={() => applyQuickQuery(term)}
+                  type="button"
+                >
+                  {term}
+                </button>
+              ))}
+            </div>
+          </div>
+        </form>
+
+        {/* Host HubSearchMemoryBudget Strip */}
+        {budget ? (
+          <div
+            className="rounded-xl border border-border bg-muted/30 px-3.5 py-2.5"
+            data-hub-memory-budget=""
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-medium text-foreground">
+                  {t(m.hubSearchBudgetTitle)}
+                </span>
+                {budget.constrained_24gb ? (
+                  <span className="town-badge town-badge-warning">
+                    {t(m.hubSearchBudget24GbBadge)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-muted-foreground">
+                <span>
+                  {t(m.hubSearchBudgetSafeCeiling, {
+                    size: formatGigabytes(budget.safe_budget_bytes, t),
+                  })}
+                </span>
+                <span className="text-foreground">
+                  {t(m.hubSearchBudgetAvailableLlm, {
+                    size: formatGigabytes(budget.comfortable_bytes, t),
+                  })}
+                </span>
+                <span>
+                  {t(m.hubSearchBudgetReserve, {
+                    size: formatGigabytes(budget.system_reserve_bytes, t),
+                  })}
+                </span>
+                <span>
+                  {t(m.hubSearchBudgetTotal, {
+                    size: formatGigabytes(budget.total_bytes, t),
+                  })}
+                </span>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Partial Hub Warnings */}
+        {warnings.length > 0 ? (
+          <div className="space-y-1.5">
+            {warnings.map((w, idx) => (
+              <FormFeedback key={`${w.hub}-${w.code}-${idx}`} tone="warning">
+                {t(m.hubSearchWarningBanner, {
+                  detail: w.detail || w.code,
+                  hub: w.hub,
+                })}
+              </FormFeedback>
+            ))}
+          </div>
+        ) : null}
+
+        {/* Error / Offline / Unsupported / Loading / Results */}
+        {searchQuery.isError ? (
+          <FormFeedback tone="danger">
+            {searchQuery.error instanceof TeamHubError
+              ? searchQuery.error.message
+              : String(searchQuery.error)}
+          </FormFeedback>
+        ) : searchQuery.isPending ? (
+          <div
+            aria-busy="true"
+            aria-label={t(m.hubSearchLoading)}
+            className="space-y-2.5"
+            role="status"
+          >
+            <Skeleton className="h-20 w-full rounded-xl" />
+            <Skeleton className="h-20 w-full rounded-xl" />
+            <Skeleton className="h-20 w-full rounded-xl" />
+          </div>
+        ) : data && !data.online ? (
+          <p className="rounded-xl border border-border bg-muted/25 p-4 text-xs text-muted-foreground">
+            {t(m.hubSearchOffline)}
+          </p>
+        ) : data && !data.supported ? (
+          <p className="rounded-xl border border-border bg-muted/25 p-4 text-xs text-muted-foreground">
+            {t(m.hubSearchUnsupported)}
+          </p>
+        ) : results.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+            {submittedQuery ? t(m.hubSearchEmpty) : t(m.hubSearchPromptHint)}
+          </p>
+        ) : (
+          <ul
+            className="max-h-[420px] space-y-2 overflow-y-auto pr-1"
+            data-hub-search-results=""
+          >
+            {results.map((item) => {
+              const href = safeExternalUrl(item.url);
+              return (
+                <li
+                  className="rounded-xl border border-border bg-card p-3 transition-colors hover:border-border-hover"
+                  data-hub-fit={item.fit ?? "unknown"}
+                  data-hub-repo={item.repo_id}
+                  key={`${item.hub}:${item.repo_id}`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate font-mono text-xs font-medium text-foreground">
+                          {item.repo_id}
+                        </span>
+                        <span className="town-badge town-badge-neutral">
+                          {item.hub === "modelscope"
+                            ? t(m.hubSearchSourceModelScope)
+                            : t(m.hubSearchSourceHuggingFace)}
+                        </span>
+                        <span
+                          className={fitBadgeClass(item.fit)}
+                          data-hub-fit-badge={item.fit ?? "unknown"}
+                        >
+                          {fitLabel(item.fit)}
+                        </span>
+                        {item.gated ? (
+                          <span className="town-badge town-badge-warning">
+                            {t(m.hubSearchGatedBadge)}
+                          </span>
+                        ) : null}
+                        {!item.compatible ? (
+                          <span className="town-badge town-badge-danger">
+                            {t(m.hubSearchIncompatibleBadge)}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums text-muted-foreground">
+                        {item.estimated_memory_bytes != null &&
+                        item.estimated_memory_bytes > 0 ? (
+                          <span className="font-mono font-medium text-foreground">
+                            {t(m.hubSearchEstimatedMemory, {
+                              size: formatGigabytes(
+                                item.estimated_memory_bytes,
+                                t,
+                              ),
+                            })}
+                          </span>
+                        ) : null}
+                        {item.quantization ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-foreground">
+                            {item.quantization}
+                          </span>
+                        ) : null}
+                        <span className="font-mono uppercase text-[10px]">
+                          {item.format}
+                        </span>
+                        <span>
+                          {t(m.hubSearchDownloads, {
+                            count: formatCompactCount(item.downloads, language),
+                          })}
+                        </span>
+                        <span>
+                          {t(m.hubSearchLikes, {
+                            count: formatCompactCount(item.likes, language),
+                          })}
+                        </span>
+                        {item.license ? (
+                          <span className="truncate">{item.license}</span>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {href ? (
+                      <a
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-muted/40 px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        href={href}
+                        rel="noopener noreferrer"
+                        target="_blank"
+                      >
+                        <span>{t(m.hubSearchOpenCard)}</span>
+                        <Icon icon={ArrowUpRight01Icon} size={12} />
+                      </a>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </ModalDialog>
+  );
+}
+
+export function LocalModelsHeaderUtilities({
+  canRecheck,
+  client,
+  computerId,
+  onOpenDetails,
+  onRecheck,
+  rechecking,
+  tenantId,
+}: {
+  readonly canRecheck: boolean;
+  readonly client: TeamHubClient;
+  readonly computerId: string;
+  readonly onOpenDetails: () => void;
+  readonly onRecheck: () => void;
+  readonly rechecking: boolean;
+  readonly tenantId: string;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      {canRecheck ? (
+        <>
+          <Button
+            data-open-hub-search=""
+            onClick={() => setOpen(true)}
+            size="compact"
+            tone="subtle"
+          >
+            <Icon icon={Search01Icon} size={14} />
+            {t(m.hubSearchOpenButton)}
+          </Button>
+          <Button
+            loading={rechecking}
+            onClick={onRecheck}
+            size="compact"
+            tone="subtle"
+          >
+            {rechecking ? null : <Icon icon={RefreshIcon} size={14} />}
+            {t(m.recheckMemory)}
+          </Button>
+        </>
+      ) : null}
+      <Button onClick={onOpenDetails} size="compact" tone="subtle">
+        {t(m.details)}
+      </Button>
+      <HubSearchDrawer
+        client={client}
+        computerId={computerId}
+        onClose={() => setOpen(false)}
+        open={open}
+        tenantId={tenantId}
+      />
+    </>
+  );
+}
+
+export function LiveHardwareBudgetBar({
+  client,
+  computerId,
+  liveMultimodalStatus,
+  offline,
+  tenantId,
+  view,
+}: {
+  readonly client: TeamHubClient;
+  readonly computerId: string;
+  readonly liveMultimodalStatus?: LocalMultimodalStatusView | null;
+  readonly offline: boolean;
+  readonly tenantId: string;
+  readonly view: LocalModelsView;
+}) {
+  const telemetryQuery = useQuery({
+    ...systemTelemetryQueryOptions(client, tenantId, computerId),
+    enabled: Boolean(
+      view.available &&
+      view.viewer_is_owner &&
+      !offline &&
+      view.computer?.status === "online",
+    ),
+    staleTime: 10_000,
+  });
+  return (
+    <HardwareBudgetBar
+      computerId={computerId}
+      liveMultimodalStatus={liveMultimodalStatus}
+      telemetryHistory={telemetryQuery.data?.telemetry?.history}
+      tenantId={tenantId}
+      view={view}
+    />
+  );
+}

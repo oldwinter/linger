@@ -1658,6 +1658,48 @@ components:
           type: string
           minLength: 1
           maxLength: 64
+    AgentRuntimeEstimatedContextBreakdown:
+      type: object
+      additionalProperties: false
+      required:
+        - system_instructions_tokens
+        - memory_tokens
+        - skills_tokens
+        - mcp_tools_tokens
+        - history_and_inbox_tokens
+        - total_estimated_tokens
+        - method
+        - estimated
+      properties:
+        system_instructions_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        memory_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        skills_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        mcp_tools_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        history_and_inbox_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        total_estimated_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        method:
+          type: string
+          enum: [char_estimate_v1]
+        estimated:
+          type: boolean
     AgentRuntimeUsageUpdatedEvent:
       type: object
       additionalProperties: false
@@ -1732,6 +1774,8 @@ components:
           maxItems: 32
           items:
             $ref: "#/components/schemas/AgentRuntimeTurnMetricsStep"
+        estimated_context_breakdown:
+          $ref: "#/components/schemas/AgentRuntimeEstimatedContextBreakdown"
     AgentRuntimeOfferedPresentationEvent:
       oneOf:
         - $ref: "#/components/schemas/AgentRuntimeWorkingStatusChangedEvent"
@@ -2062,6 +2106,8 @@ components:
           items:
             type: object
             additionalProperties: true
+        estimated_context_breakdown:
+          $ref: "#/components/schemas/AgentRuntimeEstimatedContextBreakdown"
     RecordAgentRuntimeUsageTotalsRequest:
       type: object
       additionalProperties: false
@@ -2077,6 +2123,26 @@ components:
           items:
             type: object
             additionalProperties: true
+        tenant_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optional Tenant scope for daily agent_usage_buckets rollup.
+        agent_actor_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optional Agent actor scope for daily agent_usage_buckets rollup.
+        room_id:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: Optional Room scope for daily agent_usage_buckets rollup.
+        workload_kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Optional workload classification (for example wiki, memory, compaction, or standalone).
     RemoveAgentRuntimeLocalComputerRequest:
       $ref: "#/components/schemas/AgentRuntimeLocalComputerCredentialRequest"
     AgentRuntimeLocalComputerRemovalResult:

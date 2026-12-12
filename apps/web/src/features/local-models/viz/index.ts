@@ -17,6 +17,7 @@ export {
   type SegmentedBarProps,
   type SegmentedBarSegment,
 } from "./segmented-bar";
+export { TelemetrySparkline, type TelemetrySparklineProps } from "./sparkline";
 export {
   ModelStorageBreakdown,
   StorageFootprintBar,

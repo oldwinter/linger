@@ -89,6 +89,8 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"GET /v0/tenants/:/personal-wiki/graph",
 		"POST /v0/work-items/:/comments",
 		"GET /v0/tenants/:/local-computers/:/local-models",
+		"GET /v0/rooms/:/context-telemetry",
+		"GET /v0/tenants/:/usage-summary",
 	}
 	for _, required := range requiredMobileRoutes {
 		if !allowlisted[required] {

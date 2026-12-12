@@ -45,7 +45,6 @@ import type {
 import type {
   ContextRunContext,
   ContextViewRef,
-  JsonValue,
   LocalRunResources,
   OpaqueObject,
   ProviderPrepareRunContext,
@@ -55,14 +54,20 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 
 import type {
-  RunnerOperation,
-  RunnerOperationInput,
-  RunnerOperationDispatcher,
   RunnerContextDebugInspector,
+  RunnerOperation,
+  RunnerOperationDispatcher,
+  RunnerOperationInput,
   RunnerOperationScope,
   RunnerOperationTarget,
 } from "./runner-gateway.js";
 import { RunnerOperationError } from "./runner-gateway.js";
+import {
+  buildRunStartEstimatedContextBreakdown,
+  type ContextViewByteSummary,
+  type EstimatedContextSkillSource,
+} from "./estimated-context-breakdown.js";
+import { replaceOpaqueObject, requireOpaqueObject } from "./opaque-json.js";
 import type { RunnerSessionCompactOutcome } from "./runner-operation.js";
 import type { AgentLogger } from "../observability/agent-log.js";
 
@@ -148,6 +153,8 @@ export interface RemoteContextRunResourceResolver {
     signal?: AbortSignal,
   ): Promise<T>;
   currentContextViewRef(): ContextViewRef;
+  currentContextViewByteSummary?(): ContextViewByteSummary | undefined;
+  mountedSkills?(): readonly EstimatedContextSkillSource[];
   resolve(
     context: ProviderRunContext,
     signal?: AbortSignal,
@@ -303,6 +310,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
           runnerId: this.#target.runnerId,
           agentId: this.#target.agentId,
           executionContextKey: this.#target.executionContextKey,
+          tenantId: this.#target.tenantId,
         },
         {
           runtimeType,
@@ -557,11 +565,18 @@ export class RemoteRuntimeProvider implements AgentProvider {
         signal,
       });
       this.#prepareReasoningEffortOverride = spec.reasoningEffortOverride;
+      const sessionOptions = this.#requireSessionOptions();
+      const estimatedContextBreakdown = buildRunStartEstimatedContextBreakdown(
+        sessionOptions,
+        this.#contextRunResources,
+        runStartContext.run_resources.mcp_servers,
+        input.text,
+      );
       operation = await this.#start(
         {
           kind: "run.start",
           runtime: this.#runtimeForEffort(spec.reasoningEffortOverride),
-          session_options: this.#requireSessionOptions(),
+          session_options: sessionOptions,
           session: mutableSession,
           ...(spec.previousSession
             ? {
@@ -578,6 +593,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         signal,
         spec.runContext.executionEpoch,
         spec,
+        estimatedContextBreakdown,
       );
       if (spec.runContext.cancellationRequested) {
         await this.#cancel(operation, "Durable user cancellation");
@@ -886,6 +902,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
       | "onQueueWait"
       | "modelOverride"
     > = {},
+    estimatedContextBreakdown?: RunnerOperationTarget["estimatedContextBreakdown"],
   ): Promise<RunnerOperation> {
     if (this.#closePromise) {
       throw new Error("Remote Codex provider is closed");
@@ -913,6 +930,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
         request,
         ...(modelOverride ? { modelOverride } : {}),
         ...(permit ? { capacityPermit: permit } : {}),
+        ...(estimatedContextBreakdown ? { estimatedContextBreakdown } : {}),
       });
       this.#track(operation);
       return operation;
@@ -1543,72 +1561,7 @@ const toSessionOptions = (options: ProviderSessionOptions): SessionOptions => {
 
 const toContextRunContext = (
   context: ProviderRunContext,
-): ContextRunContext => {
-  return {
-    execution_run_ref: context.executionRunRef,
-    source_inbox_ids: [...context.sourceInboxIds],
-  };
-};
-
-const requireOpaqueObject = (value: unknown, label: string): OpaqueObject => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new TypeError(`Local Runtime ${label} must be an object`);
-  }
-  toJsonValue(value, label);
-  return value as OpaqueObject;
-};
-
-const replaceOpaqueObject = (
-  target: OpaqueObject,
-  source: OpaqueObject,
-): void => {
-  for (const key of Object.keys(target)) {
-    delete target[key];
-  }
-  Object.assign(target, source);
-};
-
-const toJsonValue = (
-  value: unknown,
-  label: string,
-  ancestors = new Set<object>(),
-): JsonValue => {
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  ) {
-    return value;
-  }
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    if (ancestors.has(value)) {
-      throw new TypeError(`Local Runtime ${label} must not contain cycles`);
-    }
-    ancestors.add(value);
-    const result = value.map((item) => toJsonValue(item, label, ancestors));
-    ancestors.delete(value);
-    return result;
-  }
-  if (typeof value === "object") {
-    if (ancestors.has(value)) {
-      throw new TypeError(`Local Runtime ${label} must not contain cycles`);
-    }
-    const prototype = Object.getPrototypeOf(value) as object | null;
-    if (prototype !== Object.prototype && prototype !== null) {
-      throw new TypeError(`Local Runtime ${label} must use plain objects`);
-    }
-    ancestors.add(value);
-    const result = Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        toJsonValue(item, label, ancestors),
-      ]),
-    );
-    ancestors.delete(value);
-    return result;
-  }
-  throw new TypeError(`Local Runtime ${label} must be JSON-compatible`);
-};
+): ContextRunContext => ({
+  execution_run_ref: context.executionRunRef,
+  source_inbox_ids: [...context.sourceInboxIds],
+});

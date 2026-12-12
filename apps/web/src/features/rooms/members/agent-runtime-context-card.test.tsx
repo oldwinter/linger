@@ -42,6 +42,16 @@ describe("AgentRuntimeContextCard & RoomInfoPanel multi-agent context summary", 
             cache_hit_pct: 87.8,
             kv_degraded_reason: "kv_cache_evicted",
           },
+          estimated_context_breakdown: {
+            system_instructions_tokens: 900,
+            memory_tokens: 600,
+            skills_tokens: 300,
+            mcp_tools_tokens: 500,
+            history_and_inbox_tokens: 1_100,
+            total_estimated_tokens: 3_400,
+            method: "char_estimate_v1",
+            estimated: true,
+          },
         },
       ],
     }));
@@ -237,6 +247,22 @@ describe("AgentRuntimeContextCard & RoomInfoPanel multi-agent context summary", 
     expect(await screen.findByText("22K / 32.8K tokens")).toBeVisible();
     expect(card).toHaveTextContent("67%");
     expect(card).toHaveTextContent("KV degraded");
+
+    // Collapsible Estimated Context Sources bar opens cleanly with dotted variant.
+    const estimatedToggle = screen.getByTestId(
+      "estimated-context-sources-toggle",
+    );
+    expect(screen.getByTestId("estimated-context-badge")).toHaveTextContent(
+      "Estimated",
+    );
+    fireEvent.click(estimatedToggle);
+    const estimatedPanel = screen.getByTestId(
+      "estimated-context-sources-panel",
+    );
+    expect(
+      estimatedPanel.querySelector('[data-bar-variant="dotted"]'),
+    ).not.toBeNull();
+    expect(estimatedPanel).toHaveTextContent("MCP Tools");
 
     const sparkline = await screen.findByTestId("agent-recent-runs-sparkline");
     expect(

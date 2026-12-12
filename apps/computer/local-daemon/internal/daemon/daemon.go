@@ -355,6 +355,9 @@ type Daemon struct {
 	// piUsageProvider holds whether the current Agent Service declared
 	// serviceFeaturePiUsageProvider in its welcome.
 	piUsageProvider atomic.Bool
+	// byorUsageProvider holds whether the current Agent Service declared
+	// serviceFeatureBYORUsageProvider in its welcome.
+	byorUsageProvider atomic.Bool
 	// modelInvokeUsageDetails holds whether the current Agent Service declared
 	// serviceFeatureModelInvokeUsageDetails in its welcome.
 	modelInvokeUsageDetails atomic.Bool
@@ -634,7 +637,11 @@ func New(options Options) (*Daemon, error) {
 		d.localAiControl.SetDisplayName(d.displayName)
 		if d.systemTelemetry != nil {
 			d.localAiControl.SetSystemTelemetry(d.systemTelemetry)
+			if rollup, ok := d.systemTelemetry.(PerfRollupProvider); ok {
+				d.localAiControl.SetPerfRollupProvider(rollup)
+			}
 		}
+		d.localAiControl.SetHubSearchConfig(options.DownloadSourceFile, options.LegacyDownloadSourceFile, options.DownloadSourceEnv)
 		d.localAiControl.SetDecisionWaitTimeout(defaultLocalAiDecisionWaitTimeout)
 		d.localAiControl.SetHasActiveOperation(func() bool {
 			d.activeMu.Lock()

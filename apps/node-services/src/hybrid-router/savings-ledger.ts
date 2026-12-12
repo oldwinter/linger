@@ -24,16 +24,32 @@ import {
   type TokenUsageRecord,
 } from "./types.js";
 
-/** Configurable reference cloud pricing table (USD per 1M tokens). */
+/** Version identifier for the built-in reference cloud pricing catalog. */
+export const CLOUD_PRICING_CATALOG_VERSION = "2026-12-v1";
+
+/**
+ * Expanded versioned reference cloud pricing table (USD per 1M tokens).
+ * Kept aligned with TeamHub's `CloudPricingCatalogVersion` (`pricing.go`).
+ */
 export const DEFAULT_CLOUD_PRICING_TABLE: Readonly<
   Record<string, ModelPricingRate>
 > = {
+  // Anthropic Claude 4 family (explicit cache read + 1.25x cache write).
   "claude-sonnet-4-5": {
     modelId: "claude-sonnet-4-5",
     displayName: "Claude Sonnet 4.5",
     inputUsdPerMillion: 3.0,
     outputUsdPerMillion: 15.0,
     cachedInputUsdPerMillion: 0.3,
+    cacheWriteUsdPerMillion: 3.75,
+  },
+  "claude-sonnet-4-6": {
+    modelId: "claude-sonnet-4-6",
+    displayName: "Claude Sonnet 4.6",
+    inputUsdPerMillion: 3.0,
+    outputUsdPerMillion: 15.0,
+    cachedInputUsdPerMillion: 0.3,
+    cacheWriteUsdPerMillion: 3.75,
   },
   "claude-opus-4-1": {
     modelId: "claude-opus-4-1",
@@ -41,13 +57,56 @@ export const DEFAULT_CLOUD_PRICING_TABLE: Readonly<
     inputUsdPerMillion: 15.0,
     outputUsdPerMillion: 75.0,
     cachedInputUsdPerMillion: 1.5,
+    cacheWriteUsdPerMillion: 18.75,
   },
+  "claude-opus-4-5": {
+    modelId: "claude-opus-4-5",
+    displayName: "Claude Opus 4.5",
+    inputUsdPerMillion: 15.0,
+    outputUsdPerMillion: 75.0,
+    cachedInputUsdPerMillion: 1.5,
+    cacheWriteUsdPerMillion: 18.75,
+  },
+  "claude-opus-4-6": {
+    modelId: "claude-opus-4-6",
+    displayName: "Claude Opus 4.6",
+    inputUsdPerMillion: 15.0,
+    outputUsdPerMillion: 75.0,
+    cachedInputUsdPerMillion: 1.5,
+    cacheWriteUsdPerMillion: 18.75,
+  },
+  "claude-haiku-4-5": {
+    modelId: "claude-haiku-4-5",
+    displayName: "Claude Haiku 4.5",
+    inputUsdPerMillion: 0.8,
+    outputUsdPerMillion: 4.0,
+    cachedInputUsdPerMillion: 0.08,
+    cacheWriteUsdPerMillion: 1.0,
+  },
+  // OpenAI GPT-5 / GPT-4.1 / GPT-4o / o3 / o4-mini families.
   "gpt-5": {
     modelId: "gpt-5",
     displayName: "GPT-5",
     inputUsdPerMillion: 2.5,
     outputUsdPerMillion: 10.0,
     cachedInputUsdPerMillion: 0.25,
+    cacheWriteUsdPerMillion: 2.5,
+  },
+  "gpt-5-mini": {
+    modelId: "gpt-5-mini",
+    displayName: "GPT-5 Mini",
+    inputUsdPerMillion: 0.4,
+    outputUsdPerMillion: 1.6,
+    cachedInputUsdPerMillion: 0.1,
+    cacheWriteUsdPerMillion: 0.4,
+  },
+  "gpt-4.1": {
+    modelId: "gpt-4.1",
+    displayName: "GPT-4.1",
+    inputUsdPerMillion: 2.0,
+    outputUsdPerMillion: 8.0,
+    cachedInputUsdPerMillion: 0.5,
+    cacheWriteUsdPerMillion: 2.0,
   },
   "gpt-4.1-mini": {
     modelId: "gpt-4.1-mini",
@@ -55,8 +114,369 @@ export const DEFAULT_CLOUD_PRICING_TABLE: Readonly<
     inputUsdPerMillion: 0.4,
     outputUsdPerMillion: 1.6,
     cachedInputUsdPerMillion: 0.1,
+    cacheWriteUsdPerMillion: 0.4,
+  },
+  "gpt-4o": {
+    modelId: "gpt-4o",
+    displayName: "GPT-4o",
+    inputUsdPerMillion: 2.5,
+    outputUsdPerMillion: 10.0,
+    cachedInputUsdPerMillion: 1.25,
+    cacheWriteUsdPerMillion: 2.5,
+  },
+  "gpt-4o-mini": {
+    modelId: "gpt-4o-mini",
+    displayName: "GPT-4o Mini",
+    inputUsdPerMillion: 0.15,
+    outputUsdPerMillion: 0.6,
+    cachedInputUsdPerMillion: 0.075,
+    cacheWriteUsdPerMillion: 0.15,
+  },
+  o3: {
+    modelId: "o3",
+    displayName: "OpenAI o3",
+    inputUsdPerMillion: 2.0,
+    outputUsdPerMillion: 8.0,
+    cachedInputUsdPerMillion: 0.5,
+    cacheWriteUsdPerMillion: 2.0,
+  },
+  "o4-mini": {
+    modelId: "o4-mini",
+    displayName: "OpenAI o4-mini",
+    inputUsdPerMillion: 1.1,
+    outputUsdPerMillion: 4.4,
+    cachedInputUsdPerMillion: 0.275,
+    cacheWriteUsdPerMillion: 1.1,
+  },
+  // Google Gemini 2.5 / 3 / 4 families.
+  "gemini-2.5-pro": {
+    modelId: "gemini-2.5-pro",
+    displayName: "Gemini 2.5 Pro",
+    inputUsdPerMillion: 1.25,
+    outputUsdPerMillion: 10.0,
+    cachedInputUsdPerMillion: 0.3125,
+    cacheWriteUsdPerMillion: 1.25,
+  },
+  "gemini-2.5-flash": {
+    modelId: "gemini-2.5-flash",
+    displayName: "Gemini 2.5 Flash",
+    inputUsdPerMillion: 0.3,
+    outputUsdPerMillion: 2.5,
+    cachedInputUsdPerMillion: 0.075,
+    cacheWriteUsdPerMillion: 0.3,
+  },
+  "gemini-3-pro": {
+    modelId: "gemini-3-pro",
+    displayName: "Gemini 3 Pro",
+    inputUsdPerMillion: 2.0,
+    outputUsdPerMillion: 12.0,
+    cachedInputUsdPerMillion: 0.5,
+    cacheWriteUsdPerMillion: 2.0,
+  },
+  "gemini-3-flash": {
+    modelId: "gemini-3-flash",
+    displayName: "Gemini 3 Flash",
+    inputUsdPerMillion: 0.3,
+    outputUsdPerMillion: 2.5,
+    cachedInputUsdPerMillion: 0.075,
+    cacheWriteUsdPerMillion: 0.3,
+  },
+  "gemini-4-pro": {
+    modelId: "gemini-4-pro",
+    displayName: "Gemini 4 Pro",
+    inputUsdPerMillion: 2.5,
+    outputUsdPerMillion: 15.0,
+    cachedInputUsdPerMillion: 0.625,
+    cacheWriteUsdPerMillion: 2.5,
+  },
+  "gemini-4-flash": {
+    modelId: "gemini-4-flash",
+    displayName: "Gemini 4 Flash",
+    inputUsdPerMillion: 0.3,
+    outputUsdPerMillion: 2.5,
+    cachedInputUsdPerMillion: 0.075,
+    cacheWriteUsdPerMillion: 0.3,
+  },
+  // DeepSeek V3 / R1 / Chat / Reasoner families.
+  "deepseek-chat": {
+    modelId: "deepseek-chat",
+    displayName: "DeepSeek Chat (V3)",
+    inputUsdPerMillion: 0.27,
+    outputUsdPerMillion: 1.1,
+    cachedInputUsdPerMillion: 0.07,
+    cacheWriteUsdPerMillion: 0.27,
+  },
+  "deepseek-reasoner": {
+    modelId: "deepseek-reasoner",
+    displayName: "DeepSeek Reasoner (R1)",
+    inputUsdPerMillion: 0.55,
+    outputUsdPerMillion: 2.19,
+    cachedInputUsdPerMillion: 0.14,
+    cacheWriteUsdPerMillion: 0.55,
+  },
+  // Qwen 3 / 4 / Max / Plus families.
+  "qwen-max": {
+    modelId: "qwen-max",
+    displayName: "Qwen Max",
+    inputUsdPerMillion: 1.6,
+    outputUsdPerMillion: 6.4,
+    cachedInputUsdPerMillion: 0.4,
+    cacheWriteUsdPerMillion: 1.6,
+  },
+  "qwen-plus": {
+    modelId: "qwen-plus",
+    displayName: "Qwen Plus",
+    inputUsdPerMillion: 0.4,
+    outputUsdPerMillion: 1.2,
+    cachedInputUsdPerMillion: 0.1,
+    cacheWriteUsdPerMillion: 0.4,
   },
 };
+
+const PRICING_PREFIX_RULES: readonly {
+  readonly prefixes: readonly string[];
+  readonly targetModelId: string;
+}[] = [
+  {
+    prefixes: ["claude-opus-4", "claude-4-opus", "claude-opus"],
+    targetModelId: "claude-opus-4-1",
+  },
+  {
+    prefixes: ["claude-sonnet-4", "claude-4-sonnet", "claude-sonnet"],
+    targetModelId: "claude-sonnet-4-5",
+  },
+  {
+    prefixes: ["claude-haiku-4", "claude-4-haiku", "claude-haiku"],
+    targetModelId: "claude-haiku-4-5",
+  },
+  {
+    prefixes: ["gpt-5-mini", "gpt-5-nano"],
+    targetModelId: "gpt-5-mini",
+  },
+  {
+    prefixes: ["gpt-5", "codex-"],
+    targetModelId: "gpt-5",
+  },
+  {
+    prefixes: ["gpt-4-1-mini", "gpt-4-1-nano", "gpt-4.1-mini", "gpt-4.1-nano"],
+    targetModelId: "gpt-4.1-mini",
+  },
+  {
+    prefixes: ["gpt-4-1", "gpt-4.1"],
+    targetModelId: "gpt-4.1",
+  },
+  {
+    prefixes: ["gpt-4o-mini"],
+    targetModelId: "gpt-4o-mini",
+  },
+  {
+    prefixes: ["gpt-4o"],
+    targetModelId: "gpt-4o",
+  },
+  {
+    prefixes: ["o4-mini", "o3-mini"],
+    targetModelId: "o4-mini",
+  },
+  {
+    prefixes: ["o3"],
+    targetModelId: "o3",
+  },
+  {
+    prefixes: ["gemini-4-flash"],
+    targetModelId: "gemini-4-flash",
+  },
+  {
+    prefixes: ["gemini-3-flash"],
+    targetModelId: "gemini-3-flash",
+  },
+  {
+    prefixes: ["gemini-2-5-flash", "gemini-2.5-flash"],
+    targetModelId: "gemini-2.5-flash",
+  },
+  {
+    prefixes: ["gemini-4"],
+    targetModelId: "gemini-4-pro",
+  },
+  {
+    prefixes: ["gemini-3"],
+    targetModelId: "gemini-3-pro",
+  },
+  {
+    prefixes: ["gemini-2-5", "gemini-2.5"],
+    targetModelId: "gemini-2.5-pro",
+  },
+  {
+    prefixes: ["deepseek-reasoner", "deepseek-r1"],
+    targetModelId: "deepseek-reasoner",
+  },
+  {
+    prefixes: ["deepseek-chat", "deepseek-v3"],
+    targetModelId: "deepseek-chat",
+  },
+  {
+    prefixes: ["qwen-max", "qwen4"],
+    targetModelId: "qwen-max",
+  },
+  {
+    prefixes: ["qwen-plus", "qwen3"],
+    targetModelId: "qwen-plus",
+  },
+];
+
+const PRICING_CONTEXT_SUFFIX_RE = /\[[0-9]+[kmg]\]$/u;
+const PRICING_DATE_SUFFIX_RE = /-(?:20\d{2}-?\d{2}-?\d{2}|latest)$/u;
+const PRICING_NAMESPACE_PREFIXES = new Set([
+  "anthropic",
+  "openai",
+  "google",
+  "gemini",
+  "deepseek",
+  "qwen",
+  "alibaba",
+  "dashscope",
+  "bedrock",
+  "vertex",
+  "openrouter",
+  "azure",
+  "cursor",
+  "opencode",
+  "hermes",
+  "pi",
+  "antigravity",
+  "models",
+]);
+
+/** Normalizes a provider-prefixed or dated model ID for pricing catalog lookup. */
+export function normalizeCloudPricingModelId(rawModelId: string): string {
+  let normalized = rawModelId.trim().toLowerCase();
+  if (!normalized) return "";
+  const slashIdx = normalized.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx + 1 < normalized.length) {
+    normalized = normalized.slice(slashIdx + 1);
+  }
+  const firstColon = normalized.indexOf(":");
+  if (firstColon > 0 && firstColon + 1 < normalized.length) {
+    const prefix = normalized.slice(0, firstColon);
+    if (PRICING_NAMESPACE_PREFIXES.has(prefix)) {
+      normalized = normalized.slice(firstColon + 1);
+    }
+  }
+  const tagColon = normalized.indexOf(":");
+  if (tagColon > 0) {
+    normalized = normalized.slice(0, tagColon);
+  }
+  normalized = normalized
+    .replace(PRICING_CONTEXT_SUFFIX_RE, "")
+    .replaceAll("_", "-")
+    .replace(PRICING_DATE_SUFFIX_RE, "");
+  return normalized.trim();
+}
+
+export interface ResolvedCloudPricingRate {
+  readonly rate: ModelPricingRate;
+  readonly matched: boolean;
+  readonly catalogVersion: string;
+}
+
+/**
+ * Resolves a cloud model pricing rate using exact lookup, prefix/wildcard
+ * normalization, and a safe fallback marked `matched: false` when unknown.
+ */
+export function resolveCloudPricingRate(
+  modelId: string | undefined,
+  pricingTable:
+    | ReadonlyMap<string, ModelPricingRate>
+    | Readonly<Record<string, ModelPricingRate>> = DEFAULT_CLOUD_PRICING_TABLE,
+  fallbackModelId = "claude-sonnet-4-5",
+): ResolvedCloudPricingRate {
+  const lookup = (key: string): ModelPricingRate | undefined => {
+    if (!key || isDangerousKey(key)) return undefined;
+    if (pricingTable instanceof Map) {
+      return pricingTable.get(key);
+    }
+    return Object.prototype.hasOwnProperty.call(pricingTable, key)
+      ? (pricingTable as Readonly<Record<string, ModelPricingRate>>)[key]
+      : undefined;
+  };
+
+  if (modelId && !isDangerousKey(modelId)) {
+    const direct = lookup(modelId.trim());
+    if (direct) {
+      return {
+        rate: direct,
+        matched: true,
+        catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+      };
+    }
+    const normalized = normalizeCloudPricingModelId(modelId);
+    const hyphenated = normalized.replaceAll(".", "-");
+    if (normalized) {
+      const normalizedDirect = lookup(normalized) ?? lookup(hyphenated);
+      if (normalizedDirect) {
+        return {
+          rate: normalizedDirect,
+          matched: true,
+          catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+        };
+      }
+      if (normalized.includes("gemini") && normalized.includes("flash")) {
+        const flashRate = lookup("gemini-2.5-flash");
+        if (flashRate) {
+          return {
+            rate: flashRate,
+            matched: true,
+            catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+          };
+        }
+      }
+      for (const rule of PRICING_PREFIX_RULES) {
+        if (
+          rule.prefixes.some(
+            (prefix) =>
+              normalized.startsWith(prefix) || hyphenated.startsWith(prefix),
+          )
+        ) {
+          const matchedRate = lookup(rule.targetModelId);
+          if (matchedRate) {
+            return {
+              rate: matchedRate,
+              matched: true,
+              catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+            };
+          }
+        }
+      }
+      for (const rule of PRICING_PREFIX_RULES) {
+        if (
+          rule.prefixes.some(
+            (prefix) =>
+              prefix.length >= 4 &&
+              (normalized.includes(prefix) || hyphenated.includes(prefix)),
+          )
+        ) {
+          const matchedRate = lookup(rule.targetModelId);
+          if (matchedRate) {
+            return {
+              rate: matchedRate,
+              matched: true,
+              catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  const fallback =
+    lookup(fallbackModelId) ??
+    lookup("claude-sonnet-4-5") ??
+    DEFAULT_CLOUD_PRICING_TABLE["claude-sonnet-4-5"]!;
+  return {
+    rate: fallback,
+    matched: false,
+    catalogVersion: CLOUD_PRICING_CATALOG_VERSION,
+  };
+}
 
 export interface SavingsLedgerOptions {
   /** Absolute or resolved path to persist ledger state atomically. Omit for in-memory only. */
@@ -134,7 +554,10 @@ function validatePricingRate(rate: ModelPricingRate): ModelPricingRate {
     rate.outputUsdPerMillion < 0 ||
     (rate.cachedInputUsdPerMillion !== undefined &&
       (!Number.isFinite(rate.cachedInputUsdPerMillion) ||
-        rate.cachedInputUsdPerMillion < 0))
+        rate.cachedInputUsdPerMillion < 0)) ||
+    (rate.cacheWriteUsdPerMillion !== undefined &&
+      (!Number.isFinite(rate.cacheWriteUsdPerMillion) ||
+        rate.cacheWriteUsdPerMillion < 0))
   ) {
     throw new Error("Pricing rates must be finite non-negative numbers");
   }
@@ -146,6 +569,9 @@ function validatePricingRate(rate: ModelPricingRate): ModelPricingRate {
     ...(rate.cachedInputUsdPerMillion !== undefined
       ? { cachedInputUsdPerMillion: rate.cachedInputUsdPerMillion }
       : {}),
+    ...(rate.cacheWriteUsdPerMillion !== undefined
+      ? { cacheWriteUsdPerMillion: rate.cacheWriteUsdPerMillion }
+      : {}),
   };
 }
 
@@ -155,6 +581,7 @@ export function computeTokenCostUsd(
     readonly inputTokens: number;
     readonly outputTokens: number;
     readonly cachedInputTokens?: number;
+    readonly cacheWriteTokens?: number;
   },
   rate: ModelPricingRate,
 ): number {
@@ -166,6 +593,11 @@ export function computeTokenCostUsd(
     typeof usage.cachedInputTokens === "number" &&
     Number.isFinite(usage.cachedInputTokens)
       ? Math.max(0, usage.cachedInputTokens)
+      : 0;
+  const safeCacheWrite =
+    typeof usage.cacheWriteTokens === "number" &&
+    Number.isFinite(usage.cacheWriteTokens)
+      ? Math.max(0, usage.cacheWriteTokens)
       : 0;
   const safeOutput =
     typeof usage.outputTokens === "number" &&
@@ -186,13 +618,24 @@ export function computeTokenCostUsd(
     rate.cachedInputUsdPerMillion >= 0
       ? rate.cachedInputUsdPerMillion
       : inputRate * 0.1;
+  const cacheWriteRate =
+    rate.cacheWriteUsdPerMillion !== undefined &&
+    Number.isFinite(rate.cacheWriteUsdPerMillion) &&
+    rate.cacheWriteUsdPerMillion >= 0
+      ? rate.cacheWriteUsdPerMillion
+      : inputRate;
 
   const cachedInput = Math.min(safeInput, safeCached);
-  const uncachedInput = safeInput - cachedInput;
+  const cacheWriteInput = Math.min(
+    Math.max(0, safeInput - cachedInput),
+    safeCacheWrite,
+  );
+  const uncachedInput = safeInput - cachedInput - cacheWriteInput;
 
   const usd =
     (uncachedInput / ONE_MILLION) * inputRate +
     (cachedInput / ONE_MILLION) * cachedRate +
+    (cacheWriteInput / ONE_MILLION) * cacheWriteRate +
     (safeOutput / ONE_MILLION) * outputRate;
   return Number.isFinite(usd) ? roundUsd(usd) : 0;
 }
@@ -333,19 +776,37 @@ export class SavingsLedger {
       options.logger ?? createJsonLogger({ service: "hybrid-router" });
     this.#now = options.now ?? Date.now;
 
+    const requestedModel =
+      options.defaultReferenceModelId ?? "claude-sonnet-4-5";
+    const seedDefaultModel =
+      !isDangerousKey(requestedModel) &&
+      Object.prototype.hasOwnProperty.call(
+        DEFAULT_CLOUD_PRICING_TABLE,
+        requestedModel,
+      )
+        ? DEFAULT_CLOUD_PRICING_TABLE[requestedModel]
+        : undefined;
+    if (seedDefaultModel && this.#pricingTable.size < this.#maxPricingModels) {
+      this.#pricingTable.set(seedDefaultModel.modelId, { ...seedDefaultModel });
+    }
     for (const [id, rate] of Object.entries(DEFAULT_CLOUD_PRICING_TABLE)) {
+      if (this.#pricingTable.has(id)) continue;
+      if (this.#pricingTable.size >= this.#maxPricingModels) break;
       this.#pricingTable.set(id, { ...rate });
     }
     if (options.pricingTable) {
       for (const [, rate] of Object.entries(options.pricingTable)) {
-        if (this.#pricingTable.size >= this.#maxPricingModels) break;
         const validated = validatePricingRate(rate);
+        if (
+          !this.#pricingTable.has(validated.modelId) &&
+          this.#pricingTable.size >= this.#maxPricingModels
+        ) {
+          break;
+        }
         this.#pricingTable.set(validated.modelId, validated);
       }
     }
 
-    const requestedModel =
-      options.defaultReferenceModelId ?? "claude-sonnet-4-5";
     this.#defaultReferenceModelId = this.#pricingTable.has(requestedModel)
       ? requestedModel
       : "claude-sonnet-4-5";
@@ -427,7 +888,9 @@ export class SavingsLedger {
       !Number.isFinite(entry.inputTokens) ||
       !Number.isFinite(entry.outputTokens) ||
       (entry.cachedInputTokens !== undefined &&
-        !Number.isFinite(entry.cachedInputTokens))
+        !Number.isFinite(entry.cachedInputTokens)) ||
+      (entry.cacheWriteTokens !== undefined &&
+        !Number.isFinite(entry.cacheWriteTokens))
     ) {
       throw new Error("Token usage counts must be finite numbers");
     }
@@ -456,10 +919,14 @@ export class SavingsLedger {
       inputTokens,
       Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
     );
+    const cacheWriteTokens = Math.min(
+      Math.max(0, inputTokens - cachedInputTokens),
+      Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
+    );
 
     const rate = this.#resolveRate(entry.referenceCloudModelId);
     const equivUsd = computeTokenCostUsd(
-      { inputTokens, outputTokens, cachedInputTokens },
+      { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens },
       rate,
     );
 
@@ -616,14 +1083,11 @@ export class SavingsLedger {
   }
 
   #resolveRate(modelId?: string): ModelPricingRate {
-    if (modelId && !isDangerousKey(modelId)) {
-      const explicit = this.#pricingTable.get(modelId);
-      if (explicit) return explicit;
-    }
-    return (
-      this.#pricingTable.get(this.#defaultReferenceModelId) ??
-      DEFAULT_CLOUD_PRICING_TABLE["claude-sonnet-4-5"]!
-    );
+    return resolveCloudPricingRate(
+      modelId,
+      this.#pricingTable,
+      this.#defaultReferenceModelId,
+    ).rate;
   }
 
   #serializeState(): PersistedLedgerState {

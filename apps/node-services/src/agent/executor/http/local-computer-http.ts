@@ -1472,6 +1472,11 @@ const VALID_LOCAL_AI_CONTROL_ACTIONS = new Set<LocalAiControlActionName>([
   "local_media_status",
   "local_media_models",
   "local_media_manage",
+  "local_benchmark_start",
+  "local_benchmark_status",
+  "local_benchmark_cancel",
+  "local_models_hub_search",
+  "local_perf_rollup",
 ]);
 
 function isLocalAiControlAction(
@@ -1507,50 +1512,37 @@ const localAiControlRequestError = (error: unknown): Error => {
     );
   }
   if (error instanceof LocalAiControlError) {
-    if (error.code === "LOCAL_AI_CONTROL_UNSUPPORTED") {
-      return new LocalComputerHttpError(409, error.code, error.message);
-    }
-    if (
-      error.code === "LOCAL_AI_CONTROL_TIMEOUT" ||
-      error.code === "LOCAL_AI_CONTROL_EXPIRED"
-    ) {
-      return new LocalComputerHttpError(504, error.code, error.message);
-    }
-    if (
-      error.code === "LOCAL_AI_CONTROL_INVALID" ||
-      error.code === "EXTGW_INVALID_REQUEST" ||
-      error.code === "EXTGW_INVALID_PORT" ||
-      error.code === "EXTGW_INVALID_RUNTIME" ||
-      error.code === "INVALID_REQUEST" ||
-      error.code === "INVALID_TARGET" ||
-      error.code === "ENGINE_UNKNOWN" ||
-      error.code === "MODEL_UNKNOWN" ||
-      error.code === "ACTION_UNSUPPORTED"
-    ) {
-      return new LocalComputerHttpError(400, error.code, error.message);
-    }
-    if (
-      error.code === "EXTGW_UNSUPPORTED_PROTOCOL" ||
-      error.code === "PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL" ||
-      error.code === "EXTGW_HERMES_IGNORE_USER_CONFIG" ||
-      error.code === "EXTGW_UPSTREAM_UNAVAILABLE" ||
-      error.code === "EXTGW_AIRLOCK_PROXY_REQUIRED" ||
-      error.code === "JOB_RUNNING" ||
-      error.code === "EXTERNAL_ENGINE_UNMANAGED" ||
-      error.code === "EXTERNAL_MODEL_UNMANAGED" ||
-      error.code === "PLATFORM_UNSUPPORTED" ||
-      error.code === "DISK_INSUFFICIENT" ||
-      error.code === "ENGINE_NOT_INSTALLED" ||
-      error.code === "MANAGER_UNAVAILABLE" ||
-      error.code === "PYTHON_NOT_FOUND"
-    ) {
-      return new LocalComputerHttpError(409, error.code, error.message);
-    }
-    return new LocalComputerHttpError(502, error.code, error.message);
+    return new LocalComputerHttpError(
+      localAiControlErrorStatus(error.code),
+      error.code,
+      error.message,
+    );
   }
   return error instanceof Error
     ? error
     : new Error("Local AI control command failed");
+};
+
+const LOCAL_AI_CONTROL_400_CODES = new Set(
+  "LOCAL_AI_CONTROL_INVALID EXTGW_INVALID_REQUEST EXTGW_INVALID_PORT EXTGW_INVALID_RUNTIME INVALID_REQUEST INVALID_TARGET ENGINE_UNKNOWN MODEL_UNKNOWN ACTION_UNSUPPORTED LOCAL_BENCHMARK_INVALID HUB_SEARCH_INVALID".split(
+    " ",
+  ),
+);
+const LOCAL_AI_CONTROL_409_CODES = new Set(
+  "LOCAL_AI_CONTROL_UNSUPPORTED EXTGW_UNSUPPORTED_PROTOCOL PRIVACY_AIRLOCK_UNSUPPORTED_PROTOCOL EXTGW_HERMES_IGNORE_USER_CONFIG EXTGW_UPSTREAM_UNAVAILABLE EXTGW_AIRLOCK_PROXY_REQUIRED JOB_RUNNING EXTERNAL_ENGINE_UNMANAGED EXTERNAL_MODEL_UNMANAGED PLATFORM_UNSUPPORTED DISK_INSUFFICIENT ENGINE_NOT_INSTALLED MANAGER_UNAVAILABLE PYTHON_NOT_FOUND LOCAL_BENCHMARK_ALREADY_RUNNING LOCAL_BENCHMARK_MODEL_NOT_LOADED LOCAL_BENCHMARK_MEMORY_PRESSURE LOCAL_BENCHMARK_NOT_RUNNING".split(
+    " ",
+  ),
+);
+const localAiControlErrorStatus = (code: string): LocalComputerHttpStatus => {
+  if (
+    code === "LOCAL_AI_CONTROL_TIMEOUT" ||
+    code === "LOCAL_AI_CONTROL_EXPIRED"
+  )
+    return 504;
+  if (code === "HUB_SEARCH_RATE_LIMITED") return 503;
+  if (LOCAL_AI_CONTROL_400_CODES.has(code)) return 400;
+  if (LOCAL_AI_CONTROL_409_CODES.has(code)) return 409;
+  return 502;
 };
 
 export function registerLocalComputerAiControlRoutes(

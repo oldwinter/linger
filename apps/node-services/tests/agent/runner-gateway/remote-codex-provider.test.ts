@@ -1919,6 +1919,7 @@ describe("RemoteCodexProvider session compaction", () => {
           runnerId: "runner-local",
           agentId: "agent-reviewer",
           executionContextKey: contextScope.executionContextKey,
+          tenantId: "tenant-acme",
         },
         options: {
           runtimeType: "claude",
@@ -2014,13 +2015,15 @@ describe("RemoteCodexProvider session compaction", () => {
       ),
     ).resolves.toEqual({ status: "compacted", preTokens: 12_345 });
 
+    const compactTarget = {
+      runnerId: "runner-local",
+      agentId: "agent-reviewer",
+      executionContextKey: contextScope.executionContextKey,
+      tenantId: "tenant-acme",
+    };
     expect(dispatcher.compactions).toEqual([
       {
-        target: {
-          runnerId: "runner-local",
-          agentId: "agent-reviewer",
-          executionContextKey: contextScope.executionContextKey,
-        },
+        target: compactTarget,
         options: {
           runtimeType: "pi",
           fallbackModel: "gpt-local",
@@ -2029,11 +2032,7 @@ describe("RemoteCodexProvider session compaction", () => {
         },
       },
       {
-        target: {
-          runnerId: "runner-local",
-          agentId: "agent-reviewer",
-          executionContextKey: contextScope.executionContextKey,
-        },
+        target: compactTarget,
         options: {
           runtimeType: "antigravity",
           fallbackModel: "gpt-local",

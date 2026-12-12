@@ -45,6 +45,8 @@ export interface SegmentedBarProps {
   readonly total?: number;
   readonly markers?: readonly SegmentedBarMarker[];
   readonly height?: "xs" | "sm" | "md";
+  /** Renders a crisp dotted outline and softened fill to signal estimated (non-billing) values. */
+  readonly dotted?: boolean;
   readonly showLegend?: boolean;
   readonly ariaLabel?: string;
   readonly className?: string;
@@ -267,6 +269,7 @@ export function ContextRingGauge({
 export function SegmentedBar({
   ariaLabel,
   className,
+  dotted = false,
   height = "sm",
   markers,
   segments,
@@ -307,9 +310,13 @@ export function SegmentedBar({
       >
         <div
           className={cn(
-            "flex w-full overflow-hidden rounded-full bg-muted",
-            BAR_HEIGHT_CLASS[height],
+            "flex w-full overflow-hidden rounded-full",
+            dotted
+              ? "border-[1.5px] border-dotted border-foreground/50 bg-muted/40 p-[1.5px]"
+              : "bg-muted",
+            dotted ? "h-2.5" : BAR_HEIGHT_CLASS[height],
           )}
+          data-bar-variant={dotted ? "dotted" : "solid"}
         >
           {denominator > 0
             ? positiveSegments.map((segment) => {
@@ -318,7 +325,10 @@ export function SegmentedBar({
                 );
                 return (
                   <span
-                    className="h-full transition-[width] duration-200 first:rounded-l-full last:rounded-r-full motion-reduce:transition-none"
+                    className={cn(
+                      "h-full transition-[width] duration-200 first:rounded-l-full last:rounded-r-full motion-reduce:transition-none",
+                      dotted && "opacity-85",
+                    )}
                     data-segment-id={segment.id}
                     key={segment.id}
                     style={{

@@ -24,6 +24,7 @@ import {
   roomContextTelemetryQueryOptions,
 } from "../room-queries";
 import { composerMessages as m } from "./composer.messages";
+import { EstimatedContextSourcesSection } from "./estimated-context-sources";
 
 const BYOR_RUNTIMES = new Set<TeamHubLocalRuntimeType>([
   "gemini",
@@ -523,7 +524,7 @@ function ComposerContextPopover({
   return (
     <div
       aria-label={headline}
-      className="absolute bottom-full left-0 z-40 mb-2 w-[304px] max-w-[min(304px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
+      className="absolute bottom-full left-0 z-40 mb-2 w-[332px] max-w-[min(332px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
       data-testid="composer-context-popover"
       id={id}
       role="dialog"
@@ -625,6 +626,13 @@ function ComposerContextPopover({
                 : t(m.contextKvWarningDegraded)}
           </span>
         </div>
+      ) : null}
+
+      {entry.estimated_context_breakdown ? (
+        <EstimatedContextSourcesSection
+          breakdown={entry.estimated_context_breakdown}
+          compact
+        />
       ) : null}
 
       <div className="mt-3 grid grid-cols-2 gap-2 border-t border-border/70 pt-2.5 text-[11px] tabular-nums">

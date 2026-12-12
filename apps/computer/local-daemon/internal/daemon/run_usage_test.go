@@ -386,3 +386,43 @@ func TestFinishOperationStoresCanonicalProviderAndDowngradesOnlyOnDelivery(t *te
 		t.Fatalf("replayed ledger provider=%v, want canonical pi", got)
 	}
 }
+
+func TestBYORRunUsageProviderNegotiationAndDowngrade(t *testing.T) {
+	t.Parallel()
+	for _, runtimeType := range []string{"gemini", "cursor", "opencode", "hermes"} {
+		t.Run(runtimeType, func(t *testing.T) {
+			spec := provider.OperationSpec{Provider: runtimeType, OperationKind: "run.start"}
+			result := provider.Result{
+				Status: "completed",
+				Usage: map[string]native.TokenCount{
+					"model-x": {Input: 50, CacheRead: 100, CacheWrite: 10, Output: 40, Reasoning: 12},
+				},
+				LastUsage: map[string]native.TokenCount{
+					"model-x": {Input: 50, CacheRead: 100, CacheWrite: 10, Output: 40, Reasoning: 12},
+				},
+			}
+			withFeature := reportedRunUsage(spec, result, usageProviderFeatures{byor: true})
+			if len(withFeature) != 1 || withFeature[0]["provider"] != runtimeType || withFeature[0]["reasoning"] != int64(12) {
+				t.Fatalf("with byor feature = %+v, want provider=%s reasoning=12", withFeature, runtimeType)
+			}
+			withoutFeature := reportedRunUsage(spec, result, usageProviderFeatures{})
+			if len(withoutFeature) != 1 || withoutFeature[0]["provider"] != "unknown" {
+				t.Fatalf("without byor feature = %+v, want provider=unknown", withoutFeature)
+			}
+
+			ev := protocol.Event{
+				Type:        protocol.EventOperationCompleted,
+				RuntimeType: runtimeType,
+				Payload:     terminalPayloadFor(spec, result, false, usageProviderFeatures{byor: true}),
+			}
+			downgraded := downgradeUnsupportedUsageProviders(ev, usageProviderFeatures{})
+			var decoded map[string]any
+			if err := json.Unmarshal(downgraded.Payload, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if got := decoded["usage"].([]any)[0].(map[string]any)["provider"]; got != "unknown" {
+				t.Fatalf("downgraded provider = %v, want unknown", got)
+			}
+		})
+	}
+}

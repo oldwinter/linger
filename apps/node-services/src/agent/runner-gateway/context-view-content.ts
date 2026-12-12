@@ -8,10 +8,13 @@ import { sha256Hex } from "@linger/service-kit/node";
 
 import type { StaticPrefixBundle } from "../prompt/static-prefixes.js";
 import type { RuntimeViewPlan } from "../executor/workspace.js";
+import type { ContextViewByteSummary } from "./estimated-context-breakdown.js";
 import {
   sharedTaskScopeWire,
   type SharedTaskScopeWire,
 } from "./shared-task-scope.js";
+
+export type { ContextViewByteSummary };
 
 const RUNTIME_WORKSPACE = "/workspace";
 const MAX_FILE_COUNT = 10_000;
@@ -61,6 +64,7 @@ export interface ContextViewManifest {
 /** A Context View published for one Computer until released. */
 export interface ContextViewSnapshot {
   readonly viewDigest: string;
+  readonly byteSummary?: ContextViewByteSummary;
   release(): void;
 }
 
@@ -222,6 +226,9 @@ export function createContextViewContent(options: {
         relativeRuntimeTarget(mapping.targetPath),
       );
       const mappings: ContextViewMapping[] = [];
+      let memoryBytes = 0;
+      let inboxViewBytes = 0;
+      let playgroundBytes = 0;
       for (const mapping of input.plan.mappings) {
         input.signal.throwIfAborted();
         const targetPath = relativeRuntimeTarget(mapping.targetPath);
@@ -299,6 +306,17 @@ export function createContextViewContent(options: {
         mappingFiles.sort((left, right) =>
           left.relative_path < right.relative_path ? -1 : 1,
         );
+        let mappingBytes = 0;
+        for (const file of mappingFiles) {
+          mappingBytes += file.size_bytes;
+        }
+        if (mapping.kind === "memory") {
+          memoryBytes += mappingBytes;
+        } else if (mapping.kind === "inbox_view") {
+          inboxViewBytes += mappingBytes;
+        } else if (mapping.kind === "playground") {
+          playgroundBytes += mappingBytes;
+        }
         mappings.push({
           kind: mapping.kind,
           target_path: targetPath,
@@ -306,16 +324,27 @@ export function createContextViewContent(options: {
           files: mappingFiles,
         });
       }
+      const sortedSkills = [...input.skills].sort((left, right) =>
+        left.package_name < right.package_name ? -1 : 1,
+      );
       const manifest: ContextViewManifest = {
         version: 1,
         execution_context_key: input.plan.contextKey,
         runtime_instance_id: input.runtimeInstanceId,
         ...sharedTaskScopeWire(input.plan.sharedTaskScope),
         mappings,
-        skills: [...input.skills].sort((left, right) =>
-          left.package_name < right.package_name ? -1 : 1,
-        ),
+        skills: sortedSkills,
       };
+      const byteSummary: ContextViewByteSummary = Object.freeze({
+        memoryBytes,
+        inboxViewBytes,
+        playgroundBytes,
+        skillCount: sortedSkills.length,
+        skillMetadataBytes:
+          sortedSkills.length > 0
+            ? Buffer.byteLength(JSON.stringify(sortedSkills), "utf8")
+            : 0,
+      });
       const bytes = new TextEncoder().encode(JSON.stringify(manifest));
       const viewDigest = sha256Hex(bytes);
       input.signal.throwIfAborted();
@@ -334,6 +363,7 @@ export function createContextViewContent(options: {
       let released = false;
       return Object.freeze({
         viewDigest,
+        byteSummary,
         release() {
           if (released) return;
           released = true;

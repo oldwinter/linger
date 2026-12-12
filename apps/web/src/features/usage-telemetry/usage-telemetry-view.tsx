@@ -58,6 +58,7 @@ export function UsageTelemetryView({ tenantId }: UsageTelemetryViewProps) {
   const rangeTabs: readonly SegmentedTab<TeamHubTenantUsageSummaryRange>[] = [
     { id: "7d", label: t(m.range7d) },
     { id: "30d", label: t(m.range30d) },
+    { id: "90d", label: t(m.range90d) },
   ];
 
   return (
@@ -280,6 +281,7 @@ function UsageTelemetryContent({
                 ...summary.by_model.map((item) => item.total_tokens),
               )}
               models={summary.by_model}
+              pricingCatalogVersion={summary.pricing_catalog_version}
             />
           </div>
         </>
@@ -434,9 +436,11 @@ function AgentBreakdownCard({
 function ModelBreakdownCard({
   maxTokens,
   models,
+  pricingCatalogVersion,
 }: {
   readonly maxTokens: number;
   readonly models: readonly TeamHubTenantUsageModelBreakdown[];
+  readonly pricingCatalogVersion?: string;
 }) {
   const t = useT();
   return (
@@ -444,9 +448,16 @@ function ModelBreakdownCard({
       className="rounded-xl border border-border bg-card p-4"
       data-testid="usage-by-model-table"
     >
-      <h2 className="mb-3 text-sm font-semibold text-foreground">
-        {t(m.byModelTitle)}
-      </h2>
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-sm font-semibold text-foreground">
+          {t(m.byModelTitle)}
+        </h2>
+        {pricingCatalogVersion ? (
+          <span className="font-mono text-[10.5px] text-muted-foreground">
+            {t(m.pricingCatalogVersion, { version: pricingCatalogVersion })}
+          </span>
+        ) : null}
+      </div>
       {models.length === 0 ? (
         <p className="text-xs text-muted-foreground">{t(m.noBreakdownData)}</p>
       ) : (
@@ -473,6 +484,10 @@ function ModelBreakdownCard({
                   4,
                   Math.round((row.total_tokens / maxTokens) * 100),
                 );
+                const cachedCost = row.estimated_cached_cost_usd ?? 0;
+                const uncachedCost = row.estimated_uncached_cost_usd ?? 0;
+                const hasCostSplit =
+                  !row.is_local && (cachedCost > 0 || uncachedCost > 0);
                 return (
                   <tr key={`${row.provider}:${row.model}`}>
                     <td className="max-w-[240px] py-2 pr-3">
@@ -486,6 +501,11 @@ function ModelBreakdownCard({
                         <span className="shrink-0 rounded-[4px] bg-muted px-1.5 py-0.5 text-[10px] text-secondary-foreground">
                           {row.is_local ? t(m.badgeLocal) : t(m.badgeCloud)}
                         </span>
+                        {row.provider ? (
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            {row.provider}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-muted">
                         <span
@@ -516,9 +536,37 @@ function ModelBreakdownCard({
                           })}
                         </span>
                       ) : (
-                        <span className="text-foreground">
-                          {formatUsd(row.estimated_cloud_cost_usd)}
-                        </span>
+                        <div className="inline-flex flex-col items-end">
+                          <span className="inline-flex items-center gap-1 text-foreground">
+                            <span>
+                              {formatUsd(row.estimated_cloud_cost_usd)}
+                            </span>
+                            {row.pricing_estimated ? (
+                              <span
+                                className="rounded-[3px] border border-dotted border-border px-1 text-[9.5px] font-sans text-muted-foreground"
+                                data-testid="usage-model-estimated-rate-badge"
+                                title={t(m.badgeEstimatedRateTooltip)}
+                              >
+                                {t(m.badgeEstimatedRate)}
+                              </span>
+                            ) : null}
+                          </span>
+                          {hasCostSplit ? (
+                            <span
+                              className="mt-0.5 font-sans text-[10px] text-muted-foreground"
+                              data-testid="usage-model-cost-split"
+                              title={t(m.costBreakdownTooltip, {
+                                cached: formatUsd(cachedCost),
+                                uncached: formatUsd(uncachedCost),
+                              })}
+                            >
+                              {t(m.costBreakdownSplit, {
+                                cached: formatUsd(cachedCost),
+                                uncached: formatUsd(uncachedCost),
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
                       )}
                     </td>
                   </tr>

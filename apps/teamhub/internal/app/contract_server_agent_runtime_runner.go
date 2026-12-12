@@ -162,9 +162,19 @@ func (a *App) recordAgentLocalRunOperation(c *gin.Context) {
 	if request.TurnId != nil {
 		turnID = *request.TurnId
 	}
+	var estimatedBreakdown json.RawMessage
+	if request.EstimatedContextBreakdown != nil {
+		encoded, err := json.Marshal(request.EstimatedContextBreakdown)
+		if err != nil {
+			a.writeAgentRuntimeStateError(c, "decode Runner Operation estimated context breakdown", agentruntimestate.ErrInvalid)
+			return
+		}
+		estimatedBreakdown = encoded
+	}
 	err := a.agentRuntimeState.RecordRunOperation(c.Request.Context(), agentruntimestate.RecordRunOperationInput{
 		ContextKey: request.ContextKey, Epoch: request.Epoch, RunID: request.RunId,
 		OperationID: request.OperationId, RuntimeType: string(request.RuntimeType), TurnID: turnID, Usage: usage,
+		EstimatedContextBreakdown: estimatedBreakdown,
 	})
 	if a.writeAgentRuntimeStateError(c, "record Runner Operation", err) {
 		return
@@ -187,8 +197,12 @@ func (a *App) recordAgentRuntimeUsageTotals(c *gin.Context) {
 		return
 	}
 	err = a.agentRuntimeState.RecordUsageTotals(c.Request.Context(), agentruntimestate.RecordUsageTotalsInput{
-		RuntimeType: string(request.RuntimeType),
-		Usage:       usage,
+		RuntimeType:  string(request.RuntimeType),
+		Usage:        usage,
+		TenantID:     optionalString(request.TenantId),
+		AgentActorID: optionalString(request.AgentActorId),
+		RoomID:       optionalString(request.RoomId),
+		WorkloadKind: optionalString(request.WorkloadKind),
 	})
 	if a.writeAgentRuntimeStateError(c, "record Runtime usage totals", err) {
 		return

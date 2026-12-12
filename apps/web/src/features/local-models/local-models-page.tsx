@@ -3,7 +3,6 @@ import {
   ArrowDown01Icon,
   ArrowRight01Icon,
   InformationCircleIcon,
-  RefreshIcon,
 } from "@hugeicons/core-free-icons";
 import { sameLocalPiModel } from "@linger/service-kit/local-pi-model";
 import {
@@ -82,10 +81,11 @@ import {
   isFeaturedSpotlightDismissed,
 } from "./featured-model-spotlight";
 import { AdvancedDialog, type VariantRowControls } from "./local-model-details";
+import { buildPageStorageSegments } from "./hardware-budget-bar";
 import {
-  buildPageStorageSegments,
-  HardwareBudgetBar,
-} from "./hardware-budget-bar";
+  LiveHardwareBudgetBar,
+  LocalModelsHeaderUtilities,
+} from "./hub-search-drawer";
 import { LocalModelsKitUpdateBanner } from "./local-models-kit-update";
 import { LocalAiTopologyPanel } from "./local-ai-topology-panel";
 import { ModelsLoadingSkeleton } from "./local-models-skeleton";
@@ -931,27 +931,16 @@ function ComputerModels({
           computerPicker || showHeaderUtilities ? (
             <>
               {computerPicker}
-              {showHeaderUtilities && canRecheck ? (
-                <Button
-                  loading={refresh.isPending}
-                  onClick={recheckMemory}
-                  size="compact"
-                  tone="subtle"
-                >
-                  {refresh.isPending ? null : (
-                    <Icon icon={RefreshIcon} size={14} />
-                  )}
-                  {t(m.recheckMemory)}
-                </Button>
-              ) : null}
               {showHeaderUtilities ? (
-                <Button
-                  onClick={() => setDialog({ kind: "advanced" })}
-                  size="compact"
-                  tone="subtle"
-                >
-                  {t(m.details)}
-                </Button>
+                <LocalModelsHeaderUtilities
+                  canRecheck={canRecheck}
+                  client={client}
+                  computerId={computerId}
+                  onOpenDetails={() => setDialog({ kind: "advanced" })}
+                  onRecheck={recheckMemory}
+                  rechecking={refresh.isPending}
+                  tenantId={tenantId}
+                />
               ) : null}
             </>
           ) : null
@@ -2134,9 +2123,11 @@ function Library({
         </EmptyState>
       ) : (
         <>
-          <HardwareBudgetBar
+          <LiveHardwareBudgetBar
+            client={client}
             computerId={computerId}
             liveMultimodalStatus={multimodalStatusQuery.data}
+            offline={offline}
             tenantId={tenantId}
             view={view}
           />

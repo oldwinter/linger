@@ -51,6 +51,7 @@ import {
   DEFAULT_OPERATION_YIELD_DEADLINE_MS,
   DEFAULT_STOPPED_TASK_GRACE_MS,
   RunnerOperationState,
+  type EstimatedContextBreakdown,
   type OperationEnvelope,
 } from "./runner-operation.js";
 import type { RunnerOperations } from "./runner-operations.js";
@@ -204,6 +205,7 @@ export interface RunnerRunOperationRecord {
   /** The Runtime turn the Operation started, once the Daemon reported it. */
   readonly turnId?: string;
   readonly usage?: readonly Record<string, unknown>[];
+  readonly estimatedContextBreakdown?: EstimatedContextBreakdown;
 }
 
 export interface RunnerModelInvokeUsageEvent {
@@ -212,6 +214,7 @@ export interface RunnerModelInvokeUsageEvent {
   readonly model?: string;
   readonly outcome: ModelInvoked["outcome"];
   readonly usage: NonNullable<ModelInvoked["usage"]>;
+  readonly tenantId?: string;
 }
 
 export interface RunnerSessionCompactUsageEvent {
@@ -220,6 +223,7 @@ export interface RunnerSessionCompactUsageEvent {
   readonly model?: string;
   readonly usage?: RunTokenCounts;
   readonly usageEntries?: readonly SessionCompactedUsageEntry[];
+  readonly tenantId?: string;
 }
 
 export interface RunnerGatewayOptions {

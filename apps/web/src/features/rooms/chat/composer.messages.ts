@@ -251,4 +251,17 @@ export const composerMessages = defineMessages("composer", {
   contextKvWarningEvicted: "Local KV prefix cache evicted",
   contextKvWarningDegraded: "Local KV prefix cache degraded",
   contextKvWarningWithHit: "{label} ({percent}% hit)",
+  contextEstimatedSourcesTitle: "Estimated Context Sources",
+  contextEstimatedBadge: "Estimated",
+  contextEstimatedTooltip:
+    "Pre-send byte/token estimate (UTF-8 bytes / 4) across mounted context sources. Kept separate from exact provider billing counts.",
+  contextEstimatedBarAria: "Estimated context source breakdown",
+  contextEstimatedTotalValue: "~{tokens} tok",
+  contextEstimatedSourceSystem: "System",
+  contextEstimatedSourceMemory: "Memory",
+  contextEstimatedSourceSkills: "Skills",
+  contextEstimatedSourceMcpTools: "MCP Tools",
+  contextEstimatedSourceHistoryInbox: "History & Inbox",
+  contextEstimatedFootnote:
+    "Pre-send byte estimate only; exact provider billing counts stay separate above.",
 });

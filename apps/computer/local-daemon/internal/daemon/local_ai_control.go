@@ -22,7 +22,6 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computemesh"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
-	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/privacy"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
@@ -162,6 +161,7 @@ type LocalAiController struct {
 	onAirlockPolicyChange func()
 	displayName           string
 	systemTelemetry       SystemTelemetryProvider
+	p2                    *localAiControlP2
 	foregroundProbe       func(ctx context.Context) computemesh.ForegroundContext
 	onYieldAction         func(computemesh.YieldAction)
 	meshLoopInterval      time.Duration
@@ -211,6 +211,7 @@ func NewLocalAiController(computerID string) *LocalAiController {
 		pending:           map[string]LocalAiPendingDecision{},
 		pendingWaiters:    map[string]chan privacy.DecisionChoice{},
 		decisionsLog:      map[string]string{},
+		p2:                newLocalAiControlP2(nowFn),
 		classifierTimeout: hotOMLXClassifierTimeout,
 		now:               nowFn,
 	}
@@ -724,6 +725,7 @@ func (h *hotOMLXClassifier) Classify(ctx context.Context, text string) ([]privac
 	row, baseURL, modelName, ok := selectHotLoopbackClassifierModel(snapFn())
 	if !ok {
 		// 24 GB Mac anti-OOM guard: never cold-load a model just to classify a cloud prompt.
+		h.controller.emitAirlockHotSkip()
 		return nil, privacy.ErrClassifierUnavailable
 	}
 	modelName, apiKey := resolveHotClassifierAuth(row, baseURL, modelName, authFn, explicitDescPath, extGateway, stateDir)
@@ -1057,6 +1059,7 @@ func (c *LocalAiController) SetSystemTelemetry(provider SystemTelemetryProvider)
 	}
 	c.mu.Lock()
 	c.systemTelemetry = provider
+	c.onSystemTelemetryChangedLocked(provider)
 	c.mu.Unlock()
 }
 
@@ -1414,7 +1417,7 @@ func (c *LocalAiController) ExecuteContext(ctx context.Context, action string, r
 		c.mu.RUnlock()
 		return svc.RestorePayload(ctx)
 	default:
-		return nil, errors.New("unsupported local_ai_control action")
+		return c.executeP2Action(ctx, action, rawPayload)
 	}
 }
 
@@ -1856,18 +1859,9 @@ func (d *Daemon) handleLocalAiControlCommand(ctx context.Context, stream transpo
 
 	result, err := d.localAiControl.ExecuteContext(ctx, request.Action, request.Payload)
 	if err != nil {
-		var gwErr *ExternalGatewayActionError
-		if errors.As(err, &gwErr) {
-			slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", gwErr.Code)
-			return sendFailed(gwErr.Code, gwErr.Message, gwErr.Retryable)
-		}
-		var mmErr *multimodal.ManagerActionError
-		if errors.As(err, &mmErr) {
-			slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", mmErr.Code)
-			return sendFailed(mmErr.Code, mmErr.Message, false)
-		}
-		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "error", err)
-		return sendFailed("LOCAL_AI_CONTROL_INVALID", err.Error(), false)
+		code, message, retryable := classifyLocalAiControlError(err)
+		slog.Warn("local_ai_control.execute_failed", "action", request.Action, "code", code, "error", err)
+		return sendFailed(code, message, retryable)
 	}
 	resultRaw, err := json.Marshal(result)
 	if err != nil {

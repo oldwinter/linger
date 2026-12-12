@@ -826,7 +826,12 @@ export type LocalAiControlActionName =
   | "local_gateway_restore"
   | "local_media_status"
   | "local_media_models"
-  | "local_media_manage";
+  | "local_media_manage"
+  | "local_benchmark_start"
+  | "local_benchmark_status"
+  | "local_benchmark_cancel"
+  | "local_models_hub_search"
+  | "local_perf_rollup";
 
 export interface LocalAiControlCommand {
   readonly tenantId: string;
