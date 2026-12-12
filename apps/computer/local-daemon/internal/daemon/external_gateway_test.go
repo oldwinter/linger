@@ -111,24 +111,38 @@ func TestExternalGatewayServiceLifecycleAndBindOperation(t *testing.T) {
 	// 5. BindOperation gives concurrent Bots isolated leases without exposing real Magpie port.
 	specA := provider.OperationSpec{Provider: "claude", AgentID: "actor_alpha_01", ScopeID: "room-1"}
 	specB := provider.OperationSpec{Provider: "codex", AgentID: "actor_beta_02", ScopeID: "room-1"}
+	specOC := provider.OperationSpec{Provider: "opencode", AgentID: "actor_gamma_03", ScopeID: "room-1"}
 	if code, err := svc.BindOperation(&specA); err != nil || code != "" {
 		t.Fatalf("BindOperation(A): %s %v", code, err)
 	}
 	if code, err := svc.BindOperation(&specB); err != nil || code != "" {
 		t.Fatalf("BindOperation(B): %s %v", code, err)
 	}
-	if specA.ExternalGateway == nil || specB.ExternalGateway == nil {
-		t.Fatal("expected ExternalGateway bindings for both bots")
+	if code, err := svc.BindOperation(&specOC); err != nil || code != "" {
+		t.Fatalf("BindOperation(OC): %s %v", code, err)
+	}
+	if specA.ExternalGateway == nil || specB.ExternalGateway == nil || specOC.ExternalGateway == nil {
+		t.Fatal("expected ExternalGateway bindings for all taken-over bots")
 	}
 	if specA.ExternalGateway.AnthropicBaseURL == specB.ExternalGateway.AnthropicBaseURL {
 		t.Fatal("expected distinct capability leases for concurrent bots")
 	}
-	if strings.Contains(specA.ExternalGateway.AnthropicBaseURL, ":"+portStr) {
-		t.Fatalf("real Magpie port leaked in lease URL: %s", specA.ExternalGateway.AnthropicBaseURL)
+	if specOC.ExternalGateway.OpenAIBaseURL == "" || specOC.ExternalGateway.OpenAIBaseURL == specB.ExternalGateway.OpenAIBaseURL {
+		t.Fatalf("expected distinct OpenAI lease URL for opencode, got %q vs %q", specOC.ExternalGateway.OpenAIBaseURL, specB.ExternalGateway.OpenAIBaseURL)
+	}
+	if strings.Contains(specA.ExternalGateway.AnthropicBaseURL, ":"+portStr) || strings.Contains(specOC.ExternalGateway.OpenAIBaseURL, ":"+portStr) {
+		t.Fatalf("real Magpie port leaked in lease URLs: claude=%s opencode=%s", specA.ExternalGateway.AnthropicBaseURL, specOC.ExternalGateway.OpenAIBaseURL)
+	}
+	if !specOC.ExternalGateway.SkipNativeOAuth {
+		t.Fatal("expected opencode ExternalGateway binding to set SkipNativeOAuth=true")
+	}
+	if specA.ExternalGateway.SkipNativeOAuth || specB.ExternalGateway.SkipNativeOAuth {
+		t.Fatalf("unexpected SkipNativeOAuth on non-BYOR runtimes: claude=%v codex=%v", specA.ExternalGateway.SkipNativeOAuth, specB.ExternalGateway.SkipNativeOAuth)
 	}
 	if specA.ExternalGateway.AttributionKey != "magpie-lingerx-actor-alpha-01" ||
-		specB.ExternalGateway.AttributionKey != "magpie-lingerx-actor-beta-02" {
-		t.Fatalf("unexpected attribution keys: %q vs %q", specA.ExternalGateway.AttributionKey, specB.ExternalGateway.AttributionKey)
+		specB.ExternalGateway.AttributionKey != "magpie-lingerx-actor-beta-02" ||
+		specOC.ExternalGateway.AttributionKey != "magpie-lingerx-actor-gamma-03" {
+		t.Fatalf("unexpected attribution keys: %q vs %q vs %q", specA.ExternalGateway.AttributionKey, specB.ExternalGateway.AttributionKey, specOC.ExternalGateway.AttributionKey)
 	}
 
 	// Direct local oMLX and BYOK Pi models stay unproxied.
@@ -151,6 +165,7 @@ func TestExternalGatewayServiceLifecycleAndBindOperation(t *testing.T) {
 	}
 	specA.ExternalGateway.Release()
 	specB.ExternalGateway.Release()
+	specOC.ExternalGateway.Release()
 
 	// 7. Pre-existing local-gateway.json containing "gemini" still fails closed on BindOperation.
 	if err := localmodels.WriteExternalGatewayState(stateDir, localmodels.ExternalGatewayState{

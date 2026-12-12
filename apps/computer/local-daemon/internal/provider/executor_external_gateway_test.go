@@ -125,10 +125,20 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 	t.Run("opencode merges provider preserving lockdown and injects key after scrub", func(t *testing.T) {
 		root := t.TempDir()
 		hostHome := t.TempDir()
+		hostDataDir := filepath.Join(hostHome, ".local", "share", "opencode")
+		if err := os.MkdirAll(hostDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDataDir, "auth.json"), []byte(`{"anthropic":{"type":"api","key":"fixture-host-key"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		home, overrides, err := localworkspace.PrepareBYORRuntimeHomeWithOptions(
 			context.Background(),
 			root,
-			map[string]string{"HOME": hostHome},
+			map[string]string{
+				"HOME":          hostHome,
+				"XDG_DATA_HOME": filepath.Join(hostHome, ".local", "share"),
+			},
 			localworkspace.RuntimeHomeIdentity{
 				TenantID: "t1", OwnerActorID: "u1", AgentID: "a1", ScopeID: "s1", ProviderType: "opencode",
 			},
@@ -145,12 +155,24 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 		}
 		defer func() { _ = home.Close() }()
 
+		if _, statErr := os.Lstat(filepath.Join(home.Path, "xdg-data", "opencode", "auth.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected opencode auth.json not to be seeded in gateway mode, statErr=%v", statErr)
+		}
+
 		var cfg map[string]any
 		if err := json.Unmarshal([]byte(overrides["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
 			t.Fatalf("parse OPENCODE_CONFIG_CONTENT: %v", err)
 		}
 		if cfg["autoshare"] != false {
 			t.Fatalf("lost autoshare lockdown: %+v", cfg)
+		}
+		enabled, _ := cfg["enabled_providers"].([]any)
+		if len(enabled) != 1 || enabled[0] != "extgw-magpie" {
+			t.Fatalf("enabled_providers = %#v, want [extgw-magpie]", cfg["enabled_providers"])
+		}
+		disabled, ok := cfg["disabled_providers"].([]any)
+		if !ok || len(disabled) != 0 {
+			t.Fatalf("disabled_providers = %#v, want []", cfg["disabled_providers"])
 		}
 		providers, _ := cfg["provider"].(map[string]any)
 		entry, _ := providers["extgw-magpie"].(map[string]any)
@@ -161,10 +183,13 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 
 		// Simulate exact executor.go ordering: scrub BEFORE injecting gateway key.
 		env := map[string]string{
-			"OPENAI_API_KEY":    "sk-unrelated",
-			"ANTHROPIC_API_KEY": "sk-ant-unrelated",
-			"AWS_SECRET_KEY":    "aws-unrelated",
-			"OPENCODE_API_KEY":  "oc-host-key",
+			"OPENAI_API_KEY":        "fixture-openai-unrelated",
+			"ANTHROPIC_API_KEY":     "fixture-anthropic-unrelated",
+			"AWS_SECRET_KEY":        "fixture-aws-unrelated",
+			"OPENCODE_API_KEY":      "fixture-oc-host-key",
+			"OPENCODE_AUTH_CONTENT": `{"openai":{"type":"api","key":"fixture-inline"}}`,
+			"OPENCODE_AUTH_PATH":    "/tmp/fixture-auth.json",
+			"OPENCODE_AUTH_JSON":    "/tmp/fixture-auth-legacy.json",
 		}
 		env = scrubBYORUnrelatedSecrets("opencode", env)
 		env = applyBYORExternalGatewayEnv("opencode", env, &ExternalGatewayBinding{
@@ -174,9 +199,41 @@ func TestExternalGatewayHarnessInjectionIsolationAndSandboxXDG(t *testing.T) {
 		if env["LINGER_GATEWAY_API_KEY"] != "magpie-lingerx-bot-a" {
 			t.Fatalf("LINGER_GATEWAY_API_KEY missing: %+v", env)
 		}
-		for _, leaked := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_KEY", "OPENCODE_API_KEY"} {
+		for _, leaked := range []string{
+			"OPENAI_API_KEY",
+			"ANTHROPIC_API_KEY",
+			"AWS_SECRET_KEY",
+			"OPENCODE_API_KEY",
+			"OPENCODE_AUTH_CONTENT",
+			"OPENCODE_AUTH_PATH",
+			"OPENCODE_AUTH_JSON",
+		} {
 			if _, ok := env[leaked]; ok {
 				t.Fatalf("unrelated secret %s survived scrub+inject", leaked)
+			}
+		}
+
+		// Fail-closed: non-nil ExternalGatewayBinding with blank OpenAIBaseURL still
+		// scrubs native OpenCode auth variables without injecting a gateway key.
+		blankURL := applyBYORExternalGatewayEnv("opencode", map[string]string{
+			"OPENCODE_API_KEY":      "fixture-oc-host-key",
+			"OPENCODE_AUTH_CONTENT": `{"openai":{"type":"api","key":"fixture-inline"}}`,
+			"OPENCODE_AUTH_PATH":    "/tmp/fixture-auth.json",
+			"OPENCODE_AUTH_JSON":    "/tmp/fixture-auth-legacy.json",
+			"KEEP":                  "1",
+		}, &ExternalGatewayBinding{})
+		if blankURL["KEEP"] != "1" {
+			t.Fatalf("expected non-auth var preserved, got %+v", blankURL)
+		}
+		for _, forbidden := range []string{
+			"OPENCODE_API_KEY",
+			"OPENCODE_AUTH_CONTENT",
+			"OPENCODE_AUTH_PATH",
+			"OPENCODE_AUTH_JSON",
+			"LINGER_GATEWAY_API_KEY",
+		} {
+			if _, ok := blankURL[forbidden]; ok {
+				t.Fatalf("forbidden env %s survived blank-URL gateway scrub", forbidden)
 			}
 		}
 	})
@@ -389,6 +446,112 @@ func TestExecutorExternalGatewayReleasesOnEarlyReturn(t *testing.T) {
 		}
 		if got := releaseCount.Load(); got != 1 {
 			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("opencode external gateway purges stale auth.json, locks enabled_providers, and scrubs auth env", func(t *testing.T) {
+		root := t.TempDir()
+		hostHome := t.TempDir()
+		homesRoot := filepath.Join(root, "homes")
+
+		hostDataDir := filepath.Join(hostHome, ".local", "share", "opencode")
+		hostCfgDir := filepath.Join(hostHome, ".config", "opencode")
+		if err := os.MkdirAll(hostDataDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(hostCfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDataDir, "auth.json"), []byte(`{"anthropic":{"type":"api","key":"fixture-host-secret"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostCfgDir, "opencode.json"), []byte(`{"enabled_providers":["anthropic"],"disabled_providers":["extgw-magpie"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pre-seed the isolated BYOR home via direct mode so a stale auth.json exists.
+		baseEnv := map[string]string{
+			"HOME":            hostHome,
+			"XDG_CONFIG_HOME": filepath.Join(hostHome, ".config"),
+			"XDG_DATA_HOME":   filepath.Join(hostHome, ".local", "share"),
+		}
+		priorHome, _, err := localworkspace.PrepareBYORRuntimeHome(context.Background(), homesRoot, baseEnv, localworkspace.RuntimeHomeIdentity{
+			TenantID: "t1", OwnerActorID: "u1", AgentID: "a1", ScopeID: "s-oc-gw", ProviderType: "opencode",
+		})
+		if err != nil {
+			t.Fatalf("seed prior direct opencode home: %v", err)
+		}
+		staleAuthPath := filepath.Join(priorHome.Path, "xdg-data", "opencode", "auth.json")
+		if _, statErr := os.Stat(staleAuthPath); statErr != nil {
+			t.Fatalf("expected pre-seeded stale auth.json: %v", statErr)
+		}
+		if err := priorHome.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var capturedProfile native.Profile
+		var releaseCount atomic.Int32
+		executor := Executor{
+			TempBase:        filepath.Join(root, "tmp"),
+			RuntimeHomeRoot: homesRoot,
+			NewBackend: func(_ string, profile native.Profile) (native.Runtime, error) {
+				capturedProfile = profile
+				return nil, errors.New("stop after profile capture")
+			},
+		}
+		_, err = executor.Start(context.Background(), OperationSpec{
+			OperationKind:    "run.start",
+			Provider:         "opencode",
+			ExecutablePath:   "/usr/bin/fake-opencode",
+			WorkingDirectory: root,
+			TenantID:         "t1",
+			OwnerActorID:     "u1",
+			AgentID:          "a1",
+			ScopeID:          "s-oc-gw",
+			Environment: map[string]string{
+				"HOME":                  hostHome,
+				"XDG_CONFIG_HOME":       filepath.Join(hostHome, ".config"),
+				"XDG_DATA_HOME":         filepath.Join(hostHome, ".local", "share"),
+				"OPENCODE_API_KEY":      "fixture-host-oc-key",
+				"OPENCODE_AUTH_CONTENT": `{"openai":{"type":"api","key":"fixture-inline"}}`,
+				"OPENCODE_AUTH_PATH":    filepath.Join(hostDataDir, "auth.json"),
+				"OPENCODE_AUTH_JSON":    filepath.Join(hostDataDir, "legacy-auth.json"),
+			},
+			ExternalGateway: &ExternalGatewayBinding{
+				ProviderID:     "extgw-magpie",
+				OpenAIBaseURL:  proxyA + "/v1",
+				AttributionKey: "magpie-lingerx-bot-a",
+				Release:        func() { releaseCount.Add(1) },
+			},
+		}, func(context.Context, protocol.Event) error { return nil })
+		if err == nil {
+			t.Fatal("expected NewBackend sentinel error")
+		}
+		if got := releaseCount.Load(); got != 1 {
+			t.Fatalf("ExternalGateway.Release calls = %d, want 1", got)
+		}
+		if _, statErr := os.Lstat(staleAuthPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected stale isolated auth.json %s to be purged, statErr=%v", staleAuthPath, statErr)
+		}
+		if capturedProfile.Env["LINGER_GATEWAY_API_KEY"] != "magpie-lingerx-bot-a" {
+			t.Fatalf("missing LINGER_GATEWAY_API_KEY in child profile: %+v", capturedProfile.Env)
+		}
+		for _, forbidden := range []string{"OPENCODE_API_KEY", "OPENCODE_AUTH_CONTENT", "OPENCODE_AUTH_PATH", "OPENCODE_AUTH_JSON"} {
+			if _, exists := capturedProfile.Env[forbidden]; exists {
+				t.Fatalf("forbidden env %s leaked into opencode child profile", forbidden)
+			}
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(capturedProfile.Env["OPENCODE_CONFIG_CONTENT"]), &cfg); err != nil {
+			t.Fatalf("unmarshal OPENCODE_CONFIG_CONTENT: %v", err)
+		}
+		enabled, _ := cfg["enabled_providers"].([]any)
+		if len(enabled) != 1 || enabled[0] != "extgw-magpie" {
+			t.Fatalf("enabled_providers = %#v, want [extgw-magpie]", cfg["enabled_providers"])
+		}
+		disabled, ok := cfg["disabled_providers"].([]any)
+		if !ok || len(disabled) != 0 {
+			t.Fatalf("disabled_providers = %#v, want []", cfg["disabled_providers"])
 		}
 	})
 }

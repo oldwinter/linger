@@ -89,19 +89,26 @@ type BYOROpenCodeGatewayConfig struct {
 
 // BYORHomeOptions customizes isolated BYOR RuntimeHome preparation.
 type BYORHomeOptions struct {
-	// SkipNativeOAuth suppresses copying host OAuth credential files (e.g.
-	// Gemini CLI oauth_creds.json / google_accounts.json) into the isolated home
-	// so explicit API-key / gateway authentication is selected cleanly.
+	// SkipNativeOAuth suppresses copying host native credential files (e.g.
+	// Gemini CLI oauth_creds.json / google_accounts.json and OpenCode
+	// auth.json) into the isolated home and purges any stale copies so
+	// explicit API-key / gateway authentication is selected cleanly.
 	SkipNativeOAuth bool
 	// OpenCodeGateway merges an isolated OpenAI-compatible provider entry into
 	// OpenCode's managed lockdown configuration while keeping autoshare/mcp/
-	// permission restrictions intact.
+	// permission restrictions intact, locking enabled_providers to the gateway
+	// provider, clearing disabled_providers, and purging native auth.json
+	// credentials so OpenCode cannot bypass the managed gateway.
 	OpenCodeGateway *BYOROpenCodeGatewayConfig
 }
 
 // BuildOpenCodeManagedConfigJSON returns OpenCode's lockdown JSON config,
 // optionally merging an isolated external-gateway provider entry while
-// preserving autoshare=false, mcp={}, and ask-all permission rules.
+// preserving autoshare=false, mcp={}, and ask-all permission rules. When a
+// gateway BaseURL is configured, enabled_providers is restricted exclusively to
+// [providerID] and disabled_providers is explicitly cleared so OpenCode cannot
+// use ambient providers or have the managed provider disabled by lower-precedence
+// config layers.
 func BuildOpenCodeManagedConfigJSON(gw *BYOROpenCodeGatewayConfig) (string, error) {
 	if gw == nil || strings.TrimSpace(gw.BaseURL) == "" {
 		return byorOpenCodeManagedConfig, nil
@@ -118,6 +125,8 @@ func BuildOpenCodeManagedConfigJSON(gw *BYOROpenCodeGatewayConfig) (string, erro
 	if err := json.Unmarshal([]byte(byorOpenCodeManagedConfig), &doc); err != nil {
 		return "", err
 	}
+	doc["enabled_providers"] = []string{providerID}
+	doc["disabled_providers"] = []string{}
 	doc["provider"] = map[string]any{
 		providerID: map[string]any{
 			"npm":  "@ai-sdk/openai-compatible",
@@ -253,7 +262,8 @@ func PrepareBYORRuntimeHomeWithOptions(
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := prepareOpenCodeBYORHome(homeRoot, sourceVars, hostHome, managedConfig); err != nil {
+		skipNativeAuth := opts.SkipNativeOAuth || opts.OpenCodeGateway != nil
+		if err := prepareOpenCodeBYORHome(homeRoot, sourceVars, hostHome, managedConfig, skipNativeAuth); err != nil {
 			return nil, nil, err
 		}
 		overrides["OPENCODE_CONFIG_DIR"] = providerDir
@@ -339,15 +349,46 @@ func prepareCursorBYORHome(homeRoot *os.Root, sourceVars map[string]string, host
 	return nil
 }
 
-func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome, managedConfig string) error {
-	sourceDataDir := lookupVarCaseInsensitive(sourceVars, "XDG_DATA_HOME")
-	if sourceDataDir != "" {
-		sourceDataDir = filepath.Join(sourceDataDir, "opencode")
-	} else if hostHome != "" {
-		sourceDataDir = filepath.Join(hostHome, ".local", "share", "opencode")
-	}
-	if err := seedOptionalBYORAuthFile(homeRoot, sourceDataDir, "auth.json", filepath.Join("xdg-data", "opencode", "auth.json")); err != nil {
-		return err
+func prepareOpenCodeBYORHome(homeRoot *os.Root, sourceVars map[string]string, hostHome, managedConfig string, skipNativeAuth bool) error {
+	authRel := filepath.Join("xdg-data", "opencode", "auth.json")
+	if skipNativeAuth {
+		// Suppress host auth seeding and purge any residual native OpenCode
+		// credential files left in the reused isolated home so OpenCode cannot
+		// authenticate directly to upstream providers and bypass the managed
+		// external gateway / Privacy Airlock.
+		for _, staleRel := range []string{
+			authRel,
+			filepath.Join("xdg-data", "opencode", "mcp-auth.json"),
+		} {
+			if err := removeProjectionFile(homeRoot, staleRel); err != nil {
+				return fmt.Errorf("remove stale opencode credential %s: %w", staleRel, err)
+			}
+		}
+		fallbackDataDir := filepath.Join("home", ".local", "share", "opencode")
+		if info, err := homeRoot.Lstat(fallbackDataDir); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				if err := removeProjectionFile(homeRoot, fallbackDataDir); err != nil {
+					return fmt.Errorf("remove stale opencode credential dir %s: %w", fallbackDataDir, err)
+				}
+			} else if info.IsDir() {
+				for _, name := range []string{"auth.json", "mcp-auth.json"} {
+					staleRel := filepath.Join(fallbackDataDir, name)
+					if err := removeProjectionFile(homeRoot, staleRel); err != nil {
+						return fmt.Errorf("remove stale opencode credential %s: %w", staleRel, err)
+					}
+				}
+			}
+		}
+	} else {
+		sourceDataDir := lookupVarCaseInsensitive(sourceVars, "XDG_DATA_HOME")
+		if sourceDataDir != "" {
+			sourceDataDir = filepath.Join(sourceDataDir, "opencode")
+		} else if hostHome != "" {
+			sourceDataDir = filepath.Join(hostHome, ".local", "share", "opencode")
+		}
+		if err := seedOptionalBYORAuthFile(homeRoot, sourceDataDir, "auth.json", authRel); err != nil {
+			return err
+		}
 	}
 	if strings.TrimSpace(managedConfig) == "" {
 		managedConfig = byorOpenCodeManagedConfig
