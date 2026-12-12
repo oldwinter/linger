@@ -92,7 +92,7 @@ func dropCommittedResponse(t *testing.T, env *testEnv, alice *http.Client, metho
 		req.Header.Set("Idempotency-Key", key)
 	}
 	if resp, err := alice.Do(req); err == nil {
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		t.Fatal("first response reached the client")
 	} else if !errors.Is(err, io.EOF) {
 		t.Fatalf("expected dropped response: %v", err)
