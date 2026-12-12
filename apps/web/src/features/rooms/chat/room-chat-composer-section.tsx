@@ -17,6 +17,7 @@ import {
 } from "react";
 
 import { localComputersQueryOptions } from "@/features/local-computer/local-computer-queries";
+
 import { localJuryMessages } from "@/features/local-jury/local-jury.messages";
 import type { PrivacyChannelStatus } from "@/features/local-jury/privacy-channel";
 import type { AirlockRedactionPreview } from "@/features/local-jury/redaction-preview";
@@ -158,6 +159,7 @@ export function RoomChatComposerSection({
   } = data;
   const {
     agentAvailability,
+    agentComputerByActorId,
     agentDirectory,
     agentStreaming,
     backgroundTasks,
@@ -321,28 +323,6 @@ export function RoomChatComposerSection({
     enabled: members.items.some((member) => member.actor.kind === "agent"),
     retry: false,
   });
-  const mentionComputerLabels = useMemo(() => {
-    const computerItems = localComputers.data?.items ?? [];
-    if (computerItems.length < 2) return undefined;
-    const computerNames = new Map(
-      computerItems.map((computer) => [
-        computer.computer_id,
-        computer.display_name,
-      ]),
-    );
-    const labels = new Map<string, string>();
-    for (const agent of agentDirectory.data?.items ?? []) {
-      const placement = agent?.runtime?.placement;
-      if (placement?.type !== "local" || !placement.computer_id) {
-        continue;
-      }
-      const computerName = computerNames.get(placement.computer_id);
-      if (computerName && agent.actor?.id) {
-        labels.set(agent.actor.id, computerName);
-      }
-    }
-    return labels.size > 0 ? labels : undefined;
-  }, [agentDirectory.data?.items, localComputers.data?.items]);
   const hasAgentMembers = shouldWarnNoAgentMention({
     agentDirectoryReady: agentDirectory.isSuccess,
     direct: room.kind === "direct",
@@ -822,7 +802,7 @@ export function RoomChatComposerSection({
         initialMentions={initialDraft.mentions}
         initialSkillReferences={initialDraft.skillReferences}
         initialValue={initialDraft.body}
-        mentionComputerLabels={mentionComputerLabels}
+        mentionComputerIdentities={agentComputerByActorId}
         mentionOptions={mentionOptions}
         onDocumentQueryChange={onDocumentQueryChange}
         onLoadMoreDocuments={onLoadMoreDocuments}

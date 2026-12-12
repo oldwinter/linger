@@ -12,6 +12,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
+import { useAgentComputerDirectory } from "@/features/rooms/use-agent-computer-directory";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
@@ -187,6 +188,12 @@ export function useSearchGroups({
     () => (Array.isArray(agents.data?.items) ? agents.data.items : []),
     [agents.data?.items],
   );
+  const { agentComputerByActorId } = useAgentComputerDirectory({
+    agents: agentItems,
+    client,
+    enabled: agentItems.length > 0,
+    tenantId,
+  });
   const roomNames = useMemo(
     () =>
       new Map(
@@ -218,8 +225,13 @@ export function useSearchGroups({
     [roomItems],
   );
   const targetContext = useMemo<TargetContext>(
-    () => ({ directRoomIdByPeer, roomNames, tenantId }),
-    [directRoomIdByPeer, roomNames, tenantId],
+    () => ({
+      agentComputerByActorId,
+      directRoomIdByPeer,
+      roomNames,
+      tenantId,
+    }),
+    [agentComputerByActorId, directRoomIdByPeer, roomNames, tenantId],
   );
 
   const groups = useMemo<ResultGroup[]>(() => {

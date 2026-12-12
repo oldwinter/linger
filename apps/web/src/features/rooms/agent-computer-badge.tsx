@@ -1,24 +1,17 @@
-import { appNames } from "@/features/local-computer/computer-readiness";
+import { ArrowDown01Icon } from "@hugeicons/core-free-icons";
+
+import { Icon } from "@/components/ui/icon";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
-import type {
-  AgentComputerIdentity,
-  ComputerBadgeIdentity,
-  ComputerPaletteTone,
+import {
+  RUNTIME_DISPLAY_NAMES,
+  type AgentComputerIdentity,
+  type ComputerBadgeIdentity,
+  type ComputerPaletteTone,
 } from "./agent-computer-identity";
-import { roomListMessages as m } from "./room-list.messages";
-
-const SIGNET_TONE_CLASS = {
-  local: "bg-app-hover text-app-muted",
-  rain: "bg-rain-500 text-white",
-  lavender: "bg-lavender-500 text-white",
-  acorn: "bg-acorn-500 text-white",
-  bluebell: "bg-bluebell-500 text-white",
-  lake: "bg-lake-500 text-white",
-  sun: "bg-sun-500 text-white",
-} satisfies Record<ComputerPaletteTone, string>;
+import { agentComputerMessages as m } from "./agent-computer.messages";
 
 const DOT_TONE_CLASS = {
   local: "bg-app-success",
@@ -30,15 +23,22 @@ const DOT_TONE_CLASS = {
   sun: "bg-sun-500",
 } satisfies Record<ComputerPaletteTone, string>;
 
-const TAG_TONE_CLASS = {
-  local: "border-border bg-muted/70 text-app-muted",
-  rain: "border-rain-500/30 bg-rain-500/12 text-rain-700",
-  lavender: "border-lavender-500/30 bg-lavender-500/12 text-lavender-700",
-  acorn: "border-acorn-500/30 bg-acorn-500/12 text-acorn-700",
-  bluebell: "border-bluebell-500/30 bg-bluebell-500/12 text-bluebell-700",
-  lake: "border-lake-500/30 bg-lake-500/12 text-lake-700",
-  sun: "border-sun-500/30 bg-sun-500/12 text-sun-700",
-} satisfies Record<ComputerPaletteTone, string>;
+export function formatComputerHostLabel(
+  computer: ComputerBadgeIdentity,
+  t: Translate,
+): string {
+  if (
+    computer.isRemoteTeammate &&
+    computer.ownerLabel &&
+    computer.ownerLabel.toLowerCase() !== computer.shortLabel.toLowerCase()
+  ) {
+    return t(m.hostTagTeammate, {
+      name: computer.shortLabel,
+      owner: computer.ownerLabel,
+    });
+  }
+  return computer.shortLabel;
+}
 
 export function formatAgentComputerTooltip(
   identity: AgentComputerIdentity,
@@ -46,229 +46,223 @@ export function formatAgentComputerTooltip(
 ): string {
   const { computer, runtimeType } = identity;
   const runtime =
-    runtimeType && runtimeType in appNames ? appNames[runtimeType] : undefined;
+    runtimeType && runtimeType in RUNTIME_DISPLAY_NAMES
+      ? RUNTIME_DISPLAY_NAMES[runtimeType]
+      : undefined;
   const name = computer.displayName;
 
   if (computer.isThisComputer) {
     if (computer.online) {
       return runtime
-        ? t(m.computerTooltipLocalOnlineRuntime, { name, runtime })
-        : t(m.computerTooltipLocalOnline, { name });
+        ? t(m.tooltipLocalOnlineRuntime, { name, runtime })
+        : t(m.tooltipLocalOnline, { name });
     }
     return runtime
-      ? t(m.computerTooltipLocalOfflineRuntime, { name, runtime })
-      : t(m.computerTooltipLocalOffline, { name });
+      ? t(m.tooltipLocalOfflineRuntime, { name, runtime })
+      : t(m.tooltipLocalOffline, { name });
   }
+
+  if (
+    computer.isRemoteTeammate &&
+    (computer.ownerDisplayName || computer.ownerLabel)
+  ) {
+    const owner = computer.ownerDisplayName ?? computer.ownerLabel!;
+    if (computer.online) {
+      return runtime
+        ? t(m.tooltipTeammateOnlineRuntime, { name, owner, runtime })
+        : t(m.tooltipTeammateOnline, { name, owner });
+    }
+    return runtime
+      ? t(m.tooltipTeammateOfflineRuntime, { name, owner, runtime })
+      : t(m.tooltipTeammateOffline, { name, owner });
+  }
+
   if (computer.online) {
     return runtime
-      ? t(m.computerTooltipRemoteOnlineRuntime, { name, runtime })
-      : t(m.computerTooltipRemoteOnline, { name });
+      ? t(m.tooltipRemoteOnlineRuntime, { name, runtime })
+      : t(m.tooltipRemoteOnline, { name });
   }
   return runtime
-    ? t(m.computerTooltipRemoteOfflineRuntime, { name, runtime })
-    : t(m.computerTooltipRemoteOffline, { name });
+    ? t(m.tooltipRemoteOfflineRuntime, { name, runtime })
+    : t(m.tooltipRemoteOffline, { name });
 }
 
-export function shouldShowInlineComputerTag({
-  hasLocalComputer,
-  hasPreview,
-  identity,
-}: {
-  hasLocalComputer: boolean;
-  hasPreview: boolean;
-  identity: AgentComputerIdentity;
-}): boolean {
-  const { computer } = identity;
-  if (!computer.online) return true;
-  if (!hasLocalComputer) return true;
-  if (!computer.isThisComputer) return true;
-  return !hasPreview;
-}
-
-/**
- * Compact 14x14 corner signet layered over an Agent avatar so users can tell
- * which Computer owns each Agent without sacrificing title width or row height.
- */
-export function AvatarComputerSignet({
-  active = false,
-  cutoutClassName,
-  identity,
-}: {
-  active?: boolean;
-  cutoutClassName?: string;
-  identity: AgentComputerIdentity;
-}) {
-  const t = useT();
-  const { computer } = identity;
-  const tooltip = formatAgentComputerTooltip(identity, t);
-
-  return (
-    <span
-      aria-hidden="true"
-      className={cn(
-        "absolute -right-0.5 -bottom-0.5 flex size-3.5 items-center justify-center rounded-[4.5px] border-[1.5px] text-[8.5px] leading-none font-bold tracking-[-0.02em] select-none transition-colors duration-150",
-        cutoutClassName ?? (active ? "border-muted" : "border-card"),
-        computer.online
-          ? SIGNET_TONE_CLASS[computer.tone]
-          : "bg-app-surface text-app-muted ring-1 ring-inset ring-border-hover",
-      )}
-      data-computer-online={computer.online ? "true" : "false"}
-      data-computer-signet={computer.computerId}
-      title={tooltip}
-    >
-      {computer.monogram}
-    </span>
-  );
-}
-
-/**
- * Compact Row-2 leading Computer tag. Uses local-first asymmetry on Desktop:
- * remote and offline Computers surface as soft tinted pills, while online
- * local-machine rows stay quiet when a message preview is present.
- */
-export function InlineComputerTag({
-  hasLocalComputer,
-  hasPreview,
-  identity,
-}: {
-  hasLocalComputer: boolean;
-  hasPreview: boolean;
-  identity: AgentComputerIdentity;
-}) {
-  const t = useT();
-  if (
-    !shouldShowInlineComputerTag({ hasLocalComputer, hasPreview, identity })
-  ) {
-    return null;
+function formatTagText(
+  computer: ComputerBadgeIdentity,
+  showLocalName: boolean,
+  t: Translate,
+): string {
+  if (computer.isThisComputer) {
+    return showLocalName
+      ? t(m.hostTagLocalNamed, { name: computer.shortLabel })
+      : t(m.thisComputer);
   }
+  return formatComputerHostLabel(computer, t);
+}
 
+/**
+ * Unified, quiet Town-native host computer tag rendered beside an Agent's name
+ * on non-grouped surfaces (chat headers, room header, members drawer, @ picker,
+ * add-member / create-room pickers, global search, and Another Me card).
+ * Never placed over an avatar.
+ */
+export function AgentHostTag({
+  className,
+  identity,
+  onAccentSurface = false,
+  showLocalName = false,
+  variant = "pill",
+}: {
+  className?: string;
+  identity: AgentComputerIdentity;
+  /** Adopts `.another-me-card-sub` ink tokens over tinted hero card fills. */
+  onAccentSurface?: boolean;
+  /** Includes the local hostname (`Mac-Mini · This computer`) for multiplayer surfaces. */
+  showLocalName?: boolean;
+  variant?: "pill" | "quiet";
+}) {
+  const t = useT();
   const { computer } = identity;
+  const label = formatTagText(computer, showLocalName, t);
   const tooltip = formatAgentComputerTooltip(identity, t);
-  const isQuietLocal =
-    hasLocalComputer && computer.isThisComputer && computer.online;
 
-  if (isQuietLocal) {
+  if (variant === "quiet") {
     return (
       <span
-        aria-hidden="true"
-        className="inline-flex max-w-24 shrink-0 items-center gap-1 truncate text-2xs leading-4 font-normal text-app-muted"
-        data-computer-online="true"
-        data-computer-tag={computer.computerId}
+        className={cn(
+          "inline-flex min-w-0 max-w-[132px] shrink items-center gap-0.5 text-[11px] leading-4 font-normal text-app-muted select-none",
+          onAccentSurface && "another-me-card-sub",
+          className,
+        )}
+        data-agent-host-tag={computer.computerId}
+        data-computer-local={computer.isThisComputer ? "true" : "false"}
+        data-computer-online={computer.online ? "true" : "false"}
+        data-computer-teammate={computer.isRemoteTeammate ? "true" : "false"}
+        data-host-tag-variant="quiet"
         title={tooltip}
       >
-        <span className="size-1.5 shrink-0 rounded-full bg-app-success" />
-        <span className="truncate">{computer.shortLabel}</span>
+        <span aria-hidden="true" className="shrink-0">
+          ·
+        </span>
+        <span className="min-w-0 truncate">{label}</span>
       </span>
     );
   }
 
-  const label = computer.online
-    ? computer.shortLabel
-    : t(m.computerOfflineTag, { name: computer.shortLabel });
-
   return (
     <span
-      aria-hidden="true"
       className={cn(
-        "inline-flex h-[15px] max-w-24 shrink-0 items-center gap-1 rounded-[4px] border px-1 text-2xs leading-none font-medium",
-        computer.online
-          ? TAG_TONE_CLASS[computer.tone]
-          : "border-border-hover bg-muted/75 text-app-muted",
+        "inline-flex h-[18px] shrink-0 items-center gap-1 rounded-[5px] border px-1.5 text-[10.5px] leading-none font-medium text-app-muted select-none",
+        showLocalName ? "max-w-[176px]" : "max-w-[132px]",
+        !computer.online
+          ? "border-dashed border-border-hover bg-transparent"
+          : computer.isThisComputer
+            ? "border-border bg-transparent"
+            : "border-border bg-muted",
+        className,
       )}
+      data-agent-host-tag={computer.computerId}
+      data-computer-local={computer.isThisComputer ? "true" : "false"}
       data-computer-online={computer.online ? "true" : "false"}
-      data-computer-tag={computer.computerId}
+      data-computer-teammate={computer.isRemoteTeammate ? "true" : "false"}
+      data-host-tag-variant="pill"
       title={tooltip}
     >
       <span
+        aria-hidden="true"
         className={cn(
-          "size-1.5 shrink-0 rounded-full",
+          "size-[5px] shrink-0 rounded-full",
           computer.online
             ? DOT_TONE_CLASS[computer.tone]
-            : "border-[1.25px] border-app-muted bg-transparent",
+            : "border-[1.5px] border-app-muted bg-transparent",
         )}
       />
-      <span className="truncate">{label}</span>
+      <span className="min-w-0 truncate">{label}</span>
     </span>
   );
 }
 
 /**
- * Compact device-lens pills tucked into the Specialist Agents section header.
- * Hovering a Computer gently dims rows on other Computers (spotlight); clicking
- * filters Specialist Agents down to that Computer.
+ * Lightweight collapsible Computer Space sub-header inside the sidebar's
+ * Specialist Agents section when multiple Computers are active.
  */
-export function SectionComputerLens({
-  computers,
-  onSelectComputer,
-  onSpotlightComputer,
-  selectedComputerId,
+export function SidebarComputerGroupHeader({
+  collapsed,
+  computer,
+  count,
+  onToggle,
 }: {
-  computers: readonly ComputerBadgeIdentity[];
-  onSelectComputer: (computerId: string | null) => void;
-  onSpotlightComputer: (computerId: string | null) => void;
-  selectedComputerId: string | null;
+  collapsed: boolean;
+  computer?: ComputerBadgeIdentity;
+  count: number;
+  onToggle: () => void;
 }) {
   const t = useT();
-  if (computers.length < 2) return null;
-
-  const compactMode = computers.length >= 4;
+  const label = computer
+    ? formatComputerHostLabel(computer, t)
+    : t(m.groupOther);
+  const tooltip = computer
+    ? formatAgentComputerTooltip({ computer }, t)
+    : label;
+  const ariaLabel = collapsed
+    ? t(m.groupExpandAria, { count, name: label })
+    : t(m.groupCollapseAria, { count, name: label });
 
   return (
-    <div
-      aria-label={t(m.computerLensLabel)}
-      className="flex min-w-0 shrink-0 items-center gap-0.5"
-      data-testid="sidebar-computer-lens"
-      role="group"
+    <button
+      aria-expanded={!collapsed}
+      aria-label={ariaLabel}
+      className="flex w-full items-center justify-between gap-1.5 rounded-md px-2 pt-2 pb-1 text-left text-[11px] leading-4 font-medium text-app-muted transition-colors duration-150 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      data-computer-group-header={computer ? computer.computerId : "other"}
+      data-computer-online={
+        computer ? (computer.online ? "true" : "false") : undefined
+      }
+      onClick={onToggle}
+      title={tooltip}
+      type="button"
     >
-      {computers.map((computer) => {
-        const selected = selectedComputerId === computer.computerId;
-        const actionLabel = selected
-          ? t(m.computerLensFilterClear, { name: computer.displayName })
-          : t(m.computerLensFilterShow, { name: computer.displayName });
-
-        return (
-          <button
-            aria-label={actionLabel}
-            aria-pressed={selected}
-            className={cn(
-              "inline-flex h-[19px] max-w-16 shrink-0 items-center gap-1 rounded-full border px-1.5 text-2xs leading-none font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              selected
-                ? "border-border bg-app-surface text-app-ink shadow-sm"
-                : "border-transparent text-app-muted hover:bg-app-hover hover:text-app-ink",
-            )}
-            data-computer-lens-pill={computer.computerId}
-            key={computer.computerId}
-            onBlur={() => onSpotlightComputer(null)}
-            onClick={(event) => {
-              event.stopPropagation();
-              onSelectComputer(selected ? null : computer.computerId);
-              onSpotlightComputer(null);
-            }}
-            onFocus={() => onSpotlightComputer(computer.computerId)}
-            onPointerEnter={(event) => {
-              if (event.pointerType === "mouse") {
-                onSpotlightComputer(computer.computerId);
-              }
-            }}
-            onPointerLeave={() => onSpotlightComputer(null)}
-            title={actionLabel}
-            type="button"
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                computer.online
-                  ? DOT_TONE_CLASS[computer.tone]
-                  : "border-[1.25px] border-app-muted bg-transparent",
-              )}
-            />
-            <span className="truncate">
-              {compactMode ? computer.monogram : computer.shortLabel}
-            </span>
-          </button>
-        );
-      })}
-    </div>
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span
+          aria-hidden="true"
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            !computer
+              ? "bg-border-hover"
+              : computer.online
+                ? DOT_TONE_CLASS[computer.tone]
+                : "border-[1.5px] border-app-muted bg-transparent",
+          )}
+        />
+        <span
+          className={cn(
+            "min-w-0 truncate",
+            computer?.online ? "text-foreground/80" : "text-app-muted",
+          )}
+        >
+          {label}
+        </span>
+        {computer?.isThisComputer ? (
+          <span className="shrink-0 rounded-[4px] bg-muted px-1 py-px text-[10px] leading-3.5 font-normal text-app-muted">
+            {t(m.thisComputer)}
+          </span>
+        ) : null}
+        {computer && !computer.online ? (
+          <span className="shrink-0 text-[10.5px] font-normal text-app-muted">
+            · {t(m.offline)}
+          </span>
+        ) : null}
+      </span>
+      <span className="flex shrink-0 items-center gap-1 text-app-muted">
+        <span className="text-[10.5px] leading-none tabular-nums">{count}</span>
+        <Icon
+          className={cn(
+            "size-3 shrink-0 transition-transform duration-150",
+            collapsed && "-rotate-90",
+          )}
+          icon={ArrowDown01Icon}
+          size={12}
+        />
+      </span>
+    </button>
   );
 }

@@ -35,6 +35,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { WorkspaceFileIcon } from "@/features/library/workspace-file-icon";
+import { AgentHostTag } from "@/features/rooms/agent-computer-badge";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { RoomAvatar } from "@/features/rooms/members/room-avatar";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
@@ -45,6 +46,7 @@ import {
   resultTarget,
   SCOPES,
   scopeText,
+  type AgentComputerIdentity,
   type GroupTab,
   type SearchResult,
   type TargetContext,
@@ -251,6 +253,11 @@ export function ResultRow({
       type="button"
     >
       <TargetRowContent
+        agentComputer={
+          target.kind === "agent"
+            ? context.agentComputerByActorId?.get(target.id)
+            : undefined
+        }
         query={query}
         target={target}
         text={
@@ -285,10 +292,12 @@ export function ResultRow({
 
 /** Tile and two text lines for a live hit. */
 function TargetRowContent({
+  agentComputer,
   query,
   target,
   text,
 }: {
+  agentComputer?: AgentComputerIdentity;
   query: string;
   target: SearchTarget;
   /** A live Message's full text; a stored entry only keeps a preview. */
@@ -320,6 +329,9 @@ function TargetRowContent({
             </span>
           ) : null}
           {target.kind === "agent" ? <AgentTag /> : null}
+          {target.kind === "agent" && agentComputer ? (
+            <AgentHostTag identity={agentComputer} />
+          ) : null}
           {(target.kind === "message" || target.kind === "room") &&
           target.archived ? (
             <ArchivedTag />

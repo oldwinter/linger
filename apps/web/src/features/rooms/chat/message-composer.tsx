@@ -3,14 +3,9 @@ import type {
   TeamHubVoiceLiveTurnMarker,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
-import {
-  formatLocale,
-  type Translate,
-  type Translation,
-} from "@/i18n/language";
+import type { Translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT, useTranslation } from "@/i18n/use-translation";
-import { dateTimeFormat } from "@/lib/date-format";
+import { useT } from "@/i18n/use-translation";
 import {
   AlertCircleIcon,
   ArrowUp02Icon,
@@ -37,7 +32,6 @@ import {
   type ReactNode,
   forwardRef,
   lazy,
-  memo,
   Suspense,
   useCallback,
   useEffect,
@@ -89,13 +83,14 @@ const VoiceModeControls = lazy(async () => ({
 }));
 
 import { ActorAvatar } from "../members/actor-avatar";
+import type { AgentComputerIdentity } from "../agent-computer-identity";
+import { MentionOption } from "./composer-mention-option";
 import {
   ComposerAgentPeek,
   useComposerPeek,
   type ComposerPeekAgent,
 } from "./composer-agent-peek";
 import { ComposerSlashMenu } from "./composer-slash-menu";
-import { formatMentionToken } from "./message-mentions";
 import {
   buildSkillTokenMap,
   lookupSkillToken,
@@ -131,17 +126,6 @@ import {
   useComposerVoiceState,
   useComposerVoiceTurn,
 } from "./use-composer-voice";
-
-const composerDateFormatters = new Map<string, Intl.DateTimeFormat>();
-
-function composerDateFormatter(locale: string) {
-  let formatter = composerDateFormatters.get(locale);
-  if (!formatter) {
-    formatter = dateTimeFormat({ day: "numeric", month: "short" }, locale);
-    composerDateFormatters.set(locale, formatter);
-  }
-  return formatter;
-}
 
 export interface MessageComposition {
   deliveryMode?: TeamHubMessageDeliveryMode;
@@ -230,7 +214,9 @@ export interface MessageComposerProps {
   initialSkillReferences?: TeamHubMessageSkillReference[];
   initialValue?: string;
   mentionOptions?: TeamHubActorRef[];
-  /** Host computer display names keyed by Agent actor ID when multiple computers are connected. */
+  /** Resolved host computer identities keyed by Agent actor ID when multi-computer disambiguation applies. */
+  mentionComputerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
+  /** Fallback plain host computer display names keyed by Agent actor ID. */
   mentionComputerLabels?: ReadonlyMap<string, string>;
   onDraftStateChange?: (draft: MessageComposerDraft) => void;
   /** Current room members. A mention of someone who leaves is lifted out. */
@@ -363,6 +349,7 @@ function useMessageComposer(
     initialMentions = EMPTY_MENTION_OPTIONS,
     initialSkillReferences = EMPTY_SKILL_REFERENCES,
     initialValue = "",
+    mentionComputerIdentities,
     mentionComputerLabels,
     mentionOptions = EMPTY_MENTION_OPTIONS,
     onCancelAttachment,
@@ -569,6 +556,7 @@ function useMessageComposer(
     lengthStatusId: draft.lengthStatusId,
     matchingSkills: picker.matchingSkills,
     matchingSlashCommands: picker.matchingSlashCommands,
+    mentionComputerIdentities,
     mentionComputerLabels,
     mentionListId: picker.mentionListId,
     mentionOptionsCount: mentionOptions.length,
@@ -793,6 +781,7 @@ function ComposerPickerMenus({
     effectiveSkillSourceFilter,
     insertAtPickerItem,
     insertSkill,
+    mentionComputerIdentities,
     mentionComputerLabels,
     mentionListId,
     mentionQuery,
@@ -818,6 +807,7 @@ function ComposerPickerMenus({
       {mentionQuery ? (
         <MentionMenu
           activeIndex={activeMentionIndex}
+          computerIdentities={mentionComputerIdentities}
           computerLabels={mentionComputerLabels}
           items={atPickerItems}
           listId={mentionListId}
@@ -2207,6 +2197,7 @@ function computeMentionWindow({
 
 function MentionMenu({
   activeIndex,
+  computerIdentities,
   computerLabels,
   items,
   listId,
@@ -2219,6 +2210,7 @@ function MentionMenu({
   tabs,
 }: {
   activeIndex: number;
+  computerIdentities?: ReadonlyMap<string, AgentComputerIdentity>;
   computerLabels?: ReadonlyMap<string, string>;
   items: AtPickerItem[];
   listId: string;
@@ -2509,6 +2501,11 @@ function MentionMenu({
                   return (
                     <MentionOption
                       active={index === activeIndex}
+                      computerIdentity={
+                        item.kind === "actor"
+                          ? computerIdentities?.get(item.actor.id)
+                          : undefined
+                      }
                       computerLabel={
                         item.kind === "actor"
                           ? computerLabels?.get(item.actor.id)
@@ -2535,6 +2532,11 @@ function MentionMenu({
               items.map((item, index) => (
                 <MentionOption
                   active={index === activeIndex}
+                  computerIdentity={
+                    item.kind === "actor"
+                      ? computerIdentities?.get(item.actor.id)
+                      : undefined
+                  }
                   computerLabel={
                     item.kind === "actor"
                       ? computerLabels?.get(item.actor.id)
@@ -2568,115 +2570,6 @@ function MentionMenu({
       </div>
     </div>
   );
-}
-
-const MentionOption = memo(function MentionOption({
-  active,
-  computerLabel,
-  id,
-  index,
-  item,
-  onSelect,
-  onSelectionChange,
-  posInSet,
-  setSize,
-  virtualizedTop,
-}: {
-  active: boolean;
-  computerLabel?: string;
-  id: string;
-  index: number;
-  item: AtPickerItem;
-  onSelect: (item: AtPickerItem) => void;
-  onSelectionChange: (index: number) => void;
-  posInSet?: number;
-  setSize?: number;
-  virtualizedTop?: number;
-}) {
-  const translation = useTranslation();
-  const { t } = translation;
-  const disabled = false;
-  return (
-    <button
-      aria-disabled={disabled || undefined}
-      aria-posinset={posInSet}
-      aria-selected={active && !disabled}
-      aria-setsize={setSize}
-      className={`flex h-[44px] w-full items-center gap-2 rounded-md px-2 text-left ${
-        active ? "bg-app-selected" : "hover:bg-app-hover"
-      } ${disabled ? "cursor-not-allowed opacity-55" : ""}`}
-      disabled={disabled}
-      id={id}
-      onClick={() => (disabled ? undefined : onSelect(item))}
-      onMouseDown={(event) => event.preventDefault()}
-      onMouseEnter={() => (disabled ? undefined : onSelectionChange(index))}
-      role="option"
-      style={
-        virtualizedTop === undefined
-          ? undefined
-          : {
-              left: 0,
-              position: "absolute",
-              right: 0,
-              top: virtualizedTop,
-            }
-      }
-      tabIndex={-1}
-      type="button"
-    >
-      {item.kind === "actor" ? (
-        <ActorAvatar
-          actorId={item.actor.id}
-          kind={item.actor.kind}
-          name={item.actor.display_name}
-          size="xs"
-        />
-      ) : (
-        <span className="grid size-7 shrink-0 place-items-center rounded-md bg-app-surface-soft text-app-muted">
-          <Icon icon={File01Icon} size={16} />
-        </span>
-      )}
-      <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm font-medium">
-          {item.kind === "actor" ? item.actor.display_name : item.document.name}
-        </span>
-        <span className="block truncate text-[12px] text-app-subtle">
-          {item.kind === "actor"
-            ? item.actor.kind === "agent"
-              ? (computerLabel ?? t(composerMessages.agent))
-              : formatMentionToken(item.actor)
-            : documentUpdatedLabel(item.document.updatedAt, translation)}
-        </span>
-      </span>
-      <span className="shrink-0 text-[10px] font-medium text-app-muted">
-        {t(
-          item.kind === "document"
-            ? composerMessages.doc
-            : item.actor.kind === "agent"
-              ? composerMessages.agent
-              : composerMessages.person,
-        )}
-      </span>
-    </button>
-  );
-});
-
-/** When a Document in the picker last changed, as one sentence. */
-function documentUpdatedLabel(value: string, { language, t }: Translation) {
-  const timestamp = Date.parse(value);
-  if (!Number.isFinite(timestamp)) return t(composerMessages.updatedRecently);
-  const date = new Date(timestamp);
-  const time = [date.getHours(), date.getMinutes(), date.getSeconds()]
-    .map((value) => String(value).padStart(2, "0"))
-    .join(":");
-  const days = Math.round((Date.now() - timestamp) / 86_400_000);
-  if (days <= 0) return t(composerMessages.updatedToday, { time });
-  if (days === 1) return t(composerMessages.updatedYesterday, { time });
-  if (days < 30) return t(composerMessages.updatedDaysAgo, { days, time });
-  return t(composerMessages.updatedOn, {
-    date: composerDateFormatter(formatLocale(language)).format(timestamp),
-    time,
-  });
 }
 
 /** The composer's Agent mention: avatar over the "@", name in its colour. */

@@ -37,6 +37,8 @@ const excluded: Readonly<Record<string, string>> = {
     "The line you chose to tell from a meeting; clearing it would forget which part you picked.",
   "features/memory/meeting-follow-ups.ts":
     "Checked to-dos for one meeting on this computer; clearing them would mark that list undone.",
+  "features/rooms/agent-computer-identity.ts":
+    "Per-Tenant collapsed Computer Space group state in the sidebar (`linger:sidebar-collapsed-computers:*`), layout state toggled inline on Computer group headers.",
   "features/rooms/another-me-quiet.ts":
     "The time Another Me stays quiet on this computer; clearing it would let reminders through early.",
   "features/rooms/voice-control/speaker-names.ts":

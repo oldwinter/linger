@@ -62,6 +62,7 @@ export function RoomChatTimelineSection({
     tenantId,
   } = data;
   const {
+    agentComputerByActorId,
     agentStreaming,
     conversation,
     currentActorId,
@@ -271,6 +272,7 @@ export function RoomChatTimelineSection({
         />
       ) : null}
       <RoomTimelineViewport
+        agentComputerByActorId={agentComputerByActorId}
         agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
         agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
