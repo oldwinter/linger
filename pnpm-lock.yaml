@@ -17,6 +17,9 @@ importers:
 
   .:
     devDependencies:
+      '@anomaly/tear':
+        specifier: ^0.3.0
+        version: 0.3.0(typescript@6.0.3)(vitest@4.1.9(@opentelemetry/api@1.9.1)(@types/node@26.0.1)(esbuild@0.28.1)(jiti@2.7.0)(jsdom@29.1.1(@noble/hashes@2.2.0))(tsx@4.22.4)(yaml@2.9.0))
       '@asyncapi/parser':
         specifier: 3.6.0
         version: 3.6.0
@@ -831,6 +834,66 @@ packages:
   '@alloc/quick-lru@5.2.0':
     resolution: {integrity: sha512-UrcABB+4bUrFABwbluTIBErXwvbsU/V7TZWfmbgJfbkwiBuziS9gxdODUyuiecfdGQ85jglMW6juS3+z5TsKLw==}
     engines: {node: '>=10'}
+
+  '@anomaly/tear-cli-darwin-arm64@0.3.0':
+    resolution: {integrity: sha512-feIaSqSA+0r/Azwbf4wMBbj7TtA5TE/jLebJLpiwyr9eARbHMiMEZOfQXuQ/LjNDGKVbtmr09NFMRfbEHrwCpw==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@anomaly/tear-cli-darwin-x64@0.3.0':
+    resolution: {integrity: sha512-XPVhTfxao+ZL5NyyNUalH2qPX3d3f//WKFcUJAtCC3RF01fIslv/irvaCLoisppixhSH2wV/Oc5LXMt98+hXhw==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@anomaly/tear-cli-linux-arm64@0.3.0':
+    resolution: {integrity: sha512-fWSvL8/yLmARP9LdT9+FgzKz4Rk28X54uOpAPp/X97SQYGnm6d9FqHmXH//oq+yymT/DuwuEO6h19SpGD5xy2A==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@anomaly/tear-cli-linux-x64@0.3.0':
+    resolution: {integrity: sha512-9miG+yqRiNztWOBYnpUypsxHx7AOZlufhrlys7clrhCbKrkeRt5bMz+VYQd0xkeT9mhLgqy2+zqGkUnl+u6OXw==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@anomaly/tear-cli-win32-arm64@0.3.0':
+    resolution: {integrity: sha512-e9bbW1XxtfsUcv4Uk3gPMfYM4o/TLmHXe/AOjUcd1AoOfaZ7D06d8ZyIBHptdOO9l9Yh3JO6wK8pZU9Hd7fXPw==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@anomaly/tear-cli-win32-x64@0.3.0':
+    resolution: {integrity: sha512-snCyQKtQmW2IoI6M52TAxXwbgB6UXiK5sApBr/gRPX30XrPelgyB/E4Eh+NXWSlhamRIVqtwxUP8Ya3c6gLlZw==}
+    cpu: [x64]
+    os: [win32]
+
+  '@anomaly/tear@0.3.0':
+    resolution: {integrity: sha512-yqQzf/uuQ4JKgnU/M2a3+4Wa7IUlueaO+mES8IXvg9Dxxb6VhgImEoODmkyCmDwyk0V0tmWg20TAimGz0qIeQg==}
+    engines: {node: '>=18'}
+    hasBin: true
+    peerDependencies:
+      '@jest/globals': '>=29.0.0'
+      effect: ^4.0.0
+      jest: '>=29.0.0'
+      jest-environment-node: '>=29.0.0'
+      jest-runner: '>=29.0.0'
+      typescript: '>=5.0.0'
+      vitest: '>=1.0.0'
+    peerDependenciesMeta:
+      '@jest/globals':
+        optional: true
+      effect:
+        optional: true
+      jest:
+        optional: true
+      jest-environment-node:
+        optional: true
+      jest-runner:
+        optional: true
+      typescript:
+        optional: true
+      vitest:
+        optional: true
 
   '@antfu/install-pkg@1.1.0':
     resolution: {integrity: sha512-MGQsmw10ZyI+EJo45CdSER4zEb+p31LpDAFp2Z3gkSd1yqVZGi0Ebx++YTEMonJy4oChEMLsxZ64j8FH6sSqtQ==}
@@ -5301,6 +5364,7 @@ packages:
   glob@13.0.6:
     resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
     engines: {node: 18 || 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   global-directory@5.0.0:
     resolution: {integrity: sha512-1pgFdhK3J2LeM+dVf2Pd424yHx2ou338lC0ErNP2hPx4j8eW1Sp0XqSjNxtk6Tc4Kr5wlWtSvz8cn2yb7/SG/w==}
@@ -8398,6 +8462,35 @@ snapshots:
       is-fullwidth-code-point: 4.0.0
 
   '@alloc/quick-lru@5.2.0': {}
+
+  '@anomaly/tear-cli-darwin-arm64@0.3.0':
+    optional: true
+
+  '@anomaly/tear-cli-darwin-x64@0.3.0':
+    optional: true
+
+  '@anomaly/tear-cli-linux-arm64@0.3.0':
+    optional: true
+
+  '@anomaly/tear-cli-linux-x64@0.3.0':
+    optional: true
+
+  '@anomaly/tear-cli-win32-arm64@0.3.0':
+    optional: true
+
+  '@anomaly/tear-cli-win32-x64@0.3.0':
+    optional: true
+
+  '@anomaly/tear@0.3.0(typescript@6.0.3)(vitest@4.1.9(@opentelemetry/api@1.9.1)(@types/node@26.0.1)(esbuild@0.28.1)(jiti@2.7.0)(jsdom@29.1.1(@noble/hashes@2.2.0))(tsx@4.22.4)(yaml@2.9.0))':
+    optionalDependencies:
+      '@anomaly/tear-cli-darwin-arm64': 0.3.0
+      '@anomaly/tear-cli-darwin-x64': 0.3.0
+      '@anomaly/tear-cli-linux-arm64': 0.3.0
+      '@anomaly/tear-cli-linux-x64': 0.3.0
+      '@anomaly/tear-cli-win32-arm64': 0.3.0
+      '@anomaly/tear-cli-win32-x64': 0.3.0
+      typescript: 6.0.3
+      vitest: 4.1.9(@opentelemetry/api@1.9.1)(@types/node@26.0.1)(esbuild@0.28.1)(jiti@2.7.0)(jsdom@29.1.1(@noble/hashes@2.2.0))(tsx@4.22.4)(yaml@2.9.0)
 
   '@antfu/install-pkg@1.1.0':
     dependencies:
