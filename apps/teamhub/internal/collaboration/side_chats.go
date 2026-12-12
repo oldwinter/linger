@@ -50,6 +50,12 @@ var (
 	// ErrSideChatTargetAgentUnavailable reports a group Room /btw request with
 	// no active Agent member and no active Another Me available for the caller.
 	ErrSideChatTargetAgentUnavailable = errors.New("no active Agent is available for /btw Side Cabin")
+	// ErrSideChatWorkItemNotFound reports a work_item_id that does not exist or
+	// is not accessible to the caller in the Side Chat's Tenant.
+	ErrSideChatWorkItemNotFound = errors.New("bound Work Item was not found")
+	// ErrSideChatWorkItemAlreadyBound reports a Work Item that already owns a
+	// conflicting work_item_room_links binding.
+	ErrSideChatWorkItemAlreadyBound = errors.New("Work Item is already bound to a dedicated Room")
 )
 
 type sideChatSummaryRow struct {
@@ -61,6 +67,7 @@ type sideChatSummaryRow struct {
 	MuteNotifications        bool
 	Title                    string
 	ForkedFromMessageID      string
+	BoundWorkItemID          string
 	QuickAskEphemeral        bool
 	ReasoningEffortOverride  string
 	CreatedAt                pgtype.Timestamptz
@@ -143,6 +150,10 @@ func sideChatSummaryModel(row sideChatSummaryRow) httpapi.SideChatSummary {
 		forked := row.ForkedFromMessageID
 		model.ForkedFromMessageId = &forked
 	}
+	if row.BoundWorkItemID != "" {
+		boundID := row.BoundWorkItemID
+		model.BoundWorkItemId = &boundID
+	}
 	if row.QuickAskEphemeral {
 		ephemeral := true
 		model.Ephemeral = &ephemeral
@@ -182,6 +193,7 @@ func sideChatSummaryFromListRow(row store.ListSideChatsForDirectRoomRow) httpapi
 		MuteNotifications:        row.MuteNotifications,
 		Title:                    row.Title,
 		ForkedFromMessageID:      row.ForkedFromMessageID,
+		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
 		CreatedAt:                row.CreatedAt,
@@ -210,6 +222,7 @@ func sideChatSummaryFromTenantListRow(row store.ListSideChatsForTenantAccountRow
 		MuteNotifications:        row.MuteNotifications,
 		Title:                    row.Title,
 		ForkedFromMessageID:      row.ForkedFromMessageID,
+		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
 		CreatedAt:                row.CreatedAt,
@@ -238,6 +251,7 @@ func sideChatSummaryFromGetRow(row store.GetSideChatSummaryForAccountRow) httpap
 		MuteNotifications:        row.MuteNotifications,
 		Title:                    row.Title,
 		ForkedFromMessageID:      row.ForkedFromMessageID,
+		BoundWorkItemID:          row.BoundWorkItemID,
 		QuickAskEphemeral:        row.QuickAskEphemeral,
 		ReasoningEffortOverride:  row.ReasoningEffortOverride,
 		CreatedAt:                row.CreatedAt,
@@ -622,6 +636,13 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
 		}
 	}
+	boundWorkItemID := ""
+	if request.WorkItemId != nil {
+		boundWorkItemID = strings.TrimSpace(*request.WorkItemId)
+		if boundWorkItemID == "" || isBtw {
+			return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
+		}
+	}
 	ephemeral := request.Ephemeral != nil && *request.Ephemeral
 	if isBtw && ephemeral {
 		return httpapi.SideChatSummary{}, ErrSideChatInvalidInput
@@ -757,6 +778,12 @@ func (s *Service) CreateSideChat(ctx context.Context, accountID, roomID string, 
 		ReasoningEffortOverride: reasoningEffortOverride,
 	}); err != nil {
 		return httpapi.SideChatSummary{}, internal("mark Side Chat Room", err)
+	}
+
+	if boundWorkItemID != "" {
+		if err := bindSideChatToWorkItemInTx(ctx, queries, accountID, parent.TenantID, human.ID, created.Room.ID, boundWorkItemID); err != nil {
+			return httpapi.SideChatSummary{}, err
+		}
 	}
 
 	// Materialize the independent meta:<agent_id>:room:<side_chat_id> Context

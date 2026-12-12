@@ -378,7 +378,10 @@ type Daemon struct {
 	routinePrecheck atomic.Bool
 	// lookAroundProbe holds whether the current Agent Service declared
 	// serviceFeatureLookAroundProbe in its welcome.
-	lookAroundProbe     atomic.Bool
+	lookAroundProbe atomic.Bool
+	// agentTaskWorktree holds whether the current Agent Service declared
+	// serviceFeatureAgentTaskWorktree in its welcome.
+	agentTaskWorktree   atomic.Bool
 	lookAroundWakeCheck wakeCheckFunc
 	workspaceGrantRoots map[string]lingercontext.WorkspaceGrant
 	// authorityRevision counts, under admissionMu, the commands that can change

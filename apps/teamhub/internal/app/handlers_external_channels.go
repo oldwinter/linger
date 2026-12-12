@@ -219,6 +219,7 @@ func (a *App) listAgentExternalConversationLinks(c *gin.Context) {
 	if params.Limit != nil {
 		limit = *params.Limit
 	}
+	workItemID := externalChannelString(params.WorkItemId)
 	items, err := a.externalChannels.ListConversationLinks(
 		c.Request.Context(),
 		currentPrincipal(c).Session.AccountID,
@@ -226,6 +227,7 @@ func (a *App) listAgentExternalConversationLinks(c *gin.Context) {
 		c.Param("agentId"),
 		includeMuted,
 		limit,
+		workItemID,
 	)
 	if a.writePublicExternalChannelError(c, "list external conversation links", err) {
 		return
@@ -247,6 +249,27 @@ func (a *App) leaveAgentExternalThread(c *gin.Context) {
 		c.Param("linkId"),
 	)
 	if a.writePublicExternalChannelError(c, "leave external thread", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, publicExternalLinkModel(updated))
+}
+
+func (a *App) bindAgentExternalThreadWorkItem(c *gin.Context) {
+	var request httpapi.ExternalThreadBindWorkItemRequest
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Bind work item request is invalid")
+		return
+	}
+	updated, err := a.externalChannels.BindThreadToWorkItem(
+		c.Request.Context(),
+		currentPrincipal(c).Session.AccountID,
+		c.Param("tenantId"),
+		c.Param("agentId"),
+		c.Param("linkId"),
+		request.WorkItemId,
+	)
+	if a.writePublicExternalChannelError(c, "bind external thread work item", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
@@ -448,7 +471,8 @@ func (a *App) listAgentCliExternalThreads(c *gin.Context) {
 	if req.Limit != nil {
 		limit = *req.Limit
 	}
-	items, err := a.externalChannels.ListConversationLinksForAgent(c.Request.Context(), a.agentAuth, token, includeMuted, limit)
+	workItemID := externalChannelString(req.WorkItemId)
+	items, err := a.externalChannels.ListConversationLinksForAgent(c.Request.Context(), a.agentAuth, token, includeMuted, limit, workItemID)
 	if a.writeAgentExternalChannelError(c, "list external threads", err) {
 		return
 	}
@@ -472,6 +496,24 @@ func (a *App) leaveAgentCliExternalThread(c *gin.Context) {
 	}
 	updated, err := a.externalChannels.LeaveThreadForAgent(c.Request.Context(), a.agentAuth, token, req.LinkId)
 	if a.writeAgentExternalChannelError(c, "leave external thread", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, agentExternalLinkModel(updated))
+}
+
+func (a *App) bindAgentCliExternalThreadWorkItem(c *gin.Context) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return
+	}
+	var req teamhubapi.AgentExternalThreadBindWorkItemRequest
+	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, externalChannelManagementMaxBytes), &req, "bind external thread work item input is invalid"); err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Bind external thread work item input is invalid")
+		return
+	}
+	updated, err := a.externalChannels.BindThreadToWorkItemForAgent(c.Request.Context(), a.agentAuth, token, req.LinkId, req.WorkItemId)
+	if a.writeAgentExternalChannelError(c, "bind external thread work item", err) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")

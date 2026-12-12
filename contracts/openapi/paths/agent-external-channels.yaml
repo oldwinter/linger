@@ -253,3 +253,33 @@ prepareReply:
         $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
       default:
         $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+bindThreadWorkItem:
+  post:
+    operationId: bindAgentCliExternalThreadWorkItem
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Bind a linked external thread to a Work Item so follow-up external messages route to the Work Item's dedicated Room or Side Chat.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalThreadBindWorkItemRequest"
+    responses:
+      "200":
+        description: Updated external conversation link bound to the Work Item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLink"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

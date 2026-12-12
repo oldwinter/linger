@@ -163,7 +163,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 			credentials = d.cliCredentials
 		}
 		var prepErr error
-		preparedCLI, prepErr = lingercontext.PrepareRunCLIWithContext(ctx, spec.WorkingDirectory, command.TenantID, command.AgentID,
+		preparedCLI, prepErr = lingercontext.PrepareRunCLIWithContext(ctx, spec.ContextWorkspaceDir(), command.TenantID, command.AgentID,
 			credentials, command.Payload)
 		if prepErr != nil {
 			cancel()

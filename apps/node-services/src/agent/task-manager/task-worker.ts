@@ -13,6 +13,7 @@ import {
 import type {
   LocalTurnObservation,
   LocalTurnTerminal,
+  WorktreeSummary,
 } from "../executor/types.js";
 import type { Message, MessageSegment } from "../executor/types.js";
 import type {
@@ -81,6 +82,7 @@ interface ParticipantTerminal {
   readonly runtime_type?: string;
   readonly quota_resets_at?: string;
   readonly profile_id?: string;
+  readonly worktree_summary?: WorktreeSummary;
 }
 
 interface SubmitAgentTurnPayload {
@@ -1177,7 +1179,13 @@ const toParticipantTerminal = (
 ): ParticipantTerminal => {
   switch (terminal.type) {
     case "succeeded":
-      return Object.freeze({ agent_run_ref: agentRunRef, status: "succeeded" });
+      return Object.freeze({
+        agent_run_ref: agentRunRef,
+        status: "succeeded",
+        ...(terminal.worktreeSummary
+          ? { worktree_summary: Object.freeze({ ...terminal.worktreeSummary }) }
+          : {}),
+      });
     case "failed": {
       const failure = terminal.failure;
       return Object.freeze({

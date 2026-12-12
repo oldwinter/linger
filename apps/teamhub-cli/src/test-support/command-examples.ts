@@ -384,6 +384,11 @@ export const commandExamples: Record<string, string[]> = {
     "--leave-thread",
     "ecl_0123456789abcdef0123456789abcdef",
   ],
+  bind_external_thread: [
+    "ecl_0123456789abcdef0123456789abcdef",
+    "--work-item",
+    "wi_0123456789abcdef",
+  ],
   prepare_external_reply: [
     "ecl_0123456789abcdef0123456789abcdef",
     "--body",

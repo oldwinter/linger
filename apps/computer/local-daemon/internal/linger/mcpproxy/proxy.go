@@ -34,6 +34,7 @@ type OperationIdentity struct {
 	OperationID      string
 	ExecutionLeaseID string
 	RuntimeType      string
+	OutputSpillDir   string
 	BeforeRequest    func(context.Context) error
 	BeforeToolCall   func() error
 }
@@ -176,6 +177,7 @@ type proxy struct {
 	cancel     context.CancelFunc
 	slots      chan struct{}
 	catalog    *catalogState
+	guard      *proxyOutputGuard
 }
 
 func openProxy(ctx context.Context, descriptor Descriptor, operation OperationIdentity) (*proxy, error) {
@@ -192,6 +194,7 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 		},
 		ctx: proxyCtx, cancel: cancel, slots: make(chan struct{}, maxActiveRequests),
 		catalog: newCatalogState(),
+		guard:   newProxyOutputGuard(operation.OutputSpillDir),
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -213,6 +216,9 @@ func openProxy(ctx context.Context, descriptor Descriptor, operation OperationId
 func (p *proxy) close() error {
 	p.cancel()
 	p.client.CloseIdleConnections()
+	if p.guard != nil {
+		p.guard.close()
+	}
 	err := p.server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -319,10 +325,39 @@ func (p *proxy) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 	defer response.Body.Close()
+	responseMedia := mediaType(response.Header.Get("Content-Type"))
+	if p.guard != nil && request.Method == http.MethodPost && rpc.Method == "tools/call" &&
+		response.StatusCode == http.StatusOK && responseMedia == "application/json" &&
+		response.ContentLength <= proxyToolOutputBufferCapBytes {
+		rawResp, readErr := io.ReadAll(io.LimitReader(response.Body, proxyToolOutputBufferCapBytes+1))
+		if readErr == nil && len(rawResp) <= proxyToolOutputBufferCapBytes {
+			masked, changed := p.guard.maskRPCResponse(p.descriptor.Name, rawResp)
+			copyHeaders(writer.Header(), response.Header)
+			if changed {
+				writer.Header().Del("Content-Length")
+			}
+			writer.WriteHeader(response.StatusCode)
+			if _, err := writer.Write(masked); err != nil && observed != nil {
+				observed.interrupted = true
+			}
+			return
+		}
+		// Fallback to streaming raw bytes if body exceeded buffer cap.
+		copyHeaders(writer.Header(), response.Header)
+		writer.WriteHeader(response.StatusCode)
+		if _, err := writer.Write(rawResp); err != nil && observed != nil {
+			observed.interrupted = true
+			return
+		}
+		if _, err := io.Copy(writer, response.Body); err != nil && observed != nil {
+			observed.interrupted = true
+		}
+		return
+	}
 	copyHeaders(writer.Header(), response.Header)
 	writer.WriteHeader(response.StatusCode)
 	var downstream io.Writer = writer
-	if mediaType(response.Header.Get("Content-Type")) == "text/event-stream" {
+	if responseMedia == "text/event-stream" {
 		// A subscription may stay open after a small acknowledgement. Deliver
 		// headers and each chunk without waiting for the HTTP buffer or EOF.
 		if err := http.NewResponseController(writer).Flush(); err != nil {

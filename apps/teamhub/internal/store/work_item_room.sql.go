@@ -11,6 +11,52 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const canAccountAccessWorkItemForRouting = `-- name: CanAccountAccessWorkItemForRouting :one
+SELECT EXISTS (
+    SELECT 1
+    FROM work_items item
+    JOIN actors caller
+      ON caller.tenant_id = item.tenant_id
+     AND caller.account_id = $1::text
+     AND caller.kind = 'human'
+    WHERE item.id = $2::text
+      AND item.tenant_id = $3::text
+      AND (
+        item.created_by_actor_id = caller.id
+        OR item.assignee_actor_id = caller.id
+        OR NOT EXISTS (
+          SELECT 1
+          FROM work_item_room_links any_link
+          WHERE any_link.work_item_id = item.id
+            AND any_link.tenant_id = item.tenant_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM work_item_room_links link
+          JOIN active_room_members member
+            ON member.room_id = link.room_id
+           AND member.tenant_id = link.tenant_id
+           AND member.actor_id = caller.id
+          WHERE link.work_item_id = item.id
+            AND link.tenant_id = item.tenant_id
+        )
+      )
+)::boolean
+`
+
+type CanAccountAccessWorkItemForRoutingParams struct {
+	AccountID  string `json:"account_id"`
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+func (q *Queries) CanAccountAccessWorkItemForRouting(ctx context.Context, arg CanAccountAccessWorkItemForRoutingParams) (bool, error) {
+	row := q.db.QueryRow(ctx, canAccountAccessWorkItemForRouting, arg.AccountID, arg.WorkItemID, arg.TenantID)
+	var column_1 bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createWorkItemRoomActivity = `-- name: CreateWorkItemRoomActivity :one
 INSERT INTO work_item_activities(
     id, work_item_id, tenant_id, kind, actor_id, room_id
@@ -109,6 +155,39 @@ func (q *Queries) CreateWorkItemRoomLink(ctx context.Context, arg CreateWorkItem
 	return i, err
 }
 
+const getWorkItemForRouting = `-- name: GetWorkItemForRouting :one
+SELECT id, tenant_id, kind, title, archived_at
+FROM work_items
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetWorkItemForRoutingParams struct {
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+type GetWorkItemForRoutingRow struct {
+	ID         string             `json:"id"`
+	TenantID   string             `json:"tenant_id"`
+	Kind       string             `json:"kind"`
+	Title      string             `json:"title"`
+	ArchivedAt pgtype.Timestamptz `json:"archived_at"`
+}
+
+func (q *Queries) GetWorkItemForRouting(ctx context.Context, arg GetWorkItemForRoutingParams) (GetWorkItemForRoutingRow, error) {
+	row := q.db.QueryRow(ctx, getWorkItemForRouting, arg.WorkItemID, arg.TenantID)
+	var i GetWorkItemForRoutingRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Kind,
+		&i.Title,
+		&i.ArchivedAt,
+	)
+	return i, err
+}
+
 const getWorkItemRoomLink = `-- name: GetWorkItemRoomLink :one
 SELECT work_item_id, tenant_id, link_type, room_id, origin_message_id,
        linked_by_actor_id, created_at
@@ -134,6 +213,147 @@ func (q *Queries) GetWorkItemRoomLink(ctx context.Context, arg GetWorkItemRoomLi
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const listActiveWorkItemBoundRooms = `-- name: ListActiveWorkItemBoundRooms :many
+SELECT link.work_item_id,
+       link.link_type,
+       link.room_id,
+       link.created_at,
+       item.kind AS work_item_kind,
+       coalesce(room.side_chat_of_room_id, '')::text AS side_chat_of_room_id,
+       coalesce(room.side_chat_kind, '')::text AS side_chat_kind,
+       room.archived_at
+FROM work_item_room_links link
+JOIN work_items item
+  ON item.id = link.work_item_id
+ AND item.tenant_id = link.tenant_id
+JOIN rooms room
+  ON room.id = link.room_id
+ AND room.tenant_id = link.tenant_id
+WHERE link.tenant_id = $1::text
+  AND link.work_item_id = $2::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+ORDER BY link.created_at ASC, link.room_id ASC
+`
+
+type ListActiveWorkItemBoundRoomsParams struct {
+	TenantID   string `json:"tenant_id"`
+	WorkItemID string `json:"work_item_id"`
+}
+
+type ListActiveWorkItemBoundRoomsRow struct {
+	WorkItemID       string             `json:"work_item_id"`
+	LinkType         string             `json:"link_type"`
+	RoomID           string             `json:"room_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	WorkItemKind     string             `json:"work_item_kind"`
+	SideChatOfRoomID string             `json:"side_chat_of_room_id"`
+	SideChatKind     string             `json:"side_chat_kind"`
+	ArchivedAt       pgtype.Timestamptz `json:"archived_at"`
+}
+
+func (q *Queries) ListActiveWorkItemBoundRooms(ctx context.Context, arg ListActiveWorkItemBoundRoomsParams) ([]ListActiveWorkItemBoundRoomsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveWorkItemBoundRooms, arg.TenantID, arg.WorkItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveWorkItemBoundRoomsRow{}
+	for rows.Next() {
+		var i ListActiveWorkItemBoundRoomsRow
+		if err := rows.Scan(
+			&i.WorkItemID,
+			&i.LinkType,
+			&i.RoomID,
+			&i.CreatedAt,
+			&i.WorkItemKind,
+			&i.SideChatOfRoomID,
+			&i.SideChatKind,
+			&i.ArchivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveWorkItemBoundRoomsForAgent = `-- name: ListActiveWorkItemBoundRoomsForAgent :many
+SELECT link.work_item_id,
+       link.link_type,
+       link.room_id,
+       link.created_at,
+       item.kind AS work_item_kind,
+       coalesce(room.side_chat_of_room_id, '')::text AS side_chat_of_room_id,
+       coalesce(room.side_chat_kind, '')::text AS side_chat_kind,
+       room.archived_at
+FROM work_item_room_links link
+JOIN work_items item
+  ON item.id = link.work_item_id
+ AND item.tenant_id = link.tenant_id
+JOIN rooms room
+  ON room.id = link.room_id
+ AND room.tenant_id = link.tenant_id
+JOIN active_room_members member
+  ON member.room_id = room.id
+ AND member.tenant_id = room.tenant_id
+ AND member.actor_id = $1::text
+WHERE link.tenant_id = $2::text
+  AND link.work_item_id = $3::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+ORDER BY link.created_at ASC, link.room_id ASC
+`
+
+type ListActiveWorkItemBoundRoomsForAgentParams struct {
+	AgentActorID string `json:"agent_actor_id"`
+	TenantID     string `json:"tenant_id"`
+	WorkItemID   string `json:"work_item_id"`
+}
+
+type ListActiveWorkItemBoundRoomsForAgentRow struct {
+	WorkItemID       string             `json:"work_item_id"`
+	LinkType         string             `json:"link_type"`
+	RoomID           string             `json:"room_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	WorkItemKind     string             `json:"work_item_kind"`
+	SideChatOfRoomID string             `json:"side_chat_of_room_id"`
+	SideChatKind     string             `json:"side_chat_kind"`
+	ArchivedAt       pgtype.Timestamptz `json:"archived_at"`
+}
+
+func (q *Queries) ListActiveWorkItemBoundRoomsForAgent(ctx context.Context, arg ListActiveWorkItemBoundRoomsForAgentParams) ([]ListActiveWorkItemBoundRoomsForAgentRow, error) {
+	rows, err := q.db.Query(ctx, listActiveWorkItemBoundRoomsForAgent, arg.AgentActorID, arg.TenantID, arg.WorkItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveWorkItemBoundRoomsForAgentRow{}
+	for rows.Next() {
+		var i ListActiveWorkItemBoundRoomsForAgentRow
+		if err := rows.Scan(
+			&i.WorkItemID,
+			&i.LinkType,
+			&i.RoomID,
+			&i.CreatedAt,
+			&i.WorkItemKind,
+			&i.SideChatOfRoomID,
+			&i.SideChatKind,
+			&i.ArchivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listWorkItemRoomLinksByItems = `-- name: ListWorkItemRoomLinksByItems :many

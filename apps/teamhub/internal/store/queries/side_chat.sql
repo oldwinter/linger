@@ -91,6 +91,14 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       coalesce((
+         SELECT link.work_item_id
+         FROM work_item_room_links link
+         WHERE link.tenant_id = sc.tenant_id
+           AND link.room_id = sc.id
+         ORDER BY (link.link_type = 'work') DESC, link.created_at ASC
+         LIMIT 1
+       ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
@@ -204,6 +212,14 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       coalesce((
+         SELECT link.work_item_id
+         FROM work_item_room_links link
+         WHERE link.tenant_id = sc.tenant_id
+           AND link.room_id = sc.id
+         ORDER BY (link.link_type = 'work') DESC, link.created_at ASC
+         LIMIT 1
+       ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,
@@ -310,6 +326,14 @@ SELECT sc.id, sc.tenant_id, sc.side_chat_of_room_id::text AS side_chat_of_room_i
        sc.side_chat_kind, sc.memory_excluded, sc.mute_notifications,
        sc.name AS title,
        coalesce(sc.forked_from_message_id, '')::text AS forked_from_message_id,
+       coalesce((
+         SELECT link.work_item_id
+         FROM work_item_room_links link
+         WHERE link.tenant_id = sc.tenant_id
+           AND link.room_id = sc.id
+         ORDER BY (link.link_type = 'work') DESC, link.created_at ASC
+         LIMIT 1
+       ), '')::text AS bound_work_item_id,
        sc.quick_ask_ephemeral,
        coalesce(sc.reasoning_effort_override, '')::text AS reasoning_effort_override,
        sc.created_at, sc.updated_at, sc.archived_at,

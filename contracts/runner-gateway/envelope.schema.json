@@ -402,7 +402,8 @@
         "antigravity_model_source",
         "runner_draining",
         "routine_precheck",
-        "look_around_probe"
+        "look_around_probe",
+        "agent_task_worktree"
       ]
     },
     "ReasoningEffort": {
@@ -8675,6 +8676,55 @@
         }
       }
     },
+    "WorktreeIsolation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "task_id"],
+      "description": "Requests an isolated Git worktree for a native Agent Task under <StateDirectory>/worktrees/agent-tasks/<task_id>. Sent only to Computer 0.82.0 and later.",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "task_id": {
+          "$ref": "#/$defs/Id"
+        },
+        "base_branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      }
+    },
+    "WorktreeSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "head_sha", "changed_files_count"],
+      "description": "Compact deterministic Git summary captured from an Agent Task's isolated worktree upon completion. Sent only after a runner.welcome whose service_features names agent_task_worktree.",
+      "properties": {
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "head_sha": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "changed_files_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "diff_stat": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "dirty": {
+          "type": "boolean"
+        }
+      }
+    },
     "ContextRunContext": {
       "type": "object",
       "additionalProperties": false,
@@ -8699,6 +8749,9 @@
           "type": "string",
           "enum": ["default", "read_only_sweep"],
           "description": "Hard local permission policy mode enforced by the Daemon for this Run. read_only_sweep restricts execution to read-only file inspection, strict allowlisted read-only git/gh/teamhub commands, and suggestion creation."
+        },
+        "worktree_isolation": {
+          "$ref": "#/$defs/WorktreeIsolation"
         },
         "execution_run_ref": {
           "$ref": "#/$defs/Id"
@@ -10651,6 +10704,9 @@
         },
         "usage": {
           "$ref": "#/$defs/RunUsage"
+        },
+        "worktree_summary": {
+          "$ref": "#/$defs/WorktreeSummary"
         }
       }
     },

@@ -769,12 +769,14 @@ func (s *Service) DeleteBindingForAgent(ctx context.Context, authz agentauth.Aut
 	return nil
 }
 
-// ListConversationLinks lists bidirectional external thread links for an Agent.
+// ListConversationLinks lists bidirectional external thread links for an Agent,
+// optionally filtered to a single bound Work Item ID.
 func (s *Service) ListConversationLinks(
 	ctx context.Context,
 	accountID, tenantID, agentActorID string,
 	includeMuted bool,
 	limit int,
+	workItemID ...string,
 ) ([]ConversationLink, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrNotFound
@@ -789,7 +791,7 @@ func (s *Service) ListConversationLinks(
 	} else if err != nil {
 		return nil, err
 	}
-	return s.listLinks(ctx, queries, tenantID, agentActorID, includeMuted, limit)
+	return s.listLinks(ctx, queries, tenantID, agentActorID, includeMuted, limit, firstWorkItemFilter(workItemID...))
 }
 
 // ListConversationLinksForAgent lists external thread links via Agent CLI.
@@ -799,12 +801,13 @@ func (s *Service) ListConversationLinksForAgent(
 	token string,
 	includeMuted bool,
 	limit int,
+	workItemID ...string,
 ) ([]ConversationLink, error) {
 	auth, err := authz.Authorize(ctx, token, ActionListExternalLinks)
 	if err != nil {
 		return nil, err
 	}
-	return s.listLinks(ctx, store.New(s.pool), auth.TenantID, auth.AgentActorID, includeMuted, limit)
+	return s.listLinks(ctx, store.New(s.pool), auth.TenantID, auth.AgentActorID, includeMuted, limit, firstWorkItemFilter(workItemID...))
 }
 
 func (s *Service) listLinks(
@@ -813,6 +816,7 @@ func (s *Service) listLinks(
 	tenantID, agentActorID string,
 	includeMuted bool,
 	limit int,
+	workItemID string,
 ) ([]ConversationLink, error) {
 	if limit <= 0 {
 		limit = DefaultLinkListLimit
@@ -824,6 +828,7 @@ func (s *Service) listLinks(
 		TenantID:     tenantID,
 		AgentActorID: agentActorID,
 		IncludeMuted: includeMuted,
+		WorkItemID:   workItemID,
 		PageLimit:    int32(limit),
 	})
 	if err != nil {
@@ -1239,7 +1244,11 @@ func (s *Service) routeVerifiedPayload(
 	// Authorized trigger (Owner or active allowlisted external asker).
 	var targetRoomID string
 	if hasExistingLink {
-		targetRoomID = existingLink.RoomID
+		var routeErr error
+		targetRoomID, routeErr = s.resolveExistingLinkTargetRoom(ctx, queries, binding.TenantID, binding.AgentActorID, existingLink)
+		if routeErr != nil {
+			return InboundOutcome{}, routeErr
+		}
 	} else {
 		var roomErr error
 		targetRoomID, roomErr = s.resolveSponsorRoom(ctx, binding, agentInfo.SponsorActorID)

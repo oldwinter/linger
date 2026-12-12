@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as waitForAdmission } from "node:timers/promises";
 import { LocalComputerOfflineError } from "./local-computer-management.js";
 import { mapLocalRuntimeHistory } from "./local-runtime-history.js";
+import { toContextRunContext, toRemoteRunResult } from "./remote-run-wire.js";
 import type {
   AgentInput,
   AgentProvider,
@@ -135,6 +136,7 @@ export interface RemoteRuntimeProviderOptions {
   readonly instructionTier?: InstructionTier;
   /** Enables Runtime stop-hook checks on this Context's Runs and prepares. */
   readonly stopHook?: true;
+  readonly worktreeIsolation?: ContextRunContext["worktree_isolation"];
   readonly contextRunResources: RemoteContextRunResourceResolver;
   readonly debugInspector?: RunnerContextDebugInspector;
   readonly debugRunnerRevision?: number | (() => number);
@@ -170,6 +172,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
   readonly #runtime: RuntimeConfig;
   readonly #instructionTier?: InstructionTier;
   readonly #stopHook: boolean;
+  readonly #worktreeIsolation?: ContextRunContext["worktree_isolation"];
   readonly #contextRunResources: RemoteContextRunResourceResolver;
   readonly #debugInspector?: RunnerContextDebugInspector;
   readonly #debugRunnerRevision?: number | (() => number);
@@ -256,6 +259,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
     this.#prepareReasoningEffortOverride = options.reasoningEffortOverride;
     this.#instructionTier = options.instructionTier;
     this.#stopHook = options.stopHook === true;
+    this.#worktreeIsolation = options.worktreeIsolation;
     this.#contextRunResources = options.contextRunResources;
     this.#debugInspector = options.debugInspector;
     this.#debugRunnerRevision = options.debugRunnerRevision;
@@ -1132,7 +1136,7 @@ export class RemoteRuntimeProvider implements AgentProvider {
     spec.signal?.throwIfAborted();
     return {
       run_context: {
-        ...toContextRunContext(context),
+        ...toContextRunContext(context, this.#worktreeIsolation),
         ...(spec.beforeYieldResume ? { resume_after_yield: true } : {}),
         ...this.#runAuthorization(),
         ...(spec.onStopHook ? { stop_hook: true } : {}),
@@ -1291,7 +1295,7 @@ class RemoteAgentRun implements AgentRun {
         throw new Error("Local Runtime stream and result response disagree");
       }
       replaceOpaqueObject(this.#session, runResult.session);
-      return { finalResponse: runResult.final_response };
+      return toRemoteRunResult(runResult);
     } catch (error) {
       if (error instanceof ProviderRunYieldedError)
         replaceOpaqueObject(this.#session, error.session);
@@ -1558,10 +1562,3 @@ const toSessionOptions = (options: ProviderSessionOptions): SessionOptions => {
       : { developer_instructions: options.developerInstructions }),
   };
 };
-
-const toContextRunContext = (
-  context: ProviderRunContext,
-): ContextRunContext => ({
-  execution_run_ref: context.executionRunRef,
-  source_inbox_ids: [...context.sourceInboxIds],
-});

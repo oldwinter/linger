@@ -298,6 +298,11 @@ agentExternalConversationLinks:
           type: integer
           minimum: 1
           maximum: 200
+      - name: work_item_id
+        in: query
+        description: Optional Work Item ID filter returning only external threads bound to that Work Item.
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
     responses:
       "200":
         description: Linked external conversation threads with Open in Linger deep links.
@@ -382,5 +387,48 @@ agentExternalConversationContext:
               $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationContextListResponse"
       "401":
         $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentExternalConversationBindWorkItem:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: linkId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: bindAgentExternalThreadWorkItem
+    summary: Bind a linked external conversation thread to a Work Item and route it to that Work Item's dedicated Room or Side Chat when present.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalThreadBindWorkItemRequest"
+    responses:
+      "200":
+        description: Updated external conversation link bound to the Work Item.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLink"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
       "404":
         $ref: "../components/common.yaml#/components/responses/NotFound"

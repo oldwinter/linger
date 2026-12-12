@@ -58,6 +58,9 @@ components:
           minimum: 0
         forked_from_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        bound_work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional Work Item ID explicitly bound to this Side Chat via work_item_room_links.
         created_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
@@ -123,6 +126,12 @@ components:
           description: >-
             Optional per-Side-Chat reasoning effort override while keeping the
             Agent's primary model and harness.
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Optional Work Item ID to bind this standard Side Chat to via
+            work_item_room_links so item-bound routing resolves deterministically
+            to this dedicated Side Chat. Not permitted on btw Side Cabins.
     SideChatUpdateRequest:
       type: object
       additionalProperties: false

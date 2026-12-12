@@ -39,23 +39,24 @@ type ContextRef struct {
 
 // Context is the persisted execution context and its resolved metadata.
 type Context struct {
-	Ref                     ContextRef  `json:"ref"`
-	ContextKey              string      `json:"context_key"`
-	TenantID                string      `json:"tenant_id"`
-	AgentActorID            string      `json:"agent_actor_id"`
-	RoomKind                string      `json:"room_kind,omitempty"`
-	RoomChannel             string      `json:"room_channel,omitempty"`
-	SideChatOfRoomID        string      `json:"side_chat_of_room_id,omitempty"`
-	ForkedFromMessageID     string      `json:"forked_from_message_id,omitempty"`
-	TaskSkills              []TaskSkill `json:"task_skills,omitempty"`
-	TaskThinkingEffort      string      `json:"task_thinking_effort,omitempty"`
-	ReasoningEffortOverride string      `json:"reasoning_effort_override,omitempty"`
-	MembershipEpochID       string      `json:"membership_epoch_id,omitempty"`
-	TargetResidency         string      `json:"target_residency"`
-	StateRevision           int64       `json:"state_revision"`
-	NextInputSequence       int64       `json:"next_input_sequence"`
-	TerminalReason          string      `json:"terminal_reason,omitempty"`
-	TerminatedAt            *time.Time  `json:"terminated_at,omitempty"`
+	Ref                     ContextRef    `json:"ref"`
+	ContextKey              string        `json:"context_key"`
+	TenantID                string        `json:"tenant_id"`
+	AgentActorID            string        `json:"agent_actor_id"`
+	RoomKind                string        `json:"room_kind,omitempty"`
+	RoomChannel             string        `json:"room_channel,omitempty"`
+	SideChatOfRoomID        string        `json:"side_chat_of_room_id,omitempty"`
+	ForkedFromMessageID     string        `json:"forked_from_message_id,omitempty"`
+	TaskSkills              []TaskSkill   `json:"task_skills,omitempty"`
+	TaskThinkingEffort      string        `json:"task_thinking_effort,omitempty"`
+	TaskWorktree            *TaskWorktree `json:"task_worktree,omitempty"`
+	ReasoningEffortOverride string        `json:"reasoning_effort_override,omitempty"`
+	MembershipEpochID       string        `json:"membership_epoch_id,omitempty"`
+	TargetResidency         string        `json:"target_residency"`
+	StateRevision           int64         `json:"state_revision"`
+	NextInputSequence       int64         `json:"next_input_sequence"`
+	TerminalReason          string        `json:"terminal_reason,omitempty"`
+	TerminatedAt            *time.Time    `json:"terminated_at,omitempty"`
 	// SharedTaskScope names the shared Task directory this Context reads
 	// (Room Meta) or writes (alter_ego of a Meta-coordinated Task, including
 	// cross-Agent specialist delegation within the same Sponsor).
@@ -69,6 +70,12 @@ type TaskSkill struct {
 	Name           string `json:"name"`
 	Description    string `json:"description"`
 	ThinkingEffort string `json:"thinking_effort,omitempty"`
+}
+
+// TaskWorktree is the frozen isolated Git worktree specification for a Task's AlterEgo.
+type TaskWorktree struct {
+	Enabled    bool   `json:"enabled"`
+	BaseBranch string `json:"base_branch,omitempty"`
 }
 
 // CompactionState records durable periodic compaction cycle progress for an Execution Context.

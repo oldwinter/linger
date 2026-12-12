@@ -40,6 +40,13 @@ func usesMinimalSkillIndex(spec RunSpec) bool {
 	return piCompactSkillsByDefault || (spec.ContextWindow > 0 && spec.ContextWindow <= piMinimalSkillsMaxContextWindow)
 }
 
+func (s RunSpec) effectiveSkillsDir() string {
+	if s.SkillsDir != "" {
+		return s.SkillsDir
+	}
+	return s.Dir
+}
+
 // piEffectiveSystemPrompt returns spec.SystemPrompt with the compact skill
 // index appended at the end (after StaticPrefixEndMarker) so warmup and real
 // runs share an identical static KV prefix.
@@ -47,7 +54,8 @@ func piEffectiveSystemPrompt(spec RunSpec) string {
 	if !usesMinimalSkillIndex(spec) {
 		return spec.SystemPrompt
 	}
-	index := piMinimalSkillIndex(spec.Dir)
+	skillsDir := spec.effectiveSkillsDir()
+	index, _ := compactSkillIndexForAllowedWithBase(skillsDir, spec.Dir, nil)
 	if index == "" {
 		return spec.SystemPrompt
 	}
@@ -67,6 +75,10 @@ func piMinimalSkillIndex(dir string) string {
 // allowed are included, and the returned map records which skill names were
 // materialized into the index.
 func compactSkillIndexForAllowed(dir string, allowed []string) (string, map[string]bool) {
+	return compactSkillIndexForAllowedWithBase(dir, dir, allowed)
+}
+
+func compactSkillIndexForAllowedWithBase(dir, workDir string, allowed []string) (string, map[string]bool) {
 	if strings.TrimSpace(dir) == "" {
 		return "", nil
 	}
@@ -114,7 +126,11 @@ func compactSkillIndexForAllowed(dir string, allowed []string) (string, map[stri
 		return "", nil
 	}
 	slices.Sort(lines)
-	return "<skills>\nRead .agents/skills/<name>/SKILL.md when a task matches:\n" + strings.Join(lines, "\n") + "\n</skills>", indexed
+	skillPathPattern := ".agents/skills/<name>/SKILL.md"
+	if workDir != "" && dir != workDir {
+		skillPathPattern = filepath.ToSlash(filepath.Join(dir, ".agents", "skills")) + "/<name>/SKILL.md"
+	}
+	return "<skills>\nRead " + skillPathPattern + " when a task matches:\n" + strings.Join(lines, "\n") + "\n</skills>", indexed
 }
 
 func piSkillHintFromMarkdown(skillFile string) string {

@@ -28,7 +28,8 @@ type currentAttemptRuns struct {
 	profileID      string
 	canceled       bool
 	// lastRun is the Local Run whose reply reports the Task when it goes idle.
-	lastRun participantRun
+	lastRun         participantRun
+	worktreeSummary *TaskWorktreeSummary
 }
 
 // reconcileTaskAttempt reduces only PostgreSQL-authoritative facts for the
@@ -283,6 +284,10 @@ func inspectCurrentAttemptRuns(input store.TaskInputRevision, effects []store.Ta
 			if rt := strings.TrimSpace(terminal.RuntimeType); rt != "" && result.runtimeType == "" {
 				result.runtimeType = rt
 			}
+			if terminal.WorktreeSummary != nil && result.worktreeSummary == nil {
+				copied := *terminal.WorktreeSummary
+				result.worktreeSummary = &copied
+			}
 		case "failed":
 			code := strings.TrimSpace(terminal.TerminalCode)
 			msg := strings.TrimSpace(terminal.TerminalMessage)
@@ -384,14 +389,21 @@ func settleTaskTurn(
 		if reply = strings.TrimSpace(reply); reply == "" {
 			reply = "(no reply)"
 		}
+		if wtNote := FormatWorktreeSummaryNote(runs.worktreeSummary); wtNote != "" {
+			reply = reply + "\n\n" + wtNote
+		}
 		// The Meta reads what to do, then the AlterEgo's own words as their
 		// own report, the one a live call tells as the Task's latest.
 		reports = []string{"Task " + snapshot.Title + " (" + input.TaskID + ") is idle. " + taskDoneReminder(input.TaskID, snapshot.Quiet), reply}
 	}
-	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, workItemState, resolution, status, reason, "", "", reports, map[string]any{
+	factPayload := map[string]any{
 		"attempt_id": attempt.ID, "input_revision": attempt.CurrentInputRevision,
 		"agent_run_ref": lastRun.AgentRunRef, "pending_approvals": len(pending),
-	})
+	}
+	if runs.worktreeSummary != nil {
+		factPayload["worktree_summary"] = runs.worktreeSummary
+	}
+	return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input, workItemState, resolution, status, reason, "", "", reports, factPayload)
 }
 
 // taskDoneReminder asks the Meta to hand a finished Task's result to the user

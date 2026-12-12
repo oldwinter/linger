@@ -267,6 +267,7 @@ FROM external_conversation_links
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
   AND (sqlc.arg(include_muted)::boolean OR muted_at IS NULL)
+  AND (sqlc.arg(work_item_id)::text = '' OR task_id = sqlc.arg(work_item_id)::text)
 ORDER BY updated_at DESC, id DESC
 LIMIT sqlc.arg(page_limit)::int;
 
@@ -317,6 +318,7 @@ VALUES (
 ON CONFLICT (tenant_id, agent_actor_id, provider, workspace_id, channel_id, thread_id)
 DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
+    room_id = EXCLUDED.room_id,
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
     trigger_external_user_id = EXCLUDED.trigger_external_user_id,
@@ -328,6 +330,23 @@ DO UPDATE SET
     END,
     last_inbound_at = now(),
     updated_at = now()
+RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
+          channel_id, thread_id, room_id, thread_root_message_id, task_id,
+          trigger_external_user_id, trigger_display_name, triggered_by_owner,
+          external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
+          created_at, updated_at;
+
+-- name: BindExternalConversationLinkWorkItem :one
+UPDATE external_conversation_links
+SET task_id = sqlc.arg(work_item_id)::text,
+    room_id = CASE
+        WHEN sqlc.arg(resolved_room_id)::text <> '' THEN sqlc.arg(resolved_room_id)::text
+        ELSE room_id
+    END,
+    updated_at = now()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
 RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
           channel_id, thread_id, room_id, thread_root_message_id, task_id,
           trigger_external_user_id, trigger_display_name, triggered_by_owner,

@@ -51,27 +51,28 @@ type OperationSpec struct {
 	SupportsPrestartRuntimeStages bool
 	// TeamHubCLIBin is the bundled TeamHub CLI directory; its command manifest
 	// names the TeamHub commands that run without review.
-	TeamHubCLIBin        string
-	PrepareNativeResume  *native.NativeResumeMeasurement
-	OperationKind        string
-	Provider             string
-	ExecutablePath       string
-	WorkingDirectory     string
-	Model                string
-	DefaultModel         string
-	OfferedModels        []string
-	LocalEngine          string
-	Prompt               string
-	ResumeSessionID      string
-	PreviousSession      *PreviousSession
-	Timeout              time.Duration
-	Environment          map[string]string
-	ExtraArgs            []string
-	CustomArgs           []string
-	MCPConfig            json.RawMessage
-	MCPRelays            json.RawMessage
-	MCPReady             func(context.Context) error
-	TrustedLocalMCPTools []string
+	TeamHubCLIBin                           string
+	PrepareNativeResume                     *native.NativeResumeMeasurement
+	OperationKind                           string
+	Provider                                string
+	ExecutablePath                          string
+	WorkingDirectory, CLIWorkspaceDirectory string
+	WorktreeIsolation                       *WorktreeBinding
+	Model                                   string
+	DefaultModel                            string
+	OfferedModels                           []string
+	LocalEngine                             string
+	Prompt                                  string
+	ResumeSessionID                         string
+	PreviousSession                         *PreviousSession
+	Timeout                                 time.Duration
+	Environment                             map[string]string
+	ExtraArgs                               []string
+	CustomArgs                              []string
+	MCPConfig                               json.RawMessage
+	MCPRelays                               json.RawMessage
+	MCPReady                                func(context.Context) error
+	TrustedLocalMCPTools                    []string
 	// LocalEvidence describes the target of a local browser or desktop
 	// call for the permission review.
 	LocalEvidence func(ctx context.Context, tool, input string) *permission.Evidence
@@ -790,7 +791,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 
 		case "claude":
 			var inherited []string
-			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.WorkingDirectory, environment, func() error {
+			inherited, capabilityErr = localworkspace.ConfigureClaudeContextHome(runtimeHome.Path, spec.ContextWorkspaceDir(), environment, func() error {
 				return retireClaudeResident(runtimeHome.Path)
 			})
 			if capabilityErr == nil && spec.ExternalGateway != nil && strings.TrimSpace(spec.ExternalGateway.AnthropicBaseURL) != "" {
@@ -993,6 +994,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			DisableMicroPrefix:    e.DisableMicroPrefix,
 			RuntimeHome:           runtimeHomePath,
 			Dir:                   spec.WorkingDirectory,
+			SkillsDir:             spec.ContextWorkspaceDir(),
 			SharedTaskLink:        permission.CodexTaskLink{Path: spec.SharedTask.WritableTaskLink, Target: spec.SharedTask.WritableTaskRoot},
 			Model:                 spec.Model,
 			DefaultModel:          spec.DefaultModel,
@@ -1513,16 +1515,7 @@ func buildOperationSandboxPolicy(
 	if spec.OperationKind != "run.start" {
 		return nil, sandbox.ApplyOptions{}
 	}
-	var readOnlyPaths []string
-	if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
-		if readOnlySweep {
-			readOnlyPaths = append(readOnlyPaths, spec.WorkingDirectory)
-		}
-		teamhubCLIDir := filepath.Join(spec.WorkingDirectory, ".teamhub", "cli")
-		if _, err := os.Lstat(teamhubCLIDir); err == nil {
-			readOnlyPaths = append(readOnlyPaths, teamhubCLIDir)
-		}
-	}
+	readOnlyPaths := appendContextWorkspaceReadOnlyPaths(nil, spec, readOnlySweep)
 	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
 		switch spec.Provider {
 		case "codex":
@@ -1554,6 +1547,7 @@ func buildOperationSandboxPolicy(
 		if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
 			writablePaths = append(writablePaths, spec.WorkingDirectory)
 		}
+		writablePaths = appendWorktreeWritablePaths(writablePaths, spec)
 		if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
 			writablePaths = append(writablePaths, runtimeHomePath)
 		}

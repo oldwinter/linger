@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +48,8 @@ func exportPreviousContext(ctx context.Context, runtimeHomeRoot string, spec Ope
 	if spec.OperationKind != "run.start" || spec.ResumeSessionID != "" || spec.PreviousSession == nil {
 		return "", false
 	}
-	if spec.WorkingDirectory == "" {
+	contextDir := spec.ContextWorkspaceDir()
+	if contextDir == "" {
 		return "", false
 	}
 	prev := spec.PreviousSession
@@ -92,9 +94,12 @@ func exportPreviousContext(ctx context.Context, runtimeHomeRoot string, spec Ope
 	if !ok {
 		return "", false
 	}
-	relPath, err := writePreviousContextFile(ctx, spec.WorkingDirectory, markdown)
+	relPath, err := writePreviousContextFile(ctx, contextDir, markdown)
 	if err != nil {
 		return "", false
+	}
+	if contextDir != spec.WorkingDirectory {
+		return filepath.Join(contextDir, filepath.FromSlash(relPath)), true
 	}
 	return relPath, true
 }

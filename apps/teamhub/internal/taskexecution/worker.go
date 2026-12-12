@@ -41,13 +41,25 @@ type recordAgentTurnFailurePayload struct {
 }
 
 type participantTerminal struct {
-	AgentRunRef     string `json:"agent_run_ref"`
-	Status          string `json:"status"`
-	TerminalCode    string `json:"terminal_code,omitempty"`
-	TerminalMessage string `json:"terminal_message,omitempty"`
-	RuntimeType     string `json:"runtime_type,omitempty"`
-	QuotaResetsAt   string `json:"quota_resets_at,omitempty"`
-	ProfileID       string `json:"profile_id,omitempty"`
+	AgentRunRef     string               `json:"agent_run_ref"`
+	Status          string               `json:"status"`
+	TerminalCode    string               `json:"terminal_code,omitempty"`
+	TerminalMessage string               `json:"terminal_message,omitempty"`
+	RuntimeType     string               `json:"runtime_type,omitempty"`
+	QuotaResetsAt   string               `json:"quota_resets_at,omitempty"`
+	ProfileID       string               `json:"profile_id,omitempty"`
+	WorktreeSummary *TaskWorktreeSummary `json:"worktree_summary,omitempty"`
+}
+
+func participantTerminalsEqual(left, right participantTerminal) bool {
+	return left.AgentRunRef == right.AgentRunRef &&
+		left.Status == right.Status &&
+		left.TerminalCode == right.TerminalCode &&
+		left.TerminalMessage == right.TerminalMessage &&
+		left.RuntimeType == right.RuntimeType &&
+		left.QuotaResetsAt == right.QuotaResetsAt &&
+		left.ProfileID == right.ProfileID &&
+		worktreeSummariesEqual(left.WorktreeSummary, right.WorktreeSummary)
 }
 
 type recordAgentTerminalPayload struct {
@@ -549,7 +561,12 @@ func recordAgentTerminal(ctx context.Context, queries *store.Queries, input Work
 				return ErrInvalid
 			}
 		}
-		if old, ok := existing[terminal.AgentRunRef]; ok && old != terminal {
+		normalizedSummary, summaryErr := normalizeWorktreeSummary(terminal.WorktreeSummary)
+		if summaryErr != nil {
+			return ErrInvalid
+		}
+		terminal.WorktreeSummary = normalizedSummary
+		if old, ok := existing[terminal.AgentRunRef]; ok && !participantTerminalsEqual(old, terminal) {
 			return ErrConflict
 		}
 		existing[terminal.AgentRunRef] = terminal

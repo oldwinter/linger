@@ -20,6 +20,10 @@ import {
   values,
 } from "./command-input.js";
 import { parseActorReferences } from "./content-segments.js";
+import {
+  parseTaskWorktreeFlags,
+  taskCreateOptions,
+} from "./task-worktree-flags.js";
 import { CliError } from "./errors.js";
 import {
   conflictingFlags,
@@ -1530,19 +1534,7 @@ const taskCreate = definition(
   ["task", "create"],
   "create_task",
   "Delegate a Task to your own AlterEgo or an active General Agent owned by your Sponsor; it starts at once, no approval is requested.",
-  {
-    "--name": flag("Short Task title, 1-120 characters."),
-    "--requirement": flag(
-      "Self-contained plain-text brief: the work, the Room context it needs, Document IDs or file paths, the completion standard and what to report.",
-    ),
-    "--requirement-file": flag(
-      "Read the requirement from a UTF-8 file, or - for stdin.",
-    ),
-    "--agent-id": flag(
-      'Optional active General Agent Actor ID owned by your Sponsor to run this Task under its specialist identity; omit or pass "self" for your own AlterEgo.',
-    ),
-    "--skill": flag("Effective Skill name. Repeat for up to 10 Skills.", true),
-  },
+  taskCreateOptions,
   async (args, reader) => {
     assertPositionals(args, 0);
     const inline = option(args, "--requirement");
@@ -1555,6 +1547,7 @@ const taskCreate = definition(
         requirement: inline ?? (await reader.text(file!, "--requirement-file")),
         ...optional("agent_id", option(args, "--agent-id")),
         ...(skills.length ? { skills } : {}),
+        ...parseTaskWorktreeFlags(args),
       }),
     };
   },
