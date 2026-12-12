@@ -28,12 +28,12 @@ import {
   parseConsolidatePromptMetadata,
   runStage0Salvage,
   verifyConsolidateCandidate,
+  withConsolidateMemoryLimit,
 } from "./coordinator-tidyup.js";
 import type {
   ApplyMemoryLineOpsResult,
   BlockedResurrection,
 } from "./tidyup.js";
-import { isRecord } from "@linger/service-kit";
 import { sha256Hex } from "@linger/service-kit/node";
 
 // A failed maintenance step waits before retrying: 1, 2, 4 ... 60 minutes.
@@ -133,27 +133,6 @@ function consolidationMemoryLimit(
 
 function bytes(value: string): number {
   return Buffer.byteLength(value, "utf8");
-}
-
-/**
- * Normalizes a consolidation input so `max_memory_bytes` sits at the end with
- * the current enforced limit, covering both legacy checkpoints persisted
- * without the field and resumed checkpoints after a budget change.
- */
-function withConsolidateMemoryLimit(
-  prompt: string,
-  memoryLimit: number,
-): string {
-  try {
-    const parsed: unknown = JSON.parse(prompt);
-    if (isRecord(parsed)) {
-      const { max_memory_bytes: _previous, ...rest } = parsed;
-      return JSON.stringify({ ...rest, max_memory_bytes: memoryLimit });
-    }
-  } catch {
-    // Non-JSON legacy checkpoint: leave untouched.
-  }
-  return prompt;
 }
 
 /**
@@ -460,7 +439,10 @@ export interface AgentMemoryHost {
 /** Reconciles derived memory through stateless model calls; never a Run. */
 export class AgentMemoryCoordinator {
   readonly #stop = new AbortController();
-  readonly #running = new Map<string, Promise<void>>();
+  readonly #running = new Map<
+    string,
+    { mode: PassMode; work: Promise<void> }
+  >();
   readonly #backoff = new Map<string, { until: number; failures: number }>();
   // Learned per-Agent input byte ceiling after a confirmed invalid_request
   // context-overflow failure. Reset when contextWindow changes and gradually
@@ -573,8 +555,6 @@ export class AgentMemoryCoordinator {
 
   #wake(agentId: string, signature?: string, force = false): Promise<void> {
     if (this.#stop.signal.aborted) return Promise.resolve();
-    const running = this.#running.get(agentId);
-    if (running) return running;
     const backoff = this.#backoff.get(agentId);
     if (backoff && backoff.until > this.#now()) return Promise.resolve();
     const runs = this.#runs.get(agentId) ?? 0;
@@ -585,6 +565,18 @@ export class AgentMemoryCoordinator {
         : runs >= RUNS_PER_EXTRACTION
           ? "extract"
           : "resume";
+    const running = this.#running.get(agentId);
+    if (running) {
+      if (
+        running.mode === "consolidate" ||
+        running.mode === mode ||
+        mode === "resume"
+      )
+        return running.work;
+      // Re-enter after cleanup so overlapping upgrades share one follow-up
+      // and still respect shutdown, failure backoff and the latest Run count.
+      return running.work.then(() => this.#wake(agentId, signature, force));
+    }
     const work = this.#advance(agentId, mode)
       .then((settled) => {
         this.#backoff.delete(agentId);
@@ -617,14 +609,14 @@ export class AgentMemoryCoordinator {
         this.#log(error, agentId);
       })
       .finally(() => this.#running.delete(agentId));
-    this.#running.set(agentId, work);
+    this.#running.set(agentId, { mode, work });
     return work;
   }
 
   async close(): Promise<void> {
     clearInterval(this.#timer);
     this.#stop.abort();
-    await Promise.all(this.#running.values());
+    await Promise.all([...this.#running.values()].map(({ work }) => work));
   }
 
   /**
