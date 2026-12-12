@@ -107,6 +107,7 @@ import {
 import { roomListMessages } from "./room-list.messages";
 import {
   RoomRailGlyph,
+  RailSearchButton,
   TerminalRailButton,
 } from "./primary-navigation/terminal-rail-button";
 import { navigationMessages } from "./room-navigation.messages";
@@ -1873,37 +1874,6 @@ function RailActionCenterButton({
           }
           data-testid="action-center-running-dot"
         />
-      ) : null}
-    </button>
-  );
-}
-
-function RailSearchButton({
-  expanded,
-  onClick,
-}: {
-  expanded: boolean;
-  onClick: () => void;
-}) {
-  const t = useT();
-  const shortcut = searchShortcutLabel();
-  return (
-    <button
-      aria-keyshortcuts="Control+k Meta+k"
-      aria-label={t(navigationMessages.search)}
-      className="room-rail-link flex cursor-pointer select-none items-center text-app-muted"
-      onClick={onClick}
-      title={t(navigationMessages.searchShortcut, { shortcut })}
-      type="button"
-    >
-      <RoomRailGlyph icon={Search01Icon} />
-      <span className="primary-navigation-label truncate">
-        {t(navigationMessages.search)}
-      </span>
-      {expanded ? (
-        <kbd className="ml-auto mr-2 hidden shrink-0 font-sans text-2xs text-app-subtle md:inline">
-          {shortcut}
-        </kbd>
       ) : null}
     </button>
   );
