@@ -439,12 +439,18 @@ export function buildAgentComputerMap(
   agents: readonly TeamHubTenantAgent[],
   directory: ComputerDirectoryIndex,
   availability?: readonly TeamHubTenantAgentAvailabilitySnapshot[],
+  includeSingleComputer = false,
 ): ReadonlyMap<string, AgentComputerIdentity> {
   const result = new Map<string, AgentComputerIdentity>();
   const hasRemoteTeammate = directory.computers.some(
     (computer) => computer.isRemoteTeammate,
   );
-  if (!directory.showMultiComputerUI && !hasRemoteTeammate) return result;
+  if (
+    !includeSingleComputer &&
+    !directory.showMultiComputerUI &&
+    !hasRemoteTeammate
+  )
+    return result;
 
   const availabilityByActorId = new Map<
     string,
@@ -468,7 +474,12 @@ export function buildAgentComputerMap(
     if (!computerId) continue;
     const computer = directory.byId.get(computerId);
     if (!computer) continue;
-    if (!directory.showMultiComputerUI && !computer.isRemoteTeammate) continue;
+    if (
+      !includeSingleComputer &&
+      !directory.showMultiComputerUI &&
+      !computer.isRemoteTeammate
+    )
+      continue;
     result.set(actorId, {
       computer,
       runtimeType: placement?.runtime_type ?? runtimeStatus?.runtime_type,
@@ -479,7 +490,12 @@ export function buildAgentComputerMap(
     if (result.has(actorId) || !runtimeStatus?.computer_id) continue;
     const computer = directory.byId.get(runtimeStatus.computer_id);
     if (!computer) continue;
-    if (!directory.showMultiComputerUI && !computer.isRemoteTeammate) continue;
+    if (
+      !includeSingleComputer &&
+      !directory.showMultiComputerUI &&
+      !computer.isRemoteTeammate
+    )
+      continue;
     result.set(actorId, {
       computer,
       runtimeType: runtimeStatus.runtime_type,

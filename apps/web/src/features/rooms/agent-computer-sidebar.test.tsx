@@ -581,3 +581,153 @@ describe("RoomSecondaryNavigation multi-computer grouping (Proposal A)", () => {
     ).toHaveLength(0);
   });
 });
+
+describe("Living UI in Room navigation", () => {
+  function view() {
+    return renderSidebar({
+      agents: [
+        makeAgent("agent-a", "Nova", "local"),
+        makeAgent("agent-b", "Nova", "remote"),
+        makeAgent("agent-c", "Iris", "local"),
+      ],
+      rooms: [
+        makeDirectRoom("nova-a", "agent-a", "Nova"),
+        makeDirectRoom("nova-b", "agent-b", "Nova"),
+        makeDirectRoom("iris", "agent-c", "Iris"),
+      ],
+      computers: [
+        makeComputer("local", "Studio"),
+        makeComputer("remote", "Laptop", "offline"),
+      ],
+    });
+  }
+  const open = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Try two layouts" }));
+    return within(
+      await screen.findByRole(
+        "dialog",
+        { name: /Agent sidebar/ },
+        { timeout: 5000 },
+      ),
+    );
+  };
+  it("compares real offline duplicates, previews the remote token and applies without opening the Room", async () => {
+    const { container } = view();
+    await waitFor(() =>
+      expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(
+        2,
+      ),
+    );
+    const dialog = await open();
+    const request = dialog.getByRole("textbox");
+    fireEvent.change(request, {
+      target: { value: "Show computers on collisions only" },
+    });
+    fireEvent.keyDown(request, {
+      key: "Enter",
+      isComposing: true,
+      keyCode: 229,
+    });
+    expect(dialog.queryByRole("searchbox")).toBeNull();
+    fireEvent.keyDown(request, { key: "Enter" });
+    const filter = dialog.getByRole("searchbox");
+    fireEvent.change(filter, { target: { value: "@Nova" } });
+    expect(
+      dialog.getAllByRole("button", { name: "Nova · Laptop" }),
+    ).toHaveLength(2);
+    fireEvent.click(
+      dialog.getAllByRole("button", { name: "Nova · Laptop" })[1]!,
+    );
+    expect(dialog.getByRole("status")).toHaveTextContent("@Nova (Laptop)");
+    expect(
+      dialog.getAllByRole("button", { name: "Nova · Laptop", pressed: true }),
+    ).toHaveLength(2);
+    fireEvent.change(filter, { target: { value: "@nothing" } });
+    expect(dialog.getAllByText("No matching Agents")).toHaveLength(2);
+    fireEvent.change(filter, { target: { value: "" } });
+    fireEvent.click(dialog.getByRole("button", { name: /A · Label/ }));
+    fireEvent.change(dialog.getByRole("textbox"), {
+      target: { value: "Option for every host" },
+    });
+    fireEvent.keyDown(dialog.getByRole("textbox"), { key: "Enter" });
+    fireEvent.click(dialog.getByRole("button", { name: "Try for 24 hours" }));
+    expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(0);
+    expect(container.querySelectorAll("[data-agent-host-tag]")).toHaveLength(2);
+    expect(container.querySelector("a[aria-current=page]")).toHaveAttribute(
+      "href",
+      expect.stringContaining("nova-a"),
+    );
+    fireEvent.keyDown(window, { key: "Alt", altKey: true });
+    expect(container.querySelectorAll("[data-agent-host-tag]")).toHaveLength(3);
+    fireEvent.blur(window);
+    expect(container.querySelectorAll("[data-agent-host-tag]")).toHaveLength(2);
+    const original = screen.getByRole("button", { name: "Hold for original" });
+    fireEvent.keyDown(original, { key: " " });
+    expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(2);
+    fireEvent.keyUp(original, { key: " " });
+    expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Trying A" }));
+    fireEvent.click(screen.getByRole("button", { name: /B · Group/ }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Keep on this device" }),
+    );
+    expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(2);
+    expect(
+      screen
+        .getByRole("link", { name: "Iris" })
+        .closest("[data-computer-group]"),
+    ).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Layout B" }));
+    fireEvent.click(screen.getByRole("button", { name: "Restore original" }));
+    expect(
+      screen
+        .getByRole("link", { name: "Iris" })
+        .closest("[data-computer-group]"),
+    ).not.toBeNull();
+  });
+
+  it("keeps samples, typed notes and suggestion drafts out of local preferences on cancel", async () => {
+    view();
+    const dialog = await open();
+    fireEvent.change(dialog.getByRole("textbox"), {
+      target: { value: "private draft" },
+    });
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Compare same-name layouts" }),
+    );
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Example · One offline" }),
+    );
+    expect(dialog.getAllByText("Offline").length).toBeGreaterThan(0);
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Example · Long names" }),
+    );
+    fireEvent.click(dialog.getByRole("button", { name: /B · Group/ }));
+    fireEvent.click(
+      dialog.getByRole("button", { name: "Suggest this layout" }),
+    );
+    const url = new URL(
+      dialog
+        .getByRole("link", { name: "Open draft on GitHub" })
+        .getAttribute("href")!,
+    );
+    expect(url.origin + url.pathname).toBe(
+      "https://github.com/oldwinter/linger/issues/new",
+    );
+    expect(url.searchParams.get("body")).toContain("I prefer B.");
+    expect(url.searchParams.get("body")).not.toMatch(
+      /private draft|agent-a|Studio|Laptop|Nova/,
+    );
+    const exported = dialog
+      .getByRole("link", { name: "Export JSON" })
+      .getAttribute("href")!;
+    expect(
+      JSON.parse(decodeURIComponent(exported.split(",")[1]!)),
+    ).toMatchObject([{ source: "ux-audit", change_kind: "feature" }]);
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Try two layouts" }),
+    ).toBeVisible();
+  });
+});
