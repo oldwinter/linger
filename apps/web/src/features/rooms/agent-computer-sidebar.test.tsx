@@ -695,7 +695,7 @@ describe("Living UI in Room navigation", () => {
     fireEvent.keyUp(original, { key: " " });
     expect(container.querySelectorAll("[data-computer-group]")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Trying A" }));
-    fireEvent.click(screen.getByRole("button", { name: /B · Group/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /B · Group/ }));
     fireEvent.click(
       screen.getByRole("button", { name: "Keep on this device" }),
     );
@@ -706,7 +706,9 @@ describe("Living UI in Room navigation", () => {
         .closest("[data-computer-group]"),
     ).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Layout B" }));
-    fireEvent.click(screen.getByRole("button", { name: "Restore original" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Restore original" }),
+    );
     expect(
       screen
         .getByRole("link", { name: "Iris" })

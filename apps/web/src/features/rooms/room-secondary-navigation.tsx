@@ -208,16 +208,9 @@ import {
   AgentHostTag,
   SidebarComputerGroupHeader,
 } from "./agent-computer-badge";
-import {
-  groupDirectRoomsByComputer,
-  readCollapsedSidebarComputers,
-  writeCollapsedSidebarComputers,
-  type AgentComputerIdentity,
-} from "./agent-computer-identity";
+import type { AgentComputerIdentity } from "./agent-computer-identity";
 import { LayoutLauncher } from "./living-ui/launcher";
 import { useAgentLayout } from "./living-ui/use-agent-layout";
-import { layoutKey } from "./living-ui/preference";
-import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 const QuickCreateLocalAgentDialog = lazy(async () => ({
   default: (await import("./quick-create-local-agent-dialog"))
     .QuickCreateLocalAgentDialog,
@@ -325,54 +318,14 @@ export function RoomSecondaryNavigation({
       ),
     [anotherMeRoomId, rooms],
   );
-  const {
-    agentComputerByActorId: sidebarIdentities,
-    directory: computerDirectory,
-    thisComputerId,
-  } = useAgentComputerDirectory({
+  const layout = useAgentLayout({
+    accountId,
     client,
     currentActorId: actorId,
     enabled: !inert && hasAgentRooms,
-    includeSingleComputer: true,
-    refetchComputersInterval: 60_000,
+    rooms,
     tenantId: tenant.id,
   });
-  const agentLayoutKey = layoutKey(
-    tenant.id,
-    accountId ?? actorId,
-    thisComputerId,
-  );
-  const layout = useAgentLayout(agentLayoutKey, rooms, sidebarIdentities);
-  const [collapsedComputerState, setCollapsedComputerState] = useState<{
-    readonly collapsed: ReadonlySet<string>;
-    readonly tenantId: string;
-  }>(() => ({
-    collapsed: readCollapsedSidebarComputers(tenant.id),
-    tenantId: tenant.id,
-  }));
-  const collapsedComputers =
-    collapsedComputerState.tenantId === tenant.id
-      ? collapsedComputerState.collapsed
-      : readCollapsedSidebarComputers(tenant.id);
-  const toggleComputerGroup = useCallback(
-    (groupId: string) => {
-      setCollapsedComputerState((current) => {
-        const base =
-          current.tenantId === tenant.id
-            ? current.collapsed
-            : readCollapsedSidebarComputers(tenant.id);
-        const next = new Set(base);
-        if (next.has(groupId)) {
-          next.delete(groupId);
-        } else {
-          next.add(groupId);
-        }
-        writeCollapsedSidebarComputers(tenant.id, next);
-        return { collapsed: next, tenantId: tenant.id };
-      });
-    },
-    [tenant.id],
-  );
   const tenantSideChatsQuery = useQuery({
     ...tenantSideChatsQueryOptions(client, tenant.id),
     enabled: typeof client.api?.GET === "function",
@@ -1409,15 +1362,9 @@ export function RoomSecondaryNavigation({
           <>
             {visibleAnotherMeRoom
               ? (() => {
-                  const anotherMeComputer =
-                    visibleAnotherMeRoom.direct_peer?.id &&
-                    (layout.variant
-                      ? layout.showHost(visibleAnotherMeRoom.direct_peer.id)
-                      : computerDirectory.showMultiComputerUI)
-                      ? sidebarIdentities.get(
-                          visibleAnotherMeRoom.direct_peer.id,
-                        )
-                      : undefined;
+                  const anotherMeComputer = layout.badge(
+                    visibleAnotherMeRoom.direct_peer?.id,
+                  );
                   return (
                     <AnotherMeCard
                       accountId={accountId}
@@ -1563,7 +1510,7 @@ export function RoomSecondaryNavigation({
                 onChange={setFilterMode}
                 runningCount={runningChatCount}
               />
-              <LayoutLauncher key={agentLayoutKey} {...layout.controls} />
+              <LayoutLauncher key={layout.key} {...layout.controls} />
               {manualOrderNoticeVisible &&
               organization.sortMode === "manual" ? (
                 <div
@@ -1616,24 +1563,10 @@ export function RoomSecondaryNavigation({
                       (item) => item.id === section.customSectionId,
                     )
                   : undefined;
-                const isSpecialistAgentSection =
-                  section.kind === "agents" ||
-                  (section.kind === "all" &&
-                    section.rooms.length > 0 &&
-                    section.rooms.every((item) => item.kind === "direct"));
-                const computerGroups =
-                  layout.variant === "B"
-                    ? layout.groups(section.rooms)
-                    : !layout.variant &&
-                        isSpecialistAgentSection &&
-                        computerDirectory.showMultiComputerUI
-                      ? groupDirectRoomsByComputer({
-                          agentComputerByActorId: sidebarIdentities,
-                          directory: computerDirectory,
-                          latestActivityByRoomId,
-                          rooms: section.rooms,
-                        })
-                      : null;
+                const computerGroups = layout.groups(
+                  section,
+                  latestActivityByRoomId,
+                );
                 const showSectionHeader = section.showHeader;
                 const sectionRooms = section.rooms;
                 const sectionRoomIds = sectionRooms.map((item) => item.id);
@@ -1926,12 +1859,7 @@ export function RoomSecondaryNavigation({
                   const name = peer.display_name;
                   const displayName = actorDisplayName(peer, t);
                   const isWorking = runningRooms.has(room.id);
-                  const agentComputer =
-                    layout.variant ||
-                    computerDirectory.showMultiComputerUI ||
-                    sidebarIdentities.get(peer.id)?.computer.isRemoteTeammate
-                      ? sidebarIdentities.get(peer.id)
-                      : undefined;
+                  const agentComputer = layout.identity(peer.id);
                   if (isRenamingRow && renaming.kind === "agent") {
                     return (
                       <NavRowInlineRename
@@ -2149,10 +2077,7 @@ export function RoomSecondaryNavigation({
                           }
                           room={room}
                           showHostTag={
-                            !inComputerGroup &&
-                            (layout.variant
-                              ? layout.showHost(peer.id)
-                              : computerDirectory.showMultiComputerUI)
+                            !inComputerGroup && layout.showHost(peer.id)
                           }
                           tenantId={tenant.id}
                           working={isWorking}
@@ -2272,7 +2197,7 @@ export function RoomSecondaryNavigation({
                           const isCollapsed =
                             filterMode === "all" &&
                             !containsActive &&
-                            collapsedComputers.has(group.id);
+                            layout.collapsed.has(group.id);
                           return (
                             <div
                               className="space-y-0.5"
@@ -2283,7 +2208,7 @@ export function RoomSecondaryNavigation({
                                 collapsed={isCollapsed}
                                 computer={group.computer}
                                 count={group.rooms.length}
-                                onToggle={() => toggleComputerGroup(group.id)}
+                                onToggle={() => layout.toggle(group.id)}
                               />
                               {isCollapsed ? null : (
                                 <div className="space-y-1">
