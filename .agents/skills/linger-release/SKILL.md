@@ -1,11 +1,11 @@
 ---
 name: linger-release
-description: Decide whether a Linger release requires a full Desktop Shell installer (desktop-vX.Y.Z) or a 2+1 incremental App Bundle update (app-vX.Y.Z), compute which bundles rebuild, pick the next conflict-free patch version, and print exact release commands. Use before cutting any Linger desktop or app release, when teammates ask how to upgrade or package main, or before updating docs/changelog/releases.json and pushing a release tag.
+description: Decide whether a Linger release requires a full Desktop Shell installer (vX.Y.Z) or a 2+1 incremental App Bundle update (app-vX.Y.Z), compute which bundles rebuild, pick the next conflict-free patch version, and print exact release commands. Use before cutting any Linger desktop or app release, when teammates ask how to upgrade or package main, or before updating docs/changelog/releases.json and pushing a release tag.
 ---
 
 # Linger Release Decision & Execution
 
-Run from the repository root (`simplexai-labs/linger`, with `pnpm install` completed). Always run the deterministic checker before recommending a release mode or version number—never guess from memory or commit titles alone.
+Run from the repository root (`oldwinter/linger`, with `pnpm install` completed). Always run the deterministic checker before recommending a release mode or version number—never guess from memory or commit titles alone.
 
 ## Quick Start
 
@@ -13,20 +13,22 @@ Run from the repository root (`simplexai-labs/linger`, with `pnpm install` compl
 node .agents/skills/linger-release/scripts/check-release-plan.mjs
 ```
 
+The fork uses `release.yml` and `vX.Y.Z`. Select upstream explicitly with `--repo simplexai-labs/linger` for `desktop-vX.Y.Z` and `desktop-release.yml`. For upstream version checks use `DESKTOP_TAG_PREFIX=desktop-v` with the shell script. Both repositories use `app-vX.Y.Z`. Without a prior channel manifest, auto requires the latest stable shell tag for the selected repository. If no reliable baseline exists, verify compatibility and supply `min_shell_version` explicitly.
+
 Useful flags:
 
-- `--since <tag>`: override the baseline release tag (defaults to the newest stable `desktop-v*` / `app-v*` tag reachable from git or GitHub Releases).
+- `--since <tag>`: override the baseline release tag (defaults to the newest stable `v*` / `app-v*` tag reachable from git or GitHub Releases).
 - `--ref <git-ref>`: evaluate a specific commit or branch instead of `HEAD`.
 - `--channel <stable|beta|canary>`: target update channel when inspecting `channel-<channel>` (default `stable`).
-- `--version <X.Y.Z>`: validate a proposed version against all already-released `desktop-v*`, `app-v*`, draft-release, and channel versions (fails fast on reuse or downgrade; does not treat pending `docs/changelog/releases.json` entries as already released).
+- `--version <X.Y.Z>`: validate a proposed version against all already-released `v*`, `app-v*`, draft-release, and channel versions (fails fast on reuse or downgrade; does not treat pending `docs/changelog/releases.json` entries as already released).
 - `--offline`: skip `gh` network queries and use local git tags + `docs/changelog/releases.json` only.
 - `--json`: emit machine-readable JSON for automation.
 
 ## Decision Rules
 
-### 1. Full Desktop Shell (`desktop-vX.Y.Z`) vs 2+1 App Bundle (`app-vX.Y.Z`)
+### 1. Full Desktop Shell (`vX.Y.Z`) vs 2+1 App Bundle (`app-vX.Y.Z`)
 
-A release **MUST** ship as a full Desktop Shell installer (`desktop-vX.Y.Z`) if **any** non-test, non-doc file changed since the baseline release touches the Electron shell, native packaging, bundled Computer Tools, bundled installer, or runtime base:
+A release **MUST** ship as a full Desktop Shell installer (`vX.Y.Z`) if **any** non-test, non-doc file changed since the baseline release touches the Electron shell, native packaging, bundled Computer Tools, bundled installer, or runtime base:
 
 - `apps/desktop/src/**` (main process, window/tray, IPC, `setup.html`, `offline.html`, updaters)
 - `apps/desktop/packaging/**` (macOS Swift helpers, NSIS installer, DMG, icons, entitlements)
@@ -43,18 +45,18 @@ If **none** of the above changed (changes are limited to `apps/web`, `apps/teamh
 - Use **2+1 incremental App Bundle (`app-vX.Y.Z`)**.
 - Do **not** manually pick frontend vs backend tags. `.github/workflows/app-release.yml` calls `apps/desktop/scripts/compute-bundle-inputs.mjs` to rebuild only changed bundles (`web`, `backend`, `node-native-deps`) and inherit unchanged bundles by SHA-256.
 
-**First-time `channel-stable` note**: If `channel-stable` does not exist yet on GitHub Releases (404), the first `app-v*` run builds all 3 bundles as the initial baseline. Users must already be on a V2-capable `desktop-v*` shell to receive `app-v*` updates.
+**First-time `channel-stable` note**: If `channel-stable` does not exist yet on GitHub Releases (404), the first `app-v*` run builds all 3 bundles as the initial baseline. Users must already be on a V2-capable `v*` shell to receive `app-v*` updates.
 
 ### 2. Versioning Policy (Patch-First Global Monotonic SemVer)
 
-Until the team explicitly cuts a milestone minor bump, **both** full Desktop Shell releases (`desktop-vX.Y.Z`) and 2+1 App Bundle releases (`app-vX.Y.Z`) increment the **patch** digit (`Z`).
+Until the team explicitly cuts a milestone minor bump, **both** full Desktop Shell releases (`vX.Y.Z`) and 2+1 App Bundle releases (`app-vX.Y.Z`) increment the **patch** digit (`Z`).
 
 Three hard invariants enforced by the codebase (`scripts/ci/changelog.mjs`, `apps/desktop/src/main/bundle-store.ts`, `apps/desktop/src/main/bundle-updater.ts`, `.github/workflows/app-release.yml`):
 
-1. **Global strict monotonicity, zero version reuse**: Never use the same `X.Y.Z` for both `desktop-vX.Y.Z` and `app-vX.Y.Z`.
-   - Example: `desktop-v0.2.2` → `app-v0.2.3` → `desktop-v0.2.4` → `app-v0.2.5`.
+1. **Global strict monotonicity, zero version reuse**: Never use the same `X.Y.Z` for both `vX.Y.Z` and `app-vX.Y.Z`.
+   - Example: `v0.2.2` → `app-v0.2.3` → `v0.2.4` → `app-v0.2.5`.
    - Reusing `0.2.3` fails `changelog.mjs` (`duplicate version entry`) and breaks client `compareVersions(target, current) <= 0` checks (`ensureSeeded()` and `BundleUpdater`).
-2. **Explicit `min_shell_version` when crossing a newer shell**: When publishing an `app-vX.Y.Z` that relies on new IPC or shell features added in a newer `desktop-vA.B.C`, dispatch `app-release.yml` manually with `min_shell_version=A.B.C` and `publish=true`. Leaving `min_shell_version=auto` inherits the previous `channel-stable` manifest's `minShellVersion` once `channel-stable` exists.
+2. **Explicit `min_shell_version` when crossing a newer shell**: When publishing an `app-vX.Y.Z` that relies on new IPC or shell features added in a newer `vA.B.C`, dispatch `app-release.yml` manually with `min_shell_version=A.B.C` and `publish=true`. Leaving `min_shell_version=auto` inherits the previous `channel-stable` manifest's `minShellVersion` once `channel-stable` exists.
 3. **Never tag or publish test builds**: Pre-release QA builds must use `workflow_dispatch` with `publish=false` (Artifacts only, no GitHub Release, no Git tag, no official update channel).
 
 ### 3. Safety Checks Before Publishing
@@ -68,19 +70,17 @@ Three hard invariants enforced by the codebase (`scripts/ci/changelog.mjs`, `app
 
 ## Execution Recipes
 
-### Path A: Full Desktop Shell (`desktop-vX.Y.Z`)
+### Path A: Full Desktop Shell (`vX.Y.Z`)
 
 ```bash
 # 1. Add <X.Y.Z> to docs/changelog/releases.json, validate, and merge to main
 node scripts/ci/changelog.mjs validate --require-version <X.Y.Z>
 
-# 2. Tag main and push (creates a Draft Release after 3-OS build & smoke pass)
+# 2. Tag main and push (publishes the fork release after checks pass)
 git checkout main && git pull --ff-only origin main
-git tag desktop-v<X.Y.Z>
-git push origin desktop-v<X.Y.Z>
+git tag v<X.Y.Z>
+git push origin v<X.Y.Z>
 
-# 3. After Draft Release smoke & upgrade verification pass, publish as latest
-scripts/ci/desktop-release.sh publish desktop-v<X.Y.Z>
 ```
 
 ### Path B: 2+1 Incremental App Bundle (`app-vX.Y.Z`)
@@ -91,7 +91,7 @@ Standard push (when `min_shell_version=auto`, `rollback_safe=true`, `rollout_per
 # 1. Add <X.Y.Z> to docs/changelog/releases.json, validate, and merge to main
 node scripts/ci/changelog.mjs validate --require-version <X.Y.Z>
 
-# 2. Tag main and push (updates app-v<X.Y.Z> + channel-stable prereleases; keeps releases/latest on desktop-v*)
+# 2. Tag main and push (updates app-v<X.Y.Z> + channel-stable prereleases; keeps releases/latest on v*)
 git checkout main && git pull --ff-only origin main
 git tag app-v<X.Y.Z>
 git push origin app-v<X.Y.Z>
@@ -113,6 +113,6 @@ gh workflow run app-release.yml --ref main \
 
 ```bash
 gh workflow run desktop-release.yml --ref <branch-or-main> \
-  -f version=<X.Y.Z>-test.1 \
+  -f version=<X.Y.Z>-v2test.1 \
   -f publish=false
 ```

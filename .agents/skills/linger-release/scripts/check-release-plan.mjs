@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Deterministic Linger release mode & version checker.
 // Classifies changes since the latest release tag into:
-//   - "desktop" (full Electron shell installer: desktop-vX.Y.Z)
+//   - "desktop" (full Electron shell installer: vX.Y.Z or upstream desktop-vX.Y.Z)
 //   - "app"     (2+1 incremental bundle update: app-vX.Y.Z)
 //   - "none"    (only docs/tests/CI changed)
 // Reuses apps/desktop/scripts/compute-bundle-inputs.mjs,
@@ -23,18 +23,24 @@ import {
   baseSemverOf,
   compareSemver,
 } from "../../../../scripts/ci/changelog.mjs";
+import {
+  desktopTagPrefix,
+  parseReleaseTag,
+  resolveMinShellVersion,
+  VERSION_RE as SEMVER_RE,
+} from "../../../../scripts/ci/release-policy.mjs";
 import { SOURCE_SKELETON_FILES } from "../../../../scripts/prepare-source-archive.mjs";
+
+export { parseReleaseTag };
 
 const REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../../..",
 );
-const DEFAULT_RELEASE_REPO =
-  process.env.RELEASE_REPO || "simplexai-labs/linger";
-const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z][0-9A-Za-z.-]*))?$/;
+const DEFAULT_RELEASE_REPO = process.env.RELEASE_REPO || "oldwinter/linger";
 const VALID_CHANNELS = new Set(["stable", "beta", "canary"]);
 
-// Paths whose non-test changes require a full desktop-vX.Y.Z installer.
+// Paths whose non-test changes require a full vX.Y.Z or upstream desktop-vX.Y.Z installer.
 // Includes Electron shell, native packaging/distribution, bundled Computer
 // Tools, bundled installer, @linger/local-installation, and source skeleton.
 export const SHELL_REQUIRED_PREFIXES = [
@@ -77,6 +83,7 @@ export const SHELL_REQUIRED_EXACT = new Set([
 
 export const SHELL_ADVISORY_PATHS = new Set([
   ".github/workflows/desktop-release.yml",
+  ".github/workflows/release.yml",
   "scripts/ci/desktop-release.sh",
 ]);
 
@@ -173,28 +180,6 @@ export function classifyChangedFiles(
   return { shellRequired, shellAdvisory, migrations, appBundles, other };
 }
 
-export function parseReleaseTag(tag) {
-  if (typeof tag !== "string") return null;
-  if (tag.startsWith("desktop-v")) {
-    const version = tag.slice("desktop-v".length);
-    if (SEMVER_RE.test(version)) {
-      return {
-        kind: "desktop",
-        tag,
-        version,
-        prerelease: version.includes("-"),
-      };
-    }
-  }
-  if (tag.startsWith("app-v")) {
-    const version = tag.slice("app-v".length);
-    if (SEMVER_RE.test(version)) {
-      return { kind: "app", tag, version, prerelease: version.includes("-") };
-    }
-  }
-  return null;
-}
-
 export function computeNextPatchVersion(versions) {
   const stable = versions
     .filter(
@@ -208,7 +193,7 @@ export function computeNextPatchVersion(versions) {
 
 /**
  * Validates that a proposed release version does not reuse or downgrade any
- * already-published desktop-v*, app-v*, draft-release, or channel-manifest
+ * already-published Desktop Shell, app-v*, draft-release, or channel-manifest
  * version.
  */
 export function validateProposedVersion(candidate, occupiedVersions) {
@@ -222,7 +207,7 @@ export function validateProposedVersion(candidate, occupiedVersions) {
   );
   if (normalizedKnown.includes(candidate)) {
     throw new Error(
-      `Version ${candidate} is already used across desktop-v*/app-v* releases or channel manifest. Never reuse the same X.Y.Z across desktop-v* and app-v* releases; use ${computeNextPatchVersion(normalizedKnown)} instead.`,
+      `Version ${candidate} is already used across Desktop Shell/App Bundle releases or channel manifest. Never reuse the same X.Y.Z across Desktop Shell and app-v* releases; use ${computeNextPatchVersion(normalizedKnown)} instead.`,
     );
   }
   const stableKnown = normalizedKnown
@@ -249,14 +234,14 @@ export function hasDestructiveSql(sql) {
   return DESTRUCTIVE_SQL_RE.test(stripSqlComments(sql));
 }
 
-function listLocalReleaseTags(cwd, gitExec) {
-  const out = gitExec(["tag", "-l", "desktop-v*", "app-v*"], {
+function listLocalReleaseTags(cwd, gitExec, repo) {
+  const out = gitExec(["tag", "-l", `${desktopTagPrefix(repo)}*`, "app-v*"], {
     cwd,
     allowFailure: true,
   });
   return out
     .split("\n")
-    .map((t) => parseReleaseTag(t.trim()))
+    .map((t) => parseReleaseTag(t.trim(), repo))
     .filter(Boolean);
 }
 
@@ -338,13 +323,18 @@ function probeGithubState({ repo, channel, offline }) {
     );
     const releases = JSON.parse(relJson);
     for (const r of releases) {
-      const parsed = parseReleaseTag(r.tagName);
+      const parsed = parseReleaseTag(r.tagName, repo);
       if (r.isDraft) {
         if (parsed) draftTags.push(parsed);
         continue;
       }
       if (parsed) remoteTags.push(parsed);
-      if (r.isLatest && r.tagName?.startsWith("desktop-v")) {
+      if (
+        r.isLatest &&
+        parsed?.kind === "desktop" &&
+        !parsed.prerelease &&
+        !r.isPrerelease
+      ) {
         latestDesktopTag = r.tagName;
       }
     }
@@ -527,7 +517,7 @@ export function evaluateReleasePlan({
     );
   }
 
-  const localTags = listLocalReleaseTags(repoRoot, gitExec);
+  const localTags = listLocalReleaseTags(repoRoot, gitExec, repo);
   const changelogVersions =
     providedChangelogVersions ?? readChangelogVersions(repoRoot, ref, gitExec);
   const ghState =
@@ -544,14 +534,15 @@ export function evaluateReleasePlan({
     .filter((t) => !t.prerelease)
     .sort((a, b) => compareSemver(b.version, a.version));
   const latestDesktop =
-    (ghState.latestDesktopTag && parseReleaseTag(ghState.latestDesktopTag)) ||
-    stableTags.find((t) => t.kind === "desktop") ||
+    (ghState.latestDesktopTag &&
+      parseReleaseTag(ghState.latestDesktopTag, repo)) ||
+    (!ghState.checked && stableTags.find((t) => t.kind === "desktop")) ||
     null;
 
   const sinceTag = since ?? stableTags[0]?.tag ?? latestDesktop?.tag;
   if (!sinceTag) {
     throw new Error(
-      "Could not find a baseline desktop-v* or app-v* tag. Pass --since <tag> explicitly.",
+      "Could not find a baseline Desktop Shell or app-v* tag. Pass --since <tag> explicitly.",
     );
   }
 
@@ -638,11 +629,19 @@ export function evaluateReleasePlan({
 
   const nextTag =
     mode === "desktop"
-      ? `desktop-v${nextVersion}`
+      ? `${desktopTagPrefix(repo)}${nextVersion}`
       : mode === "app"
         ? `app-v${nextVersion}`
         : null;
 
+  const minShellVersion =
+    mode === "app"
+      ? resolveMinShellVersion({
+          repo,
+          previous: ghState.channelManifest,
+          latestTag: latestDesktop?.tag,
+        })
+      : null;
   const riskyMigrations = inspectDestructiveMigrations(
     classified.migrations,
     ref,
@@ -653,7 +652,7 @@ export function evaluateReleasePlan({
   const warnings = [];
   if (classified.shellAdvisory.length > 0 && mode !== "desktop") {
     warnings.push(
-      `Release workflow/script changed (${classified.shellAdvisory.join(", ")}); confirm whether a full desktop-v* rebuild is needed.`,
+      `Release workflow/script changed (${classified.shellAdvisory.join(", ")}); confirm whether a full Desktop Shell rebuild is needed.`,
     );
   }
   if (mode === "app" && channelStatus === "missing") {
@@ -695,6 +694,8 @@ export function evaluateReleasePlan({
   return {
     ref,
     sinceTag,
+    repo,
+    minShellVersion,
     latestDesktopTag: latestDesktop?.tag ?? null,
     channel,
     githubChecked: Boolean(ghState.checked),
@@ -737,8 +738,12 @@ export function formatReleasePlan(result) {
 
   const lines = [
     `=== Linger Release Plan (${result.sinceTag}..${result.ref}) ===`,
-    `Mode:                ${result.mode === "desktop" ? "FULL DESKTOP SHELL (desktop-v*)" : result.mode === "app" ? "2+1 INCREMENTAL APP BUNDLE (app-v*)" : "NO RUNTIME RELEASE NEEDED (docs/tests/CI only)"}`,
+    `Mode:                ${result.mode === "desktop" ? `FULL DESKTOP SHELL (${desktopTagPrefix(result.repo)}*)` : result.mode === "app" ? "2+1 INCREMENTAL APP BUNDLE (app-v*)" : "NO RUNTIME RELEASE NEEDED (docs/tests/CI only)"}`,
     `Recommended Version: ${result.recommendedVersion}${result.recommendedTag ? `  (tag: ${result.recommendedTag})` : ""}`,
+    `Release repository:  ${result.repo}`,
+    ...(result.minShellVersion
+      ? [`Minimum Shell:       ${result.minShellVersion}`]
+      : []),
     `Latest Desktop Tag:  ${result.latestDesktopTag ?? "(unknown)"}`,
     `Channel (${result.channel}):    ${channelSummary}`,
     `Changed Files:       ${result.changedFileCount} total (shell=${result.shellRequiredFiles.length}, web=${result.changedByBundlePath.web}, backend=${result.changedByBundlePath.backend}, nativeDeps=${result.changedByBundlePath["node-native-deps"]})`,
@@ -746,7 +751,7 @@ export function formatReleasePlan(result) {
   ];
 
   if (result.shellRequiredFiles.length > 0) {
-    lines.push("", "Files requiring full desktop-v* installer:");
+    lines.push("", "Files requiring a full Desktop Shell installer:");
     for (const f of result.shellRequiredFiles.slice(0, 20)) {
       lines.push(`  - ${f}`);
     }
@@ -767,9 +772,8 @@ export function formatReleasePlan(result) {
       `  1. Add "${result.recommendedVersion}" to docs/changelog/releases.json and merge to main`,
       `     node scripts/ci/changelog.mjs validate --require-version ${result.recommendedVersion}`,
       `  2. git checkout main && git pull --ff-only origin main`,
-      `     git tag desktop-v${result.recommendedVersion} && git push origin desktop-v${result.recommendedVersion}`,
-      `  3. After Draft Release passes 3-OS smoke & upgrade verification:`,
-      `     scripts/ci/desktop-release.sh publish desktop-v${result.recommendedVersion}`,
+      `     git tag ${result.recommendedTag} && git push origin ${result.recommendedTag}`,
+      `  3. Check ${result.repo} for the release and verify the installers.`,
     );
   } else if (result.mode === "app") {
     lines.push(
@@ -792,11 +796,11 @@ function usageText() {
     "Usage: node .agents/skills/linger-release/scripts/check-release-plan.mjs [options]",
     "",
     "Options:",
-    "  --since <tag>                    Baseline release tag (default: latest stable desktop-v*/app-v*)",
+    "  --since <tag>                    Baseline release tag (default: latest stable Desktop Shell/App Bundle)",
     "  --ref <git-ref>                  Target git ref to evaluate (default: HEAD)",
     "  --channel <stable|beta|canary>   Update channel to inspect (default: stable)",
     "  --version <X.Y.Z>                Validate a proposed release version against released versions",
-    "  --repo <owner/name>              GitHub release repository (default: simplexai-labs/linger)",
+    "  --repo <owner/name>              GitHub release repository (default: oldwinter/linger)",
     "  --offline                        Skip gh queries; inspect local git tags and changelog only",
     "  --json                           Print machine-readable JSON output",
     "  -h, --help                       Show this help text",

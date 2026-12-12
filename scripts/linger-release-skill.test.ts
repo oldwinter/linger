@@ -1,10 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { resolveMinShellVersion } from "./ci/release-policy.mjs";
 
 import {
   classifyChangedFiles,
@@ -157,7 +165,7 @@ describe("linger-release skill: classifyChangedFiles", () => {
 
 describe("linger-release skill: versioning policy", () => {
   it("parses desktop-v* and app-v* tags and ignores unrelated tags", () => {
-    expect(parseReleaseTag("desktop-v0.2.2")).toEqual({
+    expect(parseReleaseTag("desktop-v0.2.2", "simplexai-labs/linger")).toEqual({
       kind: "desktop",
       tag: "desktop-v0.2.2",
       version: "0.2.2",
@@ -224,7 +232,7 @@ describe("linger-release skill: SQL migration safety", () => {
 
 describe("linger-release skill: evaluateReleasePlan", () => {
   const makeStubGit = ({
-    tags = ["desktop-v0.2.2"],
+    tags = ["v0.2.2"],
     diffFiles = [],
     shows = {},
   }: {
@@ -241,12 +249,125 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     };
   };
 
+  it.each([
+    ["oldwinter/linger", "v"],
+    ["simplexai-labs/linger", "desktop-v"],
+  ])("round-trips stable and candidate tags for %s", (repo, prefix) => {
+    const upstream = repo === "simplexai-labs/linger";
+    const desktop = parse(
+      readFileSync(
+        upstream
+          ? ".github/workflows/desktop-release.yml"
+          : ".github/workflows/release.yml",
+        "utf8",
+      ),
+    );
+    const app = parse(
+      readFileSync(".github/workflows/app-release.yml", "utf8"),
+    );
+    expect(desktop.on.push.tags).toContain(prefix + "*");
+    expect(app.on.push.tags).toContain("app-v*");
+    expect(app.env.RELEASE_REPO).toContain("github.repository");
+    const script = app.jobs.plan.steps.find(
+      (step: { id?: string }) => step.id === "plan",
+    ).run as string;
+    const parser = script.slice(
+      script.indexOf("version_re="),
+      script.indexOf('if [ "$channel_in"'),
+    );
+    for (const version of ["0.4.3", "0.4.3-rc.1"]) {
+      const options = {
+        repo,
+        offline: true,
+        version,
+        changelogVersions: [],
+        bundlePlan: { toBuild: [], reused: [] },
+      };
+      const tags = ["v0.4.2", "desktop-v0.4.2", prefix + "0.4.3-beta.1"];
+      const plan = evaluateReleasePlan({
+        ...options,
+        gitExec: makeStubGit({ tags, diffFiles: ["apps/desktop/src/test.ts"] }),
+      });
+      expect(plan.sinceTag).toBe(prefix + "0.4.2");
+      expect(plan.recommendedTag).toBe(prefix + version);
+      expect(
+        execFileSync(
+          "bash",
+          ["scripts/ci/desktop-release.sh", "version", plan.recommendedTag!],
+          {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              DESKTOP_TAG_PREFIX: desktop.env.DESKTOP_TAG_PREFIX ?? "",
+            },
+          },
+        ),
+      ).toContain("tag=" + prefix + version + "\nversion=" + version + "\n");
+      const incremental = evaluateReleasePlan({
+        ...options,
+        gitExec: makeStubGit({ tags, diffFiles: ["apps/web/src/app.ts"] }),
+      });
+      expect(incremental.minShellVersion).toBe("0.4.2");
+      expect(
+        execFileSync("bash", ["-ec", parser + 'echo "$tag"'], {
+          encoding: "utf8",
+          env: { EVENT_NAME: "push", REF_NAME: incremental.recommendedTag! },
+        }).trim(),
+      ).toBe("app-v" + version);
+    }
+  });
+
+  it("defaults to fork releases and rejects missing or unreliable shell baselines", () => {
+    expect(parseArgs([]).repo).toBe("oldwinter/linger");
+    expect(parseReleaseTag("desktop-v9.9.9")).toBeNull();
+    expect(parseReleaseTag("v9.9.9", "simplexai-labs/linger")).toBeNull();
+    const repo = "oldwinter/linger";
+    for (const latestTag of [
+      undefined,
+      "v0.4.2-rc.1",
+      "app-v0.4.2",
+      "desktop-v0.4.2",
+    ]) {
+      expect(() => resolveMinShellVersion({ repo, latestTag })).toThrow(
+        /min_shell_version/,
+      );
+    }
+    expect(resolveMinShellVersion({ repo, latestTag: "v0.4.2" })).toBe("0.4.2");
+    expect(
+      resolveMinShellVersion({
+        repo: "simplexai-labs/linger",
+        latestTag: "desktop-v0.4.2",
+      }),
+    ).toBe("0.4.2");
+    expect(
+      resolveMinShellVersion({
+        repo,
+        latestTag: "v0.4.2",
+        previous: { compat: { minShellVersion: "0.3.1" } },
+      }),
+    ).toBe("0.3.1");
+    expect(resolveMinShellVersion({ repo, explicit: "0.3.2" })).toBe("0.3.2");
+    expect(() =>
+      evaluateReleasePlan({
+        offline: true,
+        gitExec: makeStubGit({ tags: [] }),
+        changelogVersions: [],
+      }),
+    ).toThrow(/baseline/);
+    const bridge = parse(
+      readFileSync(".github/workflows/desktop-release.yml", "utf8"),
+    ).jobs["v2-signed-test-pack"];
+    expect(bridge.if).toContain("!inputs.publish");
+    expect(bridge.if).toContain("-v2test");
+    expect(bridge.uses).toBe("./.github/workflows/v2-signed-test-pack.yml");
+  });
+
   it("supports the post-Step-1 state where releases.json already holds the upcoming version", () => {
     const baseOpts = {
       ref: "HEAD",
       channel: "stable",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.2"],
+        tags: ["v0.2.2"],
         diffFiles: [
           "apps/web/src/features/rooms/room-shell.tsx",
           "docs/changelog/releases.json",
@@ -256,7 +377,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       changelogVersions: ["0.2.3", "0.2.2"],
       ghState: {
         checked: true,
-        latestDesktopTag: "desktop-v0.2.2",
+        latestDesktopTag: "v0.2.2",
         channelStatus: "ready",
         channelError: null,
         channelManifest: {
@@ -295,13 +416,13 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       ref: "HEAD",
       channel: "stable",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.0", "app-v0.2.1", "desktop-v0.2.2"],
+        tags: ["v0.2.0", "app-v0.2.1", "v0.2.2"],
         diffFiles: ["apps/web/src/features/rooms/room-shell.tsx"],
       }),
       changelogVersions: ["0.2.0", "0.2.1", "0.2.2"],
       ghState: {
         checked: true,
-        latestDesktopTag: "desktop-v0.2.2",
+        latestDesktopTag: "v0.2.2",
         channelStatus: "ready",
         channelError: null,
         channelManifest: {
@@ -332,7 +453,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       ref: "HEAD",
       channel: "stable",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.2"],
+        tags: ["v0.2.2"],
         diffFiles: ["apps/teamhub/migrations/00950_drop_old.sql"],
         shows: {
           "HEAD:apps/teamhub/migrations/00950_drop_old.sql":
@@ -342,7 +463,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       changelogVersions: ["0.2.2"],
       ghState: {
         checked: true,
-        latestDesktopTag: "desktop-v0.2.2",
+        latestDesktopTag: "v0.2.2",
         channelStatus: "missing",
         channelError: null,
         channelManifest: null,
@@ -377,13 +498,13 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       ref: "HEAD",
       channel: "stable",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.2"],
+        tags: ["v0.2.2"],
         diffFiles: ["apps/web/src/features/rooms/room-shell.tsx"],
       }),
       changelogVersions: ["0.2.2"],
       ghState: {
         checked: true,
-        latestDesktopTag: "desktop-v0.2.2",
+        latestDesktopTag: "v0.2.2",
         channelStatus: "error",
         channelError: "HTTP 502 Bad Gateway",
         channelManifest: null,
@@ -416,7 +537,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     const baseOpts = {
       ref: "HEAD",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.2", "app-v0.2.3"],
+        tags: ["v0.2.2", "app-v0.2.3"],
         diffFiles: [
           "apps/desktop/src/main/updater.ts",
           "apps/web/src/app/router.tsx",
@@ -441,10 +562,8 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     const plan = evaluateReleasePlan(baseOpts);
     expect(plan.mode).toBe("desktop");
     expect(plan.recommendedVersion).toBe("0.2.4");
-    expect(plan.recommendedTag).toBe("desktop-v0.2.4");
-    expect(formatReleasePlan(plan)).toContain(
-      "FULL DESKTOP SHELL (desktop-v*)",
-    );
+    expect(plan.recommendedTag).toBe("v0.2.4");
+    expect(formatReleasePlan(plan)).toContain("FULL DESKTOP SHELL (v*)");
 
     expect(() =>
       evaluateReleasePlan({ ...baseOpts, version: "0.2.3" }),
@@ -455,7 +574,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
     const plan = evaluateReleasePlan({
       ref: "HEAD",
       gitExec: makeStubGit({
-        tags: ["desktop-v0.2.2"],
+        tags: ["v0.2.2"],
         diffFiles: [
           "docs/desktop-release.md",
           "apps/web/src/features/wiki/AGENTS.md",
@@ -483,9 +602,9 @@ describe("linger-release skill: evaluateReleasePlan", () => {
   });
 
   it("validates CLI arguments cleanly", () => {
-    expect(
-      parseArgs(["--since", "desktop-v0.2.2", "--offline", "--json"]).since,
-    ).toBe("desktop-v0.2.2");
+    expect(parseArgs(["--since", "v0.2.2", "--offline", "--json"]).since).toBe(
+      "v0.2.2",
+    );
     expect(() => parseArgs(["--since"])).toThrow(/requires a value/);
     expect(() => parseArgs(["--channel", "nightly"])).toThrow(
       /Invalid --channel/,
@@ -521,7 +640,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       );
       git(["add", "."]);
       git(["commit", "-m", "base"]);
-      git(["tag", "desktop-v0.2.2"]);
+      git(["tag", "v0.2.2"]);
 
       // Move a Shell file to docs/ — without --no-renames git diff would hide
       // the deleted apps/desktop/src/main/helper.ts path.
@@ -533,7 +652,7 @@ describe("linger-release skill: evaluateReleasePlan", () => {
       expect(plan.shellRequiredFiles).toContain(
         "apps/desktop/src/main/helper.ts",
       );
-      expect(plan.recommendedTag).toBe("desktop-v0.2.3");
+      expect(plan.recommendedTag).toBe("v0.2.3");
 
       const helpOut = execFileSync(process.execPath, [SCRIPT_PATH, "--help"], {
         cwd: REPO_ROOT,
