@@ -230,16 +230,13 @@ fun GlobalUpdateBanner(
     val badgeBg = if (isReady) colors.successSoft else colors.muted
     val badgeTint = if (isReady) colors.ok else colors.ink
 
+    val dismissA11y = stringResource(R.string.update_banner_dismiss_a11y)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.surface)
-            .border(0.5.dp, colors.borderHairline, shape)
-            .clickable(role = Role.Button) {
-                haptics?.tick()
-                onOpenUpdates()
-            }
+            .border(0.75.dp, colors.borderHairline, shape)
             .padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -250,35 +247,51 @@ fun GlobalUpdateBanner(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(badgeBg),
-                contentAlignment = Alignment.Center,
+                    .weight(1f)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(TownTheme.shapes.control)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onOpenUpdates()
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_sparkles,
-                    contentDescription = null,
-                    size = 14.dp,
-                    tint = badgeTint,
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(TownTheme.shapes.control)
+                        .background(badgeBg),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_sparkles,
+                        contentDescription = null,
+                        size = 14.dp,
+                        tint = badgeTint,
+                    )
+                }
+
+                Text(
+                    text = message,
+                    style = TownTheme.typography.meta.tabular().copy(fontWeight = FontWeight.Medium),
+                    color = colors.ink,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
             }
-
-            Text(
-                text = message,
-                style = TownTheme.typography.meta.tabular().copy(fontWeight = FontWeight.Medium),
-                color = colors.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
 
             Box(
                 modifier = Modifier
                     .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) {
+                    .clip(TownTheme.shapes.control)
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = dismissA11y,
+                    ) {
                         haptics?.tick()
                         onDismiss()
                     }
@@ -296,7 +309,7 @@ fun GlobalUpdateBanner(
             Box(
                 modifier = Modifier
                     .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(CircleShape)
+                    .clip(TownTheme.shapes.control)
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         onPrimaryAction()
@@ -305,9 +318,10 @@ fun GlobalUpdateBanner(
             ) {
                 Box(
                     modifier = Modifier
-                        .clip(CircleShape)
+                        .height(30.dp)
+                        .clip(TownTheme.shapes.control)
                         .background(colors.ink)
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 11.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

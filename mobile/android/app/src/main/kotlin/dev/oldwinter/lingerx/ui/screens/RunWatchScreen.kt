@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,16 +61,17 @@ import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
-import dev.oldwinter.lingerx.ui.components.TownModalSheet
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 
@@ -108,6 +110,14 @@ fun RunWatchScreen(
     var showStopSheet by remember { mutableStateOf(false) }
     var activityFilter by rememberSaveable { mutableStateOf(RunActivityFilter.ALL) }
     val expanded = remember(runId) { mutableStateMapOf<String, Boolean>() }
+    var now by remember(runId) { mutableStateOf(Instant.now()) }
+    LaunchedEffect(model.isLive) {
+        now = Instant.now()
+        while (model.isLive) {
+            delay(1_000L)
+            now = Instant.now()
+        }
+    }
 
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
     val redeliveredToast = stringResource(R.string.runwatch_redelivered_toast)
@@ -121,7 +131,7 @@ fun RunWatchScreen(
 
     val agentName = runMeta?.agent?.displayName?.takeIf { it.isNotBlank() }
         ?: stringResource(R.string.runwatch_title)
-    val elapsed = runMeta?.let { elapsedLabel(it.createdAt) }
+    val elapsed = runMeta?.let { elapsedLabel(it.createdAt, now) }
         ?: stringResource(R.string.runwatch_live)
 
     Column(
@@ -174,14 +184,27 @@ fun RunWatchScreen(
                 label = runStatusLabel(model.statusKey),
                 dotColor = runToneColor(model.tone),
             )
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_refresh,
-                contentDescription = stringResource(R.string.runwatch_sync_a11y),
-                onClick = {
-                    haptics?.tick()
-                    controller.sync()
-                },
-            )
+            if (state.syncing) {
+                Box(
+                    modifier = Modifier.size(TownTheme.spacing.touchTarget),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.inkMuted,
+                    )
+                }
+            } else {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_refresh,
+                    contentDescription = stringResource(R.string.runwatch_sync_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        controller.sync()
+                    },
+                )
+            }
         }
         TownHairline(color = colors.borderHairline)
 
@@ -276,18 +299,13 @@ fun RunWatchScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = stringResource(R.string.runwatch_activities_title).uppercase(),
+                        text = stringResource(R.string.runwatch_activities_title),
                         style = TownTheme.typography.eyebrow,
                         color = colors.inkMuted,
                         modifier = Modifier.weight(1f),
                     )
                     if (model.activities.isNotEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (allExpanded) R.string.runwatch_collapse_all else R.string.runwatch_expand_all,
-                            ),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkSecondary,
+                        Box(
                             modifier = Modifier
                                 .heightIn(min = TownTheme.spacing.touchTarget)
                                 .clip(RoundedCornerShape(8.dp))
@@ -295,8 +313,17 @@ fun RunWatchScreen(
                                     haptics?.tick()
                                     model.activities.forEach { expanded[it.id] = !allExpanded }
                                 }
-                                .padding(horizontal = 12.dp, vertical = 14.dp),
-                        )
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (allExpanded) R.string.runwatch_collapse_all else R.string.runwatch_expand_all,
+                                ),
+                                style = TownTheme.typography.badge,
+                                color = colors.inkSecondary,
+                            )
+                        }
                     }
                 }
                 if (model.activities.isNotEmpty()) {
@@ -355,7 +382,7 @@ fun RunWatchScreen(
     }
 }
 
-/** Shared Stop Run / Cancel Task confirmation sheet (destructive confirm fires a haptic). */
+/** Shared Stop Run / Cancel Task confirmation sheet: [Keep Running (Start)] [Stop (End)]. */
 @Composable
 fun RunStopConfirmSheet(
     body: String,
@@ -364,29 +391,15 @@ fun RunStopConfirmSheet(
     title: String = stringResource(R.string.runwatch_stop_title),
     confirmLabel: String = stringResource(R.string.runwatch_stop_now),
 ) {
-    TownModalSheet(
-        onDismissRequest = onDismiss,
+    TownConfirmSheet(
         title = title,
-    ) {
-        Text(
-            text = body,
-            style = TownTheme.typography.body,
-            color = TownTheme.colors.inkSecondary,
-            modifier = Modifier.padding(bottom = 16.dp),
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            TownDestructiveButton(
-                label = confirmLabel,
-                onClick = onConfirm,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            TownSecondaryButton(
-                label = stringResource(R.string.runwatch_keep_running),
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-    }
+        body = body,
+        confirmLabel = confirmLabel,
+        cancelLabel = stringResource(R.string.runwatch_keep_running),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        destructive = true,
+    )
 }
 
 /**
@@ -403,7 +416,15 @@ fun RunWatchChatBanner(
     val haptics = TownTheme.haptics
     val name = run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) }
     val active = run.isActive
-    val elapsed = elapsedLabel(run.createdAt)
+    var now by remember(run.runId) { mutableStateOf(Instant.now()) }
+    LaunchedEffect(run.runId, active) {
+        now = Instant.now()
+        while (active) {
+            delay(1_000L)
+            now = Instant.now()
+        }
+    }
+    val elapsed = elapsedLabel(run.createdAt, now)
     val message = if (active) {
         if (elapsed != null) {
             stringResource(R.string.runwatch_banner_working, name, elapsed)
@@ -464,7 +485,7 @@ private fun RunSection(title: String, content: @Composable () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = title.uppercase(),
+            text = title,
             style = TownTheme.typography.eyebrow,
             color = TownTheme.colors.inkMuted,
         )
@@ -621,7 +642,7 @@ fun runToneColor(tone: RunTone): Color = when (tone) {
 }
 
 @Composable
-fun elapsedLabel(startIso: String): String? = when (val span = RunElapsed.since(startIso, Instant.now())) {
+fun elapsedLabel(startIso: String, now: Instant = Instant.now()): String? = when (val span = RunElapsed.since(startIso, now)) {
     is ElapsedSpan.Seconds -> stringResource(R.string.runwatch_elapsed_seconds, span.seconds.toInt())
     is ElapsedSpan.Minutes -> stringResource(R.string.runwatch_elapsed_minutes, span.minutes.toInt())
     is ElapsedSpan.Hours -> stringResource(R.string.runwatch_elapsed_hours, span.hours.toInt(), span.minutes.toInt())

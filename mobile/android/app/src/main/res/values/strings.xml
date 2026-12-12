@@ -120,7 +120,8 @@
     <string name="connect_core_unavailable">Core engine is unavailable on this build. Cannot connect to a real host.</string>
     <string name="connect_pair_code">6-digit pairing code</string>
     <string name="connect_manual_url">Tailscale or manual URL</string>
-    <string name="connect_direct_login">Sign in with account</string>
+    <string name="connect_direct_login">Account sign-in</string>
+    <string name="connect_direct_login_action">Connect</string>
     <string name="connect_theme_label">Appearance</string>
     <string name="connect_theme_light">Light</string>
     <string name="connect_theme_dark">Dark</string>
@@ -185,6 +186,7 @@
     <string name="work_status_in_progress">In progress</string>
     <string name="work_status_open">Open</string>
     <string name="work_status_done">Done</string>
+    <string name="work_outbox_pending_badge">%1$d queued</string>
     <string name="library_tab_agents">Agents</string>
     <string name="library_tab_docs">Docs</string>
     <string name="library_agent_chat_hint">Open chat</string>
@@ -213,4 +215,14 @@
     <string name="fold_select_terminal_body">Choose a session on the left to inspect live output and send quick approval keys.</string>
     <string name="fold_nav_host_a11y">Connection and hosts</string>
     <string name="fold_nav_search_a11y">Global search</string>
+    <string name="common_show_password">Show secret</string>
+    <string name="common_hide_password">Hide secret</string>
+    <string name="common_dismiss">Dismiss</string>
+    <string name="common_back">Back</string>
+
+    <!-- Agent avatar family filters -->
+    <string name="avatar_family_all">All</string>
+    <string name="avatar_family_note">Notes</string>
+    <string name="avatar_family_beat">Beats</string>
+    <string name="avatar_family_band">Band</string>
 </resources>

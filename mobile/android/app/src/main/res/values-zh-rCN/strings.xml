@@ -120,7 +120,8 @@
     <string name="connect_core_unavailable">当前构建未加载原生核心引擎，无法连接真实主机。</string>
     <string name="connect_pair_code">6 位配对码</string>
     <string name="connect_manual_url">Tailscale / 手动地址</string>
-    <string name="connect_direct_login">账号直接登录</string>
+    <string name="connect_direct_login">账号连接</string>
+    <string name="connect_direct_login_action">连接</string>
     <string name="connect_theme_label">外观</string>
     <string name="connect_theme_light">浅色</string>
     <string name="connect_theme_dark">深色</string>
@@ -185,6 +186,7 @@
     <string name="work_status_in_progress">进行中</string>
     <string name="work_status_open">待处理</string>
     <string name="work_status_done">已完成</string>
+    <string name="work_outbox_pending_badge">%1$d 条待同步</string>
     <string name="library_tab_agents">智能体</string>
     <string name="library_tab_docs">文档</string>
     <string name="library_agent_chat_hint">进入对话</string>
@@ -213,4 +215,14 @@
     <string name="fold_select_terminal_body">在左侧选择任意终端会话，即可实时查看输出并发送快捷确认键。</string>
     <string name="fold_nav_host_a11y">连接与主机</string>
     <string name="fold_nav_search_a11y">全局搜索</string>
+    <string name="common_show_password">显示密钥</string>
+    <string name="common_hide_password">隐藏密钥</string>
+    <string name="common_dismiss">关闭</string>
+    <string name="common_back">返回</string>
+
+    <!-- Agent avatar family filters -->
+    <string name="avatar_family_all">全部</string>
+    <string name="avatar_family_note">音符</string>
+    <string name="avatar_family_beat">节拍</string>
+    <string name="avatar_family_band">乐队</string>
 </resources>

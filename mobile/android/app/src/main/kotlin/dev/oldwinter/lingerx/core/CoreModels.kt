@@ -141,9 +141,9 @@ data class HostCallResponseDto(
 data class ResolvedAvatarDto(
     val key: String = "",
     val kind: String = "figure",
-    val figure: String = "polar_bear",
-    val drawable: String = "avatar_polar_bear",
-    @SerialName("bg_hex") val bgHex: String = "#BA4734",
+    val figure: String = "note_18",
+    val drawable: String = "avatar_note_18",
+    @SerialName("bg_hex") val bgHex: String = "#DC785B",
     @SerialName("image_url") val imageUrl: String? = null,
 )
 

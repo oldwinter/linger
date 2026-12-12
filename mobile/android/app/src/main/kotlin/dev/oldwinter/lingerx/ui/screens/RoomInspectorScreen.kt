@@ -64,12 +64,13 @@ import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
-import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownRoomAvatar
@@ -103,6 +104,7 @@ fun RoomInspectorScreen(
     onShowToast: (message: String) -> Unit,
     modifier: Modifier = Modifier,
     onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
+    onUnpinPin: ((messageId: String) -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -120,6 +122,30 @@ fun RoomInspectorScreen(
 
     val inspect = ui.inspect?.takeIf { it.roomId == roomId }
     val room = inspect?.room ?: fallbackRoom
+
+    // Hoisted so switching between Inspector tabs preserves unsaved settings edits.
+    var editName by remember(roomId) { mutableStateOf(room?.name.orEmpty()) }
+    var editDesc by remember(roomId) { mutableStateOf(room?.description.orEmpty()) }
+    var seededSettings by remember(roomId) { mutableStateOf(room != null) }
+    var lastSyncedName by remember(roomId) { mutableStateOf(room?.name.orEmpty()) }
+    var lastSyncedDesc by remember(roomId) { mutableStateOf(room?.description.orEmpty()) }
+    LaunchedEffect(roomId, room?.name, room?.description) {
+        val currentRoom = room ?: return@LaunchedEffect
+        val remoteName = currentRoom.name
+        val remoteDesc = currentRoom.description.orEmpty()
+        if (!seededSettings) {
+            editName = remoteName
+            editDesc = remoteDesc
+            lastSyncedName = remoteName
+            lastSyncedDesc = remoteDesc
+            seededSettings = true
+        } else if (remoteName != lastSyncedName || remoteDesc != lastSyncedDesc) {
+            if (editName == lastSyncedName) editName = remoteName
+            if (editDesc == lastSyncedDesc) editDesc = remoteDesc
+            lastSyncedName = remoteName
+            lastSyncedDesc = remoteDesc
+        }
+    }
     val mergedAvatars = remember(actorAvatars, inspect?.actorAvatars) {
         actorAvatars + inspect?.actorAvatars.orEmpty()
     }
@@ -282,8 +308,11 @@ fun RoomInspectorScreen(
                     InspectorTab.SETTINGS -> {
                         item(key = "settings_tab") {
                             SettingsTabContent(
-                                roomId = roomId,
                                 room = room,
+                                editName = editName,
+                                editDesc = editDesc,
+                                onEditNameChange = { editName = it },
+                                onEditDescChange = { editDesc = it },
                                 members = inspect?.members.orEmpty(),
                                 roomError = inspect?.errors?.room.orEmpty(),
                                 ui = ui,
@@ -326,6 +355,7 @@ fun RoomInspectorScreen(
                                 onRetry = { controller.loadInspector(roomId, preserveCreatedShare = true) },
                                 onCopyPin = { pin -> copyText(pin.rawMessage) },
                                 onJumpPin = { pin -> onJumpToMessage(pin.id) },
+                                onUnpinPin = onUnpinPin,
                                 onClickDoc = { doc -> onOpenDocument(doc.id, doc.title) },
                             )
                         }
@@ -385,8 +415,11 @@ fun RoomInspectorScreen(
 
 @Composable
 private fun SettingsTabContent(
-    roomId: String,
     room: RoomListItemDto?,
+    editName: String,
+    editDesc: String,
+    onEditNameChange: (String) -> Unit,
+    onEditDescChange: (String) -> Unit,
     members: List<RoomMemberDto>,
     roomError: String,
     ui: RoomInspectorUiState,
@@ -397,8 +430,6 @@ private fun SettingsTabContent(
     onToggleArchive: (archived: Boolean) -> Unit,
 ) {
     val colors = TownTheme.colors
-    var editName by remember(roomId, room?.name) { mutableStateOf(room?.name.orEmpty()) }
-    var editDesc by remember(roomId, room?.description) { mutableStateOf(room?.description.orEmpty()) }
     val isArchived = room?.isArchived == true
     val canArchive = remember(currentActorId, demoMode, room, members) {
         RoomOrganizationEngine.canManageRoomArchive(currentActorId, demoMode, room, members)
@@ -414,7 +445,7 @@ private fun SettingsTabContent(
         InspectorSectionCard(title = stringResource(R.string.room_admin_settings_section)) {
             TownTextField(
                 value = editName,
-                onValueChange = { editName = it },
+                onValueChange = onEditNameChange,
                 label = stringResource(R.string.room_admin_settings_name_label),
                 placeholder = stringResource(R.string.room_admin_settings_name_placeholder),
                 singleLine = true,
@@ -423,7 +454,7 @@ private fun SettingsTabContent(
             )
             TownTextField(
                 value = editDesc,
-                onValueChange = { editDesc = it },
+                onValueChange = onEditDescChange,
                 label = stringResource(R.string.room_admin_settings_topic_label),
                 placeholder = stringResource(R.string.room_admin_settings_topic_placeholder),
                 singleLine = false,
@@ -585,6 +616,14 @@ private fun MembersTabContent(
                         singleLine = true,
                     )
                 }
+                if (filteredCandidates.isEmpty()) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_search,
+                        title = stringResource(R.string.room_admin_members_search_empty),
+                        actionLabel = if (candidateQuery.isNotBlank()) stringResource(R.string.common_clear) else null,
+                        onAction = if (candidateQuery.isNotBlank()) ({ candidateQuery = "" }) else null,
+                    )
+                }
                 filteredCandidates.forEachIndexed { idx, actor ->
                     if (idx > 0) TownHairline(color = colors.dividerInset)
                     val kindLabel = if (actor.kind.equals("human", ignoreCase = true)) humanKind else agentKind
@@ -668,6 +707,7 @@ private fun PinsAndDocsTabContent(
     onRetry: () -> Unit,
     onCopyPin: (MessageDto) -> Unit,
     onJumpPin: (MessageDto) -> Unit,
+    onUnpinPin: ((messageId: String) -> Unit)?,
     onClickDoc: (RemoteDocumentDto) -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -760,13 +800,22 @@ private fun PinsAndDocsTabContent(
                                 onClick = { onCopyPin(pin) },
                             )
                         }
-                        CompactPillButton(
-                            label = stringResource(R.string.room_admin_pins_jump),
-                            destructive = false,
-                            enabled = true,
-                            loading = false,
-                            onClick = { onJumpPin(pin) },
-                        )
+                        if (onUnpinPin != null) {
+                            CompactPillButton(
+                                label = stringResource(R.string.room_admin_pins_unpin),
+                                destructive = true,
+                                enabled = true,
+                                loading = false,
+                                onClick = { onUnpinPin(pin.id) },
+                            )
+                        } else {
+                            TownIcon(
+                                resId = R.drawable.ic_town_chevron_right,
+                                contentDescription = stringResource(R.string.room_admin_pins_jump),
+                                size = 15.dp,
+                                tint = colors.inkSubtle,
+                            )
+                        }
                     }
                 }
             }
@@ -1055,31 +1104,12 @@ private fun InspectorErrorBanner(
     message: String,
     onRetry: () -> Unit,
 ) {
-    val colors = TownTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(TownTheme.shapes.card)
-            .background(colors.dangerSoft)
-            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), TownTheme.shapes.card)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.danger,
-            modifier = Modifier.weight(1f),
-        )
-        CompactPillButton(
-            label = stringResource(R.string.common_retry),
-            destructive = false,
-            enabled = true,
-            loading = false,
-            onClick = onRetry,
-        )
-    }
+    TownNoticeBanner(
+        message = message,
+        isError = true,
+        actionLabel = stringResource(R.string.common_retry),
+        onAction = onRetry,
+    )
 }
 
 @Composable
@@ -1145,31 +1175,12 @@ private fun InspectorConfirmSheet(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val colors = TownTheme.colors
-    TownModalSheet(
-        onDismissRequest = onDismiss,
+    TownConfirmSheet(
         title = title,
-    ) {
-        Text(
-            text = body,
-            style = TownTheme.typography.meta,
-            color = colors.inkMuted,
-            modifier = Modifier.padding(bottom = 16.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            TownSecondaryButton(
-                label = stringResource(R.string.common_cancel),
-                onClick = onDismiss,
-                modifier = Modifier.weight(1f),
-            )
-            TownDestructiveButton(
-                label = confirmLabel,
-                onClick = onConfirm,
-                modifier = Modifier.weight(1f),
-            )
-        }
-    }
+        body = body,
+        confirmLabel = confirmLabel,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        destructive = true,
+    )
 }

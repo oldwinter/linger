@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -40,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -369,17 +372,17 @@ private fun MailCanvasBodyContent(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    TownSecondaryButton(
+                        label = stringResource(R.string.decisions_cancel),
+                        enabled = !busy,
+                        onClick = onDisarmSend,
+                    )
                     TownPrimaryButton(
                         label = stringResource(R.string.decisions_mail_confirm_send),
                         enabled = !busy,
                         loading = busy,
                         onClick = onConfirmSend,
                         modifier = Modifier.weight(1f),
-                    )
-                    TownSecondaryButton(
-                        label = stringResource(R.string.decisions_cancel),
-                        enabled = !busy,
-                        onClick = onDisarmSend,
                     )
                 }
             }
@@ -393,17 +396,17 @@ private fun MailCanvasBodyContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                TownSecondaryButton(
+                    label = stringResource(R.string.decisions_mail_dont_send),
+                    enabled = !busy && !mail.isSending,
+                    onClick = onDecline,
+                    modifier = Modifier.weight(1f),
+                )
                 TownPrimaryButton(
                     label = sendLabel,
                     enabled = !busy && !mail.isSending,
                     loading = busy || mail.isSending,
                     onClick = { onArmSend(confirmKey) },
-                    modifier = Modifier.weight(1f),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.decisions_mail_dont_send),
-                    enabled = !busy && !mail.isSending,
-                    onClick = onDecline,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -507,6 +510,18 @@ fun HtmlFragmentPreviewSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = TownTheme.colors
+    val configuration = LocalConfiguration.current
+    val previewHeight = (configuration.screenHeightDp.dp * 0.55f).coerceIn(240.dp, 520.dp)
+    val surfaceArgb = colors.surface.toArgb()
+    val themedHtml = remember(target.html, colors.isDark, colors.surface, colors.ink, colors.info) {
+        applyHtmlThemeFallback(
+            html = target.html,
+            isDark = colors.isDark,
+            surface = colors.surface,
+            ink = colors.ink,
+            link = colors.info,
+        )
+    }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     DisposableEffect(target) {
@@ -529,7 +544,8 @@ fun HtmlFragmentPreviewSheet(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(420.dp)
+                .heightIn(min = 240.dp, max = 520.dp)
+                .height(previewHeight)
                 .clip(TownTheme.shapes.card)
                 .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
                 .background(colors.surface),
@@ -541,22 +557,46 @@ fun HtmlFragmentPreviewSheet(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
+                        setBackgroundColor(surfaceArgb)
                         configureSandboxedHtmlWebView(this)
-                        loadDataWithBaseURL("about:blank", target.html, "text/html", "utf-8", null)
+                        tag = themedHtml
+                        loadDataWithBaseURL("about:blank", themedHtml, "text/html", "utf-8", null)
                         webViewRef = this
                     }
                 },
                 update = { view ->
-                    if (view.tag != target.html) {
-                        view.tag = target.html
-                        view.loadDataWithBaseURL("about:blank", target.html, "text/html", "utf-8", null)
+                    view.setBackgroundColor(surfaceArgb)
+                    if (view.tag != themedHtml) {
+                        view.tag = themedHtml
+                        view.loadDataWithBaseURL("about:blank", themedHtml, "text/html", "utf-8", null)
                     }
                 },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(420.dp),
+                modifier = Modifier.fillMaxSize(),
             )
         }
+    }
+}
+
+private fun Color.toCssHex(): String = String.format(Locale.ROOT, "#%06X", toArgb() and 0xFFFFFF)
+
+private fun applyHtmlThemeFallback(
+    html: String,
+    isDark: Boolean,
+    surface: Color,
+    ink: Color,
+    link: Color,
+): String {
+    if (!isDark) return html
+    val css = "<style>" +
+        ":where(html,body){color-scheme:dark;background-color:${surface.toCssHex()};color:${ink.toCssHex()};}" +
+        ":where(a){color:${link.toCssHex()};}" +
+        "</style>"
+    val headMatch = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
+    return if (headMatch != null) {
+        val insertAt = headMatch.range.last + 1
+        html.substring(0, insertAt) + css + html.substring(insertAt)
+    } else {
+        css + html
     }
 }
 
@@ -671,30 +711,13 @@ fun JuryVerdictCardView(
             )
         }
 
-        // Optional Airlock redaction badge
+        // Optional Airlock redaction badge (neutral TownBadge + semantic 6dp dot)
         val redacted = card.airlockRedactedCount ?: 0
         if (redacted > 0) {
-            Row(
-                modifier = Modifier
-                    .clip(TownTheme.shapes.pill)
-                    .background(colors.successSoft)
-                    .border(0.75.dp, colors.successDot.copy(alpha = 0.28f), TownTheme.shapes.pill)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_shield,
-                    contentDescription = null,
-                    size = 12.dp,
-                    tint = colors.successText,
-                )
-                Text(
-                    text = stringResource(R.string.decisions_jury_airlock_redacted_badge, redacted),
-                    style = TownTheme.typography.badge,
-                    color = colors.successText,
-                )
-            }
+            TownBadge(
+                label = stringResource(R.string.decisions_jury_airlock_redacted_badge, redacted),
+                dotColor = colors.successDot,
+            )
         }
 
         // Juror vote lamp pills
@@ -1067,7 +1090,8 @@ fun JuryRunnerSheet(
                     ),
                     selectedKey = if (uiState.hybridMode) "hybrid" else "local",
                     onSelect = { if (!uiState.running && !uiState.posting) onHybridChange(it == "hybrid") },
-                    width = 248.dp,
+                    width = null,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
 
@@ -1133,6 +1157,14 @@ fun JuryRunnerSheet(
                         color = colors.warnText,
                     )
                 }
+            }
+
+            if (!nativeCoreActive) {
+                TownNoticeBanner(
+                    message = stringResource(R.string.decisions_jury_requires_host_note),
+                    isError = false,
+                    isWarning = false,
+                )
             }
 
             TownPrimaryButton(

@@ -1,7 +1,14 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.PlaybackParams
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -20,7 +27,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,17 +37,19 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -50,17 +58,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.MemoryFilterKind
 import dev.oldwinter.lingerx.core.MemoryHelpers
@@ -71,13 +79,18 @@ import dev.oldwinter.lingerx.core.VoiceCaptureSheetState
 import dev.oldwinter.lingerx.core.WikiMemoryController
 import dev.oldwinter.lingerx.core.formatAttachmentSize
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -127,37 +140,25 @@ fun LibraryMemoryTab(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                MemoryFilterChip(
+                TownFilterChip(
                     label = stringResource(R.string.memory_filter_all),
                     selected = state.filter == MemoryFilterKind.ALL,
-                    onClick = {
-                        haptics?.tick()
-                        controller.selectMemoryFilter(MemoryFilterKind.ALL)
-                    },
+                    onClick = { controller.selectMemoryFilter(MemoryFilterKind.ALL) },
                 )
-                MemoryFilterChip(
+                TownFilterChip(
                     label = stringResource(R.string.memory_filter_daily),
                     selected = state.filter == MemoryFilterKind.DAILY,
-                    onClick = {
-                        haptics?.tick()
-                        controller.selectMemoryFilter(MemoryFilterKind.DAILY)
-                    },
+                    onClick = { controller.selectMemoryFilter(MemoryFilterKind.DAILY) },
                 )
-                MemoryFilterChip(
+                TownFilterChip(
                     label = stringResource(R.string.memory_filter_weekly),
                     selected = state.filter == MemoryFilterKind.WEEKLY,
-                    onClick = {
-                        haptics?.tick()
-                        controller.selectMemoryFilter(MemoryFilterKind.WEEKLY)
-                    },
+                    onClick = { controller.selectMemoryFilter(MemoryFilterKind.WEEKLY) },
                 )
-                MemoryFilterChip(
+                TownFilterChip(
                     label = stringResource(R.string.memory_filter_meetings),
                     selected = state.filter == MemoryFilterKind.MEETINGS,
-                    onClick = {
-                        haptics?.tick()
-                        controller.selectMemoryFilter(MemoryFilterKind.MEETINGS)
-                    },
+                    onClick = { controller.selectMemoryFilter(MemoryFilterKind.MEETINGS) },
                 )
             }
 
@@ -186,8 +187,11 @@ fun LibraryMemoryTab(
 
         val err = state.error
         if (!err.isNullOrBlank()) {
-            MemoryErrorBanner(
+            TownNoticeBanner(
                 message = err,
+                isError = true,
+                actionLabel = stringResource(R.string.common_retry),
+                onAction = { controller.loadMemory(force = true) },
                 onDismiss = { controller.dismissMemoryError() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
@@ -221,11 +225,18 @@ fun LibraryMemoryTab(
                 )
             }
         } else if (filtered.isEmpty()) {
-            MemoryEmptyState(
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                TownEmptyState(
+                    iconRes = R.drawable.ic_town_waveform,
+                    title = stringResource(R.string.memory_empty_title),
+                    subtitle = stringResource(R.string.memory_empty_body),
+                )
+            }
         } else {
             LazyColumn(
                 modifier = Modifier
@@ -266,10 +277,42 @@ fun LibraryMemoryTab(
 
     // Voice Capture Detail Modal Sheet (Live Transcript + Audio Playback + Meeting Q&A)
     if (state.voiceCapture.open) {
+        val matchedEntry = remember(state.items, state.voiceCapture.captureId) {
+            state.items.firstOrNull { it.meeting?.captureId == state.voiceCapture.captureId }
+        }
+        val activeCaptureRoomName = if (state.activeCapture?.id == state.voiceCapture.captureId) {
+            state.activeRoomName.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        val headerTitle = matchedEntry?.title?.takeIf { it.isNotBlank() }
+            ?: activeCaptureRoomName?.let { stringResource(R.string.memory_room_line, it) }
+            ?: stringResource(R.string.memory_voice_capture_badge)
+        val rawCaptureTime = matchedEntry?.meeting?.startedAt?.takeIf { it.isNotBlank() }
+            ?: state.voiceCapture.capture?.createdAt?.takeIf { it.isNotBlank() }
+            ?: state.voiceCapture.capture?.updatedAt?.takeIf { it.isNotBlank() }
+        val formattedCaptureTime = formatCompactTimestamp(rawCaptureTime, justNowLabel = justNowLabel)
+        val headerSubtitle = listOfNotNull(
+            if (matchedEntry?.title?.isNotBlank() == true && activeCaptureRoomName != null) {
+                stringResource(R.string.memory_room_line, activeCaptureRoomName)
+            } else {
+                null
+            },
+            formattedCaptureTime.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").takeIf { it.isNotBlank() }
+
         VoiceCaptureDetailSheet(
             sheet = state.voiceCapture,
+            headerTitle = headerTitle,
+            headerSubtitle = headerSubtitle,
             onStopCapture = { controller.stopVoiceCapture(it) },
             onRetryRecovery = { controller.retryVoiceCaptureTranscript(it) },
+            onRetryCapture = {
+                controller.openVoiceCapture(
+                    captureId = state.voiceCapture.captureId,
+                    initialCapture = state.voiceCapture.capture,
+                )
+            },
             onLoadAudio = { verId -> controller.loadCaptureAudio(verId) },
             onAskQuestion = { capId, question, onDone ->
                 controller.askVoiceCaptureQuestion(capId, question, onDone)
@@ -284,41 +327,6 @@ fun LibraryMemoryTab(
 }
 
 @Composable
-private fun MemoryFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = Modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .semantics { this.selected = selected }
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(role = Role.Tab, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) colors.ink else colors.muted)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    fontSize = 12.sp,
-                ),
-                color = if (selected) colors.onPrimary else colors.inkSecondary,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 private fun ActiveVoiceCaptureBanner(
     capture: VoiceCaptureDto,
     roomLabel: String,
@@ -326,23 +334,38 @@ private fun ActiveVoiceCaptureBanner(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val pulseTransition = rememberInfiniteTransition(label = "voice_capture_pulse")
-    val pulse by pulseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "voice_capture_dot",
-    )
+    val context = LocalContext.current
+    val animationsEnabled = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            ) != 0f
+        }.getOrDefault(true)
+    }
+    val pulse = if (animationsEnabled) {
+        val pulseTransition = rememberInfiniteTransition(label = "voice_capture_pulse")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "voice_capture_dot",
+        )
+        animated
+    } else {
+        1f
+    }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(TownTheme.shapes.card)
             .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
+            .border(0.75.dp, colors.borderHairline, TownTheme.shapes.card)
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -354,12 +377,18 @@ private fun ActiveVoiceCaptureBanner(
             Box(
                 modifier = Modifier
                     .size(8.dp)
-                    .graphicsLayer {
-                        alpha = 0.45f + 0.55f * pulse
-                        val s = 0.85f + 0.25f * pulse
-                        scaleX = s
-                        scaleY = s
-                    }
+                    .then(
+                        if (animationsEnabled) {
+                            Modifier.graphicsLayer {
+                                alpha = 0.45f + 0.55f * pulse
+                                val s = 0.85f + 0.25f * pulse
+                                scaleX = s
+                                scaleY = s
+                            }
+                        } else {
+                            Modifier
+                        },
+                    )
                     .clip(CircleShape)
                     .background(colors.successDot),
             )
@@ -384,8 +413,6 @@ private fun ActiveVoiceCaptureBanner(
             TownBadge(
                 label = captureStatusLabel(capture.status),
                 dotColor = colors.successDot,
-                backgroundColor = colors.successSoft,
-                textColor = colors.successText,
             )
         }
         TownPrimaryButton(
@@ -435,11 +462,7 @@ private fun MemoryEntryRow(
             }
             TownBadge(
                 label = memoryKindLabel(entry.kind),
-                dotColor = when (entry.kind.trim().lowercase(Locale.ROOT)) {
-                    "meeting" -> colors.successDot
-                    "weekly" -> colors.infoDot
-                    else -> colors.warn
-                },
+                dotColor = memoryKindDotColor(entry.kind),
             )
         }
 
@@ -487,7 +510,7 @@ private fun MemoryEntryDetailSheet(
         trailingHeader = {
             TownBadge(
                 label = memoryKindLabel(entry.kind),
-                dotColor = colors.infoDot,
+                dotColor = memoryKindDotColor(entry.kind),
             )
         },
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
@@ -504,9 +527,8 @@ private fun MemoryEntryDetailSheet(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(TownTheme.shapes.card)
                         .background(colors.muted)
-                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -548,15 +570,11 @@ private fun MemoryEntryDetailSheet(
                     )
                 }
             } else if (!error.isNullOrBlank() && body.isBlank()) {
-                Text(
-                    text = error,
-                    style = TownTheme.typography.meta,
-                    color = colors.danger,
-                )
+                TownNoticeBanner(message = error, isError = true)
             } else if (body.isNotBlank()) {
                 TownMarkdown(
                     markdown = body,
-                    style = TownMarkdownDefaults.peer(),
+                    style = TownMarkdownDefaults.peer().copy(surface = colors.surface),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp),
@@ -570,8 +588,11 @@ private fun MemoryEntryDetailSheet(
 @Composable
 private fun VoiceCaptureDetailSheet(
     sheet: VoiceCaptureSheetState,
+    headerTitle: String,
+    headerSubtitle: String?,
     onStopCapture: (String) -> Unit,
     onRetryRecovery: (String) -> Unit,
+    onRetryCapture: () -> Unit,
     onLoadAudio: (String) -> Unit,
     onAskQuestion: (captureId: String, question: String, onDone: (Boolean) -> Unit) -> Unit,
     onSendQuestionTask: (captureId: String, questionId: String) -> Unit,
@@ -582,6 +603,7 @@ private fun VoiceCaptureDetailSheet(
     val haptics = TownTheme.haptics
     val capture = sheet.capture
     var questionDraft by rememberSaveable(sheet.captureId) { mutableStateOf("") }
+    var stopConfirmOpen by remember(sheet.captureId) { mutableStateOf(false) }
 
     fun submitQuestion() {
         val q = questionDraft.trim()
@@ -596,7 +618,8 @@ private fun VoiceCaptureDetailSheet(
 
     TownModalSheet(
         onDismissRequest = onDismiss,
-        title = stringResource(R.string.memory_voice_header, capture?.id ?: sheet.captureId),
+        title = headerTitle,
+        subtitle = headerSubtitle,
         trailingHeader = {
             if (capture != null) {
                 TownBadge(
@@ -612,11 +635,14 @@ private fun VoiceCaptureDetailSheet(
                 .fillMaxWidth()
                 .heightIn(max = 580.dp)
                 .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (!sheet.error.isNullOrBlank()) {
-                MemoryErrorBanner(
+                TownNoticeBanner(
                     message = sheet.error,
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = onRetryCapture,
                     onDismiss = onDismissError,
                 )
             }
@@ -635,39 +661,40 @@ private fun VoiceCaptureDetailSheet(
                     )
                 }
             } else if (capture != null) {
-                // Capture actions (Stop / Retry Transcript Recovery)
+                // Capture actions (Stop with confirmation / Retry Transcript Recovery)
                 if (capture.canStop || capture.needsTranscriptRecovery) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (capture.canStop) {
-                            TownDestructiveButton(
-                                label = stringResource(R.string.memory_stop_capture),
-                                loading = sheet.busy,
-                                onClick = { onStopCapture(capture.id) },
-                            )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (capture.canStop) {
+                                TownDestructiveButton(
+                                    label = stringResource(R.string.memory_stop_capture),
+                                    loading = sheet.busy,
+                                    onClick = { stopConfirmOpen = true },
+                                )
+                            }
+                            if (capture.needsTranscriptRecovery) {
+                                TownSecondaryButton(
+                                    label = stringResource(R.string.memory_retry_recovery),
+                                    loading = sheet.busy,
+                                    onClick = { onRetryRecovery(capture.id) },
+                                )
+                            }
                         }
-                        if (capture.needsTranscriptRecovery) {
-                            TownSecondaryButton(
-                                label = stringResource(R.string.memory_retry_recovery),
-                                loading = sheet.busy,
-                                onClick = { onRetryRecovery(capture.id) },
+                        if (capture.gapCount > 0) {
+                            TownBadge(
+                                label = stringResource(R.string.memory_gaps_badge, capture.gapCount),
+                                dotColor = colors.warn,
                             )
                         }
                     }
-                    if (capture.gapCount > 0) {
-                        TownBadge(
-                            label = stringResource(R.string.memory_gaps_badge, capture.gapCount),
-                            dotColor = colors.warn,
-                            backgroundColor = colors.warnSoft,
-                            textColor = colors.warnText,
-                        )
-                    }
+                    TownHairline(color = colors.borderHairline)
                 }
 
-                // Recorded Audio Playback Bar (Android MediaPlayer with DisposableEffect cleanup)
+                // Recorded Audio Playback Section (flush, hairline-separated)
                 VoiceCaptureAudioBar(
                     audioVersionId = capture.audioDocumentVersionId,
                     audioLoading = sheet.audioLoading,
@@ -678,15 +705,12 @@ private fun VoiceCaptureDetailSheet(
                     onLoadAudio = onLoadAudio,
                 )
 
-                // Live & Historical Transcript section
+                TownHairline(color = colors.borderHairline)
+
+                // Live & Historical Transcript section (flush, hairline-separated)
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.canvas)
-                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -702,8 +726,6 @@ private fun VoiceCaptureDetailSheet(
                             TownBadge(
                                 label = stringResource(R.string.memory_transcript_live_badge),
                                 dotColor = colors.successDot,
-                                backgroundColor = colors.successSoft,
-                                textColor = colors.successText,
                             )
                         }
                     }
@@ -715,7 +737,10 @@ private fun VoiceCaptureDetailSheet(
                             color = colors.inkMuted,
                         )
                     } else {
-                        sheet.transcripts.forEach { ev ->
+                        sheet.transcripts.forEachIndexed { idx, ev ->
+                            if (idx > 0) {
+                                TownHairline(color = colors.dividerInset)
+                            }
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -752,14 +777,11 @@ private fun VoiceCaptureDetailSheet(
                     }
                 }
 
-                // Meeting Q&A Section
+                TownHairline(color = colors.borderHairline)
+
+                // Meeting Q&A Section (flush, hairline-separated)
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.canvas)
-                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-                        .padding(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
@@ -792,8 +814,11 @@ private fun VoiceCaptureDetailSheet(
                         )
                     }
 
-                    sheet.questions.forEach { q ->
-                        VoiceCaptureQuestionCard(
+                    sheet.questions.forEachIndexed { idx, q ->
+                        if (idx > 0) {
+                            TownHairline(color = colors.dividerInset)
+                        }
+                        VoiceCaptureQuestionRow(
                             question = q,
                             sending = sheet.sendingQuestionIds.contains(q.id),
                             onSendToTask = { onSendQuestionTask(capture.id, q.id) },
@@ -805,7 +830,24 @@ private fun VoiceCaptureDetailSheet(
             }
         }
     }
+
+    if (stopConfirmOpen && capture != null) {
+        TownConfirmSheet(
+            title = stringResource(R.string.memory_stop_capture_confirm_title),
+            body = stringResource(R.string.memory_stop_capture_confirm_body),
+            confirmLabel = stringResource(R.string.memory_stop_capture),
+            destructive = true,
+            loading = sheet.busy,
+            onDismiss = { if (!sheet.busy) stopConfirmOpen = false },
+            onConfirm = {
+                stopConfirmOpen = false
+                onStopCapture(capture.id)
+            },
+        )
+    }
 }
+
+private val AudioPlaybackSpeeds = listOf(1f, 1.5f, 2f)
 
 @Composable
 private fun VoiceCaptureAudioBar(
@@ -818,51 +860,97 @@ private fun VoiceCaptureAudioBar(
     onLoadAudio: (String) -> Unit,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val context = LocalContext.current
     val cleanVersionId = audioVersionId?.trim().orEmpty()
     val unsupportedFormatTemplate = stringResource(R.string.memory_err_audio_format)
     val playbackErrTemplate = stringResource(R.string.memory_err_playback)
+    val unknownErrLabel = stringResource(R.string.memory_err_unknown)
+
+    val audioAttributes = remember {
+        AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+    }
+    val audioManager = remember(context) {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }
 
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var prepared by remember(audioPath) { mutableStateOf(false) }
     var isPlaying by remember(audioPath) { mutableStateOf(false) }
     var durationMs by remember(audioPath) { mutableIntStateOf(0) }
     var positionMs by remember(audioPath) { mutableIntStateOf(0) }
+    var isScrubbing by remember(audioPath) { mutableStateOf(false) }
+    var scrubFraction by remember(audioPath) { mutableFloatStateOf(0f) }
+    var playbackSpeed by remember(audioPath) { mutableFloatStateOf(1f) }
     var playbackError by remember(audioPath) { mutableStateOf<String?>(null) }
 
-    // Prepare MediaPlayer whenever a new cached local audio file path arrives, and
-    // always release native MediaPlayer resources on path change or sheet dispose.
-    DisposableEffect(audioPath) {
+    val focusRequest = remember(audioManager, audioAttributes, audioPath) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(audioAttributes)
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener(
+                { focusChange ->
+                    when (focusChange) {
+                        AudioManager.AUDIOFOCUS_LOSS,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK,
+                        -> {
+                            val active = player
+                            if (active != null) {
+                                runCatching { if (active.isPlaying) active.pause() }
+                            }
+                            isPlaying = false
+                        }
+                    }
+                },
+                mainHandler,
+            )
+            .build()
+    }
+
+    fun requestAudioFocus(): Boolean {
+        val am = audioManager ?: return true
+        return runCatching {
+            am.requestAudioFocus(focusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }.getOrDefault(true)
+    }
+
+    fun abandonAudioFocus(req: AudioFocusRequest = focusRequest) {
+        val am = audioManager ?: return
+        runCatching { am.abandonAudioFocusRequest(req) }
+    }
+
+    // Prepare MediaPlayer whenever a cached local audio file arrives without auto-playing,
+    // and release native resources + audio focus on path change or sheet dispose.
+    DisposableEffect(audioPath, focusRequest) {
+        val currentFocusRequest = focusRequest
         if (audioPath.isNullOrBlank()) {
-            onDispose { }
+            onDispose { abandonAudioFocus(currentFocusRequest) }
         } else {
             val mp = MediaPlayer()
             player = mp
             val initResult = runCatching {
-                mp.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
+                mp.setAudioAttributes(audioAttributes)
                 mp.setDataSource(audioPath)
                 mp.setOnPreparedListener { readyPlayer ->
                     prepared = true
                     durationMs = readyPlayer.duration.coerceAtLeast(0)
                     positionMs = 0
-                    runCatching {
-                        readyPlayer.start()
-                        isPlaying = true
-                    }.onFailure { err ->
-                        playbackError = playbackErrTemplate.format(err.localizedMessage ?: "error")
-                    }
+                    isPlaying = false
                 }
                 mp.setOnCompletionListener {
                     isPlaying = false
                     positionMs = durationMs
+                    abandonAudioFocus(currentFocusRequest)
                 }
                 mp.setOnErrorListener { _, what, extra ->
                     isPlaying = false
                     prepared = false
+                    abandonAudioFocus(currentFocusRequest)
                     playbackError = if (audioMime.isNotBlank()) {
                         unsupportedFormatTemplate.format(audioMime)
                     } else {
@@ -873,7 +961,7 @@ private fun VoiceCaptureAudioBar(
                 mp.prepareAsync()
             }
             if (initResult.isFailure) {
-                val msg = initResult.exceptionOrNull()?.localizedMessage.orEmpty()
+                val msg = initResult.exceptionOrNull()?.localizedMessage?.takeIf { it.isNotBlank() } ?: unknownErrLabel
                 playbackError = if (audioMime.isNotBlank()) {
                     unsupportedFormatTemplate.format(audioMime)
                 } else {
@@ -886,6 +974,7 @@ private fun VoiceCaptureAudioBar(
             onDispose {
                 isPlaying = false
                 prepared = false
+                abandonAudioFocus(currentFocusRequest)
                 runCatching {
                     if (mp.isPlaying) mp.stop()
                 }
@@ -898,25 +987,45 @@ private fun VoiceCaptureAudioBar(
         }
     }
 
-    // Track playback position smoothly while playing.
+    // Apply playback speed changes without unexpectedly starting paused playback.
+    LaunchedEffect(playbackSpeed, player, prepared) {
+        val mp = player ?: return@LaunchedEffect
+        if (!prepared) return@LaunchedEffect
+        runCatching {
+            val wasPlaying = mp.isPlaying
+            if (!wasPlaying && playbackSpeed == 1f) return@runCatching
+            mp.playbackParams = PlaybackParams().setSpeed(playbackSpeed)
+            if (!wasPlaying && mp.isPlaying) {
+                mp.pause()
+            }
+        }
+    }
+
+    // Track playback position smoothly while playing and not scrubbing.
     LaunchedEffect(isPlaying, player) {
         while (isPlaying) {
             val active = player ?: break
-            val cur = runCatching { active.currentPosition }.getOrNull()
-            if (cur != null) {
-                positionMs = cur.coerceAtLeast(0)
+            if (!isScrubbing) {
+                val cur = runCatching { active.currentPosition }.getOrNull()
+                if (cur != null) {
+                    positionMs = cur.coerceAtLeast(0)
+                }
             }
             delay(250L)
         }
     }
 
+    fun seekBy(deltaMs: Int) {
+        val mp = player ?: return
+        if (!prepared || durationMs <= 0) return
+        val target = (positionMs + deltaMs).coerceIn(0, durationMs)
+        runCatching { mp.seekTo(target) }
+        positionMs = target
+        haptics?.tick()
+    }
+
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.canvas)
-            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(12.dp))
-            .padding(12.dp),
+        modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -936,11 +1045,7 @@ private fun VoiceCaptureAudioBar(
 
         val combinedError = audioError ?: playbackError
         if (!combinedError.isNullOrBlank()) {
-            Text(
-                text = combinedError,
-                style = TownTheme.typography.meta,
-                color = colors.danger,
-            )
+            TownNoticeBanner(message = combinedError, isError = true)
         }
 
         if (cleanVersionId.isEmpty() && audioPath.isNullOrBlank()) {
@@ -966,10 +1071,15 @@ private fun VoiceCaptureAudioBar(
                 modifier = Modifier.fillMaxWidth(),
             )
         } else {
+            val displayedPositionMs = if (isScrubbing && durationMs > 0) {
+                (scrubFraction * durationMs).toInt().coerceIn(0, durationMs)
+            } else {
+                positionMs
+            }
             val statusText = when {
                 isPlaying -> stringResource(R.string.memory_status_playing)
-                positionMs > 0 && positionMs < durationMs -> stringResource(R.string.memory_status_paused)
-                positionMs >= durationMs && durationMs > 0 -> stringResource(R.string.memory_status_stopped)
+                displayedPositionMs > 0 && displayedPositionMs < durationMs -> stringResource(R.string.memory_status_paused)
+                displayedPositionMs >= durationMs && durationMs > 0 -> stringResource(R.string.memory_status_stopped)
                 else -> stringResource(R.string.memory_status_ready)
             }
             Row(
@@ -983,67 +1093,169 @@ private fun VoiceCaptureAudioBar(
                     color = colors.inkMuted,
                 )
                 Text(
-                    text = "${MemoryHelpers.formatDurationMs(positionMs.toLong())} / ${MemoryHelpers.formatDurationMs(durationMs.toLong())}",
+                    text = "${MemoryHelpers.formatDurationMs(displayedPositionMs.toLong())} / ${MemoryHelpers.formatDurationMs(durationMs.toLong())}",
                     style = TownTheme.typography.badge.tabular(),
-                    color = colors.inkSecondary,
+                    color = if (isScrubbing) colors.ink else colors.inkSecondary,
                 )
             }
 
-            val progress = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
-            Box(
+            val sliderFraction = if (isScrubbing) {
+                scrubFraction
+            } else if (durationMs > 0) {
+                (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
+            Slider(
+                value = sliderFraction,
+                onValueChange = { next ->
+                    isScrubbing = true
+                    scrubFraction = next.coerceIn(0f, 1f)
+                },
+                onValueChangeFinished = {
+                    val target = if (durationMs > 0) (scrubFraction * durationMs).toInt().coerceIn(0, durationMs) else 0
+                    isScrubbing = false
+                    val mp = player
+                    if (mp != null && prepared) {
+                        runCatching { mp.seekTo(target) }
+                        positionMs = target
+                    }
+                },
+                enabled = prepared && durationMs > 0,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(colors.muted),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth(progress)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .background(colors.ink),
-                )
+                    .heightIn(min = TownTheme.spacing.touchTarget),
+                colors = SliderDefaults.colors(
+                    thumbColor = colors.ink,
+                    activeTrackColor = colors.ink,
+                    inactiveTrackColor = colors.muted,
+                    disabledThumbColor = colors.inkSubtle,
+                    disabledActiveTrackColor = colors.inkSubtle,
+                    disabledInactiveTrackColor = colors.muted,
+                ),
+            )
+
+            val speedLabel = when (playbackSpeed) {
+                1.5f -> "1.5x"
+                2f -> "2x"
+                else -> "1x"
             }
+            val speedA11y = stringResource(R.string.memory_audio_speed_a11y, speedLabel)
+            val canSeek = prepared && durationMs > 0
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                TownPrimaryButton(
-                    label = stringResource(if (isPlaying) R.string.memory_pause else R.string.memory_play),
-                    leadingIconRes = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play,
+                TownCompactButton(
+                    label = speedLabel,
                     onClick = {
-                        val mp = player ?: return@TownPrimaryButton
-                        runCatching {
-                            if (isPlaying) {
-                                mp.pause()
-                                isPlaying = false
-                            } else {
-                                if (durationMs > 0 && positionMs >= durationMs) {
-                                    mp.seekTo(0)
-                                    positionMs = 0
-                                }
-                                mp.start()
-                                isPlaying = true
-                            }
-                        }.onFailure { err ->
-                            isPlaying = false
-                            playbackError = playbackErrTemplate.format(err.localizedMessage ?: "error")
-                        }
+                        val idx = AudioPlaybackSpeeds.indexOf(playbackSpeed).coerceAtLeast(0)
+                        playbackSpeed = AudioPlaybackSpeeds[(idx + 1) % AudioPlaybackSpeeds.size]
                     },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.semantics { contentDescription = speedA11y },
                 )
-                TownSecondaryButton(
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = canSeek && positionMs > 0,
+                                role = Role.Button,
+                                onClick = { seekBy(-15_000) },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_rewind_15,
+                            contentDescription = stringResource(R.string.memory_audio_rewind_15_a11y),
+                            size = 20.dp,
+                            tint = if (canSeek && positionMs > 0) colors.ink else colors.inkSubtle,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(colors.ink)
+                            .clickable(
+                                role = Role.Button,
+                                onClick = {
+                                    val mp = player ?: return@clickable
+                                    haptics?.tick()
+                                    runCatching {
+                                        if (isPlaying) {
+                                            mp.pause()
+                                            isPlaying = false
+                                            abandonAudioFocus()
+                                        } else if (requestAudioFocus()) {
+                                            if (durationMs > 0 && positionMs >= durationMs) {
+                                                mp.seekTo(0)
+                                                positionMs = 0
+                                            }
+                                            runCatching {
+                                                mp.playbackParams = PlaybackParams().setSpeed(playbackSpeed)
+                                            }
+                                            mp.start()
+                                            isPlaying = true
+                                        }
+                                    }.onFailure { err ->
+                                        isPlaying = false
+                                        abandonAudioFocus()
+                                        val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: unknownErrLabel
+                                        playbackError = playbackErrTemplate.format(msg)
+                                    }
+                                },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = if (isPlaying) R.drawable.ic_town_pause else R.drawable.ic_town_play,
+                            contentDescription = stringResource(if (isPlaying) R.string.memory_pause else R.string.memory_play),
+                            size = 20.dp,
+                            tint = colors.onPrimary,
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(TownTheme.spacing.touchTarget)
+                            .clip(CircleShape)
+                            .clickable(
+                                enabled = canSeek && positionMs < durationMs,
+                                role = Role.Button,
+                                onClick = { seekBy(15_000) },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownIcon(
+                            resId = R.drawable.ic_town_forward_15,
+                            contentDescription = stringResource(R.string.memory_audio_forward_15_a11y),
+                            size = 20.dp,
+                            tint = if (canSeek && positionMs < durationMs) colors.ink else colors.inkSubtle,
+                        )
+                    }
+                }
+
+                TownCompactButton(
                     label = stringResource(R.string.memory_stop_audio),
+                    enabled = isPlaying || positionMs > 0,
                     onClick = {
-                        val mp = player ?: return@TownSecondaryButton
+                        val mp = player ?: return@TownCompactButton
                         runCatching {
                             if (mp.isPlaying) mp.pause()
                             mp.seekTo(0)
                         }
                         isPlaying = false
                         positionMs = 0
+                        abandonAudioFocus()
                     },
                 )
             }
@@ -1052,7 +1264,7 @@ private fun VoiceCaptureAudioBar(
 }
 
 @Composable
-private fun VoiceCaptureQuestionCard(
+private fun VoiceCaptureQuestionRow(
     question: VoiceCaptureQuestionDto,
     sending: Boolean,
     onSendToTask: () -> Unit,
@@ -1061,10 +1273,7 @@ private fun VoiceCaptureQuestionCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.surface)
-            .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-            .padding(10.dp),
+            .padding(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Text(
@@ -1092,11 +1301,9 @@ private fun VoiceCaptureQuestionCard(
                     question.taskTitle?.takeIf { it.isNotBlank() } ?: stringResource(R.string.memory_send_to_task),
                 ),
                 dotColor = colors.successDot,
-                backgroundColor = colors.successSoft,
-                textColor = colors.successText,
             )
         } else {
-            TownSecondaryButton(
+            TownCompactButton(
                 label = stringResource(R.string.memory_send_to_task),
                 loading = sending,
                 enabled = !sending,
@@ -1107,78 +1314,12 @@ private fun VoiceCaptureQuestionCard(
 }
 
 @Composable
-private fun MemoryErrorBanner(
-    message: String,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+private fun memoryKindDotColor(kind: String): Color {
     val colors = TownTheme.colors
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.dangerSoft)
-            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.danger,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = stringResource(R.string.wiki_dismiss),
-            style = TownTheme.typography.badge,
-            color = colors.inkMuted,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button, onClick = onDismiss)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-        )
-    }
-}
-
-@Composable
-private fun MemoryEmptyState(modifier: Modifier = Modifier) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = modifier.padding(32.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.muted),
-                contentAlignment = Alignment.Center,
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_waveform,
-                    contentDescription = null,
-                    size = 20.dp,
-                    tint = colors.inkMuted,
-                )
-            }
-            Text(
-                text = stringResource(R.string.memory_empty_title),
-                style = TownTheme.typography.cardTitle,
-                color = colors.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = stringResource(R.string.memory_empty_body),
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                textAlign = TextAlign.Center,
-            )
-        }
+    return when (kind.trim().lowercase(Locale.ROOT)) {
+        "meeting" -> colors.successDot
+        "weekly" -> colors.infoDot
+        else -> colors.warn
     }
 }
 

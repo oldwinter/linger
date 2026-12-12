@@ -493,4 +493,51 @@ class CompanionSurfacesTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `quicktalk review before send populates draft without auto submitting`() {
+        val calls = mutableListOf<String>()
+        val fakeGateway = object : CompanionSurfacesGateway {
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                calls.add(type)
+                return when (type) {
+                    "quicktalk.transcribe" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"transcript":"Review release checklist","duration_ms":900,"language":"en"}""",
+                        ),
+                    )
+                    "pinned.list" -> ActionResponseDto(ok = false, code = "ERR", message = "Temporary failure")
+                    else -> ActionResponseDto(ok = true)
+                }
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val ctrl = CompanionSurfacesController(
+                scope = scope,
+                isNativeCoreActive = { true },
+                gateway = fakeGateway,
+                ioDispatcher = Dispatchers.Unconfined,
+                mainDispatcher = Dispatchers.Unconfined,
+            )
+            ctrl.openQuickTalk()
+            ctrl.transcribeAndSubmitQuickTalk(
+                wavFilePath = "/cache/qt_review.wav",
+                language = "en",
+                reviewBeforeSend = true,
+            )
+            assertEquals(QuickTalkBeat.LISTENING, ctrl.quickTalk.value.beat)
+            assertEquals("Review release checklist", ctrl.quickTalk.value.draftText)
+            assertTrue("quicktalk.transcribe" in calls)
+            assertFalse("quicktalk.submit" in calls)
+
+            ctrl.loadPinnedCards()
+            assertEquals("Temporary failure", ctrl.pinnedCards.value.error)
+            ctrl.clearPinnedCardsError()
+            assertNull(ctrl.pinnedCards.value.error)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

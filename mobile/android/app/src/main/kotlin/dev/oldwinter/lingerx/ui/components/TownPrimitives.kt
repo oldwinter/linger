@@ -21,6 +21,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -39,9 +40,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -231,13 +235,10 @@ fun TownBottomBar(
                     animationSpec = tween(durationMillis = 140),
                     label = "bottom_tab_color_${spec.tab.name}",
                 )
-                val dotProgress by animateFloatAsState(
-                    targetValue = if (selected) 1f else 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow,
-                    ),
-                    label = "bottom_tab_dot_${spec.tab.name}",
+                val pillBg by animateColorAsState(
+                    targetValue = if (selected) colors.muted else Color.Transparent,
+                    animationSpec = tween(durationMillis = 150),
+                    label = "bottom_tab_pill_${spec.tab.name}",
                 )
                 val showDotPip = when (spec.tab) {
                     RootTab.ROOMS -> unreadRooms > 0L && !selected
@@ -245,6 +246,7 @@ fun TownBottomBar(
                     else -> false
                 }
                 val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
+                val pipCutout = if (selected) colors.muted else colors.canvasFlush
 
                 Column(
                     modifier = Modifier
@@ -264,25 +266,34 @@ fun TownBottomBar(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        TownIcon(
-                            resId = spec.iconRes,
-                            contentDescription = stringResource(spec.labelRes),
-                            size = 20.dp,
-                            tint = contentColor,
-                        )
-                        if (showDotPip) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .offset(x = 5.dp, y = (-2).dp)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.canvasFlush)
-                                    .padding(1.2.dp)
-                                    .clip(CircleShape)
-                                    .background(pipColor),
+                    // Calm soft warm icon backing per DESIGN.md section 5.4 (44x28, Radius 9)
+                    Box(
+                        modifier = Modifier
+                            .size(width = 44.dp, height = 28.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(pillBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            TownIcon(
+                                resId = spec.iconRes,
+                                contentDescription = stringResource(spec.labelRes),
+                                size = 20.dp,
+                                tint = contentColor,
                             )
+                            if (showDotPip) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .offset(x = 5.dp, y = (-2).dp)
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(pipCutout)
+                                        .padding(1.2.dp)
+                                        .clip(CircleShape)
+                                        .background(pipColor),
+                                )
+                            }
                         }
                     }
                     Spacer(Modifier.height(3.dp))
@@ -293,19 +304,7 @@ fun TownBottomBar(
                         ),
                         color = contentColor,
                         maxLines = 1,
-                    )
-                    Spacer(Modifier.height(2.5.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(3.6.dp)
-                            .graphicsLayer {
-                                alpha = dotProgress
-                                val scale = 0.4f + 0.6f * dotProgress
-                                scaleX = scale
-                                scaleY = scale
-                            }
-                            .clip(CircleShape)
-                            .background(colors.ink),
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -526,14 +525,16 @@ fun TownSegmentedPill(
     options: List<Pair<String, String>>,
     selectedKey: String,
     onSelect: (String) -> Unit,
-    width: Dp = 112.dp,
+    width: Dp? = 112.dp,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val trackShape = TownTheme.shapes.control
+    val thumbShape = TownTheme.shapes.thumb
+    val sizeModifier = if (width != null) modifier.width(width) else modifier
     Box(
-        modifier = modifier
-            .width(width)
+        modifier = sizeModifier
             .height(TownTheme.spacing.touchTarget),
         contentAlignment = Alignment.Center,
     ) {
@@ -541,8 +542,15 @@ fun TownSegmentedPill(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(32.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.muted),
+                .clip(trackShape)
+                .background(if (colors.isDark) colors.surface else colors.muted)
+                .then(
+                    if (colors.isDark) {
+                        Modifier.border(0.75.dp, colors.borderHairline, trackShape)
+                    } else {
+                        Modifier
+                    },
+                ),
         )
         Row(
             modifier = Modifier
@@ -552,8 +560,10 @@ fun TownSegmentedPill(
         ) {
             options.forEach { (key, label) ->
                 val active = key == selectedKey
+                // Raised thumb matches Desktop segmented-tabs.tsx & DESIGN.md 2.1/5.3:
+                // crisp #FFFFFF in Light, elevated #2C2C27 with subtle hairline in Dark.
                 val thumbBg by animateColorAsState(
-                    targetValue = if (active) colors.surface else Color.Transparent,
+                    targetValue = if (active) colors.surfaceElevated else Color.Transparent,
                     animationSpec = tween(durationMillis = 140),
                     label = "segmented_thumb_$key",
                 )
@@ -583,8 +593,20 @@ fun TownSegmentedPill(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(27.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(thumbBg),
+                            .clip(thumbShape)
+                            .background(thumbBg)
+                            .then(
+                                if (active) {
+                                    Modifier.border(
+                                        width = if (colors.isDark) 0.75.dp else 0.5.dp,
+                                        color = if (colors.isDark) colors.borderStrong else colors.borderHairline,
+                                        shape = thumbShape,
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -594,6 +616,7 @@ fun TownSegmentedPill(
                             ),
                             color = labelColor,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -652,6 +675,7 @@ fun TownUnderlineTabs(
 
                 Box(
                     modifier = Modifier
+                        .width(IntrinsicSize.Max)
                         .defaultMinSize(
                             minWidth = 32.dp,
                             minHeight = TownTheme.spacing.touchTarget,
@@ -695,14 +719,15 @@ fun TownUnderlineTabs(
                         }
                     }
 
+                    // Label-width underline matching Desktop underline-tabs.tsx
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .width(24.dp)
+                            .fillMaxWidth()
                             .height(2.dp)
                             .graphicsLayer {
                                 alpha = indicatorProgress
-                                scaleX = 0.5f + 0.5f * indicatorProgress
+                                scaleX = 0.45f + 0.55f * indicatorProgress
                             }
                             .clip(CircleShape)
                             .background(colors.ink),
@@ -733,8 +758,8 @@ fun TownToastBar(
     val haptics = TownTheme.haptics
     val containerColor = colors.ink
     val contentColor = colors.onPrimary
-    val errorDotColor = if (colors.isDark) Color(0xFFC6370C) else Color(0xFFF06542)
-    val shape = RoundedCornerShape(12.dp)
+    val errorDotColor = colors.onPrimaryDangerDot
+    val shape = TownTheme.shapes.card
 
     Row(
         modifier = modifier
@@ -744,8 +769,8 @@ fun TownToastBar(
             .shadow(
                 elevation = 6.dp,
                 shape = shape,
-                ambientColor = Color.Black.copy(alpha = 0.16f),
-                spotColor = Color.Black.copy(alpha = 0.22f),
+                ambientColor = colors.scrim.copy(alpha = 0.16f),
+                spotColor = colors.scrim.copy(alpha = 0.22f),
             )
             .clip(shape)
             .background(containerColor)
@@ -853,8 +878,8 @@ fun MinimizedVoiceBar(
             .shadow(
                 elevation = 4.dp,
                 shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.12f),
-                spotColor = Color.Black.copy(alpha = 0.16f),
+                ambientColor = colors.scrim.copy(alpha = 0.12f),
+                spotColor = colors.scrim.copy(alpha = 0.16f),
             )
             .clip(CircleShape)
             .background(colors.surface)
@@ -929,7 +954,7 @@ fun MinimizedVoiceBar(
                     resId = R.drawable.ic_town_phone_off,
                     contentDescription = stringResource(R.string.voice_end),
                     size = 15.dp,
-                    tint = Color.White,
+                    tint = colors.onFill,
                 )
             }
         }
@@ -983,4 +1008,423 @@ private fun parseIsoInstantOrNull(value: String): Instant? {
     if (!value.contains('T')) return null
     return runCatching { OffsetDateTime.parse(value).toInstant() }
         .getOrElse { runCatching { Instant.parse(value) }.getOrNull() }
+}
+
+/**
+ * Unified Desktop-aligned Town empty state (matching local-models-page.tsx):
+ * centered 48dp muted rounded-12 icon tile, calm title, muted description, and optional action.
+ */
+@Composable
+fun TownEmptyState(
+    @DrawableRes iconRes: Int,
+    title: String,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    primaryAction: Boolean = false,
+) {
+    val colors = TownTheme.colors
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 28.dp, vertical = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(TownTheme.shapes.card)
+                .background(colors.muted),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = iconRes,
+                contentDescription = null,
+                size = 22.dp,
+                tint = colors.inkMuted,
+            )
+        }
+        Text(
+            text = title,
+            style = TownTheme.typography.cardTitle,
+            color = colors.ink,
+            textAlign = TextAlign.Center,
+        )
+        if (!subtitle.isNullOrBlank()) {
+            Text(
+                text = subtitle,
+                style = TownTheme.typography.meta,
+                color = colors.inkMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.widthIn(max = 320.dp),
+            )
+        }
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            Spacer(Modifier.height(2.dp))
+            if (primaryAction) {
+                TownPrimaryButton(label = actionLabel, onClick = onAction)
+            } else {
+                TownSecondaryButton(label = actionLabel, onClick = onAction)
+            }
+        }
+    }
+}
+
+/**
+ * Unified inline error / warning / info banner with guaranteed >= 44dp action & dismiss hit targets.
+ */
+@Composable
+fun TownNoticeBanner(
+    message: String,
+    modifier: Modifier = Modifier,
+    isError: Boolean = true,
+    isWarning: Boolean = false,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val shape = TownTheme.shapes.card
+    val bg = when {
+        isError -> colors.dangerSoft
+        isWarning -> colors.warnSoft
+        else -> colors.muted
+    }
+    val border = when {
+        isError -> colors.danger.copy(alpha = 0.28f)
+        isWarning -> colors.warn.copy(alpha = 0.30f)
+        else -> colors.borderHairline
+    }
+    val dotColor = when {
+        isError -> colors.dangerDot
+        isWarning -> colors.warn
+        else -> colors.inkSubtle
+    }
+    val textColor = when {
+        isError -> colors.danger
+        isWarning -> colors.warnText
+        else -> colors.inkSecondary
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(bg)
+            .border(0.75.dp, border, shape)
+            .padding(
+                start = 12.dp,
+                end = if (actionLabel != null || onDismiss != null) 4.dp else 12.dp,
+                top = 4.dp,
+                bottom = 4.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = message,
+            style = TownTheme.typography.meta,
+            color = textColor,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 6.dp),
+        )
+        if (!actionLabel.isNullOrBlank() && onAction != null) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = TownTheme.spacing.touchTarget)
+                    .clip(TownTheme.shapes.control)
+                    .clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onAction()
+                    }
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = actionLabel,
+                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                    color = textColor,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (onDismiss != null) {
+            TownCompactIconButton(
+                iconRes = R.drawable.ic_town_close,
+                contentDescription = stringResource(R.string.common_dismiss),
+                tint = textColor,
+                iconSize = 15.dp,
+                onClick = {
+                    haptics?.tick()
+                    onDismiss()
+                },
+            )
+        }
+    }
+}
+
+/**
+ * Desktop-aligned Town filter chip: 44dp invisible touch zone wrapping a crisp 32dp Radius(8) chip.
+ */
+@Composable
+fun TownFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    count: Int? = null,
+    dotColor: Color? = null,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val shape = TownTheme.shapes.control
+    val bg by animateColorAsState(
+        targetValue = if (selected) colors.ink else colors.muted,
+        animationSpec = tween(durationMillis = 130),
+        label = "town_filter_chip_bg",
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) colors.onPrimary else colors.inkSecondary,
+        animationSpec = tween(durationMillis = 130),
+        label = "town_filter_chip_fg",
+    )
+    Box(
+        modifier = modifier
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .clickable(role = Role.Tab) {
+                if (!selected) haptics?.tick()
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .height(32.dp)
+                .clip(shape)
+                .background(bg)
+                .padding(horizontal = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (dotColor != null) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            }
+            Text(
+                text = label,
+                style = TownTheme.typography.badge.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (count != null && count > 0) {
+                Text(
+                    text = count.toString(),
+                    style = TownTheme.typography.badge.tabular().copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    ),
+                    color = if (selected) colors.onPrimary.copy(alpha = 0.78f) else colors.inkSubtle,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact toolbar / inline Town button per DESIGN.md section 5.1:
+ * >= 44dp invisible hit zone wrapping a crisp 32dp Radius(8) visible button.
+ */
+@Composable
+fun TownCompactButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    destructive: Boolean = false,
+    enabled: Boolean = true,
+    loading: Boolean = false,
+    @DrawableRes leadingIconRes: Int? = null,
+    fillWidth: Boolean = false,
+) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+    val shape = TownTheme.shapes.control
+    val bg = when {
+        primary -> if (enabled || loading) colors.ink else colors.ink.copy(alpha = 0.42f)
+        destructive -> colors.dangerSoft
+        else -> colors.surface
+    }
+    val fg = when {
+        primary -> colors.onPrimary
+        destructive -> if (enabled || loading) colors.danger else colors.danger.copy(alpha = 0.48f)
+        else -> if (enabled || loading) colors.ink else colors.inkSubtle
+    }
+    val border = when {
+        primary -> Color.Transparent
+        destructive -> colors.danger.copy(alpha = 0.28f)
+        else -> colors.borderHairline
+    }
+
+    Box(
+        modifier = modifier
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clip(shape)
+            .clickable(
+                enabled = enabled && !loading,
+                role = Role.Button,
+                onClick = {
+                    if (primary || destructive) haptics?.confirm() else haptics?.tick()
+                    onClick()
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+                .height(32.dp)
+                .clip(shape)
+                .background(bg)
+                .then(
+                    if (border != Color.Transparent) {
+                        Modifier.border(0.75.dp, border, shape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        ) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 1.6.dp,
+                    color = fg,
+                )
+            } else if (leadingIconRes != null) {
+                TownIcon(
+                    resId = leadingIconRes,
+                    contentDescription = null,
+                    size = 14.dp,
+                    tint = fg,
+                )
+            }
+            Text(
+                text = label,
+                style = TownTheme.typography.badge.copy(
+                    fontWeight = if (primary) FontWeight.SemiBold else FontWeight.Medium,
+                    fontSize = 12.5.sp,
+                ),
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Standardized Town confirmation sheet: [Cancel (Start)] [Confirm (End)].
+ * Prevents dismissal while [loading] is active so in-flight progress stays visible.
+ */
+@Composable
+fun TownConfirmSheet(
+    title: String,
+    body: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    cancelLabel: String = stringResource(R.string.common_cancel),
+    destructive: Boolean = false,
+    loading: Boolean = false,
+) {
+    val colors = TownTheme.colors
+    TownModalSheet(
+        onDismissRequest = { if (!loading) onDismiss() },
+        title = title,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text(
+                text = body,
+                style = TownTheme.typography.body,
+                color = colors.inkMuted,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TownSecondaryButton(
+                    label = cancelLabel,
+                    enabled = !loading,
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                if (destructive) {
+                    TownSolidDestructiveButton(
+                        label = confirmLabel,
+                        loading = loading,
+                        enabled = !loading,
+                        onClick = onConfirm,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    TownPrimaryButton(
+                        label = confirmLabel,
+                        loading = loading,
+                        enabled = !loading,
+                        onClick = onConfirm,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Quiet Town skeleton pulse block mirroring Desktop `.town-skeleton` (`globals.css`).
+ */
+@Composable
+fun TownSkeletonBlock(
+    modifier: Modifier = Modifier,
+    shape: Shape = TownTheme.shapes.control,
+) {
+    val colors = TownTheme.colors
+    val transition = rememberInfiniteTransition(label = "town_skeleton")
+    val alpha by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 0.90f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "town_skeleton_alpha",
+    )
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(colors.muted.copy(alpha = alpha)),
+    )
 }

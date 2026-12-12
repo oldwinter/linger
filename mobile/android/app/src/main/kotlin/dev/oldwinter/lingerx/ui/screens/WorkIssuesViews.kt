@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -12,13 +13,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -28,7 +30,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,10 +46,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorDto
 import dev.oldwinter.lingerx.core.ActorRefDto
@@ -60,22 +62,37 @@ import dev.oldwinter.lingerx.core.WorkItemRecordDto
 import dev.oldwinter.lingerx.core.WorkUiState
 import dev.oldwinter.lingerx.ui.components.TownActorAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
-import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
-import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
+import dev.oldwinter.lingerx.ui.components.TownSolidDestructiveButton
 import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.components.TownToastBar
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.delay
 
+private sealed interface IssueDetailSubMode {
+    data object Detail : IssueDetailSubMode
+    data object Transition : IssueDetailSubMode
+    data object Edit : IssueDetailSubMode
+    data object Assign : IssueDetailSubMode
+    data class ConfirmRemoveAssignee(val actor: ActorRefDto) : IssueDetailSubMode
+    data class ConfirmDeleteComment(val comment: WorkItemCommentDto) : IssueDetailSubMode
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkIssuesSegment(
     ui: WorkUiState,
@@ -83,7 +100,7 @@ internal fun WorkIssuesSegment(
     availableActors: List<ActorDto>,
     availableRooms: List<RoomListItemDto>,
     actorAvatars: Map<String, ResolvedAvatarDto>,
-    currentActorId: String?,
+    currentActorId: String? = "",
     onOpenRoom: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -91,152 +108,158 @@ internal fun WorkIssuesSegment(
     val haptics = TownTheme.haptics
     var showCreateSheet by remember { mutableStateOf(false) }
 
+    val resolvedActorId = currentActorId.orEmpty().trim()
     val mergedAvatars = remember(actorAvatars, ui.issueAvatars, ui.detail?.actorAvatars) {
         actorAvatars + ui.issueAvatars + ui.detail?.actorAvatars.orEmpty()
     }
-    val filtered = remember(ui.issues, ui.issueFilter, currentActorId) {
-        WorkIssueFilterEngine.filter(ui.issues, ui.issueFilter, currentActorId)
+    val filtered = remember(ui.issues, ui.issueFilter, resolvedActorId) {
+        WorkIssueFilterEngine.filter(ui.issues, ui.issueFilter, resolvedActorId.ifBlank { null })
     }
     val justNowLabel = stringResource(R.string.common_just_now)
+    val toastArchived = stringResource(R.string.work_issues_toast_archived)
+    val toastUnarchived = stringResource(R.string.work_issues_toast_unarchived)
+    val undoLabel = stringResource(R.string.common_undo)
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // Filter chips + compact "+ New" CTA
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+    LaunchedEffect(ui.pendingArchiveUndo?.id, ui.pendingArchiveUndo?.version) {
+        if (ui.pendingArchiveUndo != null) {
+            delay(5_000L)
+            controller.dismissArchiveUndo()
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Filter chips + compact "+ New" CTA (all >= 44dp hit targets)
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                WorkIssueFilter.entries.forEach { f ->
-                    WorkFilterChip(
-                        label = issueFilterLabel(f),
-                        selected = ui.issueFilter == f,
-                        onClick = {
-                            haptics?.tick()
-                            controller.setIssueFilter(f)
-                        },
-                    )
-                }
-            }
-            WorkCompactPrimaryPill(
-                label = stringResource(R.string.work_issues_new_short),
-                iconRes = R.drawable.ic_town_plus,
-                onClick = {
-                    haptics?.tick()
-                    controller.clearIssueCreateError()
-                    showCreateSheet = true
-                },
-            )
-        }
-
-        if (!ui.issuesError.isNullOrBlank()) {
-            WorkInlineBanner(
-                text = ui.issuesError,
-                isError = true,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-        }
-
-        TownHairline(color = colors.borderHairline)
-
-        if (ui.issuesLoading && !ui.issuesLoaded) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(22.dp),
-                    strokeWidth = 2.dp,
-                    color = colors.inkMuted,
-                )
-            }
-        } else if (filtered.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
                     .fillMaxWidth()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center,
+                    .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.muted),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TownIcon(
-                            resId = R.drawable.ic_town_work,
-                            contentDescription = null,
-                            size = 20.dp,
-                            tint = colors.inkMuted,
+                    WorkIssueFilter.entries.forEach { f ->
+                        TownFilterChip(
+                            label = issueFilterLabel(f),
+                            selected = ui.issueFilter == f,
+                            onClick = { controller.setIssueFilter(f) },
                         )
                     }
-                    Text(
-                        text = stringResource(R.string.work_issues_empty_title),
-                        style = TownTheme.typography.rowTitle,
-                        color = colors.ink,
-                    )
-                    Text(
-                        text = if (ui.issues.isEmpty()) {
-                            stringResource(R.string.work_issues_empty_all)
-                        } else {
-                            stringResource(R.string.work_issues_empty_filtered)
-                        },
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    TownPrimaryButton(
-                        label = stringResource(R.string.work_issues_new_btn),
-                        leadingIconRes = R.drawable.ic_town_plus,
-                        onClick = {
-                            controller.clearIssueCreateError()
-                            showCreateSheet = true
-                        },
-                    )
                 }
+                TownCompactButton(
+                    label = stringResource(R.string.work_issues_new_short),
+                    primary = true,
+                    leadingIconRes = R.drawable.ic_town_plus,
+                    onClick = {
+                        controller.clearIssueCreateError()
+                        showCreateSheet = true
+                    },
+                )
             }
-        } else {
-            LazyColumn(
+
+            if (!ui.issuesError.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = ui.issuesError,
+                    isError = true,
+                    actionLabel = stringResource(R.string.common_retry),
+                    onAction = { controller.refreshIssues() },
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+            }
+
+            TownHairline(color = colors.borderHairline)
+
+            PullToRefreshBox(
+                isRefreshing = ui.issuesLoading && ui.issuesLoaded,
+                onRefresh = { controller.refreshIssues() },
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(vertical = 4.dp),
             ) {
-                itemsIndexed(
-                    items = filtered,
-                    key = { _, item -> item.id },
-                ) { index, item ->
-                    WorkIssueListRow(
-                        item = item,
-                        actorAvatars = mergedAvatars,
-                        timestamp = formatCompactTimestamp(item.updatedAt, justNowLabel = justNowLabel),
-                        onClick = {
-                            haptics?.tick()
-                            controller.openIssueDetail(item)
-                        },
-                    )
-                    if (index < filtered.lastIndex) {
-                        TownHairline(startInset = 16.dp)
+                if (ui.issuesLoading && !ui.issuesLoaded) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.inkMuted,
+                        )
+                    }
+                } else if (filtered.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = R.drawable.ic_town_work,
+                            title = stringResource(R.string.work_issues_empty_title),
+                            subtitle = if (ui.issues.isEmpty()) {
+                                stringResource(R.string.work_issues_empty_all)
+                            } else {
+                                stringResource(R.string.work_issues_empty_filtered)
+                            },
+                            actionLabel = stringResource(R.string.work_issues_new_btn),
+                            onAction = {
+                                controller.clearIssueCreateError()
+                                showCreateSheet = true
+                            },
+                            primaryAction = true,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        itemsIndexed(
+                            items = filtered,
+                            key = { _, item -> item.id },
+                        ) { index, item ->
+                            WorkIssueListRow(
+                                item = item,
+                                actorAvatars = mergedAvatars,
+                                timestamp = formatCompactTimestamp(item.updatedAt, justNowLabel = justNowLabel),
+                                onClick = {
+                                    haptics?.tick()
+                                    controller.openIssueDetail(item)
+                                },
+                            )
+                            if (index < filtered.lastIndex) {
+                                TownHairline(startInset = 16.dp)
+                            }
+                        }
                     }
                 }
             }
+        }
+
+        // Floating Undo toast when archiving an issue (visible after closing detail sheet)
+        val pendingUndo = ui.pendingArchiveUndo
+        if (pendingUndo != null && ui.selectedIssueId == null) {
+            TownToastBar(
+                message = toastArchived,
+                actionLabel = undoLabel,
+                onAction = {
+                    controller.toggleArchiveIssue(
+                        item = pendingUndo,
+                        successToast = toastUnarchived,
+                    )
+                },
+                onDismiss = { controller.dismissArchiveUndo() },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            )
         }
     }
 
@@ -270,7 +293,10 @@ internal fun WorkIssuesSegment(
             detail = openDetail,
             loading = ui.detailLoading,
             actionBusy = ui.detailActionBusy,
+            commentBusy = ui.commentBusy,
             error = ui.detailError,
+            pendingArchiveUndo = ui.pendingArchiveUndo,
+            currentActorId = resolvedActorId,
             availableActors = availableActors,
             actorAvatars = mergedAvatars,
             controller = controller,
@@ -300,19 +326,20 @@ private fun WorkIssueListRow(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Top metadata strip
+        // Top metadata strip with bounded left group so timestamp never clips or overflows
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
+                modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Box(
                     modifier = Modifier
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
                         .background(workPriorityDotColor(item.priority)),
                 )
@@ -330,6 +357,7 @@ private fun WorkIssueListRow(
                     style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
                     color = colors.inkSubtle,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 TownBadge(
                     label = workStateLabel(item.state, item.isArchived),
@@ -337,25 +365,13 @@ private fun WorkIssueListRow(
                 )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (item.taskExecution != null) {
-                    val waitingApproval = item.taskExecution.status.equals("waiting_for_approval", ignoreCase = true)
-                    TownBadge(
-                        label = stringResource(R.string.work_issues_exec_badge, item.taskExecution.status),
-                        dotColor = if (waitingApproval) colors.warn else colors.infoDot,
-                    )
-                }
-                if (timestamp.isNotBlank()) {
-                    Text(
-                        text = timestamp,
-                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                        color = colors.inkSubtle,
-                        maxLines = 1,
-                    )
-                }
+            if (timestamp.isNotBlank()) {
+                Text(
+                    text = timestamp,
+                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                    color = colors.inkSubtle,
+                    maxLines = 1,
+                )
             }
         }
 
@@ -367,6 +383,16 @@ private fun WorkIssueListRow(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+
+        // Localized execution status badge on its own clean line so top metadata never overflows
+        if (item.taskExecution != null) {
+            val execStatus = item.taskExecution.status
+            val waitingApproval = execStatus.equals("waiting_for_approval", ignoreCase = true)
+            TownBadge(
+                label = stringResource(R.string.work_issues_exec_badge, workExecStatusLabel(execStatus)),
+                dotColor = if (waitingApproval) colors.warn else colors.infoDot,
+            )
+        }
 
         // Delegated specialist pill
         if (specialist != null) {
@@ -489,7 +515,6 @@ private fun WorkCreateIssueSheet(
     ) -> Unit,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     var kind by remember { mutableStateOf("issue") }
     var title by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
@@ -508,15 +533,16 @@ private fun WorkCreateIssueSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!error.isNullOrBlank()) {
-                WorkInlineBanner(text = error, isError = true)
+                TownNoticeBanner(message = error, isError = true)
             }
 
             // Kind selector
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = stringResource(R.string.work_issues_kind_label),
                     style = TownTheme.typography.eyebrow,
@@ -553,7 +579,7 @@ private fun WorkCreateIssueSheet(
             )
 
             // Priority chips
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = stringResource(R.string.work_issues_priority_label),
                     style = TownTheme.typography.eyebrow,
@@ -564,14 +590,12 @@ private fun WorkCreateIssueSheet(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     listOf("low", "medium", "high", "urgent").forEach { pr ->
-                        WorkFilterChip(
+                        val selected = priority == pr
+                        TownFilterChip(
                             label = workPriorityLabel(pr),
-                            selected = priority == pr,
-                            dotColor = workPriorityDotColor(pr),
-                            onClick = {
-                                haptics?.tick()
-                                priority = pr
-                            },
+                            selected = selected,
+                            dotColor = workPriorityDotColor(pr, onPrimary = selected),
+                            onClick = { priority = pr },
                         )
                     }
                 }
@@ -579,7 +603,7 @@ private fun WorkCreateIssueSheet(
 
             // Assignees picker
             if (availableActors.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = stringResource(R.string.work_issues_assignees_optional),
                         style = TownTheme.typography.eyebrow,
@@ -596,7 +620,6 @@ private fun WorkCreateIssueSheet(
                                 selected = selected,
                                 actorAvatars = actorAvatars,
                                 onClick = {
-                                    haptics?.tick()
                                     selectedAssignees = if (selected) {
                                         selectedAssignees - act.id
                                     } else {
@@ -611,7 +634,7 @@ private fun WorkCreateIssueSheet(
 
             // Optional source room
             if (nonThreadRooms.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = stringResource(R.string.work_issues_source_room_optional),
                         style = TownTheme.typography.eyebrow,
@@ -621,22 +644,16 @@ private fun WorkCreateIssueSheet(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        WorkFilterChip(
+                        TownFilterChip(
                             label = stringResource(R.string.work_issues_room_none),
                             selected = originRoomId.isEmpty(),
-                            onClick = {
-                                haptics?.tick()
-                                originRoomId = ""
-                            },
+                            onClick = { originRoomId = "" },
                         )
                         nonThreadRooms.forEach { rm ->
-                            WorkFilterChip(
+                            TownFilterChip(
                                 label = rm.name,
                                 selected = originRoomId == rm.id,
-                                onClick = {
-                                    haptics?.tick()
-                                    originRoomId = rm.id
-                                },
+                                onClick = { originRoomId = rm.id },
                             )
                         }
                     }
@@ -670,7 +687,10 @@ private fun WorkIssueDetailSheet(
     detail: WorkItemDetailDto,
     loading: Boolean,
     actionBusy: Boolean,
+    commentBusy: Boolean,
     error: String?,
+    pendingArchiveUndo: WorkItemRecordDto?,
+    currentActorId: String,
     availableActors: List<ActorDto>,
     actorAvatars: Map<String, ResolvedAvatarDto>,
     controller: WorkController,
@@ -681,11 +701,7 @@ private fun WorkIssueDetailSheet(
     val haptics = TownTheme.haptics
     val item = detail.item ?: return
 
-    var showTransitionSheet by remember { mutableStateOf(false) }
-    var showEditSheet by remember { mutableStateOf(false) }
-    var showAssignSheet by remember { mutableStateOf(false) }
-    var removeAssigneeTarget by remember { mutableStateOf<ActorRefDto?>(null) }
-    var deleteCommentTarget by remember { mutableStateOf<WorkItemCommentDto?>(null) }
+    var subMode by remember(item.id) { mutableStateOf<IssueDetailSubMode>(IssueDetailSubMode.Detail) }
     var commentDraft by remember(item.id) { mutableStateOf("") }
     var editingCommentId by remember(item.id) { mutableStateOf<String?>(null) }
     var editingCommentBody by remember(item.id) { mutableStateOf("") }
@@ -693,637 +709,794 @@ private fun WorkIssueDetailSheet(
     val justNowLabel = stringResource(R.string.common_just_now)
     val toastArchived = stringResource(R.string.work_issues_toast_archived)
     val toastUnarchived = stringResource(R.string.work_issues_toast_unarchived)
+    val undoLabel = stringResource(R.string.common_undo)
+    val toastSaved = stringResource(R.string.work_issues_toast_saved)
+    val toastAssigned = stringResource(R.string.work_issues_toast_assigned)
+    val toastUnassigned = stringResource(R.string.work_issues_toast_unassigned)
     val toastStatusInProgress = stringResource(
         R.string.work_issues_toast_status_updated,
         stringResource(R.string.work_state_in_progress),
     )
 
+    val headerTitle = when (val mode = subMode) {
+        IssueDetailSubMode.Detail -> stringResource(R.string.work_issues_detail_title, item.number)
+        IssueDetailSubMode.Transition -> stringResource(R.string.work_issues_transition_sheet_title)
+        IssueDetailSubMode.Edit -> stringResource(R.string.work_issues_edit_title, item.number)
+        IssueDetailSubMode.Assign -> stringResource(R.string.work_issues_assign_sheet_title)
+        is IssueDetailSubMode.ConfirmRemoveAssignee -> stringResource(
+            R.string.work_issues_remove_assignee_title,
+            mode.actor.displayName.ifBlank { mode.actor.id },
+        )
+        is IssueDetailSubMode.ConfirmDeleteComment -> stringResource(R.string.work_issues_delete_comment_title)
+    }
+    val headerSubtitle: String? = when (subMode) {
+        IssueDetailSubMode.Detail -> workKindLabel(item.kind)
+        IssueDetailSubMode.Transition -> stringResource(
+            R.string.work_issues_transition_current,
+            workStateLabel(item.state, item.isArchived),
+        )
+        else -> null
+    }
+
     TownModalSheet(
         onDismissRequest = onDismiss,
-        title = stringResource(R.string.work_issues_detail_title, item.number),
-        subtitle = workKindLabel(item.kind),
-        trailingHeader = {
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_refresh,
-                contentDescription = stringResource(R.string.work_sync_a11y),
-                onClick = {
-                    haptics?.tick()
-                    controller.refreshIssueDetail(item.id, kindHint = item.kind)
-                },
-            )
-        },
+        contentPadding = PaddingValues(0.dp),
     ) {
-        Column(
+        BackHandler(enabled = subMode != IssueDetailSubMode.Detail) {
+            subMode = IssueDetailSubMode.Detail
+        }
+
+        // Unified single-sheet header: compact inline Back button for sub-modes, zero nested scrims
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 620.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(
+                    start = if (subMode == IssueDetailSubMode.Detail) 20.dp else 8.dp,
+                    end = 8.dp,
+                    top = 4.dp,
+                    bottom = 8.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (loading) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.6.dp,
-                        color = colors.inkMuted,
-                    )
+            if (subMode != IssueDetailSubMode.Detail) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_back,
+                    contentDescription = stringResource(R.string.common_back),
+                    onClick = {
+                        haptics?.tick()
+                        subMode = IssueDetailSubMode.Detail
+                    },
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = headerTitle,
+                    style = TownTheme.typography.subScreenTitle,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (!headerSubtitle.isNullOrBlank()) {
                     Text(
-                        text = stringResource(R.string.work_issues_loading_detail),
+                        text = headerSubtitle,
                         style = TownTheme.typography.meta,
                         color = colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-
-            if (!error.isNullOrBlank()) {
-                WorkInlineBanner(text = error, isError = true)
-            }
-
-            // Badges + Title
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                TownBadge(
-                    label = workPriorityLabel(item.priority),
-                    dotColor = workPriorityDotColor(item.priority),
-                )
-                TownBadge(
-                    label = workStateLabel(item.state, item.isArchived),
-                    dotColor = workStateDotColor(item.state, item.isArchived),
+            if (subMode == IssueDetailSubMode.Detail) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_refresh,
+                    contentDescription = stringResource(R.string.work_sync_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        controller.refreshIssueDetail(item.id, kindHint = item.kind)
+                    },
                 )
             }
+        }
+        TownHairline(color = colors.borderHairline)
 
-            Text(
-                text = item.title,
-                style = TownTheme.typography.subScreenTitle,
-                color = colors.ink,
-            )
-
-            item.delegatedSpecialist()?.let { spec ->
-                WorkDelegatedSpecialistPill(
-                    specialist = spec,
-                    coordinatorName = item.createdBy.displayName,
-                    actorAvatars = actorAvatars,
-                )
-            }
-
-            // Markdown description
-            if (item.description.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.canvas)
-                        .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                        .padding(12.dp),
-                ) {
-                    TownMarkdown(
-                        markdown = item.description,
-                        style = TownMarkdownDefaults.peer(),
-                    )
-                }
-            }
-
-            // Waiting banner
-            if (item.state == "waiting") {
+        when (val mode = subMode) {
+            IssueDetailSubMode.Detail -> {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.warnSoft)
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .weight(1f, fill = false)
+                        .imePadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    Text(
-                        text = stringResource(R.string.work_issues_waiting_banner),
-                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                        color = colors.warnText,
-                    )
-                    if (!item.waitReason.isNullOrBlank()) {
-                        Text(
-                            text = stringResource(R.string.work_issues_wait_reason, item.waitReason.trim()),
-                            style = TownTheme.typography.meta,
-                            color = colors.ink,
-                        )
-                    }
-                    if (!item.wakeSource.isNullOrBlank()) {
-                        Text(
-                            text = stringResource(R.string.work_issues_wake_source, item.wakeSource.trim()),
-                            style = TownTheme.typography.badge,
-                            color = colors.inkMuted,
-                        )
-                    }
-                }
-            }
-
-            // Primary action bar
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (item.state == "waiting") {
-                    TownPrimaryButton(
-                        label = stringResource(R.string.work_issues_resume_btn),
-                        enabled = !actionBusy,
-                        leadingIconRes = R.drawable.ic_town_play,
-                        onClick = {
-                            controller.transitionIssue(
-                                item = item,
-                                nextState = "in_progress",
-                                resolution = null,
-                                successToast = toastStatusInProgress,
+                    if (loading) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.6.dp,
+                                color = colors.inkMuted,
                             )
-                        },
-                    )
-                }
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_issues_transition_btn),
-                    enabled = !actionBusy,
-                    onClick = { showTransitionSheet = true },
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_edit),
-                    enabled = !actionBusy,
-                    onClick = { showEditSheet = true },
-                )
-                TownSecondaryButton(
-                    label = if (item.isArchived) {
-                        stringResource(R.string.work_issues_unarchive_btn)
-                    } else {
-                        stringResource(R.string.work_issues_archive_btn)
-                    },
-                    enabled = !actionBusy,
-                    leadingIconRes = R.drawable.ic_town_archive,
-                    onClick = {
-                        controller.toggleArchiveIssue(
-                            item = item,
-                            successToast = if (item.isArchived) toastUnarchived else toastArchived,
-                        )
-                    },
-                )
-                val targetRoom = item.targetRoomId ?: detail.taskRuns?.workRoomId?.takeIf { it.isNotBlank() }
-                if (!targetRoom.isNullOrBlank()) {
-                    TownSecondaryButton(
-                        label = stringResource(R.string.work_issues_open_conversation),
-                        leadingIconRes = R.drawable.ic_town_rooms,
-                        onClick = { onOpenRoom(targetRoom) },
-                    )
-                }
-            }
-
-            TownHairline(color = colors.borderHairline)
-
-            // Assignees Section
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = stringResource(R.string.work_issues_assignees_section),
-                        style = TownTheme.typography.eyebrow,
-                        color = colors.inkMuted,
-                    )
-                    WorkInlineActionText(
-                        label = stringResource(R.string.work_issues_assign_btn),
-                        onClick = { showAssignSheet = true },
-                    )
-                }
-                if (item.assignees.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.work_issues_unassigned),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
-                    )
-                } else {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        item.assignees.forEach { a ->
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.muted)
-                                    .border(0.5.dp, colors.borderHairline, RoundedCornerShape(8.dp))
-                                    .clickable(role = Role.Button) {
-                                        haptics?.tick()
-                                        removeAssigneeTarget = a.actor
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                TownActorAvatar(
-                                    actor = a.actor,
-                                    actorAvatars = actorAvatars,
-                                    size = 18.dp,
-                                    cornerRadius = 4.dp,
-                                    cutoutColor = colors.muted,
-                                )
-                                Text(
-                                    text = a.actor.displayName.ifBlank { a.actor.id },
-                                    style = TownTheme.typography.badge,
-                                    color = colors.ink,
-                                )
-                                TownIcon(
-                                    resId = R.drawable.ic_town_close,
-                                    contentDescription = stringResource(R.string.work_issues_remove_assignee_confirm),
-                                    size = 12.dp,
-                                    tint = colors.inkSubtle,
-                                )
-                            }
+                            Text(
+                                text = stringResource(R.string.work_issues_loading_detail),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
                         }
                     }
-                }
-            }
 
-            // Task Execution & Conversation section
-            if (item.isTask) {
-                TownHairline(color = colors.borderHairline)
-                WorkTaskExecutionSection(
-                    detail = detail,
-                    onOpenRoom = onOpenRoom,
-                )
-            }
+                    if (!error.isNullOrBlank()) {
+                        TownNoticeBanner(
+                            message = error,
+                            isError = true,
+                            onDismiss = { controller.clearDetailError() },
+                        )
+                    }
 
-            TownHairline(color = colors.borderHairline)
+                    // Badges + Title
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TownBadge(
+                            label = workPriorityLabel(item.priority),
+                            dotColor = workPriorityDotColor(item.priority),
+                        )
+                        TownBadge(
+                            label = workStateLabel(item.state, item.isArchived),
+                            dotColor = workStateDotColor(item.state, item.isArchived),
+                        )
+                    }
 
-            // Comments section
-            val visibleComments = remember(detail.comments) { detail.comments.filterNot { it.isDeleted } }
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = stringResource(R.string.work_issues_comments_section, visibleComments.size),
-                    style = TownTheme.typography.eyebrow,
-                    color = colors.inkMuted,
-                )
-                if (visibleComments.isEmpty()) {
                     Text(
-                        text = stringResource(R.string.work_issues_comments_empty),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
+                        text = item.title,
+                        style = TownTheme.typography.subScreenTitle,
+                        color = colors.ink,
                     )
-                } else {
-                    visibleComments.forEach { cm ->
+
+                    item.delegatedSpecialist()?.let { spec ->
+                        WorkDelegatedSpecialistPill(
+                            specialist = spec,
+                            coordinatorName = item.createdBy.displayName,
+                            actorAvatars = actorAvatars,
+                        )
+                    }
+
+                    // Markdown description
+                    if (item.description.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.canvas)
+                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                                .padding(12.dp),
+                        ) {
+                            TownMarkdown(
+                                markdown = item.description,
+                                style = TownMarkdownDefaults.peer(),
+                            )
+                        }
+                    }
+
+                    // Waiting banner
+                    if (item.state == "waiting") {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(colors.canvas)
-                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                                .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                .background(colors.warnSoft)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                            Text(
+                                text = stringResource(R.string.work_issues_waiting_banner),
+                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.warnText,
+                            )
+                            if (!item.waitReason.isNullOrBlank()) {
+                                Text(
+                                    text = stringResource(R.string.work_issues_wait_reason, item.waitReason.trim()),
+                                    style = TownTheme.typography.meta,
+                                    color = colors.ink,
+                                )
+                            }
+                            if (!item.wakeSource.isNullOrBlank()) {
+                                Text(
+                                    text = stringResource(R.string.work_issues_wake_source, item.wakeSource.trim()),
+                                    style = TownTheme.typography.badge,
+                                    color = colors.inkMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    // Primary action bar
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (item.state == "waiting") {
+                            TownPrimaryButton(
+                                label = stringResource(R.string.work_issues_resume_btn),
+                                enabled = !actionBusy,
+                                loading = actionBusy,
+                                leadingIconRes = R.drawable.ic_town_play,
+                                onClick = {
+                                    controller.transitionIssue(
+                                        item = item,
+                                        nextState = "in_progress",
+                                        resolution = null,
+                                        successToast = toastStatusInProgress,
+                                    )
+                                },
+                            )
+                        }
+                        TownSecondaryButton(
+                            label = stringResource(R.string.work_issues_transition_btn),
+                            enabled = !actionBusy,
+                            onClick = { subMode = IssueDetailSubMode.Transition },
+                        )
+                        TownSecondaryButton(
+                            label = stringResource(R.string.work_edit),
+                            enabled = !actionBusy,
+                            onClick = { subMode = IssueDetailSubMode.Edit },
+                        )
+                        TownSecondaryButton(
+                            label = if (item.isArchived) {
+                                stringResource(R.string.work_issues_unarchive_btn)
+                            } else {
+                                stringResource(R.string.work_issues_archive_btn)
+                            },
+                            enabled = !actionBusy,
+                            leadingIconRes = R.drawable.ic_town_archive,
+                            onClick = {
+                                controller.toggleArchiveIssue(
+                                    item = item,
+                                    successToast = if (item.isArchived) toastUnarchived else toastArchived,
+                                    undoLabel = if (item.isArchived) "" else undoLabel,
+                                    undoSuccessToast = toastUnarchived,
+                                )
+                            },
+                        )
+                        val targetRoom = item.targetRoomId ?: detail.taskRuns?.workRoomId?.takeIf { it.isNotBlank() }
+                        if (!targetRoom.isNullOrBlank()) {
+                            TownSecondaryButton(
+                                label = stringResource(R.string.work_issues_open_conversation),
+                                leadingIconRes = R.drawable.ic_town_rooms,
+                                onClick = { onOpenRoom(targetRoom) },
+                            )
+                        }
+                    }
+
+                    TownHairline(color = colors.borderHairline)
+
+                    // Assignees Section
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.work_issues_assignees_section),
+                                style = TownTheme.typography.eyebrow,
+                                color = colors.inkMuted,
+                            )
+                            WorkInlineActionText(
+                                label = stringResource(R.string.work_issues_assign_btn),
+                                onClick = { subMode = IssueDetailSubMode.Assign },
+                            )
+                        }
+                        if (item.assignees.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.work_issues_unassigned),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        } else {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                item.assignees.forEach { a ->
+                                    // 44dp outer accessible hit zone wrapping a crisp 32dp assignee pill
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = TownTheme.spacing.touchTarget)
+                                            .clip(TownTheme.shapes.control)
+                                            .clickable(enabled = !actionBusy, role = Role.Button) {
+                                                haptics?.tick()
+                                                subMode = IssueDetailSubMode.ConfirmRemoveAssignee(a.actor)
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .height(32.dp)
+                                                .clip(TownTheme.shapes.control)
+                                                .background(colors.muted)
+                                                .border(0.5.dp, colors.borderHairline, TownTheme.shapes.control)
+                                                .padding(horizontal = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            TownActorAvatar(
+                                                actor = a.actor,
+                                                actorAvatars = actorAvatars,
+                                                size = 18.dp,
+                                                cornerRadius = 4.dp,
+                                                cutoutColor = colors.muted,
+                                            )
+                                            Text(
+                                                text = a.actor.displayName.ifBlank { a.actor.id },
+                                                style = TownTheme.typography.badge,
+                                                color = colors.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            TownIcon(
+                                                resId = R.drawable.ic_town_close,
+                                                contentDescription = stringResource(R.string.work_issues_remove_assignee_confirm),
+                                                size = 12.dp,
+                                                tint = colors.inkSubtle,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Task Execution & Conversation section
+                    if (item.isTask) {
+                        TownHairline(color = colors.borderHairline)
+                        WorkTaskExecutionSection(
+                            detail = detail,
+                            onOpenRoom = onOpenRoom,
+                        )
+                    }
+
+                    TownHairline(color = colors.borderHairline)
+
+                    // Comments section
+                    val visibleComments = remember(detail.comments) { detail.comments.filterNot { it.isDeleted } }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_issues_comments_section, visibleComments.size),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        if (visibleComments.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.work_issues_comments_empty),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        } else {
+                            visibleComments.forEach { cm ->
+                                val canModifyComment = currentActorId.isNotBlank() && cm.author.id == currentActorId
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(colors.canvas)
+                                        .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    TownActorAvatar(
-                                        actor = cm.author,
-                                        actorAvatars = actorAvatars,
-                                        size = 20.dp,
-                                        cornerRadius = 5.dp,
-                                        cutoutColor = colors.canvas,
-                                    )
-                                    Text(
-                                        text = cm.author.displayName.ifBlank { cm.author.id },
-                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.ink,
-                                    )
-                                    val ts = formatCompactTimestamp(cm.updatedAt.ifBlank { cm.createdAt }, justNowLabel = justNowLabel)
-                                    if (ts.isNotBlank()) {
-                                        Text(
-                                            text = ts,
-                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkSubtle,
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            TownActorAvatar(
+                                                actor = cm.author,
+                                                actorAvatars = actorAvatars,
+                                                size = 20.dp,
+                                                cornerRadius = 5.dp,
+                                                cutoutColor = colors.canvas,
+                                            )
+                                            Text(
+                                                text = cm.author.displayName.ifBlank { cm.author.id },
+                                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = colors.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            val ts = formatCompactTimestamp(
+                                                cm.updatedAt.ifBlank { cm.createdAt },
+                                                justNowLabel = justNowLabel,
+                                            )
+                                            if (ts.isNotBlank()) {
+                                                Text(
+                                                    text = ts,
+                                                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                                    color = colors.inkSubtle,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                        if (canModifyComment) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                WorkInlineActionText(
+                                                    label = stringResource(R.string.work_edit),
+                                                    onClick = {
+                                                        editingCommentId = cm.id
+                                                        editingCommentBody = cm.body
+                                                    },
+                                                )
+                                                WorkInlineActionText(
+                                                    label = stringResource(R.string.work_delete),
+                                                    color = colors.danger,
+                                                    onClick = { subMode = IssueDetailSubMode.ConfirmDeleteComment(cm) },
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (canModifyComment && editingCommentId == cm.id) {
+                                        TownTextField(
+                                            value = editingCommentBody,
+                                            onValueChange = { editingCommentBody = it },
+                                            singleLine = false,
+                                            maxLines = 4,
+                                            showClearButton = false,
+                                            enabled = !commentBusy,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TownSecondaryButton(
+                                                label = stringResource(R.string.work_cancel),
+                                                enabled = !commentBusy,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = { editingCommentId = null },
+                                            )
+                                            TownPrimaryButton(
+                                                label = stringResource(R.string.work_save),
+                                                enabled = editingCommentBody.isNotBlank() && !commentBusy,
+                                                loading = commentBusy,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    controller.updateComment(item.id, cm, editingCommentBody) {
+                                                        editingCommentId = null
+                                                        editingCommentBody = ""
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    } else {
+                                        TownMarkdown(
+                                            markdown = cm.body,
+                                            style = TownMarkdownDefaults.peer(),
                                         )
                                     }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    WorkInlineActionText(
-                                        label = stringResource(R.string.work_edit),
-                                        onClick = {
-                                            editingCommentId = cm.id
-                                            editingCommentBody = cm.body
-                                        },
-                                    )
-                                    WorkInlineActionText(
-                                        label = stringResource(R.string.work_delete),
-                                        color = colors.danger,
-                                        onClick = { deleteCommentTarget = cm },
-                                    )
-                                }
                             }
+                        }
 
-                            if (editingCommentId == cm.id) {
-                                TownTextField(
-                                    value = editingCommentBody,
-                                    onValueChange = { editingCommentBody = it },
-                                    singleLine = false,
-                                    maxLines = 4,
-                                    showClearButton = false,
-                                    enabled = !actionBusy,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TownPrimaryButton(
-                                        label = stringResource(R.string.work_save),
-                                        enabled = editingCommentBody.isNotBlank() && !actionBusy,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            controller.updateComment(item.id, cm, editingCommentBody) {
-                                                editingCommentId = null
-                                                editingCommentBody = ""
-                                            }
-                                        },
-                                    )
-                                    TownSecondaryButton(
-                                        label = stringResource(R.string.work_cancel),
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { editingCommentId = null },
-                                    )
+                        // Comment composer (bound strictly to commentBusy, unaffected by archive/assign/transition)
+                        TownTextField(
+                            value = commentDraft,
+                            onValueChange = { commentDraft = it },
+                            placeholder = stringResource(R.string.work_issues_comment_placeholder),
+                            singleLine = false,
+                            maxLines = 4,
+                            showClearButton = false,
+                            enabled = !commentBusy,
+                        )
+                        TownPrimaryButton(
+                            label = stringResource(R.string.work_issues_send_comment),
+                            enabled = commentDraft.isNotBlank() && !commentBusy,
+                            loading = commentBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val toSend = commentDraft.trim()
+                                controller.addComment(item.id, toSend) {
+                                    commentDraft = ""
                                 }
-                            } else {
-                                TownMarkdown(
-                                    markdown = cm.body,
-                                    style = TownMarkdownDefaults.peer(),
-                                )
+                            },
+                        )
+                    }
+
+                    TownHairline(color = colors.borderHairline)
+
+                    // Activity Timeline section
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = stringResource(R.string.work_issues_timeline_section, detail.timeline.size),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        if (detail.timeline.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.work_issues_timeline_empty),
+                                style = TownTheme.typography.meta,
+                                color = colors.inkMuted,
+                            )
+                        } else {
+                            detail.timeline.forEach { entry ->
+                                val act = entry.activity
+                                val cm = entry.comment
+                                val line = when {
+                                    act != null && !act.fromState.isNullOrBlank() && !act.toState.isNullOrBlank() ->
+                                        stringResource(
+                                            R.string.work_issues_timeline_transition,
+                                            act.actor.displayName.ifBlank { act.actor.id },
+                                            workStateLabel(act.fromState, archived = false),
+                                            workStateLabel(act.toState, archived = false),
+                                        )
+                                    act != null ->
+                                        stringResource(
+                                            R.string.work_issues_timeline_activity,
+                                            act.actor.displayName.ifBlank { act.actor.id },
+                                            workActivityKindLabel(act.kind),
+                                        )
+                                    cm != null ->
+                                        stringResource(
+                                            R.string.work_issues_timeline_commented,
+                                            cm.author.displayName.ifBlank { cm.author.id },
+                                        )
+                                    else -> ""
+                                }
+                                if (line.isNotBlank()) {
+                                    val tsRaw = act?.occurredAt ?: cm?.createdAt.orEmpty()
+                                    val ts = formatCompactTimestamp(tsRaw, justNowLabel = justNowLabel)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "· $line",
+                                            style = TownTheme.typography.meta,
+                                            color = colors.inkMuted,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (ts.isNotBlank()) {
+                                            Text(
+                                                text = ts,
+                                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                                color = colors.inkSubtle,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // Comment composer
-                TownTextField(
-                    value = commentDraft,
-                    onValueChange = { commentDraft = it },
-                    placeholder = stringResource(R.string.work_issues_comment_placeholder),
-                    singleLine = false,
-                    maxLines = 4,
-                    showClearButton = false,
-                    enabled = !actionBusy,
-                )
-                TownPrimaryButton(
-                    label = stringResource(R.string.work_issues_send_comment),
-                    enabled = commentDraft.isNotBlank() && !actionBusy,
-                    loading = actionBusy,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val toSend = commentDraft.trim()
-                        controller.addComment(item.id, toSend) {
-                            commentDraft = ""
-                        }
-                    },
-                )
-            }
-
-            TownHairline(color = colors.borderHairline)
-
-            // Activity Timeline section
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = stringResource(R.string.work_issues_timeline_section, detail.timeline.size),
-                    style = TownTheme.typography.eyebrow,
-                    color = colors.inkMuted,
-                )
-                if (detail.timeline.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.work_issues_timeline_empty),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
+                // Inline Undo toast pinned inside the detail sheet window when user archives from here
+                if (pendingArchiveUndo != null && pendingArchiveUndo.id == item.id) {
+                    TownToastBar(
+                        message = toastArchived,
+                        actionLabel = undoLabel,
+                        onAction = {
+                            controller.toggleArchiveIssue(
+                                item = pendingArchiveUndo,
+                                successToast = toastUnarchived,
+                            )
+                        },
+                        onDismiss = { controller.dismissArchiveUndo() },
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                     )
-                } else {
-                    detail.timeline.forEach { entry ->
-                        val act = entry.activity
-                        val cm = entry.comment
-                        val line = when {
-                            act != null && !act.fromState.isNullOrBlank() && !act.toState.isNullOrBlank() ->
-                                stringResource(
-                                    R.string.work_issues_timeline_transition,
-                                    act.actor.displayName.ifBlank { act.actor.id },
-                                    workStateLabel(act.fromState, archived = false),
-                                    workStateLabel(act.toState, archived = false),
-                                )
-                            act != null ->
-                                stringResource(
-                                    R.string.work_issues_timeline_activity,
-                                    act.actor.displayName.ifBlank { act.actor.id },
-                                    act.kind.replace('_', ' '),
-                                )
-                            cm != null ->
-                                stringResource(
-                                    R.string.work_issues_timeline_commented,
-                                    cm.author.displayName.ifBlank { cm.author.id },
-                                )
-                            else -> ""
-                        }
-                        if (line.isNotBlank()) {
-                            val tsRaw = act?.occurredAt ?: cm?.createdAt.orEmpty()
-                            val ts = formatCompactTimestamp(tsRaw, justNowLabel = justNowLabel)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = "- $line",
-                                    style = TownTheme.typography.meta,
-                                    color = colors.inkMuted,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (ts.isNotBlank()) {
-                                    Text(
-                                        text = ts,
-                                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                        color = colors.inkSubtle,
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
-        }
-    }
 
-    // Sub-sheets for Transition, Edit, Assign, Remove Assignee, Delete Comment
-    if (showTransitionSheet) {
-        WorkIssueTransitionSheet(
-            item = item,
-            onDismiss = { showTransitionSheet = false },
-            onSelect = { nextState, resolution, label ->
-                showTransitionSheet = false
-                controller.transitionIssue(
+            IssueDetailSubMode.Transition -> {
+                WorkIssueTransitionContent(
                     item = item,
-                    nextState = nextState,
-                    resolution = resolution,
-                    successToast = label,
+                    busy = actionBusy,
+                    onSelect = { nextState, resolution, label ->
+                        subMode = IssueDetailSubMode.Detail
+                        controller.transitionIssue(
+                            item = item,
+                            nextState = nextState,
+                            resolution = resolution,
+                            successToast = label,
+                        )
+                    },
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-            },
-        )
-    }
+            }
 
-    if (showEditSheet) {
-        val savedToast = stringResource(R.string.work_issues_toast_saved)
-        WorkEditIssueSheet(
-            item = item,
-            busy = actionBusy,
-            onDismiss = { showEditSheet = false },
-            onSubmit = { title, desc, priority ->
-                controller.updateIssue(
+            IssueDetailSubMode.Edit -> {
+                WorkEditIssueContent(
                     item = item,
-                    title = title,
-                    description = desc,
-                    priority = priority,
-                    successToast = savedToast,
-                    onSuccess = { showEditSheet = false },
+                    busy = actionBusy,
+                    onCancel = { subMode = IssueDetailSubMode.Detail },
+                    onSubmit = { title, desc, priority ->
+                        controller.updateIssue(
+                            item = item,
+                            title = title,
+                            description = desc,
+                            priority = priority,
+                            successToast = toastSaved,
+                            onSuccess = { subMode = IssueDetailSubMode.Detail },
+                        )
+                    },
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-            },
-        )
-    }
+            }
 
-    if (showAssignSheet) {
-        val assignedToast = stringResource(R.string.work_issues_toast_assigned)
-        TownModalSheet(
-            onDismissRequest = { showAssignSheet = false },
-            title = stringResource(R.string.work_issues_assign_sheet_title),
-        ) {
-            if (availableActors.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.work_issues_no_actors),
-                    style = TownTheme.typography.meta,
-                    color = colors.inkMuted,
-                )
-            } else {
+            IssueDetailSubMode.Assign -> {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    availableActors.forEach { actor ->
-                        val isAssigned = item.assignees.any { it.actor.id == actor.id }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.canvas)
-                                .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
-                                .clickable(role = Role.Button) {
-                                    showAssignSheet = false
-                                    if (isAssigned) {
-                                        removeAssigneeTarget = ActorRefDto(
-                                            id = actor.id,
-                                            tenantId = actor.tenantId,
-                                            kind = actor.kind,
-                                            displayName = actor.displayName,
-                                        )
-                                    } else {
-                                        controller.assignIssue(item, actor, assignedToast)
+                    if (availableActors.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.work_issues_no_actors),
+                            style = TownTheme.typography.meta,
+                            color = colors.inkMuted,
+                        )
+                    } else {
+                        availableActors.forEach { actor ->
+                            val isAssigned = item.assignees.any { it.actor.id == actor.id }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.canvas)
+                                    .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                                    .clickable(enabled = !actionBusy, role = Role.Button) {
+                                        haptics?.tick()
+                                        if (isAssigned) {
+                                            subMode = IssueDetailSubMode.ConfirmRemoveAssignee(
+                                                ActorRefDto(
+                                                    id = actor.id,
+                                                    tenantId = actor.tenantId,
+                                                    kind = actor.kind,
+                                                    displayName = actor.displayName,
+                                                ),
+                                            )
+                                        } else {
+                                            subMode = IssueDetailSubMode.Detail
+                                            controller.assignIssue(item, actor, toastAssigned)
+                                        }
                                     }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                TownActorAvatar(
+                                    actor = ActorRefDto(
+                                        id = actor.id,
+                                        tenantId = actor.tenantId,
+                                        kind = actor.kind,
+                                        displayName = actor.displayName,
+                                    ),
+                                    actorAvatars = actorAvatars,
+                                    size = 30.dp,
+                                    cornerRadius = 7.dp,
+                                    cutoutColor = colors.canvas,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = actor.displayName.ifBlank { actor.id },
+                                        style = TownTheme.typography.rowTitle,
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (actor.kind.equals("agent", ignoreCase = true)) {
+                                            stringResource(R.string.work_issues_actor_agent)
+                                        } else {
+                                            stringResource(R.string.work_issues_actor_human)
+                                        },
+                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
+                                        color = colors.inkMuted,
+                                    )
                                 }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            TownActorAvatar(
-                                actor = ActorRefDto(
-                                    id = actor.id,
-                                    tenantId = actor.tenantId,
-                                    kind = actor.kind,
-                                    displayName = actor.displayName,
-                                ),
-                                actorAvatars = actorAvatars,
-                                size = 30.dp,
-                                cornerRadius = 7.dp,
-                                cutoutColor = colors.canvas,
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = actor.displayName.ifBlank { actor.id },
-                                    style = TownTheme.typography.rowTitle,
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = if (actor.kind.equals("agent", ignoreCase = true)) {
-                                        stringResource(R.string.work_issues_actor_agent)
-                                    } else {
-                                        stringResource(R.string.work_issues_actor_human)
-                                    },
-                                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
-                                    color = colors.inkMuted,
-                                )
-                            }
-                            if (isAssigned) {
-                                TownBadge(
-                                    label = stringResource(R.string.work_issues_assigned_badge),
-                                    dotColor = colors.successDot,
-                                )
+                                if (isAssigned) {
+                                    TownBadge(
+                                        label = stringResource(R.string.work_issues_assigned_badge),
+                                        dotColor = colors.successDot,
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    }
 
-    removeAssigneeTarget?.let { target ->
-        val unassignedToast = stringResource(R.string.work_issues_toast_unassigned)
-        TownModalSheet(
-            onDismissRequest = { removeAssigneeTarget = null },
-            title = stringResource(R.string.work_issues_remove_assignee_title, target.displayName.ifBlank { target.id }),
-            subtitle = stringResource(R.string.work_issues_remove_assignee_body, target.displayName.ifBlank { target.id }),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_cancel),
-                    modifier = Modifier.weight(1f),
-                    onClick = { removeAssigneeTarget = null },
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.work_issues_remove_assignee_confirm),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        removeAssigneeTarget = null
-                        controller.unassignIssue(item, target.id, unassignedToast)
-                    },
-                )
+            is IssueDetailSubMode.ConfirmRemoveAssignee -> {
+                val target = mode.actor
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.work_issues_remove_assignee_body,
+                            target.displayName.ifBlank { target.id },
+                        ),
+                        style = TownTheme.typography.body,
+                        color = colors.inkMuted,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.work_cancel),
+                            enabled = !actionBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { subMode = IssueDetailSubMode.Detail },
+                        )
+                        TownSolidDestructiveButton(
+                            label = stringResource(R.string.work_issues_remove_assignee_confirm),
+                            loading = actionBusy,
+                            enabled = !actionBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                subMode = IssueDetailSubMode.Detail
+                                controller.unassignIssue(item, target.id, toastUnassigned)
+                            },
+                        )
+                    }
+                }
             }
-        }
-    }
 
-    deleteCommentTarget?.let { cm ->
-        TownModalSheet(
-            onDismissRequest = { deleteCommentTarget = null },
-            title = stringResource(R.string.work_issues_delete_comment_title),
-            subtitle = stringResource(R.string.work_issues_delete_comment_body, cm.author.displayName.ifBlank { cm.author.id }),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownSecondaryButton(
-                    label = stringResource(R.string.work_cancel),
-                    modifier = Modifier.weight(1f),
-                    onClick = { deleteCommentTarget = null },
-                )
-                TownDestructiveButton(
-                    label = stringResource(R.string.work_issues_delete_comment_confirm),
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        deleteCommentTarget = null
-                        controller.deleteComment(item.id, cm)
-                    },
-                )
+            is IssueDetailSubMode.ConfirmDeleteComment -> {
+                val cm = mode.comment
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.work_issues_delete_comment_body,
+                            cm.author.displayName.ifBlank { cm.author.id },
+                        ),
+                        style = TownTheme.typography.body,
+                        color = colors.inkMuted,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        TownSecondaryButton(
+                            label = stringResource(R.string.work_cancel),
+                            enabled = !commentBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = { subMode = IssueDetailSubMode.Detail },
+                        )
+                        TownSolidDestructiveButton(
+                            label = stringResource(R.string.work_issues_delete_comment_confirm),
+                            loading = commentBusy,
+                            enabled = !commentBusy,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                controller.deleteComment(item.id, cm) {
+                                    subMode = IssueDetailSubMode.Detail
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -1353,21 +1526,26 @@ private fun WorkTaskExecutionSection(
             ) {
                 val waiting = exec.status.equals("waiting_for_approval", ignoreCase = true)
                 TownBadge(
-                    label = stringResource(R.string.work_issues_task_status, exec.status),
+                    label = stringResource(R.string.work_issues_task_status, workExecStatusLabel(exec.status)),
                     dotColor = if (waiting) colors.warn else colors.infoDot,
                 )
                 TownBadge(label = stringResource(R.string.work_issues_task_gen, exec.generation))
-                if (exec.desiredControl.isNotBlank() && exec.desiredControl != "none") {
+                if (exec.desiredControl.isNotBlank() && !exec.desiredControl.equals("none", ignoreCase = true)) {
                     TownBadge(
-                        label = stringResource(R.string.work_issues_task_control, exec.desiredControl),
+                        label = stringResource(
+                            R.string.work_issues_task_control,
+                            workControlLabel(exec.desiredControl),
+                        ),
                         dotColor = colors.warn,
                     )
                 }
             }
         } else if (detail.item?.taskExecution != null) {
+            val status = detail.item.taskExecution.status
+            val waiting = status.equals("waiting_for_approval", ignoreCase = true)
             TownBadge(
-                label = stringResource(R.string.work_issues_task_status, detail.item.taskExecution.status),
-                dotColor = colors.infoDot,
+                label = stringResource(R.string.work_issues_task_status, workExecStatusLabel(status)),
+                dotColor = if (waiting) colors.warn else colors.infoDot,
             )
         } else {
             Text(
@@ -1380,7 +1558,7 @@ private fun WorkTaskExecutionSection(
         if (conv != null && (conv.inputs.isNotEmpty() || conv.cards.isNotEmpty())) {
             Text(
                 text = stringResource(R.string.work_issues_task_inputs_cards, conv.inputs.size, conv.cards.size),
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
             )
             conv.inputs.take(3).forEach { input ->
@@ -1397,28 +1575,38 @@ private fun WorkTaskExecutionSection(
         if (runs != null) {
             Text(
                 text = stringResource(R.string.work_issues_task_runs, runs.activeItems.size, runs.historyItems.size),
-                style = TownTheme.typography.meta,
+                style = TownTheme.typography.meta.tabular(),
                 color = colors.inkMuted,
             )
             runs.activeItems.forEach { run ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = TownTheme.spacing.touchTarget)
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.muted)
-                        .clickable(enabled = run.roomId.isNotBlank()) { onOpenRoom(run.roomId) }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                        .clickable(enabled = run.roomId.isNotBlank(), role = Role.Button) {
+                            onOpenRoom(run.roomId)
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = run.agent.displayName.ifBlank { run.runId },
                         style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
                         color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     TownBadge(
-                        label = run.status,
-                        dotColor = colors.successDot,
+                        label = workExecStatusLabel(run.status),
+                        dotColor = if (run.status.equals("waiting_for_approval", ignoreCase = true)) {
+                            colors.warn
+                        } else {
+                            colors.successDot
+                        },
                     )
                 }
             }
@@ -1426,188 +1614,216 @@ private fun WorkTaskExecutionSection(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private data class TransitionOptionSpec(
+    val state: String,
+    val resolution: String?,
+    val label: String,
+    val toastMessage: String,
+)
+
 @Composable
-private fun WorkIssueTransitionSheet(
+private fun WorkIssueTransitionContent(
     item: WorkItemRecordDto,
-    onDismiss: () -> Unit,
+    busy: Boolean,
     onSelect: (nextState: String, resolution: String?, toastMessage: String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
+    val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
+
     val openLbl = stringResource(R.string.work_state_open)
     val inProgLbl = stringResource(R.string.work_state_in_progress)
     val waitingLbl = stringResource(R.string.work_state_waiting)
     val resolvedDoneLbl = stringResource(R.string.work_issues_res_completed)
     val resolvedNotPlannedLbl = stringResource(R.string.work_issues_res_not_planned)
 
-    val toastOpen = stringResource(R.string.work_issues_toast_status_updated, openLbl)
-    val toastInProg = stringResource(R.string.work_issues_toast_status_updated, inProgLbl)
-    val toastWaiting = stringResource(R.string.work_issues_toast_status_updated, waitingLbl)
-    val toastDone = stringResource(R.string.work_issues_toast_status_updated, resolvedDoneLbl)
-    val toastNotPlanned = stringResource(R.string.work_issues_toast_status_updated, resolvedNotPlannedLbl)
-
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.work_issues_transition_sheet_title),
-        subtitle = stringResource(
-            R.string.work_issues_transition_current,
-            workStateLabel(item.state, item.isArchived),
+    val options = listOf(
+        TransitionOptionSpec(
+            state = "open",
+            resolution = null,
+            label = openLbl,
+            toastMessage = stringResource(R.string.work_issues_toast_status_updated, openLbl),
         ),
+        TransitionOptionSpec(
+            state = "in_progress",
+            resolution = null,
+            label = inProgLbl,
+            toastMessage = stringResource(R.string.work_issues_toast_status_updated, inProgLbl),
+        ),
+        TransitionOptionSpec(
+            state = "waiting",
+            resolution = null,
+            label = waitingLbl,
+            toastMessage = stringResource(R.string.work_issues_toast_status_updated, waitingLbl),
+        ),
+        TransitionOptionSpec(
+            state = "resolved",
+            resolution = "completed",
+            label = resolvedDoneLbl,
+            toastMessage = stringResource(R.string.work_issues_toast_status_updated, resolvedDoneLbl),
+        ),
+        TransitionOptionSpec(
+            state = "resolved",
+            resolution = "not_planned",
+            label = resolvedNotPlannedLbl,
+            toastMessage = stringResource(R.string.work_issues_toast_status_updated, resolvedNotPlannedLbl),
+        ),
+    )
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 6.dp),
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            TownSheetActionRow(
-                iconRes = R.drawable.ic_town_work,
-                label = openLbl,
-                showChevron = false,
-                onClick = { onSelect("open", null, toastOpen) },
-            )
-            TownSheetActionRow(
-                iconRes = R.drawable.ic_town_play,
-                label = inProgLbl,
-                showChevron = false,
-                onClick = { onSelect("in_progress", null, toastInProg) },
-            )
-            TownSheetActionRow(
-                iconRes = R.drawable.ic_town_pause,
-                label = waitingLbl,
-                showChevron = false,
-                onClick = { onSelect("waiting", null, toastWaiting) },
-            )
-            TownSheetActionRow(
-                iconRes = R.drawable.ic_town_check,
-                label = resolvedDoneLbl,
-                showChevron = false,
-                onClick = { onSelect("resolved", "completed", toastDone) },
-            )
-            TownSheetActionRow(
-                iconRes = R.drawable.ic_town_close,
-                label = resolvedNotPlannedLbl,
-                showChevron = false,
-                onClick = { onSelect("resolved", "not_planned", toastNotPlanned) },
-            )
+        options.forEachIndexed { idx, opt ->
+            val isCurrent = if (opt.state != "resolved") {
+                item.state.equals(opt.state, ignoreCase = true)
+            } else if (!item.state.equals("resolved", ignoreCase = true)) {
+                false
+            } else {
+                val res = item.resolution.orEmpty().lowercase()
+                if (opt.resolution == "not_planned") {
+                    res == "not_planned"
+                } else {
+                    res != "not_planned"
+                }
+            }
+            val dotColor = workStateDotColor(opt.state, archived = false)
+
+            if (idx > 0) TownHairline(startInset = 44.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .background(if (isCurrent) colors.muted.copy(alpha = 0.55f) else Color.Transparent)
+                    .clickable(
+                        enabled = !isCurrent && !busy,
+                        role = Role.RadioButton,
+                        onClick = {
+                            haptics?.tick()
+                            onSelect(opt.state, opt.resolution, opt.toastMessage)
+                        },
+                    )
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                }
+                Text(
+                    text = opt.label,
+                    style = TownTheme.typography.rowTitle.copy(
+                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (isCurrent) colors.inkMuted else colors.ink,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (isCurrent) {
+                    TownBadge(label = stringResource(R.string.work_issues_transition_current_tag))
+                    TownIcon(
+                        resId = R.drawable.ic_town_check,
+                        contentDescription = null,
+                        size = 16.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+            }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun WorkEditIssueSheet(
+private fun WorkEditIssueContent(
     item: WorkItemRecordDto,
     busy: Boolean,
-    onDismiss: () -> Unit,
+    onCancel: () -> Unit,
     onSubmit: (title: String, description: String, priority: String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     var title by remember(item.id) { mutableStateOf(item.title) }
     var description by remember(item.id) { mutableStateOf(item.description) }
     var priority by remember(item.id) { mutableStateOf(item.priority.ifBlank { "medium" }) }
 
-    TownModalSheet(
-        onDismissRequest = onDismiss,
-        title = stringResource(R.string.work_issues_edit_title, item.number),
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            TownTextField(
-                value = title,
-                onValueChange = { title = it },
-                label = stringResource(R.string.work_issues_title_label),
-                enabled = !busy,
+        TownTextField(
+            value = title,
+            onValueChange = { title = it },
+            label = stringResource(R.string.work_issues_title_label),
+            enabled = !busy,
+        )
+        TownTextField(
+            value = description,
+            onValueChange = { description = it },
+            label = stringResource(R.string.work_issues_desc_label),
+            singleLine = false,
+            maxLines = 6,
+            showClearButton = false,
+            enabled = !busy,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = stringResource(R.string.work_issues_priority_label),
+                style = TownTheme.typography.eyebrow,
+                color = colors.inkMuted,
             )
-            TownTextField(
-                value = description,
-                onValueChange = { description = it },
-                label = stringResource(R.string.work_issues_desc_label),
-                singleLine = false,
-                maxLines = 6,
-                showClearButton = false,
-                enabled = !busy,
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = stringResource(R.string.work_issues_priority_label),
-                    style = TownTheme.typography.eyebrow,
-                    color = colors.inkMuted,
-                )
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf("low", "medium", "high", "urgent").forEach { pr ->
-                        WorkFilterChip(
-                            label = workPriorityLabel(pr),
-                            selected = priority == pr,
-                            dotColor = workPriorityDotColor(pr),
-                            onClick = {
-                                haptics?.tick()
-                                priority = pr
-                            },
-                        )
-                    }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf("low", "medium", "high", "urgent").forEach { pr ->
+                    val selected = priority == pr
+                    TownFilterChip(
+                        label = workPriorityLabel(pr),
+                        selected = selected,
+                        dotColor = workPriorityDotColor(pr, onPrimary = selected),
+                        onClick = { priority = pr },
+                    )
                 }
             }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            TownSecondaryButton(
+                label = stringResource(R.string.work_cancel),
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+                onClick = onCancel,
+            )
             TownPrimaryButton(
                 label = stringResource(R.string.work_issues_save_changes),
                 enabled = title.isNotBlank() && !busy,
                 loading = busy,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.weight(1f),
                 onClick = { onSubmit(title.trim(), description.trim(), priority) },
             )
         }
     }
 }
 
-// --- Shared Work UI Primitives ---
-
-@Composable
-internal fun WorkFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    dotColor: Color? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
-    val bg = if (selected) colors.ink else colors.muted
-    val fg = if (selected) colors.onPrimary else colors.inkSecondary
-
-    Box(
-        modifier = modifier
-            .heightIn(min = 38.dp)
-            .clip(shape)
-            .background(bg)
-            .clickable(role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (dotColor != null) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) colors.onPrimary else dotColor),
-                )
-            }
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                color = fg,
-                maxLines = 1,
-            )
-        }
-    }
-}
+// --- Shared Work UI Primitives (>= 44dp accessible hit targets) ---
 
 @Composable
 internal fun WorkActorChip(
@@ -1617,113 +1833,50 @@ internal fun WorkActorChip(
     onClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
+    val haptics = TownTheme.haptics
+    val shape = TownTheme.shapes.control
     val bg = if (selected) colors.ink else colors.muted
     val fg = if (selected) colors.onPrimary else colors.ink
 
-    Row(
+    Box(
         modifier = Modifier
-            .heightIn(min = 38.dp)
+            .heightIn(min = TownTheme.spacing.touchTarget)
             .clip(shape)
-            .background(bg)
-            .clickable(role = Role.Checkbox, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .clickable(role = Role.Checkbox) {
+                haptics?.tick()
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
     ) {
-        TownActorAvatar(
-            actor = ActorRefDto(
-                id = actor.id,
-                tenantId = actor.tenantId,
-                kind = actor.kind,
-                displayName = actor.displayName,
-            ),
-            actorAvatars = actorAvatars,
-            size = 18.dp,
-            cornerRadius = 4.dp,
-            cutoutColor = bg,
-        )
-        Text(
-            text = actor.displayName.ifBlank { actor.id },
-            style = TownTheme.typography.badge.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            ),
-            color = fg,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-internal fun WorkCompactPrimaryPill(
-    label: String,
-    iconRes: Int,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(9.dp)
-    Row(
-        modifier = modifier
-            .heightIn(min = 38.dp)
-            .clip(shape)
-            .background(colors.ink)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        TownIcon(
-            resId = iconRes,
-            contentDescription = null,
-            size = 14.dp,
-            tint = colors.onPrimary,
-        )
-        Text(
-            text = label,
-            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-            color = colors.onPrimary,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-internal fun WorkInlineBanner(
-    text: String,
-    isError: Boolean,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val bg = if (isError) colors.dangerSoft else colors.warnSoft
-    val fg = if (isError) colors.danger else colors.warnText
-
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = text,
-            style = TownTheme.typography.meta,
-            color = fg,
-            modifier = Modifier.weight(1f),
-        )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
+        Row(
+            modifier = Modifier
+                .height(32.dp)
+                .clip(shape)
+                .background(bg)
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            TownActorAvatar(
+                actor = ActorRefDto(
+                    id = actor.id,
+                    tenantId = actor.tenantId,
+                    kind = actor.kind,
+                    displayName = actor.displayName,
+                ),
+                actorAvatars = actorAvatars,
+                size = 18.dp,
+                cornerRadius = 4.dp,
+                cutoutColor = bg,
+            )
             Text(
-                text = actionLabel,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+                text = actor.displayName.ifBlank { actor.id },
+                style = TownTheme.typography.badge.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                ),
                 color = fg,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1734,16 +1887,30 @@ internal fun WorkInlineActionText(
     label: String,
     onClick: () -> Unit,
     color: Color = TownTheme.colors.ink,
+    modifier: Modifier = Modifier,
 ) {
-    Text(
-        text = label,
-        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-        color = color,
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-    )
+    val haptics = TownTheme.haptics
+    Box(
+        modifier = modifier
+            .defaultMinSize(
+                minWidth = TownTheme.spacing.touchTarget,
+                minHeight = TownTheme.spacing.touchTarget,
+            )
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button) {
+                haptics?.tick()
+                onClick()
+            }
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
+            color = color,
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable
@@ -1774,8 +1941,16 @@ private fun workPriorityLabel(priority: String): String = when (priority.lowerca
 }
 
 @Composable
-private fun workPriorityDotColor(priority: String): Color {
+private fun workPriorityDotColor(priority: String, onPrimary: Boolean = false): Color {
     val colors = TownTheme.colors
+    if (onPrimary) {
+        return when (priority.lowercase()) {
+            "urgent" -> colors.onPrimaryDangerDot
+            "high" -> colors.onPrimaryWarnDot
+            "medium" -> colors.onPrimaryInfoDot
+            else -> colors.onPrimary.copy(alpha = 0.65f)
+        }
+    }
     return when (priority.lowercase()) {
         "urgent" -> colors.dangerDot
         "high" -> colors.warn
@@ -1805,4 +1980,49 @@ private fun workStateDotColor(state: String, archived: Boolean): Color {
         "resolved" -> colors.successDot
         else -> colors.inkMuted
     }
+}
+
+@Composable
+private fun workExecStatusLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "running", "working", "executing" -> stringResource(R.string.work_exec_status_running)
+    "waiting_for_approval" -> stringResource(R.string.work_exec_status_waiting_approval)
+    "waiting", "blocked" -> stringResource(R.string.work_exec_status_waiting)
+    "pending", "queued" -> stringResource(R.string.work_exec_status_pending)
+    "idle" -> stringResource(R.string.work_exec_status_idle)
+    "paused" -> stringResource(R.string.work_exec_status_paused)
+    "completed", "succeeded", "done", "reported" -> stringResource(R.string.work_exec_status_completed)
+    "failed", "error" -> stringResource(R.string.work_exec_status_failed)
+    "canceled", "cancelled", "aborted", "stopped" -> stringResource(R.string.work_exec_status_canceled)
+    else -> raw.replace('_', ' ')
+}
+
+@Composable
+private fun workControlLabel(raw: String): String = when (raw.trim().lowercase()) {
+    "run" -> stringResource(R.string.work_control_run)
+    "pause" -> stringResource(R.string.work_control_pause)
+    "stop" -> stringResource(R.string.work_control_stop)
+    "cancel" -> stringResource(R.string.work_control_cancel)
+    "resume" -> stringResource(R.string.work_control_resume)
+    "none" -> stringResource(R.string.work_control_none)
+    else -> raw.replace('_', ' ')
+}
+
+@Composable
+private fun workActivityKindLabel(kind: String): String = when (kind.trim().lowercase()) {
+    "created" -> stringResource(R.string.work_activity_created)
+    "metadata_updated" -> stringResource(R.string.work_activity_metadata_updated)
+    "state_transitioned", "state_transition" -> stringResource(R.string.work_activity_state_transitioned)
+    "archived" -> stringResource(R.string.work_activity_archived)
+    "unarchived" -> stringResource(R.string.work_activity_unarchived)
+    "assignment_added" -> stringResource(R.string.work_activity_assignment_added)
+    "assignment_removed" -> stringResource(R.string.work_activity_assignment_removed)
+    "access_grant_added" -> stringResource(R.string.work_activity_access_grant_added)
+    "access_grant_removed" -> stringResource(R.string.work_activity_access_grant_removed)
+    "comment_edited" -> stringResource(R.string.work_activity_comment_edited)
+    "comment_deleted" -> stringResource(R.string.work_activity_comment_deleted)
+    "work_room_created" -> stringResource(R.string.work_activity_work_room_created)
+    "execution_control_requested" -> stringResource(R.string.work_activity_execution_control_requested)
+    "task_recovery_decision" -> stringResource(R.string.work_activity_task_recovery_decision)
+    "mandate_recorded" -> stringResource(R.string.work_activity_mandate_recorded)
+    else -> kind.replace('_', ' ')
 }

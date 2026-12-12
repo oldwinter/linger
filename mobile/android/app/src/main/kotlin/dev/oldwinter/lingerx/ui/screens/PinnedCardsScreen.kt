@@ -7,17 +7,19 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -25,9 +27,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -55,11 +59,16 @@ import dev.oldwinter.lingerx.core.PinnedWidgetMetricTone
 import dev.oldwinter.lingerx.core.PinnedWidgetSizePreset
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
@@ -89,6 +98,7 @@ private data class EditableMetricRow(
  *   - Create, Edit, and Delete confirmation modal sheets
  *   - Direct jump to each card's linked room
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PinnedCardsScreen(
     controller: CompanionSurfacesController,
@@ -101,9 +111,13 @@ fun PinnedCardsScreen(
     val haptics = TownTheme.haptics
     val state by controller.pinnedCards.collectAsState()
     var activeSheet by remember { mutableStateOf<PinnedCardSheet?>(null) }
+    val justNowLabel = stringResource(R.string.common_just_now)
 
     val roomNamesById = remember(availableRooms) {
         availableRooms.associate { it.id to it.name }
+    }
+    val selectableRooms = remember(availableRooms) {
+        availableRooms.filter { !it.kind.equals("thread", ignoreCase = true) }
     }
 
     LaunchedEffect(Unit) {
@@ -170,6 +184,7 @@ fun PinnedCardsScreen(
                 contentDescription = stringResource(R.string.companion_pinned_create_a11y),
                 onClick = {
                     haptics?.tick()
+                    controller.clearPinnedCardsError()
                     activeSheet = PinnedCardSheet.Create
                 },
             )
@@ -180,220 +195,180 @@ fun PinnedCardsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.canvasFlush)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PinnedFilterPill(
+            TownFilterChip(
                 label = stringResource(R.string.companion_pinned_filter_all, state.items.size),
                 selected = state.filter == PinnedCardsFilter.ALL,
-                onClick = {
-                    haptics?.tick()
-                    controller.setPinnedCardsFilter(PinnedCardsFilter.ALL)
-                },
+                onClick = { controller.setPinnedCardsFilter(PinnedCardsFilter.ALL) },
             )
-            PinnedFilterPill(
+            TownFilterChip(
                 label = stringResource(
                     R.string.companion_pinned_filter_desktop,
                     state.desktopPinnedCount,
                     state.maxDesktopPinned,
                 ),
                 selected = state.filter == PinnedCardsFilter.DESKTOP,
-                onClick = {
-                    haptics?.tick()
-                    controller.setPinnedCardsFilter(PinnedCardsFilter.DESKTOP)
-                },
+                onClick = { controller.setPinnedCardsFilter(PinnedCardsFilter.DESKTOP) },
             )
         }
         TownHairline(color = colors.borderHairline)
 
-        if (!state.error.isNullOrBlank()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-                    .clip(TownTheme.shapes.control)
-                    .background(colors.dangerSoft)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_alert,
-                    contentDescription = null,
-                    size = 16.dp,
-                    tint = colors.danger,
-                )
-                Text(
-                    text = state.error.orEmpty(),
-                    style = TownTheme.typography.meta,
-                    color = colors.danger,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+        if (!state.error.isNullOrBlank() && activeSheet == null) {
+            TownNoticeBanner(
+                message = state.error.orEmpty(),
+                isError = true,
+                onDismiss = { controller.clearPinnedCardsError() },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            )
         }
 
         val visible = state.visibleItems
-        when {
-            state.loading && state.items.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp,
-                        color = colors.ink,
-                    )
-                }
-            }
-
-            visible.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+        PullToRefreshBox(
+            isRefreshing = state.loading && state.loaded,
+            onRefresh = { controller.loadPinnedCards(refresh = true) },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            when {
+                state.loading && state.items.isEmpty() -> {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(colors.muted),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            TownIcon(
-                                resId = R.drawable.ic_town_pin,
-                                contentDescription = null,
-                                size = 22.dp,
-                                tint = colors.inkMuted,
-                            )
-                        }
-                        Text(
-                            text = stringResource(
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.ink,
+                        )
+                    }
+                }
+
+                visible.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = R.drawable.ic_town_pin,
+                            title = stringResource(
                                 if (state.filter == PinnedCardsFilter.DESKTOP) {
                                     R.string.companion_pinned_empty_desktop_title
                                 } else {
                                     R.string.companion_pinned_empty_title
                                 },
                             ),
-                            style = TownTheme.typography.cardTitle,
-                            color = colors.ink,
-                        )
-                        Text(
-                            text = stringResource(
+                            subtitle = stringResource(
                                 if (state.filter == PinnedCardsFilter.DESKTOP) {
                                     R.string.companion_pinned_empty_desktop_body
                                 } else {
                                     R.string.companion_pinned_empty_body
                                 },
                             ),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        TownPrimaryButton(
-                            label = stringResource(R.string.companion_pinned_create_cta),
-                            leadingIconRes = R.drawable.ic_town_plus,
-                            onClick = { activeSheet = PinnedCardSheet.Create },
+                            actionLabel = stringResource(R.string.companion_pinned_create_cta),
+                            onAction = {
+                                controller.clearPinnedCardsError()
+                                activeSheet = PinnedCardSheet.Create
+                            },
+                            primaryAction = true,
                         )
                     }
                 }
-            }
 
-            else -> {
-                val adaptive = TownTheme.adaptive
-                val useTwoColumns = adaptive.gridColumns >= 2
-                val groupedRows = remember(visible, useTwoColumns) {
-                    buildList<List<PinnedWidgetDto>> {
-                        if (!useTwoColumns) {
-                            visible.forEach { add(listOf(it)) }
-                        } else {
-                            var pendingSingle: PinnedWidgetDto? = null
-                            for (card in visible) {
-                                val isWide = card.sizePreset.equals(PinnedWidgetSizePreset.WIDE.wire, ignoreCase = true)
-                                if (isWide) {
-                                    pendingSingle?.let {
-                                        add(listOf(it))
+                else -> {
+                    val adaptive = TownTheme.adaptive
+                    val useTwoColumns = adaptive.gridColumns >= 2
+                    val groupedRows = remember(visible, useTwoColumns) {
+                        buildList<List<PinnedWidgetDto>> {
+                            if (!useTwoColumns) {
+                                visible.forEach { add(listOf(it)) }
+                            } else {
+                                var pendingSingle: PinnedWidgetDto? = null
+                                for (card in visible) {
+                                    val isWide = card.sizePreset.equals(PinnedWidgetSizePreset.WIDE.wire, ignoreCase = true)
+                                    if (isWide) {
+                                        pendingSingle?.let {
+                                            add(listOf(it))
+                                            pendingSingle = null
+                                        }
+                                        add(listOf(card))
+                                    } else if (pendingSingle == null) {
+                                        pendingSingle = card
+                                    } else {
+                                        add(listOf(pendingSingle, card))
                                         pendingSingle = null
                                     }
-                                    add(listOf(card))
-                                } else if (pendingSingle == null) {
-                                    pendingSingle = card
-                                } else {
-                                    add(listOf(pendingSingle, card))
-                                    pendingSingle = null
                                 }
+                                pendingSingle?.let { add(listOf(it)) }
                             }
-                            pendingSingle?.let { add(listOf(it)) }
                         }
                     }
-                }
-                TownReadableContainer(
-                    maxWidth = adaptive.wideReadableMaxWidth,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    LazyColumn(
+                    TownReadableContainer(
+                        maxWidth = adaptive.wideReadableMaxWidth,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            horizontal = adaptive.pageHorizontalPadding,
-                            vertical = 14.dp,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        items(
-                            items = groupedRows,
-                            key = { row -> row.joinToString(":") { it.id } },
-                        ) { row ->
-                            if (row.size == 2) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    row.forEach { card ->
-                                        Box(modifier = Modifier.weight(1f)) {
-                                            PinnedWidgetCardView(
-                                                card = card,
-                                                roomName = roomNamesById[card.sourceRoomId],
-                                                onEdit = {
-                                                    haptics?.tick()
-                                                    activeSheet = PinnedCardSheet.Edit(card)
-                                                },
-                                                onJumpToRoom = {
-                                                    if (card.sourceRoomId.isNotBlank()) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(
+                                horizontal = adaptive.pageHorizontalPadding,
+                                vertical = 14.dp,
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            items(
+                                items = groupedRows,
+                                key = { row -> row.joinToString(":") { it.id } },
+                            ) { row ->
+                                if (row.size == 2) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    ) {
+                                        row.forEach { card ->
+                                            Box(modifier = Modifier.weight(1f)) {
+                                                PinnedWidgetCardView(
+                                                    card = card,
+                                                    roomName = roomNamesById[card.sourceRoomId],
+                                                    justNowLabel = justNowLabel,
+                                                    onEdit = {
                                                         haptics?.tick()
-                                                        onOpenRoom(card.sourceRoomId)
-                                                    }
-                                                },
-                                            )
+                                                        controller.clearPinnedCardsError()
+                                                        activeSheet = PinnedCardSheet.Edit(card)
+                                                    },
+                                                    onJumpToRoom = {
+                                                        if (card.sourceRoomId.isNotBlank()) {
+                                                            haptics?.tick()
+                                                            onOpenRoom(card.sourceRoomId)
+                                                        }
+                                                    },
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                            } else {
-                                val card = row.first()
-                                PinnedWidgetCardView(
-                                    card = card,
-                                    roomName = roomNamesById[card.sourceRoomId],
-                                    onEdit = {
-                                        haptics?.tick()
-                                        activeSheet = PinnedCardSheet.Edit(card)
-                                    },
-                                    onJumpToRoom = {
-                                        if (card.sourceRoomId.isNotBlank()) {
+                                } else {
+                                    val card = row.first()
+                                    PinnedWidgetCardView(
+                                        card = card,
+                                        roomName = roomNamesById[card.sourceRoomId],
+                                        justNowLabel = justNowLabel,
+                                        onEdit = {
                                             haptics?.tick()
-                                            onOpenRoom(card.sourceRoomId)
-                                        }
-                                    },
-                                )
+                                            controller.clearPinnedCardsError()
+                                            activeSheet = PinnedCardSheet.Edit(card)
+                                        },
+                                        onJumpToRoom = {
+                                            if (card.sourceRoomId.isNotBlank()) {
+                                                haptics?.tick()
+                                                onOpenRoom(card.sourceRoomId)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -407,11 +382,16 @@ fun PinnedCardsScreen(
         PinnedCardSheet.Create -> {
             PinnedCardEditorSheet(
                 existing = null,
-                availableRooms = availableRooms,
+                availableRooms = selectableRooms,
                 desktopCount = state.desktopPinnedCount,
                 maxDesktop = state.maxDesktopPinned,
                 saving = state.mutating,
-                onDismiss = { activeSheet = null },
+                error = state.error,
+                onDismissError = { controller.clearPinnedCardsError() },
+                onDismiss = {
+                    controller.clearPinnedCardsError()
+                    activeSheet = null
+                },
                 onSave = { title, headline, roomId, preset, desktopPinned, metrics ->
                     controller.createPinnedCard(
                         title = title,
@@ -432,11 +412,16 @@ fun PinnedCardsScreen(
         is PinnedCardSheet.Edit -> {
             PinnedCardEditorSheet(
                 existing = sheet.card,
-                availableRooms = availableRooms,
+                availableRooms = selectableRooms,
                 desktopCount = state.desktopPinnedCount,
                 maxDesktop = state.maxDesktopPinned,
                 saving = state.mutating,
-                onDismiss = { activeSheet = null },
+                error = state.error,
+                onDismissError = { controller.clearPinnedCardsError() },
+                onDismiss = {
+                    controller.clearPinnedCardsError()
+                    activeSheet = null
+                },
                 onSave = { title, headline, _, preset, desktopPinned, metrics ->
                     controller.updatePinnedCard(
                         widgetId = sheet.card.id,
@@ -460,40 +445,19 @@ fun PinnedCardsScreen(
         }
 
         is PinnedCardSheet.ConfirmDelete -> {
-            TownModalSheet(
-                onDismissRequest = { activeSheet = null },
+            TownConfirmSheet(
                 title = stringResource(R.string.companion_pinned_delete_confirm_title),
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text(
-                        text = stringResource(R.string.companion_pinned_delete_confirm_body, sheet.card.title),
-                        style = TownTheme.typography.body,
-                        color = colors.inkSecondary,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        TownSecondaryButton(
-                            label = stringResource(R.string.common_cancel),
-                            enabled = !state.mutating,
-                            onClick = { activeSheet = null },
-                            modifier = Modifier.weight(1f),
-                        )
-                        TownDestructiveButton(
-                            label = stringResource(R.string.companion_pinned_delete_btn),
-                            loading = state.mutating,
-                            enabled = !state.mutating,
-                            onClick = {
-                                controller.deletePinnedCard(sheet.card.id) { ok ->
-                                    if (ok) activeSheet = null
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                body = stringResource(R.string.companion_pinned_delete_confirm_body, sheet.card.title),
+                confirmLabel = stringResource(R.string.companion_pinned_delete_btn),
+                destructive = true,
+                loading = state.mutating,
+                onDismiss = { activeSheet = null },
+                onConfirm = {
+                    controller.deletePinnedCard(sheet.card.id) { ok ->
+                        if (ok) activeSheet = null
                     }
-                }
-            }
+                },
+            )
         }
 
         null -> Unit
@@ -501,46 +465,10 @@ fun PinnedCardsScreen(
 }
 
 @Composable
-private fun PinnedFilterPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = Modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .clip(TownTheme.shapes.pill)
-            .clickable(role = Role.Tab, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(TownTheme.shapes.pill)
-                .background(if (selected) colors.ink else colors.muted)
-                .border(
-                    width = 0.75.dp,
-                    color = if (selected) colors.ink else colors.borderHairline,
-                    shape = TownTheme.shapes.pill,
-                )
-                .padding(horizontal = 13.dp, vertical = 7.dp),
-        ) {
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.tabular().copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                ),
-                color = if (selected) colors.onPrimary else colors.inkSecondary,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 private fun PinnedWidgetCardView(
     card: PinnedWidgetDto,
     roomName: String?,
+    justNowLabel: String,
     onEdit: () -> Unit,
     onJumpToRoom: () -> Unit,
 ) {
@@ -633,10 +561,10 @@ private fun PinnedWidgetCardView(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val updatedText = card.summary.updatedLabel.ifBlank {
-                formatCompactTimestamp(card.updatedAt)
+                formatCompactTimestamp(card.updatedAt, justNowLabel = justNowLabel)
             }
             Text(
                 text = updatedText,
@@ -649,38 +577,16 @@ private fun PinnedWidgetCardView(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (card.sourceRoomId.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 32.dp)
-                            .clip(TownTheme.shapes.control)
-                            .background(colors.muted)
-                            .clickable(role = Role.Button, onClick = onJumpToRoom)
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            TownIcon(
-                                resId = R.drawable.ic_town_rooms,
-                                contentDescription = null,
-                                size = 13.dp,
-                                tint = colors.ink,
-                            )
-                            Text(
-                                text = roomName?.takeIf { it.isNotBlank() }
-                                    ?: stringResource(R.string.companion_pinned_jump_room),
-                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                                color = colors.ink,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                    TownCompactButton(
+                        label = roomName?.takeIf { it.isNotBlank() }
+                            ?: stringResource(R.string.companion_pinned_jump_room),
+                        leadingIconRes = R.drawable.ic_town_rooms,
+                        onClick = onJumpToRoom,
+                        modifier = Modifier.widthIn(max = 180.dp),
+                    )
                 }
                 Text(
                     text = stringResource(R.string.companion_pinned_edit_hint),
@@ -698,17 +604,18 @@ private fun PinnedMetricTile(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val (bg, dot, valueColor) = when (metric.resolvedTone) {
-        PinnedWidgetMetricTone.POSITIVE -> Triple(colors.successSoft, colors.successDot, colors.successText)
-        PinnedWidgetMetricTone.WARNING -> Triple(colors.warnSoft, colors.warn, colors.warnText)
-        PinnedWidgetMetricTone.DANGER -> Triple(colors.dangerSoft, colors.dangerDot, colors.danger)
-        PinnedWidgetMetricTone.NEUTRAL -> Triple(colors.muted, colors.inkSubtle, colors.ink)
+    // Calm neutral muted tile + crisp 6dp semantic dot (DESIGN.md section 5.2)
+    val dot = when (metric.resolvedTone) {
+        PinnedWidgetMetricTone.POSITIVE -> colors.successDot
+        PinnedWidgetMetricTone.WARNING -> colors.warn
+        PinnedWidgetMetricTone.DANGER -> colors.dangerDot
+        PinnedWidgetMetricTone.NEUTRAL -> colors.inkSubtle
     }
 
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .background(bg)
+            .background(colors.muted)
             .border(0.5.dp, colors.borderHairline, RoundedCornerShape(10.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -734,13 +641,14 @@ private fun PinnedMetricTile(
         Text(
             text = metric.value,
             style = TownTheme.typography.cardTitle.tabular().copy(fontSize = 15.sp),
-            color = valueColor,
+            color = colors.ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PinnedCardEditorSheet(
     existing: PinnedWidgetDto?,
@@ -748,6 +656,8 @@ private fun PinnedCardEditorSheet(
     desktopCount: Int,
     maxDesktop: Int,
     saving: Boolean,
+    error: String?,
+    onDismissError: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (
         title: String,
@@ -774,6 +684,7 @@ private fun PinnedCardEditorSheet(
         mutableStateOf(existing?.resolvedSizePreset ?: PinnedWidgetSizePreset.MEDIUM)
     }
     var desktopPinned by remember(existing?.id) { mutableStateOf(existing?.desktopPinned ?: false) }
+    var incompleteMetricWarn by remember(existing?.id) { mutableStateOf(false) }
 
     val metrics = remember(existing?.id) {
         mutableStateListOf<EditableMetricRow>().apply {
@@ -784,6 +695,7 @@ private fun PinnedCardEditorSheet(
     }
 
     val canToggleDesktop = PinnedCardsHelpers.canEnableDesktopPin(existing, desktopCount, maxDesktop)
+    val desktopLimitReached = !desktopPinned && !canToggleDesktop
 
     TownModalSheet(
         onDismissRequest = onDismiss,
@@ -795,9 +707,27 @@ private fun PinnedCardEditorSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .weight(1f, fill = false)
+                .imePadding()
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (!error.isNullOrBlank()) {
+                TownNoticeBanner(
+                    message = error,
+                    isError = true,
+                    onDismiss = onDismissError,
+                )
+            }
+            if (incompleteMetricWarn) {
+                TownNoticeBanner(
+                    message = stringResource(R.string.companion_pinned_metric_incomplete_warn),
+                    isError = false,
+                    isWarning = true,
+                    onDismiss = { incompleteMetricWarn = false },
+                )
+            }
+
             TownTextField(
                 value = title,
                 onValueChange = { title = it },
@@ -816,9 +746,9 @@ private fun PinnedCardEditorSheet(
                 enabled = !saving,
             )
 
-            // Room selector when creating a card
+            // Room selector when creating a card (all non-thread rooms, no cap)
             if (!isEdit && availableRooms.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = stringResource(R.string.companion_pinned_field_room),
                         style = TownTheme.typography.eyebrow,
@@ -830,32 +760,21 @@ private fun PinnedCardEditorSheet(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        availableRooms.take(8).forEach { room ->
-                            val picked = room.id == selectedRoomId
-                            Box(
-                                modifier = Modifier
-                                    .clip(TownTheme.shapes.pill)
-                                    .background(if (picked) colors.ink else colors.muted)
-                                    .border(0.75.dp, colors.borderHairline, TownTheme.shapes.pill)
-                                    .clickable(enabled = !saving, role = Role.RadioButton) {
-                                        selectedRoomId = room.id
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    text = room.name,
-                                    style = TownTheme.typography.badge,
-                                    color = if (picked) colors.onPrimary else colors.inkSecondary,
-                                    maxLines = 1,
-                                )
-                            }
+                        availableRooms.forEach { room ->
+                            TownFilterChip(
+                                label = room.name,
+                                selected = room.id == selectedRoomId,
+                                onClick = {
+                                    if (!saving) selectedRoomId = room.id
+                                },
+                            )
                         }
                     }
                 }
             }
 
             // Size preset selector
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = stringResource(R.string.companion_pinned_field_size),
                     style = TownTheme.typography.eyebrow,
@@ -869,6 +788,7 @@ private fun PinnedCardEditorSheet(
                     ),
                     selectedKey = sizePreset.wire,
                     onSelect = { sizePreset = PinnedWidgetSizePreset.fromWire(it) },
+                    width = null,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -886,21 +806,15 @@ private fun PinnedCardEditorSheet(
                         color = colors.inkMuted,
                     )
                     if (metrics.size < 4) {
-                        Box(
-                            modifier = Modifier
-                                .clip(TownTheme.shapes.pill)
-                                .background(colors.muted)
-                                .clickable(enabled = !saving, role = Role.Button) {
-                                    metrics.add(EditableMetricRow())
-                                }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.companion_pinned_add_metric),
-                                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                                color = colors.ink,
-                            )
-                        }
+                        TownCompactButton(
+                            label = stringResource(R.string.companion_pinned_add_metric),
+                            leadingIconRes = R.drawable.ic_town_plus,
+                            enabled = !saving,
+                            onClick = {
+                                incompleteMetricWarn = false
+                                metrics.add(EditableMetricRow())
+                            },
+                        )
                     }
                 }
 
@@ -921,7 +835,10 @@ private fun PinnedCardEditorSheet(
                         ) {
                             TownTextField(
                                 value = row.label,
-                                onValueChange = { metrics[idx] = row.copy(label = it) },
+                                onValueChange = {
+                                    incompleteMetricWarn = false
+                                    metrics[idx] = row.copy(label = it)
+                                },
                                 placeholder = stringResource(R.string.companion_pinned_metric_label_placeholder),
                                 showClearButton = false,
                                 enabled = !saving,
@@ -929,7 +846,10 @@ private fun PinnedCardEditorSheet(
                             )
                             TownTextField(
                                 value = row.value,
-                                onValueChange = { metrics[idx] = row.copy(value = it) },
+                                onValueChange = {
+                                    incompleteMetricWarn = false
+                                    metrics[idx] = row.copy(value = it)
+                                },
                                 placeholder = stringResource(R.string.companion_pinned_metric_value_placeholder),
                                 showClearButton = false,
                                 enabled = !saving,
@@ -938,52 +858,35 @@ private fun PinnedCardEditorSheet(
                             TownCompactIconButton(
                                 iconRes = R.drawable.ic_town_trash,
                                 contentDescription = stringResource(R.string.companion_pinned_remove_metric_a11y),
-                                onClick = { metrics.removeAt(idx) },
+                                onClick = {
+                                    incompleteMetricWarn = false
+                                    metrics.removeAt(idx)
+                                },
                                 tint = colors.danger,
                                 iconSize = 16.dp,
                             )
                         }
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
                             PinnedWidgetMetricTone.entries.forEach { tone ->
                                 val selected = row.tone == tone
                                 val toneDot = when (tone) {
-                                    PinnedWidgetMetricTone.POSITIVE -> colors.successDot
-                                    PinnedWidgetMetricTone.WARNING -> colors.warn
-                                    PinnedWidgetMetricTone.DANGER -> colors.dangerDot
-                                    PinnedWidgetMetricTone.NEUTRAL -> colors.inkSubtle
+                                    PinnedWidgetMetricTone.POSITIVE -> if (selected) colors.onPrimarySuccessDot else colors.successDot
+                                    PinnedWidgetMetricTone.WARNING -> if (selected) colors.onPrimaryWarnDot else colors.warn
+                                    PinnedWidgetMetricTone.DANGER -> if (selected) colors.onPrimaryDangerDot else colors.dangerDot
+                                    PinnedWidgetMetricTone.NEUTRAL -> if (selected) colors.onPrimary.copy(alpha = 0.65f) else colors.inkSubtle
                                 }
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(TownTheme.shapes.control)
-                                        .background(if (selected) colors.ink else colors.muted)
-                                        .clickable(enabled = !saving, role = Role.RadioButton) {
-                                            metrics[idx] = row.copy(tone = tone)
-                                        }
-                                        .padding(vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(6.dp)
-                                                .clip(CircleShape)
-                                                .background(toneDot),
-                                        )
-                                        Text(
-                                            text = metricToneLabel(tone),
-                                            style = TownTheme.typography.badge,
-                                            color = if (selected) colors.onPrimary else colors.inkSecondary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                                TownFilterChip(
+                                    label = metricToneLabel(tone),
+                                    selected = selected,
+                                    dotColor = toneDot,
+                                    onClick = {
+                                        if (!saving) metrics[idx] = row.copy(tone = tone)
+                                    },
+                                )
                             }
                         }
                     }
@@ -1005,16 +908,24 @@ private fun PinnedCardEditorSheet(
                     Text(
                         text = stringResource(R.string.companion_pinned_desktop_toggle),
                         style = TownTheme.typography.rowTitle.copy(fontSize = 14.5.sp),
-                        color = colors.ink,
+                        color = if (desktopLimitReached) colors.inkMuted else colors.ink,
                     )
                     Text(
-                        text = stringResource(
-                            R.string.companion_pinned_desktop_toggle_sub,
-                            desktopCount,
-                            maxDesktop,
-                        ),
+                        text = if (desktopLimitReached) {
+                            stringResource(
+                                R.string.companion_pinned_desktop_limit_reached,
+                                desktopCount,
+                                maxDesktop,
+                            )
+                        } else {
+                            stringResource(
+                                R.string.companion_pinned_desktop_toggle_sub,
+                                desktopCount,
+                                maxDesktop,
+                            )
+                        },
                         style = TownTheme.typography.badge.tabular(),
-                        color = colors.inkMuted,
+                        color = if (desktopLimitReached) colors.warnText else colors.inkMuted,
                     )
                 }
                 Switch(
@@ -1038,6 +949,12 @@ private fun PinnedCardEditorSheet(
                 loading = saving,
                 enabled = !saving && title.isNotBlank(),
                 onClick = {
+                    val hasHalfFilled = metrics.any { it.label.isBlank() != it.value.isBlank() }
+                    if (hasHalfFilled) {
+                        incompleteMetricWarn = true
+                        return@TownPrimaryButton
+                    }
+                    incompleteMetricWarn = false
                     val outMetrics = metrics
                         .filter { it.label.isNotBlank() && it.value.isNotBlank() }
                         .map { PinnedWidgetMetricDto(it.label.trim(), it.value.trim(), it.tone.wire) }

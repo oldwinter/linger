@@ -11,4 +11,16 @@
     <string name="participation_leave_confirm">Leave Room</string>
     <string name="participation_left_toast">Left %1$s</string>
     <string name="participation_rejoined_toast">Rejoined %1$s</string>
+
+    <!-- Contextual empty states for Rooms filter tabs -->
+    <string name="rooms_empty_filter_show_all">Show all</string>
+    <string name="rooms_empty_unread_title">All caught up</string>
+    <string name="rooms_empty_unread_body">No unread rooms right now.</string>
+    <string name="rooms_empty_working_title">No active work</string>
+    <string name="rooms_empty_working_body">Rooms with running agents or pending approvals appear here.</string>
+    <string name="rooms_empty_direct_title">No direct rooms</string>
+    <string name="rooms_empty_direct_body">Start a direct chat with an agent or teammate.</string>
+    <string name="rooms_empty_groups_title">No group rooms</string>
+    <string name="rooms_empty_groups_body">Create a room to collaborate with people and agents.</string>
+    <string name="rooms_empty_archived_title">No archived rooms</string>
 </resources>

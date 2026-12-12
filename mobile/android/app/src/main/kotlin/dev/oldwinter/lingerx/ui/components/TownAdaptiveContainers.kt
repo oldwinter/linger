@@ -82,8 +82,8 @@ fun TownTwoPaneLayout(
     dividerWidth: Dp = TownTheme.adaptive.paneDividerWidth,
     hingeAligned: Boolean = TownTheme.adaptive.hingeAlignedSplit,
     seamColor: Color = TownTheme.colors.canvas,
+    dividerColor: Color = TownTheme.colors.borderHairline,
 ) {
-    val colors = TownTheme.colors
     Row(modifier = modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -100,12 +100,12 @@ fun TownTwoPaneLayout(
                     .fillMaxHeight()
                     .background(seamColor),
             ) {
-                TownVerticalHairline(color = colors.borderHairline)
+                TownVerticalHairline(color = dividerColor)
                 Box(modifier = Modifier.weight(1f))
-                TownVerticalHairline(color = colors.borderHairline)
+                TownVerticalHairline(color = dividerColor)
             }
         } else {
-            TownVerticalHairline(color = colors.borderHairline)
+            TownVerticalHairline(color = dividerColor)
         }
 
         Box(
@@ -130,8 +130,8 @@ fun TownTabletopLayout(
     bottomPane: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
     seamColor: Color = TownTheme.colors.canvas,
+    dividerColor: Color = TownTheme.colors.borderHairline,
 ) {
-    val colors = TownTheme.colors
     Column(modifier = modifier.fillMaxSize()) {
         Box(
             modifier = Modifier
@@ -146,12 +146,12 @@ fun TownTabletopLayout(
                     .height(hingeGap)
                     .background(seamColor),
             ) {
-                TownHairline(color = colors.borderHairline)
+                TownHairline(color = dividerColor)
                 Box(modifier = Modifier.weight(1f))
-                TownHairline(color = colors.borderHairline)
+                TownHairline(color = dividerColor)
             }
         } else {
-            TownHairline(color = colors.borderHairline)
+            TownHairline(color = dividerColor)
         }
         Box(
             modifier = Modifier

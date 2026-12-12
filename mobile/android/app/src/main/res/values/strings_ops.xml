@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Live root tabs -->
+    <string name="ops_live_tab_needs_you">Needs You</string>
     <string name="ops_tab_agents">Agents</string>
     <string name="ops_tab_compute">Compute</string>
 
@@ -67,6 +68,16 @@
     <string name="ops_agents_avatar_figures_label">Mascots</string>
     <string name="ops_agents_avatar_save_btn">Save Avatar</string>
     <string name="ops_agents_avatar_read_error">Could not read selected image.</string>
+    <string name="ops_agents_type_specialist">Specialist</string>
+
+    <!-- Live tab status & empty states -->
+    <string name="ops_live_offline_banner">Desktop host is offline. Showing last known state.</string>
+    <string name="ops_live_unavailable_banner">Live inbox could not be reached. Pull down or tap Retry to refresh.</string>
+    <string name="ops_live_offline_title">Host offline</string>
+    <string name="ops_live_unavailable_title">Live inbox unavailable</string>
+    <string name="ops_live_section_approvals">Approvals</string>
+    <string name="ops_live_section_blocked_terminals">Blocked Terminals</string>
+    <string name="ops_live_open_all_terminals">Open all terminals</string>
 
     <!-- Compute: Desktop Companion Host -->
     <string name="ops_compute_desktop_title">Desktop Companion Host</string>
@@ -81,13 +92,13 @@
     <string name="ops_compute_awake_guard">Awake Guard On</string>
     <string name="ops_compute_models_degraded">Local Models Degraded</string>
     <string name="ops_compute_paired_devices">%1$d paired devices</string>
-    <string name="ops_compute_host_telemetry">%1$d CPUs - Load %2$s - RAM %3$s / %4$s</string>
+    <string name="ops_compute_host_telemetry">%1$d CPUs &#183; Load %2$s &#183; RAM %3$s / %4$s</string>
 
     <!-- Compute: Local Computers -->
     <string name="ops_compute_computers_title">Local Computers (%1$d)</string>
     <string name="ops_compute_computers_subtitle">Runtimes, host permissions, Chrome link, and local skills</string>
     <string name="ops_compute_computers_empty">No Local Computers enrolled in this workspace.</string>
-    <string name="ops_compute_computer_meta">%1$d active tasks - %2$d runtimes</string>
+    <string name="ops_compute_computer_meta">%1$d active tasks &#183; %2$d runtimes</string>
     <string name="ops_compute_status_online">Online</string>
     <string name="ops_compute_status_offline">Offline</string>
     <string name="ops_compute_permissions_btn">Permissions</string>
@@ -103,7 +114,7 @@
 
     <!-- Compute: Model Source & BYOK -->
     <string name="ops_compute_source_title">Model Source &amp; BYOK</string>
-    <string name="ops_compute_source_active">Active: %1$s - %2$s</string>
+    <string name="ops_compute_source_active">Active: %1$s &#183; %2$s</string>
     <string name="ops_compute_not_configured">Not configured</string>
     <string name="ops_compute_source_local">Local</string>
     <string name="ops_compute_source_subscription">Cloud</string>
@@ -136,7 +147,7 @@
     <string name="ops_byok_test_btn">Test Connection</string>
     <string name="ops_byok_browse_models_btn">Browse Models</string>
     <string name="ops_byok_apply_btn">Switch Desktop to BYOK</string>
-    <string name="ops_byok_test_ok">Connected OK - %1$s (%2$d ctx)</string>
+    <string name="ops_byok_test_ok">Connected OK &#183; %1$s (%2$d ctx)</string>
     <string name="ops_byok_test_not_ok">Endpoint returned not-ok</string>
     <string name="ops_byok_browser_title">Provider Models (%1$d)</string>
     <string name="ops_byok_browser_subtitle">Tap a model to select it</string>
@@ -146,13 +157,13 @@
 
     <!-- Compute: Local Models -->
     <string name="ops_models_title">Local Models</string>
-    <string name="ops_models_subtitle">%1$s - %2$d catalog models</string>
+    <string name="ops_models_subtitle">%1$s &#183; %2$d catalog models</string>
     <string name="ops_models_recheck">Recheck</string>
     <string name="ops_models_checking">Checking...</string>
     <string name="ops_models_recheck_done">Hardware recheck requested</string>
     <string name="ops_models_empty">No local models reported for this computer.</string>
     <string name="ops_models_mem_used">%1$s / %2$s used</string>
-    <string name="ops_models_specs">%1$s - %2$s disk - %3$s VRAM</string>
+    <string name="ops_models_specs">%1$s &#183; %2$s disk &#183; %3$s VRAM</string>
     <string name="ops_models_used_by">Used by %1$s</string>
     <string name="ops_models_badge_degraded">Reduced Memory</string>
     <string name="ops_models_badge_degraded_ctx">Reduced (%1$d ctx)</string>
@@ -173,6 +184,7 @@
     <string name="ops_models_canceling">Canceling...</string>
     <string name="ops_models_load">Load</string>
     <string name="ops_models_loading">Loading...</string>
+    <string name="ops_models_loading_status">Loading model into memory...</string>
     <string name="ops_models_make_room_load">Make Room &amp; Load</string>
     <string name="ops_models_load_anyway">Force Load</string>
     <string name="ops_models_retry_download">Retry Download</string>
@@ -213,7 +225,7 @@
     <string name="ops_grants_title">Always-Allowed Apps (%1$d)</string>
     <string name="ops_grants_subtitle">Per-app desktop control approvals granted to Agents</string>
     <string name="ops_grants_empty">No persistent app grants on this computer.</string>
-    <string name="ops_grants_meta">%1$s - %2$s</string>
+    <string name="ops_grants_meta">%1$s &#183; %2$s</string>
     <string name="ops_grants_revoke">Revoke</string>
     <string name="ops_grants_revoked_toast">App grant revoked</string>
 

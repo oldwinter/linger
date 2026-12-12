@@ -1,6 +1,5 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,11 +10,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,7 +23,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
@@ -41,6 +37,7 @@ import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
@@ -48,6 +45,7 @@ import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 
 /** Live tab "Runs" filter: agent runs and background tasks across rooms. */
 @Composable
@@ -61,47 +59,18 @@ fun LiveRunsList(
     onStopRun: (RoomRunStatusDto) -> Unit,
     onStopTask: (TenantRunningTaskDto) -> Unit,
 ) {
-    val colors = TownTheme.colors
     if (runs.isEmpty() && tasks.isEmpty()) {
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             item(key = "runs_empty") {
                 Box(
-                    modifier = Modifier
-                        .fillParentMaxSize()
-                        .padding(horizontal = 32.dp, vertical = 48.dp),
+                    modifier = Modifier.fillParentMaxSize(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(52.dp)
-                                .clip(CircleShape)
-                                .background(colors.muted),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            TownIcon(
-                                resId = R.drawable.ic_town_live,
-                                contentDescription = null,
-                                size = 24.dp,
-                                tint = colors.inkMuted,
-                            )
-                        }
-                        Text(
-                            text = stringResource(R.string.runwatch_live_runs_empty_title),
-                            style = TownTheme.typography.cardTitle,
-                            color = colors.ink,
-                            textAlign = TextAlign.Center,
-                        )
-                        Text(
-                            text = stringResource(R.string.runwatch_live_runs_empty_body),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_live,
+                        title = stringResource(R.string.runwatch_live_runs_empty_title),
+                        subtitle = stringResource(R.string.runwatch_live_runs_empty_body),
+                    )
                 }
             }
         }
@@ -149,7 +118,7 @@ fun LiveRunsList(
 @Composable
 private fun LiveEyebrow(text: String) {
     Text(
-        text = text.uppercase(),
+        text = text,
         style = TownTheme.typography.eyebrow,
         color = TownTheme.colors.inkMuted,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -201,7 +170,7 @@ private fun LiveRunRow(
             Text(
                 text = listOfNotNull(roomName.takeIf { it.isNotBlank() }, elapsedLabel(run.createdAt))
                     .joinToString(" \u00B7 "),
-                style = TownTheme.typography.meta,
+                style = TownTheme.typography.meta.tabular(),
                 color = colors.inkMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -258,7 +227,7 @@ private fun LiveTaskRow(
                 Text(
                     text = listOfNotNull(agent, roomName.takeIf { it.isNotBlank() }, elapsedLabel(task.startedAt))
                         .joinToString(" \u00B7 "),
-                    style = TownTheme.typography.meta,
+                    style = TownTheme.typography.meta.tabular(),
                     color = colors.inkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -350,6 +319,8 @@ fun LazyListScope.snoozedSection(
     onToggle: () -> Unit,
     onUnsnoozeDecision: (PendingDecisionDto) -> Unit,
     onUnsnoozeTerminal: (BlockedTerminalDto) -> Unit,
+    onOpenDecision: ((PendingDecisionDto) -> Unit)? = null,
+    onOpenTerminal: ((BlockedTerminalDto) -> Unit)? = null,
 ) {
     val total = decisions.size + terminals.size
     if (total == 0) return
@@ -376,7 +347,7 @@ fun LazyListScope.snoozedSection(
                 tint = colors.inkMuted,
             )
             Text(
-                text = stringResource(R.string.runwatch_snoozed_section).uppercase(),
+                text = stringResource(R.string.runwatch_snoozed_section),
                 style = TownTheme.typography.eyebrow,
                 color = colors.inkMuted,
                 modifier = Modifier.weight(1f),
@@ -400,6 +371,11 @@ fun LazyListScope.snoozedSection(
                 subtitle = listOf(requester, roomLabel).filter { it.isNotBlank() }
                     .joinToString(" \u00B7 "),
                 snoozedUntil = item.snoozedUntil,
+                onClick = if (onOpenDecision != null && item.roomId.isNotBlank()) {
+                    { onOpenDecision(item) }
+                } else {
+                    null
+                },
                 onUnsnooze = { onUnsnoozeDecision(item) },
             )
         }
@@ -410,6 +386,11 @@ fun LazyListScope.snoozedSection(
                 title = term.name?.takeIf { it.isNotBlank() } ?: term.address,
                 subtitle = listOfNotNull(term.computerName.takeIf { it.isNotBlank() }, term.cwd).joinToString(" \u00B7 "),
                 snoozedUntil = term.snoozedUntil,
+                onClick = if (onOpenTerminal != null && term.address.isNotBlank()) {
+                    { onOpenTerminal(term) }
+                } else {
+                    null
+                },
                 onUnsnooze = { onUnsnoozeTerminal(term) },
             )
         }
@@ -421,12 +402,25 @@ private fun SnoozedRow(
     title: String,
     subtitle: String,
     snoozedUntil: String?,
+    onClick: (() -> Unit)? = null,
     onUnsnooze: () -> Unit,
 ) {
     val colors = TownTheme.colors
+    val haptics = TownTheme.haptics
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(role = Role.Button) {
+                        haptics?.tick()
+                        onClick()
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .padding(start = 35.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -445,7 +439,7 @@ private fun SnoozedRow(
                     subtitle.takeIf { it.isNotBlank() },
                     until.takeIf { it.isNotBlank() }?.let { stringResource(R.string.runwatch_snoozed_until, it) },
                 ).joinToString(" \u00B7 "),
-                style = TownTheme.typography.meta,
+                style = TownTheme.typography.meta.tabular(),
                 color = colors.inkMuted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

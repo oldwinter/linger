@@ -7,7 +7,7 @@
     <string name="settings_host_actions_title">电脑</string>
     <string name="settings_host_mode_companion">桌面配对</string>
     <string name="settings_host_mode_relay">中继</string>
-    <string name="settings_host_mode_direct">直接登录</string>
+    <string name="settings_host_mode_direct">账号连接</string>
     <string name="settings_host_relay_ready">中继可用</string>
     <string name="settings_route_label">首选线路</string>
     <string name="settings_route_auto">自动</string>
@@ -21,6 +21,8 @@
     <string name="settings_unpair">取消配对</string>
     <string name="settings_unpair_title">取消与 %1$s 的配对？</string>
     <string name="settings_unpair_body">此设备将失去对该电脑的访问权限，需要重新配对才能连接。</string>
+    <string name="settings_disconnect_title">断开当前主机？</string>
+    <string name="settings_disconnect_body">已保存的电脑配对仍会保留在本机，随时可以在连接页面重新连接。</string>
     <string name="settings_diag_export">导出诊断信息</string>
     <string name="settings_diag_share_title">分享诊断信息</string>
     <string name="settings_diag_empty">暂无诊断信息</string>
@@ -82,6 +84,13 @@
     <string name="settings_lock_title">LingerX 已锁定</string>
     <string name="settings_lock_subtitle">解锁以继续</string>
     <string name="settings_lock_unlock">解锁</string>
+    <string name="settings_lock_unavailable_subtitle">此设备未再配置屏幕锁。</string>
+    <string name="settings_lock_unavailable_body">请先在安全设置中配置 PIN、图案或生物识别锁屏，或在下方停用应用锁并解锁。</string>
+    <string name="settings_lock_open_security_settings">打开安全设置</string>
+    <string name="settings_lock_recover_unlock">停用应用锁并解锁</string>
+    <string name="settings_lock_unavailable_error">此设备的屏幕锁或生物识别当前不可用。</string>
+    <string name="settings_lock_error_lockout">尝试次数过多，请稍后再试或改用屏幕锁。</string>
+    <string name="settings_lock_error_hw_unavailable">生物识别传感器暂不可用，请重试。</string>
 
     <!-- Connect: discovered hosts and relay pairing -->
     <string name="settings_connect_nearby_count">附近 %1$d 台</string>

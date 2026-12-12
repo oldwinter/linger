@@ -79,6 +79,7 @@
 
     <string name="work_issues_transition_sheet_title">变更状态</string>
     <string name="work_issues_transition_current">当前状态：%1$s</string>
+    <string name="work_issues_transition_current_tag">当前</string>
     <string name="work_issues_res_completed">已解决（已完成）</string>
     <string name="work_issues_res_not_planned">已解决（暂不计划）</string>
 
@@ -103,6 +104,39 @@
     <string name="work_issues_task_exec_empty">暂无任务执行记录。</string>
     <string name="work_issues_task_inputs_cards">%1$d 条输入 · %2$d 张卡片</string>
     <string name="work_issues_task_runs">%1$d 个运行中 · %2$d 条历史</string>
+
+    <string name="work_exec_status_running">运行中</string>
+    <string name="work_exec_status_waiting_approval">等待审批</string>
+    <string name="work_exec_status_waiting">等待中</string>
+    <string name="work_exec_status_pending">排队中</string>
+    <string name="work_exec_status_idle">空闲</string>
+    <string name="work_exec_status_paused">已暂停</string>
+    <string name="work_exec_status_completed">已完成</string>
+    <string name="work_exec_status_failed">失败</string>
+    <string name="work_exec_status_canceled">已取消</string>
+
+    <string name="work_control_run">运行</string>
+    <string name="work_control_pause">暂停</string>
+    <string name="work_control_stop">停止</string>
+    <string name="work_control_cancel">取消</string>
+    <string name="work_control_resume">继续</string>
+    <string name="work_control_none">无</string>
+
+    <string name="work_activity_created">创建了此项</string>
+    <string name="work_activity_metadata_updated">更新了详情</string>
+    <string name="work_activity_state_transitioned">变更了状态</string>
+    <string name="work_activity_archived">归档了此项</string>
+    <string name="work_activity_unarchived">恢复了此项</string>
+    <string name="work_activity_assignment_added">添加了负责人</string>
+    <string name="work_activity_assignment_removed">移除了负责人</string>
+    <string name="work_activity_access_grant_added">授予了访问权限</string>
+    <string name="work_activity_access_grant_removed">撤销了访问权限</string>
+    <string name="work_activity_comment_edited">编辑了评论</string>
+    <string name="work_activity_comment_deleted">删除了评论</string>
+    <string name="work_activity_work_room_created">创建了工作房间</string>
+    <string name="work_activity_execution_control_requested">请求了执行控制</string>
+    <string name="work_activity_task_recovery_decision">记录了恢复决策</string>
+    <string name="work_activity_mandate_recorded">记录了授权</string>
 
     <string name="work_issues_comments_section">评论（%1$d）</string>
     <string name="work_issues_comments_empty">暂无评论。</string>
@@ -131,8 +165,16 @@
     <string name="work_routines_run_now">立即运行</string>
     <string name="work_routines_running">运行中…</string>
     <string name="work_routines_toast_saved">例行已保存</string>
+    <string name="work_routines_toast_enabled">已启用例行</string>
+    <string name="work_routines_toast_paused">已暂停例行</string>
     <string name="work_routines_toast_triggered">已触发 %1$s</string>
     <string name="work_routines_toast_deleted">例行已删除</string>
+    <string name="work_routines_run_confirm_title">立即运行例行？</string>
+    <string name="work_routines_run_confirm_body">将在目标房间立即触发「%1$s」。</string>
+    <string name="work_routines_interval_hours_chip">%1$d 小时</string>
+    <string name="work_routines_interval_minutes_chip">%1$d 分钟</string>
+    <string name="work_routines_decrement_a11y">减少%1$s</string>
+    <string name="work_routines_increment_a11y">增加%1$s</string>
 
     <string name="work_routines_room_label">房间</string>
     <string name="work_routines_name_label">名称</string>
@@ -203,10 +245,12 @@
     <string name="work_pocket_sending">发送中…</string>
 
     <string name="work_pocket_status_saved">已保存</string>
+    <string name="work_pocket_status_unsaved">未保存</string>
     <string name="work_pocket_status_saving">保存中</string>
     <string name="work_pocket_status_offline">离线排队</string>
     <string name="work_pocket_status_conflict">有冲突</string>
     <string name="work_pocket_status_error">同步失败</string>
+    <string name="work_pocket_outbox_pending_badge">%1$d 条待同步</string>
 
     <string name="work_pocket_offline_banner">有 %1$d 条随手记修改正在离线队列中，恢复连接后将自动同步。</string>
     <string name="work_pocket_conflict_banner">今日随手记已在其他设备上修改，请对比并选择要保留的版本。</string>

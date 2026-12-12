@@ -3,27 +3,21 @@ package dev.oldwinter.lingerx.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -31,7 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -42,7 +38,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -51,7 +46,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.DocContentClassifier
 import dev.oldwinter.lingerx.core.DocFolderCrumb
@@ -64,15 +58,22 @@ import dev.oldwinter.lingerx.core.DocsTreeView
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.RoomListItemDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
 import dev.oldwinter.lingerx.ui.components.TownDestructiveButton
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
+import dev.oldwinter.lingerx.ui.components.TownSkeletonBlock
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
+import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -81,6 +82,7 @@ import dev.oldwinter.lingerx.ui.theme.tabular
  * breadcrumb folder stack navigation, SAF upload, create note, and per-row
  * open / rename / delete actions.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryDocsTab(
     controller: DocsController,
@@ -96,6 +98,7 @@ fun LibraryDocsTab(
 
     var createSheetOpen by remember { mutableStateOf(false) }
     var createTitleDraft by remember { mutableStateOf("") }
+    var createBodyDraft by remember { mutableStateOf("") }
     var actionTarget by remember { mutableStateOf<DocItemDto?>(null) }
     var renameTarget by remember { mutableStateOf<DocItemDto?>(null) }
     var renameDraft by remember { mutableStateOf("") }
@@ -158,46 +161,59 @@ fun LibraryDocsTab(
 
     Column(modifier = modifier.fillMaxSize()) {
         // Segmented view selector (My Docs / Shared / Room Docs)
-        DocsViewSegmentedBar(
-            selected = ui.activeView,
-            onSelect = { view -> controller.selectView(view, eligibleRooms) },
+        val viewOptions = listOf(
+            DocsTreeView.MY.wireValue to stringResource(R.string.docs_view_my),
+            DocsTreeView.SHARED.wireValue to stringResource(R.string.docs_view_shared),
+            DocsTreeView.ROOM.wireValue to stringResource(R.string.docs_view_room),
+        )
+        TownSegmentedPill(
+            options = viewOptions,
+            selectedKey = ui.activeView.wireValue,
+            onSelect = { key ->
+                val view = DocsTreeView.entries.firstOrNull { it.wireValue == key } ?: DocsTreeView.MY
+                controller.selectView(view, eligibleRooms)
+            },
+            width = null,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
         )
 
-        // Action strip: New note, Upload (SAF), Refresh
+        // Action strip: New note & Upload (SAF) only in My Docs; Refresh always available
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
+                .padding(start = 16.dp, end = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            DocsCompactActionButton(
-                label = stringResource(R.string.docs_new_doc_btn),
-                iconRes = R.drawable.ic_town_plus,
-                primary = true,
-                enabled = !ui.mutating,
-                onClick = {
-                    haptics?.tick()
-                    createTitleDraft = ""
-                    createSheetOpen = true
-                },
-            )
-            DocsCompactActionButton(
-                label = stringResource(
-                    if (ui.uploading) R.string.docs_uploading_label else R.string.docs_upload_btn,
-                ),
-                iconRes = R.drawable.ic_town_send_up,
-                primary = false,
-                enabled = !ui.uploading,
-                loading = ui.uploading,
-                onClick = {
-                    haptics?.tick()
-                    uploadLauncher.launch(arrayOf("*/*"))
-                },
-            )
+            if (ui.activeView == DocsTreeView.MY) {
+                TownCompactButton(
+                    label = stringResource(R.string.docs_new_doc_btn),
+                    leadingIconRes = R.drawable.ic_town_plus,
+                    primary = true,
+                    enabled = !ui.mutating,
+                    onClick = {
+                        haptics?.tick()
+                        createTitleDraft = ""
+                        createBodyDraft = ""
+                        createSheetOpen = true
+                    },
+                )
+                TownCompactButton(
+                    label = stringResource(
+                        if (ui.uploading) R.string.docs_uploading_label else R.string.docs_upload_btn,
+                    ),
+                    leadingIconRes = R.drawable.ic_town_send_up,
+                    primary = false,
+                    enabled = !ui.uploading,
+                    loading = ui.uploading,
+                    onClick = {
+                        haptics?.tick()
+                        uploadLauncher.launch(arrayOf("*/*"))
+                    },
+                )
+            }
             Spacer(Modifier.weight(1f))
             if (ui.loading) {
                 Box(
@@ -230,35 +246,19 @@ fun LibraryDocsTab(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 eligibleRooms.forEach { rm ->
-                    val selected = rm.id == ui.selectedRoomId
-                    val chipShape = RoundedCornerShape(8.dp)
-                    Box(
-                        modifier = Modifier
-                            .heightIn(min = 34.dp)
-                            .clip(chipShape)
-                            .background(if (selected) colors.ink else colors.muted)
-                            .clickable(role = Role.Tab) {
-                                haptics?.tick()
-                                controller.selectRoom(rm.id)
-                            }
-                            .padding(horizontal = 12.dp, vertical = 7.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = rm.name.ifBlank { rm.id },
-                            style = TownTheme.typography.badge.copy(
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = if (selected) colors.onPrimary else colors.inkSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    TownFilterChip(
+                        label = rm.name.ifBlank { rm.id },
+                        selected = rm.id == ui.selectedRoomId,
+                        onClick = {
+                            haptics?.tick()
+                            controller.selectRoom(rm.id)
+                        },
+                    )
                 }
             }
         }
@@ -276,16 +276,19 @@ fun LibraryDocsTab(
 
         // Error or offline cache banner
         if (!ui.error.isNullOrBlank()) {
-            DocsBannerRow(
+            TownNoticeBanner(
                 message = ui.error.orEmpty(),
                 isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadTree(force = true) },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
         } else if (activeTree?.fallbackUsed == true) {
-            DocsBannerRow(
+            TownNoticeBanner(
                 message = stringResource(R.string.docs_cached_fallback_banner),
                 isError = false,
+                isWarning = true,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
 
@@ -300,16 +303,11 @@ fun LibraryDocsTab(
             }
 
             ui.loading && activeTree == null && listing.isEmpty -> {
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = stringResource(R.string.docs_loading),
-                        style = TownTheme.typography.meta,
-                        color = colors.inkMuted,
-                    )
-                }
+                DocsSkeletonList(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
             }
 
             listing.isEmpty -> {
@@ -326,6 +324,7 @@ fun LibraryDocsTab(
                     onAction = if (ui.activeView == DocsTreeView.MY) {
                         {
                             createTitleDraft = ""
+                            createBodyDraft = ""
                             createSheetOpen = true
                         }
                     } else {
@@ -336,46 +335,52 @@ fun LibraryDocsTab(
             }
 
             else -> {
-                LazyColumn(
+                PullToRefreshBox(
+                    isRefreshing = ui.loading,
+                    onRefresh = { controller.loadTree(force = true) },
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                    contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
-                    itemsIndexed(
-                        items = listing.folders,
-                        key = { _, f -> "folder:${f.id}" },
-                    ) { index, folder ->
-                        DocsFolderRow(
-                            folder = folder,
-                            onClick = {
-                                haptics?.tick()
-                                controller.enterFolder(folder)
-                            },
-                        )
-                        if (index < listing.folders.lastIndex || listing.documents.isNotEmpty()) {
-                            TownHairline(startInset = 64.dp)
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        itemsIndexed(
+                            items = listing.folders,
+                            key = { _, f -> "folder:${f.id}" },
+                        ) { index, folder ->
+                            DocsFolderRow(
+                                folder = folder,
+                                onClick = {
+                                    haptics?.tick()
+                                    controller.enterFolder(folder)
+                                },
+                            )
+                            if (index < listing.folders.lastIndex || listing.documents.isNotEmpty()) {
+                                TownHairline(startInset = 64.dp)
+                            }
                         }
-                    }
 
-                    itemsIndexed(
-                        items = listing.documents,
-                        key = { _, doc -> "doc:${doc.id}" },
-                    ) { index, doc ->
-                        DocsDocumentRow(
-                            doc = doc,
-                            justNowLabel = justNowLabel,
-                            onOpen = {
-                                haptics?.tick()
-                                onOpenDocument(doc.id, doc.title)
-                            },
-                            onMoreActions = {
-                                haptics?.tick()
-                                actionTarget = doc
-                            },
-                        )
-                        if (index < listing.documents.lastIndex) {
-                            TownHairline(startInset = 64.dp)
+                        itemsIndexed(
+                            items = listing.documents,
+                            key = { _, doc -> "doc:${doc.id}" },
+                        ) { index, doc ->
+                            DocsDocumentRow(
+                                doc = doc,
+                                justNowLabel = justNowLabel,
+                                onOpen = {
+                                    haptics?.tick()
+                                    onOpenDocument(doc.id, doc.title)
+                                },
+                                onMoreActions = {
+                                    haptics?.tick()
+                                    actionTarget = doc
+                                },
+                            )
+                            if (index < listing.documents.lastIndex) {
+                                TownHairline(startInset = 64.dp)
+                            }
                         }
                     }
                 }
@@ -387,7 +392,7 @@ fun LibraryDocsTab(
     if (createSheetOpen) {
         val folderName = ui.currentTrail.lastOrNull()?.name
         TownModalSheet(
-            onDismissRequest = { createSheetOpen = false },
+            onDismissRequest = { if (!ui.mutating) createSheetOpen = false },
             title = stringResource(R.string.docs_create_sheet_title),
             subtitle = folderName?.let { stringResource(R.string.docs_create_in_folder, it) },
         ) {
@@ -398,24 +403,32 @@ fun LibraryDocsTab(
                     label = stringResource(R.string.docs_title_label),
                     placeholder = stringResource(R.string.docs_create_placeholder),
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            val title = createTitleDraft.trim()
-                            createSheetOpen = false
-                            controller.createDocument(title = title) { created ->
-                                onOpenDocument(created.id, created.title)
-                            }
-                        },
-                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                )
+                TownTextField(
+                    value = createBodyDraft,
+                    onValueChange = { createBodyDraft = it },
+                    label = stringResource(R.string.docs_create_body_label),
+                    placeholder = stringResource(R.string.docs_create_body_placeholder),
+                    singleLine = false,
+                    maxLines = 4,
+                    showClearButton = false,
                 )
                 TownPrimaryButton(
                     label = stringResource(R.string.docs_create_submit),
+                    enabled = createTitleDraft.isNotBlank() && !ui.mutating,
                     loading = ui.mutating,
                     onClick = {
                         val title = createTitleDraft.trim()
-                        createSheetOpen = false
-                        controller.createDocument(title = title) { created ->
+                        val initialBody = createBodyDraft
+                        controller.createDocument(
+                            title = title,
+                            initialContent = initialBody,
+                            editableFile = true,
+                        ) { created ->
+                            createSheetOpen = false
+                            createTitleDraft = ""
+                            createBodyDraft = ""
                             onOpenDocument(created.id, created.title)
                         }
                     },
@@ -468,7 +481,7 @@ fun LibraryDocsTab(
     // Rename sheet
     renameTarget?.let { target ->
         TownModalSheet(
-            onDismissRequest = { renameTarget = null },
+            onDismissRequest = { if (!ui.mutating) renameTarget = null },
             title = stringResource(R.string.docs_rename_sheet_title),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -481,10 +494,11 @@ fun LibraryDocsTab(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(
                         onDone = {
-                            if (renameDraft.isNotBlank()) {
+                            if (renameDraft.isNotBlank() && !ui.mutating) {
                                 val next = renameDraft.trim()
-                                renameTarget = null
-                                controller.renameDocument(target.id, next)
+                                controller.renameDocument(target.id, next) {
+                                    renameTarget = null
+                                }
                             }
                         },
                     ),
@@ -495,8 +509,9 @@ fun LibraryDocsTab(
                     loading = ui.mutating,
                     onClick = {
                         val next = renameDraft.trim()
-                        renameTarget = null
-                        controller.renameDocument(target.id, next)
+                        controller.renameDocument(target.id, next) {
+                            renameTarget = null
+                        }
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -507,152 +522,18 @@ fun LibraryDocsTab(
     // Delete confirm sheet
     deleteTarget?.let { target ->
         val displayTitle = target.title.ifBlank { target.id }
-        TownModalSheet(
-            onDismissRequest = { deleteTarget = null },
+        TownConfirmSheet(
             title = stringResource(R.string.docs_delete_confirm_title, displayTitle),
-            subtitle = stringResource(R.string.docs_delete_confirm_body),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                TownDestructiveButton(
-                    label = stringResource(R.string.docs_delete_confirm_btn),
-                    leadingIconRes = R.drawable.ic_town_trash,
-                    loading = ui.mutating,
-                    onClick = {
-                        deleteTarget = null
-                        controller.deleteDocument(target.id)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                TownSecondaryButton(
-                    label = stringResource(R.string.common_cancel),
-                    onClick = { deleteTarget = null },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DocsViewSegmentedBar(
-    selected: DocsTreeView,
-    onSelect: (DocsTreeView) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
-    val options = listOf(
-        DocsTreeView.MY to stringResource(R.string.docs_view_my),
-        DocsTreeView.SHARED to stringResource(R.string.docs_view_shared),
-        DocsTreeView.ROOM to stringResource(R.string.docs_view_room),
-    )
-
-    Box(
-        modifier = modifier.height(TownTheme.spacing.touchTarget),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(colors.muted),
-        )
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 3.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            options.forEach { (view, label) ->
-                val active = view == selected
-                val thumbBg by animateColorAsState(
-                    targetValue = if (active) colors.surface else Color.Transparent,
-                    animationSpec = tween(durationMillis = 140),
-                    label = "docs_seg_bg_${view.wireValue}",
-                )
-                val labelColor by animateColorAsState(
-                    targetValue = if (active) colors.ink else colors.inkMuted,
-                    animationSpec = tween(durationMillis = 140),
-                    label = "docs_seg_fg_${view.wireValue}",
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Tab,
-                            onClick = {
-                                if (!active) haptics?.tick()
-                                onSelect(view)
-                            },
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(thumbBg),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            style = TownTheme.typography.badge.copy(
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                            ),
-                            color = labelColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+            body = stringResource(R.string.docs_delete_confirm_body),
+            confirmLabel = stringResource(R.string.docs_delete_confirm_btn),
+            destructive = true,
+            loading = ui.mutating,
+            onDismiss = { if (!ui.mutating) deleteTarget = null },
+            onConfirm = {
+                controller.deleteDocument(target.id) {
+                    deleteTarget = null
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DocsCompactActionButton(
-    label: String,
-    iconRes: Int,
-    primary: Boolean,
-    enabled: Boolean,
-    loading: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    val shape = RoundedCornerShape(8.dp)
-    val bg = if (primary) colors.ink else colors.muted
-    val fg = if (primary) colors.onPrimary else colors.ink
-    Row(
-        modifier = Modifier
-            .heightIn(min = 36.dp)
-            .clip(shape)
-            .background(if (enabled) bg else bg.copy(alpha = 0.5f))
-            .then(if (!primary) Modifier.border(0.75.dp, colors.borderHairline, shape) else Modifier)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (loading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(13.dp),
-                strokeWidth = 1.6.dp,
-                color = fg,
-            )
-        } else {
-            TownIcon(resId = iconRes, contentDescription = null, size = 14.dp, tint = fg)
-        }
-        Text(
-            text = label,
-            style = TownTheme.typography.button.copy(fontSize = 12.5.sp),
-            color = fg,
-            maxLines = 1,
+            },
         )
     }
 }
@@ -688,18 +569,23 @@ private fun DocsBreadcrumbBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = stringResource(R.string.docs_root_crumb),
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
+            Box(
                 modifier = Modifier
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(6.dp))
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         onNavigateToCrumb(-1)
                     }
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.docs_root_crumb),
+                    style = TownTheme.typography.meta,
+                    color = colors.inkMuted,
+                )
+            }
             trail.forEachIndexed { idx, crumb ->
                 TownIcon(
                     resId = R.drawable.ic_town_chevron_right,
@@ -708,15 +594,9 @@ private fun DocsBreadcrumbBar(
                     tint = colors.inkSubtle,
                 )
                 val isLast = idx == trail.lastIndex
-                Text(
-                    text = crumb.name,
-                    style = TownTheme.typography.meta.copy(
-                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                    ),
-                    color = if (isLast) colors.ink else colors.inkMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                Box(
                     modifier = Modifier
+                        .heightIn(min = TownTheme.spacing.touchTarget)
                         .clip(RoundedCornerShape(6.dp))
                         .then(
                             if (!isLast) {
@@ -728,8 +608,19 @@ private fun DocsBreadcrumbBar(
                                 Modifier
                             },
                         )
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = crumb.name,
+                        style = TownTheme.typography.meta.copy(
+                            fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                        ),
+                        color = if (isLast) colors.ink else colors.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -806,6 +697,13 @@ private fun DocsDocumentRow(
         DocMediaKind.CODE -> R.drawable.ic_town_terminal
         DocMediaKind.MARKDOWN, DocMediaKind.BINARY -> R.drawable.ic_town_library
     }
+    val iconTint = when (kind) {
+        DocMediaKind.IMAGE -> TownNaturePalette.Bubblegum
+        DocMediaKind.HTML -> TownNaturePalette.Lake
+        DocMediaKind.CODE -> TownNaturePalette.Lavender
+        DocMediaKind.MARKDOWN -> TownNaturePalette.Acorn
+        DocMediaKind.BINARY -> colors.inkSecondary
+    }
     val formattedTime = formatCompactTimestamp(doc.updatedAt, justNowLabel = justNowLabel)
 
     Row(
@@ -828,7 +726,7 @@ private fun DocsDocumentRow(
                 resId = iconRes,
                 contentDescription = null,
                 size = 17.dp,
-                tint = colors.inkSecondary,
+                tint = iconTint,
             )
         }
         Column(
@@ -868,47 +766,37 @@ private fun DocsDocumentRow(
 }
 
 @Composable
-private fun DocsBannerRow(
-    message: String,
-    isError: Boolean,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    val colors = TownTheme.colors
-    val bg = if (isError) colors.dangerSoft else colors.warnSoft
-    val fg = if (isError) colors.danger else colors.warnText
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+private fun DocsSkeletonList(modifier: Modifier = Modifier) {
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        TownIcon(
-            resId = if (isError) R.drawable.ic_town_alert else R.drawable.ic_town_info,
-            contentDescription = null,
-            size = 15.dp,
-            tint = fg,
-        )
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = fg,
-            modifier = Modifier.weight(1f),
-        )
-        if (!actionLabel.isNullOrBlank() && onAction != null) {
-            Text(
-                text = actionLabel,
-                style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                color = fg,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(role = Role.Button, onClick = onAction)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+        repeat(6) { idx ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TownSkeletonBlock(
+                    modifier = Modifier.size(36.dp),
+                    shape = RoundedCornerShape(9.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TownSkeletonBlock(
+                        modifier = Modifier
+                            .fillMaxWidth(if (idx % 2 == 0) 0.58f else 0.44f)
+                            .height(14.dp),
+                    )
+                    TownSkeletonBlock(
+                        modifier = Modifier
+                            .fillMaxWidth(0.28f)
+                            .height(11.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -957,7 +845,7 @@ private fun DocsEmptyState(
                 textAlign = TextAlign.Center,
             )
             if (!actionLabel.isNullOrBlank() && onAction != null) {
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.height(4.dp))
                 TownSecondaryButton(label = actionLabel, onClick = onAction)
             }
         }

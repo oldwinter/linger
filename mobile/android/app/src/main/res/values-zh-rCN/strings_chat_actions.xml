@@ -46,4 +46,11 @@
     <string name="chat_actions_share_chooser_title">分享附件</string>
     <string name="chat_actions_share_failed">无法下载附件</string>
     <string name="chat_actions_share_unavailable">分享需要已连接的主机</string>
+
+    <!-- Chat stream jump-to-bottom, status banners, and inline mentions -->
+    <string name="chat_actions_scroll_to_bottom_a11y">跳到最新消息</string>
+    <string name="chat_actions_new_messages_count">%1$d 条新消息</string>
+    <string name="chat_actions_archived_banner">此房间已归档，当前为只读状态。</string>
+    <string name="chat_actions_left_banner">你已退出此房间，重新加入后可继续接收更新。</string>
+    <string name="chat_actions_mention_inline_label">提及成员</string>
 </resources>

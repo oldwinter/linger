@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,7 +53,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,13 +65,14 @@ import dev.oldwinter.lingerx.core.TerminalStatusFilter
 import dev.oldwinter.lingerx.core.TerminalsController
 import dev.oldwinter.lingerx.core.TerminalsLogic
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -155,7 +154,7 @@ fun TerminalsScreen(
             if (showBackButton) {
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_back,
-                    contentDescription = stringResource(R.string.common_close),
+                    contentDescription = stringResource(R.string.common_back),
                     onClick = {
                         haptics?.tick()
                         onBack()
@@ -199,12 +198,11 @@ fun TerminalsScreen(
                 },
             )
             if (listState.available && !listState.notConnected) {
-                CompactLaunchButton(
+                TownCompactButton(
                     label = stringResource(R.string.terminals_launch_short),
-                    onClick = {
-                        haptics?.tick()
-                        controller.openLaunchSheet()
-                    },
+                    leadingIconRes = R.drawable.ic_town_plus,
+                    primary = true,
+                    onClick = { controller.openLaunchSheet() },
                 )
             }
         }
@@ -341,32 +339,13 @@ fun TerminalsScreen(
                         ) {
                         if (!listState.syncError.isNullOrBlank()) {
                             item(key = "terminals_sync_error") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.dangerSoft)
-                                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = listState.syncError.orEmpty(),
-                                        style = TownTheme.typography.meta,
-                                        color = colors.danger,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.common_retry),
-                                        style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                                        color = colors.danger,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable(role = Role.Button) { controller.loadList(pullToRefresh = true) }
-                                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                                    )
-                                }
+                                TownNoticeBanner(
+                                    message = listState.syncError.orEmpty(),
+                                    isError = true,
+                                    actionLabel = stringResource(R.string.common_retry),
+                                    onAction = { controller.loadList(pullToRefresh = true) },
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                                )
                             }
                         }
 
@@ -450,46 +429,6 @@ fun TerminalsScreen(
 }
 
 @Composable
-private fun CompactLaunchButton(
-    label: String,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = Modifier
-            .height(TownTheme.spacing.touchTarget)
-            .clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .height(32.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.ink)
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            TownIcon(
-                resId = R.drawable.ic_town_plus,
-                contentDescription = null,
-                size = 13.dp,
-                tint = colors.onPrimary,
-            )
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp,
-                ),
-                color = colors.onPrimary,
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-@Composable
 private fun ScopeSelectorRow(
     activeComputer: TerminalComputerDto?,
     canSwitchComputer: Boolean,
@@ -535,7 +474,9 @@ private fun ScopeSelectorRow(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(if (activeComputer.online) colors.successDot else colors.warn),
+                            .background(
+                                if (activeComputer.online) colors.onPrimarySuccessDot else colors.onPrimaryWarnDot,
+                            ),
                     )
                     Text(
                         text = activeComputer.label,
@@ -894,53 +835,19 @@ private fun TerminalsEmptyState(
     onAction: () -> Unit,
     primaryAction: Boolean = false,
 ) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 32.dp, vertical = 40.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+    LazyColumn(modifier = Modifier.fillMaxSize()) {
+        item(key = "terminals_empty") {
             Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(colors.muted),
+                modifier = Modifier.fillParentMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_terminal,
-                    contentDescription = null,
-                    size = 24.dp,
-                    tint = colors.inkMuted,
-                )
-            }
-            Text(
-                text = title,
-                style = TownTheme.typography.cardTitle,
-                color = colors.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = body,
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(4.dp))
-            if (primaryAction) {
-                TownPrimaryButton(
-                    label = actionLabel,
-                    onClick = onAction,
-                )
-            } else {
-                TownSecondaryButton(
-                    label = actionLabel,
-                    onClick = onAction,
+                TownEmptyState(
+                    iconRes = R.drawable.ic_town_terminal,
+                    title = title,
+                    subtitle = body,
+                    actionLabel = actionLabel,
+                    onAction = onAction,
+                    primaryAction = primaryAction,
                 )
             }
         }

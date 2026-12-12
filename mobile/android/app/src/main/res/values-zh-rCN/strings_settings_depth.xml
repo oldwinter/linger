@@ -200,11 +200,11 @@
     <string name="sdepth_edge_sc_voice_label">随手记语音整理</string>
     <string name="sdepth_edge_sc_voice_sub">离线将口述内容整理为标题、标签与待办条目。</string>
     <string name="sdepth_edge_sc_search_label">离线混合搜索</string>
-    <string name="sdepth_edge_sc_search_sub">结合全文检索与本地量化向量进行离线召回。</string>
+    <string name="sdepth_edge_sc_search_sub">结合全文关键词检索与本地语义匹配，实现离线搜索。</string>
     <string name="sdepth_edge_sc_triage_label">审批风险分诊</string>
     <string name="sdepth_edge_sc_triage_sub">通勤时快速标出高风险命令与权限请求。</string>
     <string name="sdepth_edge_sc_guard_label">发送前密钥防泄漏</string>
-    <string name="sdepth_edge_sc_guard_sub">发送草稿前本地扫描 API 密钥、JWT 与令牌。</string>
+    <string name="sdepth_edge_sc_guard_sub">发送草稿前本地扫描可能泄露的 API 密钥、密码与访问令牌。</string>
     <string name="sdepth_edge_secret_block">拦截发送</string>
     <string name="sdepth_edge_secret_warn">仅提醒</string>
     <string name="sdepth_edge_sc_assist_label">离线应急问答</string>
@@ -232,7 +232,7 @@
     <string name="sdepth_privacy_classifier_label">本地敏感信息分类器</string>
     <string name="sdepth_privacy_classifier_sub">在确定性规则之外启用本地智能识别。</string>
     <string name="sdepth_privacy_glossary_note">桌面端已启用 %1$d 条专有词表（原始词条绝不保存在手机端）。</string>
-    <string name="sdepth_privacy_savings_title">月度本地卸载省费</string>
+    <string name="sdepth_privacy_savings_title">月度本地分流省费</string>
     <string name="sdepth_privacy_savings_ref_model">参考云端模型：%1$s</string>
     <string name="sdepth_privacy_stat_saved">本月节省</string>
     <string name="sdepth_privacy_stat_offload">本地分流率</string>
@@ -284,7 +284,6 @@
     <string name="sdepth_push_no_host">请先连接一台主机，再配置后台推送通知。</string>
     <string name="sdepth_push_enable_label">开启推送通知</string>
     <string name="sdepth_push_enable_sub">应用退至后台时及时唤醒以处理审批与回复。</string>
-    <string name="sdepth_push_enable_register_btn">开启并同步推送</string>
     <string name="sdepth_push_transport_label">推送通道</string>
     <string name="sdepth_push_transport_apns">直连 APNs</string>
     <string name="sdepth_push_transport_fcm">直连 FCM</string>
@@ -295,7 +294,7 @@
     <string name="sdepth_push_when_active_label">桌面端活跃时也发送提醒</string>
     <string name="sdepth_push_service_url_label">推送服务地址</string>
     <string name="sdepth_push_token_label">手动推送令牌（可选）</string>
-    <string name="sdepth_push_token_ph">fcm:... 或 ExpoPushToken[...]</string>
+    <string name="sdepth_push_token_ph">粘贴你的设备推送令牌</string>
     <string name="sdepth_push_token_saved">已保存设备令牌：%1$s</string>
     <string name="sdepth_push_register_os_btn">注册设备推送</string>
     <string name="sdepth_push_sync_btn">保存并同步授权</string>
@@ -307,7 +306,7 @@
     <string name="sdepth_push_channel_alerts_desc">高优先级 LingerX 审批请求与房间回复提醒。</string>
     <string name="sdepth_push_channel_progress_name">后台任务进度</string>
     <string name="sdepth_push_channel_progress_desc">智能体后台执行时的状态栏持续进度通知。</string>
-    <string name="sdepth_push_gms_free_note">当前通道：%1$s。本构建不含 GMS（未内置 google-services.json）；可接入 FCM/UnifiedPush 提供方或在上方手动粘贴令牌。</string>
+    <string name="sdepth_push_gms_free_note">当前版本不依赖 Google 推送服务，默认使用本机通知。如需后台提醒，可安装兼容的推送服务或在上方粘贴推送令牌。</string>
     <string name="sdepth_push_provider_connected">原生推送提供方已就绪：%1$s。</string>
     <string name="sdepth_push_request_perm_btn">允许通知权限</string>
     <string name="sdepth_push_open_os_settings_btn">系统通知设置</string>

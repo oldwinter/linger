@@ -2074,12 +2074,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         private fun defaultAvatars(): Map<String, ResolvedAvatarDto> = mapOf(
-            "act_scout" to ResolvedAvatarDto("figure:polar_bear:BA4734", "figure", "polar_bear", "avatar_polar_bear", "#BA4734"),
-            "act_modeler" to ResolvedAvatarDto("figure:frog:4A644E", "figure", "frog", "avatar_frog", "#4A644E"),
-            "act_analyst" to ResolvedAvatarDto("figure:pelican:3D618B", "figure", "pelican", "avatar_pelican", "#3D618B"),
-            "act_ops" to ResolvedAvatarDto("figure:fox:356B70", "figure", "fox", "avatar_fox", "#356B70"),
-            "act_crane" to ResolvedAvatarDto("figure:crane:744C3B", "figure", "crane", "avatar_crane", "#744C3B"),
-            "act_axolotl" to ResolvedAvatarDto("figure:axolotl:4B6188", "figure", "axolotl", "avatar_axolotl", "#4B6188"),
+            "act_scout" to ResolvedAvatarDto("figure:note_18:DC785B", "figure", "note_18", "avatar_note_18", "#DC785B"),
+            "act_modeler" to ResolvedAvatarDto("figure:note_04:698470", "figure", "note_04", "avatar_note_04", "#698470"),
+            "act_analyst" to ResolvedAvatarDto("figure:note_03:2B476F", "figure", "note_03", "avatar_note_03", "#2B476F"),
+            "act_ops" to ResolvedAvatarDto("figure:beat_27:698470", "figure", "beat_27", "avatar_beat_27", "#698470"),
+            "act_crane" to ResolvedAvatarDto("figure:note_14:393A44", "figure", "note_14", "avatar_note_14", "#393A44"),
+            "act_axolotl" to ResolvedAvatarDto("figure:beat_03:2B476F", "figure", "beat_03", "avatar_beat_03", "#2B476F"),
         )
 
         private fun defaultApprovalCard(): DecisionCardDto = DecisionCardDto(
@@ -2504,12 +2504,12 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
             )
             val agents = listOf(
-                TenantAgentDto(ActorDto("act_scout", "ten_demo", "agent", "Scout"), "coordinator", "figure:polar_bear:BA4734", description = "Triage coordinator and Another Me"),
-                TenantAgentDto(ActorDto("act_modeler", "ten_demo", "agent", "Deal Modeler"), "specialist", "figure:frog:4A644E", description = "Pricing and scenario modeling"),
-                TenantAgentDto(ActorDto("act_analyst", "ten_demo", "agent", "Research Analyst"), "specialist", "figure:pelican:3D618B", description = "Market synthesis and benchmarks"),
-                TenantAgentDto(ActorDto("act_ops", "ten_demo", "agent", "Release Ops"), "specialist", "figure:fox:356B70", description = "Build, CI, and Android releases"),
-                TenantAgentDto(ActorDto("act_axolotl", "ten_demo", "agent", "Design Critic"), "specialist", "figure:axolotl:4B6188", description = "Visual craft and typography"),
-                TenantAgentDto(ActorDto("act_crane", "ten_demo", "agent", "Notes Clerk"), "specialist", "figure:crane:744C3B", description = "Research notes and wiki index"),
+                TenantAgentDto(ActorDto("act_scout", "ten_demo", "agent", "Scout"), "coordinator", "figure:note_18:DC785B", description = "Triage coordinator and Another Me"),
+                TenantAgentDto(ActorDto("act_modeler", "ten_demo", "agent", "Deal Modeler"), "specialist", "figure:note_04:698470", description = "Pricing and scenario modeling"),
+                TenantAgentDto(ActorDto("act_analyst", "ten_demo", "agent", "Research Analyst"), "specialist", "figure:note_03:2B476F", description = "Market synthesis and benchmarks"),
+                TenantAgentDto(ActorDto("act_ops", "ten_demo", "agent", "Release Ops"), "specialist", "figure:beat_27:698470", description = "Build, CI, and Android releases"),
+                TenantAgentDto(ActorDto("act_axolotl", "ten_demo", "agent", "Design Critic"), "specialist", "figure:beat_03:2B476F", description = "Visual craft and typography"),
+                TenantAgentDto(ActorDto("act_crane", "ten_demo", "agent", "Notes Clerk"), "specialist", "figure:note_14:393A44", description = "Research notes and wiki index"),
             )
             return LingerUiState(
                 route = AppRoute.Main(RootTab.ROOMS),

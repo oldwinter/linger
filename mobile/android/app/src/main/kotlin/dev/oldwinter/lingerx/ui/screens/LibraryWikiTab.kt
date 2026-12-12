@@ -4,9 +4,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,7 +18,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,7 +28,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -37,6 +38,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,22 +46,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -72,20 +75,23 @@ import dev.oldwinter.lingerx.core.WikiMemoryController
 import dev.oldwinter.lingerx.core.WikiPageResultDto
 import dev.oldwinter.lingerx.core.WikiViewMode
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
-import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
-import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -344,6 +350,30 @@ fun LibraryWikiTab(
     val (visibleNodes, visibleEdges) = remember(allNodes, allEdges, state.selectedCategory) {
         WikiGraphLayout.filterGraph(allNodes, allEdges, state.selectedCategory)
     }
+    val nodeCategoryByKey = remember(allNodes) {
+        buildMap<String, String> {
+            allNodes.forEach { node ->
+                val cat = node.normalizedCategory
+                put(node.id.lowercase(Locale.ROOT), cat)
+                if (node.title.isNotBlank()) {
+                    put(node.title.lowercase(Locale.ROOT), cat)
+                }
+            }
+        }
+    }
+    val filteredDocs = remember(state.documents, state.selectedCategory, nodeCategoryByKey) {
+        val cleanCat = state.selectedCategory.trim()
+        if (cleanCat.isEmpty()) {
+            state.documents
+        } else {
+            state.documents.filter { doc ->
+                val byId = nodeCategoryByKey[doc.id.lowercase(Locale.ROOT)]
+                val byTitle = nodeCategoryByKey[doc.title.lowercase(Locale.ROOT)]
+                val byStem = nodeCategoryByKey[doc.title.removeSuffix(".md").lowercase(Locale.ROOT)]
+                (byId ?: byTitle ?: byStem ?: "Other") == cleanCat
+            }
+        }
+    }
 
     val statusLabel = wikiStatusLabel(state.wiki?.state.orEmpty())
     val viewOptions = listOf(
@@ -387,7 +417,7 @@ fun LibraryWikiTab(
                     val mode = if (key == WikiViewMode.PAGES.name) WikiViewMode.PAGES else WikiViewMode.GRAPH
                     controller.setWikiViewMode(mode)
                 },
-                width = 122.dp,
+                width = 148.dp,
             )
 
             if (state.refreshing) {
@@ -429,11 +459,23 @@ fun LibraryWikiTab(
 
         val err = state.error
         if (!err.isNullOrBlank()) {
-            WikiInlineErrorBanner(
+            TownNoticeBanner(
                 message = err,
-                onRetry = { controller.loadWiki(force = true) },
+                isError = true,
+                actionLabel = stringResource(R.string.wiki_retry),
+                onAction = { controller.loadWiki(force = true) },
                 onDismiss = { controller.dismissWikiError() },
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+        }
+
+        // Keep category filters visible in both Graph and Pages modes
+        if (categories.isNotEmpty() && (allNodes.isNotEmpty() || state.documents.isNotEmpty())) {
+            WikiCategoryChipRow(
+                categories = categories,
+                selectedCategory = state.selectedCategory,
+                onSelect = { cat -> controller.selectWikiCategory(cat) },
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
             )
         }
 
@@ -452,16 +494,27 @@ fun LibraryWikiTab(
             }
         } else if (state.viewMode == WikiViewMode.GRAPH) {
             if (allNodes.isEmpty()) {
-                WikiEmptyState(
-                    title = stringResource(R.string.wiki_graph_empty_title),
-                    body = stringResource(R.string.wiki_graph_empty_body),
-                    actionLabel = stringResource(R.string.wiki_refresh_btn),
-                    busy = state.refreshing,
-                    onAction = { controller.refreshWiki() },
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_sparkles,
+                        title = stringResource(R.string.wiki_graph_empty_title),
+                        subtitle = stringResource(R.string.wiki_graph_empty_body),
+                        actionLabel = stringResource(
+                            if (state.refreshing) R.string.wiki_refreshing else R.string.wiki_refresh_btn,
+                        ),
+                        onAction = {
+                            if (!state.refreshing) {
+                                controller.refreshWiki()
+                            }
+                        },
+                        primaryAction = true,
+                    )
+                }
             } else {
                 Column(
                     modifier = Modifier
@@ -471,16 +524,6 @@ fun LibraryWikiTab(
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Category filter chips
-                    WikiCategoryChipRow(
-                        categories = categories,
-                        selectedCategory = state.selectedCategory,
-                        onSelect = { cat ->
-                            haptics?.tick()
-                            controller.selectWikiCategory(cat)
-                        },
-                    )
-
                     // Interactive pan/zoom Knowledge Graph canvas + stats/reset bar
                     WikiInteractiveGraphCard(
                         nodes = visibleNodes,
@@ -504,7 +547,7 @@ fun LibraryWikiTab(
                             .fillMaxWidth()
                             .padding(bottom = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         visibleNodes.forEach { node ->
                             val isSelected = node.id == state.selectedNodeId
@@ -514,7 +557,7 @@ fun LibraryWikiTab(
                                 modifier = Modifier
                                     .heightIn(min = TownTheme.spacing.touchTarget)
                                     .semantics { contentDescription = nodeA11y }
-                                    .clip(RoundedCornerShape(999.dp))
+                                    .clip(TownTheme.shapes.control)
                                     .clickable(role = Role.Button) {
                                         haptics?.tick()
                                         controller.openWikiNode(node)
@@ -523,20 +566,20 @@ fun LibraryWikiTab(
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(999.dp))
+                                        .clip(TownTheme.shapes.control)
                                         .background(if (isSelected) colors.ink else colors.surface)
                                         .border(
                                             width = 0.75.dp,
                                             color = if (isSelected) colors.ink else colors.borderHairline,
-                                            shape = RoundedCornerShape(999.dp),
+                                            shape = TownTheme.shapes.control,
                                         )
-                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                        .padding(horizontal = 11.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(7.5.dp)
+                                            .size(6.5.dp)
                                             .clip(CircleShape)
                                             .background(if (isSelected) colors.onPrimary else dotColor),
                                     )
@@ -556,88 +599,130 @@ fun LibraryWikiTab(
         } else {
             // Wiki Pages list mode
             val docs = state.documents
+            val markdownFallback = stringResource(R.string.wiki_format_markdown)
             if (docs.isEmpty() && allNodes.isEmpty()) {
-                WikiEmptyState(
-                    title = stringResource(R.string.wiki_header_title),
-                    body = stringResource(R.string.wiki_pages_empty),
-                    actionLabel = stringResource(R.string.wiki_refresh_btn),
-                    busy = state.refreshing,
-                    onAction = { controller.refreshWiki() },
+                Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
-                )
-            } else if (docs.isNotEmpty()) {
-                val justNowLabel = stringResource(R.string.common_just_now)
-                LazyColumn(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    itemsIndexed(items = docs, key = { _, d -> d.id }) { index, doc ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(role = Role.Button) {
-                                    haptics?.tick()
-                                    controller.openWikiDocument(doc)
-                                }
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(colors.muted),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                TownIcon(
-                                    resId = R.drawable.ic_town_library,
-                                    contentDescription = null,
-                                    size = 16.dp,
-                                    tint = colors.inkSecondary,
-                                )
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_sparkles,
+                        title = stringResource(R.string.wiki_header_title),
+                        subtitle = stringResource(R.string.wiki_pages_empty),
+                        actionLabel = stringResource(
+                            if (state.refreshing) R.string.wiki_refreshing else R.string.wiki_refresh_btn,
+                        ),
+                        onAction = {
+                            if (!state.refreshing) {
+                                controller.refreshWiki()
                             }
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                        },
+                        primaryAction = true,
+                    )
+                }
+            } else if (docs.isNotEmpty()) {
+                if (filteredDocs.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = R.drawable.ic_town_library,
+                            title = stringResource(R.string.wiki_pages_filtered_empty),
+                            actionLabel = stringResource(R.string.wiki_cat_all),
+                            onAction = { controller.selectWikiCategory("") },
+                        )
+                    }
+                } else {
+                    val justNowLabel = stringResource(R.string.common_just_now)
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        itemsIndexed(items = filteredDocs, key = { _, d -> d.id }) { index, doc ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(role = Role.Button) {
+                                        haptics?.tick()
+                                        controller.openWikiDocument(doc)
+                                    }
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Text(
-                                    text = doc.title.ifBlank { doc.id },
-                                    style = TownTheme.typography.rowTitle,
-                                    color = colors.ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                val ts = formatCompactTimestamp(doc.updatedAt, justNowLabel = justNowLabel)
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(TownTheme.shapes.control)
+                                        .background(colors.muted),
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    TownBadge(label = doc.format.ifBlank { "markdown" })
-                                    if (ts.isNotBlank()) {
-                                        Text(
-                                            text = ts,
-                                            style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
-                                            color = colors.inkSubtle,
-                                        )
+                                    TownIcon(
+                                        resId = R.drawable.ic_town_library,
+                                        contentDescription = null,
+                                        size = 16.dp,
+                                        tint = colors.inkSecondary,
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = doc.title.ifBlank { doc.id },
+                                        style = TownTheme.typography.rowTitle,
+                                        color = colors.ink,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val ts = formatCompactTimestamp(doc.updatedAt, justNowLabel = justNowLabel)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        TownBadge(label = doc.format.ifBlank { markdownFallback })
+                                        if (ts.isNotBlank()) {
+                                            Text(
+                                                text = ts,
+                                                style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Normal),
+                                                color = colors.inkSubtle,
+                                            )
+                                        }
                                     }
                                 }
+                                TownIcon(
+                                    resId = R.drawable.ic_town_chevron_right,
+                                    contentDescription = null,
+                                    size = 15.dp,
+                                    tint = colors.inkSubtle,
+                                )
                             }
-                            TownIcon(
-                                resId = R.drawable.ic_town_chevron_right,
-                                contentDescription = null,
-                                size = 15.dp,
-                                tint = colors.inkSubtle,
-                            )
-                        }
-                        if (index < docs.lastIndex) {
-                            TownHairline(startInset = 62.dp)
+                            if (index < filteredDocs.lastIndex) {
+                                TownHairline(startInset = 62.dp)
+                            }
                         }
                     }
+                }
+            } else if (visibleNodes.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownEmptyState(
+                        iconRes = R.drawable.ic_town_library,
+                        title = stringResource(R.string.wiki_pages_filtered_empty),
+                        actionLabel = stringResource(R.string.wiki_cat_all),
+                        onAction = { controller.selectWikiCategory("") },
+                    )
                 }
             } else {
                 LazyColumn(
@@ -646,7 +731,7 @@ fun LibraryWikiTab(
                         .fillMaxWidth(),
                     contentPadding = PaddingValues(vertical = 4.dp),
                 ) {
-                    itemsIndexed(items = allNodes, key = { _, n -> n.id }) { index, node ->
+                    itemsIndexed(items = visibleNodes, key = { _, n -> n.id }) { index, node ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -687,7 +772,7 @@ fun LibraryWikiTab(
                             }
                             TownBadge(label = wikiCategoryLabel(node.normalizedCategory))
                         }
-                        if (index < allNodes.lastIndex) {
+                        if (index < visibleNodes.lastIndex) {
                             TownHairline(startInset = 38.dp)
                         }
                     }
@@ -716,72 +801,28 @@ private fun WikiCategoryChipRow(
     categories: List<String>,
     selectedCategory: String,
     onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        WikiFilterChip(
+        TownFilterChip(
             label = stringResource(R.string.wiki_cat_all),
             selected = selectedCategory.isEmpty(),
-            dotColor = null,
             onClick = { onSelect("") },
         )
         categories.forEach { cat ->
-            WikiFilterChip(
+            val isSelected = selectedCategory == cat
+            TownFilterChip(
                 label = wikiCategoryLabel(cat),
-                selected = selectedCategory == cat,
-                dotColor = wikiCategoryColor(cat),
+                selected = isSelected,
+                dotColor = if (isSelected) colors.onPrimary else wikiCategoryColor(cat),
                 onClick = { onSelect(cat) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun WikiFilterChip(
-    label: String,
-    selected: Boolean,
-    dotColor: Color?,
-    onClick: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = Modifier
-            .heightIn(min = TownTheme.spacing.touchTarget)
-            .semantics { this.selected = selected }
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(role = Role.Tab, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (selected) colors.ink else colors.muted)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            if (dotColor != null) {
-                Box(
-                    modifier = Modifier
-                        .size(6.5.dp)
-                        .clip(CircleShape)
-                        .background(if (selected) colors.onPrimary else dotColor),
-                )
-            }
-            Text(
-                text = label,
-                style = TownTheme.typography.badge.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    fontSize = 12.sp,
-                ),
-                color = if (selected) colors.onPrimary else colors.inkSecondary,
-                maxLines = 1,
             )
         }
     }
@@ -797,6 +838,7 @@ private fun WikiInteractiveGraphCard(
     val colors = TownTheme.colors
     val density = LocalDensity.current.density
     val textMeasurer = rememberTextMeasurer()
+    val latestOnSelectNode by rememberUpdatedState(onSelectNode)
     val labelStyle = TownTheme.typography.badge.copy(
         fontSize = 10.sp,
         lineHeight = 12.sp,
@@ -804,10 +846,16 @@ private fun WikiInteractiveGraphCard(
         color = colors.ink,
     )
 
-    var scale by remember(nodes, edges) { mutableFloatStateOf(1f) }
-    var panX by remember(nodes, edges) { mutableFloatStateOf(0f) }
-    var panY by remember(nodes, edges) { mutableFloatStateOf(0f) }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
     var canvasPxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(nodes, edges) {
+        scale = 1f
+        panX = 0f
+        panY = 0f
+    }
 
     val widthDp = if (canvasPxSize.width > 0) canvasPxSize.width / density else 0f
     val heightDp = if (canvasPxSize.height > 0) canvasPxSize.height / density else 0f
@@ -816,17 +864,15 @@ private fun WikiInteractiveGraphCard(
         WikiGraphLayout.computeLayout(nodes, edges, widthDp, heightDp)
     }
     val posById = remember(positions) { positions.associateBy { it.node.id } }
-
-    val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        val nextScale = (scale * zoomChange).coerceIn(0.5f, 4.0f)
-        val maxPanX = (canvasPxSize.width * nextScale * 0.75f).coerceAtLeast(160f)
-        val maxPanY = (canvasPxSize.height * nextScale * 0.75f).coerceAtLeast(160f)
-        scale = nextScale
-        panX = (panX + panChange.x).coerceIn(-maxPanX, maxPanX)
-        panY = (panY + panChange.y).coerceIn(-maxPanY, maxPanY)
+    val orderedLabelPositions = remember(positions, selectedNodeId) {
+        positions.sortedWith(
+            compareByDescending<WikiGraphNodePos> { selectedNodeId != null && it.node.id == selectedNodeId }
+                .thenByDescending { it.radius },
+        )
     }
+    val isTransformed = scale != 1f || panX != 0f || panY != 0f
 
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         // Stats & Reset Zoom row
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -838,28 +884,19 @@ private fun WikiInteractiveGraphCard(
                 style = TownTheme.typography.meta.tabular().copy(fontWeight = FontWeight.Medium),
                 color = colors.inkMuted,
             )
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 36.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(role = Role.Button) {
-                        scale = 1f
-                        panX = 0f
-                        panY = 0f
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = stringResource(R.string.wiki_reset_zoom),
-                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (scale != 1f || panX != 0f || panY != 0f) colors.ink else colors.inkMuted,
-                )
-            }
+            TownCompactButton(
+                label = stringResource(R.string.wiki_reset_zoom),
+                enabled = isTransformed,
+                onClick = {
+                    scale = 1f
+                    panX = 0f
+                    panY = 0f
+                },
+            )
         }
 
         val graphA11y = stringResource(R.string.wiki_graph_a11y)
-        val cardShape = RoundedCornerShape(14.dp)
+        val cardShape = TownTheme.shapes.card
 
         Box(
             modifier = Modifier
@@ -871,8 +908,7 @@ private fun WikiInteractiveGraphCard(
                 .clipToBounds()
                 .semantics { contentDescription = graphA11y }
                 .onSizeChanged { canvasPxSize = it }
-                .transformable(state = transformState)
-                .pointerInput(positions, scale, panX, panY, widthDp, heightDp, density) {
+                .pointerInput(positions, widthDp, heightDp, density) {
                     detectTapGestures(
                         onTap = { tapOffset ->
                             val tapDpX = tapOffset.x / density
@@ -895,7 +931,7 @@ private fun WikiInteractiveGraphCard(
                                 maxDistance = 30f * invScale,
                             )
                             if (hit != null) {
-                                onSelectNode(hit)
+                                latestOnSelectNode(hit)
                             }
                         },
                         onDoubleTap = {
@@ -908,6 +944,53 @@ private fun WikiInteractiveGraphCard(
                             }
                         },
                     )
+                }
+                // Consume pan & pinch gestures before ancestor verticalScroll sees them in Main pass.
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        var zoomAcc = 1f
+                        var panAcc = Offset.Zero
+                        var pastTouchSlop = false
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                            val canceled = event.changes.any { it.isConsumed }
+                            if (!canceled) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val pressedCount = event.changes.count { it.pressed }
+
+                                if (!pastTouchSlop) {
+                                    zoomAcc *= zoomChange
+                                    panAcc += panChange
+                                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                    val zoomMotion = abs(1f - zoomAcc) * centroidSize
+                                    val panMotion = panAcc.getDistance()
+                                    if (zoomMotion > touchSlop || panMotion > touchSlop || pressedCount > 1) {
+                                        pastTouchSlop = true
+                                    }
+                                }
+
+                                if (pastTouchSlop) {
+                                    if (zoomChange != 1f || panChange != Offset.Zero) {
+                                        val nextScale = (scale * zoomChange).coerceIn(0.5f, 4.0f)
+                                        val maxPanX = (canvasPxSize.width * nextScale * 0.75f).coerceAtLeast(160f)
+                                        val maxPanY = (canvasPxSize.height * nextScale * 0.75f).coerceAtLeast(160f)
+                                        scale = nextScale
+                                        panX = (panX + panChange.x).coerceIn(-maxPanX, maxPanX)
+                                        panY = (panY + panChange.y).coerceIn(-maxPanY, maxPanY)
+                                    }
+                                    event.changes.forEach { change ->
+                                        if (change.positionChanged()) {
+                                            change.consume()
+                                        }
+                                    }
+                                }
+                            }
+                        } while (!canceled && event.changes.any { it.pressed })
+                    }
                 },
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
@@ -945,28 +1028,28 @@ private fun WikiInteractiveGraphCard(
                         )
                     }
 
-                    // Pass 2: Ringed nodes with focus halo
-                    positions.forEachIndexed { index, np ->
+                    // Pass 2: Ringed nodes; highlight ONLY an explicitly selected node
+                    // using its botanical TownNaturePalette hue and a crisp ink outer ring.
+                    positions.forEach { np ->
                         val catColor = wikiCategoryColor(np.node.category)
                         val center = Offset(np.x * density, np.y * density)
                         val rPx = np.radius * density
-                        val isFocus = (selectedNodeId != null && selectedNodeId == np.node.id) ||
-                            (selectedNodeId == null && index == 0)
+                        val isFocus = selectedNodeId != null && selectedNodeId == np.node.id
 
                         if (isFocus) {
                             drawCircle(
-                                color = colors.info.copy(alpha = 0.18f),
+                                color = catColor.copy(alpha = 0.20f),
                                 radius = rPx + 7.dp.toPx(),
                                 center = center,
                             )
                             drawCircle(
-                                color = colors.info,
+                                color = catColor,
                                 radius = rPx,
                                 center = center,
                             )
                             drawCircle(
-                                color = colors.surface,
-                                radius = rPx,
+                                color = colors.ink,
+                                radius = rPx + 2.dp.toPx(),
                                 center = center,
                                 style = Stroke(width = 2.dp.toPx()),
                             )
@@ -984,46 +1067,72 @@ private fun WikiInteractiveGraphCard(
                             )
                         }
                     }
+                }
 
-                    // Pass 3: Pill-backed labels on top of edges and halos
-                    val pillPadH = 5.dp.toPx()
-                    val pillPadV = 2.dp.toPx()
-                    val minPillH = 15.dp.toPx()
-                    val edgeMargin = 6.dp.toPx()
-                    positions.forEach { np ->
-                        val label = WikiGraphLayout.truncateLabel(np.node.title.ifBlank { np.node.id }, 18)
-                        val measured = textMeasurer.measure(text = label, style = labelStyle)
-                        val pillW = measured.size.width + pillPadH * 2
-                        val pillH = max(minPillH, measured.size.height + pillPadV * 2)
-                        val centerPxX = np.x * density
-                        val centerPxY = np.y * density
-                        val pillX = (centerPxX - pillW / 2f).coerceIn(
-                            edgeMargin,
-                            (size.width - edgeMargin - pillW).coerceAtLeast(edgeMargin),
-                        )
-                        val pillY = centerPxY + np.radius * density + 4.dp.toPx()
-                        val corner = CornerRadius(pillH / 2f, pillH / 2f)
-                        drawRoundRect(
-                            color = colors.surface.copy(alpha = 0.94f),
-                            topLeft = Offset(pillX, pillY),
-                            size = Size(pillW, pillH),
-                            cornerRadius = corner,
-                        )
-                        drawRoundRect(
-                            color = colors.borderHairline,
-                            topLeft = Offset(pillX, pillY),
-                            size = Size(pillW, pillH),
-                            cornerRadius = corner,
-                            style = Stroke(width = 0.75.dp.toPx()),
-                        )
-                        drawText(
-                            textLayoutResult = measured,
-                            topLeft = Offset(
-                                x = pillX + pillPadH,
-                                y = pillY + (pillH - measured.size.height) / 2f,
-                            ),
-                        )
+                // Pass 3: Screen-space pill-backed labels anchored directly to each transformed
+                // node without clamping to size.width (clipToBounds handles edges) and culling
+                // overlapping secondary labels cleanly when zoomed out or dense.
+                val pillPadH = 5.dp.toPx()
+                val pillPadV = 2.dp.toPx()
+                val minPillH = 15.dp.toPx()
+                val labelGap = 4.dp.toPx()
+                val cullPad = if (scale < 0.78f) 8.dp.toPx() else 3.dp.toPx()
+                val viewportMargin = 24.dp.toPx()
+                val canvasCenterX = size.width / 2f
+                val canvasCenterY = size.height / 2f
+                val placedRects = ArrayList<Rect>(orderedLabelPositions.size)
+
+                orderedLabelPositions.forEach { np ->
+                    val isFocus = selectedNodeId != null && selectedNodeId == np.node.id
+                    val screenX = canvasCenterX + (np.x * density - canvasCenterX) * scale + panX
+                    val screenY = canvasCenterY + (np.y * density - canvasCenterY) * scale + panY
+                    val rScreen = np.radius * density * scale
+
+                    val label = WikiGraphLayout.truncateLabel(np.node.title.ifBlank { np.node.id }, 18)
+                    val measured = textMeasurer.measure(text = label, style = labelStyle)
+                    val pillW = measured.size.width + pillPadH * 2
+                    val pillH = max(minPillH, measured.size.height + pillPadV * 2)
+                    val pillX = screenX - pillW / 2f
+                    val pillY = screenY + rScreen + labelGap
+
+                    if (pillX + pillW < -viewportMargin || pillX > size.width + viewportMargin ||
+                        pillY + pillH < -viewportMargin || pillY > size.height + viewportMargin
+                    ) {
+                        return@forEach
                     }
+
+                    val candidateRect = Rect(
+                        left = pillX - cullPad,
+                        top = pillY - cullPad,
+                        right = pillX + pillW + cullPad,
+                        bottom = pillY + pillH + cullPad,
+                    )
+                    if (!isFocus && placedRects.any { it.overlaps(candidateRect) }) {
+                        return@forEach
+                    }
+                    placedRects.add(candidateRect)
+
+                    val corner = CornerRadius(pillH / 2f, pillH / 2f)
+                    drawRoundRect(
+                        color = colors.surface.copy(alpha = 0.94f),
+                        topLeft = Offset(pillX, pillY),
+                        size = Size(pillW, pillH),
+                        cornerRadius = corner,
+                    )
+                    drawRoundRect(
+                        color = if (isFocus) colors.ink else colors.borderHairline,
+                        topLeft = Offset(pillX, pillY),
+                        size = Size(pillW, pillH),
+                        cornerRadius = corner,
+                        style = Stroke(width = if (isFocus) 1.dp.toPx() else 0.75.dp.toPx()),
+                    )
+                    drawText(
+                        textLayoutResult = measured,
+                        topLeft = Offset(
+                            x = pillX + pillPadH,
+                            y = pillY + (pillH - measured.size.height) / 2f,
+                        ),
+                    )
                 }
             }
         }
@@ -1099,15 +1208,15 @@ private fun WikiPageDetailSheet(
                                 modifier = Modifier
                                     .heightIn(min = TownTheme.spacing.touchTarget)
                                     .semantics { contentDescription = jumpA11y }
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(TownTheme.shapes.control)
                                     .clickable(role = Role.Button) { onJumpToNode(neighbor.id) },
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(TownTheme.shapes.control)
                                         .background(colors.muted)
-                                        .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                                        .border(0.75.dp, colors.borderHairline, TownTheme.shapes.control)
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1156,7 +1265,7 @@ private fun WikiPageDetailSheet(
             } else if (page.body.isNotBlank()) {
                 TownMarkdown(
                     markdown = page.body,
-                    style = TownMarkdownDefaults.peer(),
+                    style = TownMarkdownDefaults.peer().copy(surface = colors.surface),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 12.dp),
@@ -1169,105 +1278,6 @@ private fun WikiPageDetailSheet(
                     modifier = Modifier.padding(bottom = 12.dp),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun WikiInlineErrorBanner(
-    message: String,
-    onRetry: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(colors.dangerSoft)
-            .border(0.75.dp, colors.danger.copy(alpha = 0.25f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = message,
-            style = TownTheme.typography.meta,
-            color = colors.danger,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = stringResource(R.string.wiki_retry),
-            style = TownTheme.typography.badge.copy(fontWeight = FontWeight.SemiBold),
-            color = colors.danger,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button, onClick = onRetry)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-        )
-        Text(
-            text = stringResource(R.string.wiki_dismiss),
-            style = TownTheme.typography.badge,
-            color = colors.inkMuted,
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .clickable(role = Role.Button, onClick = onDismiss)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-        )
-    }
-}
-
-@Composable
-private fun WikiEmptyState(
-    title: String,
-    body: String,
-    actionLabel: String,
-    busy: Boolean,
-    onAction: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = TownTheme.colors
-    Box(
-        modifier = modifier.padding(32.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.muted),
-                contentAlignment = Alignment.Center,
-            ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_sparkles,
-                    contentDescription = null,
-                    size = 20.dp,
-                    tint = colors.inkMuted,
-                )
-            }
-            Text(
-                text = title,
-                style = TownTheme.typography.cardTitle,
-                color = colors.ink,
-                textAlign = TextAlign.Center,
-            )
-            Text(
-                text = body,
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(4.dp))
-            TownPrimaryButton(
-                label = actionLabel,
-                loading = busy,
-                onClick = onAction,
-            )
         }
     }
 }

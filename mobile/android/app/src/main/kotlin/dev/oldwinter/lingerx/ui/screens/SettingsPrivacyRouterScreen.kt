@@ -2,6 +2,7 @@ package dev.oldwinter.lingerx.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -21,6 +23,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -37,9 +40,13 @@ import dev.oldwinter.lingerx.core.SavingsCockpitSnapshotDto
 import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsPrivacyState
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 
@@ -63,6 +70,18 @@ fun SettingsPrivacyRouterScreen(
 
     val policySavedTemplate = stringResource(R.string.sdepth_privacy_toast_policy_saved)
     val decisionSentToast = stringResource(R.string.sdepth_privacy_toast_decision_sent)
+    val modeStandardLabel = stringResource(R.string.sdepth_privacy_mode_standard)
+    val modeStrictLabel = stringResource(R.string.sdepth_privacy_mode_strict)
+    val modePermissiveLabel = stringResource(R.string.sdepth_privacy_mode_permissive)
+    val modeOffLabel = stringResource(R.string.sdepth_privacy_mode_off)
+    val localizedModeLabels = remember(modeStandardLabel, modeStrictLabel, modePermissiveLabel, modeOffLabel) {
+        mapOf(
+            PrivacyPolicyMode.STANDARD to modeStandardLabel,
+            PrivacyPolicyMode.STRICT to modeStrictLabel,
+            PrivacyPolicyMode.PERMISSIVE to modePermissiveLabel,
+            PrivacyPolicyMode.OFF to modeOffLabel,
+        )
+    }
 
     LaunchedEffect(controller) {
         if (!state.loaded) controller.loadPrivacyOverview()
@@ -86,8 +105,9 @@ fun SettingsPrivacyRouterScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadPrivacyOverview(state.computerId) },
             )
@@ -95,16 +115,46 @@ fun SettingsPrivacyRouterScreen(
 
         // Computer switcher when multiple enrolled computers exist
         if (state.computers.size > 1) {
-            SettingsDepthCard(verticalPadding = 10.dp, spacing = 8.dp) {
+            SettingsDepthCard(verticalPadding = 10.dp, spacing = 6.dp) {
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_privacy_computer_label))
-                SettingsDepthSegmentedBar(
-                    options = state.computers.map { c ->
-                        c.computerId to c.displayName.ifBlank { c.computerId }
-                    },
-                    selectedKey = state.computerId,
-                    enabled = !state.loading,
-                    onSelect = { cid -> controller.loadPrivacyOverview(cid) },
-                )
+                if (state.computers.size == 2) {
+                    TownSegmentedPill(
+                        options = state.computers.map { c ->
+                            c.computerId to c.displayName.ifBlank { c.computerId }
+                        },
+                        selectedKey = state.computerId,
+                        onSelect = { cid ->
+                            if (!state.loading && cid != state.computerId) {
+                                controller.loadPrivacyOverview(cid)
+                            }
+                        },
+                        width = null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .alpha(if (!state.loading) 1f else 0.55f),
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .alpha(if (!state.loading) 1f else 0.55f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        state.computers.forEach { comp ->
+                            TownFilterChip(
+                                label = comp.displayName.ifBlank { comp.computerId },
+                                selected = comp.computerId == state.computerId,
+                                onClick = {
+                                    if (!state.loading && comp.computerId != state.computerId) {
+                                        controller.loadPrivacyOverview(comp.computerId)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -140,26 +190,30 @@ fun SettingsPrivacyRouterScreen(
                 TownBadge(label = modeLabel, dotColor = modeDot)
             },
         ) {
-            SettingsDepthSegmentedBar(
+            TownSegmentedPill(
                 options = listOf(
-                    PrivacyPolicyMode.STANDARD to stringResource(R.string.sdepth_privacy_mode_standard),
-                    PrivacyPolicyMode.STRICT to stringResource(R.string.sdepth_privacy_mode_strict),
-                    PrivacyPolicyMode.PERMISSIVE to stringResource(R.string.sdepth_privacy_mode_permissive),
-                    PrivacyPolicyMode.OFF to stringResource(R.string.sdepth_privacy_mode_off),
+                    PrivacyPolicyMode.STANDARD to modeStandardLabel,
+                    PrivacyPolicyMode.STRICT to modeStrictLabel,
+                    PrivacyPolicyMode.PERMISSIVE to modePermissiveLabel,
+                    PrivacyPolicyMode.OFF to modeOffLabel,
                 ),
                 selectedKey = mode,
-                enabled = !state.policyBusy,
-                destructiveKey = PrivacyPolicyMode.OFF,
                 onSelect = { nextMode ->
+                    if (state.policyBusy || nextMode == mode) return@TownSegmentedPill
                     if (nextMode == PrivacyPolicyMode.OFF) {
                         confirmDisableOff = true
                     } else {
+                        val nextLabel = localizedModeLabels[nextMode] ?: modeStandardLabel
                         controller.updatePrivacyPolicy(
                             mode = nextMode,
-                            successToast = policySavedTemplate.format(nextMode),
+                            successToast = policySavedTemplate.format(nextLabel),
                         )
                     }
                 },
+                width = null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (!state.policyBusy) 1f else 0.55f),
             )
 
             TownHairline()
@@ -176,13 +230,12 @@ fun SettingsPrivacyRouterScreen(
                 },
             )
 
-            // Glossary count badge (strictly count only — zero raw glossary strings)
+            // Glossary count note (strictly count only — zero raw glossary strings)
+            TownHairline()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(colors.muted)
-                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                    .padding(vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -214,14 +267,15 @@ fun SettingsPrivacyRouterScreen(
             if (savings.perTask.isNotEmpty()) {
                 TownHairline()
                 SettingsDepthEyebrow(stringResource(R.string.sdepth_privacy_per_task_title))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    savings.perTask.forEach { row ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    savings.perTask.forEachIndexed { index, row ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(colors.muted)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
@@ -344,34 +398,35 @@ fun SettingsPrivacyRouterScreen(
     }
 
     if (confirmDisableOff) {
-        val offLabel = stringResource(R.string.sdepth_privacy_mode_off)
-        SettingsDepthConfirmSheet(
+        SettingsDepthAsyncConfirmSheet(
+            sheetKey = "privacy_disable_off",
             title = stringResource(R.string.sdepth_privacy_disable_title),
             body = stringResource(R.string.sdepth_privacy_disable_body),
             confirmLabel = stringResource(R.string.sdepth_privacy_disable_confirm),
             destructive = true,
-            loading = state.policyBusy,
+            isBusy = state.policyBusy,
+            isStillBusyNow = { controller.state.value.privacy.policyBusy },
             onDismiss = { confirmDisableOff = false },
             onConfirm = {
-                confirmDisableOff = false
                 controller.updatePrivacyPolicy(
                     mode = PrivacyPolicyMode.OFF,
-                    successToast = policySavedTemplate.format(offLabel),
+                    successToast = policySavedTemplate.format(modeOffLabel),
                 )
             },
         )
     }
 
     confirmAbortDecisionId?.let { decId ->
-        SettingsDepthConfirmSheet(
+        SettingsDepthAsyncConfirmSheet(
+            sheetKey = "privacy_abort:$decId",
             title = stringResource(R.string.sdepth_privacy_abort_title),
             body = stringResource(R.string.sdepth_privacy_abort_body),
             confirmLabel = stringResource(R.string.sdepth_privacy_abort_confirm),
             destructive = true,
-            loading = state.decisionBusyId == decId,
+            isBusy = state.decisionBusyId == decId,
+            isStillBusyNow = { controller.state.value.privacy.decisionBusyId == decId },
             onDismiss = { confirmAbortDecisionId = null },
             onConfirm = {
-                confirmAbortDecisionId = null
                 controller.submitPrivacyDecision(
                     decId,
                     PrivacyDecisionChoice.ABORT,
@@ -471,12 +526,11 @@ private fun PrivacyStatTile(
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
-    val shape = RoundedCornerShape(10.dp)
+    val shape = TownTheme.shapes.control
     Column(
         modifier = modifier
             .clip(shape)
             .background(colors.muted)
-            .border(0.75.dp, colors.borderHairline, shape)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -509,6 +563,10 @@ private fun PendingDecisionBlock(
 ) {
     val colors = TownTheme.colors
     val shape = RoundedCornerShape(10.dp)
+    var activeChoice by remember(decision.decisionId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(busy) {
+        if (!busy) activeChoice = null
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -564,21 +622,29 @@ private fun PendingDecisionBlock(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            SettingsDepthCompactButton(
+            TownCompactButton(
                 label = stringResource(R.string.sdepth_privacy_choice_pseudonymize),
                 primary = true,
+                loading = busy && activeChoice == PrivacyDecisionChoice.PSEUDONYMIZE,
                 leadingIconRes = R.drawable.ic_town_shield,
                 enabled = !busy && !anyBusy,
                 fillWidth = false,
-                onClick = onPseudonymize,
+                onClick = {
+                    activeChoice = PrivacyDecisionChoice.PSEUDONYMIZE
+                    onPseudonymize()
+                },
             )
-            SettingsDepthCompactButton(
+            TownCompactButton(
                 label = stringResource(R.string.sdepth_privacy_choice_local),
+                loading = busy && activeChoice == PrivacyDecisionChoice.FALLBACK_LOCAL,
                 enabled = !busy && !anyBusy,
                 fillWidth = false,
-                onClick = onFallbackLocal,
+                onClick = {
+                    activeChoice = PrivacyDecisionChoice.FALLBACK_LOCAL
+                    onFallbackLocal()
+                },
             )
-            SettingsDepthCompactButton(
+            TownCompactButton(
                 label = stringResource(R.string.sdepth_privacy_choice_abort),
                 destructive = true,
                 enabled = !busy && !anyBusy,

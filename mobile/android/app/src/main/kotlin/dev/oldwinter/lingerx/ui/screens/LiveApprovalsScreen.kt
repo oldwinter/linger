@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -41,7 +43,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -59,23 +60,36 @@ import dev.oldwinter.lingerx.core.NeedsYouItemKind
 import dev.oldwinter.lingerx.core.OpsController
 import dev.oldwinter.lingerx.core.RoomRunStatusDto
 import dev.oldwinter.lingerx.core.TenantRunningTaskDto
+import dev.oldwinter.lingerx.core.TerminalOscStatusDto
+import dev.oldwinter.lingerx.core.TerminalsLogic
 import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.core.opsCoreGateway
 import dev.oldwinter.lingerx.core.runCoreGateway
 import dev.oldwinter.lingerx.core.sanitizeCliActionSingleLine
-import kotlinx.coroutines.flow.SharedFlow
 import dev.oldwinter.lingerx.ui.components.DecisionCardView
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownTabItem
 import dev.oldwinter.lingerx.ui.components.TownUnderlineTabs
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
+
+private data class PendingTerminalKeyConfirm(
+    val terminal: BlockedTerminalDto,
+    val keyLabel: String,
+    val keyText: String,
+)
 
 internal data class ApprovalHeaderLabels(
     val requesterName: String,
@@ -104,10 +118,11 @@ internal fun resolveApprovalHeaderLabels(
 }
 
 /**
- * Locked Hybrid v2 Screen 05: Live Approvals & Blocked Terminals.
- * Flush warm-paper list with 0.5dp hairlines, underline filter tabs, pull-to-refresh,
- * neutral TownBadge counters, collapsible decision diffs, and warm obsidian terminal
- * plates with tactile quick keycaps.
+ * Locked Hybrid v2 Screen 05: Live Ops Hub.
+ * Flush warm-paper list with 0.5dp hairlines, 4 consolidated underline tabs
+ * (Needs You, Runs, Agents, Compute), top-bar Terminals shortcut with blocked pip,
+ * pull-to-refresh, neutral TownBadge counters, collapsed-by-default decision diffs,
+ * and warm obsidian terminal plates with tactile quick keycaps.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -129,30 +144,53 @@ fun LiveApprovalsScreen(
     onOpenTerminalDetail: (address: String, computerId: String) -> Unit = { _, _ -> },
     onOpenDirectAgent: (agentId: String, agentName: String) -> Unit = { _, _ -> },
     dirtyScopes: SharedFlow<List<String>>? = null,
+    online: Boolean = true,
+    errorMessage: String? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
-    var activeFilter by rememberSaveable { mutableStateOf("all") }
+    var activeFilter by rememberSaveable { mutableStateOf("needs_you") }
+    val resolvedFilter = when (activeFilter) {
+        "runs", "agents", "compute" -> activeFilter
+        else -> "needs_you"
+    }
     val coroutineScope = rememberCoroutineScope()
     val ops = remember(nativeCoreActive) { LiveOpsController(coroutineScope, runCoreGateway(nativeCoreActive)) }
     val opsController = remember(nativeCoreActive) {
         OpsController(coroutineScope, opsCoreGateway(nativeCoreActive), onToast = onShowToast)
     }
     val opsUi by opsController.state.collectAsState()
-    LaunchedEffect(activeFilter, opsController) {
-        if (activeFilter == "agents" && !opsUi.agentsLoaded) {
+    LaunchedEffect(resolvedFilter, opsController) {
+        if (resolvedFilter == "agents" && !opsUi.agentsLoaded) {
             opsController.refreshAgents()
-        } else if (activeFilter == "compute" && !opsUi.computeLoaded) {
+        } else if (resolvedFilter == "compute" && !opsUi.computeLoaded) {
             opsController.refreshCompute()
         }
     }
-    LaunchedEffect(opsController, dirtyScopes, activeFilter) {
-        dirtyScopes?.collect { dirty -> opsController.onDirty(dirty, activeFilter) }
+    LaunchedEffect(opsController, dirtyScopes, resolvedFilter) {
+        dirtyScopes?.collect { dirty -> opsController.onDirty(dirty, resolvedFilter) }
     }
     var snoozeTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var stopRunTarget by remember { mutableStateOf<RoomRunStatusDto?>(null) }
     var stopTaskTarget by remember { mutableStateOf<TenantRunningTaskDto?>(null) }
+    var destructiveTerminalConfirm by remember { mutableStateOf<PendingTerminalKeyConfirm?>(null) }
+    var sendingTerminals by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var snoozedExpanded by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(scope.blockedTerminals) {
+        if (sendingTerminals.isEmpty()) return@LaunchedEffect
+        val liveByKey = scope.blockedTerminals.associate {
+            it.address.ifBlank { it.id } to it.statusMs
+        }
+        val remaining = sendingTerminals.filter { (key, sentStatusMs) ->
+            val currentMs = liveByKey[key]
+            currentMs != null && currentMs == sentStatusMs
+        }
+        if (remaining.size != sendingTerminals.size) {
+            sendingTerminals = remaining
+        }
+    }
+
     val snoozedToast = stringResource(R.string.runwatch_snoozed_toast)
     val unsnoozedToast = stringResource(R.string.runwatch_unsnoozed_toast)
     val stopRequestedToast = stringResource(R.string.runwatch_stop_requested_toast)
@@ -161,13 +199,19 @@ fun LiveApprovalsScreen(
         if (resp.ok) onShowToast(okMessage) else resp.message?.takeIf { it.isNotBlank() }?.let(onShowToast)
     }
 
+    val triggerRefresh: () -> Unit = {
+        when (resolvedFilter) {
+            "agents" -> opsController.refreshAgents()
+            "compute" -> opsController.refreshCompute()
+        }
+        onRefresh()
+    }
+
     val totalPending = scope.pendingDecisions.size + scope.blockedTerminals.size
-    val showApprovals = activeFilter == "all" || activeFilter == "approvals"
-    val showTerminals = activeFilter == "all" || activeFilter == "terminals"
-    val visibleDecisions = if (showApprovals) scope.pendingDecisions else emptyList()
-    val visibleTerminals = if (showTerminals) scope.blockedTerminals else emptyList()
-    val snoozedDecisions = if (showApprovals) scope.snoozedDecisions else emptyList()
-    val snoozedTerminals = if (showTerminals) scope.snoozedTerminals else emptyList()
+    val visibleDecisions = scope.pendingDecisions
+    val visibleTerminals = scope.blockedTerminals
+    val snoozedDecisions = scope.snoozedDecisions
+    val snoozedTerminals = scope.snoozedTerminals
     val isEmpty = visibleDecisions.isEmpty() && visibleTerminals.isEmpty() &&
         snoozedDecisions.isEmpty() && snoozedTerminals.isEmpty()
 
@@ -176,26 +220,41 @@ fun LiveApprovalsScreen(
     val skippedToast = stringResource(R.string.chat_approval_skipped_toast)
     val sentTerminalToast = stringResource(R.string.live_terminal_sent_toast)
 
+    val hostError = errorMessage?.takeIf { it.isNotBlank() }
+    val inboxUnavailable = resolvedFilter == "needs_you" &&
+        nativeCoreActive && !scope.needsYouAvailable && !isRefreshing
+    val liveStatusBannerMessage = when {
+        hostError != null -> hostError
+        !online -> stringResource(R.string.ops_live_offline_banner)
+        inboxUnavailable -> stringResource(R.string.ops_live_unavailable_banner)
+        else -> null
+    }
+    val liveStatusBannerIsError = hostError != null
+
+    fun sendTerminalKeyOnce(term: BlockedTerminalDto, keyText: String) {
+        val termKey = term.address.ifBlank { term.id }
+        if (sendingTerminals.containsKey(termKey)) return
+        sendingTerminals = sendingTerminals + (termKey to term.statusMs)
+        haptics?.confirm()
+        onReplyTerminal(term, keyText)
+        onShowToast(sentTerminalToast)
+        coroutineScope.launch {
+            delay(2_500L)
+            sendingTerminals = sendingTerminals - termKey
+        }
+    }
+
+    val runningCount = LiveRunsOrdering.runningCount(scope)
     val tabs = listOf(
         TownTabItem(
-            key = "all",
-            label = stringResource(R.string.live_tab_all),
+            key = "needs_you",
+            label = stringResource(R.string.ops_live_tab_needs_you),
             count = totalPending.takeIf { it > 0 },
-        ),
-        TownTabItem(
-            key = "approvals",
-            label = stringResource(R.string.live_tab_approvals),
-            count = scope.pendingDecisions.size,
-        ),
-        TownTabItem(
-            key = "terminals",
-            label = stringResource(R.string.live_tab_terminals),
-            count = scope.blockedTerminals.size,
         ),
         TownTabItem(
             key = "runs",
             label = stringResource(R.string.runwatch_live_tab_runs),
-            count = LiveRunsOrdering.runningCount(scope),
+            count = runningCount.takeIf { it > 0 },
         ),
         TownTabItem(
             key = "agents",
@@ -205,7 +264,7 @@ fun LiveApprovalsScreen(
         TownTabItem(
             key = "compute",
             label = stringResource(R.string.ops_tab_compute),
-            count = opsUi.computers.size.takeIf { it > 0 },
+            count = null,
         ),
     )
 
@@ -237,42 +296,75 @@ fun LiveApprovalsScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
-            TownCompactIconButton(
-                iconRes = R.drawable.ic_town_terminal,
-                contentDescription = stringResource(R.string.terminals_nav_a11y),
-                onClick = {
-                    haptics?.tick()
-                    onOpenTerminals()
-                },
-            )
+            Box(contentAlignment = Alignment.Center) {
+                TownCompactIconButton(
+                    iconRes = R.drawable.ic_town_terminal,
+                    contentDescription = stringResource(R.string.terminals_nav_a11y),
+                    onClick = {
+                        haptics?.tick()
+                        onOpenTerminals()
+                    },
+                )
+                if (scope.blockedTerminals.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 10.dp, end = 9.dp)
+                            .size(9.5.dp)
+                            .clip(CircleShape)
+                            .background(colors.canvasFlush)
+                            .padding(1.25.dp)
+                            .clip(CircleShape)
+                            .background(colors.dangerDot),
+                    )
+                }
+            }
             TownCompactIconButton(
                 iconRes = R.drawable.ic_town_refresh,
                 contentDescription = stringResource(R.string.common_refresh),
                 onClick = {
                     haptics?.tick()
-                    onRefresh()
+                    triggerRefresh()
                 },
             )
         }
 
         TownUnderlineTabs(
             tabs = tabs,
-            selectedKey = activeFilter,
+            selectedKey = resolvedFilter,
             onSelect = { activeFilter = it },
         )
 
+        val contentBackdrop = if (resolvedFilter == "compute") colors.canvas else colors.canvasFlush
+
+        if (liveStatusBannerMessage != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(contentBackdrop),
+            ) {
+                TownReadableContainer(
+                    maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    TownNoticeBanner(
+                        message = liveStatusBannerMessage,
+                        isError = liveStatusBannerIsError,
+                        isWarning = !liveStatusBannerIsError,
+                        actionLabel = stringResource(R.string.common_retry),
+                        onAction = triggerRefresh,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
+        }
+
         val effectiveRefreshing = isRefreshing ||
-            (activeFilter == "agents" && opsUi.agentsLoading) ||
-            (activeFilter == "compute" && opsUi.computeLoading)
+            (resolvedFilter == "agents" && opsUi.agentsLoading) ||
+            (resolvedFilter == "compute" && opsUi.computeLoading)
         PullToRefreshBox(
             isRefreshing = effectiveRefreshing,
-            onRefresh = {
-                when (activeFilter) {
-                    "agents" -> opsController.refreshAgents()
-                    "compute" -> opsController.refreshCompute()
-                }
-                onRefresh()
-            },
+            onRefresh = triggerRefresh,
             state = pullState,
             indicator = {
                 PullToRefreshDefaults.Indicator(
@@ -285,13 +377,14 @@ fun LiveApprovalsScreen(
             },
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .background(contentBackdrop),
         ) {
             TownReadableContainer(
                 maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
                 modifier = Modifier.fillMaxSize(),
             ) {
-            if (activeFilter == "runs") {
+            if (resolvedFilter == "runs") {
                 LiveRunsList(
                     runs = LiveRunsOrdering.sorted(scope.activeRuns),
                     tasks = scope.runningTasks,
@@ -302,13 +395,13 @@ fun LiveApprovalsScreen(
                     onStopRun = { stopRunTarget = it },
                     onStopTask = { stopTaskTarget = it },
                 )
-            } else if (activeFilter == "agents") {
+            } else if (resolvedFilter == "agents") {
                 LiveAgentsSection(
                     ui = opsUi,
                     controller = opsController,
                     onOpenDirectAgent = onOpenDirectAgent,
                 )
-            } else if (activeFilter == "compute") {
+            } else if (resolvedFilter == "compute") {
                 LiveComputeSection(
                     ui = opsUi,
                     controller = opsController,
@@ -319,58 +412,75 @@ fun LiveApprovalsScreen(
                 ) {
                     item(key = "live_empty") {
                         Box(
-                            modifier = Modifier
-                                .fillParentMaxSize()
-                                .padding(horizontal = 32.dp, vertical = 48.dp),
+                            modifier = Modifier.fillParentMaxSize(),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(52.dp)
-                                        .clip(CircleShape)
-                                        .background(colors.successSoft),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    TownIcon(
-                                        resId = R.drawable.ic_town_check,
-                                        contentDescription = null,
-                                        size = 24.dp,
-                                        tint = colors.successDot,
-                                    )
-                                }
-                                Text(
-                                    text = stringResource(R.string.live_empty_title),
-                                    style = TownTheme.typography.cardTitle,
-                                    color = colors.ink,
-                                    textAlign = TextAlign.Center,
+                            when {
+                                liveStatusBannerMessage != null -> TownEmptyState(
+                                    iconRes = R.drawable.ic_town_alert,
+                                    title = stringResource(
+                                        if (!online) R.string.ops_live_offline_title else R.string.ops_live_unavailable_title,
+                                    ),
+                                    subtitle = liveStatusBannerMessage,
+                                    actionLabel = stringResource(R.string.common_retry),
+                                    onAction = triggerRefresh,
                                 )
-                                Text(
-                                    text = stringResource(R.string.live_empty_body),
-                                    style = TownTheme.typography.meta,
-                                    color = colors.inkMuted,
-                                    textAlign = TextAlign.Center,
+                                else -> TownEmptyState(
+                                    iconRes = R.drawable.ic_town_check,
+                                    title = stringResource(R.string.live_empty_title),
+                                    subtitle = stringResource(R.string.live_empty_body),
+                                    actionLabel = stringResource(R.string.ops_live_open_all_terminals),
+                                    onAction = onOpenTerminals,
                                 )
                             }
                         }
                     }
                 }
             } else {
+                val showSectionHeaders = visibleDecisions.isNotEmpty() && visibleTerminals.isNotEmpty()
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(vertical = 8.dp),
                 ) {
                     if (visibleDecisions.isEmpty() && visibleTerminals.isEmpty()) {
                         item(key = "live_clear") {
-                            Text(
-                                text = stringResource(R.string.live_empty_title),
-                                style = TownTheme.typography.meta,
-                                color = colors.inkMuted,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.live_empty_title),
+                                    style = TownTheme.typography.meta,
+                                    color = colors.inkMuted,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                LiveTextAction(
+                                    label = stringResource(R.string.ops_live_open_all_terminals),
+                                    onClick = onOpenTerminals,
+                                )
+                            }
+                        }
+                    }
+                    if (showSectionHeaders) {
+                        item(key = "approvals_header") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "${stringResource(R.string.ops_live_section_approvals)} \u00B7 ${visibleDecisions.size}",
+                                    style = TownTheme.typography.eyebrow.tabular(),
+                                    color = colors.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                     itemsIndexed(
@@ -449,7 +559,7 @@ fun LiveApprovalsScreen(
                             DecisionCardView(
                                 card = item.card,
                                 currentActorId = currentActorId,
-                                defaultExpanded = index == 0,
+                                defaultExpanded = false,
                                 onOpenConfigureHint = { onShowToast(it) },
                                 onSubmit = { submission, onDone ->
                                     val submitHandler = onSubmitDecision
@@ -487,12 +597,12 @@ fun LiveApprovalsScreen(
                     }
 
                     if (visibleTerminals.isNotEmpty()) {
-                        if (activeFilter == "all") {
+                        if (showSectionHeaders) {
                             item(key = "terminals_header") {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                        .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
@@ -503,9 +613,16 @@ fun LiveApprovalsScreen(
                                         tint = colors.inkMuted,
                                     )
                                     Text(
-                                        text = stringResource(R.string.terminals_title),
-                                        style = TownTheme.typography.eyebrow,
+                                        text = "${stringResource(R.string.ops_live_section_blocked_terminals)} \u00B7 ${visibleTerminals.size}",
+                                        style = TownTheme.typography.eyebrow.tabular(),
                                         color = colors.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    LiveTextAction(
+                                        label = stringResource(R.string.ops_live_open_all_terminals),
+                                        onClick = onOpenTerminals,
                                     )
                                 }
                             }
@@ -515,16 +632,24 @@ fun LiveApprovalsScreen(
                             items = visibleTerminals,
                             key = { _, term -> "term_${term.id}" },
                         ) { idx, term ->
+                            val termKey = term.address.ifBlank { term.id }
                             BlockedTerminalRow(
                                 terminal = term,
+                                sending = sendingTerminals.containsKey(termKey),
                                 onOpenDetail = {
                                     haptics?.tick()
                                     onOpenTerminalDetail(term.address, term.computerId)
                                 },
                                 onSendKey = { keyText ->
+                                    sendTerminalKeyOnce(term, keyText)
+                                },
+                                onRequestDestructiveConfirm = { keyLabel, keyText ->
                                     haptics?.confirm()
-                                    onReplyTerminal(term, keyText)
-                                    onShowToast(sentTerminalToast)
+                                    destructiveTerminalConfirm = PendingTerminalKeyConfirm(
+                                        terminal = term,
+                                        keyLabel = keyLabel,
+                                        keyText = keyText,
+                                    )
                                 },
                                 onSnooze = if (nativeCoreActive) {
                                     { snoozeTarget = NeedsYouItemKind.HERDR_TERMINAL to term.id }
@@ -549,6 +674,8 @@ fun LiveApprovalsScreen(
                         onUnsnoozeTerminal = {
                             ops.unsnooze(NeedsYouItemKind.HERDR_TERMINAL, it.id, report(unsnoozedToast))
                         },
+                        onOpenDecision = { onOpenRoom(it.roomId) },
+                        onOpenTerminal = { onOpenTerminalDetail(it.address, it.computerId) },
                     )
                 }
             }
@@ -556,6 +683,24 @@ fun LiveApprovalsScreen(
         }
     }
 
+    destructiveTerminalConfirm?.let { pending ->
+        val term = pending.terminal
+        val confirmBody = term.blockReason?.takeIf { it.isNotBlank() }
+            ?: term.tail?.takeIf { it.isNotBlank() }
+            ?: term.title?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.terminals_detail_blocked_fallback)
+        TownConfirmSheet(
+            title = stringResource(R.string.terminals_confirm_enter_title),
+            body = confirmBody,
+            confirmLabel = stringResource(R.string.terminals_confirm_key_cta, pending.keyLabel),
+            destructive = true,
+            onDismiss = { destructiveTerminalConfirm = null },
+            onConfirm = {
+                destructiveTerminalConfirm = null
+                sendTerminalKeyOnce(term, pending.keyText)
+            },
+        )
+    }
     snoozeTarget?.let { (kind, id) ->
         SnoozePresetSheet(
             onDismiss = { snoozeTarget = null },
@@ -566,12 +711,16 @@ fun LiveApprovalsScreen(
         )
     }
     stopRunTarget?.let { run ->
-        RunStopConfirmSheet(
+        TownConfirmSheet(
+            title = stringResource(R.string.runwatch_stop_title),
             body = stringResource(
                 R.string.runwatch_stop_body_named,
                 run.agent.displayName.ifBlank { stringResource(R.string.common_default_agent) },
                 roomNames[run.roomId].orEmpty().ifBlank { run.roomId },
             ),
+            confirmLabel = stringResource(R.string.runwatch_stop_now),
+            cancelLabel = stringResource(R.string.runwatch_keep_running),
+            destructive = true,
             onDismiss = { stopRunTarget = null },
             onConfirm = {
                 stopRunTarget = null
@@ -580,14 +729,16 @@ fun LiveApprovalsScreen(
         )
     }
     stopTaskTarget?.let { task ->
-        RunStopConfirmSheet(
+        TownConfirmSheet(
             title = stringResource(R.string.runwatch_live_task_stop_title),
-            confirmLabel = stringResource(R.string.runwatch_live_task_stop_confirm),
             body = stringResource(
                 R.string.runwatch_live_task_stop_body,
                 task.title.ifBlank { task.taskId },
                 roomNames[task.originRoomId].orEmpty().ifBlank { task.originRoomId },
             ),
+            confirmLabel = stringResource(R.string.runwatch_live_task_stop_confirm),
+            cancelLabel = stringResource(R.string.runwatch_keep_running),
+            destructive = true,
             onDismiss = { stopTaskTarget = null },
             onConfirm = {
                 stopTaskTarget = null
@@ -600,12 +751,19 @@ fun LiveApprovalsScreen(
 @Composable
 private fun BlockedTerminalRow(
     terminal: BlockedTerminalDto,
+    sending: Boolean,
     onOpenDetail: () -> Unit,
     onSendKey: (String) -> Unit,
+    onRequestDestructiveConfirm: (keyLabel: String, keyText: String) -> Unit,
     onSnooze: (() -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val label = terminal.name?.takeIf { it.isNotBlank() } ?: terminal.address
+    val isDestructiveBlock = remember(terminal.blockKind) {
+        TerminalsLogic.isDestructiveBlockKind(
+            TerminalOscStatusDto(kind = terminal.blockKind.orEmpty()),
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -616,6 +774,7 @@ private fun BlockedTerminalRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = TownTheme.spacing.touchTarget)
                 .clip(RoundedCornerShape(8.dp))
                 .clickable(role = Role.Button, onClick = onOpenDetail),
             verticalAlignment = Alignment.CenterVertically,
@@ -633,11 +792,18 @@ private fun BlockedTerminalRow(
                     text = listOfNotNull(
                         terminal.computerName.takeIf { it.isNotBlank() },
                         terminal.cwd,
-                    ).joinToString(" · "),
+                    ).joinToString(" \u00B7 "),
                     style = TownTheme.typography.code.copy(fontSize = 10.5.sp),
                     color = colors.inkMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (sending) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.6.dp,
+                    color = colors.inkMuted,
                 )
             }
             TownBadge(
@@ -673,15 +839,45 @@ private fun BlockedTerminalRow(
             )
         }
 
-        // Low-profile tactile keycaps inside 44dp accessible hit height (neutral Enter per DESIGN.md 5.8)
+        // Low-profile tactile keycaps inside 44x44dp accessible hit targets; safe Enter elevated
+        // in primary ink, high-risk Enter & y styled neutrally and gated by confirmation (DESIGN.md 5.8)
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            TerminalKeycap(label = "y", onClick = { onSendKey("y\n") })
-            TerminalKeycap(label = "n", onClick = { onSendKey("n\n") })
-            TerminalKeycap(label = "Enter", onClick = { onSendKey("\n") })
-            TerminalKeycap(label = "Esc", onClick = { onSendKey("\u001b") })
+            TerminalKeycap(
+                label = "y",
+                enabled = !sending,
+                onClick = {
+                    if (isDestructiveBlock) {
+                        onRequestDestructiveConfirm("y", "y\n")
+                    } else {
+                        onSendKey("y\n")
+                    }
+                },
+            )
+            TerminalKeycap(
+                label = "n",
+                enabled = !sending,
+                onClick = { onSendKey("n\n") },
+            )
+            TerminalKeycap(
+                label = "Enter",
+                primary = !isDestructiveBlock,
+                enabled = !sending,
+                onClick = {
+                    if (isDestructiveBlock) {
+                        onRequestDestructiveConfirm("Enter", "\n")
+                    } else {
+                        onSendKey("\n")
+                    }
+                },
+            )
+            TerminalKeycap(
+                label = "Esc",
+                enabled = !sending,
+                onClick = { onSendKey("\u001b") },
+            )
         }
 
         Row(
@@ -706,28 +902,51 @@ private fun BlockedTerminalRow(
 @Composable
 private fun TerminalKeycap(
     label: String,
+    primary: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = TownTheme.colors
+    val shape = RoundedCornerShape(7.dp)
+    val bg = when {
+        !enabled -> colors.muted
+        primary -> colors.ink
+        else -> colors.surface
+    }
+    val fg = when {
+        !enabled -> colors.inkSubtle
+        primary -> colors.onPrimary
+        else -> colors.ink
+    }
+    val borderColor = when {
+        !enabled -> colors.borderHairline
+        primary -> colors.ink
+        else -> colors.borderHairline
+    }
     Box(
         modifier = Modifier
-            .height(TownTheme.spacing.touchTarget)
-            .clickable(role = Role.Button, onClick = onClick),
+            .defaultMinSize(
+                minWidth = TownTheme.spacing.touchTarget,
+                minHeight = TownTheme.spacing.touchTarget,
+            )
+            .clip(shape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
                 .height(34.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(colors.surface)
-                .border(0.75.dp, colors.borderHairline, RoundedCornerShape(7.dp))
-                .padding(horizontal = 14.dp),
+                .defaultMinSize(minWidth = 38.dp)
+                .clip(shape)
+                .background(bg)
+                .border(0.75.dp, borderColor, shape)
+                .padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = label,
                 style = TownTheme.typography.code.copy(fontWeight = FontWeight.Medium),
-                color = colors.ink,
+                color = fg,
             )
         }
     }

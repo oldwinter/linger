@@ -2,6 +2,7 @@ package dev.oldwinter.lingerx.ui.components
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
@@ -38,9 +39,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -201,6 +206,7 @@ private fun AttachmentFileRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (onShare != null) Modifier.heightIn(min = TownTheme.spacing.touchTarget) else Modifier)
             .clip(RoundedCornerShape(8.dp))
             .background(tileBackground)
             .then(
@@ -282,6 +288,22 @@ private fun AttachmentLightbox(
     )
 }
 
+internal fun clampLightboxOffset(
+    offset: Offset,
+    scale: Float,
+    containerSize: IntSize,
+): Offset {
+    if (scale <= 1f || containerSize.width <= 0 || containerSize.height <= 0) {
+        return Offset.Zero
+    }
+    val maxX = ((containerSize.width * (scale - 1f)) / 2f).coerceAtLeast(0f)
+    val maxY = ((containerSize.height * (scale - 1f)) / 2f).coerceAtLeast(0f)
+    return Offset(
+        x = offset.x.coerceIn(-maxX, maxX),
+        y = offset.y.coerceIn(-maxY, maxY),
+    )
+}
+
 /**
  * Reusable full-screen pinch-to-zoom image lightbox shared by message attachments
  * and `runtime_permission` decision screenshots. Double tap toggles zoom.
@@ -297,15 +319,29 @@ fun TownImageLightbox(
     isSharing: Boolean = false,
     onShare: (() -> Unit)? = null,
 ) {
+    val colors = TownTheme.colors
     var full by remember(cacheKey) { mutableStateOf(initialFull) }
-    LaunchedEffect(cacheKey) {
-        if (full == null) loadFull().onSuccess { full = it }
+    var loadFailed by remember(cacheKey) { mutableStateOf(false) }
+    var attempt by remember(cacheKey) { mutableIntStateOf(0) }
+    LaunchedEffect(cacheKey, attempt) {
+        if (full == null) {
+            loadFailed = false
+            loadFull()
+                .onSuccess { full = it }
+                .onFailure { loadFailed = true }
+        }
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
     val transformState = rememberTransformableState { zoomChange, panChange, _ ->
-        scale = (scale * zoomChange).coerceIn(1f, LIGHTBOX_MAX_SCALE)
-        offset = if (scale <= 1f) Offset.Zero else offset + panChange * scale
+        val nextScale = (scale * zoomChange).coerceIn(1f, LIGHTBOX_MAX_SCALE)
+        scale = nextScale
+        offset = clampLightboxOffset(
+            offset = if (nextScale <= 1f) Offset.Zero else offset + panChange,
+            scale = nextScale,
+            containerSize = containerSize,
+        )
     }
 
     Dialog(
@@ -315,7 +351,11 @@ fun TownImageLightbox(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .background(colors.viewfinderTop)
+                .onSizeChanged { newSize ->
+                    containerSize = newSize
+                    offset = clampLightboxOffset(offset, scale, newSize)
+                },
             contentAlignment = Alignment.Center,
         ) {
             val shown = full ?: preview
@@ -334,6 +374,7 @@ fun TownImageLightbox(
                                         offset = Offset.Zero
                                     } else {
                                         scale = LIGHTBOX_DOUBLE_TAP_SCALE
+                                        offset = clampLightboxOffset(offset, scale, containerSize)
                                     }
                                 },
                             )
@@ -346,8 +387,55 @@ fun TownImageLightbox(
                             translationY = offset.y
                         },
                 )
+            } else if (loadFailed) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_image,
+                        contentDescription = null,
+                        size = 28.dp,
+                        tint = colors.viewfinderInk.copy(alpha = 0.72f),
+                    )
+                    Text(
+                        text = stringResource(R.string.attachment_image_failed),
+                        style = TownTheme.typography.meta,
+                        color = colors.viewfinderInk.copy(alpha = 0.85f),
+                        textAlign = TextAlign.Center,
+                    )
+                    val retryShape = TownTheme.shapes.control
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = TownTheme.spacing.touchTarget)
+                            .clip(retryShape)
+                            .clickable(role = Role.Button) { attempt++ },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .clip(retryShape)
+                                .background(colors.viewfinderMid)
+                                .border(0.75.dp, colors.viewfinderInk.copy(alpha = 0.25f), retryShape)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.common_retry),
+                                style = TownTheme.typography.button.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.viewfinderInk,
+                            )
+                        }
+                    }
+                }
             } else {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp, color = Color.White)
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.viewfinderInk,
+                )
             }
             Row(
                 modifier = Modifier
@@ -366,14 +454,14 @@ fun TownImageLightbox(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = Color.White,
+                                color = colors.viewfinderInk,
                             )
                         }
                     } else {
                         TownCompactIconButton(
                             iconRes = R.drawable.ic_town_send_up,
                             contentDescription = stringResource(R.string.chat_actions_share_attachment_a11y, title),
-                            tint = Color.White,
+                            tint = colors.viewfinderInk,
                             onClick = onShare,
                         )
                     }
@@ -381,7 +469,7 @@ fun TownImageLightbox(
                 TownCompactIconButton(
                     iconRes = R.drawable.ic_town_close,
                     contentDescription = stringResource(R.string.attachment_lightbox_close_a11y),
-                    tint = Color.White,
+                    tint = colors.viewfinderInk,
                     onClick = onDismiss,
                 )
             }

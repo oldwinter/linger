@@ -34,6 +34,10 @@
     <!-- Common decision labels and actions -->
     <string name="decisions_requested_by">发起人：%1$s</string>
     <string name="decisions_outcome">结果：%1$s</string>
+    <string name="decisions_outcome_cancelled">已取消</string>
+    <string name="decisions_outcome_completed">已完成</string>
+    <string name="decisions_changes_one">1 项变更</string>
+    <string name="decisions_changes_count">%1$d 项变更</string>
     <string name="decisions_approve">批准</string>
     <string name="decisions_approving">批准中…</string>
     <string name="decisions_deny">拒绝</string>
@@ -103,6 +107,8 @@
     <string name="decisions_browser_use_builtin">改用内置浏览器</string>
     <string name="decisions_open_computer_perms">打开主机权限</string>
     <string name="decisions_configure_on_desktop_toast">请在设置或已配对的桌面端主机中完成配置。</string>
+    <string name="decisions_desktop_required_note">请在已配对的桌面端电脑上完成此项设置。</string>
+    <string name="decisions_desktop_apps_note">请在已配对的桌面端电脑上管理已连接应用。</string>
     <string name="decisions_connected_btn">已连接</string>
     <string name="decisions_share_links_label">分享链接（逗号分隔）</string>
     <string name="decisions_share_links_placeholder">https://github.com/...</string>
@@ -290,6 +296,7 @@
     <string name="decisions_jury_preset_cost">成本控制</string>
     <string name="decisions_jury_run_btn">发起 /jury 评审</string>
     <string name="decisions_jury_running_btn">合议推演中…</string>
+    <string name="decisions_jury_requires_host_note">连接已配对的桌面端主机后即可运行实时 /jury 评审。</string>
     <string name="decisions_jury_preview_label">单张表决卡预览</string>
     <string name="decisions_jury_post_card_btn">发送单张表决卡</string>
     <string name="decisions_jury_posting_btn">发送中…</string>

@@ -80,6 +80,8 @@ data class DocReaderUiState(
     val previewError: String? = null,
     val commentBusy: Boolean = false,
     val mutating: Boolean = false,
+    val savingContent: Boolean = false,
+    val saveConflict: Boolean = false,
     val sharing: Boolean = false,
     val error: String? = null,
 ) {
@@ -129,10 +131,14 @@ class DocsController(
     val readerState: StateFlow<DocReaderUiState> = _readerState.asStateFlow()
 
     private var previewSeq = 100
+    private val previewDocContents = mutableMapOf<String, String>()
+    private val previewDocVersions = mutableMapOf<String, List<DocVersionDto>>()
 
     private fun gateway(): DocsGateway = gatewayProvider()
 
     fun clearCaches() {
+        previewDocContents.clear()
+        previewDocVersions.clear()
         _treeState.value = DocsTreeUiState()
         _readerState.value = DocReaderUiState()
     }
@@ -272,20 +278,48 @@ class DocsController(
     fun createDocument(
         title: String,
         parentId: String? = _treeState.value.currentFolderId,
+        initialContent: String = "",
+        editableFile: Boolean = true,
         onCreated: (DocItemDto) -> Unit = {},
     ) {
         val cleanTitle = title.trim()
         val cleanParent = parentId?.trim()?.takeIf { it.isNotEmpty() }
         val gw = gateway()
         if (!gw.isActive) {
+            val seq = ++previewSeq
+            val resolvedTitle = when {
+                cleanTitle.isEmpty() -> "Untitled Note.md"
+                editableFile && !cleanTitle.substringAfterLast('/').contains('.') -> "$cleanTitle.md"
+                else -> cleanTitle
+            }
+            val now = Instant.now().toString()
+            val verId = "dv_preview_$seq"
+            val docId = "doc_preview_$seq"
+            val stem = resolvedTitle.substringBeforeLast('.').ifBlank { "Untitled Note" }
+            val body = initialContent.ifEmpty { "# $stem\n\n" }
             val created = DocItemDto(
-                id = "doc_preview_${++previewSeq}",
-                title = cleanTitle.ifBlank { "Untitled Note.md" },
-                format = "markdown",
-                representationFormat = "markdown",
+                id = docId,
+                title = resolvedTitle,
+                format = if (editableFile) "md" else "markdown",
+                representationFormat = if (editableFile) "md" else "markdown",
                 status = "active",
-                canEditNativeContent = true,
-                updatedAt = Instant.now().toString(),
+                canEditNativeContent = !editableFile,
+                updatedAt = now,
+                currentVersionId = verId,
+            )
+            previewDocContents[docId] = body
+            previewDocVersions[docId] = listOf(
+                DocVersionDto(
+                    id = verId,
+                    documentId = docId,
+                    versionNumber = 1,
+                    filename = resolvedTitle,
+                    mediaType = "text/markdown",
+                    representationFormat = created.representationFormat,
+                    sizeBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                    source = "editor",
+                    createdAt = now,
+                ),
             )
             insertLocalTreeDoc(created, cleanParent)
             showToast(strings(R.string.docs_toast_created), false)
@@ -295,10 +329,14 @@ class DocsController(
 
         _treeState.update { it.copy(mutating = true) }
         scope.launch(ioDispatcher) {
+            val idemKey = "docnew_${UUID.randomUUID().toString().replace("-", "")}"
             val resp = gw.dispatch("docs.create", buildJsonObject {
                 if (cleanTitle.isNotEmpty()) put("title", cleanTitle)
                 if (cleanParent != null) put("parent_id", cleanParent)
                 put("representation_format", "markdown")
+                if (initialContent.isNotEmpty()) put("initial_content", initialContent)
+                put("editable_file", editableFile)
+                put("idempotency_key", idemKey)
             })
             _treeState.update { it.copy(mutating = false) }
             if (resp.ok && resp.data != null) {
@@ -520,6 +558,8 @@ class DocsController(
                         detail = preview,
                         activeContent = preview.content,
                         viewingVersion = null,
+                        savingContent = false,
+                        saveConflict = false,
                         error = null,
                     )
                 }
@@ -545,6 +585,8 @@ class DocsController(
                                 detail = decoded,
                                 activeContent = decoded.content,
                                 viewingVersion = null,
+                                savingContent = false,
+                                saveConflict = false,
                                 error = null,
                             )
                         }
@@ -555,6 +597,200 @@ class DocsController(
             val msg = resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.docs_err_load_doc)
             _readerState.update { prev ->
                 if (prev.docId != cleanId) prev else prev.copy(loading = false, error = msg)
+            }
+        }
+    }
+
+    fun clearSaveError() {
+        _readerState.update { it.copy(saveConflict = false, error = null) }
+    }
+
+    fun saveDocumentContent(
+        docId: String,
+        content: String,
+        onSaved: () -> Unit = {},
+    ) {
+        val cleanId = docId.trim()
+        if (cleanId.isEmpty()) return
+        val snapshot = _readerState.value
+        if (snapshot.savingContent) return
+
+        val detail = snapshot.detail?.takeIf { it.docId == cleanId || it.docId.isBlank() }
+        val doc = detail?.document
+        val latestVersion = detail?.versions?.firstOrNull()
+        val filename = latestVersion?.filename?.takeIf { it.isNotBlank() }
+            ?: detail?.content?.filename?.takeIf { it.isNotBlank() }
+            ?: doc?.title?.takeIf { it.isNotBlank() }
+            ?: snapshot.title.ifBlank { "document.md" }
+        val reprFormat = doc?.format?.takeIf { it.isNotBlank() }
+            ?: doc?.representationFormat?.takeIf { it.isNotBlank() }
+            ?: latestVersion?.representationFormat?.takeIf { it.isNotBlank() }
+            ?: if (snapshot.mediaKind == DocMediaKind.CODE) "file" else "md"
+        val mediaType = detail?.content?.mime?.takeIf { it.isNotBlank() }
+            ?: latestVersion?.mediaType?.takeIf { it.isNotBlank() }
+            ?: if (snapshot.mediaKind == DocMediaKind.CODE) "text/plain" else "text/markdown"
+
+        val gw = gateway()
+        if (!gw.isActive) {
+            val now = Instant.now().toString()
+            val seq = ++previewSeq
+            val existingVersions = detail?.versions ?: previewDocVersions[cleanId].orEmpty()
+            val nextVerNum = (existingVersions.maxOfOrNull { it.versionNumber } ?: 0) + 1
+            val newVerId = "dv_preview_$seq"
+            val sizeBytes = content.toByteArray(Charsets.UTF_8).size.toLong()
+            val newVer = DocVersionDto(
+                id = newVerId,
+                documentId = cleanId,
+                versionNumber = nextVerNum,
+                filename = filename,
+                mediaType = mediaType,
+                representationFormat = reprFormat,
+                sizeBytes = sizeBytes,
+                source = "editor",
+                createdAt = now,
+            )
+            val updatedVersions = listOf(newVer) + existingVersions.filterNot { it.id == newVerId }
+            val updatedDoc = (doc ?: DocItemDto(id = cleanId, title = filename, format = reprFormat, representationFormat = reprFormat, status = "active"))
+                .copy(updatedAt = now, currentVersionId = newVerId)
+            val updatedContent = (detail?.content ?: DocContentDto(kind = snapshot.mediaKind.wireValue, mime = mediaType))
+                .copy(
+                    text = content,
+                    sizeBytes = sizeBytes,
+                    truncated = false,
+                    versionId = newVerId,
+                    filename = filename,
+                )
+            previewDocContents[cleanId] = content
+            previewDocVersions[cleanId] = updatedVersions
+            val updatedDetail = (detail ?: DocDetailDto(docId = cleanId)).copy(
+                document = updatedDoc,
+                content = updatedContent,
+                versions = updatedVersions,
+                currentVersionId = newVerId,
+            )
+            _readerState.update { prev ->
+                if (prev.docId != cleanId) {
+                    prev
+                } else {
+                    prev.copy(
+                        detail = updatedDetail,
+                        activeContent = updatedContent,
+                        viewingVersion = null,
+                        savingContent = false,
+                        saveConflict = false,
+                        error = null,
+                    )
+                }
+            }
+            applyLocalDocUpdate(updatedDoc)
+            showToast(strings(R.string.docs_toast_saved), false)
+            onSaved()
+            return
+        }
+
+        val expectedVersionId = detail?.effectiveCurrentVersionId().orEmpty()
+        val idempotencyKey = "docsave_${UUID.randomUUID().toString().replace("-", "")}"
+        _readerState.update { it.copy(savingContent = true, saveConflict = false, error = null) }
+
+        scope.launch(ioDispatcher) {
+            val resp = gw.dispatch("docs.saveContent", buildJsonObject {
+                put("doc_id", cleanId)
+                put("content", content)
+                if (expectedVersionId.isNotEmpty()) put("expected_current_version_id", expectedVersionId)
+                if (filename.isNotBlank()) put("filename", filename)
+                if (reprFormat.isNotBlank()) put("representation_format", reprFormat)
+                if (mediaType.isNotBlank()) put("media_type", mediaType)
+                put("idempotency_key", idempotencyKey)
+            })
+
+            if (resp.ok && resp.data != null) {
+                val decoded = runCatching {
+                    CoreBridgeJson.decodeFromJsonElement<DocSaveContentResponseDto>(resp.data)
+                }.getOrNull()
+                if (decoded != null) {
+                    val savedVersion = decoded.version
+                    val newVersionId = savedVersion?.id?.takeIf { it.isNotBlank() }
+                        ?: decoded.content?.versionId?.takeIf { it.isNotBlank() }
+                        ?: expectedVersionId
+                    val resolvedContent = decoded.content ?: (snapshot.effectiveContent ?: DocContentDto(
+                        kind = snapshot.mediaKind.wireValue,
+                        mime = mediaType,
+                    )).copy(
+                        text = content,
+                        sizeBytes = content.toByteArray(Charsets.UTF_8).size.toLong(),
+                        truncated = false,
+                        versionId = newVersionId,
+                        filename = filename,
+                    )
+                    var mergedDocForTree: DocItemDto? = null
+                    _readerState.update { prev ->
+                        if (prev.docId != cleanId) {
+                            prev.copy(savingContent = false)
+                        } else {
+                            val prevDetail = prev.detail ?: DocDetailDto(docId = cleanId)
+                            val mergedDoc = (decoded.document ?: prevDetail.document)?.let { base ->
+                                if (newVersionId.isNotBlank()) base.copy(currentVersionId = newVersionId) else base
+                            }
+                            mergedDocForTree = mergedDoc
+                            val mergedVersions = if (savedVersion != null && savedVersion.id.isNotBlank()) {
+                                listOf(savedVersion) + prevDetail.versions.filterNot { it.id == savedVersion.id }
+                            } else {
+                                prevDetail.versions
+                            }
+                            val nextDetail = prevDetail.copy(
+                                document = mergedDoc,
+                                content = resolvedContent,
+                                versions = mergedVersions,
+                                currentVersionId = newVersionId.ifBlank { prevDetail.currentVersionId },
+                            )
+                            prev.copy(
+                                initialTitle = mergedDoc?.title?.takeIf { it.isNotBlank() } ?: prev.initialTitle,
+                                detail = nextDetail,
+                                activeContent = resolvedContent,
+                                viewingVersion = null,
+                                savingContent = false,
+                                saveConflict = false,
+                                error = null,
+                            )
+                        }
+                    }
+                    mergedDocForTree?.let { applyLocalDocUpdate(it) }
+                    refreshScopes(listOf("library"))
+                    withContext(mainDispatcher) {
+                        showToast(strings(R.string.docs_toast_saved), false)
+                        onSaved()
+                    }
+                    return@launch
+                }
+            }
+
+            if (resp.code.equals("VERSION_CONFLICT", ignoreCase = true)) {
+                val conflictMsg = strings(R.string.docs_err_save_conflict)
+                _readerState.update { prev ->
+                    if (prev.docId != cleanId) {
+                        prev.copy(savingContent = false)
+                    } else {
+                        prev.copy(
+                            savingContent = false,
+                            saveConflict = true,
+                            error = conflictMsg,
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            val errMsg = resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.docs_err_save)
+            _readerState.update { prev ->
+                if (prev.docId != cleanId) {
+                    prev.copy(savingContent = false)
+                } else {
+                    prev.copy(
+                        savingContent = false,
+                        saveConflict = false,
+                        error = errMsg,
+                    )
+                }
             }
         }
     }
@@ -932,7 +1168,7 @@ class DocsController(
         }
     }
 
-    private fun applyLocalRename(doc: DocItemDto) {
+    private fun applyLocalDocUpdate(doc: DocItemDto) {
         _treeState.update { st ->
             val updatedTrees = st.treesByKey.mapValues { (_, tree) ->
                 tree.copy(
@@ -948,6 +1184,10 @@ class DocsController(
             }
             st.copy(treesByKey = updatedTrees)
         }
+    }
+
+    private fun applyLocalRename(doc: DocItemDto) {
+        applyLocalDocUpdate(doc)
         _readerState.update { prev ->
             if (prev.docId != doc.id) {
                 prev
@@ -1023,6 +1263,7 @@ class DocsController(
             status = "active",
             canEditNativeContent = true,
             updatedAt = now,
+            currentVersionId = "dv_preview_doc_1",
         )
         val doc2 = DocItemDto(
             id = "doc_2",
@@ -1031,6 +1272,7 @@ class DocsController(
             representationFormat = "file",
             status = "active",
             updatedAt = now,
+            currentVersionId = "dv_preview_doc_2",
         )
         val doc3 = DocItemDto(
             id = "doc_3",
@@ -1039,6 +1281,7 @@ class DocsController(
             representationFormat = "file",
             status = "active",
             updatedAt = now,
+            currentVersionId = "dv_preview_doc_3",
         )
         return when (view) {
             DocsTreeView.MY -> DocsTreeResponseDto(
@@ -1073,11 +1316,29 @@ class DocsController(
         val now = "2026-12-09T10:00:00Z"
         val title = initialTitle.ifBlank { "Document $docId" }
         val kind = DocContentClassifier.classify(filename = title)
-        val body = when (kind) {
+        val body = previewDocContents[docId] ?: when (kind) {
             DocMediaKind.CODE -> "package main\n\nfunc main() {\n\tprintln(\"LingerX\")\n}\n"
             DocMediaKind.HTML -> "<!doctype html><html><body><h2>$title</h2><p>Sandboxed HTML preview.</p></body></html>"
             else -> "# $title\n\nOffline preview document content.\n"
         }
+        val versions = previewDocVersions[docId]?.takeIf { it.isNotEmpty() } ?: listOf(
+            DocVersionDto(
+                id = "dv_preview_$docId",
+                documentId = docId,
+                versionNumber = 1,
+                filename = title,
+                mediaType = when (kind) {
+                    DocMediaKind.HTML -> "text/html"
+                    DocMediaKind.CODE -> "text/plain"
+                    else -> "text/markdown"
+                },
+                representationFormat = kind.wireValue,
+                sizeBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                source = "editor",
+                createdAt = now,
+            ),
+        )
+        val latestVerId = versions.first().id
         val doc = DocItemDto(
             id = docId,
             title = title,
@@ -1085,6 +1346,7 @@ class DocsController(
             representationFormat = kind.wireValue,
             status = "active",
             updatedAt = now,
+            currentVersionId = latestVerId,
         )
         return DocDetailDto(
             docId = docId,
@@ -1097,23 +1359,13 @@ class DocsController(
                     else -> "text/markdown"
                 },
                 text = body,
-                sizeBytes = body.length.toLong(),
-                versionId = "dv_preview_1",
+                sizeBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                versionId = latestVerId,
                 filename = title,
             ),
-            versions = listOf(
-                DocVersionDto(
-                    id = "dv_preview_1",
-                    documentId = docId,
-                    versionNumber = 1,
-                    filename = title,
-                    mediaType = "text/markdown",
-                    sizeBytes = body.length.toLong(),
-                    source = "editor",
-                    createdAt = now,
-                ),
-            ),
+            versions = versions,
             demo = true,
+            currentVersionId = latestVerId,
         )
     }
 

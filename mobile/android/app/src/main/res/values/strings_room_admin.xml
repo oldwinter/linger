@@ -26,6 +26,7 @@
     <string name="room_admin_members_empty">No members loaded.</string>
     <string name="room_admin_members_add_title">Add members &amp; agents</string>
     <string name="room_admin_members_add_search">Filter workspace people and agents</string>
+    <string name="room_admin_members_search_empty">No matching members</string>
     <string name="room_admin_members_add_btn">Add</string>
     <string name="room_admin_members_remove_btn">Remove</string>
     <string name="room_admin_members_remove_title">Remove %1$s?</string>
@@ -40,6 +41,7 @@
     <string name="room_admin_pins_empty">No pinned messages yet.</string>
     <string name="room_admin_pins_copy_a11y">Copy pinned message</string>
     <string name="room_admin_pins_jump">Jump</string>
+    <string name="room_admin_pins_unpin">Unpin</string>
     <string name="room_admin_pins_not_loaded_toast">Pinned message is outside the loaded window.</string>
 
     <string name="room_admin_docs_title">Room documents (%1$d)</string>

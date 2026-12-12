@@ -78,10 +78,10 @@ class RoomsSearchModelsTest {
 
     @Test
     fun `search hit targets`() {
-        assertEquals(SearchTarget.Room("r1"), GlobalSearch.targetOf(SearchHitDto(kind = "message", entityId = "m", roomId = "r1")))
-        assertEquals(SearchTarget.Room("r2"), GlobalSearch.targetOf(SearchHitDto(kind = "room", entityId = "r2")))
+        assertEquals(SearchTarget.Room("r1", focusMessageId = "m"), GlobalSearch.targetOf(SearchHitDto(kind = "message", entityId = "m", roomId = "r1")))
+        assertEquals(SearchTarget.Room("r2", focusMessageId = null), GlobalSearch.targetOf(SearchHitDto(kind = "room", entityId = "r2")))
         assertEquals(SearchTarget.None, GlobalSearch.targetOf(SearchHitDto(kind = "message", entityId = "m")))
-        assertEquals(SearchTarget.Work, GlobalSearch.targetOf(SearchHitDto(kind = "work_item", entityId = "w")))
+        assertEquals(SearchTarget.Work(entityId = "w", kind = "work_item"), GlobalSearch.targetOf(SearchHitDto(kind = "work_item", entityId = "w")))
         assertEquals(SearchTarget.Document("d", "Plan"), GlobalSearch.targetOf(SearchHitDto(kind = "document", entityId = "d", title = "Plan")))
         assertEquals(SearchTarget.None, GlobalSearch.targetOf(SearchHitDto(kind = "document", entityId = "")))
     }

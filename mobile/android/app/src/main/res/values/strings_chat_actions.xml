@@ -46,4 +46,11 @@
     <string name="chat_actions_share_chooser_title">Share attachment</string>
     <string name="chat_actions_share_failed">Couldn\'t download attachment</string>
     <string name="chat_actions_share_unavailable">Sharing requires an active host connection</string>
+
+    <!-- Chat stream jump-to-bottom, status banners, and inline mentions -->
+    <string name="chat_actions_scroll_to_bottom_a11y">Jump to latest messages</string>
+    <string name="chat_actions_new_messages_count">%1$d new</string>
+    <string name="chat_actions_archived_banner">This room is archived and read-only.</string>
+    <string name="chat_actions_left_banner">You left this room. Rejoin to keep up with updates.</string>
+    <string name="chat_actions_mention_inline_label">Mention</string>
 </resources>

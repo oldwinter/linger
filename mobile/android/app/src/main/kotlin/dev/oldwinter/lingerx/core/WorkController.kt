@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -42,6 +41,19 @@ object PreviewWorkCoreGateway : WorkCoreGateway {
 fun workCoreGateway(nativeCoreActive: Boolean): WorkCoreGateway =
     if (nativeCoreActive) NativeWorkCoreGateway else PreviewWorkCoreGateway
 
+/**
+ * Display status for today's Pocket Note scratchpad, distinguishing quiet local
+ * typing/debouncing ([DIRTY]) from an actual write in flight ([SAVING]).
+ */
+enum class PocketDisplaySaveStatus {
+    SAVED,
+    DIRTY,
+    SAVING,
+    SAVED_OFFLINE,
+    CONFLICT,
+    ERROR,
+}
+
 data class WorkUiState(
     // Issues
     val issues: List<WorkItemRecordDto> = emptyList(),
@@ -57,7 +69,9 @@ data class WorkUiState(
     val detail: WorkItemDetailDto? = null,
     val detailLoading: Boolean = false,
     val detailActionBusy: Boolean = false,
+    val commentBusy: Boolean = false,
     val detailError: String? = null,
+    val pendingArchiveUndo: WorkItemRecordDto? = null,
 
     // Routines
     val routines: List<RoutineRecordDto> = emptyList(),
@@ -97,6 +111,15 @@ data class WorkUiState(
             pocketSaveStatus == PocketSaveStatus.CONFLICT ||
             pocketSaveStatus == PocketSaveStatus.ERROR ||
             pocketOutboxPending > 0
+
+    val pocketDisplaySaveStatus: PocketDisplaySaveStatus
+        get() = when (pocketSaveStatus) {
+            PocketSaveStatus.CONFLICT -> PocketDisplaySaveStatus.CONFLICT
+            PocketSaveStatus.ERROR -> PocketDisplaySaveStatus.ERROR
+            PocketSaveStatus.SAVING -> PocketDisplaySaveStatus.SAVING
+            PocketSaveStatus.SAVED_OFFLINE -> PocketDisplaySaveStatus.SAVED_OFFLINE
+            PocketSaveStatus.SAVED -> if (pocketDirty) PocketDisplaySaveStatus.DIRTY else PocketDisplaySaveStatus.SAVED
+        }
 }
 
 /**
@@ -110,6 +133,7 @@ class WorkController(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
     private val pocketDebounceMs: Long = 650L,
+    private val onActionToast: ((message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
 ) {
     private val _state = MutableStateFlow(WorkUiState())
     val state: StateFlow<WorkUiState> = _state.asStateFlow()
@@ -148,6 +172,10 @@ class WorkController(
 
     fun clearDetailError() {
         _state.update { it.copy(detailError = null) }
+    }
+
+    fun dismissArchiveUndo() {
+        _state.update { it.copy(pendingArchiveUndo = null) }
     }
 
     fun refreshIssues() {
@@ -284,6 +312,7 @@ class WorkController(
                 ),
                 detailLoading = gateway.isActive,
                 detailActionBusy = false,
+                commentBusy = false,
                 detailError = null,
             )
         }
@@ -297,6 +326,7 @@ class WorkController(
                 detail = null,
                 detailLoading = false,
                 detailActionBusy = false,
+                commentBusy = false,
                 detailError = null,
             )
         }
@@ -456,6 +486,8 @@ class WorkController(
     fun toggleArchiveIssue(
         item: WorkItemRecordDto,
         successToast: String,
+        undoLabel: String = "",
+        undoSuccessToast: String = "",
     ) {
         val archiving = !item.isArchived
         if (!gateway.isActive) {
@@ -465,7 +497,13 @@ class WorkController(
                 updatedAt = Instant.now().toString(),
             )
             applyUpdatedWorkItem(updated)
-            onToast(successToast, false)
+            emitArchiveFeedback(
+                archiving = archiving,
+                updated = updated,
+                successToast = successToast,
+                undoLabel = undoLabel,
+                undoSuccessToast = undoSuccessToast,
+            )
             return
         }
 
@@ -485,12 +523,48 @@ class WorkController(
             if (resp.ok && updated != null) {
                 applyUpdatedWorkItem(updated)
                 _state.update { it.copy(detailActionBusy = false) }
-                withContext(mainDispatcher) { onToast(successToast, false) }
+                withContext(mainDispatcher) {
+                    emitArchiveFeedback(
+                        archiving = archiving,
+                        updated = updated,
+                        successToast = successToast,
+                        undoLabel = undoLabel,
+                        undoSuccessToast = undoSuccessToast,
+                    )
+                }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update archive status"
                 _state.update { it.copy(detailActionBusy = false, detailError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
+        }
+    }
+
+    private fun emitArchiveFeedback(
+        archiving: Boolean,
+        updated: WorkItemRecordDto,
+        successToast: String,
+        undoLabel: String,
+        undoSuccessToast: String,
+    ) {
+        if (!archiving) {
+            _state.update { it.copy(pendingArchiveUndo = null) }
+            onToast(successToast, false)
+            return
+        }
+        val actionCallback = onActionToast
+        if (actionCallback != null && undoLabel.isNotBlank()) {
+            _state.update { it.copy(pendingArchiveUndo = null) }
+            actionCallback(successToast, undoLabel) {
+                toggleArchiveIssue(
+                    item = updated,
+                    successToast = undoSuccessToast.ifBlank { successToast },
+                )
+            }
+        } else if (undoLabel.isNotBlank()) {
+            _state.update { it.copy(pendingArchiveUndo = updated) }
+        } else {
+            onToast(successToast, false)
         }
     }
 
@@ -610,7 +684,7 @@ class WorkController(
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
+        _state.update { it.copy(commentBusy = true, detailError = null) }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.comment.create",
@@ -630,12 +704,12 @@ class WorkController(
                     } else {
                         cur
                     }
-                    prev.copy(detail = nextDetail, detailActionBusy = false)
+                    prev.copy(detail = nextDetail, commentBusy = false)
                 }
                 withContext(mainDispatcher) { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not post comment"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
+                _state.update { it.copy(commentBusy = false, detailError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
         }
@@ -657,7 +731,7 @@ class WorkController(
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
+        _state.update { it.copy(commentBusy = true, detailError = null) }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.comment.update",
@@ -673,11 +747,11 @@ class WorkController(
             }
             if (resp.ok && updated != null) {
                 replaceDetailComment(workItemId, updated)
-                _state.update { it.copy(detailActionBusy = false) }
+                _state.update { it.copy(commentBusy = false) }
                 withContext(mainDispatcher) { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update comment"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
+                _state.update { it.copy(commentBusy = false, detailError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
         }
@@ -686,13 +760,15 @@ class WorkController(
     fun deleteComment(
         workItemId: String,
         comment: WorkItemCommentDto,
+        onSuccess: () -> Unit = {},
     ) {
         if (!gateway.isActive) {
             replaceDetailComment(workItemId, comment.copy(deletedAt = Instant.now().toString()))
+            onSuccess()
             return
         }
 
-        _state.update { it.copy(detailActionBusy = true, detailError = null) }
+        _state.update { it.copy(commentBusy = true, detailError = null) }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.comment.delete",
@@ -707,10 +783,11 @@ class WorkController(
             }
             if (resp.ok) {
                 replaceDetailComment(workItemId, deleted ?: comment.copy(deletedAt = Instant.now().toString()))
-                _state.update { it.copy(detailActionBusy = false) }
+                _state.update { it.copy(commentBusy = false) }
+                withContext(mainDispatcher) { onSuccess() }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not delete comment"
-                _state.update { it.copy(detailActionBusy = false, detailError = msg) }
+                _state.update { it.copy(commentBusy = false, detailError = msg) }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
         }
@@ -857,7 +934,11 @@ class WorkController(
         }
     }
 
-    fun toggleRoutineEnabled(rt: RoutineRecordDto, enabled: Boolean) {
+    fun toggleRoutineEnabled(
+        rt: RoutineRecordDto,
+        enabled: Boolean,
+        successToast: String = "",
+    ) {
         if (_state.value.routineBusyId != null) return
         if (!gateway.isActive) {
             _state.update { prev ->
@@ -865,10 +946,19 @@ class WorkController(
                     routines = upsertRoutine(prev.routines, rt.copy(enabled = enabled, revision = rt.revision + 1)),
                 )
             }
+            if (successToast.isNotBlank()) onToast(successToast, false)
             return
         }
 
-        _state.update { it.copy(routineBusyId = rt.id, routinesError = null) }
+        // Optimistically flip the switch so the toggle responds immediately, with rollback on failure.
+        val optimistic = rt.copy(enabled = enabled)
+        _state.update { prev ->
+            prev.copy(
+                routines = upsertRoutine(prev.routines, optimistic),
+                routineBusyId = rt.id,
+                routinesError = null,
+            )
+        }
         scope.launch(ioDispatcher) {
             val resp = gateway.dispatch(
                 "work.routine.update",
@@ -885,9 +975,18 @@ class WorkController(
                 _state.update { prev ->
                     prev.copy(routines = upsertRoutine(prev.routines, updated), routineBusyId = null)
                 }
+                if (successToast.isNotBlank()) {
+                    withContext(mainDispatcher) { onToast(successToast, false) }
+                }
             } else {
                 val msg = resp.message?.takeIf { it.isNotBlank() } ?: "Could not update routine"
-                _state.update { it.copy(routineBusyId = null, routinesError = msg) }
+                _state.update { prev ->
+                    prev.copy(
+                        routines = upsertRoutine(prev.routines, rt),
+                        routineBusyId = null,
+                        routinesError = msg,
+                    )
+                }
                 withContext(mainDispatcher) { onToast(msg, true) }
             }
         }
@@ -1030,11 +1129,17 @@ class WorkController(
     fun onPocketDraftChanged(newText: String) {
         pocketSaveSeq += 1
         val seq = pocketSaveSeq
+        // Keep pocketSaveStatus out of SAVING while debouncing so the status pill shows
+        // quiet "Unsaved" instead of flickering "Saving" on every keystroke.
         _state.update {
             it.copy(
                 pocketDraft = newText,
                 pocketDirty = true,
-                pocketSaveStatus = PocketSaveStatus.SAVING,
+                pocketSaveStatus = if (it.pocketSaveStatus == PocketSaveStatus.CONFLICT) {
+                    PocketSaveStatus.CONFLICT
+                } else {
+                    PocketSaveStatus.SAVED
+                },
                 pocketError = null,
             )
         }
@@ -1133,6 +1238,14 @@ class WorkController(
                 }
             }
             return
+        }
+
+        _state.update { prev ->
+            if (pocketSaveSeq != seq) {
+                prev
+            } else {
+                prev.copy(pocketSaveStatus = PocketSaveStatus.SAVING, pocketError = null)
+            }
         }
 
         val expected = if (forceOverwrite) null else _state.value.pocketExpectedUpdatedAt

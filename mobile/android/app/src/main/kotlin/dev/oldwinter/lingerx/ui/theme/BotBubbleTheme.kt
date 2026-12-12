@@ -23,10 +23,10 @@ data class BotBubblePalette(
 object BotBubbleTheme {
     private const val MIN_AA_CONTRAST = 4.5
 
-    private val lightDarkInk = Color(0xFF1A1A16)
-    private val lightWhiteInk = Color(0xFFFFFFFF)
-    private val darkWhiteInk = Color(0xFFF7F7F3)
-    private val darkDarkInk = Color(0xFF161614)
+    private val lightDarkInk = TownLightColors.ink
+    private val lightWhiteInk = TownLightColors.onPrimary
+    private val darkWhiteInk = TownLightColors.canvas
+    private val darkDarkInk = TownDarkColors.onPrimary
 
     private val darkSurfaceRgb = doubleArrayOf(24.0, 24.0, 21.0)
     private val darkNeonMixRgb = doubleArrayOf(30.0, 30.0, 27.0)
@@ -77,7 +77,7 @@ object BotBubbleTheme {
             return BotBubblePalette(
                 background = rgbToColor(finalRgb),
                 ink = if (isLight) lightDarkInk else lightWhiteInk,
-                borderColor = if (finalLum > 0.78) Color(0x1F1A1A16) else null,
+                borderColor = if (finalLum > 0.78) TownLightColors.ink.copy(alpha = 0.12f) else null,
                 isLightSurface = isLight,
             )
         }
@@ -101,7 +101,7 @@ object BotBubbleTheme {
         return BotBubblePalette(
             background = rgbToColor(calibrated),
             ink = if (isLight) darkDarkInk else darkWhiteInk,
-            borderColor = Color(0x1AFFFFFF),
+            borderColor = TownLightColors.onPrimary.copy(alpha = 0.10f),
             isLightSurface = isLight,
         )
     }

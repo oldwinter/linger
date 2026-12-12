@@ -286,6 +286,43 @@ class RoomAdminController(
         }
     }
 
+    fun unpinMessage(roomId: String, messageId: String, onSuccess: () -> Unit = {}) {
+        val cleanRoom = roomId.trim()
+        val cleanMsg = messageId.trim()
+        if (cleanRoom.isEmpty() || cleanMsg.isEmpty()) return
+
+        if (!nativeActive) {
+            _inspector.update { prev ->
+                val cur = prev.inspect ?: return@update prev
+                prev.copy(inspect = cur.copy(pins = cur.pins.filterNot { it.id == cleanMsg }))
+            }
+            showToast(strings(R.string.chat_actions_unpinned_toast), null, false, null)
+            onSuccess()
+            return
+        }
+
+        _inspector.update { it.copy(error = null) }
+        scope.launch(ioDispatcher) {
+            val resp = dispatch(
+                "rooms.unpinMessage",
+                buildJsonObject {
+                    put("room_id", cleanRoom)
+                    put("message_id", cleanMsg)
+                },
+            )
+            if (resp.ok) {
+                refresh(listOf("room:$cleanRoom"))
+                loadInspector(cleanRoom, preserveCreatedShare = true)
+                showToast(strings(R.string.chat_actions_unpinned_toast), null, false, null)
+                onSuccess()
+            } else {
+                val msg = resp.message?.takeIf { it.isNotBlank() } ?: strings(R.string.room_admin_action_failed)
+                _inspector.update { it.copy(error = msg) }
+                showToast(msg, null, true, null)
+            }
+        }
+    }
+
     fun createShare(roomId: String) {
         val cleanRoom = roomId.trim()
         if (cleanRoom.isEmpty()) return

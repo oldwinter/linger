@@ -537,6 +537,7 @@ class LiveKitVoiceMediaController(
                 partialUserTranscript = "",
                 activeReplySubtitle = "",
                 agentReplyInterrupted = false,
+                micPermanentlyDenied = false,
             )
         }
     }
@@ -592,6 +593,7 @@ class LiveKitVoiceMediaController(
                         sessionId = session.sessionId,
                         policyReason = route.reason,
                         fallbackPurpose = route.fallbackPurpose,
+                        micPermanentlyDenied = false,
                         errorCode = null,
                         errorMessage = null,
                     )
@@ -611,6 +613,7 @@ class LiveKitVoiceMediaController(
                         sessionId = session.sessionId,
                         policyReason = null,
                         fallbackPurpose = null,
+                        micPermanentlyDenied = false,
                         errorCode = route.code,
                         errorMessage = null,
                     )
@@ -648,6 +651,7 @@ class LiveKitVoiceMediaController(
                             fallbackPurpose = null,
                             errorCode = null,
                             errorMessage = null,
+                            micPermanentlyDenied = false,
                         )
                     }
                     return
@@ -662,6 +666,7 @@ class LiveKitVoiceMediaController(
         val route = activeRoute as? VoiceSessionRoute.RealLiveKit ?: return
         if (usingDemo) return
         if (granted) {
+            _state.update { it.copy(micPermanentlyDenied = false) }
             val phase = _state.value.phase
             if (phase == VoiceSessionPhase.PERMISSION_REQUIRED ||
                 phase == VoiceSessionPhase.PERMISSION_DENIED ||
@@ -679,6 +684,7 @@ class LiveKitVoiceMediaController(
                     audioLevel = 0f,
                     errorCode = if (permanentlyDenied) "PERMISSION_PERMANENTLY_DENIED" else "PERMISSION_DENIED",
                     errorMessage = null,
+                    micPermanentlyDenied = permanentlyDenied,
                 )
             }
         }
@@ -779,6 +785,7 @@ class LiveKitVoiceMediaController(
                 partialUserTranscript = "",
                 activeReplySubtitle = "",
                 agentReplyInterrupted = false,
+                micPermanentlyDenied = false,
             )
         }
 
@@ -1324,6 +1331,7 @@ class LiveKitVoiceMediaController(
                     activeAgentCaption = "",
                     policyReason = null,
                     fallbackPurpose = null,
+                    micPermanentlyDenied = false,
                     errorCode = null,
                     errorMessage = null,
                     captionHistory = emptyList(),

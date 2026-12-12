@@ -31,8 +31,11 @@ import dev.oldwinter.lingerx.core.SettingsDepthController
 import dev.oldwinter.lingerx.core.SettingsRulesState
 import dev.oldwinter.lingerx.core.partitionProactiveRules
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSheetActionRow
 import dev.oldwinter.lingerx.ui.components.TownTextField
@@ -83,15 +86,16 @@ fun SettingsRulesScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadRules() },
             )
         }
 
-        // Shadow Rule Review
-        if (partitioned.shadow.isNotEmpty() || state.divergences.isNotEmpty()) {
+        // Shadow Rule Review — only render when candidate shadow rules exist
+        if (partitioned.shadow.isNotEmpty()) {
             SettingsDepthCard(
                 title = stringResource(R.string.sdepth_rules_shadow_title, partitioned.shadow.size),
                 subtitle = stringResource(R.string.sdepth_rules_shadow_sub),
@@ -136,14 +140,16 @@ fun SettingsRulesScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            SettingsDepthCompactButton(
+                            TownCompactButton(
                                 label = stringResource(R.string.sdepth_rules_promote),
                                 primary = true,
+                                loading = busy,
                                 enabled = !busy && state.busyRuleId == null,
+                                fillWidth = true,
                                 onClick = { controller.promoteRule(rule.id, promotedToast) },
                                 modifier = Modifier.weight(1f),
                             )
-                            SettingsDepthCompactButton(
+                            TownCompactButton(
                                 label = stringResource(R.string.sdepth_rules_dismiss),
                                 destructive = true,
                                 enabled = !busy && state.busyRuleId == null,
@@ -156,10 +162,11 @@ fun SettingsRulesScreen(
             }
         }
 
-        // Active Rules
+        // Active Rules — clean flush rows inside SettingsDepthCard
         SettingsDepthCard(
             title = stringResource(R.string.sdepth_rules_active_title, partitioned.active.size),
             subtitle = stringResource(R.string.sdepth_rules_active_sub),
+            spacing = 8.dp,
         ) {
             if (partitioned.active.isEmpty()) {
                 Text(
@@ -168,17 +175,16 @@ fun SettingsRulesScreen(
                     color = colors.inkMuted,
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    partitioned.active.forEach { rule ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    partitioned.active.forEachIndexed { index, rule ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         val busy = state.busyRuleId != null
-                        val shape = RoundedCornerShape(10.dp)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(shape)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, shape)
-                                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                .padding(vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
@@ -192,7 +198,7 @@ fun SettingsRulesScreen(
                                     color = colors.ink,
                                     modifier = Modifier
                                         .weight(1f)
-                                        .padding(top = 4.dp),
+                                        .padding(top = 6.dp),
                                 )
                                 TownCompactIconButton(
                                     iconRes = R.drawable.ic_town_more_horiz,
@@ -210,7 +216,6 @@ fun SettingsRulesScreen(
                                         R.string.sdepth_rules_source_prefix,
                                         ruleSourceLabel(rule.source),
                                     ),
-                                    backgroundColor = colors.surface,
                                 )
                                 TownBadge(
                                     label = stringResource(
@@ -218,13 +223,11 @@ fun SettingsRulesScreen(
                                         ruleMandateLabel(rule.mandate),
                                     ),
                                     dotColor = colors.infoDot,
-                                    backgroundColor = colors.surface,
                                 )
                                 if (rule.pinned) {
                                     TownBadge(
                                         label = stringResource(R.string.sdepth_rules_pinned),
                                         dotColor = colors.successDot,
-                                        backgroundColor = colors.surface,
                                     )
                                 }
                             }
@@ -237,7 +240,8 @@ fun SettingsRulesScreen(
 
     RulesSheets(
         sheet = sheet,
-        busy = state.busyRuleId != null,
+        busyRuleId = state.busyRuleId,
+        controller = controller,
         onChangeSheet = { sheet = it },
         onPinToggle = { rule -> controller.toggleRulePin(rule.id, !rule.pinned) },
         onSetMandate = { rule, mandate -> controller.setRuleMandate(rule.id, mandate, mandateToast) },
@@ -251,13 +255,15 @@ fun SettingsRulesScreen(
 @Composable
 private fun RulesSheets(
     sheet: RulesSheet?,
-    busy: Boolean,
+    busyRuleId: String?,
+    controller: SettingsDepthController,
     onChangeSheet: (RulesSheet?) -> Unit,
     onPinToggle: (ProactiveRuleDto) -> Unit,
     onSetMandate: (ProactiveRuleDto, String) -> Unit,
     onEditSubmit: (ProactiveRuleDto, String) -> Unit,
     onDelete: (ProactiveRuleDto) -> Unit,
 ) {
+    val busy = busyRuleId != null
     val dismiss = { onChangeSheet(null) }
     when (sheet) {
         null -> Unit
@@ -331,8 +337,9 @@ private fun RulesSheets(
             val rule = sheet.rule
             var draft by remember(rule.id) { mutableStateOf(rule.text) }
             TownModalSheet(
-                onDismissRequest = dismiss,
+                onDismissRequest = { if (!busy) dismiss() },
                 title = stringResource(R.string.sdepth_rules_edit_title),
+                scrollable = true,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     TownTextField(
@@ -354,30 +361,28 @@ private fun RulesSheets(
             }
         }
 
-        is RulesSheet.ConfirmDelete -> SettingsDepthConfirmSheet(
+        is RulesSheet.ConfirmDelete -> SettingsDepthAsyncConfirmSheet(
+            sheetKey = "delete:${sheet.rule.id}",
             title = stringResource(R.string.sdepth_rules_delete_title),
             body = sheet.rule.text,
             confirmLabel = stringResource(R.string.sdepth_rules_delete_btn),
             destructive = true,
-            loading = busy,
+            isBusy = busyRuleId == sheet.rule.id,
+            isStillBusyNow = { controller.state.value.rules.busyRuleId == sheet.rule.id },
             onDismiss = dismiss,
-            onConfirm = {
-                dismiss()
-                onDelete(sheet.rule)
-            },
+            onConfirm = { onDelete(sheet.rule) },
         )
 
-        is RulesSheet.ConfirmDismissShadow -> SettingsDepthConfirmSheet(
+        is RulesSheet.ConfirmDismissShadow -> SettingsDepthAsyncConfirmSheet(
+            sheetKey = "dismiss:${sheet.rule.id}",
             title = stringResource(R.string.sdepth_rules_dismiss_title),
             body = stringResource(R.string.sdepth_rules_dismiss_body, sheet.rule.text),
             confirmLabel = stringResource(R.string.sdepth_rules_dismiss_confirm),
             destructive = true,
-            loading = busy,
+            isBusy = busyRuleId == sheet.rule.id,
+            isStillBusyNow = { controller.state.value.rules.busyRuleId == sheet.rule.id },
             onDismiss = dismiss,
-            onConfirm = {
-                dismiss()
-                onDelete(sheet.rule)
-            },
+            onConfirm = { onDelete(sheet.rule) },
         )
     }
 }

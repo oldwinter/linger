@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.util.Size as AndroidSize
 import androidx.camera.core.CameraSelector
@@ -72,6 +73,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -99,9 +101,11 @@ import dev.oldwinter.lingerx.core.QrScanCooldown
 import dev.oldwinter.lingerx.core.isRelayPairing
 import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
 import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
@@ -109,6 +113,7 @@ import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import kotlinx.coroutines.delay
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -204,6 +209,19 @@ fun ConnectScreen(
         osGranted = osCameraGranted,
         revokedOnResume = resumedRevoked,
     )
+    LaunchedEffect(isCameraGranted) {
+        if (!isCameraGranted) flashOn = false
+    }
+    val animatorScale = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f,
+            )
+        }.getOrDefault(1f)
+    }
+    val runReticleSweep = isCameraGranted && animatorScale > 0f
 
     val viewfinderPane: @Composable (Modifier, Boolean) -> Unit = { paneMod, compactVertical ->
         Box(
@@ -254,7 +272,7 @@ fun ConnectScreen(
                     Row(
                         modifier = Modifier
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.11f))
+                            .background(colors.viewfinderInk.copy(alpha = 0.11f))
                             .padding(start = 5.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -277,11 +295,12 @@ fun ConnectScreen(
                         ViewfinderCircleButton(
                             iconRes = R.drawable.ic_town_flash,
                             contentDescription = stringResource(R.string.connect_flash_a11y),
-                            active = flashOn,
+                            active = flashOn && isCameraGranted,
+                            enabled = isCameraGranted,
                             onClick = { flashOn = !flashOn },
                         )
                         ViewfinderCircleButton(
-                            iconRes = R.drawable.ic_town_image,
+                            iconRes = R.drawable.ic_town_link,
                             contentDescription = stringResource(R.string.connect_paste_link),
                             active = false,
                             onClick = { activeSheet = ConnectSheetMode.MANUAL_URL },
@@ -319,6 +338,7 @@ fun ConnectScreen(
                         QrViewfinderReticle(
                             bracketColor = colors.viewfinderInk.copy(alpha = 0.90f),
                             showPlaceholderBadge = !isCameraGranted,
+                            runSweep = runReticleSweep,
                             modifier = Modifier.size(reticleSide),
                         )
 
@@ -328,9 +348,9 @@ fun ConnectScreen(
                                 .clip(CircleShape)
                                 .background(
                                     if (isCameraGranted) {
-                                        Color.Black.copy(alpha = 0.34f)
+                                        colors.scrim
                                     } else {
-                                        Color.White.copy(alpha = 0.14f)
+                                        colors.viewfinderInk.copy(alpha = 0.14f)
                                     },
                                 )
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
@@ -456,12 +476,9 @@ fun ConnectScreen(
 
                     if (!errorMessage.isNullOrBlank()) {
                         Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = errorMessage,
-                            style = TownTheme.typography.badge,
-                            color = colors.danger,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                        TownNoticeBanner(
+                            message = errorMessage,
+                            isError = true,
                         )
                     }
 
@@ -509,7 +526,16 @@ fun ConnectScreen(
                     "dark" -> "dark"
                     else -> if (isDark) "dark" else "light"
                 }
-                val langSelected = if (languagePref.startsWith("zh")) "zh-Hans" else "en"
+                val configuration = LocalConfiguration.current
+                val systemIsZh = remember(configuration) {
+                    val primaryLocale = configuration.locales.takeIf { !it.isEmpty }?.get(0) ?: Locale.getDefault()
+                    primaryLocale.language.equals("zh", ignoreCase = true)
+                }
+                val langSelected = when {
+                    languagePref.startsWith("zh", ignoreCase = true) -> "zh-Hans"
+                    languagePref.equals("en", ignoreCase = true) -> "en"
+                    else -> if (systemIsZh) "zh-Hans" else "en"
+                }
                 if (stackAppearanceRows) {
                     Column(
                         modifier = Modifier
@@ -616,7 +642,7 @@ fun ConnectScreen(
                                 ),
                                 selectedKey = langSelected,
                                 onSelect = onSelectLanguage,
-                                width = 92.dp,
+                                width = 104.dp,
                             )
                         }
                     }
@@ -633,6 +659,7 @@ fun ConnectScreen(
                 topHalfHeight = tabletopTop,
                 hingeGap = adaptive.tabletopHingeGap,
                 seamColor = colors.viewfinderBot,
+                dividerColor = colors.viewfinderBot,
                 modifier = modifier
                     .fillMaxSize()
                     .background(colors.viewfinderBot),
@@ -643,7 +670,7 @@ fun ConnectScreen(
                     pairingPanelContent(
                         Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                            .clip(TownTheme.shapes.sheet)
                             .background(colors.surface)
                             .navigationBarsPadding(),
                         false,
@@ -684,14 +711,15 @@ fun ConnectScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     contentAlignment = Alignment.Center,
                 ) {
+                    val cardShape = RoundedCornerShape(18.dp)
                     pairingPanelContent(
                         Modifier
                             .widthIn(max = 460.dp)
                             .fillMaxWidth()
                             .fillMaxHeight()
-                            .clip(RoundedCornerShape(24.dp))
+                            .clip(cardShape)
                             .background(colors.surface)
-                            .border(0.5.dp, colors.borderHairline, RoundedCornerShape(24.dp)),
+                            .border(0.5.dp, colors.borderHairline, cardShape),
                         false,
                     )
                 }
@@ -717,7 +745,7 @@ fun ConnectScreen(
                         .fillMaxWidth()
                         .fillMaxHeight(0.54f)
                         .align(Alignment.BottomCenter)
-                        .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                        .clip(TownTheme.shapes.sheet)
                         .background(colors.surface)
                         .navigationBarsPadding(),
                     true,
@@ -731,7 +759,7 @@ fun ConnectScreen(
 
         ConnectSheetMode.PIN -> {
             PinPairSheet(
-                defaultUrl = selectedPinHost?.baseUrl.orEmpty().ifBlank { "https://192.168.1.42:48210" },
+                defaultUrl = selectedPinHost?.baseUrl.orEmpty(),
                 autoProbe = autoProbePin && !selectedPinHost?.baseUrl.isNullOrBlank(),
                 busy = busy,
                 probe = pinProbe,
@@ -783,14 +811,22 @@ private fun ViewfinderCircleButton(
     iconRes: Int,
     contentDescription: String,
     active: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val colors = TownTheme.colors
     val haptics = TownTheme.haptics
+    val circleBg = when {
+        !enabled -> colors.viewfinderInk.copy(alpha = 0.06f)
+        active -> colors.viewfinderInk.copy(alpha = 0.28f)
+        else -> colors.viewfinderInk.copy(alpha = 0.12f)
+    }
+    val iconTint = if (enabled) colors.viewfinderInk else colors.viewfinderInk.copy(alpha = 0.36f)
     Box(
         modifier = Modifier
             .size(TownTheme.spacing.touchTarget)
             .clip(CircleShape)
-            .clickable(role = Role.Button) {
+            .clickable(enabled = enabled, role = Role.Button) {
                 haptics?.tick()
                 onClick()
             },
@@ -800,14 +836,14 @@ private fun ViewfinderCircleButton(
             modifier = Modifier
                 .size(36.dp)
                 .clip(CircleShape)
-                .background(if (active) Color.White.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.12f)),
+                .background(circleBg),
             contentAlignment = Alignment.Center,
         ) {
             TownIcon(
                 resId = iconRes,
                 contentDescription = contentDescription,
                 size = 17.dp,
-                tint = Color(0xFFF9F9F4),
+                tint = iconTint,
             )
         }
     }
@@ -817,18 +853,24 @@ private fun ViewfinderCircleButton(
 private fun QrViewfinderReticle(
     bracketColor: Color,
     showPlaceholderBadge: Boolean,
+    runSweep: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "qr_sweep")
-    val sweepFraction by transition.animateFloat(
-        initialValue = 0.20f,
-        targetValue = 0.80f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "sweep_y",
-    )
+    val colors = TownTheme.colors
+    val sweepFraction = if (runSweep) {
+        val transition = rememberInfiniteTransition(label = "qr_sweep")
+        transition.animateFloat(
+            initialValue = 0.20f,
+            targetValue = 0.80f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2800, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "sweep_y",
+        ).value
+    } else {
+        null
+    }
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -842,7 +884,7 @@ private fun QrViewfinderReticle(
             if (showPlaceholderBadge) {
                 // Subtle inner glass fill only when camera feed is not active
                 drawRoundRect(
-                    color = Color.White.copy(alpha = 0.045f),
+                    color = colors.viewfinderInk.copy(alpha = 0.045f),
                     topLeft = Offset.Zero,
                     size = Size(w, h),
                     cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
@@ -879,19 +921,21 @@ private fun QrViewfinderReticle(
                 lineTo(w - inset, h - inset - arm)
             }
 
-            // Quiet horizontal scan line
-            val y = h * sweepFraction
-            drawLine(
-                brush = Brush.horizontalGradient(
-                    listOf(Color.Transparent, bracketColor.copy(alpha = 0.55f), Color.Transparent),
-                    startX = inset + 10.dp.toPx(),
-                    endX = w - inset - 10.dp.toPx(),
-                ),
-                start = Offset(inset + 10.dp.toPx(), y),
-                end = Offset(w - inset - 10.dp.toPx(), y),
-                strokeWidth = 1.8.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
+            // Quiet horizontal scan line only when camera feed is live and animations are enabled
+            if (sweepFraction != null) {
+                val y = h * sweepFraction
+                drawLine(
+                    brush = Brush.horizontalGradient(
+                        listOf(Color.Transparent, bracketColor.copy(alpha = 0.55f), Color.Transparent),
+                        startX = inset + 10.dp.toPx(),
+                        endX = w - inset - 10.dp.toPx(),
+                    ),
+                    start = Offset(inset + 10.dp.toPx(), y),
+                    end = Offset(w - inset - 10.dp.toPx(), y),
+                    strokeWidth = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+            }
         }
 
         if (showPlaceholderBadge) {
@@ -899,14 +943,14 @@ private fun QrViewfinderReticle(
                 modifier = Modifier
                     .size(40.dp)
                     .clip(RoundedCornerShape(11.dp))
-                    .background(Color.White.copy(alpha = 0.06f)),
+                    .background(colors.viewfinderInk.copy(alpha = 0.06f)),
                 contentAlignment = Alignment.Center,
             ) {
                 TownIcon(
                     resId = R.drawable.ic_town_qr,
                     contentDescription = null,
                     size = 19.dp,
-                    tint = Color.White.copy(alpha = 0.38f),
+                    tint = colors.viewfinderInk.copy(alpha = 0.38f),
                 )
             }
         }
@@ -1321,6 +1365,7 @@ private fun PinPairSheet(
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.connect_pair_code),
+        scrollable = true,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -1342,29 +1387,21 @@ private fun PinPairSheet(
             )
 
             // Verify-before-pair: the desktop shows the same short code.
-            Box(
-                modifier = Modifier
-                    .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(
-                        enabled = !busy && !probeBusy && url.isNotBlank(),
-                        role = Role.Button,
-                    ) {
-                        probedUrl = url.trim()
-                        onProbe(url.trim(), allowHttp)
-                    },
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                Text(
-                    text = if (probeBusy) {
-                        stringResource(R.string.connect_pin_verifying)
-                    } else {
-                        stringResource(R.string.connect_pin_verify_action)
-                    },
-                    style = TownTheme.typography.meta.copy(fontWeight = FontWeight.SemiBold),
-                    color = colors.ink,
-                )
-            }
+            TownSecondaryButton(
+                label = if (probeBusy) {
+                    stringResource(R.string.connect_pin_verifying)
+                } else {
+                    stringResource(R.string.connect_pin_verify_action)
+                },
+                loading = probeBusy,
+                enabled = !busy && !probeBusy && url.isNotBlank(),
+                leadingIconRes = R.drawable.ic_town_shield,
+                onClick = {
+                    probedUrl = url.trim()
+                    onProbe(url.trim(), allowHttp)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
 
             if (verified != null) {
                 Column(
@@ -1424,12 +1461,9 @@ private fun PinPairSheet(
                 },
             )
             if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage,
-                    style = TownTheme.typography.badge,
-                    color = colors.danger,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                TownNoticeBanner(
+                    message = errorMessage,
+                    isError = true,
                 )
             }
             Row(
@@ -1463,8 +1497,6 @@ private fun ManualUriSheet(
     onDismiss: () -> Unit,
     onConfirm: (uri: String, allowPlainHttp: Boolean) -> Unit,
 ) {
-    val colors = TownTheme.colors
-    val haptics = TownTheme.haptics
     val context = LocalContext.current
     var uri by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(false) }
@@ -1473,35 +1505,26 @@ private fun ManualUriSheet(
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.connect_manual_url),
+        scrollable = true,
         trailingHeader = {
-            Box(
-                modifier = Modifier
-                    .heightIn(min = TownTheme.spacing.touchTarget)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.muted)
-                    .clickable(enabled = !busy, role = Role.Button) {
-                        haptics?.tick()
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = clipboard?.primaryClip
-                            ?.takeIf { it.itemCount > 0 }
-                            ?.getItemAt(0)
-                            ?.coerceToText(context)
-                            ?.toString()
-                            ?.trim()
-                        if (!clip.isNullOrBlank()) {
-                            uri = clip
-                        }
+            TownCompactButton(
+                label = stringResource(R.string.connect_paste_link),
+                leadingIconRes = R.drawable.ic_town_link,
+                enabled = !busy,
+                fillWidth = false,
+                onClick = {
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = clipboard?.primaryClip
+                        ?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)
+                        ?.coerceToText(context)
+                        ?.toString()
+                        ?.trim()
+                    if (!clip.isNullOrBlank()) {
+                        uri = clip
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = stringResource(R.string.connect_paste_link),
-                    style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                    maxLines = 1,
-                )
-            }
+                },
+            )
         },
     ) {
         Column(
@@ -1530,12 +1553,9 @@ private fun ManualUriSheet(
                 onCheckedChange = { allowHttp = it },
             )
             if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage,
-                    style = TownTheme.typography.badge,
-                    color = colors.danger,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                TownNoticeBanner(
+                    message = errorMessage,
+                    isError = true,
                 )
             }
             Row(
@@ -1569,16 +1589,18 @@ private fun DirectLoginSheet(
     onDismiss: () -> Unit,
     onConfirm: (url: String, email: String, password: String, allowPlainHttp: Boolean) -> Unit,
 ) {
-    val colors = TownTheme.colors
     var url by remember { mutableStateOf("https://") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var allowHttp by remember { mutableStateOf(false) }
-    val canSubmit = url.isNotBlank() && email.isNotBlank() && password.isNotBlank() && !busy
+    val trimmedUrl = url.trim()
+    val hasValidUrl = trimmedUrl.isNotEmpty() && trimmedUrl != "https://" && trimmedUrl != "http://"
+    val canSubmit = hasValidUrl && email.isNotBlank() && password.isNotBlank() && !busy
 
     TownModalSheet(
         onDismissRequest = onDismiss,
         title = stringResource(R.string.connect_direct_login),
+        scrollable = true,
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -1628,12 +1650,9 @@ private fun DirectLoginSheet(
                 onCheckedChange = { allowHttp = it },
             )
             if (!errorMessage.isNullOrBlank()) {
-                Text(
-                    text = errorMessage,
-                    style = TownTheme.typography.badge,
-                    color = colors.danger,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                TownNoticeBanner(
+                    message = errorMessage,
+                    isError = true,
                 )
             }
             Row(
@@ -1649,7 +1668,7 @@ private fun DirectLoginSheet(
                     modifier = Modifier.weight(1f),
                 )
                 TownPrimaryButton(
-                    label = stringResource(R.string.connect_pair_action),
+                    label = stringResource(R.string.connect_direct_login_action),
                     onClick = { onConfirm(url, email, password, allowHttp) },
                     enabled = canSubmit,
                     loading = busy,

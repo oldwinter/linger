@@ -89,32 +89,39 @@ fun MessageReactionsAndThreadRow(
                 reaction.count,
             )
 
-            Row(
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 30.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(pillShape)
-                    .background(bgColor)
-                    .border(borderWidth, borderColor, pillShape)
                     .semantics { contentDescription = a11y }
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         onToggleReaction(reaction.reactionId)
-                    }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = reaction.displayEmoji,
-                    fontSize = 13.sp,
-                )
-                Text(
-                    text = reaction.count.toString(),
-                    style = TownTheme.typography.badge.tabular().copy(
-                        fontWeight = if (reacted) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = if (reacted) colors.ink else colors.inkSecondary,
-                )
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .clip(pillShape)
+                        .background(bgColor)
+                        .border(borderWidth, borderColor, pillShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = reaction.displayEmoji,
+                        fontSize = 13.sp,
+                    )
+                    Text(
+                        text = reaction.count.toString(),
+                        style = TownTheme.typography.badge.tabular().copy(
+                            fontWeight = if (reacted) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (reacted) colors.ink else colors.inkSecondary,
+                    )
+                }
             }
         }
 
@@ -127,37 +134,44 @@ fun MessageReactionsAndThreadRow(
                 stringResource(R.string.chat_actions_thread_replies, activeThread.replyCount)
             }
             val openA11y = stringResource(R.string.chat_actions_thread_open_a11y)
-            Row(
+            Box(
                 modifier = Modifier
-                    .heightIn(min = 30.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(pillShape)
-                    .background(colors.muted)
-                    .border(0.75.dp, colors.borderHairline, pillShape)
                     .clickable(role = Role.Button, onClickLabel = openA11y) {
                         haptics?.tick()
                         onOpenThread(activeThread.threadRoomId)
-                    }
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    },
+                contentAlignment = Alignment.Center,
             ) {
-                TownIcon(
-                    resId = R.drawable.ic_town_rooms,
-                    contentDescription = null,
-                    size = 13.dp,
-                    tint = colors.inkSecondary,
-                )
-                Text(
-                    text = replyLabel,
-                    style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
-                    color = colors.ink,
-                )
-                TownIcon(
-                    resId = R.drawable.ic_town_chevron_right,
-                    contentDescription = null,
-                    size = 12.dp,
-                    tint = colors.inkSubtle,
-                )
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 30.dp)
+                        .clip(pillShape)
+                        .background(colors.muted)
+                        .border(0.75.dp, colors.borderHairline, pillShape)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    TownIcon(
+                        resId = R.drawable.ic_town_rooms,
+                        contentDescription = null,
+                        size = 13.dp,
+                        tint = colors.inkSecondary,
+                    )
+                    Text(
+                        text = replyLabel,
+                        style = TownTheme.typography.badge.tabular().copy(fontWeight = FontWeight.Medium),
+                        color = colors.ink,
+                    )
+                    TownIcon(
+                        resId = R.drawable.ic_town_chevron_right,
+                        contentDescription = null,
+                        size = 12.dp,
+                        tint = colors.inkSubtle,
+                    )
+                }
             }
         }
     }
@@ -394,6 +408,7 @@ fun ThreadParentBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(min = TownTheme.spacing.touchTarget)
                 .background(colors.canvas)
                 .clickable(role = Role.Button, onClickLabel = backA11y) {
                     haptics?.tick()

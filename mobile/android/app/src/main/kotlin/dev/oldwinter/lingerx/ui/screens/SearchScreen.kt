@@ -6,17 +6,20 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -59,10 +63,12 @@ import dev.oldwinter.lingerx.core.SearchResultsDto
 import dev.oldwinter.lingerx.core.SearchTarget
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownFilterChip
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownReadableContainer
 import dev.oldwinter.lingerx.ui.components.TownSecondaryButton
+import dev.oldwinter.lingerx.ui.components.TownSkeletonBlock
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
@@ -82,6 +88,8 @@ fun SearchScreen(
     onOpenWork: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenDocument: (docId: String, title: String) -> Unit = { _, _ -> },
+    onOpenRoomMessage: ((roomId: String, messageId: String?) -> Unit)? = null,
+    onOpenWorkTarget: ((entityId: String, kind: String) -> Unit)? = null,
     runQuery: suspend (String) -> Result<SearchResultsDto> = GlobalSearch::query,
 ) {
     val colors = TownTheme.colors
@@ -91,23 +99,35 @@ fun SearchScreen(
     var query by rememberSaveable { mutableStateOf(initialQuery) }
     var state by remember { mutableStateOf(GlobalSearchState()) }
     var retryTick by remember { mutableIntStateOf(0) }
+    var immediateTick by remember { mutableIntStateOf(0) }
+    var selectedGroup by remember { mutableStateOf<SearchGroup?>(null) }
+    var recentQueries by rememberSaveable { mutableStateOf(emptyList<String>()) }
 
-    LaunchedEffect(Unit) {
-        runCatching { focusRequester.requestFocus() }
+    LaunchedEffect(nativeCoreActive) {
+        if (nativeCoreActive) {
+            runCatching { focusRequester.requestFocus() }
+        }
     }
 
     // Each keystroke restarts this effect, which both debounces and cancels stale queries.
-    LaunchedEffect(query, retryTick, nativeCoreActive) {
+    LaunchedEffect(query, retryTick, immediateTick, nativeCoreActive) {
         val q = GlobalSearch.normalizeQuery(query)
         if (q.isEmpty() || !nativeCoreActive) {
             state = GlobalSearchState(query = q)
+            selectedGroup = null
             return@LaunchedEffect
         }
-        delay(GlobalSearch.DEBOUNCE_MS)
+        val skipDebounce = immediateTick > 0
+        if (!skipDebounce) {
+            delay(GlobalSearch.DEBOUNCE_MS)
+        }
         state = state.copy(query = q, loading = true, error = null)
         val outcome = runQuery(q)
         state = outcome.fold(
-            onSuccess = { GlobalSearchState(query = q, results = it) },
+            onSuccess = {
+                recentQueries = (listOf(q) + recentQueries.filterNot { existing -> existing.equals(q, ignoreCase = true) }).take(8)
+                GlobalSearchState(query = q, results = it)
+            },
             onFailure = { GlobalSearchState(query = q, error = it.message.orEmpty()) },
         )
     }
@@ -116,7 +136,8 @@ fun SearchScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.canvasFlush)
-            .statusBarsPadding(),
+            .statusBarsPadding()
+            .navigationBarsPadding(),
     ) {
         Row(
             modifier = Modifier
@@ -135,10 +156,10 @@ fun SearchScreen(
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(colors.muted)
-                    .border(0.75.dp, colors.borderHairline, RoundedCornerShape(10.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.borderHairline, RoundedCornerShape(10.dp))
                     .padding(start = 12.dp, end = if (query.isNotEmpty()) 2.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -161,12 +182,22 @@ fun SearchScreen(
                     }
                     BasicTextField(
                         value = query,
-                        onValueChange = { query = it },
+                        onValueChange = {
+                            query = it
+                            immediateTick = 0
+                        },
                         singleLine = true,
                         textStyle = TownTheme.typography.body.copy(color = colors.ink, fontSize = 14.sp),
                         cursorBrush = SolidColor(colors.ink),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                focusManager.clearFocus()
+                                if (GlobalSearch.normalizeQuery(query).isNotEmpty()) {
+                                    immediateTick++
+                                }
+                            },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester),
@@ -188,6 +219,7 @@ fun SearchScreen(
                         onClick = {
                             haptics?.tick()
                             query = ""
+                            immediateTick = 0
                         },
                     )
                 }
@@ -203,11 +235,54 @@ fun SearchScreen(
                 modifier = Modifier.weight(1f),
             )
 
-            state.query.isEmpty() -> SearchMessage(
-                title = stringResource(R.string.search_hint_title),
-                body = stringResource(R.string.search_hint_body),
-                modifier = Modifier.weight(1f),
-            )
+            GlobalSearch.normalizeQuery(query).isEmpty() -> {
+                if (recentQueries.isNotEmpty()) {
+                    TownReadableContainer(
+                        maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                        ) {
+                            item(key = "recent_header") {
+                                Text(
+                                    text = stringResource(R.string.search_recent_title),
+                                    style = TownTheme.typography.eyebrow,
+                                    color = colors.inkMuted,
+                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
+                                )
+                            }
+                            itemsIndexed(
+                                items = recentQueries,
+                                key = { index, item -> "recent:$index:$item" },
+                            ) { _, recent ->
+                                RecentSearchRow(
+                                    query = recent,
+                                    onSelect = {
+                                        haptics?.tick()
+                                        query = recent
+                                        immediateTick++
+                                    },
+                                    onRemove = {
+                                        haptics?.tick()
+                                        recentQueries = recentQueries.filterNot { it == recent }
+                                    },
+                                )
+                                TownHairline(startInset = 52.dp)
+                            }
+                        }
+                    }
+                } else {
+                    SearchMessage(
+                        title = stringResource(R.string.search_hint_title),
+                        body = stringResource(R.string.search_hint_body),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
 
             state.error != null -> SearchMessage(
                 title = stringResource(R.string.search_error_title),
@@ -217,7 +292,11 @@ fun SearchScreen(
                 modifier = Modifier.weight(1f),
             )
 
-            results == null -> Box(Modifier.weight(1f))
+            results == null -> SearchSkeletonList(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
 
             results.results.isEmpty() -> Column(modifier = Modifier.weight(1f)) {
                 SearchBanners(state = state)
@@ -231,50 +310,117 @@ fun SearchScreen(
             }
 
             else -> {
-                val sections = remember(results) { GlobalSearch.group(results.results) }
-                TownReadableContainer(
-                    maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                val allSections = remember(results) { GlobalSearch.group(results.results) }
+                val activeGroup = selectedGroup?.takeIf { g -> allSections.any { it.group == g } }
+                val visibleSections = remember(allSections, activeGroup) {
+                    if (activeGroup == null) allSections else allSections.filter { it.group == activeGroup }
+                }
+                val countsByGroup = remember(allSections) { allSections.associate { it.group to it.hits.size } }
+                val filterGroups = listOf(
+                    SearchGroup.MESSAGES,
+                    SearchGroup.ROOMS,
+                    SearchGroup.DOCUMENTS,
+                    SearchGroup.WORK,
+                )
+
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .alpha(if (state.loading) 0.58f else 1f),
                 ) {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                    item(key = "banners") { SearchBanners(state = state) }
-                    sections.forEach { section ->
-                        item(key = "header_${section.group.name}") {
-                            Text(
-                                text = stringResource(section.group.labelRes()),
-                                style = TownTheme.typography.eyebrow,
-                                color = colors.inkMuted,
-                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
-                            )
-                        }
-                        items(
-                            items = section.hits,
-                            key = { hit -> "${section.group.name}:${hit.kind}:${hit.entityId}:${hit.source}" },
-                        ) { hit ->
-                            val target = GlobalSearch.targetOf(hit)
-                            SearchHitRow(
-                                hit = hit,
-                                query = state.query,
-                                onClick = when (target) {
-                                    is SearchTarget.Room -> {
-                                        { onOpenRoom(target.roomId) }
-                                    }
-                                    is SearchTarget.Document -> {
-                                        { onOpenDocument(target.docId, target.title) }
-                                    }
-                                    SearchTarget.Work -> onOpenWork
-                                    SearchTarget.None -> null
-                                },
-                            )
-                            TownHairline(startInset = 52.dp)
+                        TownFilterChip(
+                            label = stringResource(R.string.search_filter_all),
+                            selected = activeGroup == null,
+                            count = results.results.size,
+                            onClick = {
+                                haptics?.tick()
+                                selectedGroup = null
+                            },
+                        )
+                        filterGroups.forEach { group ->
+                            val count = countsByGroup[group] ?: 0
+                            if (count > 0) {
+                                TownFilterChip(
+                                    label = stringResource(group.labelRes()),
+                                    selected = activeGroup == group,
+                                    count = count,
+                                    onClick = {
+                                        haptics?.tick()
+                                        selectedGroup = if (activeGroup == group) null else group
+                                    },
+                                )
+                            }
                         }
                     }
-                }
+                    TownHairline(color = colors.borderHairline)
+
+                    TownReadableContainer(
+                        maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 24.dp),
+                        ) {
+                            item(key = "banners") { SearchBanners(state = state) }
+                            visibleSections.forEach { section ->
+                                item(key = "header_${section.group.name}") {
+                                    Text(
+                                        text = stringResource(section.group.labelRes()),
+                                        style = TownTheme.typography.eyebrow,
+                                        color = colors.inkMuted,
+                                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
+                                    )
+                                }
+                                itemsIndexed(
+                                    items = section.hits,
+                                    key = { index, hit -> "${section.group.name}:$index:${hit.kind}:${hit.entityId}:${hit.source}" },
+                                ) { _, hit ->
+                                    val target = GlobalSearch.targetOf(hit)
+                                    SearchHitRow(
+                                        hit = hit,
+                                        query = state.query,
+                                        onClick = when (target) {
+                                            is SearchTarget.Room -> {
+                                                {
+                                                    if (onOpenRoomMessage != null) {
+                                                        onOpenRoomMessage(target.roomId, target.focusMessageId)
+                                                    } else {
+                                                        onOpenRoom(target.roomId)
+                                                    }
+                                                }
+                                            }
+                                            is SearchTarget.Document -> {
+                                                { onOpenDocument(target.docId, target.title) }
+                                            }
+                                            is SearchTarget.Work -> {
+                                                {
+                                                    if (onOpenWorkTarget != null) {
+                                                        onOpenWorkTarget(target.entityId, target.kind)
+                                                    } else {
+                                                        onOpenWork()
+                                                    }
+                                                }
+                                            }
+                                            SearchTarget.None -> null
+                                        },
+                                    )
+                                    TownHairline(startInset = 52.dp)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -345,7 +491,13 @@ private fun SearchHitRow(
         buildAnnotatedString {
             GlobalSearch.snippetRuns(snippet, query, bracketMarked = hit.isOfflineCache).forEach { run ->
                 if (run.highlighted) {
-                    withStyle(SpanStyle(color = colors.ink, fontWeight = FontWeight.SemiBold)) { append(run.text) }
+                    withStyle(
+                        SpanStyle(
+                            color = colors.ink,
+                            background = colors.warnSoft,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    ) { append(run.text) }
                 } else {
                     append(run.text)
                 }
@@ -377,7 +529,7 @@ private fun SearchHitRow(
         Box(
             modifier = Modifier
                 .size(24.dp)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(6.dp))
                 .background(colors.muted),
             contentAlignment = Alignment.Center,
         ) {
@@ -430,6 +582,102 @@ private fun SearchHitRow(
                 tint = colors.inkSubtle,
                 modifier = Modifier.padding(top = 3.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun RecentSearchRow(
+    query: String,
+    onSelect: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val colors = TownTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = TownTheme.spacing.touchTarget)
+            .clickable(role = Role.Button, onClick = onSelect)
+            .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(24.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(colors.muted),
+            contentAlignment = Alignment.Center,
+        ) {
+            TownIcon(
+                resId = R.drawable.ic_town_history,
+                contentDescription = null,
+                size = 13.dp,
+                tint = colors.inkSecondary,
+            )
+        }
+        Text(
+            text = query,
+            style = TownTheme.typography.rowTitle,
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TownCompactIconButton(
+            iconRes = R.drawable.ic_town_close,
+            contentDescription = stringResource(R.string.search_recent_remove_a11y),
+            iconSize = 14.dp,
+            tint = colors.inkMuted,
+            onClick = onRemove,
+        )
+    }
+}
+
+@Composable
+private fun SearchSkeletonList(modifier: Modifier = Modifier) {
+    TownReadableContainer(
+        maxWidth = TownTheme.adaptive.wideReadableMaxWidth,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            TownSkeletonBlock(
+                modifier = Modifier
+                    .fillMaxWidth(0.24f)
+                    .height(12.dp),
+            )
+            repeat(5) { idx ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    TownSkeletonBlock(
+                        modifier = Modifier.size(24.dp),
+                        shape = RoundedCornerShape(6.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        TownSkeletonBlock(
+                            modifier = Modifier
+                                .fillMaxWidth(if (idx % 2 == 0) 0.56f else 0.44f)
+                                .height(14.dp),
+                        )
+                        TownSkeletonBlock(
+                            modifier = Modifier
+                                .fillMaxWidth(if (idx % 2 == 0) 0.88f else 0.72f)
+                                .height(12.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 }

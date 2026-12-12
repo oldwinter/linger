@@ -6,6 +6,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -283,6 +284,231 @@ class DocsModelsTest {
             assertTrue(deletedCalled)
             assertEquals("", controller.readerState.value.docId)
             assertEquals("doc_1", dispatched.last().second?.get("doc_id")?.jsonPrimitive?.content)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `doc edit support gates markdown and code ordinary files and blocks blocknote, history, and truncated content`() {
+        val mdDetail = DocDetailDto(
+            docId = "doc_1",
+            document = DocItemDto(
+                id = "doc_1",
+                title = "Notes.md",
+                format = "md",
+                representationFormat = "md",
+                currentVersionId = "dv_2",
+            ),
+            content = DocContentDto(kind = "markdown", mime = "text/markdown", text = "# Notes", versionId = "dv_2"),
+            versions = listOf(DocVersionDto(id = "dv_2", versionNumber = 2, filename = "Notes.md")),
+        )
+        assertTrue(DocEditSupport.canEditOnMobile(mdDetail, viewingVersion = null, mediaKind = DocMediaKind.MARKDOWN))
+        assertFalse(DocEditSupport.isNativeCollaborativeOnly(mdDetail))
+        assertEquals("dv_2", mdDetail.effectiveCurrentVersionId())
+
+        // Code files with a version ID are also editable.
+        val codeDetail = mdDetail.copy(
+            document = DocItemDto(id = "doc_2", title = "main.go", format = "file", representationFormat = "file"),
+            content = DocContentDto(kind = "code", mime = "text/plain", text = "package main", versionId = "dv_code_1"),
+            versions = listOf(DocVersionDto(id = "dv_code_1", versionNumber = 1, filename = "main.go")),
+        )
+        assertTrue(DocEditSupport.canEditOnMobile(codeDetail, viewingVersion = null, mediaKind = DocMediaKind.CODE))
+        assertEquals("dv_code_1", codeDetail.effectiveCurrentVersionId())
+
+        // Viewing an older version disables inline editing.
+        assertFalse(
+            DocEditSupport.canEditOnMobile(
+                mdDetail,
+                viewingVersion = DocVersionDto(id = "dv_1", versionNumber = 1),
+                mediaKind = DocMediaKind.MARKDOWN,
+            ),
+        )
+
+        // Truncated files cannot be edited safely.
+        val truncated = mdDetail.copy(content = mdDetail.content?.copy(truncated = true))
+        assertFalse(DocEditSupport.canEditOnMobile(truncated, viewingVersion = null, mediaKind = DocMediaKind.MARKDOWN))
+
+        // Non-text media kinds are read-only.
+        assertFalse(DocEditSupport.canEditOnMobile(mdDetail, viewingVersion = null, mediaKind = DocMediaKind.IMAGE))
+        assertFalse(DocEditSupport.canEditOnMobile(mdDetail, viewingVersion = null, mediaKind = DocMediaKind.HTML))
+        assertFalse(DocEditSupport.canEditOnMobile(mdDetail, viewingVersion = null, mediaKind = DocMediaKind.BINARY))
+
+        // Native collaborative BlockNote docs are read-only on mobile even if a version exists.
+        val blocknoteDetail = mdDetail.copy(
+            document = DocItemDto(
+                id = "doc_bn",
+                title = "Team Spec",
+                format = "blocknote",
+                representationFormat = "markdown",
+                canEditNativeContent = true,
+            ),
+            currentVersionId = null,
+        )
+        assertTrue(DocEditSupport.isNativeCollaborativeOnly(blocknoteDetail))
+        assertFalse(DocEditSupport.canEditOnMobile(blocknoteDetail, viewingVersion = null, mediaKind = DocMediaKind.MARKDOWN))
+
+        // Ordinary doc with no version ID anywhere cannot be saved via version upload.
+        val noVersion = DocDetailDto(
+            docId = "doc_empty",
+            document = DocItemDto(id = "doc_empty", title = "Empty.md", format = "md"),
+            content = DocContentDto(kind = "markdown", text = "hello"),
+        )
+        assertEquals("", noVersion.effectiveCurrentVersionId())
+        assertFalse(DocEditSupport.canEditOnMobile(noVersion, viewingVersion = null, mediaKind = DocMediaKind.MARKDOWN))
+
+        // Nested current_version object decodes and resolves cleanly.
+        val nestedDoc = CoreBridgeJson.decodeFromString(
+            DocItemDto.serializer(),
+            """{"id":"doc_n","title":"Spec.md","format":"md","current_version":{"id":"dv_nested","version_number":3,"sha256":"abc"}}""",
+        )
+        assertEquals(
+            "dv_nested",
+            DocDetailDto(docId = "doc_n", document = nestedDoc).effectiveCurrentVersionId(),
+        )
+    }
+
+    @Test
+    fun `docs controller saves content, handles VERSION_CONFLICT without wiping draft, and supports preview editing`() {
+        val dispatched = mutableListOf<Pair<String, JsonObject?>>()
+        var nextConflict = false
+        val toasts = mutableListOf<Pair<String, Boolean>>()
+
+        val fakeGateway = object : DocsGateway {
+            override val isActive: Boolean = true
+            override fun dispatch(type: String, payload: JsonElement?): ActionResponseDto {
+                val obj = payload as? JsonObject
+                dispatched += type to obj
+                return when (type) {
+                    "docs.get" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"doc_id":"doc_1","current_version_id":"dv_1","document":{"id":"doc_1","title":"Plan.md","format":"md","representation_format":"md"},"content":{"kind":"markdown","mime":"text/markdown","text":"# Original","version_id":"dv_1","filename":"Plan.md"},"versions":[{"id":"dv_1","document_id":"doc_1","version_number":1,"filename":"Plan.md","media_type":"text/markdown","representation_format":"md"}],"history":[],"comments":[]}""",
+                        ),
+                    )
+                    "docs.saveContent" -> {
+                        if (nextConflict) {
+                            ActionResponseDto(
+                                ok = false,
+                                code = "VERSION_CONFLICT",
+                                message = "Document changed elsewhere",
+                            )
+                        } else {
+                            val newText = obj?.get("content")?.jsonPrimitive?.content.orEmpty()
+                            ActionResponseDto(
+                                ok = true,
+                                data = CoreBridgeJson.parseToJsonElement(
+                                    """{"document":{"id":"doc_1","title":"Plan.md","format":"md","representation_format":"md","updated_at":"2026-12-12T07:00:00Z"},"version":{"id":"dv_2","document_id":"doc_1","version_number":2,"filename":"Plan.md","media_type":"text/markdown","representation_format":"md","size_bytes":${newText.length},"source":"replacement_upload"},"content":{"kind":"markdown","mime":"text/markdown","text":${JsonPrimitive(newText)},"size_bytes":${newText.length},"version_id":"dv_2","filename":"Plan.md"}}""",
+                                ),
+                            )
+                        }
+                    }
+                    "docs.create" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement(
+                            """{"document":{"id":"doc_new","title":"Field Notes.md","format":"md","representation_format":"md"}}""",
+                        ),
+                    )
+                    "docs.tree" -> ActionResponseDto(
+                        ok = true,
+                        data = CoreBridgeJson.parseToJsonElement("""{"view":"my","nodes":[],"documents":[]}"""),
+                    )
+                    else -> ActionResponseDto(ok = true, data = CoreBridgeJson.parseToJsonElement("{}"))
+                }
+            }
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val controller = DocsController(
+                scope = scope,
+                isNativeCoreActive = { true },
+                refreshScopes = {},
+                showToast = { msg, err -> toasts += msg to err },
+                strings = { resId -> "str_$resId" },
+                gatewayProvider = { fakeGateway },
+                ioDispatcher = Dispatchers.Unconfined,
+                mainDispatcher = Dispatchers.Unconfined,
+            )
+
+            controller.loadDocument("doc_1", "Plan.md")
+            assertEquals("dv_1", controller.readerState.value.detail?.effectiveCurrentVersionId())
+
+            // Happy path save
+            var savedCallbackFired = false
+            controller.saveDocumentContent("doc_1", "# Updated\n\nBody") {
+                savedCallbackFired = true
+            }
+            assertTrue(savedCallbackFired)
+            val saveCall = dispatched.last { it.first == "docs.saveContent" }.second!!
+            assertEquals("doc_1", saveCall["doc_id"]?.jsonPrimitive?.content)
+            assertEquals("dv_1", saveCall["expected_current_version_id"]?.jsonPrimitive?.content)
+            assertEquals("md", saveCall["representation_format"]?.jsonPrimitive?.content)
+            assertTrue((saveCall["idempotency_key"]?.jsonPrimitive?.content?.length ?: 0) >= 8)
+
+            val afterSave = controller.readerState.value
+            assertFalse(afterSave.savingContent)
+            assertFalse(afterSave.saveConflict)
+            assertNull(afterSave.error)
+            assertEquals("# Updated\n\nBody", afterSave.effectiveContent?.text)
+            assertEquals("dv_2", afterSave.detail?.effectiveCurrentVersionId())
+            assertEquals(2, afterSave.detail?.versions?.size)
+            assertEquals("dv_2", afterSave.detail?.versions?.first()?.id)
+            assertTrue(toasts.any { !it.second })
+
+            // VERSION_CONFLICT keeps editor open (does NOT invoke onSaved) and sets saveConflict
+            nextConflict = true
+            var conflictSavedCalled = false
+            controller.saveDocumentContent("doc_1", "# Conflicting draft") {
+                conflictSavedCalled = true
+            }
+            assertFalse(conflictSavedCalled)
+            val afterConflict = controller.readerState.value
+            assertFalse(afterConflict.savingContent)
+            assertTrue(afterConflict.saveConflict)
+            assertNotNull(afterConflict.error)
+            assertEquals("# Updated\n\nBody", afterConflict.effectiveContent?.text)
+
+            // createDocument forwards initial_content and editable_file=true
+            var createdDocId = ""
+            controller.createDocument(
+                title = "Field Notes",
+                initialContent = "# Field Notes\n\nHello",
+                editableFile = true,
+            ) { createdDocId = it.id }
+            assertEquals("doc_new", createdDocId)
+            val createCall = dispatched.last { it.first == "docs.create" }.second!!
+            assertEquals("Field Notes", createCall["title"]?.jsonPrimitive?.content)
+            assertEquals("# Field Notes\n\nHello", createCall["initial_content"]?.jsonPrimitive?.content)
+            assertEquals("true", createCall["editable_file"]?.jsonPrimitive?.content)
+
+            // Preview gateway saves locally and bumps version
+            val previewController = DocsController(
+                scope = scope,
+                isNativeCoreActive = { false },
+                refreshScopes = {},
+                showToast = { _, _ -> },
+                strings = { "ok" },
+                gatewayProvider = { PreviewDocsGateway },
+                ioDispatcher = Dispatchers.Unconfined,
+                mainDispatcher = Dispatchers.Unconfined,
+            )
+            previewController.loadDocument("doc_p1", "Scratch.md")
+            assertTrue(
+                DocEditSupport.canEditOnMobile(
+                    previewController.readerState.value.detail,
+                    previewController.readerState.value.viewingVersion,
+                    previewController.readerState.value.mediaKind,
+                ),
+            )
+            var previewSaved = false
+            previewController.saveDocumentContent("doc_p1", "# Preview Edited") {
+                previewSaved = true
+            }
+            assertTrue(previewSaved)
+            assertEquals("# Preview Edited", previewController.readerState.value.effectiveContent?.text)
+            assertEquals(2, previewController.readerState.value.detail?.versions?.size)
+            assertEquals(2, previewController.readerState.value.detail?.versions?.first()?.versionNumber)
         } finally {
             scope.cancel()
         }

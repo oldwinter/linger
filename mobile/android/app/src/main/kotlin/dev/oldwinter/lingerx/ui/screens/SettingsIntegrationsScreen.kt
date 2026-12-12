@@ -1,7 +1,5 @@
 package dev.oldwinter.lingerx.ui.screens
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,7 +8,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,7 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -35,8 +32,12 @@ import dev.oldwinter.lingerx.core.SettingsIntegrationsState
 import dev.oldwinter.lingerx.core.VoiceProviderKeyStatusDto
 import dev.oldwinter.lingerx.core.WebSearchBackendDto
 import dev.oldwinter.lingerx.ui.components.TownBadge
+import dev.oldwinter.lingerx.ui.components.TownCompactButton
+import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownModalSheet
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownPrimaryButton
+import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.components.formatCompactTimestamp
 import dev.oldwinter.lingerx.ui.theme.TownTheme
@@ -67,6 +68,11 @@ fun SettingsIntegrationsScreen(
     var sonioxKeyDraft by remember { mutableStateOf("") }
     var xaiKeyDraft by remember { mutableStateOf("") }
 
+    var pendingSearchSaveId by remember { mutableStateOf<String?>(null) }
+    var sawSearchSaveBusy by remember { mutableStateOf(false) }
+    var pendingVoiceSaveProvider by remember { mutableStateOf<String?>(null) }
+    var sawVoiceSaveBusy by remember { mutableStateOf(false) }
+
     val checkedToastTemplate = stringResource(R.string.sdepth_integ_toast_checked)
     val disconnectedToastTemplate = stringResource(R.string.sdepth_integ_toast_disconnected)
     val defaultSearchToastTemplate = stringResource(R.string.sdepth_integ_toast_default_search)
@@ -79,6 +85,37 @@ fun SettingsIntegrationsScreen(
         if (!state.loaded) controller.loadIntegrations()
     }
 
+    // Clear saved search API keys only once the request completes without error.
+    LaunchedEffect(state.busySearchBackendId, state.error, pendingSearchSaveId) {
+        val target = pendingSearchSaveId ?: return@LaunchedEffect
+        if (state.busySearchBackendId == target) {
+            sawSearchSaveBusy = true
+        } else if (state.busySearchBackendId == null && (sawSearchSaveBusy || controller.state.value.integrations.busySearchBackendId == null)) {
+            if (state.error == null) {
+                searchKeyDrafts[target] = ""
+            }
+            pendingSearchSaveId = null
+            sawSearchSaveBusy = false
+        }
+    }
+
+    // Clear saved voice provider API keys only once validation & save succeed.
+    LaunchedEffect(state.busyVoiceProvider, state.error, pendingVoiceSaveProvider) {
+        val target = pendingVoiceSaveProvider ?: return@LaunchedEffect
+        if (state.busyVoiceProvider == target) {
+            sawVoiceSaveBusy = true
+        } else if (state.busyVoiceProvider == null && (sawVoiceSaveBusy || controller.state.value.integrations.busyVoiceProvider == null)) {
+            if (state.error == null) {
+                when (target) {
+                    "soniox" -> sonioxKeyDraft = ""
+                    "xai" -> xaiKeyDraft = ""
+                }
+            }
+            pendingVoiceSaveProvider = null
+            sawVoiceSaveBusy = false
+        }
+    }
+
     SettingsDepthScaffold(
         title = stringResource(R.string.sdepth_integ_title),
         loading = state.loading,
@@ -87,8 +124,9 @@ fun SettingsIntegrationsScreen(
         modifier = modifier,
     ) {
         if (!state.error.isNullOrBlank()) {
-            SettingsDepthErrorBanner(
+            TownNoticeBanner(
                 message = state.error,
+                isError = true,
                 actionLabel = stringResource(R.string.common_retry),
                 onAction = { controller.loadIntegrations() },
             )
@@ -98,6 +136,7 @@ fun SettingsIntegrationsScreen(
         SettingsDepthCard(
             title = stringResource(R.string.sdepth_integ_ext_title, state.connections.size),
             subtitle = stringResource(R.string.sdepth_integ_ext_sub, state.externalApps.apps.size),
+            spacing = 8.dp,
         ) {
             if (state.connections.isEmpty()) {
                 Text(
@@ -106,10 +145,12 @@ fun SettingsIntegrationsScreen(
                     color = colors.inkMuted,
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    state.connections.forEach { conn ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    state.connections.forEachIndexed { index, conn ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         val busy = state.busyConnectionId == conn.id
-                        val shape = RoundedCornerShape(10.dp)
                         val dotColor = when (conn.status.lowercase()) {
                             "connected" -> colors.successDot
                             "disconnected", "error" -> colors.dangerDot
@@ -118,11 +159,8 @@ fun SettingsIntegrationsScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(shape)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, shape)
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -140,7 +178,6 @@ fun SettingsIntegrationsScreen(
                                 TownBadge(
                                     label = connectionStatusLabel(conn.status),
                                     dotColor = dotColor,
-                                    backgroundColor = colors.surface,
                                 )
                             }
                             val checkedAt = conn.statusCheckedAt?.takeIf { it.isNotBlank() }
@@ -164,11 +201,12 @@ fun SettingsIntegrationsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                SettingsDepthCompactButton(
+                                TownCompactButton(
                                     label = stringResource(
                                         if (busy) R.string.sdepth_integ_checking else R.string.sdepth_integ_check_status,
                                     ),
                                     primary = true,
+                                    loading = busy,
                                     enabled = !busy && state.busyConnectionId == null,
                                     fillWidth = false,
                                     onClick = {
@@ -177,7 +215,7 @@ fun SettingsIntegrationsScreen(
                                         }
                                     },
                                 )
-                                SettingsDepthCompactButton(
+                                TownCompactButton(
                                     label = stringResource(R.string.sdepth_integ_agent_grants),
                                     enabled = !busy,
                                     fillWidth = false,
@@ -186,7 +224,7 @@ fun SettingsIntegrationsScreen(
                                         sheet = IntegrationsSheet.Grants(conn)
                                     },
                                 )
-                                SettingsDepthCompactButton(
+                                TownCompactButton(
                                     label = stringResource(R.string.sdepth_integ_disconnect),
                                     destructive = true,
                                     enabled = !busy && state.busyConnectionId == null,
@@ -208,9 +246,10 @@ fun SettingsIntegrationsScreen(
                 R.string.sdepth_integ_search_sub,
                 defaultSearch.ifBlank { stringResource(R.string.sdepth_common_none) },
             ),
+            spacing = 8.dp,
             trailingHeader = {
                 if (defaultSearch.isNotBlank()) {
-                    SettingsDepthCompactButton(
+                    TownCompactButton(
                         label = stringResource(R.string.sdepth_integ_clear_default),
                         enabled = state.busySearchBackendId == null,
                         fillWidth = false,
@@ -226,19 +265,18 @@ fun SettingsIntegrationsScreen(
                     color = colors.inkMuted,
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    state.webSearch.backends.forEach { backend ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    state.webSearch.backends.forEachIndexed { index, backend ->
+                        if (index > 0) {
+                            TownHairline()
+                        }
                         val isDefault = defaultSearch.equals(backend.id, ignoreCase = true)
                         val busy = state.busySearchBackendId == backend.id
                         val keyDraft = searchKeyDrafts[backend.id].orEmpty()
-                        val shape = RoundedCornerShape(10.dp)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(shape)
-                                .background(colors.muted)
-                                .border(0.75.dp, colors.borderHairline, shape)
-                                .padding(12.dp),
+                                .padding(vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
@@ -258,12 +296,10 @@ fun SettingsIntegrationsScreen(
                                     TownBadge(
                                         label = stringResource(R.string.sdepth_integ_default_badge),
                                         dotColor = colors.successDot,
-                                        backgroundColor = colors.surface,
                                     )
                                 }
                                 TownBadge(
                                     label = keyStateLabel(backend.keyState),
-                                    backgroundColor = colors.surface,
                                 )
                             }
                             if (backend.description.isNotBlank()) {
@@ -274,9 +310,10 @@ fun SettingsIntegrationsScreen(
                                 )
                             }
                             if (!isDefault && backend.canSelectAsDefault) {
-                                SettingsDepthCompactButton(
+                                TownCompactButton(
                                     label = stringResource(R.string.sdepth_integ_set_default),
                                     enabled = !busy && state.busySearchBackendId == null,
+                                    fillWidth = true,
                                     onClick = {
                                         controller.setWebSearchDefault(
                                             backend.id,
@@ -298,23 +335,28 @@ fun SettingsIntegrationsScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    SettingsDepthCompactButton(
+                                    TownCompactButton(
                                         label = stringResource(R.string.sdepth_integ_save_key),
                                         primary = true,
+                                        loading = busy,
                                         enabled = keyDraft.trim().isNotEmpty() && !busy && state.busySearchBackendId == null,
+                                        fillWidth = true,
                                         onClick = {
                                             val secret = keyDraft.trim()
-                                            searchKeyDrafts[backend.id] = "" // immediately wipe secret from UI state
                                             controller.saveWebSearchKey(
                                                 backendId = backend.id,
                                                 apiKey = secret,
                                                 successToast = savedKeyToastTemplate.format(backend.name.ifBlank { backend.id }),
                                             )
+                                            if (controller.state.value.integrations.busySearchBackendId == backend.id) {
+                                                pendingSearchSaveId = backend.id
+                                                sawSearchSaveBusy = false
+                                            }
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
                                     if (backend.hasSavedKey) {
-                                        SettingsDepthCompactButton(
+                                        TownCompactButton(
                                             label = stringResource(R.string.sdepth_integ_remove_key),
                                             destructive = true,
                                             enabled = !busy && state.busySearchBackendId == null,
@@ -361,6 +403,7 @@ fun SettingsIntegrationsScreen(
                     )
                 }
 
+                TownHairline()
                 VoiceKeyEditorBlock(
                     title = stringResource(R.string.sdepth_integ_soniox_label),
                     provider = "soniox",
@@ -370,14 +413,18 @@ fun SettingsIntegrationsScreen(
                     busy = state.busyVoiceProvider == "soniox",
                     anyBusy = state.busyVoiceProvider != null,
                     onSubmit = { secret ->
-                        sonioxKeyDraft = "" // wipe secret immediately
                         controller.saveVoiceProviderKey(
                             provider = "soniox",
                             apiKey = secret,
                             successToast = validatedVoiceToastTemplate.format("SONIOX"),
                         )
+                        if (controller.state.value.integrations.busyVoiceProvider == "soniox") {
+                            pendingVoiceSaveProvider = "soniox"
+                            sawVoiceSaveBusy = false
+                        }
                     },
                 )
+                TownHairline()
                 VoiceKeyEditorBlock(
                     title = stringResource(R.string.sdepth_integ_xai_label),
                     provider = "xai",
@@ -387,12 +434,15 @@ fun SettingsIntegrationsScreen(
                     busy = state.busyVoiceProvider == "xai",
                     anyBusy = state.busyVoiceProvider != null,
                     onSubmit = { secret ->
-                        xaiKeyDraft = "" // wipe secret immediately
                         controller.saveVoiceProviderKey(
                             provider = "xai",
                             apiKey = secret,
                             successToast = validatedVoiceToastTemplate.format("XAI"),
                         )
+                        if (controller.state.value.integrations.busyVoiceProvider == "xai") {
+                            pendingVoiceSaveProvider = "xai"
+                            sawVoiceSaveBusy = false
+                        }
                     },
                 )
             }
@@ -408,6 +458,7 @@ fun SettingsIntegrationsScreen(
                 onDismissRequest = { sheet = null },
                 title = stringResource(R.string.sdepth_integ_grants_title, conn.provider),
                 subtitle = conn.identityLabel,
+                scrollable = true,
             ) {
                 if (state.grantsLoading) {
                     Row(
@@ -430,18 +481,17 @@ fun SettingsIntegrationsScreen(
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        state.grantsAgents.forEach { agent ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        state.grantsAgents.forEachIndexed { index, agent ->
+                            if (index > 0) {
+                                TownHairline()
+                            }
                             val agentBusy = state.busyGrantAgentId == agent.agentActorId
-                            val shape = RoundedCornerShape(10.dp)
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(shape)
-                                    .background(colors.muted)
-                                    .border(0.75.dp, colors.borderHairline, shape)
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    .padding(vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 SettingsDepthToggleRow(
                                     label = agent.agentDisplayName.ifBlank { agent.agentActorId },
@@ -458,22 +508,27 @@ fun SettingsIntegrationsScreen(
                                 )
                                 if (agent.granted) {
                                     SettingsDepthEyebrow(stringResource(R.string.sdepth_integ_write_policy_label))
-                                    SettingsDepthSegmentedBar(
+                                    TownSegmentedPill(
                                         options = listOf(
                                             ConnectorWritePolicy.AUTO to stringResource(R.string.sdepth_integ_wp_auto),
                                             ConnectorWritePolicy.ALWAYS_ALLOW to stringResource(R.string.sdepth_integ_wp_allow),
                                             ConnectorWritePolicy.ALWAYS_ASK to stringResource(R.string.sdepth_integ_wp_ask),
                                         ),
                                         selectedKey = agent.effectiveWritePolicy,
-                                        enabled = !agentBusy,
                                         onSelect = { nextPolicy ->
-                                            controller.setConnectionGrant(
-                                                connectionId = conn.id,
-                                                agentActorId = agent.agentActorId,
-                                                granted = true,
-                                                writePolicy = nextPolicy,
-                                            )
+                                            if (!agentBusy && nextPolicy != agent.effectiveWritePolicy) {
+                                                controller.setConnectionGrant(
+                                                    connectionId = conn.id,
+                                                    agentActorId = agent.agentActorId,
+                                                    granted = true,
+                                                    writePolicy = nextPolicy,
+                                                )
+                                            }
                                         },
+                                        width = null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .alpha(if (!agentBusy) 1f else 0.55f),
                                     )
                                 }
                             }
@@ -483,16 +538,17 @@ fun SettingsIntegrationsScreen(
             }
         }
 
-        is IntegrationsSheet.ConfirmDisconnect -> SettingsDepthConfirmSheet(
+        is IntegrationsSheet.ConfirmDisconnect -> SettingsDepthAsyncConfirmSheet(
+            sheetKey = "disconnect:${active.connection.id}",
             title = stringResource(R.string.sdepth_integ_disconnect_title, active.connection.provider),
             body = stringResource(R.string.sdepth_integ_disconnect_body),
             confirmLabel = stringResource(R.string.sdepth_integ_disconnect),
             destructive = true,
-            loading = state.busyConnectionId == active.connection.id,
+            isBusy = state.busyConnectionId == active.connection.id,
+            isStillBusyNow = { controller.state.value.integrations.busyConnectionId == active.connection.id },
             onDismiss = { sheet = null },
             onConfirm = {
                 val target = active.connection
-                sheet = null
                 controller.disconnectConnection(
                     target,
                     disconnectedToastTemplate.format(target.provider),
@@ -500,7 +556,8 @@ fun SettingsIntegrationsScreen(
             },
         )
 
-        is IntegrationsSheet.ConfirmDeleteSearchKey -> SettingsDepthConfirmSheet(
+        is IntegrationsSheet.ConfirmDeleteSearchKey -> SettingsDepthAsyncConfirmSheet(
+            sheetKey = "delkey:${active.backend.id}",
             title = stringResource(
                 R.string.sdepth_integ_remove_key_title,
                 active.backend.name.ifBlank { active.backend.id },
@@ -511,11 +568,11 @@ fun SettingsIntegrationsScreen(
             ),
             confirmLabel = stringResource(R.string.sdepth_integ_remove_key),
             destructive = true,
-            loading = state.busySearchBackendId == active.backend.id,
+            isBusy = state.busySearchBackendId == active.backend.id,
+            isStillBusyNow = { controller.state.value.integrations.busySearchBackendId == active.backend.id },
             onDismiss = { sheet = null },
             onConfirm = {
                 val target = active.backend
-                sheet = null
                 controller.deleteWebSearchKey(
                     target.id,
                     removedKeyToastTemplate.format(target.name.ifBlank { target.id }),
@@ -537,15 +594,11 @@ private fun VoiceKeyEditorBlock(
     onSubmit: (String) -> Unit,
 ) {
     val colors = TownTheme.colors
-    val shape = RoundedCornerShape(10.dp)
     val effective = status ?: VoiceProviderKeyStatusDto()
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(colors.muted)
-            .border(0.75.dp, colors.borderHairline, shape)
-            .padding(12.dp),
+            .padding(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
@@ -564,7 +617,6 @@ private fun VoiceKeyEditorBlock(
                     keyStateLabel(effective.effectiveSource),
                 ),
                 dotColor = if (effective.isReady) colors.successDot else colors.inkSubtle,
-                backgroundColor = colors.surface,
             )
         }
         if (effective.isEnvironmentManaged) {

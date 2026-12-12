@@ -23,6 +23,8 @@
     <string name="wiki_graph_empty_title">暂无知识图谱节点</string>
     <string name="wiki_graph_empty_body">刷新个人 Wiki 后，将自动抽取实体节点与关联关系。</string>
     <string name="wiki_pages_empty">尚未生成个人 Wiki 页面，点击刷新知识库即可开始构建。</string>
+    <string name="wiki_pages_filtered_empty">该分类下暂无知识库页面。</string>
+    <string name="wiki_format_markdown">Markdown</string>
     <string name="wiki_connected_pages">关联页面</string>
     <string name="wiki_jump_a11y">跳转到 %1$s</string>
     <string name="wiki_body_empty">该页面暂未收录正文内容。</string>
@@ -65,6 +67,8 @@
     <string name="memory_status_failed">失败</string>
     <string name="memory_status_loading">加载中</string>
     <string name="memory_stop_capture">停止录制</string>
+    <string name="memory_stop_capture_confirm_title">停止语音录制？</string>
+    <string name="memory_stop_capture_confirm_body">本次会话的实时转写与录音将立即结束。</string>
     <string name="memory_retry_recovery">重试恢复转写</string>
     <string name="memory_gaps_badge">%1$d 处缺失</string>
     <string name="memory_recorded_audio">会议录音</string>
@@ -74,12 +78,16 @@
     <string name="memory_play">播放</string>
     <string name="memory_pause">暂停</string>
     <string name="memory_stop_audio">停止</string>
+    <string name="memory_audio_rewind_15_a11y">快退 15 秒</string>
+    <string name="memory_audio_forward_15_a11y">快进 15 秒</string>
+    <string name="memory_audio_speed_a11y">播放倍速 %1$s</string>
     <string name="memory_status_playing">正在播放录音</string>
     <string name="memory_status_paused">已暂停</string>
     <string name="memory_status_stopped">已停止</string>
     <string name="memory_status_ready">已就绪</string>
     <string name="memory_err_audio_format">当前设备暂不支持该音频格式（%1$s），下方仍可查看转写与问答。</string>
     <string name="memory_err_playback">音频播放不可用：%1$s</string>
+    <string name="memory_err_unknown">未知错误</string>
     <string name="memory_transcript_title">转写记录（%1$d）</string>
     <string name="memory_transcript_live_badge">实时</string>
     <string name="memory_transcript_waiting">正在等待语音转写片段…</string>

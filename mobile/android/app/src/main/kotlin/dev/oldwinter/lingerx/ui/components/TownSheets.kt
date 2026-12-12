@@ -20,11 +20,13 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetState
@@ -38,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -70,6 +73,7 @@ fun TownModalSheet(
     sheetState: SheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     trailingHeader: (@Composable () -> Unit)? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+    scrollable: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = TownTheme.colors
@@ -78,11 +82,11 @@ fun TownModalSheet(
         modifier = modifier,
         sheetState = sheetState,
         sheetMaxWidth = TownTheme.adaptive.sheetMaxWidth,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        shape = TownTheme.shapes.sheet,
         containerColor = colors.surface,
         contentColor = colors.ink,
         tonalElevation = 0.dp,
-        scrimColor = Color.Black.copy(alpha = 0.42f),
+        scrimColor = colors.scrim,
         contentWindowInsets = { WindowInsets(0, 0, 0, 0) },
         dragHandle = {
             Box(
@@ -145,6 +149,7 @@ fun TownModalSheet(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                     .padding(contentPadding),
                 content = content,
             )
@@ -177,6 +182,7 @@ fun TownTextField(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     var focused by remember { mutableStateOf(false) }
+    var passwordVisible by remember(isPassword) { mutableStateOf(false) }
 
     val borderColor by animateColorAsState(
         targetValue = when {
@@ -188,8 +194,9 @@ fun TownTextField(
         label = "town_text_field_border",
     )
     val borderWidth = if (focused || isError) 1.dp else 0.75.dp
-    val fieldShape = RoundedCornerShape(10.dp)
+    val fieldShape = TownTheme.shapes.control
     val showClear = showClearButton && enabled && value.isNotEmpty()
+    val hasTrailingControl = showClear || isPassword
 
     Column(modifier = modifier.fillMaxWidth()) {
         if (!label.isNullOrBlank()) {
@@ -203,6 +210,8 @@ fun TownTextField(
             )
         }
 
+        // Keep vertical padding on the input slot rather than around the 44dp trailing icons
+        // so typing the first character never causes a +16dp vertical layout jump.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -212,12 +221,12 @@ fun TownTextField(
                 .border(borderWidth, borderColor, fieldShape)
                 .padding(
                     start = 14.dp,
-                    end = if (showClear) 6.dp else 14.dp,
-                    top = 10.dp,
-                    bottom = 10.dp,
+                    end = if (hasTrailingControl) 4.dp else 14.dp,
+                    top = 2.dp,
+                    bottom = 2.dp,
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (leadingIconRes != null) {
                 TownIcon(
@@ -225,6 +234,7 @@ fun TownTextField(
                     contentDescription = null,
                     size = 16.dp,
                     tint = if (focused) colors.ink else colors.inkMuted,
+                    modifier = Modifier.padding(end = 4.dp),
                 )
             }
 
@@ -238,7 +248,7 @@ fun TownTextField(
                     color = if (enabled) colors.ink else colors.inkMuted,
                 ),
                 cursorBrush = SolidColor(colors.ink),
-                visualTransformation = if (isPassword) {
+                visualTransformation = if (isPassword && !passwordVisible) {
                     PasswordVisualTransformation()
                 } else {
                     VisualTransformation.None
@@ -247,6 +257,7 @@ fun TownTextField(
                 keyboardActions = keyboardActions,
                 modifier = Modifier
                     .weight(1f)
+                    .padding(vertical = 8.dp)
                     .onFocusChanged { focused = it.isFocused },
                 decorationBox = { innerTextField ->
                     Box(contentAlignment = Alignment.CenterStart) {
@@ -263,6 +274,28 @@ fun TownTextField(
                     }
                 },
             )
+
+            if (isPassword) {
+                Box(
+                    modifier = Modifier
+                        .size(TownTheme.spacing.touchTarget)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) {
+                            haptics?.tick()
+                            passwordVisible = !passwordVisible
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    TownIcon(
+                        resId = if (passwordVisible) R.drawable.ic_town_eye_off else R.drawable.ic_town_eye,
+                        contentDescription = stringResource(
+                            if (passwordVisible) R.string.common_hide_password else R.string.common_show_password,
+                        ),
+                        size = 16.dp,
+                        tint = colors.inkMuted,
+                    )
+                }
+            }
 
             if (showClear) {
                 Box(
@@ -427,7 +460,7 @@ private fun TownSheetButton(
     maxLines: Int = 1,
 ) {
     val haptics = TownTheme.haptics
-    val shape = RoundedCornerShape(10.dp)
+    val shape = TownTheme.shapes.control
     val verticalPadding = if (maxLines > 1) 6.dp else 0.dp
     Row(
         modifier = modifier
@@ -453,34 +486,33 @@ private fun TownSheetButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
+        // Mirror Desktop button.tsx: prepend spinner while keeping button label visible.
         if (loading) {
             CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
                 strokeWidth = 1.8.dp,
                 color = contentColor,
             )
-        } else {
-            if (leadingIconRes != null) {
-                TownIcon(
-                    resId = leadingIconRes,
-                    contentDescription = null,
-                    size = 16.dp,
-                    tint = contentColor,
-                )
-            }
-            Text(
-                text = label,
-                style = TownTheme.typography.button.copy(
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    lineHeight = if (maxLines > 1) 17.sp else TownTheme.typography.button.lineHeight,
-                ),
-                color = contentColor,
-                textAlign = TextAlign.Center,
-                maxLines = maxLines,
-                overflow = TextOverflow.Ellipsis,
+        } else if (leadingIconRes != null) {
+            TownIcon(
+                resId = leadingIconRes,
+                contentDescription = null,
+                size = 16.dp,
+                tint = contentColor,
             )
         }
+        Text(
+            text = label,
+            style = TownTheme.typography.button.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                lineHeight = if (maxLines > 1) 17.sp else TownTheme.typography.button.lineHeight,
+            ),
+            color = contentColor,
+            textAlign = TextAlign.Center,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -499,6 +531,7 @@ fun TownSheetActionRow(
     showChevron: Boolean = true,
     destructive: Boolean = false,
     enabled: Boolean = true,
+    iconRotation: Float = 0f,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -541,6 +574,7 @@ fun TownSheetActionRow(
                 contentDescription = null,
                 size = 16.dp,
                 tint = iconTint,
+                modifier = if (iconRotation != 0f) Modifier.rotate(iconRotation) else Modifier,
             )
         }
 

@@ -5,9 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -564,5 +570,285 @@ func TestDocsActionsDemoModeFullFlow(t *testing.T) {
 	_ = os.WriteFile(staged, []byte("# Uploaded"), 0o600)
 	if env, _, _ := dispatchDocsJSON(t, rt, "docs.upload", map[string]any{"path": staged, "filename": "demo-upload.md"}); !env.OK {
 		t.Fatalf("demo docs.upload failed: %+v", env)
+	}
+
+	// Demo seeded Markdown & code docs expose current_version_id and support saveContent + optimistic concurrency
+	env, raw, err = dispatchDocsJSON(t, rt, "docs.get", map[string]any{"doc_id": "doc_demo_arch"})
+	if err != nil || !env.OK {
+		t.Fatalf("demo docs.get(doc_demo_arch): %v (%s)", err, string(raw))
+	}
+	var archDetail struct {
+		Data DocDetailDTO `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &archDetail)
+	if archDetail.Data.CurrentVersionID != "dv_demo_arch_2" {
+		t.Fatalf("expected seeded current_version_id dv_demo_arch_2, got %q", archDetail.Data.CurrentVersionID)
+	}
+
+	env, raw, err = dispatchDocsJSON(t, rt, "docs.saveContent", map[string]any{
+		"doc_id":                      "doc_demo_arch",
+		"content":                     "# Updated Mobile Architecture\n\nSaved from demo editor.\n",
+		"expected_current_version_id": "dv_demo_arch_2",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("demo docs.saveContent: %v (%s)", err, string(raw))
+	}
+	var saveResp struct {
+		Data struct {
+			Document api.Document        `json:"document"`
+			Version  api.DocumentVersion `json:"version"`
+			Content  DocContentDTO       `json:"content"`
+			Demo     bool                `json:"demo"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &saveResp)
+	if !saveResp.Data.Demo || saveResp.Data.Version.VersionNumber != 3 || saveResp.Data.Version.ID == "" || saveResp.Data.Version.ID == "dv_demo_arch_2" {
+		t.Fatalf("unexpected demo saveContent version: %+v", saveResp.Data)
+	}
+	if !strings.Contains(saveResp.Data.Content.Text, "Saved from demo editor.") {
+		t.Fatalf("unexpected demo saveContent body: %+v", saveResp.Data.Content)
+	}
+
+	// Re-saving with stale expected_current_version_id returns VERSION_CONFLICT
+	if env, _, _ := dispatchDocsJSON(t, rt, "docs.saveContent", map[string]any{
+		"doc_id":                      "doc_demo_arch",
+		"content":                     "# Stale edit",
+		"expected_current_version_id": "dv_demo_arch_2",
+	}); env.OK || env.Code != "VERSION_CONFLICT" {
+		t.Fatalf("expected VERSION_CONFLICT on stale demo save, got %+v", env)
+	}
+
+	// Demo editable_file create appends .md, stores initial_content, and is immediately editable
+	env, raw, err = dispatchDocsJSON(t, rt, "docs.create", map[string]any{
+		"title":           "Field Notes",
+		"initial_content": "# Field Notes\n\nInitial body.\n",
+		"editable_file":   true,
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("demo editable docs.create: %v (%s)", err, string(raw))
+	}
+	var createdEditable struct {
+		Data struct {
+			Document api.Document `json:"document"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &createdEditable)
+	if createdEditable.Data.Document.Title != "Field Notes.md" {
+		t.Fatalf("expected .md suffix on editable demo create, got %+v", createdEditable.Data.Document)
+	}
+	env, raw, _ = dispatchDocsJSON(t, rt, "docs.get", map[string]any{"doc_id": createdEditable.Data.Document.ID})
+	var editableDetail struct {
+		Data DocDetailDTO `json:"data"`
+	}
+	_ = json.Unmarshal(raw, &editableDetail)
+	if editableDetail.Data.CurrentVersionID == "" || !strings.Contains(editableDetail.Data.Content.Text, "Initial body.") {
+		t.Fatalf("expected initial_content and current_version_id, got %+v", editableDetail.Data)
+	}
+}
+
+func TestDocsSaveContentAndEditableCreateConnected(t *testing.T) {
+	baseSrv, err := testutil.NewFakeServer(false)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	t.Cleanup(baseSrv.Close)
+	baseSrv.SeedAllFixtures()
+
+	targetURL, err := url.Parse(baseSrv.URL)
+	if err != nil {
+		t.Fatalf("parse base URL: %v", err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+
+	var (
+		mu             sync.Mutex
+		currentVerID   = "dv_1"
+		currentVerNum  = 1
+		lastIdemKey    string
+		lastReprFormat string
+		lastUploadRepr string
+		lastUploadName string
+		lastUploadBody string
+	)
+
+	wrapper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v0/documents/") && strings.HasSuffix(r.URL.Path, "/versions"):
+			docID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v0/documents/"), "/versions")
+			idemKey := r.Header.Get("Idempotency-Key")
+			if len(idemKey) < 8 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"INVALID_REQUEST","message":"Idempotency-Key must be at least 8 characters"}`))
+				return
+			}
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			expectedVer := r.FormValue("expected_current_version_id")
+			filename := r.FormValue("filename")
+			repr := r.FormValue("representation_format")
+			mediaType := r.FormValue("media_type")
+			f, _, err := r.FormFile("content")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			body, _ := io.ReadAll(f)
+			_ = f.Close()
+
+			mu.Lock()
+			lastIdemKey = idemKey
+			lastReprFormat = repr
+			if expectedVer != currentVerID {
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"code":"DOCUMENT_VERSION_CONFLICT","message":"Document current Version changed"}`))
+				return
+			}
+			currentVerNum++
+			newVerID := "dv_saved_2"
+			currentVerID = newVerID
+			ver := api.DocumentVersion{
+				ID:                   newVerID,
+				DocumentID:           docID,
+				VersionNumber:        currentVerNum,
+				Filename:             filename,
+				RepresentationFormat: repr,
+				MediaType:            mediaType,
+				SizeBytes:            int64(len(body)),
+				Source:               "replacement_upload",
+				CreatedAt:            time.Now().UTC(),
+			}
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ver)
+			return
+
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/documents/doc_blocknote":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"doc_blocknote","tenant_id":"ten_1","title":"Live Spec","format":"blocknote","representation_format":"markdown","status":"active","can_edit_native_content":true}`))
+			return
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/documents/uploads"):
+			rawBody, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(rawBody))
+			reqClone := r.Clone(r.Context())
+			reqClone.Body = io.NopCloser(bytes.NewReader(rawBody))
+			if err := reqClone.ParseMultipartForm(4 << 20); err == nil {
+				mu.Lock()
+				lastUploadName = reqClone.FormValue("filename")
+				lastUploadRepr = reqClone.FormValue("representation_format")
+				if f, _, fErr := reqClone.FormFile("content"); fErr == nil {
+					b, _ := io.ReadAll(f)
+					lastUploadBody = string(b)
+					_ = f.Close()
+				}
+				mu.Unlock()
+			}
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(wrapper.Close)
+
+	cfg, _ := json.Marshal(StartConfig{
+		DataDir:  t.TempDir(),
+		CacheDir: t.TempDir(),
+		Platform: "android",
+	})
+	rt, err := StartWithOptions(cfg, newFakeHostBridge(), StartOptions{CoalesceWindow: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("StartWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Stop() })
+
+	loginPayload, _ := json.Marshal(map[string]any{
+		"url":              wrapper.URL,
+		"email":            "alex@linger.dev",
+		"password":         "linger-pass",
+		"allow_plain_http": true,
+	})
+	loginReq, _ := json.Marshal(ActionRequest{ID: "login", Type: "auth.loginDirect", Payload: loginPayload})
+	if raw, dErr := rt.Dispatch(loginReq); dErr != nil {
+		t.Fatalf("auth.loginDirect: %v (%s)", dErr, string(raw))
+	}
+
+	// 1. Connected docs.saveContent happy path
+	env, raw, err := dispatchDocsJSON(t, rt, "docs.saveContent", map[string]any{
+		"doc_id":                      "doc_1",
+		"content":                     "# Mobile Architecture\n\nUpdated via mobile editor.\n",
+		"expected_current_version_id": "dv_1",
+		"filename":                    "Mobile Architecture.md",
+		"representation_format":       "markdown",
+		"media_type":                  "text/markdown",
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("connected docs.saveContent: %v (%s)", err, string(raw))
+	}
+	var saveResp struct {
+		Data struct {
+			Document api.Document        `json:"document"`
+			Version  api.DocumentVersion `json:"version"`
+			Content  DocContentDTO       `json:"content"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &saveResp); err != nil {
+		t.Fatalf("unmarshal saveContent: %v", err)
+	}
+	if saveResp.Data.Version.ID != "dv_saved_2" || saveResp.Data.Version.VersionNumber != 2 {
+		t.Fatalf("unexpected saved version: %+v", saveResp.Data.Version)
+	}
+	if saveResp.Data.Content.Kind != "markdown" || !strings.Contains(saveResp.Data.Content.Text, "Updated via mobile editor.") {
+		t.Fatalf("unexpected saved content DTO: %+v", saveResp.Data.Content)
+	}
+	mu.Lock()
+	gotIdem, gotRepr := lastIdemKey, lastReprFormat
+	mu.Unlock()
+	if len(gotIdem) < 8 || gotRepr != "markdown" {
+		t.Fatalf("unexpected upload headers/fields: idem=%q repr=%q", gotIdem, gotRepr)
+	}
+
+	// 2. Stale expected_current_version_id -> HTTP 409 -> VERSION_CONFLICT
+	env, _, _ = dispatchDocsJSON(t, rt, "docs.saveContent", map[string]any{
+		"doc_id":                      "doc_1",
+		"content":                     "# Conflicting edit",
+		"expected_current_version_id": "dv_1",
+		"filename":                    "Mobile Architecture.md",
+		"representation_format":       "markdown",
+		"media_type":                  "text/markdown",
+	})
+	if env.OK || env.Code != "VERSION_CONFLICT" {
+		t.Fatalf("expected VERSION_CONFLICT on 409, got %+v", env)
+	}
+
+	// 3. BlockNote doc -> EDIT_UNSUPPORTED
+	env, _, _ = dispatchDocsJSON(t, rt, "docs.saveContent", map[string]any{
+		"doc_id":  "doc_blocknote",
+		"content": "# Cannot overwrite collaborative doc",
+	})
+	if env.OK || env.Code != "EDIT_UNSUPPORTED" {
+		t.Fatalf("expected EDIT_UNSUPPORTED for blocknote doc, got %+v", env)
+	}
+
+	// 4. Connected docs.create with editable_file=true uploads ordinary .md file
+	env, raw, err = dispatchDocsJSON(t, rt, "docs.create", map[string]any{
+		"title":           "Quick Scratchpad",
+		"initial_content": "# Quick Scratchpad\n\nHello mobile!\n",
+		"editable_file":   true,
+	})
+	if err != nil || !env.OK {
+		t.Fatalf("connected editable docs.create: %v (%s)", err, string(raw))
+	}
+	mu.Lock()
+	upName, upRepr, upBody := lastUploadName, lastUploadRepr, lastUploadBody
+	mu.Unlock()
+	if upName != "Quick Scratchpad.md" || upRepr != "md" || !strings.Contains(upBody, "Hello mobile!") {
+		t.Fatalf("unexpected editable upload: name=%q repr=%q body=%q", upName, upRepr, upBody)
 	}
 }

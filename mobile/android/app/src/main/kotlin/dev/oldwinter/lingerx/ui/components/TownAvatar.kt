@@ -41,41 +41,149 @@ import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 
 /**
- * Canonical 24-figure gallery matching apps/web/src/features/rooms/members/agent-avatar.ts
- * and mobile/corebridge/avatars.go verbatim (order is hash-significant).
+ * Canonical 81-figure music gallery (note, beat, band x 27, interleaved) matching
+ * apps/web/src/features/rooms/members/agent-avatar.ts and mobile/corebridge/avatars.go
+ * verbatim (order is hash-significant).
  */
 data class CanonicalAvatarEntry(
     val figure: String,
     @param:DrawableRes val drawableRes: Int,
     val defaultBg: Color,
-)
+) {
+    val family: String get() = figure.substringBefore('_')
+}
 
 object TownAvatars {
     val gallery: List<CanonicalAvatarEntry> = listOf(
-        CanonicalAvatarEntry("panther", R.drawable.avatar_panther, Color(0xFF3B6969)),
-        CanonicalAvatarEntry("pelican", R.drawable.avatar_pelican, Color(0xFF3D618B)),
-        CanonicalAvatarEntry("chameleon", R.drawable.avatar_chameleon, Color(0xFFAC5E4F)),
-        CanonicalAvatarEntry("dandelion", R.drawable.avatar_dandelion, Color(0xFF5A7D7B)),
-        CanonicalAvatarEntry("hermit_crab", R.drawable.avatar_hermit_crab, Color(0xFFBA8C3E)),
-        CanonicalAvatarEntry("polar_bear", R.drawable.avatar_polar_bear, Color(0xFFBA4734)),
-        CanonicalAvatarEntry("giraffe", R.drawable.avatar_giraffe, Color(0xFF4E6488)),
-        CanonicalAvatarEntry("fox", R.drawable.avatar_fox, Color(0xFF356B70)),
-        CanonicalAvatarEntry("stingray", R.drawable.avatar_stingray, Color(0xFF35558A)),
-        CanonicalAvatarEntry("kiwi", R.drawable.avatar_kiwi, Color(0xFF415E4A)),
-        CanonicalAvatarEntry("lavender", R.drawable.avatar_lavender, Color(0xFF576C88)),
-        CanonicalAvatarEntry("moose", R.drawable.avatar_moose, Color(0xFF3C5C44)),
-        CanonicalAvatarEntry("axolotl", R.drawable.avatar_axolotl, Color(0xFF4B6188)),
-        CanonicalAvatarEntry("crane", R.drawable.avatar_crane, Color(0xFF744C3B)),
-        CanonicalAvatarEntry("narwhal", R.drawable.avatar_narwhal, Color(0xFF317277)),
-        CanonicalAvatarEntry("cotton_boll", R.drawable.avatar_cotton_boll, Color(0xFF69898C)),
-        CanonicalAvatarEntry("octopus", R.drawable.avatar_octopus, Color(0xFF7C4B56)),
-        CanonicalAvatarEntry("pitcher_plant", R.drawable.avatar_pitcher_plant, Color(0xFF8B4543)),
-        CanonicalAvatarEntry("zebra", R.drawable.avatar_zebra, Color(0xFFD2A356)),
-        CanonicalAvatarEntry("whale", R.drawable.avatar_whale, Color(0xFF216A7A)),
-        CanonicalAvatarEntry("broccoli", R.drawable.avatar_broccoli, Color(0xFFA6483D)),
-        CanonicalAvatarEntry("meerkat", R.drawable.avatar_meerkat, Color(0xFF4D747B)),
-        CanonicalAvatarEntry("starfish", R.drawable.avatar_starfish, Color(0xFF3A629A)),
-        CanonicalAvatarEntry("frog", R.drawable.avatar_frog, Color(0xFF4A644E)),
+        CanonicalAvatarEntry("note_01", R.drawable.avatar_note_01, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("beat_01", R.drawable.avatar_beat_01, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("band_01", R.drawable.avatar_band_01, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("note_02", R.drawable.avatar_note_02, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("beat_02", R.drawable.avatar_beat_02, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("band_02", R.drawable.avatar_band_02, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("note_03", R.drawable.avatar_note_03, Color(0xFF2B476F)),
+        CanonicalAvatarEntry("beat_03", R.drawable.avatar_beat_03, Color(0xFF2B476F)),
+        CanonicalAvatarEntry("band_03", R.drawable.avatar_band_03, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("note_04", R.drawable.avatar_note_04, Color(0xFF698470)),
+        CanonicalAvatarEntry("beat_04", R.drawable.avatar_beat_04, Color(0xFF698470)),
+        CanonicalAvatarEntry("band_04", R.drawable.avatar_band_04, Color(0xFF698470)),
+        CanonicalAvatarEntry("note_05", R.drawable.avatar_note_05, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("beat_05", R.drawable.avatar_beat_05, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("band_05", R.drawable.avatar_band_05, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("note_06", R.drawable.avatar_note_06, Color(0xFF97A593)),
+        CanonicalAvatarEntry("beat_06", R.drawable.avatar_beat_06, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("band_06", R.drawable.avatar_band_06, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("note_07", R.drawable.avatar_note_07, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("beat_07", R.drawable.avatar_beat_07, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("band_07", R.drawable.avatar_band_07, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("note_08", R.drawable.avatar_note_08, Color(0xFF393A45)),
+        CanonicalAvatarEntry("beat_08", R.drawable.avatar_beat_08, Color(0xFF393A45)),
+        CanonicalAvatarEntry("band_08", R.drawable.avatar_band_08, Color(0xFF393A45)),
+        CanonicalAvatarEntry("note_09", R.drawable.avatar_note_09, Color(0xFFF8BA4F)),
+        CanonicalAvatarEntry("beat_09", R.drawable.avatar_beat_09, Color(0xFFF8BA4F)),
+        CanonicalAvatarEntry("band_09", R.drawable.avatar_band_09, Color(0xFFF8BA4F)),
+        CanonicalAvatarEntry("note_10", R.drawable.avatar_note_10, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("beat_10", R.drawable.avatar_beat_10, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("band_10", R.drawable.avatar_band_10, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("note_11", R.drawable.avatar_note_11, Color(0xFFDA775A)),
+        CanonicalAvatarEntry("beat_11", R.drawable.avatar_beat_11, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("band_11", R.drawable.avatar_band_11, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("note_12", R.drawable.avatar_note_12, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("beat_12", R.drawable.avatar_beat_12, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("band_12", R.drawable.avatar_band_12, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("note_13", R.drawable.avatar_note_13, Color(0xFFFAD183)),
+        CanonicalAvatarEntry("beat_13", R.drawable.avatar_beat_13, Color(0xFFF8BA4F)),
+        CanonicalAvatarEntry("band_13", R.drawable.avatar_band_13, Color(0xFFF8BA4F)),
+        CanonicalAvatarEntry("note_14", R.drawable.avatar_note_14, Color(0xFF393A44)),
+        CanonicalAvatarEntry("beat_14", R.drawable.avatar_beat_14, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("band_14", R.drawable.avatar_band_14, Color(0xFF2B476F)),
+        CanonicalAvatarEntry("note_15", R.drawable.avatar_note_15, Color(0xFFC4AEDB)),
+        CanonicalAvatarEntry("beat_15", R.drawable.avatar_beat_15, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("band_15", R.drawable.avatar_band_15, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("note_16", R.drawable.avatar_note_16, Color(0xFF6B8572)),
+        CanonicalAvatarEntry("beat_16", R.drawable.avatar_beat_16, Color(0xFF97A593)),
+        CanonicalAvatarEntry("band_16", R.drawable.avatar_band_16, Color(0xFF97A593)),
+        CanonicalAvatarEntry("note_17", R.drawable.avatar_note_17, Color(0xFF6E89B1)),
+        CanonicalAvatarEntry("beat_17", R.drawable.avatar_beat_17, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("band_17", R.drawable.avatar_band_17, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("note_18", R.drawable.avatar_note_18, Color(0xFFDC785B)),
+        CanonicalAvatarEntry("beat_18", R.drawable.avatar_beat_18, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("band_18", R.drawable.avatar_band_18, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("note_19", R.drawable.avatar_note_19, Color(0xFFC4AEDB)),
+        CanonicalAvatarEntry("beat_19", R.drawable.avatar_beat_19, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("band_19", R.drawable.avatar_band_19, Color(0xFFC5AFDC)),
+        CanonicalAvatarEntry("note_20", R.drawable.avatar_note_20, Color(0xFF2C4870)),
+        CanonicalAvatarEntry("beat_20", R.drawable.avatar_beat_20, Color(0xFF2B476F)),
+        CanonicalAvatarEntry("band_20", R.drawable.avatar_band_20, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("note_21", R.drawable.avatar_note_21, Color(0xFF6A8571)),
+        CanonicalAvatarEntry("beat_21", R.drawable.avatar_beat_21, Color(0xFF698470)),
+        CanonicalAvatarEntry("band_21", R.drawable.avatar_band_21, Color(0xFF698470)),
+        CanonicalAvatarEntry("note_22", R.drawable.avatar_note_22, Color(0xFFFBEBD7)),
+        CanonicalAvatarEntry("beat_22", R.drawable.avatar_beat_22, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("band_22", R.drawable.avatar_band_22, Color(0xFFFAEAD7)),
+        CanonicalAvatarEntry("note_23", R.drawable.avatar_note_23, Color(0xFF96A492)),
+        CanonicalAvatarEntry("beat_23", R.drawable.avatar_beat_23, Color(0xFF97A593)),
+        CanonicalAvatarEntry("band_23", R.drawable.avatar_band_23, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("note_24", R.drawable.avatar_note_24, Color(0xFF5573B1)),
+        CanonicalAvatarEntry("beat_24", R.drawable.avatar_beat_24, Color(0xFF5673B0)),
+        CanonicalAvatarEntry("band_24", R.drawable.avatar_band_24, Color(0xFF6C86AF)),
+        CanonicalAvatarEntry("note_25", R.drawable.avatar_note_25, Color(0xFFC6AFDD)),
+        CanonicalAvatarEntry("beat_25", R.drawable.avatar_beat_25, Color(0xFF2B476F)),
+        CanonicalAvatarEntry("band_25", R.drawable.avatar_band_25, Color(0xFF698470)),
+        CanonicalAvatarEntry("note_26", R.drawable.avatar_note_26, Color(0xFF373943)),
+        CanonicalAvatarEntry("beat_26", R.drawable.avatar_beat_26, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("band_26", R.drawable.avatar_band_26, Color(0xFFDA785A)),
+        CanonicalAvatarEntry("note_27", R.drawable.avatar_note_27, Color(0xFFF7BA50)),
+        CanonicalAvatarEntry("beat_27", R.drawable.avatar_beat_27, Color(0xFF698470)),
+        CanonicalAvatarEntry("band_27", R.drawable.avatar_band_27, Color(0xFF5673B0)),
+    )
+
+    /** Curated unique background swatches drawn from the 81 music figures. */
+    val paletteSwatches: List<Color> = listOf(
+        Color(0xFFDA785A),
+        Color(0xFFF8BA4F),
+        Color(0xFFFAD183),
+        Color(0xFFFAEAD7),
+        Color(0xFF97A593),
+        Color(0xFF698470),
+        Color(0xFF6C86AF),
+        Color(0xFF5673B0),
+        Color(0xFF2B476F),
+        Color(0xFFC5AFDC),
+        Color(0xFF393A45),
+    )
+
+    private val starterFigures: Set<String> = setOf("beat_27", "note_14")
+
+    /**
+     * Read-time upgrade table matching apps/teamhub/migrations/00970_migrate_agent_avatars_to_music.sql
+     * so cached or older-server animal keys render cleanly on their music character's drawn background.
+     */
+    private val legacyAnimalMap: Map<String, String> = mapOf(
+        "panther" to "band_04",
+        "pelican" to "note_03",
+        "chameleon" to "note_11",
+        "dandelion" to "note_16",
+        "hermit_crab" to "note_27",
+        "polar_bear" to "note_18",
+        "giraffe" to "band_14",
+        "fox" to "beat_27",
+        "stingray" to "note_20",
+        "kiwi" to "beat_04",
+        "lavender" to "beat_06",
+        "moose" to "beat_21",
+        "axolotl" to "beat_03",
+        "crane" to "note_14",
+        "narwhal" to "band_25",
+        "cotton_boll" to "note_21",
+        "octopus" to "note_08",
+        "pitcher_plant" to "beat_01",
+        "zebra" to "note_13",
+        "whale" to "band_06",
+        "broccoli" to "note_01",
+        "meerkat" to "band_21",
+        "starfish" to "band_03",
+        "frog" to "note_04",
     )
 
     private val byFigure: Map<String, CanonicalAvatarEntry> = gallery.associateBy { it.figure }
@@ -89,15 +197,46 @@ object TownAvatars {
         return h
     }
 
-    fun resolveEntry(resolved: ResolvedAvatarDto?, fallbackSeed: String): Pair<CanonicalAvatarEntry, Color> {
-        val entry = when {
-            resolved == null -> gallery[(hash31(fallbackSeed.ifBlank { "agent" }) % gallery.size.toUInt()).toInt()]
-            byDrawableName.containsKey(resolved.drawable) -> byDrawableName.getValue(resolved.drawable)
-            byFigure.containsKey(resolved.figure) -> byFigure.getValue(resolved.figure)
-            else -> gallery[(hash31(fallbackSeed.ifBlank { "agent" }) % gallery.size.toUInt()).toInt()]
+    fun entryFromSeed(seed: String): CanonicalAvatarEntry {
+        var idx = (hash31(seed.ifBlank { "agent" }) % gallery.size.toUInt()).toInt()
+        repeat(gallery.size) {
+            val candidate = gallery[idx]
+            if (candidate.figure !in starterFigures) {
+                return candidate
+            }
+            idx = (idx + 1) % gallery.size
         }
-        val bg = parseHexColorOrNull(resolved?.bgHex) ?: entry.defaultBg
-        return entry to bg
+        return gallery.first()
+    }
+
+    fun resolveEntry(resolved: ResolvedAvatarDto?, fallbackSeed: String): Pair<CanonicalAvatarEntry, Color> {
+        if (resolved == null) {
+            val entry = entryFromSeed(fallbackSeed)
+            return entry to entry.defaultBg
+        }
+        val direct = byDrawableName[resolved.drawable] ?: byFigure[resolved.figure]
+        if (direct != null) {
+            val bg = parseHexColorOrNull(resolved.bgHex) ?: direct.defaultBg
+            return direct to bg
+        }
+        val legacyFigure = legacyAnimalMap[resolved.figure.trim()]
+            ?: legacyAnimalMap[resolved.drawable.trim().removePrefix("avatar_")]
+        if (legacyFigure != null) {
+            val upgraded = byFigure.getValue(legacyFigure)
+            val bg = if (resolved.kind.equals("image", ignoreCase = true)) {
+                parseHexColorOrNull(resolved.bgHex) ?: upgraded.defaultBg
+            } else {
+                upgraded.defaultBg
+            }
+            return upgraded to bg
+        }
+        val fallback = entryFromSeed(fallbackSeed)
+        val bg = if (resolved.kind.equals("image", ignoreCase = true)) {
+            parseHexColorOrNull(resolved.bgHex) ?: fallback.defaultBg
+        } else {
+            fallback.defaultBg
+        }
+        return fallback to bg
     }
 
     fun humanColor(seed: String): Color {
@@ -199,8 +338,8 @@ fun TownAgentAvatar(
                 Image(
                     painter = painterResource(id = entry.drawableRes),
                     contentDescription = contentDescription,
-                    contentScale = ContentScale.Crop,
-                    alignment = Alignment.BottomCenter,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.Center,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -220,20 +359,23 @@ fun TownActorAvatar(
     modifier: Modifier = Modifier,
 ) {
     if (actor.kind.equals("human", ignoreCase = true)) {
-        val shape = if (cornerRadius != null) RoundedCornerShape(cornerRadius) else RoundedCornerShape(percent = 20)
-        Box(
-            modifier = modifier
-                .size(size)
-                .clip(shape)
-                .background(TownAvatars.humanColor(actor.id.ifBlank { actor.displayName })),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = TownAvatars.initials(actor.displayName),
-                color = Color.White,
-                fontSize = (size.value * 0.36f).sp,
-                fontWeight = FontWeight.Medium,
-            )
+        val shape = if (cornerRadius != null) RoundedCornerShape(cornerRadius) else TownTheme.shapes.avatar
+        Box(modifier = modifier.size(size)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(shape)
+                    .background(TownAvatars.humanColor(actor.id.ifBlank { actor.displayName })),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = TownAvatars.initials(actor.displayName),
+                    color = TownTheme.colors.onFill,
+                    fontSize = (size.value * 0.36f).sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            PresenceDotOverlay(presence = presence, cutoutColor = cutoutColor)
         }
     } else {
         TownAgentAvatar(
@@ -250,8 +392,8 @@ fun TownActorAvatar(
 }
 
 /**
- * Renders a single rounded-square agent avatar for direct rooms, a diagonal pair for
- * 2-member rooms, or a clean non-overlapping 2x2 grid mosaic for 3-4+ member rooms.
+ * Renders a single rounded-square agent avatar for direct rooms, a non-overlapping diagonal
+ * pair for 2-member rooms, or a clean 2x2 grid mosaic for 3-4+ member rooms (with +N overflow).
  */
 @Composable
 fun TownRoomAvatar(
@@ -269,7 +411,6 @@ fun TownRoomAvatar(
             actor = peer,
             actorAvatars = actorAvatars,
             size = size,
-            cornerRadius = 10.dp,
             presence = presence,
             cutoutColor = cutoutColor,
             modifier = modifier,
@@ -285,7 +426,6 @@ fun TownRoomAvatar(
                 fallbackSeed = room.id.ifBlank { room.name },
                 contentDescription = room.name,
                 size = size,
-                cornerRadius = 10.dp,
                 presence = presence,
                 cutoutColor = cutoutColor,
                 modifier = modifier,
@@ -297,7 +437,6 @@ fun TownRoomAvatar(
                 actor = members[0],
                 actorAvatars = actorAvatars,
                 size = size,
-                cornerRadius = 10.dp,
                 presence = presence,
                 cutoutColor = cutoutColor,
                 modifier = modifier,
@@ -305,12 +444,13 @@ fun TownRoomAvatar(
         }
 
         members.size == 2 -> {
-            val mini = (size - 4.dp) * 0.56f
+            // Non-overlapping diagonal pair per DESIGN.md section 5.5
+            val mini = (size - 6.dp) / 2f
             Box(modifier = modifier.size(size)) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(TownTheme.shapes.avatar)
                         .background(colors.muted)
                         .padding(2.dp),
                 ) {
@@ -321,31 +461,26 @@ fun TownRoomAvatar(
                         cornerRadius = 5.dp,
                         modifier = Modifier.align(Alignment.TopStart),
                     )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .border(1.5.dp, colors.muted, RoundedCornerShape(6.dp))
-                            .padding(1.dp),
-                    ) {
-                        TownActorAvatar(
-                            actor = members[1],
-                            actorAvatars = actorAvatars,
-                            size = mini,
-                            cornerRadius = 5.dp,
-                        )
-                    }
+                    TownActorAvatar(
+                        actor = members[1],
+                        actorAvatars = actorAvatars,
+                        size = mini,
+                        cornerRadius = 5.dp,
+                        modifier = Modifier.align(Alignment.BottomEnd),
+                    )
                 }
                 PresenceDotOverlay(presence = presence, cutoutColor = cutoutColor)
             }
         }
 
         else -> {
-            val shown = members.take(4)
+            val overflowCount = (members.size - 3).takeIf { members.size > 4 }
+            val shown = members.take(if (overflowCount != null) 3 else 4)
             Box(modifier = modifier.size(size)) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(TownTheme.shapes.avatar)
                         .background(colors.muted)
                         .padding(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -362,16 +497,37 @@ fun TownRoomAvatar(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         MosaicCell(shown[2], actorAvatars, Modifier.weight(1f).fillMaxSize())
-                        if (shown.size > 3) {
-                            MosaicCell(shown[3], actorAvatars, Modifier.weight(1f).fillMaxSize())
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxSize()
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(colors.mutedHover),
-                            )
+                        when {
+                            overflowCount != null -> {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.mutedHover),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "+${overflowCount.coerceAtMost(9)}",
+                                        color = colors.inkSecondary,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            shown.size > 3 -> {
+                                MosaicCell(shown[3], actorAvatars, Modifier.weight(1f).fillMaxSize())
+                            }
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.mutedHover),
+                                )
+                            }
                         }
                     }
                 }
@@ -396,7 +552,7 @@ private fun MosaicCell(
         ) {
             Text(
                 text = TownAvatars.initials(actor.displayName).take(1),
-                color = Color.White,
+                color = TownTheme.colors.onFill,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.Medium,
             )
@@ -425,8 +581,8 @@ private fun MosaicCell(
                 Image(
                     painter = painterResource(id = entry.drawableRes),
                     contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    alignment = Alignment.BottomCenter,
+                    contentScale = ContentScale.Fit,
+                    alignment = Alignment.Center,
                     modifier = Modifier.fillMaxSize(),
                 )
             }

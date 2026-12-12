@@ -40,6 +40,25 @@ func TestResolveAgentAvatarPreservesCustomImageAndPerAgentFallback(t *testing.T)
 	}
 }
 
+func TestResolveAgentAvatarUpgradesLegacyAnimalsWhileRejectingWrites(t *testing.T) {
+	if IsValidAgentAvatarKey("figure:fox:356B70") {
+		t.Fatalf("expected legacy animal key to fail IsValidAgentAvatarKey")
+	}
+	if !IsValidAgentAvatarKey("figure:beat_27:698470") {
+		t.Fatalf("expected canonical music key to pass IsValidAgentAvatarKey")
+	}
+
+	got := ResolveAgentAvatar("figure:fox:356B70", "", "act_ops", "Release Ops")
+	if got.Key != "figure:beat_27:698470" || got.Figure != "beat_27" || got.Drawable != "avatar_beat_27" || got.BgHex != "#698470" {
+		t.Fatalf("unexpected legacy fox upgrade: %+v", got)
+	}
+
+	gotStem := ResolveAgentAvatar("avatar_polar_bear", "", "act_scout", "Scout")
+	if gotStem.Key != "figure:note_18:DC785B" || gotStem.Figure != "note_18" || gotStem.Drawable != "avatar_note_18" || gotStem.BgHex != "#DC785B" {
+		t.Fatalf("unexpected legacy polar_bear drawable upgrade: %+v", gotStem)
+	}
+}
+
 func TestMediaFetchResolvesRelativeAvatarPathOverRelayWSS(t *testing.T) {
 	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
 	var gotPath string
@@ -117,9 +136,9 @@ func TestOpsAgentsUpdateAvatarLiveAndDemo(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		putPath = r.URL.Path
 		_ = json.NewDecoder(r.Body).Decode(&putBody)
-		key := "figure:whale:216A7A"
+		key := "figure:band_06:6C86AF"
 		_ = json.NewEncoder(w).Encode(api.TenantAgent{
-			Actor:     api.Actor{ID: "act_1", TenantID: "t_1", Kind: "agent", DisplayName: "Whale"},
+			Actor:     api.Actor{ID: "act_1", TenantID: "t_1", Kind: "agent", DisplayName: "Band"},
 			AgentType: "general",
 			AvatarKey: &key,
 		})
@@ -135,14 +154,14 @@ func TestOpsAgentsUpdateAvatarLiveAndDemo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	updated, err := client.UpdateTenantAgentAvatar(context.Background(), "t_1", "act_1", "figure:whale:216A7A", nil)
+	updated, err := client.UpdateTenantAgentAvatar(context.Background(), "t_1", "act_1", "figure:band_06:6C86AF", nil)
 	if err != nil {
 		t.Fatalf("UpdateTenantAgentAvatar failed: %v", err)
 	}
 	if putPath != "/v0/tenants/t_1/agents/act_1/avatar" {
 		t.Fatalf("put path=%q", putPath)
 	}
-	if putBody["avatar_key"] != "figure:whale:216A7A" || updated.AvatarKey == nil || *updated.AvatarKey != "figure:whale:216A7A" {
+	if putBody["avatar_key"] != "figure:band_06:6C86AF" || updated.AvatarKey == nil || *updated.AvatarKey != "figure:band_06:6C86AF" {
 		t.Fatalf("unexpected put body=%v updated=%+v", putBody, updated)
 	}
 }

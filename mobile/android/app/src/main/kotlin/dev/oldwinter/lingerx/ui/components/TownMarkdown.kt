@@ -161,6 +161,11 @@ private fun MarkdownBlock(block: MdBlock, style: TownMarkdownStyle, mentions: Li
                     2 -> 16.5.sp
                     else -> 15.sp
                 },
+                lineHeight = when (block.level) {
+                    1 -> 24.sp
+                    2 -> 22.sp
+                    else -> 20.5.sp
+                },
                 fontWeight = FontWeight.SemiBold,
             ),
         )
@@ -337,11 +342,13 @@ private fun MarkdownCodeBlock(block: MdBlock.Code) {
             copied = false
         }
     }
+    val codeShape = RoundedCornerShape(8.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(colors.codePlateBg),
+            .clip(codeShape)
+            .background(colors.codePlateBg)
+            .border(0.75.dp, colors.codePlateBorder, codeShape),
     ) {
         Row(
             modifier = Modifier

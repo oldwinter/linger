@@ -601,6 +601,10 @@ class CompanionSurfacesController(
         }
     }
 
+    fun clearQuickTalkError() {
+        _quickTalk.update { it.copy(error = null, micPermissionDenied = false) }
+    }
+
     fun resetQuickTalkForFollowUp() {
         quickTalkGen.incrementAndGet()
         _quickTalk.update {
@@ -619,6 +623,7 @@ class CompanionSurfacesController(
         wavFilePath: String,
         language: String = "",
         source: String = "mobile",
+        reviewBeforeSend: Boolean = false,
     ) {
         val cleanPath = wavFilePath.trim()
         if (cleanPath.isEmpty()) {
@@ -630,21 +635,33 @@ class CompanionSurfacesController(
 
         if (!isNativeCoreActive()) {
             val sampleTranscript = "Check if today's release approvals are ready."
-            _quickTalk.update {
-                it.copy(
-                    recording = false,
-                    beat = QuickTalkBeat.ANSWERED,
-                    lastUtterance = sampleTranscript,
-                    draftText = "",
-                    demo = true,
-                    result = QuickTalkSubmitResponseDto(
-                        status = "answered",
-                        roomId = "room_scout",
-                        messageId = "msg_preview_qt_${localPreviewSeq.incrementAndGet()}",
-                        replyText = "All CI checks are green and one approval card is waiting in **Scout**.",
+            if (reviewBeforeSend) {
+                _quickTalk.update {
+                    it.copy(
+                        recording = false,
+                        beat = QuickTalkBeat.LISTENING,
+                        draftText = sampleTranscript,
                         demo = true,
-                    ),
-                )
+                        error = null,
+                    )
+                }
+            } else {
+                _quickTalk.update {
+                    it.copy(
+                        recording = false,
+                        beat = QuickTalkBeat.ANSWERED,
+                        lastUtterance = sampleTranscript,
+                        draftText = "",
+                        demo = true,
+                        result = QuickTalkSubmitResponseDto(
+                            status = "answered",
+                            roomId = "room_scout",
+                            messageId = "msg_preview_qt_${localPreviewSeq.incrementAndGet()}",
+                            replyText = "All CI checks are green and one approval card is waiting in **Scout**.",
+                            demo = true,
+                        ),
+                    )
+                }
             }
             return
         }
@@ -695,7 +712,17 @@ class CompanionSurfacesController(
             }
             withContext(mainDispatcher) {
                 if (hostEpoch.get() != epoch || quickTalkGen.get() != gen) return@withContext
-                submitQuickTalkInternal(epoch, gen, transcript, source)
+                if (reviewBeforeSend) {
+                    _quickTalk.update {
+                        it.copy(
+                            beat = QuickTalkBeat.LISTENING,
+                            draftText = transcript,
+                            error = null,
+                        )
+                    }
+                } else {
+                    submitQuickTalkInternal(epoch, gen, transcript, source)
+                }
             }
         }
     }
@@ -890,6 +917,10 @@ class CompanionSurfacesController(
 
     fun setPinnedCardsSearch(query: String) {
         _pinnedCards.update { it.copy(searchQuery = query) }
+    }
+
+    fun clearPinnedCardsError() {
+        _pinnedCards.update { it.copy(error = null) }
     }
 
     fun createPinnedCard(

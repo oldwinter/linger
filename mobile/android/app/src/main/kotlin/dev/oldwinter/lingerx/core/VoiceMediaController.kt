@@ -55,6 +55,7 @@ data class VoiceLiveState(
     val partialUserTranscript: String = "",
     val activeReplySubtitle: String = "",
     val agentReplyInterrupted: Boolean = false,
+    val micPermanentlyDenied: Boolean = false,
 ) {
     companion object {
         const val DEMO_CAPTION_COUNT: Int = 3
@@ -127,6 +128,7 @@ class PreviewVoiceMediaController(
                 fallbackPurpose = null,
                 errorCode = null,
                 errorMessage = null,
+                micPermanentlyDenied = false,
             )
         }
     }
@@ -208,6 +210,7 @@ class PreviewVoiceMediaController(
                 partialUserTranscript = "",
                 activeReplySubtitle = "",
                 agentReplyInterrupted = false,
+                micPermanentlyDenied = false,
             )
         }
 
@@ -290,6 +293,7 @@ class PreviewVoiceMediaController(
                 partialUserTranscript = "",
                 activeReplySubtitle = "",
                 agentReplyInterrupted = false,
+                micPermanentlyDenied = false,
             )
         }
     }

@@ -479,6 +479,27 @@ type DocumentHistoryPage struct {
 	Page  PageMeta               `json:"page"`
 }
 
+// DocumentVersionRef matches TeamHub's UnifiedDocumentVersionRef on GET /v0/documents/:documentId.
+type DocumentVersionRef struct {
+	ID            string `json:"id"`
+	VersionNumber int    `json:"version_number"`
+	SHA256        string `json:"sha256,omitempty"`
+}
+
+// DocumentWithVersion extends Document with TeamHub's current_version and draft_capability fields.
+type DocumentWithVersion struct {
+	Document
+	CurrentVersion  *DocumentVersionRef `json:"current_version,omitempty"`
+	DraftCapability string              `json:"draft_capability,omitempty"`
+}
+
+// GetDocumentWithVersion fetches GET /v0/documents/:documentId including current_version metadata.
+func (c *Client) GetDocumentWithVersion(ctx context.Context, docID string) (DocumentWithVersion, error) {
+	var out DocumentWithVersion
+	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/documents/%s", url.PathEscape(docID)), nil, &out)
+	return out, err
+}
+
 // DocumentPreviewSession is returned by POST /v0/document-versions/:documentVersionId/preview-sessions.
 type DocumentPreviewSession struct {
 	PreviewURL string    `json:"preview_url"`
@@ -531,6 +552,15 @@ func (c *Client) CreateDocument(ctx context.Context, tenantID string, parentID *
 func (c *Client) UpdateDocumentMetadata(ctx context.Context, docID, title string) (Document, error) {
 	var out Document
 	err := c.DoJSON(ctx, http.MethodPatch, fmt.Sprintf("/v0/documents/%s", url.PathEscape(docID)), map[string]string{
+		"title": title,
+	}, &out)
+	return out, err
+}
+
+// UpdateDocumentDraftTitle updates a native Draft Document's title via PATCH /v0/documents/:documentId/draft-title.
+func (c *Client) UpdateDocumentDraftTitle(ctx context.Context, docID, title string) (Document, error) {
+	var out Document
+	err := c.DoJSON(ctx, http.MethodPatch, fmt.Sprintf("/v0/documents/%s/draft-title", url.PathEscape(docID)), map[string]string{
 		"title": title,
 	}, &out)
 	return out, err
@@ -590,6 +620,80 @@ func (c *Client) UploadTenantDocument(ctx context.Context, tenantID, filename, r
 	var out Document
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return Document{}, fmt.Errorf("api: decode document upload: %w", err)
+	}
+	return out, nil
+}
+
+// UploadDocumentVersion uploads a replacement version for an ordinary file Document via
+// POST /v0/documents/:documentId/versions with optimistic concurrency (expected_current_version_id)
+// and an Idempotency-Key header.
+func (c *Client) UploadDocumentVersion(ctx context.Context, docID, expectedCurrentVersionID, filename, reprFormat, mediaType string, data []byte, idempotencyKey string) (DocumentVersion, error) {
+	docID = strings.TrimSpace(docID)
+	expectedCurrentVersionID = strings.TrimSpace(expectedCurrentVersionID)
+	filename = strings.TrimSpace(filename)
+	reprFormat = strings.TrimSpace(reprFormat)
+	mediaType = strings.TrimSpace(mediaType)
+	if docID == "" {
+		return DocumentVersion{}, errors.New("api: document id is required")
+	}
+	if expectedCurrentVersionID == "" {
+		return DocumentVersion{}, errors.New("api: expected_current_version_id is required")
+	}
+	if filename == "" {
+		return DocumentVersion{}, errors.New("api: filename is required")
+	}
+	if reprFormat == "" {
+		reprFormat = "file"
+	}
+	if mediaType == "" {
+		mediaType = "application/octet-stream"
+	}
+
+	safeFilename := sanitizeMultipartHeaderValue(filename)
+	safeMediaType := sanitizeMultipartHeaderValue(mediaType)
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("expected_current_version_id", expectedCurrentVersionID); err != nil {
+		return DocumentVersion{}, err
+	}
+	if err := mw.WriteField("filename", filename); err != nil {
+		return DocumentVersion{}, err
+	}
+	if err := mw.WriteField("representation_format", reprFormat); err != nil {
+		return DocumentVersion{}, err
+	}
+	if err := mw.WriteField("media_type", safeMediaType); err != nil {
+		return DocumentVersion{}, err
+	}
+	h := make(textproto.MIMEHeader)
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="content"; filename="%s"`, safeFilename))
+	h.Set("Content-Type", safeMediaType)
+	part, err := mw.CreatePart(h)
+	if err != nil {
+		return DocumentVersion{}, err
+	}
+	if len(data) > 0 {
+		if _, err := part.Write(data); err != nil {
+			return DocumentVersion{}, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return DocumentVersion{}, err
+	}
+
+	idem := strings.TrimSpace(idempotencyKey)
+	if len(idem) < 8 {
+		idem = ""
+	}
+	headers := resolveIdempotencyHeaders(idem)
+	headers["Content-Type"] = mw.FormDataContentType()
+	raw, _, err := c.DoBytes(ctx, http.MethodPost, fmt.Sprintf("/v0/documents/%s/versions", url.PathEscape(docID)), &buf, headers)
+	if err != nil {
+		return DocumentVersion{}, err
+	}
+	var out DocumentVersion
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return DocumentVersion{}, fmt.Errorf("api: decode document version upload: %w", err)
 	}
 	return out, nil
 }

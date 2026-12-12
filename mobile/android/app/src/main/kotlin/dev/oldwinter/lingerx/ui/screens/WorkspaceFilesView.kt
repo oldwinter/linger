@@ -1,9 +1,15 @@
 package dev.oldwinter.lingerx.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,10 +33,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -56,15 +68,20 @@ import dev.oldwinter.lingerx.core.workspaceFileBasename
 import dev.oldwinter.lingerx.core.workspaceFileKindLabel
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactIconButton
+import dev.oldwinter.lingerx.ui.components.TownEmptyState
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
 import dev.oldwinter.lingerx.ui.components.TownMarkdown
 import dev.oldwinter.lingerx.ui.components.TownMarkdownDefaults
+import dev.oldwinter.lingerx.ui.components.TownNoticeBanner
 import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTextField
+import dev.oldwinter.lingerx.ui.theme.TownNaturePalette
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.util.Locale
+
+private const val WORKSPACE_CODE_CHUNK_LINES = 40
 
 /**
  * Confined directory browser with filename search, breadcrumb stack, metadata,
@@ -86,6 +103,7 @@ fun WorkspaceFilesBrowser(
     onDismissRestrictedNotice: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    searchOpen: Boolean = false,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -98,15 +116,21 @@ fun WorkspaceFilesBrowser(
             .fillMaxSize()
             .background(colors.canvasFlush),
     ) {
-        // Search field
-        TownTextField(
-            value = query,
-            onValueChange = onQueryChange,
-            placeholder = stringResource(R.string.workspace_files_search_placeholder),
-            leadingIconRes = R.drawable.ic_town_search,
-            singleLine = true,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        )
+        // Collapsible inline search field revealed from header search icon (DESIGN.md 8.1)
+        AnimatedVisibility(
+            visible = searchOpen || query.isNotBlank(),
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            TownTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = stringResource(R.string.workspace_files_search_placeholder),
+                leadingIconRes = R.drawable.ic_town_search,
+                singleLine = true,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+        }
 
         // Breadcrumb stack
         Row(
@@ -129,7 +153,8 @@ fun WorkspaceFilesBrowser(
                 val fg = if (crumb.isCurrent) colors.onPrimary else colors.inkSecondary
                 Box(
                     modifier = Modifier
-                        .heightIn(min = 38.dp)
+                        .heightIn(min = TownTheme.spacing.touchTarget)
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable(enabled = !crumb.isCurrent, role = Role.Button) {
                             haptics?.tick()
                             onNavigateBreadcrumb(crumb.path)
@@ -156,23 +181,27 @@ fun WorkspaceFilesBrowser(
         TownHairline(color = colors.borderHairline, modifier = Modifier.padding(top = 4.dp))
 
         if (!restrictedNoticeName.isNullOrBlank()) {
-            WorkspaceNoticeBanner(
+            TownNoticeBanner(
                 message = stringResource(R.string.workspace_files_restricted_notice, restrictedNoticeName),
+                isError = false,
                 isWarning = true,
                 onDismiss = onDismissRestrictedNotice,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
         }
         if (!error.isNullOrBlank()) {
-            WorkspaceErrorBanner(
-                message = error,
-                onRetry = onRefresh,
+            TownNoticeBanner(
+                message = error.ifBlank { stringResource(R.string.workspace_err_generic) },
+                isError = true,
+                actionLabel = stringResource(R.string.common_retry),
+                onAction = onRefresh,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
         }
         if (tree != null && tree.truncated) {
-            WorkspaceNoticeBanner(
+            TownNoticeBanner(
                 message = stringResource(R.string.workspace_files_truncated_banner, tree.entries.size),
+                isError = false,
                 isWarning = false,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
@@ -187,14 +216,27 @@ fun WorkspaceFilesBrowser(
             }
 
             tree == null || (tree.entries.isEmpty() && currentPath.isEmpty()) -> {
-                WorkspaceEmptyState(
-                    iconRes = R.drawable.ic_town_folder,
-                    title = stringResource(R.string.workspace_files_empty_title),
-                    body = stringResource(R.string.workspace_files_empty_body),
-                    actionLabel = stringResource(R.string.common_refresh),
-                    onAction = onRefresh,
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                )
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .navigationBarsPadding(),
+                ) {
+                    item(key = "__files_empty_root__") {
+                        Box(
+                            modifier = Modifier.fillParentMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TownEmptyState(
+                                iconRes = R.drawable.ic_town_folder,
+                                title = stringResource(R.string.workspace_files_empty_title),
+                                subtitle = stringResource(R.string.workspace_files_empty_body),
+                                actionLabel = stringResource(R.string.common_refresh),
+                                onAction = onRefresh,
+                            )
+                        }
+                    }
+                }
             }
 
             else -> {
@@ -239,10 +281,10 @@ fun WorkspaceFilesBrowser(
 
                     if (tree.entries.isEmpty()) {
                         item(key = "__empty_sub__") {
-                            WorkspaceEmptyState(
+                            TownEmptyState(
                                 iconRes = R.drawable.ic_town_folder,
                                 title = stringResource(R.string.workspace_files_empty_title),
-                                body = stringResource(R.string.workspace_files_empty_body),
+                                subtitle = stringResource(R.string.workspace_files_empty_body),
                                 actionLabel = stringResource(R.string.common_refresh),
                                 onAction = onRefresh,
                             )
@@ -284,7 +326,7 @@ private fun WorkspaceTreeEntryRow(
         else -> R.drawable.ic_town_library
     }
     val iconTint = when {
-        entry.isDir -> colors.info
+        entry.isDir -> TownNaturePalette.Acorn
         entry.restricted -> colors.warn
         else -> colors.inkMuted
     }
@@ -293,7 +335,7 @@ private fun WorkspaceTreeEntryRow(
         showRelativePath -> buildString {
             append(entry.path)
             if (!entry.isDir && !entry.restricted) {
-                append(" - ")
+                append(" \u00B7 ")
                 append(formatWorkspaceByteSize(entry.sizeBytes))
             }
         }
@@ -302,7 +344,7 @@ private fun WorkspaceTreeEntryRow(
         else -> buildString {
             append(formatWorkspaceByteSize(entry.sizeBytes))
             if (kindLabel.isNotEmpty()) {
-                append(" - ")
+                append(" \u00B7 ")
                 append(kindLabel)
             }
         }
@@ -347,8 +389,7 @@ private fun WorkspaceTreeEntryRow(
         if (entry.restricted) {
             TownBadge(
                 label = stringResource(R.string.workspace_files_restricted_badge),
-                backgroundColor = colors.warnSoft,
-                textColor = colors.warnText,
+                dotColor = colors.warn,
             )
         } else {
             TownIcon(
@@ -549,18 +590,21 @@ fun WorkspaceFileReaderView(
 
         TownHairline(color = colors.borderHairline)
 
-        if (!error.isNullOrBlank()) {
+        if (!error.isNullOrBlank() && file != null) {
             val displayErr = if (errorCode == "SENSITIVE_FILE_BLOCKED") sensitiveErrorText else error
-            WorkspaceErrorBanner(
-                message = displayErr,
-                onRetry = if (errorCode == "SENSITIVE_FILE_BLOCKED") null else onRefresh,
+            TownNoticeBanner(
+                message = displayErr.ifBlank { stringResource(R.string.workspace_err_generic) },
+                isError = true,
+                actionLabel = if (errorCode == "SENSITIVE_FILE_BLOCKED") null else stringResource(R.string.common_retry),
+                onAction = if (errorCode == "SENSITIVE_FILE_BLOCKED") null else onRefresh,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
         }
 
         if (file != null && file.truncated) {
-            WorkspaceNoticeBanner(
+            TownNoticeBanner(
                 message = stringResource(R.string.workspace_file_truncated_banner),
+                isError = false,
                 isWarning = true,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
             )
@@ -578,22 +622,54 @@ fun WorkspaceFileReaderView(
                     WorkspaceLoadingBody(label = stringResource(R.string.workspace_file_loading))
                 }
 
-                file == null -> Unit
+                file == null -> {
+                    val isSensitive = errorCode == "SENSITIVE_FILE_BLOCKED"
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = if (isSensitive) R.drawable.ic_town_lock else R.drawable.ic_town_alert,
+                            title = stringResource(
+                                if (isSensitive) R.string.workspace_file_protected_title else R.string.workspace_file_load_failed_title,
+                            ),
+                            subtitle = if (isSensitive) {
+                                sensitiveErrorText
+                            } else {
+                                error?.takeIf { it.isNotBlank() } ?: stringResource(R.string.workspace_err_generic)
+                            },
+                            actionLabel = stringResource(
+                                if (isSensitive) R.string.common_back else R.string.common_retry,
+                            ),
+                            onAction = if (isSensitive) onBack else onRefresh,
+                        )
+                    }
+                }
 
                 file.isBinary -> {
-                    WorkspaceEmptyState(
-                        iconRes = R.drawable.ic_town_alert,
-                        title = stringResource(R.string.workspace_file_binary_title),
-                        body = "${stringResource(R.string.workspace_file_binary_body)} (${formatWorkspaceByteSize(file.sizeBytes)})",
-                    )
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = R.drawable.ic_town_alert,
+                            title = stringResource(R.string.workspace_file_binary_title),
+                            subtitle = "${stringResource(R.string.workspace_file_binary_body)} (${formatWorkspaceByteSize(file.sizeBytes)})",
+                        )
+                    }
                 }
 
                 file.content.isEmpty() -> {
-                    WorkspaceEmptyState(
-                        iconRes = R.drawable.ic_town_library,
-                        title = title,
-                        body = stringResource(R.string.workspace_file_empty_body),
-                    )
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TownEmptyState(
+                            iconRes = R.drawable.ic_town_library,
+                            title = title,
+                            subtitle = stringResource(R.string.workspace_file_empty_body),
+                        )
+                    }
                 }
 
                 isMarkdown && renderMarkdown -> {
@@ -645,13 +721,14 @@ private fun WorkspaceCodePlate(
         filterWorkspaceFileLines(content, lineFilter)
     }
     val hasFilter = lineFilter.trim().isNotEmpty()
-    val annotated = remember(filteredLines, colors.codePlateMuted, colors.codePlateInk) {
-        buildNumberedCodeAnnotatedString(
-            lines = filteredLines,
-            gutterColor = colors.codePlateMuted,
-            codeColor = colors.codePlateInk,
-        )
+    val maxNumWidth = remember(filteredLines) {
+        (filteredLines.maxOfOrNull { it.lineNumber }?.toString()?.length ?: 3).coerceAtLeast(3)
     }
+    val lineChunks = remember(filteredLines) {
+        filteredLines.chunked(WORKSPACE_CODE_CHUNK_LINES)
+    }
+    var sharedHScrollPx by remember(content, lineFilter, wrapLines) { mutableIntStateOf(0) }
+    var activeHScrollChunk by remember(content, lineFilter, wrapLines) { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = modifier
@@ -664,12 +741,12 @@ private fun WorkspaceCodePlate(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(colors.codePlateHeader)
-                .padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                .padding(start = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "${stringResource(R.string.workspace_file_readonly_badge)} - $languageLabel",
+                text = "${stringResource(R.string.workspace_file_readonly_badge)} \u00B7 $languageLabel",
                 style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Medium),
                 color = colors.codePlateMuted,
                 maxLines = 1,
@@ -678,13 +755,13 @@ private fun WorkspaceCodePlate(
             )
             Box(
                 modifier = Modifier
-                    .heightIn(min = 38.dp)
+                    .heightIn(min = TownTheme.spacing.touchTarget)
                     .clip(RoundedCornerShape(7.dp))
                     .clickable(role = Role.Button) {
                         haptics?.tick()
                         onToggleWrap()
                     }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -715,7 +792,7 @@ private fun WorkspaceCodePlate(
             TownHairline(color = colors.codePlateBorder)
         }
 
-        if (filteredLines.isEmpty()) {
+        if (lineChunks.isEmpty()) {
             Box(
                 modifier = Modifier.fillMaxSize().padding(16.dp),
                 contentAlignment = Alignment.TopStart,
@@ -727,24 +804,22 @@ private fun WorkspaceCodePlate(
                 )
             }
         } else {
-            val scrollModifier = if (wrapLines) {
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            } else {
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-            }
-            Box(modifier = scrollModifier) {
-                SelectionContainer {
-                    Text(
-                        text = annotated,
-                        style = TownTheme.typography.code.copy(lineHeight = 18.sp),
-                        softWrap = wrapLines,
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 10.dp),
+            ) {
+                itemsIndexed(
+                    items = lineChunks,
+                    key = { idx, chunk -> "code_chunk_${idx}_${chunk.firstOrNull()?.lineNumber ?: 0}" },
+                ) { idx, chunk ->
+                    WorkspaceCodeChunk(
+                        lines = chunk,
+                        maxNumWidth = maxNumWidth,
+                        wrapLines = wrapLines,
+                        sharedHScrollPx = sharedHScrollPx,
+                        isHorizontalDriver = activeHScrollChunk == idx,
+                        onBecomeHorizontalDriver = { activeHScrollChunk = idx },
+                        onHorizontalScrollChanged = { sharedHScrollPx = it },
                     )
                 }
             }
@@ -752,13 +827,85 @@ private fun WorkspaceCodePlate(
     }
 }
 
+@Composable
+private fun WorkspaceCodeChunk(
+    lines: List<WorkspaceNumberedLine>,
+    maxNumWidth: Int,
+    wrapLines: Boolean,
+    sharedHScrollPx: Int,
+    isHorizontalDriver: Boolean,
+    onBecomeHorizontalDriver: () -> Unit,
+    onHorizontalScrollChanged: (Int) -> Unit,
+) {
+    val colors = TownTheme.colors
+    val annotated = remember(lines, maxNumWidth, colors.codePlateMuted, colors.codePlateInk) {
+        buildNumberedCodeAnnotatedString(
+            lines = lines,
+            maxNumWidth = maxNumWidth,
+            gutterColor = colors.codePlateMuted,
+            codeColor = colors.codePlateInk,
+        )
+    }
+
+    if (wrapLines) {
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = annotated,
+                    style = TownTheme.typography.code.copy(lineHeight = 18.sp),
+                    softWrap = true,
+                )
+            }
+        }
+    } else {
+        val hScroll = rememberScrollState()
+        val isDragged by hScroll.interactionSource.collectIsDraggedAsState()
+        LaunchedEffect(isDragged) {
+            if (isDragged) {
+                onBecomeHorizontalDriver()
+            }
+        }
+        LaunchedEffect(hScroll.value, isHorizontalDriver) {
+            if (isHorizontalDriver) {
+                onHorizontalScrollChanged(hScroll.value)
+            }
+        }
+        LaunchedEffect(sharedHScrollPx, hScroll.maxValue, isHorizontalDriver) {
+            if (!isHorizontalDriver) {
+                val target = sharedHScrollPx.coerceAtMost(hScroll.maxValue)
+                if (hScroll.value != target) {
+                    hScroll.scrollTo(target)
+                }
+            }
+        }
+        SelectionContainer {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(hScroll)
+                    .padding(horizontal = 12.dp),
+            ) {
+                Text(
+                    text = annotated,
+                    style = TownTheme.typography.code.copy(lineHeight = 18.sp),
+                    softWrap = false,
+                )
+            }
+        }
+    }
+}
+
 private fun buildNumberedCodeAnnotatedString(
     lines: List<WorkspaceNumberedLine>,
-    gutterColor: androidx.compose.ui.graphics.Color,
-    codeColor: androidx.compose.ui.graphics.Color,
+    maxNumWidth: Int,
+    gutterColor: Color,
+    codeColor: Color,
 ): AnnotatedString {
     if (lines.isEmpty()) return AnnotatedString("")
-    val maxNumWidth = (lines.maxOf { it.lineNumber }.toString().length).coerceAtLeast(3)
     val gutterStyle = SpanStyle(color = gutterColor)
     val codeStyle = SpanStyle(color = codeColor)
     return buildAnnotatedString {

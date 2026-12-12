@@ -25,6 +25,13 @@ enum class DocMediaKind(val wireValue: String) {
 }
 
 @Serializable
+data class DocVersionRefDto(
+    val id: String = "",
+    @SerialName("version_number") val versionNumber: Int = 0,
+    val sha256: String = "",
+)
+
+@Serializable
 data class DocItemDto(
     val id: String = "",
     @SerialName("tenant_id") val tenantId: String = "",
@@ -35,6 +42,8 @@ data class DocItemDto(
     @SerialName("can_edit_native_content") val canEditNativeContent: Boolean = false,
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("current_version_id") val currentVersionId: String? = null,
+    @SerialName("current_version") val currentVersion: DocVersionRefDto? = null,
 ) {
     val displayFormat: String
         get() = format.ifBlank { representationFormat }.ifBlank { "doc" }
@@ -167,7 +176,46 @@ data class DocDetailDto(
     val comments: List<DocCommentThreadDto> = emptyList(),
     val errors: DocDetailErrorsDto = DocDetailErrorsDto(),
     val demo: Boolean = false,
+    @SerialName("current_version_id") val currentVersionId: String? = null,
+) {
+    fun effectiveCurrentVersionId(): String =
+        currentVersionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document?.currentVersionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: document?.currentVersion?.id?.trim()?.takeIf { it.isNotEmpty() }
+            ?: content?.versionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: versions.maxByOrNull { it.versionNumber }?.id?.trim()?.takeIf { it.isNotEmpty() }
+            ?: versions.firstOrNull()?.id?.trim().orEmpty()
+}
+
+@Serializable
+data class DocSaveContentResponseDto(
+    val document: DocItemDto? = null,
+    val version: DocVersionDto? = null,
+    val content: DocContentDto? = null,
+    val demo: Boolean = false,
 )
+
+/**
+ * Pure capability checks determining whether a loaded document can be edited
+ * inline on Mobile via optimistic-concurrency version upload.
+ */
+object DocEditSupport {
+    fun isNativeCollaborativeOnly(detail: DocDetailDto?): Boolean =
+        detail?.document?.format.equals("blocknote", ignoreCase = true)
+
+    fun canEditOnMobile(
+        detail: DocDetailDto?,
+        viewingVersion: DocVersionDto?,
+        mediaKind: DocMediaKind,
+    ): Boolean {
+        if (viewingVersion != null || detail == null) return false
+        val doc = detail.document ?: return false
+        if (doc.format.equals("blocknote", ignoreCase = true)) return false
+        if (mediaKind != DocMediaKind.MARKDOWN && mediaKind != DocMediaKind.CODE) return false
+        if (detail.content?.truncated == true) return false
+        return detail.effectiveCurrentVersionId().isNotBlank()
+    }
+}
 
 @Serializable
 data class DocVersionContentResponseDto(

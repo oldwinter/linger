@@ -22,9 +22,9 @@ data class SearchSection(val group: SearchGroup, val hits: List<SearchHitDto>)
 
 /** Where tapping a search hit navigates. */
 sealed interface SearchTarget {
-    data class Room(val roomId: String) : SearchTarget
+    data class Room(val roomId: String, val focusMessageId: String? = null) : SearchTarget
     data class Document(val docId: String, val title: String = "") : SearchTarget
-    data object Work : SearchTarget
+    data class Work(val entityId: String = "", val kind: String = "") : SearchTarget
     data object None : SearchTarget
 }
 
@@ -55,10 +55,17 @@ object GlobalSearch {
     fun targetOf(hit: SearchHitDto): SearchTarget {
         val roomId = hit.roomId?.takeIf { it.isNotBlank() }
         return when (groupOf(hit.kind)) {
-            SearchGroup.MESSAGES, SearchGroup.ROOMS ->
-                (roomId ?: hit.entityId.takeIf { hit.kind == "room" && it.isNotBlank() })
-                    ?.let { SearchTarget.Room(it) } ?: SearchTarget.None
-            SearchGroup.WORK -> SearchTarget.Work
+            SearchGroup.MESSAGES ->
+                roomId?.let {
+                    SearchTarget.Room(
+                        roomId = it,
+                        focusMessageId = hit.entityId.takeIf { id -> id.isNotBlank() },
+                    )
+                } ?: SearchTarget.None
+            SearchGroup.ROOMS ->
+                (roomId ?: hit.entityId.takeIf { it.isNotBlank() })
+                    ?.let { SearchTarget.Room(roomId = it, focusMessageId = null) } ?: SearchTarget.None
+            SearchGroup.WORK -> SearchTarget.Work(entityId = hit.entityId, kind = hit.kind)
             SearchGroup.DOCUMENTS ->
                 hit.entityId.takeIf { it.isNotBlank() }
                     ?.let { SearchTarget.Document(docId = it, title = hit.title) } ?: SearchTarget.None
