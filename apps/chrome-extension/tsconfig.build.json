@@ -8,5 +8,6 @@
     "declaration": false,
     "types": []
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.tear.ts"]
 }
