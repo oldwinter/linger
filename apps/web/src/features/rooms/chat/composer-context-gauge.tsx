@@ -222,11 +222,9 @@ export function ComposerContextGauge({
         onBlur={() => setFocused(false)}
         onClick={() => {
           cancelHoverClose();
-          setPinnedOpen((prev) => {
-            const next = !prev;
-            if (!next) setHoverOpen(false);
-            return next;
-          });
+          const next = !pinnedOpen;
+          setPinnedOpen(next);
+          if (!next) setHoverOpen(false);
         }}
         onFocus={() => setFocused(true)}
         type="button"
@@ -401,6 +399,7 @@ function ComposerContextPopover({
 
   return (
     <div
+      aria-label={headline}
       className="absolute bottom-full left-0 z-40 mb-2 w-[304px] max-w-[min(304px,calc(100vw-24px))] rounded-xl border border-border bg-popover p-3.5 text-xs text-foreground shadow-[var(--town-shadow-lg)]"
       data-testid="composer-context-popover"
       id={id}
