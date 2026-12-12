@@ -40,6 +40,7 @@
     "test": "make check-scripts && pnpm -r --workspace-concurrency=1 --if-present test",
     "test:tear": "tear test --runs 200",
     "test:watch": "vitest",
+    "test:e2e:config": "vitest run e2e/playwright-config.test.ts e2e/e2e-config.test.ts",
     "test:e2e:smoke": "e2e run tests/web-smoke.e2e.ts",
     "test:e2e:web": "e2e run",
     "test:e2e:real": "e2e run --config e2e.real.config.ts",

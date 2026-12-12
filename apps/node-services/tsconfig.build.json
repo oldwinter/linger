@@ -8,5 +8,5 @@
     "rootDir": "src"
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["src/**/*.tear.ts"]
+  "exclude": ["src/**/*.test.ts", "src/**/*.tear.ts"]
 }
