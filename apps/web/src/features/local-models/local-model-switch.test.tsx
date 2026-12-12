@@ -10,6 +10,7 @@ import {
 import { StrictMode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { expect, it } from "vitest";
+import { applyTeamHubEventSignal } from "@/features/rooms/event-sync";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { ModelsPage } from "./local-models-page";
@@ -42,7 +43,15 @@ const other = localModel({
   state: "loaded",
 });
 
-async function setup(needsMemory = true) {
+function gate() {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { release, wait };
+}
+
+async function setup(needsMemory = true, race = false) {
   const runtime = createTestTeamHubRuntime();
   const query = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -60,6 +69,27 @@ async function setup(needsMemory = true) {
     [computer, mac],
     [lab.computer.computer_id, lab],
   ]);
+  const key = localModelsQueryKey(tenantId, computer);
+  const snapshot = (state: LocalModel["state"]) => ({
+    ...mac,
+    observed_at: "2026-11-13T10:10:00.000Z",
+    models: [
+      mac.models[0]!,
+      modelView({ ...candidate, state }),
+      modelView(other),
+    ],
+  });
+  const previous = snapshot("loaded");
+  const starting = snapshot("loading");
+  const oldRead = gate();
+  const accepted = gate();
+  const freshRead = gate();
+  const reads: unknown[] = [];
+  const invalidate = () =>
+    applyTeamHubEventSignal(query, {
+      type: "resource.invalidated",
+      hint: { resource: "local-models", tenant_id: tenantId, id: computer },
+    });
   const switches: unknown[] = [];
   const actions: unknown[] = [];
   const path =
@@ -73,17 +103,22 @@ async function setup(needsMemory = true) {
     runtime_model: mac.models[0]!.model.pi_model,
   };
   runtime.server
-    .on("GET", path, ({ params }) =>
-      Response.json(views.get(params.computerId!)),
-    )
+    .on("GET", path, async ({ params }) => {
+      const view = views.get(params.computerId!);
+      reads.push(view);
+      if (view === previous) await oldRead.wait;
+      if (view === starting) await freshRead.wait;
+      return Response.json(view);
+    })
     .on("POST", path, ({ params }) =>
       Response.json(
         { action: "refresh", computer_id: params.computerId },
         { status: 202 },
       ),
     )
-    .on("POST", `${path}/{modelId}/actions`, ({ params, body }) => {
+    .on("POST", `${path}/{modelId}/actions`, async ({ params, body }) => {
       actions.push(body);
+      if (race) await accepted.wait;
       return Response.json(
         {
           action: (body as { action: string }).action,
@@ -124,6 +159,14 @@ async function setup(needsMemory = true) {
       </QueryClientProvider>
     </StrictMode>,
   );
+  if (race) {
+    await screen.findByRole("button", { name: "Use Target" });
+    views.set(computer, previous);
+    await invalidate();
+    await waitFor(() => expect(reads).toContain(previous));
+    views.set(computer, mac);
+    await invalidate();
+  }
   fireEvent.click(await screen.findByRole("button", { name: "Use Target" }));
   if (needsMemory) {
     const dialog = await screen.findByRole("dialog");
@@ -132,23 +175,48 @@ async function setup(needsMemory = true) {
     );
   }
   await waitFor(() => expect(actions).toHaveLength(1));
-  const publish = async (state: LocalModel["state"]) => {
-    const view = {
-      ...mac,
-      observed_at: "2026-11-13T10:10:00.000Z",
-      models: [
-        mac.models[0]!,
-        modelView({ ...candidate, state }),
-        modelView(other),
-      ],
-    };
+  const publish = async (state: LocalModel["state"], available = true) => {
+    const view = available
+      ? snapshot(state)
+      : {
+          ...mac,
+          available,
+          models: [],
+          pools: [],
+          reason: { code: "TOOL_FAILED" as const },
+        };
     views.set(computer, view);
     await act(async () => {
       query.setQueryData(localModelsQueryKey(tenantId, computer), view);
     });
   };
+  async function finishLoad(ackFirst: boolean) {
+    views.set(computer, starting);
+    await invalidate();
+    if (ackFirst) {
+      accepted.release();
+      await waitFor(() => expect(reads).toContain(starting));
+      oldRead.release();
+    } else {
+      oldRead.release();
+      await waitFor(() =>
+        expect(
+          query.getQueryData<typeof mac>(key)?.models[1]?.model.state,
+        ).toBe("loaded"),
+      );
+      accepted.release();
+      await waitFor(() => expect(reads).toContain(starting));
+    }
+    freshRead.release();
+    await waitFor(() =>
+      expect(query.getQueryData<typeof mac>(key)?.models[1]?.model.state).toBe(
+        "loading",
+      ),
+    );
+  }
   return {
     switches,
+    finishLoad,
     publish,
     actions,
     computer,
@@ -183,6 +251,59 @@ it.each([
     expect(switches).toHaveLength(1);
   },
 );
+
+it.each([true, false])(
+  "ignores a pre-load GET across tabs (202 first=%s)",
+  async (ackFirst) => {
+    const { switches, computer, finishLoad, publish } = await setup(true, true);
+    fireEvent.click(screen.getByRole("tab", { name: /BYOK/ }));
+    await finishLoad(ackFirst);
+    expect(switches).toEqual([]);
+    await publish("loaded");
+    await waitFor(() =>
+      expect(switches).toEqual([
+        {
+          computerId: computer,
+          body: { mode: "local", local_model_id: target.id },
+        },
+      ]),
+    );
+  },
+);
+
+it("keeps the switch through a temporary tool failure without reposting the load", async () => {
+  const { switches, actions, publish } = await setup();
+  await publish("loading");
+  await publish("idle", false);
+  expect(
+    await screen.findByRole("button", { name: "Cancel switch to Target" }),
+  ).toBeVisible();
+  expect(switches).toEqual([]);
+  await publish("loaded");
+  await waitFor(() => expect(switches).toHaveLength(1));
+  expect(actions).toHaveLength(1);
+});
+
+it("does not restore a cancelled switch when a late 202 arrives", async () => {
+  const { switches, finishLoad, publish } = await setup(false, true);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Cancel switch to Target" }),
+  );
+  await finishLoad(false);
+  await publish("loaded");
+  expect(switches).toEqual([]);
+});
+
+it("respects a newer choice on the same Computer when the old load finishes", async () => {
+  const { switches, computer, publish } = await setup();
+  await publish("loading");
+  fireEvent.click(await screen.findByRole("button", { name: "Use Other" }));
+  await waitFor(() => expect(switches).toHaveLength(1));
+  await publish("loaded");
+  expect(switches).toEqual([
+    { computerId: computer, body: { mode: "local", local_model_id: other.id } },
+  ]);
+});
 
 it("discards a switch on another Computer's late snapshot", async () => {
   const { switches, publish, goToLab } = await setup();

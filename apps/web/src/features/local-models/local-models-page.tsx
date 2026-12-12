@@ -656,6 +656,7 @@ function ComputerModels({
     tenantId,
   });
   const handoff = useLocalModelHandoff(
+    tenantId,
     computerId,
     view,
     offline,
@@ -1551,10 +1552,13 @@ function Library({
       })),
     // The Computer answers at once; a fresh read shows what it started even
     // before its next snapshot hint.
-    onSettled: () =>
-      queryClient.invalidateQueries({
-        queryKey: localModelsQueryKey(tenantId, computerId),
-      }),
+    onSettled: async (_result, error, input) => {
+      const queryKey = localModelsQueryKey(tenantId, computerId);
+      const revision =
+        queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+      await queryClient.invalidateQueries({ queryKey });
+      if (!error) handoff.confirm(input, revision);
+    },
   });
   const assignMutation = useMutation({
     mutationFn: ({
@@ -1844,7 +1848,7 @@ function Library({
       ...(force ? { force } : {}),
     };
     completedSwitchKeyRef.current = null;
-    handoff.select(dialog.switchSource ? input : null);
+    handoff.select(dialog.switchSource ? input : null, dialogEntry.model.name);
     setPendingSwitch(
       !dialog.switchSource && canSwitchAgents && agentIds.length
         ? { agentIds, modelId }
@@ -1890,7 +1894,7 @@ function Library({
         action: "load",
         modelId: entry.model.id,
       };
-      handoff.select(input);
+      handoff.select(input, entry.model.name);
       act(input);
     } else {
       handoff.switchToLocal(entry.model.id);
