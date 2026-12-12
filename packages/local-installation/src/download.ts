@@ -368,8 +368,13 @@ export async function downloadVerified(
             return { status: "retry", bytes: received, bytesPerSecond: 0 };
           }
           const { done, value } = chunk;
-          if (done)
+          if (done) {
+            if (size !== undefined && completed < size) {
+              failure = "truncated";
+              return { status: "retry", bytes: received, bytesPerSecond: 0 };
+            }
             return { status: "done", bytes: received, bytesPerSecond: 0 };
+          }
           watch();
           received += value.byteLength;
           windowBytes += value.byteLength;
@@ -564,7 +569,10 @@ export async function downloadVerified(
   } finally {
     await handle.close().catch(() => {});
     // A resumable download keeps what it received for the next call.
-    if (!published && (!options.resumable || completed === 0))
+    if (
+      !published &&
+      (!options.resumable || completed === 0 || completed > options.maxBytes)
+    )
       await rm(partial, { force: true });
   }
 }
