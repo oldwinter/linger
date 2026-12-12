@@ -497,11 +497,13 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 	}
 
 	// 5f. Oversized POST body (>1 MiB) on Companion endpoint rejected with 413.
-	// Send Expect: 100-continue for the >1 MiB upload so Go's net/http writeLoop
-	// does not race streaming a full MiB into a socket the gateway closes
-	// immediately with 413 + Connection: close (RFC 9112 §9.6 TCP RST race).
+	// Send Expect: 100-continue with a non-zero ExpectContinueTimeout so Go's
+	// net/http writeLoop waits for the gateway's 413 + Connection: close
+	// rejection instead of immediately streaming a full MiB into a closing
+	// socket (RFC 9112 §9.6 TCP RST / broken pipe race).
 	rawTLS := &http.Client{
 		Transport: &http.Transport{
+			ExpectContinueTimeout: 1 * time.Second,
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS13,
 				InsecureSkipVerify: true, //nolint:gosec // SPKI pinning already verified via api.Client above
@@ -509,6 +511,7 @@ func TestCrossStackGoMobileVNextWorkspacesTelemetrySpeechAndSecurityTLS13(t *tes
 		},
 		Timeout: 5 * time.Second,
 	}
+	defer rawTLS.CloseIdleConnections()
 	bigBody := bytes.Repeat([]byte("a"), 1024*1024+1024)
 	reqBig, err := http.NewRequestWithContext(ctx, http.MethodPost, gwURL+"/companion/v1/pair", bytes.NewReader(bigBody))
 	if err != nil {
