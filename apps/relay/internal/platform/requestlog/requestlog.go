@@ -7,6 +7,7 @@ import (
 	"time"
 )
 
+// Header is the HTTP header used to propagate a caller-supplied request id.
 const Header = "X-Request-Id"
 
 var safeRequestID = regexp.MustCompile(`^[A-Za-z0-9._:-]{8,128}$`)
