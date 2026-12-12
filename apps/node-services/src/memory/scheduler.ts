@@ -177,6 +177,7 @@ export class MemoryScheduler {
   #restorePending = false;
   /** Running rebuild step keys by subject; at most one per subject. */
   readonly #rebuildRunning = new Map<string, string>();
+  readonly #preparingRebuilds = new Set<string>();
   readonly #calendar: MemoryCalendarStore | undefined;
   readonly #periodic: readonly {
     readonly work: MemoryPeriodicWork;
@@ -329,6 +330,9 @@ export class MemoryScheduler {
       return parent === undefined ? undefined : parent + 1;
     };
     for (const key of this.#failed.keys()) {
+      // A restart owns its old chain until preparation succeeds or fails.
+      const subject = rebuildSubject(key);
+      if (subject && this.#preparingRebuilds.has(subject)) continue;
       const value = blockedDepth(key);
       if (value !== undefined) depth.set(key, value);
     }
@@ -400,7 +404,12 @@ export class MemoryScheduler {
         throw new MemoryRebuildUnavailableError(
           "A rebuild is still pending for this subject",
         );
-      await prepare?.();
+      this.#preparingRebuilds.add(subject);
+      try {
+        await prepare?.();
+      } finally {
+        this.#preparingRebuilds.delete(subject);
+      }
       for (const key of existing) {
         this.#completed.delete(key);
         this.#failed.delete(key);

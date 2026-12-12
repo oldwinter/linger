@@ -852,6 +852,72 @@ describe("operator history rebuild", () => {
     expect(calls).toHaveLength(9);
   });
 
+  it.each([true, false])(
+    "isolates retries while preparing a restart (success: %s)",
+    async (success) => {
+      const file = await checkpoint();
+      file.saved = {
+        timeZone: config.timeZone,
+        hour: Math.floor(now.getTime() / 3_600_000),
+        completed: [],
+        pending: [],
+        failed: ["agent_a", "agent_b"].map((subject) => ({
+          input: {
+            task: "wiki",
+            date: "2026-09-29",
+            concurrency: 1,
+            memorySubjectKey: subject,
+          },
+          period: `rebuild:${subject}:2026-09-29`,
+          reason: "rebuild",
+          attempts: 6,
+          terminalReason: "provider failed",
+        })),
+      };
+      const scheduler = new MemoryScheduler(
+        config,
+        async () => {},
+        undefined,
+        file,
+      );
+      const restart = scheduler.enqueueRebuild(
+        {
+          memorySubjectKey: "agent_a",
+          sessionDates: ["2026-09-30"],
+          restart: true,
+        },
+        async () => {
+          expect(await scheduler.retryFailed()).toEqual([
+            "wiki:rebuild:agent_b:2026-09-29",
+          ]);
+          if (!success) throw new Error("prepare failed");
+        },
+        now,
+      );
+      if (!success) {
+        await expect(restart).rejects.toThrow("prepare failed");
+        expect(await scheduler.retryFailed()).toEqual([
+          "wiki:rebuild:agent_a:2026-09-29",
+        ]);
+        return;
+      }
+      await restart;
+      const restored = new MemoryScheduler(
+        config,
+        async () => {},
+        undefined,
+        file,
+      );
+      expect(restored.rebuildStatus("agent_a")).toMatchObject({
+        from: "2026-09-30",
+        to: "2026-09-30",
+        failed: 0,
+        sessions: { total: 1 },
+      });
+      expect(restored.rebuildStatus("agent_b")).toMatchObject({ pending: 1 });
+    },
+  );
+
   it("releases the hold when a step is exhausted and revives a failed index step", async () => {
     const file = await checkpoint();
     let offline = true;
