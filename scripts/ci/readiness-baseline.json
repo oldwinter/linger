@@ -255,7 +255,7 @@
     "packages/local-installation/src/byok-source.test.ts": 2631,
     "packages/local-installation/src/localmodels-active.ts": 2181,
     "packages/local-installation/src/localmodels-tool.test.ts": 4299,
-    "packages/local-installation/src/localmodels-tool.ts": 2877,
+    "packages/local-installation/src/localmodels-tool.ts": 2891,
     "packages/local-installation/src/managed-runtimes.test.ts": 1575,
     "packages/local-installation/src/native-dependencies.test.ts": 1510,
     "packages/local-installation/src/native-process.test.ts": 1628,

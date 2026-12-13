@@ -1452,15 +1452,31 @@ export async function ensureLocalmodelsTool(
   pending.waiters += 1;
   const signal = options.signal;
   let onAbort: (() => void) | undefined;
+  let left = false;
+  let abortedShared = false;
+  const leave = (reason: unknown) => {
+    if (left) return;
+    left = true;
+    pending.waiters -= 1;
+    // Cancel the shared preparation once the last waiter leaves; propagate
+    // synchronously on abort so callers observing immediate cancellation see it.
+    if (pending.waiters === 0 && pending.controller) {
+      if (preparing.get(key) === pending) preparing.delete(key);
+      pending.controller.abort(reason);
+      abortedShared = true;
+    }
+  };
   try {
     const result = signal
       ? await Promise.race([
           pending.promise,
           new Promise<never>((_resolve, reject) => {
-            onAbort = () =>
+            onAbort = () => {
+              leave(signal.reason);
               reject(
                 signal.reason ?? new DOMException("Interrupted", "AbortError"),
               );
+            };
             if (signal.aborted) onAbort();
             else signal.addEventListener("abort", onAbort, { once: true });
           }),
@@ -1476,11 +1492,9 @@ export async function ensureLocalmodelsTool(
       if (remaining > 0) pending.listeners.set(options.onEvent, remaining);
       else pending.listeners.delete(options.onEvent);
     }
-    pending.waiters -= 1;
-    // Cancel the shared preparation only after every concurrent waiter leaves.
-    if (pending.waiters === 0 && pending.controller) {
-      if (preparing.get(key) === pending) preparing.delete(key);
-      pending.controller.abort(signal?.reason);
+    leave(signal?.reason);
+    if (abortedShared) {
+      await pending.promise.catch(() => undefined);
     }
   }
 }
