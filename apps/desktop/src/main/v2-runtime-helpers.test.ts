@@ -601,4 +601,85 @@ describe("resolveColdStartDaemonLaunch", () => {
       source: "env",
     });
   });
+
+  it("populates toolsNodePath on shellFallback when staging or bundled node exists (P0-1)", async () => {
+    const root = await makeTempDir("linger-cold-shell-tools-node-");
+    const home = path.join(root, "home");
+    const resourcesPath = path.join(
+      root,
+      "LingerX.app",
+      "Contents",
+      "Resources",
+    );
+    const bundledNode = path.join(resourcesPath, "runtime", "bin", "node");
+    await mkdir(path.dirname(bundledNode), { recursive: true });
+    await writeFile(bundledNode, "#!/bin/sh\n", "utf8");
+
+    // 1) Thin client / fresh install with no desktop/node yet: falls back to bundled Node.
+    const bundledFallback = await resolveColdStartDaemonLaunch({
+      home,
+      shellDaemonPath: "/home/store/runtime/daemon/abc/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/home/store/runtime/teamhub-cli/abc",
+      resourcesPath,
+      isPackaged: true,
+      platform: "darwin",
+      env: {},
+    });
+    expect(bundledFallback).toMatchObject({
+      source: "shell",
+      toolsNodePath: bundledNode,
+    });
+
+    // 2) Staged nodePath takes precedence over in-bundle resources/runtime/bin/node.
+    const stagedNode = path.join(
+      home,
+      "store",
+      "runtime",
+      "node",
+      "abc",
+      "node",
+    );
+    await mkdir(path.dirname(stagedNode), { recursive: true });
+    await writeFile(stagedNode, "#!/bin/sh\n", "utf8");
+    const stagedFallback = await resolveColdStartDaemonLaunch({
+      home,
+      shellDaemonPath: "/home/store/runtime/daemon/abc/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/home/store/runtime/teamhub-cli/abc",
+      resourcesPath,
+      stagedNodePath: stagedNode,
+      isPackaged: true,
+      platform: "darwin",
+      env: {},
+    });
+    expect(stagedFallback).toMatchObject({
+      source: "shell",
+      toolsNodePath: stagedNode,
+    });
+
+    // 3) Isolated desktop/node takes precedence over stagedNodePath.
+    const desktopNode = path.join(
+      home,
+      "desktop",
+      "node",
+      "v22.22.2",
+      "bin",
+      "node",
+    );
+    await mkdir(path.dirname(desktopNode), { recursive: true });
+    await writeFile(desktopNode, "#!/bin/sh\n", "utf8");
+    const desktopFallback = await resolveColdStartDaemonLaunch({
+      home,
+      shellDaemonPath: "/home/store/runtime/daemon/abc/linger-computer-daemon",
+      shellTeamhubCliDirectory: "/home/store/runtime/teamhub-cli/abc",
+      resourcesPath,
+      stagedNodePath: stagedNode,
+      isPackaged: true,
+      platform: "darwin",
+      env: {},
+    });
+    expect(desktopFallback).toMatchObject({
+      source: "shell",
+      toolsNodePath: desktopNode,
+    });
+  });
 });

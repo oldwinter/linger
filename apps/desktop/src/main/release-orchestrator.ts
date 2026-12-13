@@ -11,6 +11,10 @@ import type { BundleStoreModule } from "./bundle-store.js";
 import { isAutoInstallUpdatesWhenIdle } from "./config.js";
 import type { HealthProbe, HealthWatchdogModule } from "./health-watchdog.js";
 import type { Module, ModuleContext } from "./modules.js";
+import {
+  confirmNaturalIdleDrain,
+  type NaturalIdleDrainAck,
+} from "./release-orchestrator-drain.js";
 import { appendRollbackHistory } from "./v2-rollback-history.js";
 import {
   probeNameToServiceLog,
@@ -60,10 +64,15 @@ export interface ReleaseOrchestratorHooks {
   // Engages / releases a reversible admission drain fence while waiting for
   // active backend work to finish before applying a V2 backend update.
   readonly enterUpdateDrain?: (reason: string) => void;
+  readonly enterUpdateDrainConfirmed?: (
+    reason: string,
+  ) => Promise<NaturalIdleDrainAck>;
   readonly exitUpdateDrain?: () => void;
   // Maximum time an automatic waiting backend update stays busy before arming
   // the admission drain fence so continuous background tasks cannot livelock it.
   readonly drainFenceAfterMs?: number;
+  // Skip proactive drain fence in natural-idle mode until tasks finish.
+  readonly naturalIdleMode?: boolean;
   // Gracefully stops active operations when the user chooses to apply a
   // waiting backend service update immediately instead of waiting for drain.
   readonly stopActiveOperations?: () => Promise<void>;
@@ -543,6 +552,11 @@ export class ReleaseOrchestratorModule implements Module {
     this.#drainFenceTimer = undefined;
   }
 
+  #clearCooldownTimer(): void {
+    clearTimeout(this.#cooldownTimer);
+    this.#cooldownTimer = undefined;
+  }
+
   #armDrainFence(
     version: string,
     trigger: "manual" | "idle_window" | "wait_timeout",
@@ -580,11 +594,11 @@ export class ReleaseOrchestratorModule implements Module {
       this.#shuttingDown ||
       !this.#ctx ||
       !this.#hooks.enterUpdateDrain ||
-      this.#drainFenceArmed
+      this.#drainFenceArmed ||
+      this.#hooks.naturalIdleMode ||
+      this.#state.kind !== "waiting" ||
+      !this.#state.diff.requiresDrain
     ) {
-      return;
-    }
-    if (this.#state.kind !== "waiting" || !this.#state.diff.requiresDrain) {
       return;
     }
     const isManual = this.#waitingSource === "manual";
@@ -592,8 +606,7 @@ export class ReleaseOrchestratorModule implements Module {
       ? 0
       : Math.max(this.#drainFenceAfterMs(), this.#remainingCooldownMs());
     if (delayMs === 0) {
-      this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
-      return;
+      return this.#armDrainFence(version, isManual ? "manual" : "wait_timeout");
     }
     this.#drainFenceTimer = setTimeout(() => {
       this.#drainFenceTimer = undefined;
@@ -607,30 +620,23 @@ export class ReleaseOrchestratorModule implements Module {
         return;
       }
       if (this.#waitingSource === "auto" && this.#remainingCooldownMs() > 0) {
-        this.#scheduleDrainFence(version);
-        return;
+        return this.#scheduleDrainFence(version);
       }
       this.#armDrainFence(version, "wait_timeout");
     }, delayMs);
     this.#drainFenceTimer.unref?.();
   }
 
-  #clearCooldownTimer(): void {
-    clearTimeout(this.#cooldownTimer);
-    this.#cooldownTimer = undefined;
-  }
-
   #scheduleIdleApply(version: string, delayOverrideMs?: number): void {
     this.#clearIdleDebounceTimer();
     if (this.#shuttingDown || !this.#ctx) return;
-    if (
+    const canArmDrain =
+      !this.#hooks.naturalIdleMode &&
       delayOverrideMs === undefined &&
       this.#state.kind === "waiting" &&
       this.#state.diff.requiresDrain &&
-      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0)
-    ) {
-      this.#armDrainFence(version, "idle_window");
-    }
+      (this.#waitingSource === "manual" || this.#remainingCooldownMs() === 0);
+    if (canArmDrain) this.#armDrainFence(version, "idle_window");
     const delayMs = delayOverrideMs ?? this.#idleDebounceMs();
     this.#idleDebounceTimer = setTimeout(() => {
       this.#idleDebounceTimer = undefined;
@@ -639,15 +645,33 @@ export class ReleaseOrchestratorModule implements Module {
     this.#idleDebounceTimer.unref?.();
   }
 
+  #revertAutoWaitToReady(waitingState: {
+    readonly version: string;
+    readonly diff: ReleaseDiff;
+  }): void {
+    this.#clearCooldownTimer();
+    this.#clearIdleDebounceTimer();
+    this.#releaseDrainFence();
+    this.#waitingSource = undefined;
+    this.#waitingUserInitiated = false;
+    this.#setState({
+      kind: "ready",
+      version: waitingState.version,
+      diff: waitingState.diff,
+    });
+  }
+
+  #isWaitingFor(version: string): boolean {
+    return (
+      !this.#shuttingDown &&
+      Boolean(this.#ctx) &&
+      this.#state.kind === "waiting" &&
+      this.#state.version === version
+    );
+  }
+
   async #tryFinishIdleApply(version: string): Promise<void> {
-    if (
-      this.#shuttingDown ||
-      !this.#ctx ||
-      this.#state.kind !== "waiting" ||
-      this.#state.version !== version
-    ) {
-      return;
-    }
+    if (!this.#isWaitingFor(version) || !this.#ctx) return;
     if (this.#hooks.isRollbackInProgress?.()) {
       this.#ctx.log.warn(
         "release_orchestrator.idle_apply_blocked_by_rollback",
@@ -657,18 +681,10 @@ export class ReleaseOrchestratorModule implements Module {
       );
       return;
     }
+    if (this.#state.kind !== "waiting") return;
     const waitingState = this.#state;
     if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
-      this.#clearCooldownTimer();
-      this.#clearIdleDebounceTimer();
-      this.#releaseDrainFence();
-      this.#waitingSource = undefined;
-      this.#waitingUserInitiated = false;
-      this.#setState({
-        kind: "ready",
-        version: waitingState.version,
-        diff: waitingState.diff,
-      });
+      this.#revertAutoWaitToReady(waitingState);
       return;
     }
     if (waitingState.diff.requiresDrain) {
@@ -677,25 +693,11 @@ export class ReleaseOrchestratorModule implements Module {
         const voiceIdle = await Promise.resolve(this.#hooks.isVoiceIdle())
           .then(Boolean)
           .catch(() => false);
-        if (
-          this.#shuttingDown ||
-          !this.#ctx ||
-          this.#state.kind !== "waiting" ||
-          this.#state.version !== version
-        ) {
+        if (!this.#isWaitingFor(version) || this.#state.kind !== "waiting") {
           return;
         }
         if (this.#waitingSource === "auto" && !this.#isAutoApplyEnabled()) {
-          this.#clearCooldownTimer();
-          this.#clearIdleDebounceTimer();
-          this.#releaseDrainFence();
-          this.#waitingSource = undefined;
-          this.#waitingUserInitiated = false;
-          this.#setState({
-            kind: "ready",
-            version: this.#state.version,
-            diff: this.#state.diff,
-          });
+          this.#revertAutoWaitToReady(this.#state);
           return;
         }
         if (this.#hooks.activeOperations() > 0) return;
@@ -707,6 +709,13 @@ export class ReleaseOrchestratorModule implements Module {
           return;
         }
       }
+      const fence = await confirmNaturalIdleDrain(
+        this.#hooks,
+        () => this.#isWaitingFor(version),
+        () => this.#scheduleIdleApply(version),
+      );
+      if (!fence.proceed) return;
+      if (fence.armedFence) this.#drainFenceArmed = true;
     }
     const userInitiated = this.#waitingUserInitiated;
     void this.applyStaged(
@@ -721,16 +730,8 @@ export class ReleaseOrchestratorModule implements Module {
   cancelWait(): void {
     this.#clearCooldownTimer();
     if (this.#shuttingDown || this.#state.kind !== "waiting") return;
-    this.#clearIdleDebounceTimer();
-    this.#releaseDrainFence();
-    this.#waitingSource = undefined;
-    this.#waitingUserInitiated = false;
     this.#autoApplyDismissedVersions.add(this.#state.version);
-    this.#setState({
-      kind: "ready",
-      version: this.#state.version,
-      diff: this.#state.diff,
-    });
+    this.#revertAutoWaitToReady(this.#state);
   }
 
   onAutoInstallPreferenceChanged(enabled: boolean): void {
@@ -754,13 +755,7 @@ export class ReleaseOrchestratorModule implements Module {
       return;
     }
     if (this.#state.kind === "waiting" && this.#waitingSource === "auto") {
-      const { version, diff } = this.#state;
-      this.#clearCooldownTimer();
-      this.#clearIdleDebounceTimer();
-      this.#releaseDrainFence();
-      this.#waitingSource = undefined;
-      this.#waitingUserInitiated = false;
-      this.#setState({ kind: "ready", version, diff });
+      this.#revertAutoWaitToReady(this.#state);
     }
   }
 

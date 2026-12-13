@@ -1,11 +1,15 @@
 package localtools
 
 import (
+	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,5 +126,127 @@ func TestManagerCloseLeavesAnEmbeddedHostCuaServiceRunning(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(directory, "environment")); err != nil {
 		t.Fatalf("embedding host's Cua stamp was removed: %v", err)
+	}
+}
+
+// TestCuaDaemonHostedFixtureProcess emulates `cua-driver serve --embedded`
+// listening on `--socket` and exiting cleanly when stdin closes (parent liveness).
+func TestCuaDaemonHostedFixtureProcess(t *testing.T) {
+	if os.Getenv("LINGER_TEST_CUA_DAEMON_HOSTED") != "1" {
+		t.Skip("fixture process for daemon-hosted embedded Cua test")
+	}
+	var socket, pidFile string
+	args := os.Args
+	for i := 0; i < len(args)-1; i++ {
+		switch args[i] {
+		case "--socket":
+			socket = args[i+1]
+		case "--pid-file":
+			pidFile = args[i+1]
+		}
+	}
+	if socket == "" {
+		t.Fatal("missing --socket argument")
+	}
+	if pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, conn)
+				_ = conn.Close()
+			}()
+		}
+	}()
+	// Exit cleanly when parent closes stdin (CUA_DRIVER_PARENT_LIVENESS_STDIN=1).
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func TestManagerDaemonHostedEmbeddedCuaLifecycle(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := privatefs.EnsureDir(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a minimal wrapper script at CuaPath that invokes this test binary in fixture mode.
+	wrapper := filepath.Join(root, "cua-driver")
+	script := fmt.Sprintf("#!/bin/sh\nLINGER_TEST_CUA_DAEMON_HOSTED=1 exec %q -test.run=^TestCuaDaemonHostedFixtureProcess$ -- \"$@\"\n", os.Args[0])
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var verifiedPath string
+	m, err := New(Options{
+		StateDirectory: stateDir,
+		CuaPath:        wrapper,
+		CuaEmbedded:    true,
+		CuaSocket:      "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.verifyCuaBinaryFn = func(_ context.Context, executable string) error {
+		verifiedPath = executable
+		return nil
+	}
+
+	sock1, err := m.ensureCuaService(t.Context())
+	if err != nil {
+		t.Fatalf("first ensureCuaService: %v", err)
+	}
+	if verifiedPath == "" || !strings.HasSuffix(verifiedPath, "cua-driver") {
+		t.Fatalf("verifyCuaBinaryFn received %q", verifiedPath)
+	}
+	pid1 := cuaServicePID(sock1)
+	if pid1 <= 0 {
+		t.Fatalf("expected live daemon-hosted Cua pid, got %d", pid1)
+	}
+
+	// Second call reuses the exact same running process and socket.
+	sock2, err := m.ensureCuaService(t.Context())
+	if err != nil {
+		t.Fatalf("second ensureCuaService: %v", err)
+	}
+	if sock2 != sock1 || cuaServicePID(sock2) != pid1 {
+		t.Fatalf("expected socket/pid reuse (%q, %d), got (%q, %d)", sock1, pid1, sock2, cuaServicePID(sock2))
+	}
+
+	// RestartCua stops the first child and next ensureCuaService starts a fresh pid.
+	if err := m.RestartCua(); err != nil {
+		t.Fatalf("RestartCua: %v", err)
+	}
+	if cuaServicePID(sock1) != 0 {
+		t.Fatal("RestartCua left previous daemon-hosted Cua listening")
+	}
+	sock3, err := m.ensureCuaService(t.Context())
+	if err != nil {
+		t.Fatalf("ensureCuaService after RestartCua: %v", err)
+	}
+	pid3 := cuaServicePID(sock3)
+	if pid3 <= 0 || pid3 == pid1 {
+		t.Fatalf("expected fresh pid != %d after RestartCua, got %d", pid1, pid3)
+	}
+
+	// Manager.Close terminates the child cleanly and deletes its private temp dir.
+	socketDir := filepath.Dir(sock3)
+	if err := m.Close(); err != nil {
+		t.Fatalf("Manager.Close: %v", err)
+	}
+	if cuaServicePID(sock3) != 0 {
+		t.Fatal("Manager.Close left daemon-hosted Cua listening")
+	}
+	if _, err := os.Stat(socketDir); !os.IsNotExist(err) {
+		t.Fatalf("daemon-hosted Cua socket dir still exists after Close: %v", err)
 	}
 }

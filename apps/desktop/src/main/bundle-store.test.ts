@@ -525,4 +525,151 @@ describe("BundleStoreModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("defers committing a newer Shell seed while active tasks run, protects pending-shell-seed and store/runtime in GC, and promotes on commitDeferredSeed", async () => {
+    const home = await makeTempDir("linger-defer-seed-home-");
+    const seedV1 = await makeTempDir("linger-seed-v1-");
+    const seedV2 = await makeTempDir("linger-seed-v2-");
+    const payloadV1 = await makeTempDir("linger-payload-v1-");
+    const payloadV2 = await makeTempDir("linger-payload-v2-");
+    await writeFile(path.join(payloadV1, "ver.txt"), "v1", "utf8");
+    await writeFile(path.join(payloadV2, "ver.txt"), "v2", "utf8");
+
+    const buildSeed = async (
+      seedDir: string,
+      payloadDir: string,
+      appVersion: string,
+      depsHash: string,
+    ) => {
+      const bundles: Record<string, unknown> = {};
+      for (const name of ["web", "backend", "node-native-deps"] as const) {
+        const packed = await packDeterministicTarZst(payloadDir, seedDir, name);
+        bundles[name] = {
+          artifactId: packed.artifactId,
+          file: packed.fileName,
+          sha256: packed.sha256,
+          bytes: packed.size,
+        };
+      }
+      await writeFile(
+        path.join(seedDir, "seed-manifest.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion,
+          channel: "stable",
+          target: "darwin-arm64",
+          compat: {
+            minShellVersion: appVersion,
+            minNativeDepsHash: `sha256:${depsHash}`,
+            runnerGatewayProtocol: 1,
+            dbSchemaEpoch: 892,
+            rollbackSafe: true,
+          },
+          infra: {
+            node: "infra/node/v26",
+            postgres: "infra/postgres/pg17",
+            voiceTools: "infra/voice-tools/lk1",
+            nodeDeps: `infra/node-deps/nd-${depsHash.slice(0, 16)}`,
+          },
+          bundles,
+        }),
+      );
+    };
+
+    await buildSeed(seedV1, payloadV1, "0.2.0", "a".repeat(64));
+    await buildSeed(seedV2, payloadV2, "0.2.1", "b".repeat(64));
+
+    // Cold start seeds v0.2.0 into current.json.
+    const first = await startStore(home, seedV1);
+    expect((await first.store.readCurrent())?.appVersion).toBe("0.2.0");
+    await first.host.stop("quit");
+
+    // Create a staged runtime under store/runtime/daemon that must never be deleted by BundleStore.gc().
+    const runtimeDir = path.join(home, "store", "runtime", "daemon", "abc123");
+    await mkdir(runtimeDir, { recursive: true });
+    await writeFile(path.join(runtimeDir, "linger-computer-daemon"), "bin");
+    const oldTime = new Date(Date.now() - 48 * 60 * 60_000);
+    await utimes(runtimeDir, oldTime, oldTime);
+
+    // Next Shell boots with v0.2.1 seed while detached tasks are still running -> defer commit!
+    const deferChecks: Array<{ currentVersion: string; seedVersion: string }> =
+      [];
+    const storeV2 = new BundleStoreModule({
+      home,
+      target: "darwin-arm64",
+      seedDirectory: seedV2,
+      shouldDeferSeedCommit: (info) => {
+        deferChecks.push({ ...info });
+        return true;
+      },
+    });
+    const hostV2 = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        storeV2,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus: new EventBus(),
+      },
+    );
+    await hostV2.start();
+    try {
+      // current.json stays at 0.2.0 while pending-shell-seed.json holds 0.2.1!
+      expect((await storeV2.readCurrent())?.appVersion).toBe("0.2.0");
+      expect((await storeV2.readDeferredSeed())?.appVersion).toBe("0.2.1");
+      expect(deferChecks).toEqual([
+        { currentVersion: "0.2.0", seedVersion: "0.2.1" },
+      ]);
+
+      // GC must skip/protect deferred seed AND must never remove store/runtime/*.
+      const gcSkipped = await storeV2.gc({
+        minAgeMs: 0,
+        skipWhileDeferred: true,
+      });
+      expect(gcSkipped.removedReleases).toEqual([]);
+      const gcForced = await storeV2.gc({
+        minAgeMs: 0,
+        skipWhileDeferred: false,
+      });
+      expect(gcForced.removedReleases).not.toContain("0.2.1");
+      expect(existsSync(path.join(runtimeDir, "linger-computer-daemon"))).toBe(
+        true,
+      );
+      expect(existsSync(path.join(home, "releases/0.2.1/release.json"))).toBe(
+        true,
+      );
+
+      // Committing the deferred seed promotes 0.2.1 to current and saves 0.2.0 as previous.
+      const promoted = await storeV2.commitDeferredSeed();
+      expect(promoted?.appVersion).toBe("0.2.1");
+      expect((await storeV2.readCurrent())?.appVersion).toBe("0.2.1");
+      expect((await storeV2.readPrevious())?.appVersion).toBe("0.2.0");
+      expect(await storeV2.readDeferredSeed()).toBeUndefined();
+    } finally {
+      await hostV2.stop("quit");
+    }
+  });
+
+  it("discards corrupt pending-shell-seed.json on start without aborting boot (P2-4)", async () => {
+    const home = await makeTempDir("linger-corrupt-deferred-seed-");
+    const stateDir = path.join(home, "state");
+    await mkdir(stateDir, { recursive: true });
+    const corruptSeedPath = path.join(stateDir, "pending-shell-seed.json");
+    await writeFile(corruptSeedPath, "{not valid json", "utf8");
+
+    const { store, host } = await startStore(home);
+    try {
+      expect(existsSync(corruptSeedPath)).toBe(false);
+      expect(await store.readDeferredSeed()).toBeUndefined();
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

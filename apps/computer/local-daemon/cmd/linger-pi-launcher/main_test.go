@@ -228,3 +228,89 @@ exit "$exit_code"
 		t.Fatalf("exit err = %v, want ExitCode 42", err)
 	}
 }
+
+func TestResolveAndRunStagedComputerToolsViaToolsNodePathAndHomeFallback(t *testing.T) {
+	t.Run("staged computer-tools uses trusted LINGER_TOOLS_NODE_PATH", func(t *testing.T) {
+		home := evalPath(t, t.TempDir())
+		pi := filepath.Join(home, "store", "runtime", "computer-tools", "0123456789abcdef", "bin", piBinaryName())
+		entry := filepath.Join(home, "store", "runtime", "computer-tools", "0123456789abcdef", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+		node := filepath.Join(home, "desktop", "node", "v22.22.2", "bin", nodeBinaryName())
+
+		writeFixtureFile(t, pi, []byte("launcher"), 0o700)
+		writeFixtureFile(t, entry, []byte("// staged pi entry\n"), 0o600)
+		if runtime.GOOS == "windows" {
+			hostNode, err := exec.LookPath("node.exe")
+			if err != nil {
+				t.Skip("node.exe not found in PATH")
+			}
+			data, err := os.ReadFile(hostNode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFixtureFile(t, node, data, 0o700)
+			writeFixtureFile(t, entry, []byte("process.stdout.write('staged=' + process.argv.slice(2).join(',') + '\\n');\n"), 0o600)
+		} else {
+			writeFixtureFile(t, node, []byte("#!/bin/sh\nshift\nprintf 'staged=%s\\n' \"$*\"\n"), 0o700)
+		}
+
+		t.Setenv("LINGER_TOOLS_NODE_PATH", node)
+		target, err := resolvePiTarget(pi)
+		if err != nil {
+			t.Fatalf("resolvePiTarget failed: %v", err)
+		}
+		if target.node != node || target.entry != entry {
+			t.Fatalf("got %+v, want node=%q entry=%q", target, node, entry)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if err := run(pi, []string{"--version"}, strings.NewReader(""), &stdout, &stderr); err != nil {
+			t.Fatalf("run from staged computer-tools failed: %v (stderr=%q)", err, stderr.String())
+		}
+		if strings.TrimSpace(stdout.String()) != "staged=--version" {
+			t.Fatalf("stdout = %q, want %q", stdout.String(), "staged=--version\n")
+		}
+	})
+
+	t.Run("staged computer-tools falls back to store/runtime/node when env unset", func(t *testing.T) {
+		t.Setenv("LINGER_TOOLS_NODE_PATH", "")
+		home := evalPath(t, t.TempDir())
+		pi := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210", "bin", piBinaryName())
+		entry := filepath.Join(home, "store", "runtime", "computer-tools", "fedcba9876543210", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+		node := filepath.Join(home, "store", "runtime", "node", "abcdef0123456789", nodeBinaryName())
+
+		writeFixtureFile(t, pi, []byte("launcher"), 0o700)
+		writeFixtureFile(t, entry, []byte("// staged pi entry\n"), 0o600)
+		writeFixtureFile(t, node, []byte("node"), 0o700)
+
+		target, err := resolvePiTarget(pi)
+		if err != nil {
+			t.Fatalf("resolvePiTarget fallback failed: %v", err)
+		}
+		if target.node != node || target.entry != entry {
+			t.Fatalf("got %+v, want node=%q entry=%q", target, node, entry)
+		}
+	})
+
+	t.Run("staged computer-tools falls back to desktop/node when env unset", func(t *testing.T) {
+		t.Setenv("LINGER_TOOLS_NODE_PATH", "")
+		home := evalPath(t, t.TempDir())
+		pi := filepath.Join(home, "store", "runtime", "computer-tools", "1122334455667788", "bin", piBinaryName())
+		entry := filepath.Join(home, "store", "runtime", "computer-tools", "1122334455667788", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")
+		node := filepath.Join(home, "desktop", "node", "v22.22.2", "bin", nodeBinaryName())
+		if runtime.GOOS == "windows" {
+			node = filepath.Join(home, "desktop", "node", "v22.22.2", nodeBinaryName())
+		}
+
+		writeFixtureFile(t, pi, []byte("launcher"), 0o700)
+		writeFixtureFile(t, entry, []byte("// staged pi entry\n"), 0o600)
+		writeFixtureFile(t, node, []byte("node"), 0o700)
+
+		target, err := resolvePiTarget(pi)
+		if err != nil {
+			t.Fatalf("resolvePiTarget desktop/node fallback failed: %v", err)
+		}
+		if target.node != node || target.entry != entry {
+			t.Fatalf("got %+v, want node=%q entry=%q", target, node, entry)
+		}
+	})
+}

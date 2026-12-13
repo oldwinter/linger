@@ -1,5 +1,9 @@
 import type { Translate } from "../i18n/language.js";
-import type { DesktopInterfaceMode, UpdateScope } from "../shared/api.js";
+import type {
+  DeferredBackgroundUpgradeState,
+  DesktopInterfaceMode,
+  UpdateScope,
+} from "../shared/api.js";
 import type { ComputerUseApp } from "./computer-daemon.js";
 import {
   sanitizeTrayText,
@@ -90,6 +94,9 @@ export type TrayAction =
   | "install-update-now"
   | "cancel-update-wait"
   | "check-update"
+  | "drain-background-engine"
+  | "cancel-background-engine-drain"
+  | "force-switch-background-engine"
   | "show-logs"
   | "copy-recent-logs"
   | "save-diagnostics"
@@ -149,6 +156,8 @@ export interface TrayMenuState {
   readonly hudIslandCustomPosition?: boolean;
   // Whether downloaded updates automatically install once tasks stay idle.
   readonly autoInstallUpdatesWhenIdle?: boolean;
+  // Deferred background engine switch state after a zero-interrupt shell restart.
+  readonly deferredUpgrade?: DeferredBackgroundUpgradeState;
   // Currently configured global shortcuts (null when disabled).
   readonly quickPanelAccelerator?: string | null;
   readonly quickNoteAccelerator?: string | null;
@@ -756,6 +765,7 @@ export const trayMenu = (
   }
 
   group1.push(...computerUseItems(state.computerUseApps, t));
+  group1.push(...deferredUpgradeItems(state.deferredUpgrade, t));
 
   // Group 2: Primary launch & quick capture.
   const group2: TrayMenuItem[] = [
@@ -901,6 +911,66 @@ function computerUseItems(
       label: t(m.computerUse),
       icon: "computer-use",
       items: entries,
+    },
+  ];
+}
+
+function deferredUpgradeItems(
+  deferred: TrayMenuState["deferredUpgrade"],
+  t: Translate,
+): TrayMenuItem[] {
+  if (!deferred || deferred.phase === "idle") return [];
+  const version = deferred.targetVersion ?? "";
+  const activeCount = deferred.activeOperations + deferred.activeModelInvokes;
+  if (deferred.phase === "switching") {
+    return [
+      {
+        kind: "label",
+        label: t(m.deferredEngineSwitching, { version }),
+      },
+    ];
+  }
+  if (deferred.phase === "failed") {
+    return [
+      {
+        kind: "label",
+        label: t(m.deferredEngineFailed),
+      },
+      {
+        kind: "action",
+        action: "drain-background-engine",
+        label: t(m.deferredEngineDrainAction),
+      },
+      {
+        kind: "action",
+        action: "force-switch-background-engine",
+        label: t(m.deferredEngineForceAction),
+      },
+    ];
+  }
+  const statusLabel =
+    deferred.mode === "draining"
+      ? t(m.deferredEngineDraining, { version })
+      : activeCount > 0
+        ? t(m.deferredEnginePending, { version, count: activeCount })
+        : t(m.deferredEngineIdlePending, { version });
+  return [
+    { kind: "label", label: statusLabel },
+    deferred.mode === "draining"
+      ? {
+          kind: "action",
+          action: "cancel-background-engine-drain",
+          label: t(m.deferredEngineCancelDrainAction),
+        }
+      : {
+          kind: "action",
+          action: "drain-background-engine",
+          label: t(m.deferredEngineDrainAction),
+        },
+    {
+      kind: "action",
+      action: "force-switch-background-engine",
+      label: t(m.deferredEngineForceAction),
     },
   ];
 }
