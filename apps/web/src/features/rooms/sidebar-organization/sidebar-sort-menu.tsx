@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 
 import { buttonClassName } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
+import { suppressFollowUpClick as suppressMenuOutsideClick } from "@/components/ui/suppress-follow-up-click";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -89,6 +89,22 @@ const SHORTCUT_TO_FILTER: Readonly<Record<string, RoomFilterMode>> = {
   "3": "mentions",
   "4": "running",
 };
+
+const ACTIVE_CHIP_TONE_CLASS: Readonly<Record<"info" | "running", string>> = {
+  info: cn(
+    "border-(--app-card-info-border)",
+    "bg-(--app-card-info-surface)",
+    "text-(--app-card-info-text)",
+  ),
+  running: cn(
+    "border-(--app-status-success-border)",
+    "bg-(--app-status-success-surface)",
+    "text-(--app-status-success-text)",
+  ),
+};
+
+const RUNNING_PULSE_DOT_CLASS =
+  "size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse";
 
 const MENU_GAP = 6;
 const MENU_MARGIN = 8;
@@ -251,7 +267,7 @@ function useFilterSortPopover({
         !triggerRef.current?.contains(target) &&
         !menuRef.current?.contains(target)
       ) {
-        if ((event.button ?? 0) === 0) suppressFollowUpClick(event);
+        if ((event.button ?? 0) === 0) suppressMenuOutsideClick(event);
         closeMenuFromListener();
       }
     };
@@ -604,7 +620,7 @@ function SidebarFilterSortPopoverContent({
                       className="inline-flex items-center gap-1 text-[11px] leading-none font-medium text-(--app-status-success-text) tabular-nums"
                       data-testid="filter-option-running-count"
                     >
-                      <span className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse" />
+                      <span className={RUNNING_PULSE_DOT_CLASS} />
                       <span>{formatCompactCount(count)}</span>
                     </span>
                   ) : (
@@ -734,9 +750,7 @@ export function SidebarActiveFilterChip({
     <span
       className={cn(
         "inline-flex h-[22px] max-w-full min-w-0 items-center overflow-hidden rounded-full border text-[11px] leading-none font-medium transition-colors",
-        isRunning
-          ? "border-(--app-status-success-border) bg-(--app-status-success-surface) text-(--app-status-success-text)"
-          : "border-(--app-card-info-border) bg-(--app-card-info-surface) text-(--app-card-info-text)",
+        ACTIVE_CHIP_TONE_CLASS[isRunning ? "running" : "info"],
       )}
       data-filter-mode={mode}
       data-testid="sidebar-active-filter-chip"
@@ -757,7 +771,7 @@ export function SidebarActiveFilterChip({
         {isRunning ? (
           <span
             aria-hidden="true"
-            className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
+            className={RUNNING_PULSE_DOT_CLASS}
             data-testid="sidebar-active-filter-running-dot"
           />
         ) : null}
