@@ -370,6 +370,8 @@ func (a *App) writeCrewPublicError(c *gin.Context, operation string, err error) 
 		a.writeError(c, http.StatusConflict, "CREW_HELPER_UNAVAILABLE", err.Error())
 	case errors.Is(err, crew.ErrUndoConflict):
 		a.writeError(c, http.StatusConflict, "CREW_UNDO_CONFLICT", err.Error())
+	case errors.Is(err, crew.ErrRevisionAlreadyUndone):
+		a.writeError(c, http.StatusConflict, "CREW_REVISION_ALREADY_UNDONE", "Crew revision has already been undone")
 	case errors.Is(err, crew.ErrIdempotencyConflict), errors.Is(err, idempotency.ErrConflict):
 		a.writeError(c, http.StatusConflict, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was reused with a different request payload")
 	case errors.Is(err, crew.ErrInvalidModelOutput):

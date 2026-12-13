@@ -20,6 +20,15 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND owner_actor_id = sqlc.arg(owner_actor_id)::text
 FOR UPDATE;
 
+-- name: LockCrewOwnerStateShared :one
+SELECT tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
+       preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
+       last_proactive_checked_at, updated_at
+FROM public.crew_owner_states
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+FOR SHARE;
+
 -- name: BumpCrewOwnerStateVersion :one
 UPDATE public.crew_owner_states
 SET state_version = state_version + 1,
@@ -387,6 +396,25 @@ RETURNING id, tenant_id, owner_actor_id, scenario_key, name, template_kind, focu
           entry_agent_actor_id, single_helper_direct_preserved, active_revision_id,
           revision, deleted_at, created_at, updated_at;
 
+-- name: ListActiveCrewScenariosByGroupID :many
+SELECT id, scenario_key
+FROM public.crew_scenarios
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND group_id = sqlc.arg(group_id)::text
+  AND deleted_at IS NULL
+ORDER BY scenario_key ASC, id ASC;
+
+-- name: UpdateCrewScenarioActiveRevision :exec
+UPDATE public.crew_scenarios
+SET active_revision_id = sqlc.narg(active_revision_id)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND deleted_at IS NULL;
+
 -- name: SoftDeleteCrewScenario :exec
 UPDATE public.crew_scenarios
 SET deleted_at = clock_timestamp(),
@@ -732,6 +760,15 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY created_at DESC, id DESC
 LIMIT 120;
 
+-- name: GetNextCrewRevisionAppliedAtForScenarios :one
+SELECT min(applied_at)::timestamptz AS next_applied_at
+FROM public.crew_revisions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND owner_actor_id = sqlc.arg(owner_actor_id)::text
+  AND id <> sqlc.arg(revision_id)::text
+  AND applied_at > sqlc.arg(since)::timestamptz
+  AND scenario_keys && sqlc.arg(scenario_keys)::text[];
+
 -- name: ListCrewTaskObservationsByRevision :many
 SELECT id, tenant_id, owner_actor_id, scenario_id, scenario_key, crew_revision_id,
        crew_state_version, work_item_id, room_id, message_id, dispatched_actor_id,
@@ -743,9 +780,14 @@ WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND (
       crew_revision_id = sqlc.arg(revision_id)::text
       OR (
-          cardinality(sqlc.arg(scenario_keys)::text[]) > 0
+          crew_revision_id IS NULL
+          AND cardinality(sqlc.arg(scenario_keys)::text[]) > 0
           AND scenario_key = ANY(sqlc.arg(scenario_keys)::text[])
           AND created_at >= sqlc.arg(since)::timestamptz
+          AND (
+              sqlc.narg(until)::timestamptz IS NULL
+              OR created_at < sqlc.narg(until)::timestamptz
+          )
       )
   )
 ORDER BY created_at DESC, id DESC

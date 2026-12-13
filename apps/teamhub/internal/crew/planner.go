@@ -69,7 +69,10 @@ func ResolveSelectedOperations(
 				return nil, err
 			}
 		}
-		if err := verifyOperationHelpersActive(op, helpers); err != nil {
+		if err := verifyOperationHelpers(op, helpers); err != nil {
+			return nil, err
+		}
+		if err := validateDirectReportRecipient(op, ErrInvalid); err != nil {
 			return nil, err
 		}
 		if suggestion.FocusAreas != nil && len(*suggestion.FocusAreas) > 0 {
@@ -80,7 +83,7 @@ func ResolveSelectedOperations(
 				return nil, fmt.Errorf("%w: operation %q targets unselected focus_area %q", ErrInvalid, op.OperationId, *op.Payload.FocusArea)
 			}
 		}
-		ensureDirectReportDisclosure(&op, helpers)
+		syncDirectReportDisclosure(&op, helpers)
 		resolved = append(resolved, ResolvedOperation{Operation: op})
 	}
 	// Reject overrides that target unselected or unknown operations so no hidden effect sneaks in.
@@ -149,7 +152,11 @@ func applyOperationOverride(
 ) error {
 	if ov.TargetActorId != nil {
 		actorID := strings.TrimSpace(*ov.TargetActorId)
-		if err := requireActiveHelper(actorID, helpers); err != nil {
+		if isRemovalOperationKind(op.Kind) {
+			if err := requireOwnerHelperAllowArchived(actorID, helpers); err != nil {
+				return err
+			}
+		} else if err := requireActiveHelper(actorID, helpers); err != nil {
 			return err
 		}
 		prevActorID := derefStr(op.TargetActorId)
@@ -195,9 +202,17 @@ func applyOperationOverride(
 	return nil
 }
 
-func verifyOperationHelpersActive(op httpapi.CrewProposedOperation, helpers map[string]HelperRecord) error {
+func isRemovalOperationKind(kind httpapi.CrewOperationKind) bool {
+	return kind == httpapi.CrewOpRemoveGroupMember || kind == httpapi.CrewOpRemoveScenarioRole
+}
+
+func verifyOperationHelpers(op httpapi.CrewProposedOperation, helpers map[string]HelperRecord) error {
 	if op.TargetActorId != nil && strings.TrimSpace(*op.TargetActorId) != "" {
-		if err := requireActiveHelper(*op.TargetActorId, helpers); err != nil {
+		if isRemovalOperationKind(op.Kind) {
+			if err := requireOwnerHelperAllowArchived(*op.TargetActorId, helpers); err != nil {
+				return err
+			}
+		} else if err := requireActiveHelper(*op.TargetActorId, helpers); err != nil {
 			return err
 		}
 	}
@@ -217,6 +232,21 @@ func verifyOperationHelpersActive(op httpapi.CrewProposedOperation, helpers map[
 		if err := requireActiveHelper(*op.Payload.HandoffToActorId, helpers); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func requireOwnerHelperAllowArchived(actorID string, helpers map[string]HelperRecord) error {
+	actorID = strings.TrimSpace(actorID)
+	if actorID == "" {
+		return fmt.Errorf("%w: helper actor_id is required", ErrInvalid)
+	}
+	rec, ok := helpers[actorID]
+	if !ok {
+		return wrapConflict(ErrHelperUnavailable, actorID)
+	}
+	if rec.Status != "active" && rec.Status != "archived" {
+		return wrapConflict(ErrHelperUnavailable, rec.DisplayName)
 	}
 	return nil
 }
@@ -306,9 +336,128 @@ func normalizeGroupMemberOperationOverlap(ops []httpapi.CrewProposedOperation) {
 	}
 }
 
+// validateSelectedOperationDependencies ensures child operations (assign/remove group member
+// or set/remove scenario role) never implicitly create an unchecked parent group or scenario.
+// Shared identically between DryRun and Apply so rehearsal, receipt, and persistence always agree.
+func validateSelectedOperationDependencies(
+	suggestion httpapi.CrewSuggestion,
+	resolved []ResolvedOperation,
+	currentGroups []httpapi.CrewGroup,
+	currentScenarios []httpapi.CrewScenario,
+) error {
+	existingGroups := make(map[string]struct{}, len(currentGroups))
+	for _, g := range currentGroups {
+		existingGroups[g.GroupKey] = struct{}{}
+	}
+	existingScenarios := make(map[string]struct{}, len(currentScenarios))
+	for _, sc := range currentScenarios {
+		existingScenarios[sc.ScenarioKey] = struct{}{}
+	}
+	selectedGroups := make(map[string]struct{})
+	selectedScenarios := make(map[string]struct{})
+	for _, item := range resolved {
+		switch item.Operation.Kind {
+		case httpapi.CrewOpUpsertGroup:
+			if gk := derefStr(item.Operation.Payload.GroupKey); gk != "" {
+				selectedGroups[gk] = struct{}{}
+			}
+		case httpapi.CrewOpUpsertScenario:
+			if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
+				selectedScenarios[sk] = struct{}{}
+			}
+		}
+	}
+	proposedGroupCreators := make(map[string]string)
+	proposedScenarioCreators := make(map[string]string)
+	for _, op := range suggestion.Operations {
+		switch op.Kind {
+		case httpapi.CrewOpUpsertGroup:
+			if gk := derefStr(op.Payload.GroupKey); gk != "" && proposedGroupCreators[gk] == "" {
+				proposedGroupCreators[gk] = op.OperationId
+			}
+		case httpapi.CrewOpUpsertScenario:
+			if sk := derefStr(op.Payload.ScenarioKey); sk != "" && proposedScenarioCreators[sk] == "" {
+				proposedScenarioCreators[sk] = op.OperationId
+			}
+		}
+	}
+	for _, item := range resolved {
+		op := item.Operation
+		switch op.Kind {
+		case httpapi.CrewOpAssignGroupMember, httpapi.CrewOpRemoveGroupMember:
+			gk := derefStr(op.Payload.GroupKey)
+			_, exists := existingGroups[gk]
+			_, selected := selectedGroups[gk]
+			if !exists && !selected {
+				if creatorID, ok := proposedGroupCreators[gk]; ok {
+					return fmt.Errorf("%w: operation %q requires group %q; also select operation %q", ErrInvalid, op.OperationId, gk, creatorID)
+				}
+				return fmt.Errorf("%w: operation %q targets non-existent group %q", ErrInvalid, op.OperationId, gk)
+			}
+		case httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
+			sk := derefStr(op.Payload.ScenarioKey)
+			_, exists := existingScenarios[sk]
+			_, selected := selectedScenarios[sk]
+			if !exists && !selected {
+				if creatorID, ok := proposedScenarioCreators[sk]; ok {
+					return fmt.Errorf("%w: operation %q requires scenario %q; also select operation %q", ErrInvalid, op.OperationId, sk, creatorID)
+				}
+				return fmt.Errorf("%w: operation %q targets non-existent scenario %q", ErrInvalid, op.OperationId, sk)
+			}
+		}
+	}
+	return nil
+}
+
+// validateTouchedScenariosActive ensures every scenario modified by the selected operations
+// ends with active entry, role, and handoff recipient helpers (preventing broken scenarios
+// that retain archived helpers after partial edits).
+func validateTouchedScenariosActive(
+	resolved []ResolvedOperation,
+	simulatedScenarios []httpapi.CrewScenario,
+	helpers map[string]HelperRecord,
+) error {
+	touched := make(map[string]struct{})
+	for _, item := range resolved {
+		switch item.Operation.Kind {
+		case httpapi.CrewOpUpsertScenario, httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
+			if sk := derefStr(item.Operation.Payload.ScenarioKey); sk != "" {
+				touched[sk] = struct{}{}
+			}
+		}
+	}
+	if len(touched) == 0 {
+		return nil
+	}
+	for _, sc := range simulatedScenarios {
+		if _, ok := touched[sc.ScenarioKey]; !ok {
+			continue
+		}
+		if err := requireActiveHelper(sc.EntryAgentActorId, helpers); err != nil {
+			return err
+		}
+		for _, role := range sc.Roles {
+			if err := requireActiveHelper(role.ActorId, helpers); err != nil {
+				return err
+			}
+			if role.HandoffToActorId != nil && strings.TrimSpace(*role.HandoffToActorId) != "" {
+				if err := requireActiveHelper(*role.HandoffToActorId, helpers); err != nil {
+					return err
+				}
+			}
+			if role.HandoffMode == httpapi.CrewHandoffDirectReport {
+				if role.HandoffToActorId == nil || strings.TrimSpace(*role.HandoffToActorId) == "" || *role.HandoffToActorId == role.ActorId {
+					return fmt.Errorf("%w: direct_report role on scenario %q requires a valid distinct recipient", ErrInvalid, sc.ScenarioKey)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ensureOperationsRespectFocusAreas enforces focus_areas boundaries during dry-run and apply:
-// every operation must carry a selected focus_area and may never modify an existing group or
-// scenario belonging to an unselected focus_area.
+// every operation must carry a selected focus_area and may never modify or reference an existing
+// group or scenario that is untagged (no focus_area) or belongs to an unselected focus_area.
 func ensureOperationsRespectFocusAreas(
 	resolved []ResolvedOperation,
 	focusAreas []httpapi.CrewLifeWheelArea,
@@ -318,17 +467,13 @@ func ensureOperationsRespectFocusAreas(
 	if len(focusAreas) == 0 {
 		return nil
 	}
-	existingGroupAreas := make(map[string]httpapi.CrewLifeWheelArea, len(currentGroups))
+	existingGroups := make(map[string]httpapi.CrewGroup, len(currentGroups))
 	for _, g := range currentGroups {
-		if g.FocusArea != nil {
-			existingGroupAreas[g.GroupKey] = *g.FocusArea
-		}
+		existingGroups[g.GroupKey] = g
 	}
-	existingScenarioAreas := make(map[string]httpapi.CrewLifeWheelArea, len(currentScenarios))
+	existingScenarios := make(map[string]httpapi.CrewScenario, len(currentScenarios))
 	for _, sc := range currentScenarios {
-		if sc.FocusArea != nil {
-			existingScenarioAreas[sc.ScenarioKey] = *sc.FocusArea
-		}
+		existingScenarios[sc.ScenarioKey] = sc
 	}
 	for _, item := range resolved {
 		op := item.Operation
@@ -339,57 +484,49 @@ func ensureOperationsRespectFocusAreas(
 			return fmt.Errorf("%w: operation %q targets unselected focus_area %q", ErrInvalid, op.OperationId, *op.Payload.FocusArea)
 		}
 		if gk := derefStr(op.Payload.GroupKey); gk != "" {
-			if area, ok := existingGroupAreas[gk]; ok && !slices.Contains(focusAreas, area) {
-				return fmt.Errorf("%w: operation %q cannot modify existing group %q in unselected focus_area %q", ErrInvalid, op.OperationId, gk, area)
+			if existing, ok := existingGroups[gk]; ok {
+				if existing.FocusArea == nil {
+					return fmt.Errorf("%w: operation %q cannot reference untagged existing group %q while scoped to focus_areas", ErrInvalid, op.OperationId, gk)
+				}
+				if !slices.Contains(focusAreas, *existing.FocusArea) {
+					return fmt.Errorf("%w: operation %q cannot modify existing group %q in unselected focus_area %q", ErrInvalid, op.OperationId, gk, *existing.FocusArea)
+				}
 			}
 		}
 		if sk := derefStr(op.Payload.ScenarioKey); sk != "" {
-			if area, ok := existingScenarioAreas[sk]; ok && !slices.Contains(focusAreas, area) {
-				return fmt.Errorf("%w: operation %q cannot modify existing scenario %q in unselected focus_area %q", ErrInvalid, op.OperationId, sk, area)
+			if existing, ok := existingScenarios[sk]; ok {
+				if existing.FocusArea == nil {
+					return fmt.Errorf("%w: operation %q cannot modify untagged existing scenario %q while scoped to focus_areas", ErrInvalid, op.OperationId, sk)
+				}
+				if !slices.Contains(focusAreas, *existing.FocusArea) {
+					return fmt.Errorf("%w: operation %q cannot modify existing scenario %q in unselected focus_area %q", ErrInvalid, op.OperationId, sk, *existing.FocusArea)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-// filterCrewStateForPreview narrows groups and scenarios to the active focus_areas so dry-run
-// rehearsals never fall back to unrelated groups or scenarios from unselected domains.
+// filterCrewStateForPreview narrows groups and scenarios strictly to the active focus_areas
+// so dry-run rehearsals never fall back to untagged or unselected-domain objects.
 func filterCrewStateForPreview(
 	groups []httpapi.CrewGroup,
 	scenarios []httpapi.CrewScenario,
 	focusAreas []httpapi.CrewLifeWheelArea,
-	targetScenarioKey string,
+	_ string,
 ) ([]httpapi.CrewGroup, []httpapi.CrewScenario) {
 	if len(focusAreas) == 0 {
 		return groups, scenarios
 	}
 	filteredScenarios := make([]httpapi.CrewScenario, 0, len(scenarios))
 	for _, sc := range scenarios {
-		if sc.FocusArea != nil {
-			if slices.Contains(focusAreas, *sc.FocusArea) {
-				filteredScenarios = append(filteredScenarios, sc)
-			}
-			continue
-		}
-		if targetScenarioKey != "" && sc.ScenarioKey == targetScenarioKey {
+		if sc.FocusArea != nil && slices.Contains(focusAreas, *sc.FocusArea) {
 			filteredScenarios = append(filteredScenarios, sc)
-		}
-	}
-	referencedGroupIDs := make(map[string]struct{}, len(filteredScenarios))
-	for _, sc := range filteredScenarios {
-		if sc.GroupId != nil {
-			referencedGroupIDs[*sc.GroupId] = struct{}{}
 		}
 	}
 	filteredGroups := make([]httpapi.CrewGroup, 0, len(groups))
 	for _, g := range groups {
-		if g.FocusArea != nil {
-			if slices.Contains(focusAreas, *g.FocusArea) {
-				filteredGroups = append(filteredGroups, g)
-			}
-			continue
-		}
-		if _, ok := referencedGroupIDs[g.Id]; ok {
+		if g.FocusArea != nil && slices.Contains(focusAreas, *g.FocusArea) {
 			filteredGroups = append(filteredGroups, g)
 		}
 	}
@@ -470,25 +607,7 @@ func SimulateCrewState(
 			actorID := derefStr(op.TargetActorId)
 			g, exists := groupsByKey[gk]
 			if !exists {
-				name := derefStr(p.GroupName)
-				if name == "" {
-					name = gk
-				}
-				slot := httpapi.CrewGroupSlotScenarioEntry
-				if p.PurposeSlot != nil && validPurposeSlot(*p.PurposeSlot) {
-					slot = *p.PurposeSlot
-				}
-				g = httpapi.CrewGroup{
-					Id:             "sim_grp_" + gk,
-					GroupKey:       gk,
-					Name:           name,
-					TemplateKind:   op.TemplateLens,
-					PurposeSlot:    slot,
-					FocusArea:      p.FocusArea,
-					MemberActorIds: []string{},
-					Revision:       1,
-					UpdatedAt:      now,
-				}
+				continue
 			}
 			if !slices.Contains(g.MemberActorIds, actorID) {
 				g.MemberActorIds = append(g.MemberActorIds, actorID)
@@ -552,34 +671,14 @@ func SimulateCrewState(
 			actorID := derefStr(op.TargetActorId)
 			sc, exists := scenariosByKey[sk]
 			if !exists {
-				name := derefStr(p.ScenarioName)
-				if name == "" {
-					name = sk
-				}
-				entry := derefStr(p.EntryAgentActorId)
-				if entry == "" {
-					entry = actorID
-				}
-				sc = httpapi.CrewScenario{
-					Id:                          "sim_scn_" + sk,
-					ScenarioKey:                 sk,
-					Name:                        name,
-					TemplateKind:                op.TemplateLens,
-					FocusArea:                   p.FocusArea,
-					EntryAgentActorId:           entry,
-					SingleHelperDirectPreserved: true,
-					Roles:                       []httpapi.CrewScenarioRole{},
-					Revision:                    1,
-					UpdatedAt:                   now,
-				}
-			} else {
-				if entry := derefStr(p.EntryAgentActorId); entry != "" {
-					sc.EntryAgentActorId = entry
-				}
-				if p.FocusArea != nil && validLifeWheelArea(*p.FocusArea) {
-					area := *p.FocusArea
-					sc.FocusArea = &area
-				}
+				continue
+			}
+			if entry := derefStr(p.EntryAgentActorId); entry != "" {
+				sc.EntryAgentActorId = entry
+			}
+			if p.FocusArea != nil && validLifeWheelArea(*p.FocusArea) {
+				area := *p.FocusArea
+				sc.FocusArea = &area
 			}
 			if gk := derefStr(p.GroupKey); gk != "" {
 				if g, ok := groupsByKey[gk]; ok {
@@ -712,24 +811,35 @@ func BuildRoutePreview(
 			}
 			roleKind := role.RoleKind
 			handoffMode := role.HandoffMode
-			label := fmt.Sprintf("%s (%s): %s", name, roleKind, role.Responsibility)
+			baseLabel := fmt.Sprintf("%s (%s): %s", name, roleKind, role.Responsibility)
+			stepLabel := clipRunes(baseLabel, 200)
+			var disclosure *httpapi.CrewDirectReportDisclosure
 			if role.HandoffToActorId != nil && *role.HandoffToActorId != "" {
-				recipient := helperDisplayName(*role.HandoffToActorId, helpers)
+				recipientID := *role.HandoffToActorId
+				recipient := helperDisplayName(recipientID, helpers)
 				switch role.HandoffMode {
 				case httpapi.CrewHandoffAskUserFirst:
-					label += fmt.Sprintf(" -> asks you before passing output to %s", recipient)
+					stepLabel = clipWithSuffix(baseLabel, fmt.Sprintf(" -> asks you before passing output to %s", recipient), 200)
 				case httpapi.CrewHandoffDirectReport:
-					label += fmt.Sprintf(" -> passes only this scenario's deliverable to %s (no extra memory or permissions)", recipient)
+					disclosure = &httpapi.CrewDirectReportDisclosure{
+						SenderActorId:        actorID,
+						SenderDisplayName:    name,
+						RecipientActorId:     recipientID,
+						RecipientDisplayName: recipient,
+						ContentScope:         DirectReportBoundedContentScope,
+					}
+					stepLabel = clipWithSuffix(baseLabel, fmt.Sprintf(" -> direct report to %s (%s)", recipient, DirectReportBoundedContentScope), 200)
 				case httpapi.CrewHandoffOnDemand:
-					label += fmt.Sprintf(" -> joins on demand to support %s", recipient)
+					stepLabel = clipWithSuffix(baseLabel, fmt.Sprintf(" -> joins on demand to support %s", recipient), 200)
 				}
 			}
 			steps = append(steps, httpapi.CrewRouteStep{
-				ActorId:     &actorID,
-				DisplayName: &name,
-				RoleKind:    &roleKind,
-				HandoffMode: &handoffMode,
-				Label:       clipRunes(label, 200),
+				ActorId:                &actorID,
+				DisplayName:            &name,
+				RoleKind:               &roleKind,
+				HandoffMode:            &handoffMode,
+				Label:                  stepLabel,
+				DirectReportDisclosure: disclosure,
 			})
 		}
 		if len(steps) == 0 {
@@ -832,6 +942,10 @@ func cloneProposedOperation(op httpapi.CrewProposedOperation) httpapi.CrewPropos
 	if p.HandoffMode != nil {
 		v := *p.HandoffMode
 		p.HandoffMode = &v
+	}
+	if op.DirectReportDisclosure != nil {
+		d := *op.DirectReportDisclosure
+		cp.DirectReportDisclosure = &d
 	}
 	cp.Payload = p
 	return cp

@@ -1148,3 +1148,148 @@ func TestLookupActiveCrewGroupIDTx_DoesNotSwallowQueryErrors(t *testing.T) {
 		t.Fatalf("restoreRevisionSnapshotTx swallowed group lookup DB error: got %v want %v", err, boom)
 	}
 }
+
+func TestCrewReviewUnit_B2_B3_B5_N1_Invariants(t *testing.T) {
+	t.Parallel()
+
+	helpers := map[string]HelperRecord{
+		"actor_alpha":    {ActorID: "actor_alpha", DisplayName: "Alpha", Status: "active"},
+		"actor_beta1":    {ActorID: "actor_beta1", DisplayName: "SameName", Status: "active"},
+		"actor_beta2":    {ActorID: "actor_beta2", DisplayName: "SameName", Status: "active"},
+		"actor_archived": {ActorID: "actor_archived", DisplayName: "ArchivedOne", Status: "archived"},
+	}
+
+	// B2: Child operations without existing or selected parent must fail validation.
+	tpl := httpapi.CrewEffectiveTemplateExpertPanel
+	gk := "g_new"
+	gName := "New Group"
+	sk := "sc_new"
+	sName := "New Scenario"
+	alpha := "actor_alpha"
+	beta1 := "actor_beta1"
+	beta2 := "actor_beta2"
+	arch := "actor_archived"
+	roleSpec := httpapi.CrewRoleSpecialist
+	modeAsk := httpapi.CrewHandoffAskUserFirst
+	modeDirect := httpapi.CrewHandoffDirectReport
+	respLong := strings.Repeat("r", 240)
+
+	sugB2 := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{
+			{OperationId: "op_g", Kind: httpapi.CrewOpUpsertGroup, TemplateLens: tpl, Payload: httpapi.CrewOperationPayload{GroupKey: &gk, GroupName: &gName}},
+			{OperationId: "op_mem", Kind: httpapi.CrewOpAssignGroupMember, TemplateLens: tpl, TargetActorId: &alpha, Payload: httpapi.CrewOperationPayload{GroupKey: &gk}},
+			{OperationId: "op_sc", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl, Payload: httpapi.CrewOperationPayload{ScenarioKey: &sk, ScenarioName: &sName, EntryAgentActorId: &beta1}},
+			{OperationId: "op_role", Kind: httpapi.CrewOpSetScenarioRole, TemplateLens: tpl, TargetActorId: &alpha, Payload: httpapi.CrewOperationPayload{ScenarioKey: &sk, RoleKind: &roleSpec, Responsibility: &respLong, HandoffMode: &modeDirect, HandoffToActorId: &beta1}},
+		},
+	}
+	resChildOnly, err := ResolveSelectedOperations(sugB2, []string{"op_mem", "op_role"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations: %v", err)
+	}
+	if depErr := validateSelectedOperationDependencies(sugB2, resChildOnly, nil, nil); !errors.Is(depErr, ErrInvalid) || !strings.Contains(depErr.Error(), "op_g") {
+		t.Fatalf("expected B2 ErrInvalid naming parent op_g, got %v", depErr)
+	}
+	// SimulateCrewState must never implicitly fabricate missing parents either.
+	simG, simS := SimulateCrewState(nil, nil, resChildOnly, helpers)
+	if len(simG) != 0 || len(simS) != 0 {
+		t.Fatalf("SimulateCrewState must not implicitly create unchecked parents, got groups=%d scenarios=%d", len(simG), len(simS))
+	}
+
+	// B3: focus_areas=["family"] rejects mutating an untagged existing group and excludes untagged groups from preview.
+	fam := httpapi.CrewLifeWheelAreaFamily
+	untaggedGroup := httpapi.CrewGroup{Id: "cgrp_untagged", GroupKey: "experts_panel", Name: "Experts", TemplateKind: tpl}
+	opTouchUntagged := ResolvedOperation{
+		Operation: httpapi.CrewProposedOperation{
+			OperationId:   "op_touch",
+			Kind:          httpapi.CrewOpAssignGroupMember,
+			TemplateLens:  httpapi.CrewEffectiveTemplateMixed,
+			TargetActorId: &alpha,
+			Payload:       httpapi.CrewOperationPayload{GroupKey: ptrTestStr("experts_panel"), FocusArea: &fam},
+		},
+	}
+	if err := ensureOperationsRespectFocusAreas([]ResolvedOperation{opTouchUntagged}, []httpapi.CrewLifeWheelArea{fam}, []httpapi.CrewGroup{untaggedGroup}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected B3 ErrInvalid for untagged existing group under focus_areas, got %v", err)
+	}
+	fg, _ := filterCrewStateForPreview([]httpapi.CrewGroup{untaggedGroup}, nil, []httpapi.CrewLifeWheelArea{fam}, "")
+	if len(fg) != 0 {
+		t.Fatalf("filterCrewStateForPreview must exclude untagged groups under focus_areas, got %+v", fg)
+	}
+
+	// B5: Structured DirectReportDisclosure survives 240-char text, distinguishes same-name helpers, updates on override, clears on ask_user_first.
+	resDirect, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_role", HandoffToActorId: &beta2},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations direct_report override: %v", err)
+	}
+	if resDirect[1].Operation.DirectReportDisclosure == nil ||
+		resDirect[1].Operation.DirectReportDisclosure.SenderActorId != alpha ||
+		resDirect[1].Operation.DirectReportDisclosure.RecipientActorId != beta2 ||
+		resDirect[1].Operation.DirectReportDisclosure.ContentScope != DirectReportBoundedContentScope {
+		t.Fatalf("expected exact structured direct_report_disclosure for beta2, got %+v", resDirect[1].Operation.DirectReportDisclosure)
+	}
+	_, simDirectScns := SimulateCrewState(nil, nil, resDirect, helpers)
+	preview := BuildRoutePreview(nil, simDirectScns, sk, helpers)
+	foundStepDisclosure := false
+	for _, st := range preview.Steps {
+		if st.DirectReportDisclosure != nil {
+			foundStepDisclosure = true
+			if st.DirectReportDisclosure.RecipientActorId != beta2 || !strings.Contains(st.Label, "SameName") {
+				t.Fatalf("route step disclosure mismatch: step=%+v", st)
+			}
+		}
+	}
+	if !foundStepDisclosure {
+		t.Fatalf("expected route preview step to carry structured direct_report_disclosure: %+v", preview.Steps)
+	}
+	resAsk, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_role", HandoffMode: &modeAsk},
+	}, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations switch to ask_user_first: %v", err)
+	}
+	if resAsk[1].Operation.DirectReportDisclosure != nil {
+		t.Fatalf("switching direct_report -> ask_user_first must clear direct_report_disclosure, got %+v", resAsk[1].Operation.DirectReportDisclosure)
+	}
+	// Self-report must fail.
+	if _, err := ResolveSelectedOperations(sugB2, []string{"op_sc", "op_role"}, []httpapi.CrewOperationOverride{
+		{OperationId: "op_role", HandoffToActorId: &alpha},
+	}, helpers); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for self direct_report, got %v", err)
+	}
+
+	// N1: remove_scenario_role targeting archived helper passes resolution & touched-scenario active check,
+	// whereas leaving archived helper attached fails validateTouchedScenariosActive with ErrHelperArchived.
+	existingWithArchived := []httpapi.CrewScenario{{
+		Id:                "cscn_arch",
+		ScenarioKey:       sk,
+		Name:              sName,
+		TemplateKind:      tpl,
+		EntryAgentActorId: alpha,
+		Roles:             []httpapi.CrewScenarioRole{{ActorId: arch, DisplayName: "ArchivedOne", RoleKind: roleSpec, Responsibility: "Old", HandoffMode: modeAsk}},
+	}}
+	sugN1 := httpapi.CrewSuggestion{
+		Operations: []httpapi.CrewProposedOperation{
+			{OperationId: "op_rename", Kind: httpapi.CrewOpUpsertScenario, TemplateLens: tpl, Payload: httpapi.CrewOperationPayload{ScenarioKey: &sk, ScenarioName: &sName, EntryAgentActorId: &alpha}},
+			{OperationId: "op_rm_arch", Kind: httpapi.CrewOpRemoveScenarioRole, TemplateLens: tpl, TargetActorId: &arch, Payload: httpapi.CrewOperationPayload{ScenarioKey: &sk}},
+		},
+	}
+	resRenameOnly, err := ResolveSelectedOperations(sugN1, []string{"op_rename"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations rename: %v", err)
+	}
+	_, simStillArch := SimulateCrewState(nil, existingWithArchived, resRenameOnly, helpers)
+	if err := validateTouchedScenariosActive(resRenameOnly, simStillArch, helpers); !errors.Is(err, ErrHelperArchived) {
+		t.Fatalf("expected ErrHelperArchived when touched scenario retains archived role, got %v", err)
+	}
+	resRemoveArch, err := ResolveSelectedOperations(sugN1, []string{"op_rm_arch"}, nil, helpers)
+	if err != nil {
+		t.Fatalf("ResolveSelectedOperations remove archived role must succeed: %v", err)
+	}
+	_, simCleaned := SimulateCrewState(nil, existingWithArchived, resRemoveArch, helpers)
+	if err := validateTouchedScenariosActive(resRemoveArch, simCleaned, helpers); err != nil {
+		t.Fatalf("cleaned scenario after removing archived role must validate active, got %v", err)
+	}
+}
+
+func ptrTestStr(s string) *string { return &s }

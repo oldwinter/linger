@@ -125,3 +125,45 @@ func TestDispatchRejectsSelfLiteralInAllModes(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeCrewBriefPreservesFullMultibyteTextAndFailsClosedOnOverflow(t *testing.T) {
+	prefix := "[Crew Scenario \"Release\" (version 2)]\n- Entry coordinator: actor_a\n"
+	tail := "收尾标记-✓-END"
+	body := strings.Repeat("汉", 20000-len([]rune(tail))) + tail
+
+	combined, err := composeCrewBrief(prefix, body, maxCombinedCrewBriefRunes)
+	if err != nil {
+		t.Fatalf("composeCrewBrief(20k utf8): %v", err)
+	}
+	if !strings.HasPrefix(combined, strings.TrimSpace(prefix)) || !strings.HasSuffix(combined, body) {
+		t.Fatalf("composeCrewBrief altered prefix or user body suffix")
+	}
+
+	// Exact boundary passes; 1 rune over fails closed with ErrInvalid (never silently truncates).
+	exactMax := len([]rune(combined))
+	if _, err := composeCrewBrief(prefix, body, exactMax); err != nil {
+		t.Fatalf("exact boundary should succeed, got %v", err)
+	}
+	if got, err := composeCrewBrief(prefix, body, exactMax-1); !errors.Is(err, ErrInvalid) || got != "" {
+		t.Fatalf("1 rune over boundary must fail closed with ErrInvalid, got (%q, %v)", got, err)
+	}
+}
+
+func TestHashCreateRequestDistinguishesCrewAutoEntryFromExplicitTargets(t *testing.T) {
+	noWorktree := taskexecution.TaskWorktreeSpec{}
+	autoHash, err := hashCreateRequest("Audit", "Check repo", "actor_coord", crewScenarioAutoTargetSentinel, noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_a", noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	explicitB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_b", noWorktree, "", "cscn_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(autoHash, explicitA) || bytes.Equal(autoHash, explicitB) || bytes.Equal(explicitA, explicitB) {
+		t.Fatal("auto-entry crew task hash must be distinct from explicit agent targets")
+	}
+}

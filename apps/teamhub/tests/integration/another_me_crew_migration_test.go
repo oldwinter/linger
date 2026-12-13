@@ -4,8 +4,11 @@ package integration_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
+	"path"
 	"testing"
+	"testing/fstest"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pressly/goose/v3"
@@ -102,7 +105,8 @@ func TestAnotherMeCrewMigration00998(t *testing.T) {
 		t.Fatalf("expected 10 crew_* tables after reapply UpTo 998, got %d", remaining)
 	}
 
-	// 2. Fresh empty database full migration through 00998.
+	// 2. Fresh empty database full migration through the highest available migration (>= 998),
+	//    never hardcoding an upper cap that would break when future migrations (e.g. 00999) land.
 	freshURL := newEmptyDatabase(t, "another_me_crew_00998_fresh")
 	freshDB := openMigrationTestDatabase(t, freshURL)
 	freshProvider, err := goose.NewProvider(goose.DialectPostgres, freshDB, os.DirFS(teamHubMigrationDirectory(t)))
@@ -116,7 +120,72 @@ func TestAnotherMeCrewMigration00998(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ver != 998 {
-		t.Fatalf("expected fresh DB version 998, got %d", ver)
+	var maxVersion int64
+	for _, src := range freshProvider.ListSources() {
+		if src.Version > maxVersion {
+			maxVersion = src.Version
+		}
 	}
+	if maxVersion < 998 || ver != maxVersion {
+		t.Fatalf("expected fresh DB version %d (>= 998), got %d", maxVersion, ver)
+	}
+
+	// 3. Synthetic future forward migration (00999) on an isolated in-memory overlay must upgrade
+	//    cleanly past 00998 without backfilling 00997 or modifying repository files.
+	futureURL := newEmptyDatabase(t, "another_me_crew_future_00999")
+	futureDB := openMigrationTestDatabase(t, futureURL)
+	overlayFS := overlayMigrationFS{
+		base: os.DirFS(teamHubMigrationDirectory(t)),
+		extra: fstest.MapFS{
+			"00999_future_crew_followup_noop.sql": &fstest.MapFile{
+				Data: []byte("-- +goose Up\nSELECT 1;\n\n-- +goose Down\nSELECT 1;\n"),
+			},
+		},
+	}
+	futureProvider, err := goose.NewProvider(goose.DialectPostgres, futureDB, overlayFS)
+	if err != nil {
+		t.Fatalf("future overlay provider: %v", err)
+	}
+	if _, err := futureProvider.UpTo(ctx, 998); err != nil {
+		t.Fatalf("future overlay UpTo 998: %v", err)
+	}
+	if _, err := futureProvider.Up(ctx); err != nil {
+		t.Fatalf("future overlay Up past 00998: %v", err)
+	}
+	futureVer, err := futureProvider.GetDBVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if futureVer < 999 {
+		t.Fatalf("expected future overlay DB version >= 999, got %d", futureVer)
+	}
+}
+
+type overlayMigrationFS struct {
+	base  fs.FS
+	extra fstest.MapFS
+}
+
+func (o overlayMigrationFS) Open(name string) (fs.File, error) {
+	clean := path.Clean(name)
+	if f, err := o.extra.Open(clean); err == nil {
+		return f, nil
+	}
+	return o.base.Open(clean)
+}
+
+func (o overlayMigrationFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	clean := path.Clean(name)
+	baseEntries, err := fs.ReadDir(o.base, clean)
+	if err != nil {
+		return nil, err
+	}
+	if clean != "." {
+		return baseEntries, nil
+	}
+	extraEntries, err := fs.ReadDir(o.extra, ".")
+	if err != nil {
+		return nil, err
+	}
+	return append(baseEntries, extraEntries...), nil
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -52,21 +54,25 @@ func ResolveScenarioPlanInTx(
 	if scenarioID == "" {
 		return ScenarioExecutionPlan{}, ErrScenarioNotFound
 	}
+	// Take a shared lock on crew_owner_states before reading scenario, version, and roles so
+	// concurrent ApplySuggestion/UndoRevision (which hold FOR UPDATE) never produce a torn mix.
+	if err := queries.EnsureCrewOwnerState(ctx, store.EnsureCrewOwnerStateParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	}); err != nil {
+		return ScenarioExecutionPlan{}, err
+	}
+	ownerState, err := queries.LockCrewOwnerStateShared(ctx, store.LockCrewOwnerStateSharedParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
+	if err != nil {
+		return ScenarioExecutionPlan{}, err
+	}
 	scRow, err := queries.GetCrewScenarioByID(ctx, store.GetCrewScenarioByIDParams{
 		ID: scenarioID, TenantID: tenantID, OwnerActorID: ownerActorID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && scRow.DeletedAt.Valid) {
 		return ScenarioExecutionPlan{}, ErrScenarioNotFound
 	}
-	if err != nil {
-		return ScenarioExecutionPlan{}, err
-	}
-	if err := queries.EnsureCrewOwnerState(ctx, store.EnsureCrewOwnerStateParams{
-		TenantID: tenantID, OwnerActorID: ownerActorID,
-	}); err != nil {
-		return ScenarioExecutionPlan{}, err
-	}
-	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return ScenarioExecutionPlan{}, err
 	}
@@ -82,11 +88,21 @@ func ResolveScenarioPlanInTx(
 	checkIDs := map[string]struct{}{scRow.EntryAgentActorID: {}}
 	for _, r := range roleRows {
 		checkIDs[r.AgentActorID] = struct{}{}
+		if r.HandoffMode == string(httpapi.CrewHandoffDirectReport) {
+			if !r.HandoffToActorID.Valid || strings.TrimSpace(r.HandoffToActorID.String) == "" || r.HandoffToActorID.String == r.AgentActorID {
+				return ScenarioExecutionPlan{}, fmt.Errorf("%w: direct_report role requires a valid distinct recipient", ErrInvalid)
+			}
+		}
 		if r.HandoffToActorID.Valid && r.HandoffToActorID.String != "" {
 			checkIDs[r.HandoffToActorID.String] = struct{}{}
 		}
 	}
+	sortedIDs := make([]string, 0, len(checkIDs))
 	for actorID := range checkIDs {
+		sortedIDs = append(sortedIDs, actorID)
+	}
+	sort.Strings(sortedIDs)
+	for _, actorID := range sortedIDs {
 		row, statusErr := queries.GetOwnerCrewHelperStatus(ctx, store.GetOwnerCrewHelperStatusParams{
 			TenantID: tenantID, ActorID: actorID,
 		})
@@ -157,7 +173,11 @@ func RenderScenarioBriefPrefix(plan ScenarioExecutionPlan) string {
 	for _, r := range plan.Roles {
 		fmt.Fprintf(&b, "- %s (%s): %s", r.DisplayName, r.RoleKind, r.Responsibility)
 		if r.HandoffToActorId != nil && *r.HandoffToActorId != "" {
-			fmt.Fprintf(&b, " [handoff to %s: %s]", *r.HandoffToActorId, r.HandoffMode)
+			if r.HandoffMode == httpapi.CrewHandoffDirectReport {
+				fmt.Fprintf(&b, " [handoff to %s: %s; %s]", *r.HandoffToActorId, r.HandoffMode, DirectReportBoundedContentScope)
+			} else {
+				fmt.Fprintf(&b, " [handoff to %s: %s]", *r.HandoffToActorId, r.HandoffMode)
+			}
 		}
 		b.WriteByte('\n')
 	}
@@ -266,6 +286,9 @@ func (s *Service) DispatchScenarioTask(
 		return DispatchResult{}, err
 	}
 	brief := RenderScenarioBriefPrefix(plan) + "\n" + requirement
+	if utf8.RuneCountInString(brief) > 50000 {
+		return DispatchResult{}, fmt.Errorf("%w: crew scenario brief plus requirement exceeds maximum length", ErrInvalid)
+	}
 
 	var workItemID, roomID, messageID string
 	switch mode {
@@ -310,19 +333,19 @@ func (s *Service) DispatchScenarioTask(
 		if err := queries.LockTenantDeliveryRooms(ctx, lockParams); err != nil {
 			return DispatchResult{}, err
 		}
-		rawBody := "@" + agent.DisplayName + " " + title + "\n" + brief
+		normalized, normErr := messagecreation.Normalize([]messagecreation.Segment{
+			{Type: "reference", Target: agent.ID, TargetType: "agent", Content: "@" + agent.DisplayName},
+			{Type: "text", Content: " " + title + "\n" + brief},
+		})
+		if normErr != nil {
+			return DispatchResult{}, ErrInvalid
+		}
 		created, err := messagecreation.Create(ctx, queries, messagecreation.Draft{
 			ID:       idgen.New("msg"),
 			TenantID: tenantID,
 			RoomID:   direct.Room.ID,
 			Author:   human,
-			Content: messagecreation.Content{
-				RawMessage: rawBody,
-				Segments: []messagecreation.Segment{
-					{Type: "reference", Target: agent.ID, TargetType: "agent", Content: "@" + agent.DisplayName},
-					{Type: "text", Content: " " + title + "\n" + brief},
-				},
-			},
+			Content:  normalized,
 		})
 		if err != nil {
 			return DispatchResult{}, err
@@ -421,13 +444,20 @@ func (s *Service) ResolveRouteForOwner(
 	tenantID, ownerActorID string,
 	req agentapi.CrewResolveRouteRequest,
 ) (agentapi.CrewResolveRouteResponse, error) {
-	queries := store.New(s.pool)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return agentapi.CrewResolveRouteResponse{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
 	if err := queries.EnsureCrewOwnerState(ctx, store.EnsureCrewOwnerStateParams{
 		TenantID: tenantID, OwnerActorID: ownerActorID,
 	}); err != nil {
 		return agentapi.CrewResolveRouteResponse{}, err
 	}
-	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
+	ownerState, err := queries.LockCrewOwnerStateShared(ctx, store.LockCrewOwnerStateSharedParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	})
 	if err != nil {
 		return agentapi.CrewResolveRouteResponse{}, err
 	}

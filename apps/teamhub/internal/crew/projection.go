@@ -171,6 +171,11 @@ func decodeSuggestionRow(
 	if p.OutOfScopeFollowups == nil {
 		p.OutOfScopeFollowups = []httpapi.CrewOutOfScopeFollowup{}
 	}
+	if helpers != nil {
+		for i := range p.Operations {
+			syncDirectReportDisclosure(&p.Operations[i], helpers)
+		}
+	}
 	status := httpapi.CrewSuggestionStatus(row.Status)
 	stale := false
 	var staleReason *string
@@ -186,7 +191,7 @@ func decodeSuggestionRow(
 			staleReason = &r
 		} else if helpers != nil {
 			for _, op := range p.Operations {
-				if err := verifyOperationHelpersActive(op, helpers); err != nil {
+				if err := verifyOperationHelpers(op, helpers); err != nil {
 					stale = true
 					r := "helper_unavailable"
 					if errors.Is(err, ErrHelperArchived) {

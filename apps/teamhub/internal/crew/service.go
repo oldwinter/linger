@@ -3,6 +3,7 @@ package crew
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -352,6 +353,15 @@ func (s *Service) DryRunForOwner(
 		return httpapi.CrewDryRunResponse{}, err
 	}
 	queries := store.New(s.pool)
+	if err := queries.EnsureCrewOwnerState(ctx, store.EnsureCrewOwnerStateParams{
+		TenantID: tenantID, OwnerActorID: ownerActorID,
+	}); err != nil {
+		return httpapi.CrewDryRunResponse{}, err
+	}
+	ownerState, err := getOwnerState(ctx, queries, tenantID, ownerActorID)
+	if err != nil {
+		return httpapi.CrewDryRunResponse{}, err
+	}
 	_, helpers, err := loadOwnerHelpers(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return httpapi.CrewDryRunResponse{}, err
@@ -378,7 +388,17 @@ func (s *Service) DryRunForOwner(
 		if err != nil {
 			return httpapi.CrewDryRunResponse{}, err
 		}
-		sug, err := decodeSuggestionRow(sugRow, sugRow.BaseCrewVersion, helpers, s.clockNow())
+		now := s.clockNow()
+		if now.After(sugRow.ExpiresAt.Time) {
+			return httpapi.CrewDryRunResponse{}, ErrSuggestionExpired
+		}
+		if sugRow.Status != string(httpapi.CrewSuggestionStatusProposed) && sugRow.Status != string(httpapi.CrewSuggestionStatusSnoozed) {
+			return httpapi.CrewDryRunResponse{}, wrapConflict(ErrSuggestionStale, sugRow.Status)
+		}
+		if sugRow.BaseCrewVersion != ownerState.StateVersion {
+			return httpapi.CrewDryRunResponse{}, wrapConflict(ErrSuggestionStale, fmt.Sprintf("suggestion was generated at crew version %d, current version is %d; run a fresh diagnosis", sugRow.BaseCrewVersion, ownerState.StateVersion))
+		}
+		sug, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, helpers, now)
 		if err != nil {
 			return httpapi.CrewDryRunResponse{}, err
 		}
@@ -405,6 +425,9 @@ func (s *Service) DryRunForOwner(
 			if err != nil {
 				return httpapi.CrewDryRunResponse{}, err
 			}
+			if err := validateSelectedOperationDependencies(sug, resolved, currentGroups, currentScenarios); err != nil {
+				return httpapi.CrewDryRunResponse{}, err
+			}
 			if len(activeFocusAreas) > 0 {
 				if err := ensureOperationsRespectFocusAreas(resolved, activeFocusAreas, currentGroups, currentScenarios); err != nil {
 					return httpapi.CrewDryRunResponse{}, err
@@ -419,12 +442,15 @@ func (s *Service) DryRunForOwner(
 				}
 			}
 			afterGroups, afterScenarios = SimulateCrewState(currentGroups, currentScenarios, resolved, helpers)
+			if err := validateTouchedScenariosActive(resolved, afterScenarios, helpers); err != nil {
+				return httpapi.CrewDryRunResponse{}, err
+			}
 		}
 	}
 
 	if targetScenarioKey != "" && len(activeFocusAreas) > 0 {
 		for _, sc := range currentScenarios {
-			if sc.ScenarioKey == targetScenarioKey && sc.FocusArea != nil && !slices.Contains(activeFocusAreas, *sc.FocusArea) {
+			if sc.ScenarioKey == targetScenarioKey && (sc.FocusArea == nil || !slices.Contains(activeFocusAreas, *sc.FocusArea)) {
 				return httpapi.CrewDryRunResponse{}, ErrInvalid
 			}
 		}
@@ -568,6 +594,9 @@ func (s *Service) ActOnSuggestion(
 		}
 		if now.After(sugRow.ExpiresAt.Time) {
 			return httpapi.CrewSuggestionActionResponse{}, ErrSuggestionExpired
+		}
+		if sugRow.BaseCrewVersion != ownerState.StateVersion {
+			return httpapi.CrewSuggestionActionResponse{}, wrapConflict(ErrSuggestionStale, fmt.Sprintf("suggestion was generated at crew version %d, current version is %d; run a fresh diagnosis", sugRow.BaseCrewVersion, ownerState.StateVersion))
 		}
 		updatedSug, err = queries.UpdateCrewSuggestionStatus(ctx, store.UpdateCrewSuggestionStatusParams{
 			ID:           suggestionID,

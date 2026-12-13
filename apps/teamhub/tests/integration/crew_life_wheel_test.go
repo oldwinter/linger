@@ -583,7 +583,8 @@ func TestCrewLifeWheel_TemplatesFocusAreasMixedDryRunApplyUndoReviewAndBoundarie
 	var errandsApplied httpapi.CrewApplyResponse
 	decode(t, body, &errandsApplied)
 
-	// 7. Dispatch 2 tasks under weekly_family -> review ready -> submit keep_helpful feedback -> undo weekly_family cleanly!
+	// 7. Dispatch 2 tasks under weekly_family -> running stays insufficient_data -> completing both reaches ready -> submit keep_helpful feedback -> undo cleanly!
+	obsIDs := make([]string, 0, 2)
 	for i := 1; i <= 2; i++ {
 		stDisp, _, dispBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/scenarios/"+familyScenarioID+"/dispatch", map[string]any{
 			"title":       fmt.Sprintf("Family outing #%d", i),
@@ -592,6 +593,26 @@ func TestCrewLifeWheel_TemplatesFocusAreasMixedDryRunApplyUndoReviewAndBoundarie
 		}, fmt.Sprintf("lw-disp-%d", i))
 		if stDisp != http.StatusOK {
 			t.Fatalf("dispatch %d status=%d body=%s", i, stDisp, dispBody)
+		}
+		var dispResp httpapi.CrewScenarioDispatchResponse
+		decode(t, dispBody, &dispResp)
+		obsIDs = append(obsIDs, dispResp.ObservationId)
+	}
+	stRevRunning, _, revRunningBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+famApplied.Revision.Id+"/review", nil, "")
+	if stRevRunning != http.StatusOK {
+		t.Fatalf("running review status=%d body=%s", stRevRunning, revRunningBody)
+	}
+	var runningReview httpapi.CrewRevisionReview
+	decode(t, revRunningBody, &runningReview)
+	if runningReview.Readiness != httpapi.CrewReviewInsufficientData || runningReview.After.ComparableTaskCount != 0 {
+		t.Fatalf("running tasks must not count toward ready review, got %+v", runningReview)
+	}
+	for _, obsID := range obsIDs {
+		stOut, _, outBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/observations/"+obsID+"/outcome", map[string]any{
+			"status": "completed",
+		}, "")
+		if stOut != http.StatusOK {
+			t.Fatalf("complete obs %s status=%d body=%s", obsID, stOut, outBody)
 		}
 	}
 	stRev, _, revBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+famApplied.Revision.Id+"/review", nil, "")

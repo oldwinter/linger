@@ -510,6 +510,37 @@ func (q *Queries) GetCrewTaskObservationByID(ctx context.Context, arg GetCrewTas
 	return i, err
 }
 
+const getNextCrewRevisionAppliedAtForScenarios = `-- name: GetNextCrewRevisionAppliedAtForScenarios :one
+SELECT min(applied_at)::timestamptz AS next_applied_at
+FROM public.crew_revisions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND id <> $3::text
+  AND applied_at > $4::timestamptz
+  AND scenario_keys && $5::text[]
+`
+
+type GetNextCrewRevisionAppliedAtForScenariosParams struct {
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	RevisionID   string             `json:"revision_id"`
+	Since        pgtype.Timestamptz `json:"since"`
+	ScenarioKeys []string           `json:"scenario_keys"`
+}
+
+func (q *Queries) GetNextCrewRevisionAppliedAtForScenarios(ctx context.Context, arg GetNextCrewRevisionAppliedAtForScenariosParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getNextCrewRevisionAppliedAtForScenarios,
+		arg.TenantID,
+		arg.OwnerActorID,
+		arg.RevisionID,
+		arg.Since,
+		arg.ScenarioKeys,
+	)
+	var next_applied_at pgtype.Timestamptz
+	err := row.Scan(&next_applied_at)
+	return next_applied_at, err
+}
+
 const getOwnerAnotherMePlacement = `-- name: GetOwnerAnotherMePlacement :one
 SELECT ar.actor_id,
        ar.computer_id,
@@ -1156,6 +1187,47 @@ func (q *Queries) ListActiveCrewScenarios(ctx context.Context, arg ListActiveCre
 			&i.CreatedAt,
 			&i.UpdatedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveCrewScenariosByGroupID = `-- name: ListActiveCrewScenariosByGroupID :many
+SELECT id, scenario_key
+FROM public.crew_scenarios
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND group_id = $3::text
+  AND deleted_at IS NULL
+ORDER BY scenario_key ASC, id ASC
+`
+
+type ListActiveCrewScenariosByGroupIDParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+	GroupID      string `json:"group_id"`
+}
+
+type ListActiveCrewScenariosByGroupIDRow struct {
+	ID          string `json:"id"`
+	ScenarioKey string `json:"scenario_key"`
+}
+
+func (q *Queries) ListActiveCrewScenariosByGroupID(ctx context.Context, arg ListActiveCrewScenariosByGroupIDParams) ([]ListActiveCrewScenariosByGroupIDRow, error) {
+	rows, err := q.db.Query(ctx, listActiveCrewScenariosByGroupID, arg.TenantID, arg.OwnerActorID, arg.GroupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveCrewScenariosByGroupIDRow{}
+	for rows.Next() {
+		var i ListActiveCrewScenariosByGroupIDRow
+		if err := rows.Scan(&i.ID, &i.ScenarioKey); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1970,9 +2042,14 @@ WHERE tenant_id = $1::text
   AND (
       crew_revision_id = $3::text
       OR (
-          cardinality($4::text[]) > 0
+          crew_revision_id IS NULL
+          AND cardinality($4::text[]) > 0
           AND scenario_key = ANY($4::text[])
           AND created_at >= $5::timestamptz
+          AND (
+              $6::timestamptz IS NULL
+              OR created_at < $6::timestamptz
+          )
       )
   )
 ORDER BY created_at DESC, id DESC
@@ -1985,6 +2062,7 @@ type ListCrewTaskObservationsByRevisionParams struct {
 	RevisionID   string             `json:"revision_id"`
 	ScenarioKeys []string           `json:"scenario_keys"`
 	Since        pgtype.Timestamptz `json:"since"`
+	Until        pgtype.Timestamptz `json:"until"`
 }
 
 func (q *Queries) ListCrewTaskObservationsByRevision(ctx context.Context, arg ListCrewTaskObservationsByRevisionParams) ([]CrewTaskObservation, error) {
@@ -1994,6 +2072,7 @@ func (q *Queries) ListCrewTaskObservationsByRevision(ctx context.Context, arg Li
 		arg.RevisionID,
 		arg.ScenarioKeys,
 		arg.Since,
+		arg.Until,
 	)
 	if err != nil {
 		return nil, err
@@ -2178,6 +2257,39 @@ type LockCrewOwnerStateParams struct {
 
 func (q *Queries) LockCrewOwnerState(ctx context.Context, arg LockCrewOwnerStateParams) (CrewOwnerState, error) {
 	row := q.db.QueryRow(ctx, lockCrewOwnerState, arg.TenantID, arg.OwnerActorID)
+	var i CrewOwnerState
+	err := row.Scan(
+		&i.TenantID,
+		&i.OwnerActorID,
+		&i.StateVersion,
+		&i.ProactiveEnabled,
+		&i.SnoozedUntil,
+		&i.PreferredTemplates,
+		&i.DeclinedMatterKeys,
+		&i.LastEvaluatedEvidenceFingerprint,
+		&i.LastProactiveCheckedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const lockCrewOwnerStateShared = `-- name: LockCrewOwnerStateShared :one
+SELECT tenant_id, owner_actor_id, state_version, proactive_enabled, snoozed_until,
+       preferred_templates, declined_matter_keys, last_evaluated_evidence_fingerprint,
+       last_proactive_checked_at, updated_at
+FROM public.crew_owner_states
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+FOR SHARE
+`
+
+type LockCrewOwnerStateSharedParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) LockCrewOwnerStateShared(ctx context.Context, arg LockCrewOwnerStateSharedParams) (CrewOwnerState, error) {
+	row := q.db.QueryRow(ctx, lockCrewOwnerStateShared, arg.TenantID, arg.OwnerActorID)
 	var i CrewOwnerState
 	err := row.Scan(
 		&i.TenantID,
@@ -2492,6 +2604,34 @@ func (q *Queries) UpdateCrewScenario(ctx context.Context, arg UpdateCrewScenario
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateCrewScenarioActiveRevision = `-- name: UpdateCrewScenarioActiveRevision :exec
+UPDATE public.crew_scenarios
+SET active_revision_id = $1::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+  AND owner_actor_id = $4::text
+  AND deleted_at IS NULL
+`
+
+type UpdateCrewScenarioActiveRevisionParams struct {
+	ActiveRevisionID pgtype.Text `json:"active_revision_id"`
+	ID               string      `json:"id"`
+	TenantID         string      `json:"tenant_id"`
+	OwnerActorID     string      `json:"owner_actor_id"`
+}
+
+func (q *Queries) UpdateCrewScenarioActiveRevision(ctx context.Context, arg UpdateCrewScenarioActiveRevisionParams) error {
+	_, err := q.db.Exec(ctx, updateCrewScenarioActiveRevision,
+		arg.ActiveRevisionID,
+		arg.ID,
+		arg.TenantID,
+		arg.OwnerActorID,
+	)
+	return err
 }
 
 const updateCrewSuggestionStatus = `-- name: UpdateCrewSuggestionStatus :one

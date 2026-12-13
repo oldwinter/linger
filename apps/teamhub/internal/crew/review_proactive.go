@@ -367,12 +367,30 @@ func (s *Service) computeRevisionReview(
 	}
 
 	appliedAt := revRow.AppliedAt.Time.UTC()
+	scenarioKeys := nonNilStrings(revRow.ScenarioKeys)
+	until := revRow.UndoneAt
+	if len(scenarioKeys) > 0 {
+		nextAt, nextErr := queries.GetNextCrewRevisionAppliedAtForScenarios(ctx, store.GetNextCrewRevisionAppliedAtForScenariosParams{
+			TenantID:     tenantID,
+			OwnerActorID: ownerActorID,
+			RevisionID:   revRow.ID,
+			Since:        pgtype.Timestamptz{Time: appliedAt, Valid: true},
+			ScenarioKeys: scenarioKeys,
+		})
+		if nextErr != nil {
+			return httpapi.CrewRevisionReview{}, nextErr
+		}
+		if nextAt.Valid && (!until.Valid || nextAt.Time.Before(until.Time)) {
+			until = nextAt
+		}
+	}
 	obsRows, err := queries.ListCrewTaskObservationsByRevision(ctx, store.ListCrewTaskObservationsByRevisionParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
 		RevisionID:   revRow.ID,
-		ScenarioKeys: nonNilStrings(revRow.ScenarioKeys),
+		ScenarioKeys: scenarioKeys,
 		Since:        pgtype.Timestamptz{Time: appliedAt, Valid: true},
+		Until:        until,
 	})
 	if err != nil {
 		return httpapi.CrewRevisionReview{}, err
@@ -383,6 +401,9 @@ func (s *Service) computeRevisionReview(
 		Since:      &appliedAt,
 	}
 	for _, obs := range obsRows {
+		if obs.Status == "running" {
+			continue
+		}
 		after.ComparableTaskCount++
 		if obs.ManualHandoffNeeded {
 			after.ManualHandoffCount++
@@ -445,15 +466,19 @@ func (s *Service) projectRevisionSummary(
 		r := "already_undone"
 		blockedReason = &r
 	} else {
-		var afterSnap revisionSnapshot
-		if json.Unmarshal(revRow.AfterSnapshotJson, &afterSnap) == nil {
-			conflict, cErr := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, afterSnap)
+		var beforeSnap, afterSnap revisionSnapshot
+		if json.Unmarshal(revRow.BeforeSnapshotJson, &beforeSnap) == nil &&
+			json.Unmarshal(revRow.AfterSnapshotJson, &afterSnap) == nil {
+			check, cErr := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, beforeSnap, afterSnap)
 			if cErr != nil {
 				return httpapi.CrewRevisionSummary{}, cErr
 			}
-			if conflict != "" {
+			if check.ConflictDetail != "" {
 				undoable = false
-				r := "later_changes_conflict"
+				r := check.BlockedReason
+				if r == "" {
+					r = "later_changes_conflict"
+				}
 				blockedReason = &r
 			}
 		}

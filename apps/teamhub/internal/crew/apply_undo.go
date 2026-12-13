@@ -140,6 +140,9 @@ func (s *Service) ApplySuggestion(
 	if sugRow.Verdict != string(httpapi.CrewVerdictPropose) || (sugRow.Status != string(httpapi.CrewSuggestionStatusProposed) && sugRow.Status != string(httpapi.CrewSuggestionStatusSnoozed)) {
 		return ApplyResult{}, wrapConflict(ErrSuggestionStale, sugRow.Status)
 	}
+	if sugRow.BaseCrewVersion != ownerState.StateVersion {
+		return ApplyResult{}, wrapConflict(ErrSuggestionStale, fmt.Sprintf("suggestion was generated at crew version %d, current version is %d; run a fresh diagnosis", sugRow.BaseCrewVersion, ownerState.StateVersion))
+	}
 	suggestion, err := decodeSuggestionRow(sugRow, ownerState.StateVersion, nil, now)
 	if err != nil {
 		return ApplyResult{}, err
@@ -147,6 +150,10 @@ func (s *Service) ApplySuggestion(
 
 	// Re-verify live Helper ownership and active/archived status inside the transaction.
 	_, helpers, err := loadOwnerHelpers(ctx, queries, tenantID, ownerActorID)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	curGroups, curScenarios, err := loadCrewState(ctx, queries, tenantID, ownerActorID)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -158,17 +165,20 @@ func (s *Service) ApplySuggestion(
 	if err != nil {
 		return ApplyResult{}, err
 	}
-	if err := lockAndVerifyHelpersInTx(ctx, queries, tenantID, ownerActorID, resolved); err != nil {
+	if err := validateSelectedOperationDependencies(suggestion, resolved, curGroups, curScenarios); err != nil {
 		return ApplyResult{}, err
 	}
 	if suggestion.FocusAreas != nil && len(*suggestion.FocusAreas) > 0 {
-		curGroups, curScenarios, loadErr := loadCrewState(ctx, queries, tenantID, ownerActorID)
-		if loadErr != nil {
-			return ApplyResult{}, loadErr
-		}
 		if err := ensureOperationsRespectFocusAreas(resolved, *suggestion.FocusAreas, curGroups, curScenarios); err != nil {
 			return ApplyResult{}, err
 		}
+	}
+	_, simScenarios := SimulateCrewState(curGroups, curScenarios, resolved, helpers)
+	if err := validateTouchedScenariosActive(resolved, simScenarios, helpers); err != nil {
+		return ApplyResult{}, err
+	}
+	if err := lockAndVerifyHelpersInTx(ctx, queries, tenantID, ownerActorID, resolved, simScenarios); err != nil {
+		return ApplyResult{}, err
 	}
 
 	touchedGroupKeys, touchedScenarioKeys := collectTouchedKeys(resolved)
@@ -347,10 +357,10 @@ func (s *Service) UndoRevision(
 		return UndoResult{}, err
 	}
 
-	if conflictDetail, err := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, afterSnap); err != nil {
+	if undoCheck, err := detectUndoConflictTx(ctx, queries, tenantID, ownerActorID, beforeSnap, afterSnap); err != nil {
 		return UndoResult{}, err
-	} else if conflictDetail != "" {
-		return UndoResult{}, wrapConflict(ErrUndoConflict, conflictDetail)
+	} else if undoCheck.ConflictDetail != "" {
+		return UndoResult{}, wrapConflict(ErrUndoConflict, undoCheck.ConflictDetail)
 	}
 
 	if err := restoreRevisionSnapshotTx(ctx, queries, tenantID, ownerActorID, beforeSnap); err != nil {
@@ -409,27 +419,63 @@ func lockAndVerifyHelpersInTx(
 	queries *store.Queries,
 	tenantID, ownerActorID string,
 	resolved []ResolvedOperation,
+	simulatedScenarios []httpapi.CrewScenario,
 ) error {
-	actorSet := make(map[string]struct{})
+	requireActive := make(map[string]struct{})
+	allowArchived := make(map[string]struct{})
+	touchedScenarios := make(map[string]struct{})
 	for _, r := range resolved {
 		op := r.Operation
 		if op.TargetActorId != nil && *op.TargetActorId != "" {
-			actorSet[*op.TargetActorId] = struct{}{}
+			if isRemovalOperationKind(op.Kind) {
+				allowArchived[*op.TargetActorId] = struct{}{}
+			} else {
+				requireActive[*op.TargetActorId] = struct{}{}
+			}
 		}
 		if op.Payload.MemberActorIds != nil {
 			for _, id := range *op.Payload.MemberActorIds {
-				actorSet[id] = struct{}{}
+				requireActive[id] = struct{}{}
 			}
 		}
 		if op.Payload.EntryAgentActorId != nil && *op.Payload.EntryAgentActorId != "" {
-			actorSet[*op.Payload.EntryAgentActorId] = struct{}{}
+			requireActive[*op.Payload.EntryAgentActorId] = struct{}{}
 		}
 		if op.Payload.HandoffToActorId != nil && *op.Payload.HandoffToActorId != "" {
-			actorSet[*op.Payload.HandoffToActorId] = struct{}{}
+			requireActive[*op.Payload.HandoffToActorId] = struct{}{}
+		}
+		switch op.Kind {
+		case httpapi.CrewOpUpsertScenario, httpapi.CrewOpSetScenarioRole, httpapi.CrewOpRemoveScenarioRole:
+			if sk := derefStr(op.Payload.ScenarioKey); sk != "" {
+				touchedScenarios[sk] = struct{}{}
+			}
 		}
 	}
-	ids := make([]string, 0, len(actorSet))
-	for id := range actorSet {
+	for _, sc := range simulatedScenarios {
+		if _, ok := touchedScenarios[sc.ScenarioKey]; !ok {
+			continue
+		}
+		if sc.EntryAgentActorId != "" {
+			requireActive[sc.EntryAgentActorId] = struct{}{}
+		}
+		for _, role := range sc.Roles {
+			if role.ActorId != "" {
+				requireActive[role.ActorId] = struct{}{}
+			}
+			if role.HandoffToActorId != nil && *role.HandoffToActorId != "" {
+				requireActive[*role.HandoffToActorId] = struct{}{}
+			}
+		}
+	}
+	allIDs := make(map[string]struct{}, len(requireActive)+len(allowArchived))
+	for id := range requireActive {
+		allIDs[id] = struct{}{}
+	}
+	for id := range allowArchived {
+		allIDs[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(allIDs))
+	for id := range allIDs {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -446,8 +492,12 @@ func lockAndVerifyHelpersInTx(
 		if row.AgentType != "general" || row.CreatedByActorID != ownerActorID {
 			return wrapConflict(ErrHelperUnavailable, id)
 		}
+		_, mustBeActive := requireActive[id]
 		if row.Status == "archived" {
-			return wrapConflict(ErrHelperArchived, row.DisplayName)
+			if mustBeActive {
+				return wrapConflict(ErrHelperArchived, row.DisplayName)
+			}
+			continue
 		}
 		if row.Status != "active" {
 			return wrapConflict(ErrHelperUnavailable, row.DisplayName)
@@ -670,31 +720,14 @@ func executeResolvedOperationsTx(
 			gRow, err := queries.GetActiveCrewGroupByKey(ctx, store.GetActiveCrewGroupByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, GroupKey: gk,
 			})
-			var groupID string
 			if errors.Is(err, pgx.ErrNoRows) {
-				name := derefStr(p.GroupName)
-				if name == "" {
-					name = gk
-				}
-				slot := string(httpapi.CrewGroupSlotScenarioEntry)
-				if p.PurposeSlot != nil && validPurposeSlot(*p.PurposeSlot) {
-					slot = string(*p.PurposeSlot)
-				}
-				inserted, insErr := queries.InsertCrewGroup(ctx, store.InsertCrewGroupParams{
-					ID: idgen.New("cgrp"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					GroupKey: gk, Name: name, TemplateKind: string(op.TemplateLens), PurposeSlot: slot, FocusArea: focusAreaString(p.FocusArea),
-				})
-				if insErr != nil {
-					return insErr
-				}
-				groupID = inserted.ID
-			} else if err != nil {
+				return fmt.Errorf("%w: group %q does not exist", ErrInvalid, gk)
+			}
+			if err != nil {
 				return err
-			} else {
-				groupID = gRow.ID
 			}
 			if err := queries.InsertCrewGroupMember(ctx, store.InsertCrewGroupMemberParams{
-				GroupID: groupID, TenantID: tenantID, OwnerActorID: ownerActorID, AgentActorID: actorID,
+				GroupID: gRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID, AgentActorID: actorID,
 			}); err != nil {
 				return err
 			}
@@ -769,51 +802,30 @@ func executeResolvedOperationsTx(
 			scRow, err := queries.GetActiveCrewScenarioByKey(ctx, store.GetActiveCrewScenarioByKeyParams{
 				TenantID: tenantID, OwnerActorID: ownerActorID, ScenarioKey: sk,
 			})
-			var scenarioID string
 			if errors.Is(err, pgx.ErrNoRows) {
-				name := derefStr(p.ScenarioName)
-				if name == "" {
-					name = sk
-				}
-				tpl := string(op.TemplateLens)
-				if p.TemplateKind != nil && validEffectiveTemplateKind(*p.TemplateKind) {
-					tpl = string(*p.TemplateKind)
-				}
-				entryID := derefStr(p.EntryAgentActorId)
-				if entryID == "" {
-					entryID = actorID
-				}
-				inserted, insErr := queries.InsertCrewScenario(ctx, store.InsertCrewScenarioParams{
-					ID: idgen.New("cscn"), TenantID: tenantID, OwnerActorID: ownerActorID,
-					ScenarioKey: sk, Name: name, TemplateKind: tpl, FocusArea: focusAreaString(p.FocusArea), GroupID: groupID,
-					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
-				})
-				if insErr != nil {
-					return insErr
-				}
-				scenarioID = inserted.ID
-			} else if err != nil {
+				return fmt.Errorf("%w: scenario %q does not exist", ErrInvalid, sk)
+			}
+			if err != nil {
 				return err
-			} else {
-				scenarioID = scRow.ID
-				entryID := scRow.EntryAgentActorID
-				if reqEntry := derefStr(p.EntryAgentActorId); reqEntry != "" {
-					entryID = reqEntry
-				}
-				if !groupID.Valid {
-					groupID = scRow.GroupID
-				}
-				roleArea := scRow.FocusArea
-				if reqArea := focusAreaString(p.FocusArea); reqArea != "" {
-					roleArea = reqArea
-				}
-				if _, updErr := queries.UpdateCrewScenario(ctx, store.UpdateCrewScenarioParams{
-					ID: scRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
-					Name: scRow.Name, TemplateKind: scRow.TemplateKind, FocusArea: roleArea, GroupID: groupID,
-					EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
-				}); updErr != nil {
-					return updErr
-				}
+			}
+			scenarioID := scRow.ID
+			entryID := scRow.EntryAgentActorID
+			if reqEntry := derefStr(p.EntryAgentActorId); reqEntry != "" {
+				entryID = reqEntry
+			}
+			if !groupID.Valid {
+				groupID = scRow.GroupID
+			}
+			roleArea := scRow.FocusArea
+			if reqArea := focusAreaString(p.FocusArea); reqArea != "" {
+				roleArea = reqArea
+			}
+			if _, updErr := queries.UpdateCrewScenario(ctx, store.UpdateCrewScenarioParams{
+				ID: scRow.ID, TenantID: tenantID, OwnerActorID: ownerActorID,
+				Name: scRow.Name, TemplateKind: scRow.TemplateKind, FocusArea: roleArea, GroupID: groupID,
+				EntryAgentActorID: entryID, ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
+			}); updErr != nil {
+				return updErr
 			}
 			existingRoles, err := queries.ListCrewScenarioRolesByScenario(ctx, store.ListCrewScenarioRolesByScenarioParams{
 				ScenarioID: scenarioID, TenantID: tenantID, OwnerActorID: ownerActorID,
@@ -840,6 +852,9 @@ func executeResolvedOperationsTx(
 			if ht := derefStr(p.HandoffToActorId); ht != "" {
 				handoffTo = pgtype.Text{String: ht, Valid: true}
 			}
+			if handoffMode == string(httpapi.CrewHandoffDirectReport) && (!handoffTo.Valid || handoffTo.String == "" || handoffTo.String == actorID) {
+				return fmt.Errorf("%w: direct_report requires a valid distinct handoff_to_actor_id", ErrInvalid)
+			}
 			if err := queries.UpsertCrewScenarioRole(ctx, store.UpsertCrewScenarioRoleParams{
 				ScenarioID:       scenarioID,
 				TenantID:         tenantID,
@@ -861,7 +876,7 @@ func executeResolvedOperationsTx(
 				TenantID: tenantID, OwnerActorID: ownerActorID, ScenarioKey: sk,
 			})
 			if errors.Is(err, pgx.ErrNoRows) {
-				continue
+				return fmt.Errorf("%w: scenario %q does not exist", ErrInvalid, sk)
 			}
 			if err != nil {
 				return err
@@ -871,17 +886,30 @@ func executeResolvedOperationsTx(
 			}); err != nil {
 				return err
 			}
+			if err := queries.UpdateCrewScenarioActiveRevision(ctx, store.UpdateCrewScenarioActiveRevisionParams{
+				ID:               scRow.ID,
+				TenantID:         tenantID,
+				OwnerActorID:     ownerActorID,
+				ActiveRevisionID: pgtype.Text{String: revisionID, Valid: true},
+			}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+type undoCheckResult struct {
+	ConflictDetail string
+	BlockedReason  string
 }
 
 func detectUndoConflictTx(
 	ctx context.Context,
 	queries *store.Queries,
 	tenantID, ownerActorID string,
-	expectedAfter revisionSnapshot,
-) (string, error) {
+	beforeSnap, expectedAfter revisionSnapshot,
+) (undoCheckResult, error) {
 	groupKeys := make([]string, 0, len(expectedAfter.Groups))
 	for k := range expectedAfter.Groups {
 		groupKeys = append(groupKeys, k)
@@ -895,23 +923,131 @@ func detectUndoConflictTx(
 
 	live, err := captureRevisionSnapshotTx(ctx, queries, tenantID, ownerActorID, groupKeys, scenarioKeys)
 	if err != nil {
-		return "", err
+		return undoCheckResult{}, err
 	}
 	for _, gk := range groupKeys {
 		want := expectedAfter.Groups[gk]
 		got := live.Groups[gk]
 		if !groupSnapshotsEqual(want, got) {
-			return fmt.Sprintf("group %q was modified after this revision", gk), nil
+			return undoCheckResult{
+				ConflictDetail: fmt.Sprintf("group %q was modified after this revision", gk),
+				BlockedReason:  "later_changes_conflict",
+			}, nil
 		}
 	}
 	for _, sk := range scenarioKeys {
 		want := expectedAfter.Scenarios[sk]
 		got := live.Scenarios[sk]
 		if !scenarioSnapshotsEqual(want, got) {
-			return fmt.Sprintf("scenario %q was modified after this revision", sk), nil
+			return undoCheckResult{
+				ConflictDetail: fmt.Sprintf("scenario %q was modified after this revision", sk),
+				BlockedReason:  "later_changes_conflict",
+			}, nil
 		}
 	}
-	return "", nil
+
+	// Refuse to soft-delete any group still referenced by an active scenario unless this same
+	// undo also deletes or detaches that scenario.
+	for _, gk := range groupKeys {
+		afterG := expectedAfter.Groups[gk]
+		beforeG := beforeSnap.Groups[gk]
+		if !afterG.Exists || beforeG.Exists || afterG.ID == "" {
+			continue
+		}
+		refScenarios, refErr := queries.ListActiveCrewScenariosByGroupID(ctx, store.ListActiveCrewScenariosByGroupIDParams{
+			TenantID: tenantID, OwnerActorID: ownerActorID, GroupID: afterG.ID,
+		})
+		if refErr != nil {
+			return undoCheckResult{}, refErr
+		}
+		for _, ref := range refScenarios {
+			bSc, inSameRev := beforeSnap.Scenarios[ref.ScenarioKey]
+			if inSameRev && (!bSc.Exists || derefStr(bSc.GroupID) != afterG.ID) {
+				continue
+			}
+			return undoCheckResult{
+				ConflictDetail: fmt.Sprintf("group %q is still referenced by active scenario %q", gk, ref.ScenarioKey),
+				BlockedReason:  "later_changes_conflict",
+			}, nil
+		}
+	}
+
+	// Refuse to restore archived or unavailable helper references that are not already present
+	// on the same entity in the current state.
+	restoredActorSet := make(map[string]struct{})
+	for _, gk := range groupKeys {
+		bG := beforeSnap.Groups[gk]
+		if !bG.Exists {
+			continue
+		}
+		aG := expectedAfter.Groups[gk]
+		for _, mid := range bG.MemberActorIDs {
+			if !aG.Exists || !slices.Contains(aG.MemberActorIDs, mid) {
+				restoredActorSet[mid] = struct{}{}
+			}
+		}
+	}
+	for _, sk := range scenarioKeys {
+		bSc := beforeSnap.Scenarios[sk]
+		if !bSc.Exists {
+			continue
+		}
+		aSc := expectedAfter.Scenarios[sk]
+		if bSc.EntryAgentActorID != "" && (!aSc.Exists || aSc.EntryAgentActorID != bSc.EntryAgentActorID) {
+			restoredActorSet[bSc.EntryAgentActorID] = struct{}{}
+		}
+		afterRoleActors := make(map[string]struct{}, len(aSc.Roles))
+		afterHandoffs := make(map[string]struct{}, len(aSc.Roles))
+		if aSc.Exists {
+			for _, r := range aSc.Roles {
+				afterRoleActors[r.ActorID] = struct{}{}
+				if ht := derefStr(r.HandoffToActorID); ht != "" {
+					afterHandoffs[ht] = struct{}{}
+				}
+			}
+		}
+		for _, r := range bSc.Roles {
+			if r.ActorID != "" {
+				if _, already := afterRoleActors[r.ActorID]; !already {
+					restoredActorSet[r.ActorID] = struct{}{}
+				}
+			}
+			if ht := derefStr(r.HandoffToActorID); ht != "" {
+				if _, already := afterHandoffs[ht]; !already {
+					restoredActorSet[ht] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(restoredActorSet) > 0 {
+		actorIDs := make([]string, 0, len(restoredActorSet))
+		for id := range restoredActorSet {
+			actorIDs = append(actorIDs, id)
+		}
+		sort.Strings(actorIDs)
+		for _, id := range actorIDs {
+			row, hErr := queries.GetOwnerCrewHelperStatus(ctx, store.GetOwnerCrewHelperStatusParams{
+				TenantID: tenantID, ActorID: id,
+			})
+			if errors.Is(hErr, pgx.ErrNoRows) {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would restore unavailable helper %q", id),
+					BlockedReason:  "helper_archived",
+				}, nil
+			}
+			if hErr != nil {
+				return undoCheckResult{}, hErr
+			}
+			if row.AgentType != "general" || row.CreatedByActorID != ownerActorID || row.Status != "active" {
+				return undoCheckResult{
+					ConflictDetail: fmt.Sprintf("undo would restore archived or unavailable helper %q", row.DisplayName),
+					BlockedReason:  "helper_archived",
+				}, nil
+			}
+		}
+	}
+
+	return undoCheckResult{}, nil
 }
 
 func groupSnapshotsEqual(a, b groupSnapshot) bool {

@@ -266,7 +266,7 @@ func TestCrewRuntime_ScenarioDispatchIdentityDirectQAPreservedAndUndoRevertsNext
 		t.Fatalf("expected 2 crew_task_observations recorded from real runtime dispatches, got %d", obsCount)
 	}
 
-	// 7. Retrospective review: 2 comparable tasks -> readiness == "ready" with exact metrics!
+	// 7. Retrospective review: running observations do NOT count; completing both yields readiness == "ready" with 2 comparable tasks!
 	status, _, outBody := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/observations/"+wiDisp.ObservationId+"/outcome", map[string]any{
 		"status":                "completed",
 		"manual_handoff_needed": false,
@@ -275,6 +275,32 @@ func TestCrewRuntime_ScenarioDispatchIdentityDirectQAPreservedAndUndoRevertsNext
 	}, "")
 	if status != http.StatusOK {
 		t.Fatalf("record outcome status=%d body=%s", status, outBody)
+	}
+	status, _, partialRevBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+applyResp.Revision.Id+"/review", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("partial revision review status=%d body=%s", status, partialRevBody)
+	}
+	var partialReview httpapi.CrewRevisionReview
+	decode(t, partialRevBody, &partialReview)
+	if partialReview.Readiness != httpapi.CrewReviewInsufficientData || partialReview.After.ComparableTaskCount != 1 {
+		t.Fatalf("running second observation must not count toward ready review, got %+v", partialReview)
+	}
+
+	var secondObsID string
+	if err := pool.QueryRow(t.Context(), `
+		SELECT id FROM crew_task_observations
+		WHERE tenant_id=$1 AND crew_revision_id=$2 AND id <> $3
+	`, acmeTenant, applyResp.Revision.Id, wiDisp.ObservationId).Scan(&secondObsID); err != nil {
+		t.Fatalf("lookup second observation: %v", err)
+	}
+	status, _, out2Body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/crew/observations/"+secondObsID+"/outcome", map[string]any{
+		"status":                "completed",
+		"manual_handoff_needed": false,
+		"reassigned":            false,
+		"repeat_reminder_count": 0,
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("record second outcome status=%d body=%s", status, out2Body)
 	}
 	status, _, revBody := env.request(alice, http.MethodGet, "/v0/tenants/"+acmeTenant+"/crew/revisions/"+applyResp.Revision.Id+"/review", nil, "")
 	if status != http.StatusOK {

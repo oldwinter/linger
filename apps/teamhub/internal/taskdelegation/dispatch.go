@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomcreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 )
 
@@ -166,7 +167,7 @@ func (s *Service) Dispatch(
 	}
 
 	var scenarioPlan *crew.ScenarioExecutionPlan
-	effectiveContent := input.Content
+	crewBriefPrefix := ""
 	if scenarioID := input.CrewScenarioID; scenarioID != "" {
 		plan, pErr := resolveCrewPlan(ctx, queries, authorization, scenarioID)
 		if pErr != nil {
@@ -176,7 +177,7 @@ func (s *Service) Dispatch(
 			return DispatchResult{}, fmt.Errorf("%w: target agent is not part of the active crew scenario", ErrInvalid)
 		}
 		scenarioPlan = &plan
-		effectiveContent = prependCrewBriefBounded(crew.RenderScenarioBriefPrefix(plan), input.Content, 20000)
+		crewBriefPrefix = crew.RenderScenarioBriefPrefix(plan)
 	}
 
 	var result DispatchResult
@@ -187,8 +188,8 @@ func (s *Service) Dispatch(
 		if taskName == "" {
 			taskName = deriveDispatchTaskTitle(input.Content)
 		}
-		taskID, startErr := StartForAgentInTx(ctx, tx, authorization, input.AgentID, taskName, effectiveContent,
-			"agent_dispatch:"+operationKey(authorization, input.InvocationID))
+		taskID, _, startErr := startForAgentWithOptionsInTx(ctx, tx, authorization, input.AgentID, taskName, input.Content,
+			"agent_dispatch:"+operationKey(authorization, input.InvocationID), nil, taskexecution.TaskWorktreeSpec{}, "", crewBriefPrefix)
 		if startErr != nil {
 			return DispatchResult{}, startErr
 		}
@@ -200,7 +201,7 @@ func (s *Service) Dispatch(
 		}
 		resourceID = taskID
 	case DispatchModeDirect:
-		roomID, messageID, directErr := dispatchDirectInTx(ctx, queries, authorization, input.AgentID, effectiveContent)
+		roomID, messageID, directErr := dispatchDirectInTx(ctx, queries, authorization, input.AgentID, input.Content, crewBriefPrefix)
 		if directErr != nil {
 			return DispatchResult{}, directErr
 		}
@@ -220,7 +221,7 @@ func (s *Service) Dispatch(
 		if authorization.UserArtifactOwnerActorID != "" {
 			ownerActorID = authorization.UserArtifactOwnerActorID
 		}
-		if _, obsErr := crew.RecordObservationInTx(ctx, queries, authorization.TenantID, ownerActorID, *scenarioPlan, "", result.RoomID, result.MessageID, result.AgentID); obsErr != nil {
+		if _, obsErr := crew.RecordObservationInTx(ctx, queries, authorization.TenantID, ownerActorID, *scenarioPlan, result.TaskID, result.RoomID, result.MessageID, result.AgentID); obsErr != nil {
 			return DispatchResult{}, obsErr
 		}
 	}
@@ -250,7 +251,7 @@ func dispatchDirectInTx(
 	ctx context.Context,
 	queries *store.Queries,
 	authorization agentauth.Authorization,
-	targetActorID, content string,
+	targetActorID, content, crewBriefPrefix string,
 ) (string, string, error) {
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, authorization, targetActorID)
 	if err != nil {
@@ -297,9 +298,19 @@ func dispatchDirectInTx(
 	}
 
 	mention := messagecreation.MentionToken(resolved.actor.DisplayName)
+	header := " [Dispatched by " + caller.DisplayName + "]\n"
+	effectiveContent := content
+	if crewBriefPrefix != "" {
+		overhead := utf8.RuneCountInString(mention) + utf8.RuneCountInString(header)
+		var briefErr error
+		effectiveContent, briefErr = composeCrewBrief(crewBriefPrefix, content, maxCombinedCrewBriefRunes-overhead)
+		if briefErr != nil {
+			return "", "", briefErr
+		}
+	}
 	normalized, err := messagecreation.Normalize([]messagecreation.Segment{
 		{Type: "reference", Content: mention, Target: resolved.actor.ID, TargetType: "agent"},
-		{Type: "text", Content: " [Dispatched by " + caller.DisplayName + "]\n" + content},
+		{Type: "text", Content: header + effectiveContent},
 	})
 	if err != nil {
 		return "", "", ErrInvalid
@@ -374,11 +385,17 @@ func scenarioContainsActor(plan crew.ScenarioExecutionPlan, actorID string) bool
 	return false
 }
 
-func prependCrewBriefBounded(prefix, body string, maxRunes int) string {
-	combined := prefix + "\n\n" + body
-	runes := []rune(combined)
-	if len(runes) <= maxRunes {
-		return combined
+// composeCrewBrief prepends a scenario division brief to the full user task text without
+// ever truncating user text. If the combined length cannot fit within maxTotalRunes, it
+// fails closed with ErrInvalid so no truncated work item or message is created.
+func composeCrewBrief(prefix, body string, maxTotalRunes int) (string, error) {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return body, nil
 	}
-	return string(runes[:maxRunes])
+	combined := prefix + "\n\n" + body
+	if utf8.RuneCountInString(combined) > maxTotalRunes {
+		return "", fmt.Errorf("%w: crew scenario brief plus task text exceeds maximum length (%d runes)", ErrInvalid, maxTotalRunes)
+	}
+	return combined, nil
 }

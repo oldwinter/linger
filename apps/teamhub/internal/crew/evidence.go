@@ -260,25 +260,48 @@ func appendWorkItemEvidence(
 	}
 	perHelper := make(map[string]*outcomeAgg)
 	pairHandoffs := make(map[string]int)
-	pairTotals := make(map[string]int)
 
-	// Detect per-work-item reassignment from activity rows.
-	reassignByWI := make(map[string][]string)
+	// Sort work-item assignment activities chronologically per work item so we detect ONLY
+	// genuine ordered transfers on the same work item (never unrelated adjacent tasks or
+	// simultaneous parallel multi-assignee work items).
+	type assignAct struct {
+		kind       string
+		actorID    string
+		occurredAt time.Time
+		id         string
+	}
+	actsByWI := make(map[string][]assignAct)
 	for _, act := range activities {
-		if act.Kind == "assignment_added" && act.TargetActorID != "" {
-			if _, isHelper := helperNames[act.TargetActorID]; isHelper {
-				reassignByWI[act.WorkItemID] = append(reassignByWI[act.WorkItemID], act.TargetActorID)
-			}
+		if (act.Kind != "assignment_added" && act.Kind != "assignment_removed") || act.TargetActorID == "" {
+			continue
 		}
+		if _, isHelper := helperNames[act.TargetActorID]; !isHelper {
+			continue
+		}
+		actsByWI[act.WorkItemID] = append(actsByWI[act.WorkItemID], assignAct{
+			kind:       act.Kind,
+			actorID:    act.TargetActorID,
+			occurredAt: act.OccurredAt.Time.UTC(),
+			id:         act.ID,
+		})
+	}
+	for wiID := range actsByWI {
+		list := actsByWI[wiID]
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].occurredAt.Equal(list[j].occurredAt) {
+				return list[i].occurredAt.Before(list[j].occurredAt)
+			}
+			return list[i].id < list[j].id
+		})
+		actsByWI[wiID] = list
 	}
 
-	// Sort work items oldest-first to spot repeated manual transfers between two helpers within 6 hours.
 	ordered := append([]store.ListCrewEvidenceWorkItemsRow{}, workItems...)
 	sort.Slice(ordered, func(i, j int) bool {
 		return ordered[i].CreatedAt.Time.Before(ordered[j].CreatedAt.Time)
 	})
 
-	for idx, wi := range ordered {
+	for _, wi := range ordered {
 		if len(wi.AssigneeActorIds) == 0 {
 			continue
 		}
@@ -303,23 +326,53 @@ func appendWorkItemEvidence(
 				agg.latest = wi.UpdatedAt.Time.UTC()
 			}
 		}
-		if len(wi.AssigneeActorIds) >= 2 {
-			pairKey := wi.AssigneeActorIds[0] + "->" + wi.AssigneeActorIds[1]
-			pairHandoffs[pairKey]++
-			pairTotals[pairKey]++
-			baseline.ManualHandoffCount++
-		} else if idx > 0 {
-			prev := ordered[idx-1]
-			if len(prev.AssigneeActorIds) == 1 &&
-				prev.AssigneeActorIds[0] != wi.AssigneeActorIds[0] &&
-				wi.CreatedAt.Time.Sub(prev.CreatedAt.Time) <= 6*time.Hour {
-				pairKey := prev.AssigneeActorIds[0] + "->" + wi.AssigneeActorIds[0]
-				pairHandoffs[pairKey]++
-				pairTotals[pairKey]++
-				baseline.ManualHandoffCount++
+
+		wiActs := actsByWI[wi.ID]
+		if len(wiActs) == 0 {
+			continue
+		}
+		// Identify initial helper(s) already assigned before the first transfer activity.
+		addedAtFirst := make(map[string]time.Time)
+		for _, act := range wiActs {
+			if act.kind == "assignment_added" {
+				if _, seen := addedAtFirst[act.actorID]; !seen {
+					addedAtFirst[act.actorID] = act.occurredAt
+				}
 			}
 		}
-		if assigned := uniqueStrings(reassignByWI[wi.ID]); len(assigned) >= 2 {
+		prevHelper := ""
+		var prevAt time.Time
+		for _, initialID := range wi.AssigneeActorIds {
+			if _, wasAddedLater := addedAtFirst[initialID]; !wasAddedLater {
+				prevHelper = initialID
+				prevAt = wi.CreatedAt.Time.UTC()
+				break
+			}
+		}
+		reassignedHelpers := make([]string, 0, len(wiActs)+1)
+		if prevHelper != "" {
+			reassignedHelpers = append(reassignedHelpers, prevHelper)
+		}
+		transfersRecorded := 0
+		for _, act := range wiActs {
+			switch act.kind {
+			case "assignment_removed":
+				prevHelper = act.actorID
+				prevAt = act.occurredAt
+				reassignedHelpers = append(reassignedHelpers, act.actorID)
+			case "assignment_added":
+				if prevHelper != "" && prevHelper != act.actorID && !act.occurredAt.Equal(prevAt) {
+					pairKey := prevHelper + "->" + act.actorID
+					pairHandoffs[pairKey]++
+					baseline.ManualHandoffCount++
+					transfersRecorded++
+				}
+				prevHelper = act.actorID
+				prevAt = act.occurredAt
+				reassignedHelpers = append(reassignedHelpers, act.actorID)
+			}
+		}
+		if assigned := uniqueStrings(reassignedHelpers); transfersRecorded > 0 && len(assigned) >= 2 {
 			baseline.ReassignmentCount++
 			occurred := wi.UpdatedAt.Time.UTC()
 			num := len(assigned)
