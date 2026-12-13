@@ -1,5 +1,6 @@
 package dev.oldwinter.lingerx.core
 
+import dev.oldwinter.lingerx.ui.buildCompanionConnectRouteStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -278,5 +279,53 @@ class CompanionRouteAndStatusTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `buildCompanionConnectRouteStatus falls back to settingsScope host and diagnostics`() {
+        val fallbackHost = HostProfileDto(
+            id = "host_fallback",
+            name = "Studio Mac",
+            mode = "relay",
+            relayUrl = "wss://relay.lingerx.cloud",
+        )
+        val fallbackDiag = RouteDiagnosticsDto(
+            activeTier = "relay",
+            activeEndpoint = "wss://relay.lingerx.cloud",
+            relayHost = "relay.lingerx.cloud",
+            staticPublicKeyPinned = true,
+            spkiPinned = true,
+            rttMs = 31L,
+        )
+        val state = LingerUiState(
+            core = CoreScopeDto(
+                phase = "connected",
+                online = true,
+                activeHost = null,
+                routeDiagnostics = null,
+                activeRouteTier = "relay",
+                activeVia = "relay",
+                activeEndpoint = "wss://relay.lingerx.cloud",
+                rttMs = 31,
+                relayEncrypted = true,
+                relayHost = "relay.lingerx.cloud",
+                staticPublicKeyPinned = true,
+                spkiPinned = true,
+            ),
+            settingsScope = SettingsScopeDto(
+                activeHost = fallbackHost,
+                routeDiagnostics = fallbackDiag,
+            ),
+        )
+        val status = buildCompanionConnectRouteStatus(state)
+        assertEquals(fallbackHost, status.activeHost)
+        assertEquals(fallbackDiag, status.routeDiagnostics)
+        assertEquals("connected", status.phase)
+        assertTrue(status.online)
+        assertEquals("relay", status.activeRouteTier)
+        assertEquals(31, status.rttMs)
+        assertTrue(status.relayEncrypted)
+        assertTrue(status.staticPublicKeyPinned)
+        assertTrue(status.spkiPinned)
     }
 }
