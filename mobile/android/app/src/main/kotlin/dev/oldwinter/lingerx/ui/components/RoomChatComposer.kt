@@ -119,6 +119,11 @@ fun RoomContextSheet(
         scrollable = true,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(
+                stringResource(R.string.mode_network_hint),
+                style = TownTheme.typography.meta,
+                color = TownTheme.colors.inkSecondary,
+            )
             RoomContextBreakdownContent(items = items)
             TownSecondaryButton(
                 label = stringResource(R.string.telemetry_context_open_inspector),

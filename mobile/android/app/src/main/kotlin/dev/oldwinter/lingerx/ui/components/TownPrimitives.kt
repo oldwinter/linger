@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ResolvedAvatarDto
 import dev.oldwinter.lingerx.core.RootTab
+import dev.oldwinter.lingerx.core.visibleDestinations
 import dev.oldwinter.lingerx.ui.theme.TownTheme
 import dev.oldwinter.lingerx.ui.theme.tabular
 import java.time.Duration
@@ -200,6 +201,14 @@ private val BottomTabs = listOf(
     BottomTabSpec(RootTab.MORE, R.string.tab_more, R.drawable.ic_town_more),
 )
 
+@Composable
+private fun visibleTabs(active: RootTab): List<BottomTabSpec> {
+    if (LocalModes.current?.session?.simple != true) return BottomTabs
+    val destinations = visibleDestinations(simple = true, active)
+    return BottomTabs.filter { it.tab in destinations }
+        .map { if (it.tab == RootTab.ROOMS) it.copy(labelRes = R.string.mode_chats) else it }
+}
+
 /**
  * Locked Hybrid v2 calm flush 5-tab hairline bottom bar with an animated 3.6dp active dot,
  * haptic tick on tab switch, and quiet non-occluding semantic indicator pips.
@@ -229,7 +238,7 @@ fun TownBottomBar(
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BottomTabs.forEach { spec ->
+            visibleTabs(activeTab).forEach { spec ->
                 val selected = spec.tab == activeTab
                 val contentColor by animateColorAsState(
                     targetValue = if (selected) colors.ink else colors.inkMuted,
@@ -244,6 +253,7 @@ fun TownBottomBar(
                 val showDotPip = when (spec.tab) {
                     RootTab.ROOMS -> unreadRooms > 0L && !selected
                     RootTab.LIVE -> needsYouCount > 0
+                    RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
                     else -> false
                 }
                 val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink
@@ -397,7 +407,7 @@ fun TownNavigationRail(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                BottomTabs.forEach { spec ->
+                visibleTabs(activeTab).forEach { spec ->
                     val selected = spec.tab == activeTab
                     val contentColor by animateColorAsState(
                         targetValue = if (selected) colors.ink else colors.inkMuted,
@@ -416,6 +426,7 @@ fun TownNavigationRail(
                     val showDotPip = when (spec.tab) {
                         RootTab.ROOMS -> unreadRooms > 0L && !selected
                         RootTab.LIVE -> needsYouCount > 0
+                        RootTab.MORE -> needsYouCount > 0 && LocalModes.current?.session?.simple == true
                         else -> false
                     }
                     val pipColor = if (spec.tab == RootTab.LIVE) colors.dangerDot else colors.ink

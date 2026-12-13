@@ -52,6 +52,7 @@ import dev.oldwinter.lingerx.core.ApkInstaller
 import dev.oldwinter.lingerx.core.CompanionDeviceDto
 import dev.oldwinter.lingerx.core.CoreScopeDto
 import dev.oldwinter.lingerx.core.HostProfileDto
+import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.RoutePreference
 import dev.oldwinter.lingerx.core.SettingsBusy
 import dev.oldwinter.lingerx.core.SettingsController
@@ -67,6 +68,9 @@ import dev.oldwinter.lingerx.core.fraction
 import dev.oldwinter.lingerx.core.hasRelayConfig
 import dev.oldwinter.lingerx.core.phase
 import dev.oldwinter.lingerx.core.routeOptions
+import dev.oldwinter.lingerx.ui.components.ExploreEntry
+import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownConfirmSheet
@@ -191,6 +195,27 @@ fun MoreScreen(
             color = colors.ink,
             modifier = Modifier.padding(top = 12.dp, bottom = 2.dp),
         )
+
+        val modes = LocalModes.current
+        if (modes != null) {
+            SettingsCard(verticalPadding = 2.dp, horizontalPadding = 0.dp) {
+                ModeMenuRow()
+                ExploreEntry()
+                if (modes.session.simple) {
+                    TownHairline()
+                    TownSheetActionRow(
+                        R.drawable.ic_town_live, stringResource(R.string.mode_live), { modes.tool(RootTab.LIVE) },
+                        trailingText = modes.pending.takeIf { it > 0 }?.let { stringResource(R.string.mode_pending, it) },
+                    )
+                    TownSheetActionRow(
+                        R.drawable.ic_town_work, stringResource(R.string.mode_work), { modes.tool(RootTab.WORK) },
+                    )
+                    TownSheetActionRow(
+                        R.drawable.ic_town_library, stringResource(R.string.tab_library), { modes.tool(RootTab.LIBRARY) },
+                    )
+                }
+            }
+        }
 
         // Connection
         SectionEyebrow(stringResource(R.string.more_section_connection))

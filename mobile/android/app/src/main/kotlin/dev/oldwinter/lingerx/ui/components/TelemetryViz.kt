@@ -478,7 +478,11 @@ fun RoomContextBreakdownContent(
             }
             TownBadge(
                 label = stringResource(
-                    if (gauge.isLocal) R.string.telemetry_context_badge_local else R.string.telemetry_context_badge_cloud,
+                    when {
+                        gauge.availability != ContextAvailability.EXACT -> R.string.mode_inference_unknown
+                        gauge.isLocal -> R.string.telemetry_context_badge_local
+                        else -> R.string.telemetry_context_badge_cloud
+                    },
                 ),
                 dotColor = if (gauge.isLocal) TownTheme.telemetry.weights else TownTheme.telemetry.kv,
             )

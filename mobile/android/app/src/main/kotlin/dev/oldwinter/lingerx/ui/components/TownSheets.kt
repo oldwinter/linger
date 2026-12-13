@@ -533,6 +533,7 @@ fun TownSheetActionRow(
     destructive: Boolean = false,
     enabled: Boolean = true,
     iconRotation: Float = 0f,
+    subtitleMaxLines: Int = 1,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -595,7 +596,7 @@ fun TownSheetActionRow(
                     text = subtitle,
                     style = TownTheme.typography.badge.copy(fontWeight = FontWeight.Normal),
                     color = colors.inkMuted,
-                    maxLines = 1,
+                    maxLines = subtitleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

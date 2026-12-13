@@ -10,6 +10,7 @@ import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.provider.Settings
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.core.content.ContextCompat
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -77,8 +78,10 @@ import dev.oldwinter.lingerx.core.RoomDetailScopeDto
 import dev.oldwinter.lingerx.core.RoomOrganizationEngine
 import dev.oldwinter.lingerx.core.RootTab
 import dev.oldwinter.lingerx.core.SettingsDetailSection
+import dev.oldwinter.lingerx.core.pendingCount
 import dev.oldwinter.lingerx.ui.components.GlobalUpdateBannerHost
 import dev.oldwinter.lingerx.ui.components.MinimizedVoiceBar
+import dev.oldwinter.lingerx.ui.components.ModeHost
 import dev.oldwinter.lingerx.ui.components.TownBottomBar
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownEmptyDetailPane
@@ -316,16 +319,18 @@ class MainActivity : FragmentActivity() {
                                         },
                                     ),
                             ) {
-                                LingerRootRouter(
-                                    state = state,
-                                    viewModel = viewModel,
-                                    isDark = isDark,
-                                    cameraGranted = cameraGranted,
-                                    biometricAvailable = biometricAvailable,
-                                    onRequestCameraPermission = {
-                                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                                    },
-                                )
+                                ModeHost(state, viewModel) {
+                                    LingerRootRouter(
+                                        state = state,
+                                        viewModel = viewModel,
+                                        isDark = isDark,
+                                        cameraGranted = cameraGranted,
+                                        biometricAvailable = biometricAvailable,
+                                        onRequestCameraPermission = {
+                                            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                        },
+                                    )
+                                }
                             }
                         }
 
@@ -411,6 +416,11 @@ class MainActivity : FragmentActivity() {
         val tap = PushBridgeHost.extractNotificationTap(intent)
         tap.pushPayloadJson?.let { viewModel.notifyPushOpened(it) }
         tap.deepLinkUri?.let { viewModel.handleDeepLink(it) }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        viewModel.modes.interact(viewModel.uiState.value)
     }
 
     override fun onStart() {
@@ -678,6 +688,7 @@ private fun LingerRootRouter(
         return
     }
 
+    val chatStates = rememberSaveableStateHolder()
     AnimatedContent(
         targetState = destination,
         transitionSpec = {
@@ -823,15 +834,17 @@ private fun LingerRootRouter(
                 onRequestCameraPermission = onRequestCameraPermission,
             )
 
-            is TopLevelDestination.RoomChat -> RenderRoomChatDestination(
-                state = state,
-                viewModel = viewModel,
-                roomId = dest.roomId,
-                parentRoomId = dest.parentRoomId,
-                parentRoomName = dest.parentRoomName,
-                focusMessageId = dest.focusMessageId,
-                showBackButton = true,
-            )
+            is TopLevelDestination.RoomChat -> chatStates.SaveableStateProvider(dest.roomId) {
+                RenderRoomChatDestination(
+                    state = state,
+                    viewModel = viewModel,
+                    roomId = dest.roomId,
+                    parentRoomId = dest.parentRoomId,
+                    parentRoomName = dest.parentRoomName,
+                    focusMessageId = dest.focusMessageId,
+                    showBackButton = true,
+                )
+            }
 
             is TopLevelDestination.RoomInspector -> RenderRoomInspectorDestination(
                 state = state,
@@ -932,7 +945,7 @@ private fun LingerRootRouter(
                     TownBottomBar(
                         activeTab = activeMainTab,
                         unreadRooms = state.core.unreadRoomTotal,
-                        needsYouCount = state.core.pendingDecisionCount + state.core.blockedTerminalCount,
+                        needsYouCount = state.pendingCount(),
                         onSelect = { viewModel.selectTab(it) },
                     )
                 }
@@ -985,7 +998,7 @@ private fun FoldableWorkspaceRouter(
         TownNavigationRail(
             activeTab = railTab,
             unreadRooms = state.core.unreadRoomTotal,
-            needsYouCount = state.core.pendingDecisionCount + state.core.blockedTerminalCount,
+            needsYouCount = state.pendingCount(),
             online = state.core.online,
             isDemo = state.core.demoMode,
             onSelect = { viewModel.selectTab(it) },
@@ -1382,6 +1395,7 @@ private fun RenderRoomChatDestination(
         )
     RoomChatScreen(
         detail = detail,
+        scopedDraft = viewModel.roomDraft(roomId),
         replayCore = state.core.takeIf { state.nativeCoreActive && state.roomsScope.rooms.any { it.id == roomId && !it.isLeft } },
         onBack = { viewModel.navigateBack() },
         onStartVoice = { viewModel.openVoice(roomId) },

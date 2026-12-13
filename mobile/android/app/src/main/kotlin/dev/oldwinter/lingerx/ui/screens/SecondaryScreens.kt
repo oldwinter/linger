@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.oldwinter.lingerx.R
 import dev.oldwinter.lingerx.core.ActorDto
+import dev.oldwinter.lingerx.core.AdvancedAction
 import dev.oldwinter.lingerx.core.DocsController
 import dev.oldwinter.lingerx.core.LibraryDocDto
 import dev.oldwinter.lingerx.core.LibraryScopeDto
@@ -49,6 +50,7 @@ import dev.oldwinter.lingerx.core.WikiMemoryController
 import dev.oldwinter.lingerx.core.WorkController
 import dev.oldwinter.lingerx.core.WorkPocketLogic
 import dev.oldwinter.lingerx.core.workCoreGateway
+import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
@@ -87,8 +89,10 @@ fun WorkScreen(
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
     val scope = rememberCoroutineScope()
+    val modes = LocalModes.current
     val controller = remember(nativeCoreActive) {
         WorkController(
+            beginRoutine = { modes?.begin?.invoke(AdvancedAction.ROUTINE) },
             scope = scope,
             gateway = workCoreGateway(nativeCoreActive),
             onToast = onShowToast,

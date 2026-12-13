@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -84,6 +85,9 @@ import dev.oldwinter.lingerx.core.RoomsScopeDto
 import dev.oldwinter.lingerx.core.stripMarkdownPreview
 import dev.oldwinter.lingerx.core.decodeTyped
 import dev.oldwinter.lingerx.ui.components.AvatarPresence
+import dev.oldwinter.lingerx.ui.components.LocalModes
+import dev.oldwinter.lingerx.ui.components.ModeInvitation
+import dev.oldwinter.lingerx.ui.components.SimpleActivityRow
 import dev.oldwinter.lingerx.ui.components.decisionCardDisplayTitle
 import dev.oldwinter.lingerx.ui.components.TownAgentAvatar
 import dev.oldwinter.lingerx.ui.components.TownBadge
@@ -150,7 +154,10 @@ fun RoomsScreen(
     val haptics = TownTheme.haptics
     val adaptive = TownTheme.adaptive
     val focusManager = LocalFocusManager.current
-    var filter by remember { mutableStateOf(RoomsFilter.ALL) }
+    val modes = LocalModes.current
+    val simple = modes?.session?.simple == true
+    var selectedFilter by remember { mutableStateOf(RoomsFilter.ALL) }
+    val filter = if (simple) RoomsFilter.ALL else selectedFilter
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showCreateSheet by remember { mutableStateOf(false) }
@@ -173,7 +180,7 @@ fun RoomsScreen(
 
     LaunchedEffect(filter, allArchivedRooms.isEmpty()) {
         if (filter == RoomsFilter.ARCHIVED && allArchivedRooms.isEmpty()) {
-            filter = RoomsFilter.ALL
+            selectedFilter = RoomsFilter.ALL
         }
     }
 
@@ -307,6 +314,7 @@ fun RoomsScreen(
         }
 
     val pullRefreshState = rememberPullToRefreshState()
+    val roomList = rememberLazyListState()
 
     Box(
         modifier = modifier
@@ -336,7 +344,7 @@ fun RoomsScreen(
                     horizontalArrangement = Arrangement.spacedBy(if (adaptive.isNarrowCover) 6.dp else 10.dp),
                 ) {
                     Text(
-                        text = stringResource(R.string.rooms_title),
+                        text = stringResource(if (simple) R.string.mode_chats else R.string.rooms_title),
                         style = TownTheme.typography.rootHeader.copy(
                             fontSize = if (adaptive.isNarrowCover) 21.sp else TownTheme.typography.rootHeader.fontSize,
                         ),
@@ -395,7 +403,7 @@ fun RoomsScreen(
                     }
                 }
 
-                if (onOpenQuickTalk != null && !adaptive.useNavRail) {
+                if (!simple && onOpenQuickTalk != null && !adaptive.useNavRail) {
                     TownCompactIconButton(
                         iconRes = R.drawable.ic_town_mic,
                         contentDescription = stringResource(R.string.companion_quicktalk_open_a11y),
@@ -417,7 +425,7 @@ fun RoomsScreen(
                         }
                     },
                 )
-                if (roomAdmin != null) {
+                if (!simple && roomAdmin != null) {
                     OrganizeTriggerIconButton(
                         sortMode = scope.organization.sortMode,
                         onClick = {
@@ -506,18 +514,25 @@ fun RoomsScreen(
                 }
             }
 
-            // Shared underline filter tabs (ALL / UNREAD / WORKING / DIRECT / GROUPS)
-            TownUnderlineTabs(
-                tabs = filterTabs,
-                selectedKey = filter.name,
-                itemSpacing = if (adaptive.supportsTwoPane || adaptive.isNarrowCover) 14.dp else 20.dp,
-                onSelect = { key ->
-                    filter = RoomsFilter.entries.firstOrNull { it.name == key } ?: RoomsFilter.ALL
-                },
+            ModeInvitation(
+                !roomList.isScrollInProgress && !searchOpen && !showCreateSheet && actionsTarget == null && leaveTarget == null &&
+                    !showOrganizeSheet && moveSectionTarget == null && sectionActionsTarget == null &&
+                    deleteSectionTarget == null && sectionEditorState == null,
             )
+            if (simple) SimpleActivityRow(modes.pending, scope, onOpenLiveApprovals)
+            if (!simple) {
+                TownUnderlineTabs(
+                    tabs = filterTabs,
+                    selectedKey = filter.name,
+                    itemSpacing = if (adaptive.supportsTwoPane || adaptive.isNarrowCover) 14.dp else 20.dp,
+                    onSelect = { key ->
+                        selectedFilter = RoomsFilter.entries.firstOrNull { it.name == key } ?: RoomsFilter.ALL
+                    },
+                )
+            }
 
             // Quiet single-line catch-up whisper row with explicit 44dp Mark All Read + Undo toast
-            if (unreadCount > 0 && filter == RoomsFilter.ALL && searchQuery.isBlank()) {
+            if (!simple && unreadCount > 0 && filter == RoomsFilter.ALL && searchQuery.isBlank()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -528,7 +543,7 @@ fun RoomsScreen(
                             .heightIn(min = TownTheme.spacing.touchTarget)
                             .clickable(role = Role.Button) {
                                 haptics?.tick()
-                                filter = RoomsFilter.UNREAD
+                                selectedFilter = RoomsFilter.UNREAD
                             }
                             .padding(start = 16.dp, end = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -607,6 +622,7 @@ fun RoomsScreen(
                     .weight(1f),
             ) {
                 LazyColumn(
+                    state = roomList,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = if (topPending != null) 74.dp else 16.dp),
                 ) {
@@ -644,7 +660,7 @@ fun RoomsScreen(
                                             title = stringResource(R.string.rooms_empty_unread_title),
                                             subtitle = stringResource(R.string.rooms_empty_unread_body),
                                             actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
-                                            onAction = { filter = RoomsFilter.ALL },
+                                            onAction = { selectedFilter = RoomsFilter.ALL },
                                         )
                                     }
                                     filter == RoomsFilter.WORKING -> {
@@ -653,7 +669,7 @@ fun RoomsScreen(
                                             title = stringResource(R.string.rooms_empty_working_title),
                                             subtitle = stringResource(R.string.rooms_empty_working_body),
                                             actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
-                                            onAction = { filter = RoomsFilter.ALL },
+                                            onAction = { selectedFilter = RoomsFilter.ALL },
                                         )
                                     }
                                     filter == RoomsFilter.DIRECT -> {
@@ -662,7 +678,7 @@ fun RoomsScreen(
                                             title = stringResource(R.string.rooms_empty_direct_title),
                                             subtitle = stringResource(R.string.rooms_empty_direct_body),
                                             actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
-                                            onAction = { filter = RoomsFilter.ALL },
+                                            onAction = { selectedFilter = RoomsFilter.ALL },
                                         )
                                     }
                                     filter == RoomsFilter.GROUPS -> {
@@ -671,7 +687,7 @@ fun RoomsScreen(
                                             title = stringResource(R.string.rooms_empty_groups_title),
                                             subtitle = stringResource(R.string.rooms_empty_groups_body),
                                             actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
-                                            onAction = { filter = RoomsFilter.ALL },
+                                            onAction = { selectedFilter = RoomsFilter.ALL },
                                         )
                                     }
                                     filter == RoomsFilter.ARCHIVED -> {
@@ -679,7 +695,7 @@ fun RoomsScreen(
                                             iconRes = R.drawable.ic_town_archive,
                                             title = stringResource(R.string.rooms_empty_archived_title),
                                             actionLabel = stringResource(R.string.rooms_empty_filter_show_all),
-                                            onAction = { filter = RoomsFilter.ALL },
+                                            onAction = { selectedFilter = RoomsFilter.ALL },
                                         )
                                     }
                                     else -> {
