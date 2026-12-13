@@ -1,11 +1,6 @@
-import {
-  Add01Icon,
-  ArrowLeft01Icon,
-  Download01Icon,
-  Upload01Icon,
-} from "@hugeicons/core-free-icons";
+import { Add01Icon, ArrowLeft01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { chooseLocalAgentPlacement } from "@linger/service-kit/agent-defaults";
 
@@ -75,11 +70,6 @@ import {
   reasoningEffortLabel,
 } from "./members/use-agent-model-selection";
 
-const AgentPackagePanel = lazy(async () => ({
-  default: (await import("@/features/agents/package/agent-package-panel"))
-    .AgentPackagePanel,
-}));
-
 const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   claude: "Claude Code",
   codex: "Codex",
@@ -92,11 +82,9 @@ const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
 };
 
 export function QuickCreateLocalAgentDialog({
-  initialPackageMode,
   tenantId,
   onClose,
 }: {
-  initialPackageMode?: "export" | "import";
   tenantId: string;
   onClose: () => void;
 }) {
@@ -108,9 +96,6 @@ export function QuickCreateLocalAgentDialog({
   const [effort, setEffort] = useState<TeamHubAgentReasoningEffort>();
   const [selectedTemplate, setSelectedTemplate] =
     useState<TeamHubAgentTemplatePackage | null>(null);
-  const [packageMode, setPackageMode] = useState<"export" | "import" | null>(
-    initialPackageMode ?? null,
-  );
   const [target, setTarget] = useState<LocalAgentTarget>();
   const templatesQuery = useQuery(
     tenantAgentTemplatesQueryOptions(client, tenantId),
@@ -278,42 +263,6 @@ export function QuickCreateLocalAgentDialog({
     </Link>
   );
 
-  if (packageMode) {
-    return (
-      <ModalDialog
-        onClose={onClose}
-        size="lg"
-        title={t(createAgentMessages.title)}
-      >
-        <Suspense
-          fallback={
-            <div className="flex justify-center px-5 py-8">
-              <Spinner />
-            </div>
-          }
-        >
-          <AgentPackagePanel
-            mode={packageMode}
-            onBack={() => setPackageMode(null)}
-            onImported={onClose}
-            runtimeOverride={
-              selectedComputer && selectedRuntime && selectedModel
-                ? {
-                    computerId: selectedComputer.computer_id,
-                    workspaceGrantId: selectedGrants[0]?.grant_id,
-                    runtimeType: selectedRuntime.type,
-                    model: selectedModel.id,
-                    reasoningEffort: selectedEffort,
-                  }
-                : undefined
-            }
-            tenantId={tenantId}
-          />
-        </Suspense>
-      </ModalDialog>
-    );
-  }
-
   if (target)
     return (
       <ModalDialog
@@ -339,74 +288,88 @@ export function QuickCreateLocalAgentDialog({
       title={t(createAgentMessages.title)}
       footer={
         !pending ? (
-          <>
-            <Button
-              onClick={connection ? () => setConnection(undefined) : onClose}
-            >
-              {t(
-                connection
-                  ? createAgentMessages.back
-                  : createAgentMessages.cancel,
-              )}
-            </Button>
-            {connection ? (
-              <Button
-                tone="primary"
-                disabled={!connectedReady}
-                onClick={() => {
-                  if (!connectedComputer) return;
-                  selectComputer(connectedComputer.computer_id);
-                  setConnection(undefined);
-                }}
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            {!connection ? (
+              <Link
+                className="text-xs text-muted-foreground underline-offset-4 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid="quick-create-import-agent-link"
+                onClick={onClose}
+                to={`/t/${encodeURIComponent(tenantId)}/settings/data?tab=import`}
               >
-                {t(createAgentMessages.useThisComputer)}
-              </Button>
-            ) : !setupOpen ? (
+                {t(agentPackageMessages.orImportFromFile)}
+              </Link>
+            ) : (
+              <span />
+            )}
+            <div className="flex items-center gap-2">
               <Button
-                tone="primary"
-                disabled={
-                  !selectedComputer ||
-                  !selectedRuntime ||
-                  !selectedModel ||
-                  !selectedGrants[0]
-                }
-                onClick={() => {
-                  const firstGrant = selectedGrants[0];
-                  if (
+                onClick={connection ? () => setConnection(undefined) : onClose}
+              >
+                {t(
+                  connection
+                    ? createAgentMessages.back
+                    : createAgentMessages.cancel,
+                )}
+              </Button>
+              {connection ? (
+                <Button
+                  tone="primary"
+                  disabled={!connectedReady}
+                  onClick={() => {
+                    if (!connectedComputer) return;
+                    selectComputer(connectedComputer.computer_id);
+                    setConnection(undefined);
+                  }}
+                >
+                  {t(createAgentMessages.useThisComputer)}
+                </Button>
+              ) : !setupOpen ? (
+                <Button
+                  tone="primary"
+                  disabled={
                     !selectedComputer ||
                     !selectedRuntime ||
                     !selectedModel ||
-                    !firstGrant
-                  )
-                    return;
-                  setTarget({
-                    computerId: selectedComputer.computer_id,
-                    workspaceGrantId: firstGrant.grant_id,
-                    runtimeType: selectedRuntime.type,
-                    model: selectedModel.id,
-                    reasoningEffort: selectedEffort,
-                    ...(selectedTemplate
-                      ? {
-                          template: {
-                            id: selectedTemplate.id,
-                            name: selectedTemplate.name,
-                            description: selectedTemplate.description,
-                            avatarKey: selectedTemplate.avatar_key,
-                            prompt: selectedTemplate.prompt,
-                          },
-                        }
-                      : {}),
-                  });
-                }}
-              >
-                {t(
-                  selectedTemplate
-                    ? agentTemplateMessages.deployFromTemplate
-                    : createAgentMessages.create,
-                )}
-              </Button>
-            ) : null}
-          </>
+                    !selectedGrants[0]
+                  }
+                  onClick={() => {
+                    const firstGrant = selectedGrants[0];
+                    if (
+                      !selectedComputer ||
+                      !selectedRuntime ||
+                      !selectedModel ||
+                      !firstGrant
+                    )
+                      return;
+                    setTarget({
+                      computerId: selectedComputer.computer_id,
+                      workspaceGrantId: firstGrant.grant_id,
+                      runtimeType: selectedRuntime.type,
+                      model: selectedModel.id,
+                      reasoningEffort: selectedEffort,
+                      ...(selectedTemplate
+                        ? {
+                            template: {
+                              id: selectedTemplate.id,
+                              name: selectedTemplate.name,
+                              description: selectedTemplate.description,
+                              avatarKey: selectedTemplate.avatar_key,
+                              prompt: selectedTemplate.prompt,
+                            },
+                          }
+                        : {}),
+                    });
+                  }}
+                >
+                  {t(
+                    selectedTemplate
+                      ? agentTemplateMessages.deployFromTemplate
+                      : createAgentMessages.create,
+                  )}
+                </Button>
+              ) : null}
+            </div>
+          </div>
         ) : undefined
       }
     >
@@ -464,35 +427,12 @@ export function QuickCreateLocalAgentDialog({
             {templates.length > 0 ? (
               <div className="px-2 pt-2">
                 <AgentTemplateGallery
-                  onExportPackage={() => setPackageMode("export")}
-                  onImportPackage={() => setPackageMode("import")}
                   onSelectTemplate={setSelectedTemplate}
                   selectedTemplateId={selectedTemplate?.id ?? null}
                   templates={templates}
                 />
               </div>
-            ) : (
-              <div className="flex flex-wrap items-center justify-end gap-1.5 border-b border-border px-2 pb-2.5 pt-2">
-                <Button
-                  onClick={() => setPackageMode("import")}
-                  size="compact"
-                  tone="secondary"
-                  type="button"
-                >
-                  <Icon icon={Upload01Icon} size={13} />
-                  {t(agentPackageMessages.importPackageButton)}
-                </Button>
-                <Button
-                  onClick={() => setPackageMode("export")}
-                  size="compact"
-                  tone="ghost"
-                  type="button"
-                >
-                  <Icon icon={Download01Icon} size={13} />
-                  {t(agentPackageMessages.exportButton)}
-                </Button>
-              </div>
-            )}
+            ) : null}
             <SettingSelect
               aria-label={t(createAgentMessages.computer)}
               label={t(createAgentMessages.computer)}

@@ -18,6 +18,7 @@ import {
   type WorkspaceGrantView,
 } from "../shared/api.js";
 import { LANGUAGES } from "../i18n/language.js";
+import type { AgentPackagesHost } from "./agent-packages.js";
 import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
@@ -539,6 +540,7 @@ export class DesktopIpcModule implements Module {
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
+  readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
   readonly #piPrewarmer: BundledPiPrewarmHost | undefined;
   readonly #changelog: ChangelogReader | undefined;
@@ -559,6 +561,7 @@ export class DesktopIpcModule implements Module {
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
     artifactFiles?: ArtifactFilesHost;
+    agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
     piPrewarmer?: BundledPiPrewarmHost;
     changelog?: ChangelogReader;
@@ -589,6 +592,7 @@ export class DesktopIpcModule implements Module {
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
     this.#artifactFiles = options.artifactFiles;
+    this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
     this.#piPrewarmer = options.piPrewarmer;
     this.#changelog = options.changelog;
@@ -1341,6 +1345,31 @@ export class DesktopIpcModule implements Module {
           return { ok: false, code: "INVALID_REQUEST" } as const;
         }
         return artifactFiles.revealInFolder(parsed.data);
+      });
+    }
+
+    const agentPackages = this.#agentPackages;
+    if (agentPackages) {
+      handleMainFrame(IPC.agentPackageSave, (request) => {
+        if (
+          !request ||
+          typeof request !== "object" ||
+          typeof (request as { filename?: unknown }).filename !== "string" ||
+          !((request as { bytes?: unknown }).bytes instanceof Uint8Array)
+        ) {
+          return { ok: false, code: "INVALID_REQUEST" } as const;
+        }
+        const { bytes, filename } = request as {
+          filename: string;
+          bytes: Uint8Array;
+        };
+        return agentPackages.savePackage({ filename, bytes });
+      });
+      handleMainFrame(IPC.agentPackageReveal, (savedPath) => {
+        if (typeof savedPath !== "string" || !savedPath.trim()) {
+          return { ok: false, code: "NOT_ALLOWED" } as const;
+        }
+        return agentPackages.revealSavedPackage(savedPath);
       });
     }
 

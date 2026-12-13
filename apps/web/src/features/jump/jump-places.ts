@@ -270,6 +270,27 @@ export function buildCoreProductPlaces(
     },
     {
       detail: t(m.placeSettingsTitle),
+      id: "data-migration",
+      keywords: [
+        "data",
+        "migration",
+        "backup",
+        "export",
+        "import",
+        "transfer",
+        "agent",
+        "\u6570\u636e\u4e0e\u8fc1\u79fb",
+        "\u5bfc\u5165",
+        "\u5bfc\u51fa",
+        "\u5907\u4efd",
+        "\u6362\u673a",
+        "\u8fc1\u79fb",
+      ],
+      path: tenantPath(tenantId, "/settings/data"),
+      title: t(m.placeDataMigrationTitle),
+    },
+    {
+      detail: t(m.placeSettingsTitle),
       id: "computers",
       keywords: [
         "local",

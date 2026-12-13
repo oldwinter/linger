@@ -1980,8 +1980,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
-     * @description Exports the calling Agent (or another Sponsor-owned General Agent) into a declarative .linger-agent.zip archive with hard secret-scan blocking. Returns 422 with blocked=true if any secret is detected.
+     * Export a Sponsor-owned Agent (or full-machine bundle for Another Me) as a v2.0 archive.
+     * @description Exports the calling Agent into a declarative Schema v2.0 .linger-agent.zip archive (or a full-machine migration bundle when bundle=true and the caller is Another Me). Runs strict secret scanning with optional redact_secrets=true and optional Argon2id + AES-256-GCM passphrase encryption. Returns 422 with blocked=true if secrets are detected and redaction is not enabled.
      */
     post: operations["exportAgentCliPackage"];
     delete?: never;
@@ -2000,8 +2000,8 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Preview or import a .linger-agent.zip package for the calling Agent's Sponsor.
-     * @description Validates a base64-encoded .linger-agent.zip package against zip-slip, zip bombs, schema version, secret-bearing fields, and embedded secrets. Supports dry_run preview and confirmed General Agent creation with schedules disabled by default.
+     * Preview or import a single-Agent package, v2.0 migration bundle, or encrypted backup for the calling Agent's Sponsor.
+     * @description Validates a base64-encoded v1.0/v1.1/v2.0 single-Agent archive, v2.0 migration bundle, or encrypted backup against zip-slip, zip bombs, binary asset magic bytes, schema version, secret-bearing fields, and embedded secrets. Supports dry_run preview, smart runtime resolution, conflict policies, Another Me merge, workspace module merge, and Post-import Checklist reporting.
      */
     post: operations["importAgentCliPackage"];
     delete?: never;
@@ -3169,6 +3169,8 @@ export interface components {
       | "sensitive_verdict_blocked"
       | "jury_busy"
       | "multi_local_model_blocked"
+      | "passphrase_required"
+      | "invalid_passphrase"
       | "internal_error";
     /** @description One model-safe validation issue. */
     AgentApiErrorIssue: {
@@ -5551,12 +5553,23 @@ export interface components {
       skipped_mirror_policy: boolean;
     };
     AgentPackageCliExportRequest: {
-      /** @description Optional General Agent Actor ID owned by the calling Agent's Sponsor. Defaults to the calling Agent. */
+      /** @description Optional Agent Actor ID owned by the calling Agent's Sponsor. General Agents may only export themselves. */
       actor_id?: components["schemas"]["Id"];
       include_memory?: boolean;
       include_schedules?: boolean;
+      include_look_around?: boolean;
       include_mcp_servers?: boolean;
       include_skills?: boolean;
+      redact_secrets?: boolean;
+      passphrase?: string;
+      /** @description Export a full-machine migration bundle (requires Another Me caller authority). */
+      bundle?: boolean;
+      /** @description Include L1 Personal Profile and User Memory when bundle=true (requires Another Me caller authority). */
+      include_personal_profile?: boolean;
+      /** @description Include My Rules when bundle=true (requires Another Me caller authority). */
+      include_my_rules?: boolean;
+      /** @description Include non-secret Account global settings when bundle=true (requires Another Me caller authority). */
+      include_account_settings?: boolean;
     };
     /**
      * @description Severity classification for a detected secret pattern or high-entropy credential.
@@ -5571,6 +5584,8 @@ export interface components {
       rule: string;
       severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
       masked_location: string;
+      /** @description Safe surrounding line excerpt with the matched secret replaced by [REDACTED]. */
+      redacted_snippet?: string;
     };
     AgentPackageStrippedItem: {
       kind: string;
@@ -5585,31 +5600,73 @@ export interface components {
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       stripped: components["schemas"]["AgentPackageStrippedItem"][];
     };
+    /**
+     * @description Conflict resolution policy when an imported Agent collides with an existing Sponsor-owned Agent name or Another Me identity.
+     * @enum {string}
+     */
+    AgentPackageConflictPolicy:
+      | "rename"
+      | "skip"
+      | "overwrite"
+      | "merge_into_another_me";
+    /**
+     * @description Merge strategy for workspace-level personal profile, user memory, My Rules, and global settings when the target device already has data.
+     * @enum {string}
+     */
+    AgentPackageWorkspaceMergePolicy: "keep_existing" | "merge" | "replace";
     AgentPackageCliImportRequest: {
-      /** @description Base64-encoded .linger-agent.zip archive bytes. */
+      /** @description Base64-encoded .linger-agent.zip, v2.0 bundle, or encrypted backup bytes. */
       archive_base64: string;
-      /** @description When true, validate and return the structured import plan without creating an Agent. */
+      /** @description When true, validate and return the structured import plan without creating or mutating Agents. */
       dry_run?: boolean;
+      passphrase?: string;
       name?: string;
+      computer_id?: string;
+      workspace_grant_id?: string;
       runtime_type?: string;
       model?: string;
       reasoning_effort?: string;
+      conflict_policy?: components["schemas"]["AgentPackageConflictPolicy"];
+      workspace_merge_policy?: components["schemas"]["AgentPackageWorkspaceMergePolicy"];
       import_memory?: boolean;
+      import_skills?: boolean;
+      import_schedules?: boolean;
+      import_look_around?: boolean;
       import_mcp_servers?: boolean;
+      import_personal_profile?: boolean;
+      import_my_rules?: boolean;
+      import_account_settings?: boolean;
+    };
+    /** @enum {string} */
+    AgentPackageAgentType: "general" | "anotherme";
+    /** @enum {string} */
+    AgentPackageVisibilityScope: "sponsor" | "workspace";
+    AgentPackageSuggestedRuntime: {
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
     };
     AgentPackageManifestSummary: {
       schema_version: string;
       package_kind: string;
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      visibility_scope?: components["schemas"]["AgentPackageVisibilityScope"];
+      inherit_shared_mcps?: boolean;
       tagline?: string;
       demo_prompts?: string[];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       has_memory: boolean;
+      has_memory_summary?: boolean;
+      journal_months?: string[];
       memory_files: string[];
       skills: string[];
       schedules_count: number;
+      has_look_around?: boolean;
       mcp_servers_count: number;
+      suggested_runtime?: components["schemas"]["AgentPackageSuggestedRuntime"];
     };
     /** @enum {string} */
     AgentPackagePlanItemKind:
@@ -5630,24 +5687,154 @@ export interface components {
       warnings: string[];
       required_connectors: string[];
     };
+    /** @enum {string} */
+    AgentPackageImportAction: "created" | "merged" | "overwritten" | "skipped";
     AgentPackageImportedAgent: {
       actor_id: components["schemas"]["Id"];
       name: string;
       description: string;
+      agent_type?: components["schemas"]["AgentPackageAgentType"];
+      action?: components["schemas"]["AgentPackageImportAction"];
       avatar_key?: string;
+      has_avatar_image?: boolean;
       direct_room_id?: components["schemas"]["Id"];
       memory_imported: boolean;
       skills_imported: number;
+      skills_reused?: number;
       schedules_imported: number;
+      look_around_imported?: boolean;
       mcp_servers_imported: number;
+    };
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionStatus: "resolved" | "needs_setup";
+    /** @enum {string} */
+    AgentPackageRuntimeResolutionMatchKind:
+      | "explicit"
+      | "exact"
+      | "same_harness_fallback"
+      | "cross_harness_fallback"
+      | "default_available"
+      | "needs_setup";
+    AgentPackageRuntimeResolution: {
+      status: components["schemas"]["AgentPackageRuntimeResolutionStatus"];
+      match_kind: components["schemas"]["AgentPackageRuntimeResolutionMatchKind"];
+      suggested?: components["schemas"]["AgentPackageSuggestedRuntime"];
+      computer_id?: string;
+      computer_display_name?: string;
+      workspace_grant_id?: string;
+      workspace_grant_label?: string;
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
+      reason?: string;
+    };
+    AgentPackageImportAgentItem: {
+      slug: string;
+      agent_type: components["schemas"]["AgentPackageAgentType"];
+      conflict_detected: boolean;
+      existing_actor_id?: components["schemas"]["Id"];
+      existing_agent_name?: string;
+      effective_conflict_policy: components["schemas"]["AgentPackageConflictPolicy"];
+      runtime_resolution: components["schemas"]["AgentPackageRuntimeResolution"];
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    AgentPackageTargetWorkspaceGrant: {
+      grant_id: string;
+      label: string;
+      mode: string;
+    };
+    AgentPackageTargetRuntime: {
+      type: string;
+      status: string;
+      default_model?: string;
+      models: string[];
+    };
+    AgentPackageTargetComputer: {
+      computer_id: string;
+      display_name: string;
+      status: string;
+      workspace_grants: components["schemas"]["AgentPackageTargetWorkspaceGrant"][];
+      runtimes: components["schemas"]["AgentPackageTargetRuntime"][];
+    };
+    AgentPackageWorkspacePreview: {
+      has_personal_profile: boolean;
+      has_user_memory: boolean;
+      has_my_rules: boolean;
+      my_rules_count: number;
+      has_account_profile: boolean;
+      has_voice_settings: boolean;
+      system_model_routes_count: number;
+      has_privacy_router: boolean;
+      has_client_preferences: boolean;
+      shared_mcps_count: number;
+    };
+    AgentPackageWorkspaceImportResult: {
+      personal_profile_action?: string;
+      user_memory_action?: string;
+      my_rules_action?: string;
+      account_profile_action?: string;
+      voice_settings_action?: string;
+      system_model_routes_action?: string;
+      privacy_router_action?: string;
+      shared_mcps_imported: number;
+      client_preferences?: {
+        [key: string]: unknown;
+      };
+      warnings?: string[];
+    };
+    /** @enum {string} */
+    AgentPackageChecklistCategory:
+      | "runtime_mapping"
+      | "oauth_connector"
+      | "mcp_credentials"
+      | "mcp_stdio_review"
+      | "mcp_local_http"
+      | "routine_enable"
+      | "group_routine"
+      | "look_around_enable"
+      | "webhook_recreate"
+      | "external_channel_reconnect"
+      | "workspace_settings_review";
+    /** @enum {string} */
+    AgentPackageChecklistSeverity: "action_required" | "review" | "info";
+    AgentPackageChecklistItem: {
+      category: components["schemas"]["AgentPackageChecklistCategory"];
+      severity: components["schemas"]["AgentPackageChecklistSeverity"];
+      agent_slug?: string;
+      agent_actor_id?: components["schemas"]["Id"];
+      agent_name?: string;
+      title: string;
+      detail: string;
+      target_name?: string;
+      metadata?: {
+        [key: string]: unknown;
+      };
+    };
+    /** @description Summary of automatic in-memory secret redactions applied during export. */
+    AgentPackageRedactionItem: {
+      file: string;
+      line: number;
+      rule: string;
+      count: number;
     };
     AgentPackageImportResponse: {
       dry_run: boolean;
       blocked: boolean;
+      encrypted?: boolean;
+      package_kind?: string;
+      schema_version?: string;
       manifest: components["schemas"]["AgentPackageManifestSummary"];
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+      agents?: components["schemas"]["AgentPackageImportAgentItem"][];
+      available_computers?: components["schemas"]["AgentPackageTargetComputer"][];
+      workspace_preview?: components["schemas"]["AgentPackageWorkspacePreview"];
+      workspace_import?: components["schemas"]["AgentPackageWorkspaceImportResult"];
+      post_import_checklist?: components["schemas"]["AgentPackageChecklistItem"][];
+      redactions?: components["schemas"]["AgentPackageRedactionItem"][];
     };
     WikiSyncExportRequest: {
       /** @description Optional Wiki collection prefix filter (for example projects or topics). */
@@ -10335,15 +10522,18 @@ export interface operations {
       };
     };
     responses: {
-      /** @description Verified declarative .linger-agent.zip archive. */
+      /** @description Verified declarative .linger-agent.zip or encrypted backup archive. */
       200: {
         headers: {
           "Content-Disposition"?: string;
           "X-Linger-Package-Sha256"?: string;
+          "X-Linger-Package-Encrypted"?: string;
+          "X-Linger-Package-Redactions-Count"?: string;
           [name: string]: unknown;
         };
         content: {
           "application/zip": string;
+          "application/octet-stream": string;
         };
       };
       400: components["responses"]["BadRequest"];
@@ -10385,7 +10575,7 @@ export interface operations {
           "application/json": components["schemas"]["AgentPackageImportResponse"];
         };
       };
-      /** @description General Agent imported from the verified package. */
+      /** @description Agent(s) imported from the verified package. */
       201: {
         headers: {
           [name: string]: unknown;
@@ -10400,13 +10590,15 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       413: components["responses"]["PayloadTooLarge"];
-      /** @description Import refused because the archive contains detected credentials. */
+      /** @description Import refused because the archive contains detected credentials or requires a valid passphrase. */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+          "application/json":
+            | components["schemas"]["AgentPackageBlockedResponse"]
+            | components["schemas"]["AgentApiErrorEnvelope"];
         };
       };
       503: components["responses"]["ServiceUnavailable"];

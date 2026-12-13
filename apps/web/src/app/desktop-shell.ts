@@ -40,6 +40,57 @@ export function desktopDiagnostics(): DesktopDiagnostics | undefined {
   return typeof candidate?.save === "function" ? candidate : undefined;
 }
 
+export type DesktopAgentPackageSaveResult =
+  | {
+      readonly ok: true;
+      readonly path: string;
+      readonly filename: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "CANCELLED"
+        | "INVALID_REQUEST"
+        | "FILE_TOO_LARGE"
+        | "SAVE_FAILED";
+      readonly message?: string;
+    };
+
+export type DesktopAgentPackageRevealResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code: "NOT_ALLOWED" | "NOT_FOUND" | "OPEN_FAILED";
+      readonly message?: string;
+    };
+
+export interface DesktopAgentPackagesApi {
+  savePackage(request: {
+    readonly filename: string;
+    readonly bytes: Uint8Array;
+  }): Promise<DesktopAgentPackageSaveResult>;
+  revealSavedPackage(
+    savedPath: string,
+  ): Promise<DesktopAgentPackageRevealResult>;
+}
+
+/**
+ * Native Save As and Reveal in Finder / Explorer bridge for exported Agent
+ * packages when running in LingerX Desktop. Absent in browsers and older
+ * desktop builds, where Web falls back to a standard file download.
+ */
+export function desktopAgentPackages(): DesktopAgentPackagesApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { agentPackages?: DesktopAgentPackagesApi } }
+  ).lingerDesktop?.agentPackages;
+  return typeof candidate?.savePackage === "function" &&
+    typeof candidate?.revealSavedPackage === "function"
+    ? candidate
+    : undefined;
+}
+
 interface DesktopLocalServerProbe {
   owned?(): Promise<boolean>;
 }

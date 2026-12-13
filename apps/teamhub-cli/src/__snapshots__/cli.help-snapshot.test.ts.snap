@@ -262,17 +262,24 @@ Options:
   },
   "agent package export": {
     "help": "exit 0
-teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]
-Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--bundle] [--redact-secrets] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp] [--force]
+Export a Sponsor-owned Agent (or full-machine bundle) as a secret-scanned Schema v2.0 archive.
 
 Options:
-  --output <value>  Destination path for the exported .linger-agent.zip file.
+  --output <value>  Destination path for the exported archive file.
   -o <value>  Alias for --output.
-  --agent-id <value>  Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --agent-id <value>  Optional Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --bundle  Export a full-machine migration bundle covering Sponsor-owned Agents (requires Another Me authority).
+  --redact-secrets  Automatically replace detected secrets in the exported copy with [REDACTED:<rule>] placeholders instead of blocking.
+  --passphrase-file <value>  Path to a UTF-8 file whose first line contains the backup passphrase (Argon2id + AES-256-GCM encryption).
+  --include-profile  Include L1 Personal Profile and User Memory in the bundle (requires --bundle and Another Me authority).
+  --include-rules  Include My Rules (proactive guidelines) in the bundle (requires --bundle and Another Me authority).
+  --include-settings  Include non-secret Account global settings in the bundle (requires --bundle and Another Me authority).
   --no-memory  Exclude curated working memory (MEMORY.md) from export.
   --no-skills  Exclude bound Skill packages from export.
-  --no-schedules  Exclude Agent schedules from export.
-  --no-mcp  Exclude HTTP/SSE MCP server descriptors from export.
+  --no-schedules  Exclude Agent routines from export.
+  --no-look-around  Exclude Look Around proactive sweep settings from export.
+  --no-mcp  Exclude MCP server descriptors from export.
   --force  Overwrite the destination file if it already exists.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
@@ -280,31 +287,42 @@ Options:
   --schema  Show offline input and output schemas.
 ",
     "schema": "exit 0
-{"command":["agent","package","export"],"description":"Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.","read_only":true,"input_schema":{"type":"object","required":["output"],"properties":{"output":{"type":"string","minLength":1},"actor_id":{"type":"string","minLength":1},"include_memory":{"type":"boolean"},"include_skills":{"type":"boolean"},"include_schedules":{"type":"boolean"},"include_mcp_servers":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["output","filename","size_bytes","sha256"],"properties":{"output":{"type":"string"},"filename":{"type":"string"},"size_bytes":{"type":"integer","minimum":0},"sha256":{"type":"string"}}},"cli":{"usage":["teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]"],"arguments":[],"options":{"--output":{"description":"Destination path for the exported .linger-agent.zip file."},"-o":{"description":"Alias for --output."},"--agent-id":{"description":"Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent)."},"--no-memory":{"description":"Exclude curated working memory (MEMORY.md) from export.","boolean":true},"--no-skills":{"description":"Exclude bound Skill packages from export.","boolean":true},"--no-schedules":{"description":"Exclude Agent schedules from export.","boolean":true},"--no-mcp":{"description":"Exclude HTTP/SSE MCP server descriptors from export.","boolean":true},"--force":{"description":"Overwrite the destination file if it already exists.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["agent","package","export"],"description":"Export a Sponsor-owned Agent (or full-machine bundle) as a secret-scanned Schema v2.0 archive.","read_only":true,"input_schema":{"type":"object","required":["output"],"properties":{"output":{"type":"string","minLength":1},"actor_id":{"type":"string","minLength":1},"bundle":{"type":"boolean"},"redact_secrets":{"type":"boolean"},"passphrase_file":{"type":"string","minLength":1},"include_personal_profile":{"type":"boolean"},"include_my_rules":{"type":"boolean"},"include_account_settings":{"type":"boolean"},"include_memory":{"type":"boolean"},"include_skills":{"type":"boolean"},"include_schedules":{"type":"boolean"},"include_look_around":{"type":"boolean"},"include_mcp_servers":{"type":"boolean"},"force":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["output","filename","size_bytes","sha256"],"properties":{"output":{"type":"string"},"filename":{"type":"string"},"size_bytes":{"type":"integer","minimum":0},"sha256":{"type":"string"},"encrypted":{"type":"boolean"},"redactions_count":{"type":"integer","minimum":0}}},"cli":{"usage":["teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--bundle] [--redact-secrets] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp] [--force]"],"arguments":[],"options":{"--output":{"description":"Destination path for the exported archive file."},"-o":{"description":"Alias for --output."},"--agent-id":{"description":"Optional Agent Actor ID owned by your Sponsor (defaults to the calling Agent)."},"--bundle":{"description":"Export a full-machine migration bundle covering Sponsor-owned Agents (requires Another Me authority).","boolean":true},"--redact-secrets":{"description":"Automatically replace detected secrets in the exported copy with [REDACTED:<rule>] placeholders instead of blocking.","boolean":true},"--passphrase-file":{"description":"Path to a UTF-8 file whose first line contains the backup passphrase (Argon2id + AES-256-GCM encryption)."},"--include-profile":{"description":"Include L1 Personal Profile and User Memory in the bundle (requires --bundle and Another Me authority).","boolean":true},"--include-rules":{"description":"Include My Rules (proactive guidelines) in the bundle (requires --bundle and Another Me authority).","boolean":true},"--include-settings":{"description":"Include non-secret Account global settings in the bundle (requires --bundle and Another Me authority).","boolean":true},"--no-memory":{"description":"Exclude curated working memory (MEMORY.md) from export.","boolean":true},"--no-skills":{"description":"Exclude bound Skill packages from export.","boolean":true},"--no-schedules":{"description":"Exclude Agent routines from export.","boolean":true},"--no-look-around":{"description":"Exclude Look Around proactive sweep settings from export.","boolean":true},"--no-mcp":{"description":"Exclude MCP server descriptors from export.","boolean":true},"--force":{"description":"Overwrite the destination file if it already exists.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "agent package import": {
     "help": "exit 0
-teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]
-Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).
+teamhub agent package import --file <archive> [--dry-run] [--name <display-name>] [--computer-id <id>] [--workspace-grant-id <id>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--conflict <rename|skip|overwrite|merge_into_another_me>] [--workspace-merge <keep_existing|merge|replace>] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp]
+Preview or import a v1.0/v1.1/v2.0 single-Agent archive, migration bundle, or encrypted backup (routines/stdio MCP/Look Around disabled by default).
 
 Options:
-  --file <value>  Path to the .linger-agent.zip archive to preview or import.
+  --file <value>  Path to the .linger-agent.zip, migration bundle, or .linger-backup.enc file to preview or import.
   -f <value>  Alias for --file.
-  --dry-run  Validate the archive and display the import plan without creating an Agent.
-  --name <value>  Optional display name override for the imported Agent.
+  --dry-run  Validate the archive and display the import plan, runtime resolution, and Post-import Checklist without mutating state.
+  --name <value>  Optional display name override for a single-Agent import.
+  --computer-id <value>  Optional target Computer ID override for imported Agents.
+  --workspace-grant-id <value>  Optional target workspace grant ID override.
   --runtime-type <value>  Optional Local Runtime type override (claude, codex, pi, antigravity).
   --model <value>  Optional Runtime model ID override.
   --reasoning-effort <value>  Optional reasoning effort override.
-  --no-memory  Skip seeding MEMORY.md from the archive.
-  --no-mcp  Skip registering HTTP/SSE MCP servers from the archive.
+  --conflict <value>  Conflict policy when an imported Agent matches an existing name (rename, skip, overwrite, merge_into_another_me).
+  --workspace-merge <value>  Merge policy for workspace-level profile, rules, and global settings (keep_existing, merge, replace).
+  --passphrase-file <value>  Path to a UTF-8 file whose first line contains the decryption passphrase for an encrypted backup.
+  --include-profile  Include L1 Personal Profile and User Memory when importing a migration bundle.
+  --include-rules  Include My Rules (proactive guidelines) when importing a migration bundle.
+  --include-settings  Include non-secret Account global settings when importing a migration bundle.
+  --no-memory  Skip restoring Agent working memory from the archive.
+  --no-skills  Skip importing packaged Skills from the archive.
+  --no-schedules  Skip importing Agent routines from the archive.
+  --no-look-around  Skip importing Look Around settings from the archive.
+  --no-mcp  Skip registering MCP servers from the archive.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
 ",
     "schema": "exit 0
-{"command":["agent","package","import"],"description":"Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).","read_only":false,"input_schema":{"type":"object","required":["file"],"properties":{"file":{"type":"string","minLength":1},"dry_run":{"type":"boolean"},"name":{"type":"string","minLength":1,"maxLength":120},"runtime_type":{"type":"string","minLength":1,"maxLength":64},"model":{"type":"string","minLength":1,"maxLength":120},"reasoning_effort":{"type":"string","minLength":1,"maxLength":32},"import_memory":{"type":"boolean"},"import_mcp_servers":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dry_run","blocked","manifest","plan","findings"],"properties":{"dry_run":{"type":"boolean"},"blocked":{"type":"boolean"},"manifest":{"type":"object"},"plan":{"type":"object"},"findings":{"type":"array"},"imported_agent":{"type":"object"}}},"cli":{"usage":["teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]"],"arguments":[],"options":{"--file":{"description":"Path to the .linger-agent.zip archive to preview or import."},"-f":{"description":"Alias for --file."},"--dry-run":{"description":"Validate the archive and display the import plan without creating an Agent.","boolean":true},"--name":{"description":"Optional display name override for the imported Agent."},"--runtime-type":{"description":"Optional Local Runtime type override (claude, codex, pi, antigravity)."},"--model":{"description":"Optional Runtime model ID override."},"--reasoning-effort":{"description":"Optional reasoning effort override."},"--no-memory":{"description":"Skip seeding MEMORY.md from the archive.","boolean":true},"--no-mcp":{"description":"Skip registering HTTP/SSE MCP servers from the archive.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+{"command":["agent","package","import"],"description":"Preview or import a v1.0/v1.1/v2.0 single-Agent archive, migration bundle, or encrypted backup (routines/stdio MCP/Look Around disabled by default).","read_only":false,"input_schema":{"type":"object","required":["file"],"properties":{"file":{"type":"string","minLength":1},"dry_run":{"type":"boolean"},"name":{"type":"string","minLength":1,"maxLength":120},"computer_id":{"type":"string","minLength":1,"maxLength":128},"workspace_grant_id":{"type":"string","minLength":1,"maxLength":128},"runtime_type":{"type":"string","minLength":1,"maxLength":64},"model":{"type":"string","minLength":1,"maxLength":120},"reasoning_effort":{"type":"string","minLength":1,"maxLength":32},"conflict_policy":{"type":"string","enum":["rename","skip","overwrite","merge_into_another_me"]},"workspace_merge_policy":{"type":"string","enum":["keep_existing","merge","replace"]},"passphrase_file":{"type":"string","minLength":1},"import_memory":{"type":"boolean"},"import_skills":{"type":"boolean"},"import_schedules":{"type":"boolean"},"import_look_around":{"type":"boolean"},"import_mcp_servers":{"type":"boolean"},"import_personal_profile":{"type":"boolean"},"import_my_rules":{"type":"boolean"},"import_account_settings":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["dry_run","blocked","manifest","plan","findings"],"properties":{"dry_run":{"type":"boolean"},"blocked":{"type":"boolean"},"encrypted":{"type":"boolean"},"package_kind":{"type":"string"},"schema_version":{"type":"string"},"manifest":{"type":"object"},"plan":{"type":"object"},"findings":{"type":"array"},"imported_agent":{"type":"object"},"agents":{"type":"array"},"available_computers":{"type":"array"},"workspace_preview":{"type":"object"},"workspace_import":{"type":"object"},"post_import_checklist":{"type":"array"},"redactions":{"type":"array"}}},"cli":{"usage":["teamhub agent package import --file <archive> [--dry-run] [--name <display-name>] [--computer-id <id>] [--workspace-grant-id <id>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--conflict <rename|skip|overwrite|merge_into_another_me>] [--workspace-merge <keep_existing|merge|replace>] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp]"],"arguments":[],"options":{"--file":{"description":"Path to the .linger-agent.zip, migration bundle, or .linger-backup.enc file to preview or import."},"-f":{"description":"Alias for --file."},"--dry-run":{"description":"Validate the archive and display the import plan, runtime resolution, and Post-import Checklist without mutating state.","boolean":true},"--name":{"description":"Optional display name override for a single-Agent import."},"--computer-id":{"description":"Optional target Computer ID override for imported Agents."},"--workspace-grant-id":{"description":"Optional target workspace grant ID override."},"--runtime-type":{"description":"Optional Local Runtime type override (claude, codex, pi, antigravity)."},"--model":{"description":"Optional Runtime model ID override."},"--reasoning-effort":{"description":"Optional reasoning effort override."},"--conflict":{"description":"Conflict policy when an imported Agent matches an existing name (rename, skip, overwrite, merge_into_another_me)."},"--workspace-merge":{"description":"Merge policy for workspace-level profile, rules, and global settings (keep_existing, merge, replace)."},"--passphrase-file":{"description":"Path to a UTF-8 file whose first line contains the decryption passphrase for an encrypted backup."},"--include-profile":{"description":"Include L1 Personal Profile and User Memory when importing a migration bundle.","boolean":true},"--include-rules":{"description":"Include My Rules (proactive guidelines) when importing a migration bundle.","boolean":true},"--include-settings":{"description":"Include non-secret Account global settings when importing a migration bundle.","boolean":true},"--no-memory":{"description":"Skip restoring Agent working memory from the archive.","boolean":true},"--no-skills":{"description":"Skip importing packaged Skills from the archive.","boolean":true},"--no-schedules":{"description":"Skip importing Agent routines from the archive.","boolean":true},"--no-look-around":{"description":"Skip importing Look Around settings from the archive.","boolean":true},"--no-mcp":{"description":"Skip registering MCP servers from the archive.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
 ",
   },
   "agent suggest": {
@@ -6495,36 +6513,54 @@ Options:
   --schema  Show offline input and output schemas.
   --operation-id <value>  Stable operation identity for recovery.
 
-teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--no-memory] [--no-skills] [--no-schedules] [--no-mcp] [--force]
-Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+teamhub agent package export --output <file.linger-agent.zip> [--agent-id <actor_id>] [--bundle] [--redact-secrets] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp] [--force]
+Export a Sponsor-owned Agent (or full-machine bundle) as a secret-scanned Schema v2.0 archive.
 
 Options:
-  --output <value>  Destination path for the exported .linger-agent.zip file.
+  --output <value>  Destination path for the exported archive file.
   -o <value>  Alias for --output.
-  --agent-id <value>  Optional General Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --agent-id <value>  Optional Agent Actor ID owned by your Sponsor (defaults to the calling Agent).
+  --bundle  Export a full-machine migration bundle covering Sponsor-owned Agents (requires Another Me authority).
+  --redact-secrets  Automatically replace detected secrets in the exported copy with [REDACTED:<rule>] placeholders instead of blocking.
+  --passphrase-file <value>  Path to a UTF-8 file whose first line contains the backup passphrase (Argon2id + AES-256-GCM encryption).
+  --include-profile  Include L1 Personal Profile and User Memory in the bundle (requires --bundle and Another Me authority).
+  --include-rules  Include My Rules (proactive guidelines) in the bundle (requires --bundle and Another Me authority).
+  --include-settings  Include non-secret Account global settings in the bundle (requires --bundle and Another Me authority).
   --no-memory  Exclude curated working memory (MEMORY.md) from export.
   --no-skills  Exclude bound Skill packages from export.
-  --no-schedules  Exclude Agent schedules from export.
-  --no-mcp  Exclude HTTP/SSE MCP server descriptors from export.
+  --no-schedules  Exclude Agent routines from export.
+  --no-look-around  Exclude Look Around proactive sweep settings from export.
+  --no-mcp  Exclude MCP server descriptors from export.
   --force  Overwrite the destination file if it already exists.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.
   --schema  Show offline input and output schemas.
 
-teamhub agent package import --file <file.linger-agent.zip> [--dry-run] [--name <display-name>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--no-memory] [--no-mcp]
-Preview or import a declarative .linger-agent.zip package as a General Agent (schedules disabled by default).
+teamhub agent package import --file <archive> [--dry-run] [--name <display-name>] [--computer-id <id>] [--workspace-grant-id <id>] [--runtime-type <type>] [--model <model-id>] [--reasoning-effort <level>] [--conflict <rename|skip|overwrite|merge_into_another_me>] [--workspace-merge <keep_existing|merge|replace>] [--passphrase-file <path>] [--include-profile] [--include-rules] [--include-settings] [--no-memory] [--no-skills] [--no-schedules] [--no-look-around] [--no-mcp]
+Preview or import a v1.0/v1.1/v2.0 single-Agent archive, migration bundle, or encrypted backup (routines/stdio MCP/Look Around disabled by default).
 
 Options:
-  --file <value>  Path to the .linger-agent.zip archive to preview or import.
+  --file <value>  Path to the .linger-agent.zip, migration bundle, or .linger-backup.enc file to preview or import.
   -f <value>  Alias for --file.
-  --dry-run  Validate the archive and display the import plan without creating an Agent.
-  --name <value>  Optional display name override for the imported Agent.
+  --dry-run  Validate the archive and display the import plan, runtime resolution, and Post-import Checklist without mutating state.
+  --name <value>  Optional display name override for a single-Agent import.
+  --computer-id <value>  Optional target Computer ID override for imported Agents.
+  --workspace-grant-id <value>  Optional target workspace grant ID override.
   --runtime-type <value>  Optional Local Runtime type override (claude, codex, pi, antigravity).
   --model <value>  Optional Runtime model ID override.
   --reasoning-effort <value>  Optional reasoning effort override.
-  --no-memory  Skip seeding MEMORY.md from the archive.
-  --no-mcp  Skip registering HTTP/SSE MCP servers from the archive.
+  --conflict <value>  Conflict policy when an imported Agent matches an existing name (rename, skip, overwrite, merge_into_another_me).
+  --workspace-merge <value>  Merge policy for workspace-level profile, rules, and global settings (keep_existing, merge, replace).
+  --passphrase-file <value>  Path to a UTF-8 file whose first line contains the decryption passphrase for an encrypted backup.
+  --include-profile  Include L1 Personal Profile and User Memory when importing a migration bundle.
+  --include-rules  Include My Rules (proactive guidelines) when importing a migration bundle.
+  --include-settings  Include non-secret Account global settings when importing a migration bundle.
+  --no-memory  Skip restoring Agent working memory from the archive.
+  --no-skills  Skip importing packaged Skills from the archive.
+  --no-schedules  Skip importing Agent routines from the archive.
+  --no-look-around  Skip importing Look Around settings from the archive.
+  --no-mcp  Skip registering MCP servers from the archive.
   --json  Return machine-readable JSON.
   --help  Show this offline command reference.
   -h  Show help.

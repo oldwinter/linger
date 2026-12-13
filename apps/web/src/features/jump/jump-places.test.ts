@@ -106,6 +106,7 @@ describe("jump places", () => {
       "Connectors",
       "Messages",
       "Settings",
+      "Data & Migration",
       "Computers",
       "Models",
     ]);
