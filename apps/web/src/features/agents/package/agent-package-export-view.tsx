@@ -50,6 +50,11 @@ import {
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
 import { agentPackageMessages as m } from "./agent-package.messages";
+import {
+  PACKAGE_COMPACT_INPUT_CLASS,
+  PACKAGE_DANGER_CALLOUT_CLASS,
+  PACKAGE_FIELD_INPUT_CLASS,
+} from "./agent-package-ui-styles";
 import { collectClientPreferences } from "./client-preferences";
 
 const RUNTIME_LABELS: Readonly<Record<string, string>> = {
@@ -857,7 +862,7 @@ export function AgentPackageExportView({
                 </span>
                 <input
                   autoComplete="new-password"
-                  className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={PACKAGE_FIELD_INPUT_CLASS}
                   data-testid="export-passphrase-input"
                   maxLength={MAX_AGENT_PACKAGE_PASSPHRASE_CHARS}
                   onChange={(event) => {
@@ -875,7 +880,7 @@ export function AgentPackageExportView({
                 </span>
                 <input
                   autoComplete="new-password"
-                  className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className={PACKAGE_FIELD_INPUT_CLASS}
                   data-testid="export-passphrase-confirm-input"
                   maxLength={MAX_AGENT_PACKAGE_PASSPHRASE_CHARS}
                   onChange={(event) => {
@@ -916,7 +921,7 @@ export function AgentPackageExportView({
                     {t(m.taglineLabel)}
                   </span>
                   <input
-                    className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className={PACKAGE_COMPACT_INPUT_CLASS}
                     maxLength={MAX_AGENT_PACKAGE_TAGLINE_CHARS}
                     onChange={(event) => setTagline(event.target.value)}
                     placeholder={t(m.taglinePlaceholder)}
@@ -933,7 +938,7 @@ export function AgentPackageExportView({
                       aria-label={t(m.demoPromptPlaceholder, {
                         index: idx + 1,
                       })}
-                      className="h-8 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className={PACKAGE_COMPACT_INPUT_CLASS}
                       key={idx}
                       maxLength={MAX_AGENT_PACKAGE_DEMO_PROMPT_CHARS}
                       onChange={(event) => {
@@ -1069,10 +1074,7 @@ export function AgentPackageExportView({
       ) : null}
 
       {errorMessage ? (
-        <p
-          className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
-          role="alert"
-        >
+        <p className={PACKAGE_DANGER_CALLOUT_CLASS} role="alert">
           {errorMessage}
         </p>
       ) : null}

@@ -37,7 +37,10 @@ var canonicalUserMemorySectionOrder = []struct {
 	{key: "profile", title: "Profile"},
 	{key: "career", title: "Career"},
 	{key: "interests", title: "Interests"},
-	{key: "communication_and_working_style", title: "Communication & Working Style"},
+	{
+		key:   "communication_and_working_style",
+		title: "Communication & Working Style",
+	},
 	{key: "milestones", title: "Milestones"},
 }
 
@@ -107,10 +110,11 @@ func (s *Service) loadWorkspacePersonalProfile(ctx context.Context, tenantID, ow
 }
 
 func (s *Service) loadWorkspaceMyRules(ctx context.Context, queries *store.Queries, tenantID, ownerActorID string) (*WorkspaceMyRules, error) {
-	row, err := queries.GetLatestProactiveGuideline(ctx, store.GetLatestProactiveGuidelineParams{
+	guidelineParams := store.GetLatestProactiveGuidelineParams{
 		TenantID:     tenantID,
 		OwnerActorID: ownerActorID,
-	})
+	}
+	row, err := queries.GetLatestProactiveGuideline(ctx, guidelineParams)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -441,7 +445,11 @@ func (s *Service) importPersonalProfileDoc(ctx context.Context, tenantID, ownerA
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('user-profile|' || $1 || '|' || $2,0))`, tenantID, ownerActorID); err != nil {
+	const profileAdvisoryLockSQL = `
+		SELECT pg_advisory_xact_lock(
+			hashtextextended('user-profile|' || $1 || '|' || $2, 0)
+		)`
+	if _, err := tx.Exec(ctx, profileAdvisoryLockSQL, tenantID, ownerActorID); err != nil {
 		return "", err
 	}
 	var currentRevID string

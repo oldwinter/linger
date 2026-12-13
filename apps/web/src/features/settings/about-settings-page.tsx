@@ -1,18 +1,15 @@
 import {
   AlertCircleIcon,
-  ArrowRight01Icon,
   ArrowUpRight01Icon,
   Bug01Icon,
   CheckmarkCircle02Icon,
   Copy01Icon,
   Download01Icon,
-  Folder01Icon,
   RefreshIcon,
   SparklesIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import { lazy, Suspense, useEffect, useId, useState } from "react";
-import { Link, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -34,6 +31,7 @@ import { formatLocale } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { AboutDirectoriesSection } from "./about-data-migration-row";
 import { aboutSettingsMessages as m } from "./about-settings.messages";
 import { DesktopUpdatesSettings } from "./desktop-updates-settings";
 import { SaveDiagnosticsButton } from "./save-diagnostics-button";
@@ -277,7 +275,6 @@ export function buildTroubleshootingSummary(params: {
 export function AboutSettingsPage() {
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
-  const { tenantId } = useParams();
   const browserOrigin =
     typeof window !== "undefined" ? window.location.origin : "";
   const [host] = useState(readDesktopHost);
@@ -1389,107 +1386,18 @@ export function AboutSettingsPage() {
       </section>
 
       {/* Directories & Data */}
-      {pathRows.length > 0 || tenantId ? (
-        <section
-          aria-labelledby={pathsHeadingId}
-          className="rounded-2xl border border-border bg-background p-6"
-          data-testid="about-directories-and-data"
-        >
-          <h2
-            className="text-sm font-medium text-foreground"
-            id={pathsHeadingId}
-          >
-            {t(m.pathsHeading)}
-          </h2>
-          {pathRows.length > 0 ? (
-            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              {t(m.pathsDescription)}
-            </p>
-          ) : null}
-          <div className="mt-4 divide-y divide-border/60">
-            {pathRows.map((row) => (
-              <div
-                className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
-                key={row.key}
-              >
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-foreground">
-                    {row.label}
-                  </p>
-                  <p className="text-xs text-muted-foreground">{row.hint}</p>
-                  <code
-                    className="mt-1 block truncate font-mono text-[11px] text-muted-foreground"
-                    title={row.value}
-                  >
-                    {row.value}
-                  </code>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    onClick={() => {
-                      void copyText(row.value).then((ok) => {
-                        if (ok) markCopied(`path:${row.key}`);
-                      });
-                    }}
-                    size="compact"
-                    tone="ghost"
-                  >
-                    <Icon
-                      icon={
-                        copiedKey === `path:${row.key}`
-                          ? Tick02Icon
-                          : Copy01Icon
-                      }
-                      size={13}
-                    />
-                    <span>
-                      {copiedKey === `path:${row.key}`
-                        ? t(m.copied)
-                        : t(m.copyPath)}
-                    </span>
-                  </Button>
-                  <Button
-                    onClick={() => void handleRevealPath(row.key)}
-                    size="compact"
-                    tone="secondary"
-                  >
-                    <Icon icon={Folder01Icon} size={13} />
-                    <span>{t(m.openFolder)}</span>
-                  </Button>
-                </div>
-              </div>
-            ))}
-            {tenantId ? (
-              <div className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-foreground">
-                    {t(m.dataMigrationRowTitle)}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {t(m.dataMigrationRowHint)}
-                  </p>
-                </div>
-                <Link
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 self-start rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:self-center"
-                  data-testid="about-data-migration-link"
-                  to={`/t/${encodeURIComponent(tenantId)}/settings/data`}
-                >
-                  <span>{t(m.dataMigrationRowAction)}</span>
-                  <Icon icon={ArrowRight01Icon} size={13} />
-                </Link>
-              </div>
-            ) : null}
-          </div>
-          {pathError ? (
-            <p
-              className="mt-3 text-xs text-(--app-status-danger-text)"
-              role="alert"
-            >
-              {pathError}
-            </p>
-          ) : null}
-        </section>
-      ) : null}
+      <AboutDirectoriesSection
+        copiedKey={copiedKey}
+        headingId={pathsHeadingId}
+        onCopyPath={(key, value) => {
+          void copyText(value).then((ok) => {
+            if (ok) markCopied(`path:${key}`);
+          });
+        }}
+        onRevealPath={(key) => void handleRevealPath(key)}
+        pathError={pathError}
+        pathRows={pathRows}
+      />
 
       {/* Project & Links */}
       <section

@@ -23,7 +23,7 @@ import { lingerHome } from "@linger/local-installation/home";
 import { isValidSemver } from "@linger/local-installation/localmodels-active";
 
 import { matchLanguage, translator } from "../i18n/language.js";
-import { AgentPackages } from "./agent-packages.js";
+import { createWindowAgentPackages } from "./agent-packages.js";
 import { AppMenuModule } from "./app-menu.js";
 import { AppLifecycle, quitRequested } from "./app-window.js";
 import { ArtifactFiles } from "./artifact-files.js";
@@ -1217,16 +1217,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         openWithXdg,
         showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
       }),
-      agentPackages: new AgentPackages({
-        downloadsDir: app.getPath("downloads"),
-        showSaveDialog: (options) => {
-          const parent = windows.window();
-          return parent && !parent.isDestroyed?.()
-            ? dialog.showSaveDialog(parent, options)
-            : dialog.showSaveDialog(options);
-        },
-        showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
-      }),
+      agentPackages: createWindowAgentPackages(
+        app.getPath("downloads"),
+        dialog,
+        (targetPath) => shell.showItemInFolder(targetPath),
+        () => windows.window(),
+      ),
       artifactFolders: new ArtifactFolders({
         cacheRoot: path.join(userData, "artifact-folders"),
         downloadsDir: app.getPath("downloads"),

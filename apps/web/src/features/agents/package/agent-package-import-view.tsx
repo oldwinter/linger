@@ -1,9 +1,6 @@
 import {
   Alert02Icon,
   ArrowRight01Icon,
-  BubbleChatIcon,
-  CheckListIcon,
-  CheckmarkCircle02Icon,
   LaptopIcon,
   LockPasswordIcon,
   RefreshIcon,
@@ -12,36 +9,19 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { privacyRouterTenantQueryKey } from "@/features/privacy-router/queries";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { useInterfaceMode as useWorkspaceInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
-import {
-  teamHubIdentityQueryKey,
-  teamHubIdentityQueryOptions,
-  tenantActorsQueryKey,
-  tenantAgentAvailabilityQueryKey,
-  tenantAgentsQueryKey,
-  tenantRoomsQueryKey,
-  tenantRoutinesQueryKey,
-} from "@/features/rooms/room-queries";
-import { accountProfileQueryKey } from "@/features/settings/account-profile-queries";
-import { myRulesQueryKey } from "@/features/settings/my-rules-queries";
-import {
-  personalProfileGenerationsQueryKey,
-  personalProfileQueryKey,
-} from "@/features/settings/personal-profile-queries";
+import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
 import { SettingsCard, SettingsSection } from "@/features/settings/settings-ui";
-import { systemModelRoutesQueryKey } from "@/features/settings/system-model-routes-queries";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { voiceSettingsQueryKey } from "@/features/voice-settings/voice-settings-query-keys";
-import { useT } from "@/i18n/use-translation";
 import type { Message } from "@/i18n/messages";
+import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import {
@@ -51,47 +31,35 @@ import {
   MAX_AGENT_PACKAGE_PASSPHRASE_CHARS,
   type AgentPackageAgentOverride,
   type AgentPackageBlockedResponse,
-  type AgentPackageChecklistItem,
-  type AgentPackageChecklistSeverity,
   type AgentPackageConflictPolicy,
   type AgentPackageImportAgentItem,
-  type AgentPackageImportedAgent,
   type AgentPackageImportResponse,
   type AgentPackageRuntimeResolutionMatchKind,
-  type AgentPackageTargetComputer,
   type AgentPackageWorkspaceMergePolicy,
   type AgentPackageWorkspacePreview,
 } from "./agent-package-api";
 import { AgentPackageBlockedAlert } from "./agent-package-blocked-alert";
+import { AgentPackageImportCompleteView } from "./agent-package-import-complete";
+import {
+  formatRuntimeSummary,
+  hasReadyComputerRuntime,
+  InlineRuntimeSelector,
+  resolveDraftForComputer,
+  RuntimeMatchBadge,
+  type TargetRuntimeDraft,
+} from "./agent-package-runtime-selector";
 import { AgentPackageTrialModal } from "./agent-package-trial-modal";
+import {
+  invalidatePostImportCaches,
+  PACKAGE_ANOTHER_ME_BADGE_CLASS,
+  PACKAGE_FIELD_INPUT_CLASS,
+  PACKAGE_SELECT_FIELD_CLASS,
+} from "./agent-package-ui-styles";
 import { agentPackageMessages as m } from "./agent-package.messages";
 import {
   applyImportedClientPreferences,
   type RestoredClientPreferenceKey,
 } from "./client-preferences";
-
-const RUNTIME_LABELS: Readonly<Record<string, string>> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  pi: "Pi",
-  antigravity: "Antigravity",
-  gemini: "Gemini CLI",
-  cursor: "Cursor CLI",
-  opencode: "OpenCode",
-  hermes: "Hermes",
-};
-
-const EFFORT_OPTIONS = ["low", "medium", "high"] as const;
-const GLOBAL_INHERIT_VALUE = "__inherit__";
-const DEFAULT_EFFORT_VALUE = "__default__";
-
-interface TargetRuntimeDraft {
-  computerId?: string;
-  workspaceGrantId?: string;
-  runtimeType?: string;
-  model?: string;
-  reasoningEffort?: string;
-}
 
 interface PerAgentDraft {
   include: boolean;
@@ -99,27 +67,6 @@ interface PerAgentDraft {
   conflictPolicy: AgentPackageConflictPolicy;
   useCustomRuntime: boolean;
   runtime: TargetRuntimeDraft;
-}
-
-function runtimeDisplayLabel(runtimeType?: string): string {
-  if (!runtimeType) return "";
-  return RUNTIME_LABELS[runtimeType] ?? runtimeType;
-}
-
-function formatRuntimeSummary(parts: {
-  computerName?: string;
-  runtimeType?: string;
-  model?: string;
-  effort?: string;
-}): string {
-  return [
-    parts.computerName,
-    runtimeDisplayLabel(parts.runtimeType),
-    parts.model,
-    parts.effort,
-  ]
-    .filter(Boolean)
-    .join(" · ");
 }
 
 function normalizePreviewAgents(
@@ -169,107 +116,11 @@ function hasWorkspacePreviewContent(
   );
 }
 
-function resolveDraftForComputer(
-  computers: readonly AgentPackageTargetComputer[],
-  draft: TargetRuntimeDraft,
-): TargetRuntimeDraft {
-  const computer =
-    computers.find((c) => c.computer_id === draft.computerId) ?? computers[0];
-  if (!computer) return {};
-  const grants = Array.isArray(computer.workspace_grants)
-    ? computer.workspace_grants
-    : [];
-  const runtimes = Array.isArray(computer.runtimes) ? computer.runtimes : [];
-  const grant =
-    grants.find((g) => g.grant_id === draft.workspaceGrantId) ?? grants[0];
-  const runtime =
-    runtimes.find((r) => r.type === draft.runtimeType) ??
-    runtimes.find((r) => r.status === "ready" && r.models.length > 0) ??
-    runtimes[0];
-  const models = Array.isArray(runtime?.models) ? runtime.models : [];
-  const model =
-    models.find((item) => item === draft.model) ??
-    runtime?.default_model ??
-    models[0];
-  return {
-    computerId: computer.computer_id,
-    workspaceGrantId: grant?.grant_id,
-    runtimeType: runtime?.type,
-    model,
-    reasoningEffort: draft.reasoningEffort,
-  };
-}
-
-function hasReadyComputerRuntime(
-  computers: readonly AgentPackageTargetComputer[],
-): boolean {
-  return computers.some(
-    (computer) =>
-      Array.isArray(computer.workspace_grants) &&
-      computer.workspace_grants.length > 0 &&
-      Array.isArray(computer.runtimes) &&
-      computer.runtimes.some(
-        (runtime) => Array.isArray(runtime.models) && runtime.models.length > 0,
-      ),
-  );
-}
-
-function checklistActionLink(
-  tenantId: string,
-  item: AgentPackageChecklistItem,
-  directRoomByActorId: ReadonlyMap<string, string>,
-): {
-  to: string;
-  labelKey:
-    | "connectors"
-    | "routines"
-    | "channels"
-    | "agent"
-    | "settings"
-    | "models";
-} {
-  const base = `/t/${encodeURIComponent(tenantId)}`;
-  const agentRoomId = item.agent_actor_id
-    ? directRoomByActorId.get(item.agent_actor_id)
-    : undefined;
-
-  switch (item.category) {
-    case "oauth_connector":
-    case "webhook_recreate":
-      return { to: `${base}/apps`, labelKey: "connectors" };
-    case "routine_enable":
-    case "group_routine":
-      return { to: `${base}/routines`, labelKey: "routines" };
-    case "external_channel_reconnect":
-      return { to: `${base}/settings/channels`, labelKey: "channels" };
-    case "workspace_settings_review":
-      return { to: `${base}/settings/general`, labelKey: "settings" };
-    case "runtime_mapping":
-      return agentRoomId
-        ? {
-            to: `${base}/rooms/${encodeURIComponent(agentRoomId)}/chat`,
-            labelKey: "agent",
-          }
-        : { to: `${base}/settings/models`, labelKey: "models" };
-    case "mcp_credentials":
-    case "mcp_stdio_review":
-    case "mcp_local_http":
-    case "look_around_enable":
-      return agentRoomId
-        ? {
-            to: `${base}/rooms/${encodeURIComponent(agentRoomId)}/chat`,
-            labelKey: "agent",
-          }
-        : { to: `${base}/apps`, labelKey: "connectors" };
-  }
-}
-
 export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
   const t = useT();
-  const navigate = useNavigate();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const interfaceMode = useInterfaceMode();
+  const interfaceMode = useWorkspaceInterfaceMode();
   const identityQuery = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identityQuery.data?.account?.id;
 
@@ -530,46 +381,6 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     preview?.package_kind !== "linger-agent-bundle" &&
     previewAgents.length <= 1;
 
-  async function invalidatePostImportCaches() {
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: tenantRoomsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantAgentsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantActorsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantAgentAvailabilityQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: tenantRoutinesQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({ queryKey: teamHubIdentityQueryKey }),
-      queryClient.invalidateQueries({
-        queryKey: accountProfileQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: personalProfileQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: personalProfileGenerationsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({ queryKey: myRulesQueryKey(tenantId) }),
-      queryClient.invalidateQueries({
-        queryKey: voiceSettingsQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: systemModelRoutesQueryKey(tenantId),
-      }),
-      queryClient.invalidateQueries({
-        queryKey: privacyRouterTenantQueryKey(tenantId),
-      }),
-    ]);
-  }
-
   async function handleConfirmImport() {
     if (!file || !preview || !canConfirmImport) return;
     setBusyMode("import");
@@ -658,7 +469,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
         },
       );
       setAppliedPrefs(restoredPrefs);
-      await invalidatePostImportCaches();
+      await invalidatePostImportCaches(queryClient, tenantId);
       setCompleted(outcome.response);
     } catch (error) {
       setErrorMessage(
@@ -687,268 +498,14 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
     setTrialInitialPrompt(null);
   }
 
-  // Completed Import + Post-Import Checklist surface
   if (completed) {
-    const importedItems: AgentPackageImportedAgent[] = [];
-    if (Array.isArray(completed.agents) && completed.agents.length > 0) {
-      for (const item of completed.agents) {
-        if (item.imported_agent) importedItems.push(item.imported_agent);
-      }
-    } else if (completed.imported_agent) {
-      importedItems.push(completed.imported_agent);
-    }
-
-    const directRoomByActorId = new Map<string, string>();
-    for (const imported of importedItems) {
-      if (imported.actor_id && imported.direct_room_id) {
-        directRoomByActorId.set(imported.actor_id, imported.direct_room_id);
-      }
-    }
-
-    const firstStartable = importedItems.find(
-      (item) => item.direct_room_id && item.action !== "skipped",
-    );
-
-    const checklist = Array.isArray(completed.post_import_checklist)
-      ? completed.post_import_checklist
-      : [];
-    const groupedChecklist: readonly (readonly [
-      AgentPackageChecklistSeverity,
-      Message<string>,
-      AgentPackageChecklistItem[],
-    ])[] = [
-      [
-        "action_required",
-        m.checklistGroupActionRequired,
-        checklist.filter((item) => item.severity === "action_required"),
-      ],
-      [
-        "review",
-        m.checklistGroupReview,
-        checklist.filter((item) => item.severity === "review"),
-      ],
-      [
-        "info",
-        m.checklistGroupInfo,
-        checklist.filter((item) => item.severity === "info"),
-      ],
-    ];
-
     return (
-      <div
-        className="flex flex-col gap-6"
-        data-testid="agent-package-import-complete"
-      >
-        <div
-          className="space-y-4 rounded-2xl border border-(--app-status-success-border) bg-(--app-status-success-surface) p-5"
-          role="status"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="flex min-w-0 flex-1 items-start gap-2.5">
-              <Icon
-                className="mt-0.5 shrink-0 text-(--app-status-success-text)"
-                icon={CheckmarkCircle02Icon}
-                size={18}
-              />
-              <div className="min-w-0 flex-1">
-                <h2 className="text-sm font-semibold text-(--app-status-success-text)">
-                  {t(m.importCompleteTitle)}
-                </h2>
-                <p className="mt-0.5 text-xs leading-relaxed text-app-body">
-                  {t(m.importCompleteSubtitle)}
-                </p>
-                {appliedPrefs.length > 0 ? (
-                  <p className="mt-1 text-xs font-medium text-(--app-status-success-text)">
-                    {t(m.importClientPrefsApplied)}
-                  </p>
-                ) : null}
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {firstStartable?.direct_room_id ? (
-                <Button
-                  data-testid="agent-package-start-chatting-primary"
-                  onClick={() =>
-                    void navigate(
-                      `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(firstStartable.direct_room_id!)}/chat`,
-                    )
-                  }
-                  size="compact"
-                  tone="primary"
-                  type="button"
-                >
-                  <Icon icon={BubbleChatIcon} size={13} />
-                  {t(m.startChattingAction)}
-                </Button>
-              ) : null}
-              <Button
-                onClick={resetAll}
-                size="compact"
-                tone="secondary"
-                type="button"
-              >
-                {t(m.importAnotherAction)}
-              </Button>
-            </div>
-          </div>
-
-          {importedItems.length > 0 ? (
-            <div className="divide-y divide-border/60 rounded-xl border border-border/70 bg-card">
-              {importedItems.map((agent) => {
-                const actionLabel =
-                  agent.action === "merged"
-                    ? t(m.actionMerged)
-                    : agent.action === "overwritten"
-                      ? t(m.actionOverwritten)
-                      : agent.action === "skipped"
-                        ? t(m.actionSkipped)
-                        : t(m.actionCreated);
-                return (
-                  <div
-                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-                    data-testid={`imported-agent-row-${agent.actor_id}`}
-                    key={`${agent.actor_id}-${agent.name}`}
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <ActorAvatar
-                        actorId={agent.actor_id}
-                        avatarKey={agent.avatar_key}
-                        kind="agent"
-                        name={agent.name}
-                        showTitle={false}
-                        size="sm"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {agent.name}
-                          </span>
-                          <span className="rounded-md border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-foreground">
-                            {actionLabel}
-                          </span>
-                          {agent.agent_type === "anotherme" ? (
-                            <span className="rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                              {t(m.anotherMeBadge)}
-                            </span>
-                          ) : null}
-                        </div>
-                        <p className="mt-0.5 text-[11px] tabular-nums text-muted-foreground">
-                          {t(m.importedAgentStats, {
-                            skills: agent.skills_imported,
-                            reused: agent.skills_reused ?? 0,
-                            schedules: agent.schedules_imported,
-                            mcps: agent.mcp_servers_imported,
-                          })}
-                        </p>
-                      </div>
-                    </div>
-                    {agent.direct_room_id && agent.action !== "skipped" ? (
-                      <Link
-                        className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(agent.direct_room_id)}/chat`}
-                      >
-                        <Icon icon={BubbleChatIcon} size={13} />
-                        <span>{t(m.startChattingAction)}</span>
-                      </Link>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-
-        {checklist.length > 0 ? (
-          <SettingsSection
-            description={t(m.checklistDescription)}
-            title={t(m.checklistHeading)}
-          >
-            <div
-              className="space-y-4"
-              data-testid="agent-package-post-import-checklist"
-            >
-              {groupedChecklist.map(([severity, headingMsg, items]) => {
-                if (items.length === 0) return null;
-                return (
-                  <SettingsCard key={severity}>
-                    <div className="flex items-center gap-2 px-4 py-2.5">
-                      <span
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          severity === "action_required"
-                            ? "bg-primary"
-                            : severity === "review"
-                              ? "bg-(--app-status-warning-text)"
-                              : "bg-muted-foreground/60",
-                        )}
-                      />
-                      <span className="text-xs font-semibold text-foreground">
-                        {t(headingMsg)}
-                      </span>
-                      <span className="text-[11px] tabular-nums text-muted-foreground">
-                        ({items.length})
-                      </span>
-                    </div>
-                    {items.map((item, idx) => {
-                      const action = checklistActionLink(
-                        tenantId,
-                        item,
-                        directRoomByActorId,
-                      );
-                      const actionLabel =
-                        action.labelKey === "connectors"
-                          ? t(m.checklistOpenConnectors)
-                          : action.labelKey === "routines"
-                            ? t(m.checklistOpenRoutines)
-                            : action.labelKey === "channels"
-                              ? t(m.checklistOpenChannels)
-                              : action.labelKey === "settings"
-                                ? t(m.checklistOpenSettings)
-                                : action.labelKey === "models"
-                                  ? t(m.checklistOpenModels)
-                                  : t(m.checklistOpenAgent);
-                      return (
-                        <div
-                          className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
-                          key={`${item.category}-${item.agent_slug ?? "ws"}-${item.target_name ?? idx}-${idx}`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Icon
-                                className="shrink-0 text-muted-foreground"
-                                icon={CheckListIcon}
-                                size={13}
-                              />
-                              <span className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">
-                                {item.title}
-                              </span>
-                              {item.agent_name ? (
-                                <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                                  {item.agent_name}
-                                </span>
-                              ) : null}
-                            </div>
-                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-                              {item.detail}
-                            </p>
-                          </div>
-                          <Link
-                            className="inline-flex h-8 shrink-0 items-center gap-1 self-start rounded-lg border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:border-border-hover hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:self-center"
-                            to={action.to}
-                          >
-                            <span>{actionLabel}</span>
-                            <Icon icon={ArrowRight01Icon} size={12} />
-                          </Link>
-                        </div>
-                      );
-                    })}
-                  </SettingsCard>
-                );
-              })}
-            </div>
-          </SettingsSection>
-        ) : null}
-      </div>
+      <AgentPackageImportCompleteView
+        appliedPrefs={appliedPrefs}
+        completed={completed}
+        onReset={resetAll}
+        tenantId={tenantId}
+      />
     );
   }
 
@@ -1105,7 +662,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
               </span>
               <input
                 autoComplete="current-password"
-                className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className={PACKAGE_FIELD_INPUT_CLASS}
                 data-testid="import-passphrase-input"
                 maxLength={MAX_AGENT_PACKAGE_PASSPHRASE_CHARS}
                 onChange={(event) => setPassphrase(event.target.value)}
@@ -1371,7 +928,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                               {item.manifest.name}
                             </p>
                             {item.agent_type === "anotherme" ? (
-                              <span className="rounded-md border border-primary/25 bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                              <span className={PACKAGE_ANOTHER_ME_BADGE_CLASS}>
                                 {t(m.anotherMeBadge)}
                               </span>
                             ) : null}
@@ -1482,7 +1039,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                           </span>
                           <Select
                             aria-label={`${item.manifest.name} ${t(m.conflictPolicyLabel)}`}
-                            className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
+                            className={PACKAGE_SELECT_FIELD_CLASS}
                             onValueChange={(value) =>
                               updateAgentDraft(item.slug, (current) => ({
                                 ...current,
@@ -1508,7 +1065,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                               {t(m.nameOverrideLabel)}
                             </span>
                             <input
-                              className="h-9 w-full rounded-lg border border-border bg-background px-2.5 text-xs text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              className={PACKAGE_FIELD_INPUT_CLASS}
                               maxLength={120}
                               onChange={(event) =>
                                 updateAgentDraft(item.slug, (current) => ({
@@ -1744,7 +1301,7 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
                     <div className="w-full sm:w-64">
                       <Select
                         aria-label={t(m.workspaceMergePolicyLabel)}
-                        className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
+                        className={PACKAGE_SELECT_FIELD_CLASS}
                         onValueChange={(value) =>
                           setWorkspaceMergePolicy(
                             value as AgentPackageWorkspaceMergePolicy,
@@ -1903,210 +1460,6 @@ export function AgentPackageImportView({ tenantId }: { tenantId: string }) {
           tenantId={tenantId}
         />
       ) : null}
-    </div>
-  );
-}
-
-function RuntimeMatchBadge({
-  matchKind,
-}: {
-  matchKind: AgentPackageRuntimeResolutionMatchKind;
-}) {
-  const t = useT();
-  switch (matchKind) {
-    case "exact":
-    case "explicit":
-      return (
-        <span className="shrink-0 rounded-full border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2.5 py-0.5 text-[11px] font-medium text-(--app-status-success-text)">
-          {t(
-            matchKind === "explicit"
-              ? m.runtimeMatchExplicit
-              : m.runtimeMatchExact,
-          )}
-        </span>
-      );
-    case "same_harness_fallback":
-    case "cross_harness_fallback":
-      return (
-        <span className="shrink-0 rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-0.5 text-[11px] font-medium text-(--app-status-warning-text)">
-          {t(
-            matchKind === "same_harness_fallback"
-              ? m.runtimeMatchSameHarness
-              : m.runtimeMatchCrossHarness,
-          )}
-        </span>
-      );
-    case "needs_setup":
-      return (
-        <span className="shrink-0 rounded-full border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2.5 py-0.5 text-[11px] font-medium text-(--app-status-danger-text)">
-          {t(m.runtimeMatchNeedsSetup)}
-        </span>
-      );
-    default:
-      return (
-        <span className="shrink-0 rounded-full border border-border bg-muted px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-          {t(m.runtimeMatchDefault)}
-        </span>
-      );
-  }
-}
-
-function InlineRuntimeSelector({
-  computers,
-  onChange,
-  prefix,
-  value,
-}: {
-  computers: readonly AgentPackageTargetComputer[];
-  onChange: (next: TargetRuntimeDraft) => void;
-  prefix: string;
-  value: TargetRuntimeDraft;
-}) {
-  const t = useT();
-  const resolved = resolveDraftForComputer(computers, value);
-  const selectedComputer = computers.find(
-    (c) => c.computer_id === resolved.computerId,
-  );
-  const grants = Array.isArray(selectedComputer?.workspace_grants)
-    ? selectedComputer.workspace_grants
-    : [];
-  const runtimes = Array.isArray(selectedComputer?.runtimes)
-    ? selectedComputer.runtimes
-    : [];
-  const selectedRuntime = runtimes.find((r) => r.type === resolved.runtimeType);
-  const models = Array.isArray(selectedRuntime?.models)
-    ? selectedRuntime.models
-    : [];
-
-  return (
-    <div
-      className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2 lg:grid-cols-3"
-      data-testid={`inline-runtime-selector-${prefix}`}
-    >
-      <div className="space-y-1">
-        <span className="block font-medium text-foreground">
-          {t(m.runtimeTargetComputer)}
-        </span>
-        <Select
-          aria-label={t(m.runtimeTargetComputer)}
-          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
-          onValueChange={(computerId) =>
-            onChange(
-              resolveDraftForComputer(computers, {
-                computerId,
-                reasoningEffort: resolved.reasoningEffort,
-              }),
-            )
-          }
-          value={resolved.computerId ?? GLOBAL_INHERIT_VALUE}
-          variant="field"
-        >
-          {computers.map((computer) => (
-            <SelectItem key={computer.computer_id} value={computer.computer_id}>
-              {computer.display_name}
-            </SelectItem>
-          ))}
-        </Select>
-      </div>
-
-      <div className="space-y-1">
-        <span className="block font-medium text-foreground">
-          {t(m.runtimeTargetWorkspace)}
-        </span>
-        <Select
-          aria-label={t(m.runtimeTargetWorkspace)}
-          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
-          disabled={grants.length === 0}
-          onValueChange={(workspaceGrantId) =>
-            onChange({ ...resolved, workspaceGrantId })
-          }
-          value={resolved.workspaceGrantId ?? ""}
-          variant="field"
-        >
-          {grants.map((grant) => (
-            <SelectItem key={grant.grant_id} value={grant.grant_id}>
-              {grant.label || grant.grant_id}
-            </SelectItem>
-          ))}
-        </Select>
-      </div>
-
-      <div className="space-y-1">
-        <span className="block font-medium text-foreground">
-          {t(m.runtimeTargetHarness)}
-        </span>
-        <Select
-          aria-label={t(m.runtimeTargetHarness)}
-          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
-          disabled={runtimes.length === 0}
-          onValueChange={(runtimeType) => {
-            const nextRuntime = runtimes.find((r) => r.type === runtimeType);
-            const nextModel =
-              nextRuntime?.default_model ?? nextRuntime?.models?.[0];
-            onChange({
-              ...resolved,
-              runtimeType,
-              model: nextModel,
-            });
-          }}
-          value={resolved.runtimeType ?? ""}
-          variant="field"
-        >
-          {runtimes.map((runtime) => (
-            <SelectItem key={runtime.type} value={runtime.type}>
-              {runtimeDisplayLabel(runtime.type)}
-            </SelectItem>
-          ))}
-        </Select>
-      </div>
-
-      <div className="space-y-1 sm:col-span-2 lg:col-span-2">
-        <span className="block font-medium text-foreground">
-          {t(m.runtimeTargetModel)}
-        </span>
-        <Select
-          aria-label={t(m.runtimeTargetModel)}
-          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
-          disabled={models.length === 0}
-          onValueChange={(model) => onChange({ ...resolved, model })}
-          value={resolved.model ?? ""}
-          variant="field"
-        >
-          {models.map((model) => (
-            <SelectItem key={model} value={model}>
-              {model}
-            </SelectItem>
-          ))}
-        </Select>
-      </div>
-
-      <div className="space-y-1">
-        <span className="block font-medium text-foreground">
-          {t(m.runtimeTargetEffort)}
-        </span>
-        <Select
-          aria-label={t(m.runtimeTargetEffort)}
-          className="h-9 w-full rounded-lg border border-input bg-background px-2.5 text-xs"
-          onValueChange={(effort) =>
-            onChange({
-              ...resolved,
-              reasoningEffort:
-                effort === DEFAULT_EFFORT_VALUE ? undefined : effort,
-            })
-          }
-          value={resolved.reasoningEffort || DEFAULT_EFFORT_VALUE}
-          variant="field"
-        >
-          <SelectItem value={DEFAULT_EFFORT_VALUE}>
-            {t(m.runtimeEffortDefault)}
-          </SelectItem>
-          {EFFORT_OPTIONS.map((effort) => (
-            <SelectItem key={effort} value={effort}>
-              {effort}
-            </SelectItem>
-          ))}
-        </Select>
-      </div>
     </div>
   );
 }

@@ -2,7 +2,11 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import type { SaveDialogOptions, SaveDialogReturnValue } from "electron";
+import type {
+  BaseWindow,
+  SaveDialogOptions,
+  SaveDialogReturnValue,
+} from "electron";
 
 import type {
   DesktopAgentPackageRevealResult,
@@ -180,4 +184,28 @@ export class AgentPackages implements AgentPackagesHost {
       };
     }
   }
+}
+
+export function createWindowAgentPackages(
+  downloadsDir: string,
+  showSave: {
+    showSaveDialog(
+      window: BaseWindow,
+      options: SaveDialogOptions,
+    ): Promise<SaveDialogReturnValue>;
+    showSaveDialog(options: SaveDialogOptions): Promise<SaveDialogReturnValue>;
+  },
+  showItemInFolder: (targetPath: string) => void,
+  getWindow: () => BaseWindow | undefined,
+): AgentPackages {
+  return new AgentPackages({
+    downloadsDir,
+    showSaveDialog: (options) => {
+      const parent = getWindow();
+      return parent && !parent.isDestroyed?.()
+        ? showSave.showSaveDialog(parent, options)
+        : showSave.showSaveDialog(options);
+    },
+    showItemInFolder,
+  });
 }
