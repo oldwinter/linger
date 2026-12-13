@@ -513,13 +513,43 @@ export const wikiMessages = defineMessages("wiki", {
   proposalsPanelDescription:
     "Review cited updates suggested by specialized Agents before merging them into your Wiki.",
   proposalsProposedBy: "Proposed by {author}",
-  proposalsTargetPage: "Target page: {page}",
+  proposalsUnknownAuthor: "Agent",
+  proposalsTargetPageLabel: "Target page:",
+  proposalsNewPageBadge: "New page",
+  proposalsUpdatePageBadge: "Update page",
   proposalsSectionLabel: "Section: {section}",
   proposalsSourcesLabel: "Sources:",
   proposalsAcceptAction: "Accept & merge",
   proposalsAcceptingAction: "Merging…",
   proposalsRejectAction: "Reject",
   proposalsRejectingAction: "Rejecting…",
+  proposalsAddNoteAction: "Add note",
+  proposalsHideNoteAction: "Hide note",
+  proposalsDecisionNoteLabel: "Decision note (optional)",
+  proposalsDecisionNotePlaceholder:
+    "Add context for the approval or rejection…",
+  proposalsDismissNotice: "Dismiss notice",
+  proposalsRetryAction: "Retry",
+  proposalsLoadFailed: "Could not load pending Agent Wiki proposals.",
+  proposalsPanelRenderError:
+    "Could not render Agent Wiki proposals. Refresh the page to try again.",
+  proposalsConflictError:
+    "This proposal was already decided elsewhere. The list has been refreshed.",
+  proposalsAnnotationLimitError:
+    "Annotation limit reached. Remove an old pinned fact or correction before accepting more proposals.",
+  proposalsFilterPending: "Pending",
+  proposalsFilterAccepted: "Accepted",
+  proposalsFilterRejected: "Rejected",
+  proposalsEmptyHistory: "No proposals in this status yet.",
+  proposalsStatusPending: "Pending",
+  proposalsStatusAccepted: "Accepted",
+  proposalsStatusRejected: "Rejected",
+  proposalsSidebarEntry: "Proposals",
+  proposalsCurationPendingLink: {
+    one: "{count} pending Agent proposal for this page",
+    other: "{count} pending Agent proposals for this page",
+  },
+  proposalsCurationReviewAction: "Review proposals",
   proposalsAcceptedNotice:
     'Merged "{title}" into Wiki curation and queued an incremental refresh.',
   proposalsAcceptedNoRefreshNotice:
@@ -532,4 +562,5 @@ export const wikiMessages = defineMessages("wiki", {
   proposalsKindAddRunbook: "Runbook",
   proposalsKindAddIdea: "Idea",
   proposalsKindCorrection: "Correction",
+  proposalsKindFallback: "Proposal",
 });

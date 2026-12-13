@@ -25,9 +25,11 @@ const (
 // WikiContextCandidate holds one published Personal Wiki page eligible for
 // automatic mounting into a newly created delegated Task brief.
 type WikiContextCandidate struct {
-	PageKey   string
-	Content   string
-	UpdatedAt time.Time
+	PageKey    string
+	Title      string
+	Content    string
+	SearchText string
+	UpdatedAt  time.Time
 }
 
 var wikiContextStopWords = map[string]struct{}{
@@ -116,9 +118,11 @@ func MountPersonalWikiContextInTx(
 	candidates := make([]WikiContextCandidate, 0, len(rows))
 	for _, row := range rows {
 		candidates = append(candidates, WikiContextCandidate{
-			PageKey:   row.PageKey,
-			Content:   row.SearchText,
-			UpdatedAt: row.UpdatedAt.Time.UTC(),
+			PageKey:    row.PageKey,
+			Title:      row.DocumentTitle,
+			Content:    row.Content,
+			SearchText: row.SearchText,
+			UpdatedAt:  row.UpdatedAt.Time.UTC(),
 		})
 	}
 	block, mounted := SelectAndFormatWikiContextPages(normalizedSelector, taskName, requirement, candidates, blockBudget)
@@ -187,14 +191,20 @@ func SelectAndFormatWikiContextPages(
 
 		content := strings.TrimSpace(cand.Content)
 		if content == "" {
+			content = strings.TrimSpace(cand.SearchText)
+		}
+		if content == "" {
 			continue
 		}
 		lowerKey := strings.ToLower(canonicalKey)
 		collection := firstPathSegment(lowerKey)
 		slug := lastPathSegment(lowerKey)
-		title := extractWikiContextTitle(canonicalKey, content)
+		title := extractWikiContextTitle(canonicalKey, cand.Title, content)
 		lowerTitle := strings.ToLower(title)
 		lowerContent := strings.ToLower(content)
+		if searchText := strings.TrimSpace(cand.SearchText); searchText != "" && searchText != content {
+			lowerContent += "\n" + strings.ToLower(searchText)
+		}
 
 		score := 0
 		if !autoMode {
@@ -344,8 +354,15 @@ func wikiCollectionPriority(collection string) int {
 	}
 }
 
-func extractWikiContextTitle(canonicalKey, content string) string {
-	for _, line := range strings.Split(content, "\n") {
+func extractWikiContextTitle(canonicalKey, explicitTitle, content string) string {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	startIdx := 0
+	if len(lines) > 1 && strings.TrimSpace(lines[0]) == "---" {
+		if closeIdx := findClosingFrontmatterDelimiter(lines); closeIdx > 0 {
+			startIdx = closeIdx + 1
+		}
+	}
+	for _, line := range lines[startIdx:] {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "# ") {
 			title := strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
@@ -354,7 +371,20 @@ func extractWikiContextTitle(canonicalKey, content string) string {
 			}
 		}
 	}
+	if cleaned := cleanWikiDocumentTitle(explicitTitle); cleaned != "" {
+		return truncateWikiContextRunes(cleaned, 100)
+	}
 	return lastPathSegment(canonicalKey)
+}
+
+func cleanWikiDocumentTitle(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.TrimSuffix(trimmed, ".md")
+	trimmed = strings.TrimSuffix(trimmed, ".MD")
+	return strings.TrimSpace(trimmed)
 }
 
 func compactWikiContextExcerpt(content string, maxRunes int) string {

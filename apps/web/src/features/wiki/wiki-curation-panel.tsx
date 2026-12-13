@@ -4,14 +4,18 @@ import {
   Delete02Icon,
   PencilEdit01Icon,
   PinIcon,
+  SparklesIcon,
   Undo02Icon,
   ViewOffIcon,
 } from "@hugeicons/core-free-icons";
+import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Icon } from "@/components/ui/icon";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubWikiPageAnnotation,
   TeamHubWikiPageAnnotationKind,
@@ -21,6 +25,8 @@ import { cn } from "@/lib/cn";
 
 import { useWikiPageAnnotations } from "./wiki-annotations-queries";
 import { isWikiPageHidden, useWikiDisplayState } from "./wiki-display-state";
+import { normalizeWikiSearchKey } from "./wiki-page-search";
+import { wikiProposalsQueryOptions } from "./wiki-proposals-panel";
 import { wikiMessages as m } from "./wiki.messages";
 
 type ComposerMode =
@@ -47,8 +53,23 @@ export function WikiCurationPanel({
   tenantId: string;
 }) {
   const t = useT();
+  const { client } = useTeamHubRuntime();
+  const inRouter = useInRouterContext();
   const display = useWikiDisplayState(tenantId);
   const annotations = useWikiPageAnnotations(tenantId, pageKey);
+  const proposalsQuery = useQuery(
+    wikiProposalsQueryOptions(client, tenantId, "pending"),
+  );
+  const normalizedPageKey = normalizeWikiSearchKey(pageKey);
+  const matchingPendingProposals = (
+    Array.isArray(proposalsQuery.data?.items) ? proposalsQuery.data.items : []
+  ).filter(
+    (proposal) =>
+      normalizeWikiSearchKey(
+        typeof proposal.page_key === "string" ? proposal.page_key : "",
+      ) === normalizedPageKey,
+  ).length;
+  const reviewHref = `/t/${encodeURIComponent(tenantId)}/library/wiki?tab=wiki`;
   const [composer, setComposer] = useState<ComposerMode>(null);
   const [targetSection, setTargetSection] = useState("");
   const [content, setContent] = useState("");
@@ -144,6 +165,33 @@ export function WikiCurationPanel({
       aria-label={t(m.curationPanelTitle)}
       className={cn("mt-6", className)}
     >
+      {matchingPendingProposals > 0 ? (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-border bg-app-surface-soft/70 px-3 py-2 text-xs">
+          <span className="inline-flex min-w-0 items-center gap-1.5 text-app-ink">
+            <Icon className="shrink-0" icon={SparklesIcon} size={13} />
+            <span className="min-w-0 break-words">
+              {t(m.proposalsCurationPendingLink, {
+                count: matchingPendingProposals,
+              })}
+            </span>
+          </span>
+          {inRouter ? (
+            <Link
+              className="shrink-0 font-medium text-app-ink underline underline-offset-2 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              to={reviewHref}
+            >
+              {t(m.proposalsCurationReviewAction)}
+            </Link>
+          ) : (
+            <a
+              className="shrink-0 font-medium text-app-ink underline underline-offset-2 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+              href={reviewHref}
+            >
+              {t(m.proposalsCurationReviewAction)}
+            </a>
+          )}
+        </div>
+      ) : null}
       <details
         className="group border-t border-app-border pt-4"
         open={annotations.items.length > 0 || composer !== null || hidden}

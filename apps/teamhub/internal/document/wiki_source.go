@@ -10,7 +10,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 // Imported mail feeds the Wiki without becoming pages the Human wrote, so it
@@ -43,13 +46,18 @@ const (
 	devSourceDocumentPrefix = "document_wiki_dev_"
 	devSourceVersionPrefix  = "document_version_wiki_dev_"
 	devSourceBindingPrefix  = "document_binding_wiki_dev_"
+
+	proposalSourceDocumentPrefix = "document_wiki_proposal_"
+	proposalSourceVersionPrefix  = "document_version_wiki_proposal_"
+	proposalSourceBindingPrefix  = "document_binding_wiki_proposal_"
 )
 
 type wikiSourceStorageConfig struct {
-	lockScope      string
-	documentPrefix string
-	versionPrefix  string
-	bindingPrefix  string
+	lockScope       string
+	documentPrefix  string
+	versionPrefix   string
+	bindingPrefix   string
+	inlineReadyText bool
 }
 
 var (
@@ -64,6 +72,13 @@ var (
 		documentPrefix: devSourceDocumentPrefix,
 		versionPrefix:  devSourceVersionPrefix,
 		bindingPrefix:  devSourceBindingPrefix,
+	}
+	proposalWikiSourceStorage = wikiSourceStorageConfig{
+		lockScope:       "proposal",
+		documentPrefix:  proposalSourceDocumentPrefix,
+		versionPrefix:   proposalSourceVersionPrefix,
+		bindingPrefix:   proposalSourceBindingPrefix,
+		inlineReadyText: true,
 	}
 )
 
@@ -186,6 +201,11 @@ func upsertWikiSourceItemInTransaction(
 		if err := ensureWikiSourceBinding(ctx, tx, storage.bindingPrefix, input.TenantID, input.OwnerActorID, wikiID, documentID); err != nil {
 			return UpsertWikiSourceResult{}, err
 		}
+		if storage.inlineReadyText {
+			if err := upsertReadyMarkdownDocumentTextTx(ctx, tx, documentID, versionID, hash, input.Content); err != nil {
+				return UpsertWikiSourceResult{}, err
+			}
+		}
 		return UpsertWikiSourceResult{DocumentID: documentID, VersionID: versionID, WikiID: wikiID}, nil
 	}
 	if errors.Is(lookupErr, pgx.ErrNoRows) {
@@ -224,6 +244,11 @@ func upsertWikiSourceItemInTransaction(
 			hash, documentID, versionID); err != nil {
 			return UpsertWikiSourceResult{}, err
 		}
+		if storage.inlineReadyText {
+			if err := upsertReadyMarkdownDocumentTextTx(ctx, tx, documentID, versionID, hash, input.Content); err != nil {
+				return UpsertWikiSourceResult{}, err
+			}
+		}
 		return UpsertWikiSourceResult{DocumentID: documentID, VersionID: versionID, WikiID: wikiID, Changed: true}, nil
 	}
 	var versionNumber int
@@ -261,7 +286,49 @@ func upsertWikiSourceItemInTransaction(
 	} else if command.RowsAffected() != 1 {
 		return UpsertWikiSourceResult{}, ErrVersionConflict
 	}
+	if storage.inlineReadyText {
+		if err := upsertReadyMarkdownDocumentTextTx(ctx, tx, documentID, nextVersionID, hash, input.Content); err != nil {
+			return UpsertWikiSourceResult{}, err
+		}
+	}
 	return UpsertWikiSourceResult{DocumentID: documentID, VersionID: nextVersionID, WikiID: wikiID, Changed: true}, nil
+}
+
+func upsertReadyMarkdownDocumentTextTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	documentID, versionID, sha256Hex string,
+	content []byte,
+) error {
+	markdown := string(content)
+	_, err := store.New(tx).UpsertDocumentText(ctx, store.UpsertDocumentTextParams{
+		Status:           "ready",
+		Markdown:         markdown,
+		MarkdownSha256:   pgtype.Text{String: sha256Hex, Valid: true},
+		SearchText:       MarkdownToSearchText(markdown),
+		LongestLineBytes: longestMarkdownLineBytes(content),
+		SourceKind:       "file_version",
+		SourceID:         versionID,
+		DocumentID:       documentID,
+	})
+	return err
+}
+
+func longestMarkdownLineBytes(content []byte) int64 {
+	var longest int64
+	start := 0
+	for i, b := range content {
+		if b == '\n' {
+			if lineLen := int64(i - start); lineLen > longest {
+				longest = lineLen
+			}
+			start = i + 1
+		}
+	}
+	if tailLen := int64(len(content) - start); tailLen > longest {
+		longest = tailLen
+	}
+	return longest
 }
 
 func ensureWikiSourceBinding(ctx context.Context, tx pgx.Tx, prefix, tenantID, actorID, wikiID, documentID string) error {

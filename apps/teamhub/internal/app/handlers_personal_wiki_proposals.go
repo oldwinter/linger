@@ -133,6 +133,10 @@ func (a *App) writePersonalWikiProposalError(c *gin.Context, action string, err 
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, document.ErrWikiAnnotationLimitReached) {
+		a.writeError(c, http.StatusConflict, "ANNOTATION_LIMIT_REACHED", "Personal Wiki annotation limit reached")
+		return true
+	}
 	if errors.Is(err, document.ErrConflict) {
 		a.writeError(c, http.StatusConflict, "CONFLICT", "Personal Wiki proposal cannot be decided in its current state")
 		return true

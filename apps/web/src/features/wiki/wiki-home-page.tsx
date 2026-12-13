@@ -68,7 +68,10 @@ import {
 } from "./wiki-page-search";
 import { useWikiHybridSearch } from "./use-wiki-hybrid-search";
 import { useWikiPageHrefs } from "./wiki-page-links";
-import { WikiProposalsPanel } from "./wiki-proposals-panel";
+import {
+  usePendingWikiProposalsCount,
+  WikiProposalsPanel,
+} from "./wiki-proposals-panel";
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
 import {
   WikiRefreshButton,
@@ -255,10 +258,12 @@ export function WikiHomePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const refresh = usePersonalWikiRefresh(tenantId);
   const collections = useWikiCollectionPages(tenantId);
+  const pendingProposalsCount = usePendingWikiProposalsCount(tenantId);
   const explicitTab = searchParams.get("tab");
   const hasWikiContent =
     refresh.refreshing ||
     collections.pages.length > 0 ||
+    pendingProposalsCount > 0 ||
     (refresh.diagnostics?.collections.total ?? 0) > 0 ||
     (collections.pending && refresh.hasPublishedWiki);
   const tab: WikiHomeTab =
@@ -334,7 +339,12 @@ export function WikiHomePage() {
                   tabIndex={selected ? 0 : -1}
                   type="button"
                 >
-                  {t(candidate.label)}
+                  <span>{t(candidate.label)}</span>
+                  {candidate.id === "wiki" && pendingProposalsCount > 0 ? (
+                    <span className="ml-1.5 inline-flex min-w-5 items-center justify-center rounded-full border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-xs font-medium leading-none text-app-ink tabular-nums">
+                      {pendingProposalsCount}
+                    </span>
+                  ) : null}
                 </button>
               );
             })}

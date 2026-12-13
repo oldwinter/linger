@@ -278,3 +278,41 @@ func TestResolvePersonalWikiMountAccessEnforcesUserArtifactOwnerBinding(t *testi
 		t.Fatalf("MountPersonalWikiContextInTx('/.md') err = %v, want ErrInvalid", err)
 	}
 }
+
+func TestWikiContextUsesMarkdownFrontmatterHeadingAndDocumentTitleFallback(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	candidates := []WikiContextCandidate{
+		{
+			PageKey: "adrs/storage-engine.md",
+			Title:   "storage-engine.md",
+			Content: "---\ntitle: Ignored FM\nupdated_at: 2026-12-13\n---\n\n# Postgres Advisory Lock Architecture\n\nAll single-writer leases use advisory transactions.",
+			// Flattened search text lacks markdown heading syntax.
+			SearchText: "Postgres Advisory Lock Architecture All single-writer leases use advisory transactions.",
+			UpdatedAt:  now,
+		},
+		{
+			PageKey:   "runbooks/fallback-plain.md",
+			Title:     "Failover Playbook.md",
+			Content:   "Flattened search text without heading marker describing failover checklist steps.",
+			UpdatedAt: now.Add(-time.Minute),
+		},
+	}
+
+	block, mounted := SelectAndFormatWikiContextPages("auto", "Audit advisory lock architecture", "Check lease handling", candidates, 2000)
+	if len(mounted) == 0 || mounted[0] != "adrs/storage-engine" {
+		t.Fatalf("mounted = %v, want adrs/storage-engine first via H1 title boost", mounted)
+	}
+	if !strings.Contains(block, "### Postgres Advisory Lock Architecture (`adrs/storage-engine`)") {
+		t.Fatalf("expected H1 heading after YAML frontmatter, got:\n%s", block)
+	}
+	if strings.Contains(block, "updated_at:") {
+		t.Fatalf("YAML frontmatter leaked into mounted context:\n%s", block)
+	}
+
+	fallbackBlock, fallbackMounted := SelectAndFormatWikiContextPages("runbooks/fallback-plain", "Task", "Req", candidates, 2000)
+	if len(fallbackMounted) != 1 || !strings.Contains(fallbackBlock, "### Failover Playbook (`runbooks/fallback-plain`)") {
+		t.Fatalf("expected cleaned document title fallback without .md suffix, got:\n%s", fallbackBlock)
+	}
+}

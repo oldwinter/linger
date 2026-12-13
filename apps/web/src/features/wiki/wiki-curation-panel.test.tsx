@@ -172,4 +172,43 @@ describe("WikiCurationPanel", () => {
       expect(screen.queryByText(translate(m.archivedBadge))).toBeNull();
     });
   });
+
+  it("shows a review link when pending Agent proposals target this page", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/proposals",
+      () => ({
+        items: [
+          {
+            content: "Update PostgreSQL requirement.",
+            created_at: "2026-12-13T01:00:00Z",
+            decision_note: "",
+            id: "wprop_page_1",
+            kind: "correction",
+            owner_actor_id: "actor_owner",
+            page_key: "Projects/LingerX.md",
+            proposer_actor_id: "actor_arch",
+            proposer_display_name: "Architecture Bot",
+            source_refs: ["PR #1115"],
+            status: "pending",
+            target_section: "Storage",
+            tenant_id: "tenant-northstar",
+            title: "PostgreSQL 17 baseline",
+            updated_at: "2026-12-13T01:00:00Z",
+          },
+        ],
+        pending_count: 1,
+      }),
+    );
+
+    renderPanel(runtime, "projects/lingerx");
+
+    expect(
+      await screen.findByText("1 pending Agent proposal for this page"),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Review proposals" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library/wiki?tab=wiki");
+  });
 });

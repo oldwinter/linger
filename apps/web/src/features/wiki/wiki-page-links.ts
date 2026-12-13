@@ -4,7 +4,7 @@ import { documentDetailPath } from "@/features/rooms/files/document-detail-route
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
-import { wikiPageKey } from "./wiki-display-state";
+import { normalizeWikiSearchKey } from "./wiki-page-search";
 
 /**
  * Wiki page keys to the Document route that opens each published page. Graph
@@ -24,7 +24,7 @@ export function wikiPageHrefs(
       : undefined;
     if (pageKey)
       hrefs.set(
-        wikiPageKey(pageKey),
+        normalizeWikiSearchKey(pageKey),
         documentDetailPath({ documentId: document.id, tenantId }),
       );
   }

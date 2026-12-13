@@ -12,6 +12,7 @@ import {
   Compass01Icon,
   Search01Icon,
   SidebarLeft01Icon,
+  SparklesIcon,
   Tag01Icon,
   UserGroupIcon,
   UserIcon,
@@ -63,6 +64,7 @@ import {
 import { wikiDocumentPath, wikiPreviewPath } from "./wiki-routes";
 import { wikiPreviewPages } from "./wiki-preview-pages";
 import { usePersonalWikiRefresh } from "./wiki-refresh";
+import { usePendingWikiProposalsCount } from "./wiki-proposals-panel";
 import { filterWikiEntries } from "./wiki-title-filter";
 import { useRecordRecentWikiPage } from "./use-recent-wiki-pages";
 import {
@@ -131,6 +133,7 @@ export function WikiDirectory({
     ? (searchParams.get("page") ?? "")
     : null;
   const refresh = usePersonalWikiRefresh(tenantId);
+  const pendingProposalsCount = usePendingWikiProposalsCount(tenantId);
   const previews = useMemo(
     () => wikiPreviewPages(refresh.preview),
     [refresh.preview],
@@ -320,6 +323,31 @@ export function WikiDirectory({
       >
         {!collection ? (
           <>
+            {pendingProposalsCount > 0 ? (
+              <Link
+                className={rowClass(
+                  location.pathname === base &&
+                    searchParams.get("tab") === "wiki",
+                )}
+                onClick={() => {
+                  setLocked(null);
+                  onFileOpen?.();
+                }}
+                to={`${base}?tab=wiki`}
+              >
+                <Icon
+                  className="shrink-0 text-app-ink"
+                  icon={SparklesIcon}
+                  size={WORKSPACE_HEADING_ICON_SIZE}
+                />
+                <span className="min-w-0 flex-1 truncate">
+                  {t(m.proposalsSidebarEntry)}
+                </span>
+                <span className="shrink-0 rounded-full border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium leading-none text-app-ink tabular-nums">
+                  {pendingProposalsCount}
+                </span>
+              </Link>
+            ) : null}
             {entries.map((entry) => {
               const current =
                 location.pathname ===

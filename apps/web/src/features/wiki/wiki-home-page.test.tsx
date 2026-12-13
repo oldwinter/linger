@@ -876,3 +876,60 @@ it("shows the first rows of each card and lets the next one peek in, out of reac
   expect(await screen.findByText("Timeline")).toBeVisible();
   expect(router.state.location.search).toBe("?day=2026-09-07");
 });
+
+it("defaults an empty Wiki with pending Agent proposals to the Wiki tab with a count badge", async () => {
+  const runtime = createTestTeamHubRuntime();
+  runtime.server.on("GET", "/v0/tenants/{tenantId}/documents", () => ({
+    items: [],
+    page: { has_more: false, next_cursor: "" },
+  }));
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/proposals",
+    () => ({
+      items: [
+        {
+          content: "Adopt River on PostgreSQL.",
+          created_at: "2026-12-13T01:00:00Z",
+          decision_note: "",
+          id: "wprop_home_1",
+          kind: "add_adr",
+          owner_actor_id: "actor_owner",
+          page_key: "adrs/river-queue",
+          proposer_actor_id: "actor_arch",
+          proposer_display_name: "Architecture Bot",
+          source_refs: ["PR #789"],
+          status: "pending",
+          target_section: "Decision",
+          tenant_id: "tenant-northstar",
+          title: "Adopt River on PostgreSQL",
+          updated_at: "2026-12-13T01:00:00Z",
+        },
+      ],
+      pending_count: 1,
+    }),
+  );
+
+  const router = createMemoryRouter(
+    [{ path: "/t/:tenantId/library/wiki", element: <WikiHomePage /> }],
+    { initialEntries: ["/t/tenant-northstar/library/wiki"] },
+  );
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <RouterProvider router={router} />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const wikiTab = await screen.findByRole("tab", { name: /^Wiki/ });
+  await waitFor(() => {
+    expect(wikiTab).toHaveAttribute("aria-selected", "true");
+  });
+  expect(wikiTab).toHaveTextContent("1");
+  expect(await screen.findByText("Adopt River on PostgreSQL")).toBeVisible();
+});
