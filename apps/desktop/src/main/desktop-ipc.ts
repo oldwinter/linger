@@ -22,7 +22,10 @@ import type { ArtifactFilesHost } from "./artifact-files.js";
 import type { ArtifactFoldersHost } from "./artifact-folders.js";
 import type { BundleStoreModule } from "./bundle-store.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
-import { registerDeferredUpgradeIpc } from "./desktop-ipc-deferred.js";
+import {
+  registerDeferredUpgradeIpc,
+  runRollbackToPreviousVersion,
+} from "./desktop-ipc-deferred.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import type { ComputerDaemonModule } from "./computer-daemon.js";
@@ -744,11 +747,6 @@ export class DesktopIpcModule implements Module {
     const orchestrator = optionalModule<ReleaseOrchestratorModule>(
       "ReleaseOrchestrator",
     );
-    const deferredUpgrade = optionalModule<
-      NonNullable<
-        Parameters<typeof registerDeferredUpgradeIpc>[0]["deferredUpgrade"]
-      >
-    >("DeferredBackgroundUpgrade");
 
     handle(IPC.settingsGet, () => settings());
     handle(IPC.settingsSet, (patch) => {
@@ -1161,14 +1159,25 @@ export class DesktopIpcModule implements Module {
         voiceIdle,
       });
     });
+    handle(IPC.updateRollbackToVersion, async (...args) => {
+      if (args.some((arg) => arg !== undefined)) {
+        ctx.log.warn("ipc.rollback_rejected_arguments", {
+          arg_count: args.length,
+        });
+        throw new Error("Rollback arguments are not allowed");
+      }
+      return runRollbackToPreviousVersion(
+        ctx,
+        updater,
+        sanitizeErrorForRenderer,
+      );
+    });
     const offDeferredUpgrade = registerDeferredUpgradeIpc({
       ctx,
       daemon,
-      updater,
-      deferredUpgrade,
+      optionalModule,
       handle,
       sendToWindow: (channel, payload) => sendToWindow(channel, payload),
-      sanitizeErrorForRenderer,
     });
     handle(IPC.aboutInfo, () => aboutInfo());
     handle(IPC.aboutRevealPath, async (rawTarget) => {
