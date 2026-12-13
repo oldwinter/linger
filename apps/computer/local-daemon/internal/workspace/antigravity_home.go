@@ -189,15 +189,34 @@ func PrepareAntigravityRuntimeHome(
 		}
 	}
 
-	tokenSource, err := readAntigravitySeedFile(sourceDir, antigravityOAuthTokenFile)
+	sourceRoot, err := openAntigravitySourceRoot(environment, sourceDir)
 	if err != nil {
 		return nil, err
 	}
-	settingsSource, err := readAntigravitySeedFile(sourceDir, antigravitySettingsFile)
+	if sourceRoot != nil {
+		defer sourceRoot.Close()
+		sourceInfo, statErr := sourceRoot.Stat(".")
+		if statErr != nil {
+			return nil, statErr
+		}
+		targetInfo, targetErr := homeRoot.Stat(appDataRel)
+		if targetErr != nil {
+			return nil, targetErr
+		}
+		if os.SameFile(sourceInfo, targetInfo) {
+			return nil, errors.New("Antigravity source resolves to the Runtime home")
+		}
+	}
+
+	tokenSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravityOAuthTokenFile)
 	if err != nil {
 		return nil, err
 	}
-	keyringMarkerSource, err := readAntigravitySeedFile(sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile))
+	settingsSource, err := readAntigravitySeedFileFromRoot(sourceRoot, antigravitySettingsFile)
+	if err != nil {
+		return nil, err
+	}
+	keyringMarkerPresent, err := checkAntigravityKeyringUnavailableMarkerInRoot(sourceRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +240,7 @@ func PrepareAntigravityRuntimeHome(
 	if err := reconcileAntigravitySettings(homeRoot, appDataRel, settingsSource, retireOnce); err != nil {
 		return nil, err
 	}
-	if err := reconcileAntigravityKeyringUnavailable(homeRoot, appDataDir, appDataRel, keyringMarkerSource, isolatedHome, retireOnce); err != nil {
+	if err := reconcileAntigravityKeyringUnavailable(homeRoot, appDataDir, appDataRel, keyringMarkerPresent, isolatedHome, retireOnce); err != nil {
 		return nil, err
 	}
 	if err := ensureAntigravityInstallationID(homeRoot, appDataRel); err != nil {
@@ -306,8 +325,20 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 			return errors.New("Antigravity source resolves to the target app data directory")
 		}
 	}
+	sourceRoot, err := openAntigravitySourceRoot(environment, sourceDir)
+	if err != nil {
+		return err
+	}
+	if sourceRoot != nil {
+		defer sourceRoot.Close()
+		if sourceInfo, statErr := sourceRoot.Stat("."); statErr == nil {
+			if targetInfo, targetErr := os.Stat(appDataDir); targetErr == nil && os.SameFile(sourceInfo, targetInfo) {
+				return errors.New("Antigravity source resolves to the target app data directory")
+			}
+		}
+	}
 	for _, name := range antigravitySeedFiles {
-		data, err := readAntigravitySeedFile(sourceDir, name)
+		data, err := readAntigravitySeedFileFromRoot(sourceRoot, name)
 		if err != nil {
 			return err
 		}
@@ -321,20 +352,36 @@ func SeedAntigravityAppDataDir(appDataDir string, environment map[string]string)
 			return wrapRuntimeHomeUnwritable("write Antigravity seed file "+name, err)
 		}
 	}
-	keyringMarker, err := readAntigravitySeedFile(sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile))
+	keyringMarkerPresent, err := checkAntigravityKeyringUnavailableMarkerInRoot(sourceRoot)
 	if err != nil {
 		return err
 	}
-	if keyringMarker != nil || AntigravityIsIsolatedHome(environment) {
+	if keyringMarkerPresent || AntigravityIsIsolatedHome(environment) {
 		cacheDir := filepath.Join(appDataDir, antigravityCacheDirName)
 		if err := privatefs.EnsureDir(cacheDir); err != nil {
 			return wrapRuntimeHomeUnwritable("prepare Antigravity cache directory", err)
 		}
-		markerData := keyringMarker
-		if markerData == nil {
-			markerData = []byte{}
+		appDataRoot, err := openProjectionRoot(appDataDir)
+		if err != nil {
+			return wrapRuntimeHomeUnwritable("open Antigravity app data directory", err)
 		}
-		if err := privatefs.WriteFile(filepath.Join(cacheDir, AntigravityKeyringUnavailableFile), markerData, false); err != nil {
+		defer appDataRoot.Close()
+		if err := localProjectionDirectory(appDataRoot, antigravityCacheDirName); err != nil {
+			return wrapRuntimeHomeUnwritable("verify Antigravity cache directory", err)
+		}
+		markerRel := filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile)
+		if destInfo, lstatErr := appDataRoot.Lstat(markerRel); lstatErr == nil {
+			if destInfo.Mode()&os.ModeSymlink != 0 {
+				if err := removeProjectionFile(appDataRoot, markerRel); err != nil {
+					return wrapRuntimeHomeUnwritable("remove unsafe Antigravity keyring unavailable symlink", err)
+				}
+			} else if destInfo.IsDir() {
+				return wrapRuntimeHomeUnwritable("write Antigravity keyring unavailable marker", errors.New("Antigravity keyring marker path must not be a directory"))
+			}
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return wrapRuntimeHomeUnwritable("stat Antigravity keyring unavailable marker", lstatErr)
+		}
+		if err := replaceProjectionFile(appDataRoot, markerRel, []byte{}); err != nil {
 			return wrapRuntimeHomeUnwritable("write Antigravity keyring unavailable marker", err)
 		}
 	}
@@ -373,8 +420,8 @@ func AntigravityCredentialRevision(environment map[string]string) string {
 		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
 	}
 
-	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)
-	writeAntigravitySeedFileHash(sum, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
+	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
+	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravityOAuthTokenFile, antigravityOAuthTokenFile)
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
@@ -412,13 +459,13 @@ func AntigravityAccountIdentityFingerprint(environment map[string]string) string
 		_, _ = fmt.Fprintf(sum, "storage\x00%s\x00keychain\x00skipped\n", baseline)
 	}
 
-	writeAntigravitySeedFileHash(sum, sourceDir, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile), antigravityKeyringMarkerRel)
-	writeAntigravityStableTokenIdentityHash(sum, sourceDir)
+	writeAntigravityKeyringMarkerHash(sum, environment, sourceDir)
+	writeAntigravityStableTokenIdentityHash(sum, environment, sourceDir)
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-func writeAntigravityStableTokenIdentityHash(sum io.Writer, sourceDir string) {
-	data, err := readAntigravitySeedFile(sourceDir, antigravityOAuthTokenFile)
+func writeAntigravityStableTokenIdentityHash(sum io.Writer, environment map[string]string, sourceDir string) {
+	data, err := readAntigravityOAuthTokenSeed(environment, sourceDir)
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityOAuthTokenFile)
@@ -446,12 +493,24 @@ func AntigravityAuthFingerprint(environment map[string]string) string {
 	credRev := AntigravityCredentialRevision(environment)
 	sum := sha256.New()
 	_, _ = fmt.Fprintf(sum, "cred\x00%s\n", credRev)
-	writeAntigravitySeedFileHash(sum, sourceDir, antigravitySettingsFile, antigravitySettingsFile)
+	writeAntigravitySeedFileHash(sum, environment, sourceDir, antigravitySettingsFile, antigravitySettingsFile)
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
-func writeAntigravitySeedFileHash(sum io.Writer, sourceDir, relPath, label string) {
-	data, err := readAntigravitySeedFile(sourceDir, relPath)
+func writeAntigravityKeyringMarkerHash(sum io.Writer, environment map[string]string, sourceDir string) {
+	present, err := checkAntigravityKeyringUnavailableMarker(environment, sourceDir)
+	switch {
+	case err != nil:
+		_, _ = fmt.Fprintf(sum, "%s\x00error\n", antigravityKeyringMarkerRel)
+	case !present:
+		_, _ = fmt.Fprintf(sum, "%s\x00absent\n", antigravityKeyringMarkerRel)
+	default:
+		_, _ = fmt.Fprintf(sum, "%s\x00present\n", antigravityKeyringMarkerRel)
+	}
+}
+
+func writeAntigravitySeedFileHash(sum io.Writer, environment map[string]string, sourceDir, relPath, label string) {
+	data, err := readAntigravitySeedFile(environment, sourceDir, relPath)
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(sum, "%s\x00error\n", label)
@@ -464,25 +523,208 @@ func writeAntigravitySeedFileHash(sum io.Writer, sourceDir, relPath, label strin
 	}
 }
 
-func readAntigravitySeedFile(sourceDir, name string) ([]byte, error) {
+func splitLocalRelSegments(rel string) ([]string, bool) {
+	clean := filepath.Clean(rel)
+	if clean == "" || !filepath.IsLocal(clean) {
+		return nil, false
+	}
+	if clean == "." {
+		return nil, true
+	}
+	raw := strings.Split(filepath.ToSlash(clean), "/")
+	out := make([]string, 0, len(raw))
+	for _, seg := range raw {
+		if seg == "" || seg == "." || seg == ".." {
+			return nil, false
+		}
+		out = append(out, seg)
+	}
+	return out, true
+}
+
+func resolveAntigravitySourceAnchor(environment map[string]string, cleanSource string) (string, []string) {
+	if environment != nil {
+		for _, candidate := range []string{
+			EnvLookup(environment, "HOME"),
+			EnvLookup(environment, "USERPROFILE"),
+			EnvLookup(environment, "ANTIGRAVITY_HOME"),
+		} {
+			if candidate == "" {
+				continue
+			}
+			cleanBase := filepath.Clean(candidate)
+			if rel, err := filepath.Rel(cleanBase, cleanSource); err == nil {
+				if segs, ok := splitLocalRelSegments(rel); ok {
+					return cleanBase, segs
+				}
+			}
+		}
+	}
+	if filepath.Base(cleanSource) == "antigravity-cli" && filepath.Base(filepath.Dir(cleanSource)) == ".gemini" {
+		parent := filepath.Dir(filepath.Dir(cleanSource))
+		if parent != "" && parent != cleanSource && parent != filepath.Dir(cleanSource) {
+			return parent, []string{".gemini", "antigravity-cli"}
+		}
+	}
+	return cleanSource, nil
+}
+
+func openRealDirRoot(dir string) (*os.Root, error) {
+	lstatInfo, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat Antigravity directory %s: %w", filepath.Base(dir), err)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("Antigravity directory %s must not be a symlink", filepath.Base(dir))
+	}
+	if lstatInfo.Mode().Type() != os.ModeDir {
+		return nil, fmt.Errorf("Antigravity directory %s must be a real directory", filepath.Base(dir))
+	}
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open Antigravity directory %s: %w", filepath.Base(dir), err)
+	}
+	openedInfo, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, fmt.Errorf("stat opened Antigravity directory %s: %w", filepath.Base(dir), err)
+	}
+	if !openedInfo.IsDir() || !os.SameFile(lstatInfo, openedInfo) {
+		_ = root.Close()
+		return nil, fmt.Errorf("Antigravity directory %s changed during open", filepath.Base(dir))
+	}
+	return root, nil
+}
+
+func openSubdirRootNoSymlink(parent *os.Root, seg string) (*os.Root, error) {
+	lstatInfo, err := parent.Lstat(seg)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("stat Antigravity directory %s: %w", seg, err)
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("Antigravity directory %s must not be a symlink", seg)
+	}
+	if lstatInfo.Mode().Type() != os.ModeDir {
+		return nil, fmt.Errorf("Antigravity directory %s must be a real directory", seg)
+	}
+	child, err := parent.OpenRoot(seg)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open Antigravity directory %s: %w", seg, err)
+	}
+	openedInfo, err := child.Stat(".")
+	if err != nil {
+		_ = child.Close()
+		return nil, fmt.Errorf("stat opened Antigravity directory %s: %w", seg, err)
+	}
+	if !openedInfo.IsDir() || !os.SameFile(lstatInfo, openedInfo) {
+		_ = child.Close()
+		return nil, fmt.Errorf("Antigravity directory %s changed during open", seg)
+	}
+	return child, nil
+}
+
+func openAntigravitySourceRoot(environment map[string]string, sourceDir string) (*os.Root, error) {
 	if sourceDir == "" {
 		return nil, nil
 	}
-	path := filepath.Join(sourceDir, name)
-	statInfo, err := os.Stat(path)
+	anchor, relDirs := resolveAntigravitySourceAnchor(environment, filepath.Clean(sourceDir))
+	cur, err := openRealDirRoot(anchor)
+	if err != nil || cur == nil {
+		return nil, err
+	}
+	for _, seg := range relDirs {
+		next, stepErr := openSubdirRootNoSymlink(cur, seg)
+		_ = cur.Close()
+		if stepErr != nil || next == nil {
+			return nil, stepErr
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func openAntigravitySeedParentInRoot(root *os.Root, name string) (*os.Root, string, bool, error) {
+	if root == nil {
+		return nil, "", false, nil
+	}
+	parts, ok := splitLocalRelSegments(name)
+	if !ok || len(parts) == 0 {
+		return nil, "", false, fmt.Errorf("Antigravity seed file %s has invalid path", name)
+	}
+	if len(parts) == 1 {
+		return root, parts[0], false, nil
+	}
+	cur := root
+	owned := false
+	for _, seg := range parts[:len(parts)-1] {
+		next, err := openSubdirRootNoSymlink(cur, seg)
+		if owned {
+			_ = cur.Close()
+		}
+		if err != nil || next == nil {
+			return nil, "", false, err
+		}
+		cur = next
+		owned = true
+	}
+	return cur, parts[len(parts)-1], owned, nil
+}
+
+func readAntigravityOAuthTokenSeed(environment map[string]string, sourceDir string) ([]byte, error) {
+	return readAntigravitySeedFile(environment, sourceDir, antigravityOAuthTokenFile)
+}
+
+func readAntigravitySeedFile(environment map[string]string, sourceDir, name string) ([]byte, error) {
+	if sourceDir == "" {
+		return nil, nil
+	}
+	sourceRoot, err := openAntigravitySourceRoot(environment, sourceDir)
+	if err != nil || sourceRoot == nil {
+		return nil, err
+	}
+	defer sourceRoot.Close()
+	return readAntigravitySeedFileFromRoot(sourceRoot, name)
+}
+
+func readAntigravitySeedFileFromRoot(sourceRoot *os.Root, name string) ([]byte, error) {
+	dirRoot, leaf, closeDir, err := openAntigravitySeedParentInRoot(sourceRoot, name)
+	if err != nil || dirRoot == nil {
+		return nil, err
+	}
+	if closeDir {
+		defer dirRoot.Close()
+	}
+
+	lstatInfo, err := dirRoot.Lstat(leaf)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("stat Antigravity seed file %s: %w", name, err)
 	}
-	if !statInfo.Mode().IsRegular() {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("Antigravity seed file %s must not be a symlink", name)
+	}
+	if !lstatInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("Antigravity seed file %s must be a regular file", name)
 	}
-	if statInfo.Size() > antigravitySeedFileLimit {
+	if lstatInfo.Size() > antigravitySeedFileLimit {
 		return nil, fmt.Errorf("Antigravity seed file %s exceeds 4 MiB", name)
 	}
-	file, err := os.Open(path)
+
+	file, err := dirRoot.OpenFile(leaf, antigravitySeedReadFlags, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -490,13 +732,21 @@ func readAntigravitySeedFile(sourceDir, name string) ([]byte, error) {
 		return nil, fmt.Errorf("read Antigravity seed file %s: %w", name, err)
 	}
 	defer file.Close()
-	info, err := file.Stat()
+
+	openedInfo, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stat opened Antigravity seed file %s: %w", name, err)
 	}
-	if !info.Mode().IsRegular() {
+	if !openedInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("Antigravity seed file %s must be a regular file", name)
 	}
+	if !os.SameFile(lstatInfo, openedInfo) {
+		return nil, fmt.Errorf("Antigravity seed file %s changed during open", name)
+	}
+	if openedInfo.Size() > antigravitySeedFileLimit {
+		return nil, fmt.Errorf("Antigravity seed file %s exceeds 4 MiB", name)
+	}
+
 	data, err := io.ReadAll(io.LimitReader(file, antigravitySeedFileLimit+1))
 	if err != nil {
 		return nil, err
@@ -508,6 +758,43 @@ func readAntigravitySeedFile(sourceDir, name string) ([]byte, error) {
 		data = []byte{}
 	}
 	return data, nil
+}
+
+func checkAntigravityKeyringUnavailableMarker(environment map[string]string, sourceDir string) (bool, error) {
+	if sourceDir == "" {
+		return false, nil
+	}
+	sourceRoot, err := openAntigravitySourceRoot(environment, sourceDir)
+	if err != nil || sourceRoot == nil {
+		return false, err
+	}
+	defer sourceRoot.Close()
+	return checkAntigravityKeyringUnavailableMarkerInRoot(sourceRoot)
+}
+
+func checkAntigravityKeyringUnavailableMarkerInRoot(sourceRoot *os.Root) (bool, error) {
+	dirRoot, leaf, closeDir, err := openAntigravitySeedParentInRoot(sourceRoot, filepath.Join(antigravityCacheDirName, AntigravityKeyringUnavailableFile))
+	if err != nil || dirRoot == nil {
+		return false, err
+	}
+	if closeDir {
+		defer dirRoot.Close()
+	}
+
+	info, err := dirRoot.Lstat(leaf)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("stat Antigravity keyring marker %s: %w", antigravityKeyringMarkerRel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("Antigravity keyring marker %s must not be a symlink", antigravityKeyringMarkerRel)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("Antigravity keyring marker %s must be a regular file", antigravityKeyringMarkerRel)
+	}
+	return true, nil
 }
 
 func antigravityAuthSourceDigest(source []byte) string {
@@ -614,13 +901,13 @@ func reconcileAntigravitySettings(homeRoot *os.Root, appDataRel string, source [
 func reconcileAntigravityKeyringUnavailable(
 	homeRoot *os.Root,
 	appDataDir, appDataRel string,
-	source []byte,
+	sourcePresent bool,
 	forceUnavailable bool,
 	retireOnce func() error,
 ) error {
 	cacheRel := filepath.Join(appDataRel, antigravityCacheDirName)
 	markerRel := filepath.Join(cacheRel, AntigravityKeyringUnavailableFile)
-	wantPresent := source != nil || forceUnavailable
+	wantPresent := sourcePresent || forceUnavailable
 
 	if !wantPresent {
 		cacheInfo, cacheErr := homeRoot.Lstat(cacheRel)
@@ -646,22 +933,24 @@ func reconcileAntigravityKeyringUnavailable(
 		return removeProjectionFile(homeRoot, markerRel)
 	}
 
-	wantData := source
-	if wantData == nil {
-		wantData = []byte{}
-	}
 	cacheInfo, cacheErr := homeRoot.Lstat(cacheRel)
+	destIsSymlink := false
 	switch {
 	case cacheErr == nil:
 		if cacheInfo.Mode()&os.ModeSymlink != 0 || !cacheInfo.IsDir() {
 			return errors.New("Antigravity cache path must be a real directory")
 		}
 		destInfo, destErr := homeRoot.Lstat(markerRel)
-		if destErr == nil && destInfo.Mode().IsRegular() && destInfo.Size() == int64(len(wantData)) {
-			if existing, err := homeRoot.ReadFile(markerRel); err == nil && bytes.Equal(existing, wantData) {
+		switch {
+		case destErr == nil:
+			if destInfo.Mode()&os.ModeSymlink != 0 {
+				destIsSymlink = true
+			} else if destInfo.IsDir() {
+				return errors.New("Antigravity keyring marker path must not be a directory")
+			} else if destInfo.Mode().IsRegular() && destInfo.Size() == 0 {
 				return nil
 			}
-		} else if destErr != nil && !errors.Is(destErr, os.ErrNotExist) {
+		case !errors.Is(destErr, os.ErrNotExist):
 			return destErr
 		}
 	case !errors.Is(cacheErr, os.ErrNotExist):
@@ -676,7 +965,12 @@ func reconcileAntigravityKeyringUnavailable(
 	if err := localProjectionDirectory(homeRoot, cacheRel); err != nil {
 		return err
 	}
-	return replaceProjectionFile(homeRoot, markerRel, wantData)
+	if destIsSymlink {
+		if err := removeProjectionFile(homeRoot, markerRel); err != nil {
+			return err
+		}
+	}
+	return replaceProjectionFile(homeRoot, markerRel, []byte{})
 }
 
 func wrapRuntimeHomeUnwritable(action string, err error) error {

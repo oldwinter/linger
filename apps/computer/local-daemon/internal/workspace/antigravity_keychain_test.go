@@ -420,11 +420,24 @@ func TestAntigravityRuntimeHomeSyncsKeyringUnavailableMarker(t *testing.T) {
 		}
 		destMarker := filepath.Join(AntigravityAppDataDir(home.Path), "cache", AntigravityKeyringUnavailableFile)
 		got, err := os.ReadFile(destMarker)
-		if err != nil || string(got) != "1" {
-			t.Fatalf("propagated marker = %q err=%v, want \"1\"", got, err)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("propagated marker = %q err=%v, want 0-byte empty marker", got, err)
 		}
 		if retires != 1 {
 			t.Fatalf("initial marker retires = %d, want 1", retires)
+		}
+		if err := home.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Repeated prepare with non-empty source marker keeps 0-byte destination without retiring.
+		retires = 0
+		home, err = PrepareAntigravityRuntimeHome(context.Background(), root, env, identity, retire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retires != 0 {
+			t.Fatalf("steady marker retires = %d, want 0", retires)
 		}
 		if err := home.Close(); err != nil {
 			t.Fatal(err)
