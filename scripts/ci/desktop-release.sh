@@ -641,18 +641,26 @@ required_installers='macos-arm64.dmg linux-x64.tar.gz windows-x64-setup.exe'
 # from the release of the version it names. Without the key the release goes
 # out without them, and no installed app is offered it.
 cmd_manifest() {
-  local dir="${1:-}" version="${2:-}" entry target suffix packages=()
+  local dir="${1:-}" version="${2:-}" entry target suffix packages=() unsigned_dry_run=false
   [[ -d "$dir" ]] || die "manifest needs the folder holding the release files"
   [[ "$version" =~ $version_pattern ]] || die "manifest needs the release version"
   rm -f "$dir/manifest.json" "$dir/manifest.json.sig"
+  if [[ "${DESKTOP_REQUIRE_UPDATE_KEY:-}" == true && "${DESKTOP_DRY_RUN_UNSIGNED_MANIFEST:-false}" == true ]]; then
+    die "DESKTOP_DRY_RUN_UNSIGNED_MANIFEST cannot be combined with DESKTOP_REQUIRE_UPDATE_KEY=true"
+  fi
   if [[ -z "${DESKTOP_UPDATE_KEY:-}" ]]; then
     if [[ "${DESKTOP_REQUIRE_UPDATE_KEY:-}" == true ]]; then
       die "DESKTOP_UPDATE_KEY_PEM is required when DESKTOP_REQUIRE_UPDATE_KEY=true (docs/desktop-release.md)"
     fi
-    echo "::warning::DESKTOP_UPDATE_KEY_PEM is not set: this release has no update manifest, so installed apps will not update to $version (docs/desktop-release.md)."
-    return 0
+    if [[ "${DESKTOP_DRY_RUN_UNSIGNED_MANIFEST:-false}" == true ]]; then
+      unsigned_dry_run=true
+    else
+      echo "::warning::DESKTOP_UPDATE_KEY_PEM is not set: this release has no update manifest, so installed apps will not update to $version (docs/desktop-release.md)."
+      return 0
+    fi
+  else
+    [[ -f "$DESKTOP_UPDATE_KEY" ]] || die "DESKTOP_UPDATE_KEY names no file"
   fi
-  [[ -f "$DESKTOP_UPDATE_KEY" ]] || die "DESKTOP_UPDATE_KEY names no file"
   for entry in $update_packages; do
     target="${entry%%:*}"
     suffix="${entry#*:}"
@@ -668,12 +676,13 @@ cmd_manifest() {
   done
   # The key file is read only here; the built-in public key decides whether
   # installed apps would accept the signature.
-  node - "$dir" "$version" "$DESKTOP_UPDATE_KEY" "$desktop/src/main/update-manifest.ts" "$app_name" "$tag_prefix" "$desktop/scripts/optional-packs-catalog.mjs" "${packages[@]}" <<'NODE' ||
+  node - "$dir" "$version" "${DESKTOP_UPDATE_KEY:-}" "$desktop/src/main/update-manifest.ts" "$app_name" "$tag_prefix" "$desktop/scripts/optional-packs-catalog.mjs" "$unsigned_dry_run" "${packages[@]}" <<'NODE' ||
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
-const [dir, version, keyFile, source, appName, tagPrefix, catalogPath, ...pairs] = process.argv.slice(2);
+const [dir, version, keyFile, source, appName, tagPrefix, catalogPath, unsignedDryRunRaw, ...pairs] = process.argv.slice(2);
+const unsignedDryRun = unsignedDryRunRaw === "true";
 const FALLBACK_CATALOG = {
   voice: {
     id: "voice",
@@ -803,6 +812,14 @@ async function loadCatalog() {
     ];
   }
   const manifest = Buffer.from(JSON.stringify(payload, null, 2) + "\n");
+  const componentSummary = payload.components
+    ? ` components=[${payload.components.map((c) => c.id).join(",")}]`
+    : "";
+  if (unsignedDryRun) {
+    fs.writeFileSync(path.join(dir, "manifest.json"), manifest);
+    console.log(`desktop-release: dry-run wrote unsigned manifest.json for ${version}: ${Object.keys(packages).sort().join(", ")}${componentSummary}`);
+    return;
+  }
   const key = crypto.createPrivateKey(fs.readFileSync(keyFile));
   const signature = crypto.sign(null, manifest, key);
   const builtIn = /-----BEGIN PUBLIC KEY-----[\s\S]+?-----END PUBLIC KEY-----/.exec(
@@ -814,9 +831,6 @@ async function loadCatalog() {
   }
   fs.writeFileSync(path.join(dir, "manifest.json"), manifest);
   fs.writeFileSync(path.join(dir, "manifest.json.sig"), signature.toString("base64") + "\n");
-  const componentSummary = payload.components
-    ? ` components=[${payload.components.map((c) => c.id).join(",")}]`
-    : "";
   console.log(`desktop-release: signed manifest.json for ${version}: ${Object.keys(packages).sort().join(", ")}${componentSummary}`);
 })().catch((error) => {
   console.error(error);
@@ -882,6 +896,8 @@ cmd_gitlab_upload() {
 # another one gh creates the tag at that repository's default branch.
 cmd_github_release() {
   local dir="${1:-}" tag="${2:-}" version="${3:-}" repo notes flags=()
+  [[ "${RELEASE_DRY_RUN:-false}" != "true" ]] ||
+    die "refusing to create or update a GitHub Release when RELEASE_DRY_RUN=true"
   [[ -d "$dir" && "$tag" == "${tag_prefix}${version}" && "$version" =~ $version_pattern ]] ||
     die "github-release needs the folder of release files, a ${tag_prefix}<version> tag and its version"
   [[ -f "$dir/SHA256SUMS.txt" ]] || die "run '$0 checksums $dir $version' first"
