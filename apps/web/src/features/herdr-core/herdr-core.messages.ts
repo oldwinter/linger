@@ -152,6 +152,13 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   launchNamePlaceholder: "e.g. reviewer",
   launchCwdLabel: "Working directory",
   launchCwdRequiredTag: "Required for isolated worktree",
+  launchProjectCwdRequiredTag: "Required",
+  launchProjectCwdRequired:
+    "Enter or choose a local project directory to launch a terminal.",
+  launchBrowseFolder: "Choose folder",
+  launchAdvancedOptions: "More options",
+  launchRunningTerminalsHeading: "Running terminals",
+  launchAttachAction: "Attach",
   launchCwdPlaceholder: "/path/to/repo",
   bindProjectHint:
     "Enter the absolute path to a project or worktree. Reopen Terminal to return to this workspace.",

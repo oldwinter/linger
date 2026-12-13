@@ -28,6 +28,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
 import {
   canResumeShell,
   terminalIdentity,
@@ -38,7 +39,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
-import { useInterfaceMode } from "@/features/rooms/interface-mode/workspace-context";
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -683,9 +684,11 @@ export function HerdrCoreWorkbench({
     cwd: string,
     onCreated?: (term: HerdrCoreTerminal, owned: boolean) => void,
     close = () => setLaunchOpen(false),
+    options?: { readonly inline?: boolean },
   ) => (
     <LaunchTerminalDialog
       defaultCwd={cwd}
+      inline={options?.inline}
       projectLaunch={directOpen}
       defaultMachine={filters.machine}
       defaultRoomId={roomId}
@@ -710,7 +713,15 @@ export function HerdrCoreWorkbench({
         !bridgeChecked &&
         !providedClient)
     )
-      return <div role="status">{t(m.loadingWorkbench)}</div>;
+      return (
+        <div
+          className="flex h-full min-h-40 flex-1 items-center justify-center gap-2 text-xs text-muted-foreground"
+          role="status"
+        >
+          <Spinner size={14} />
+          <span>{t(m.loadingWorkbench)}</span>
+        </div>
+      );
     return (
       <TerminalWorkspace
         storageKey={projectKey}

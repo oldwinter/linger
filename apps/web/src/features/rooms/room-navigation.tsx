@@ -37,6 +37,7 @@ import { isDesktopShell, useDesktopListCollapsed } from "@/app/desktop-shell";
 import { isNavItemDisabledByCoreModules } from "@/features/core-modules/core-modules";
 import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 
 const LazyAirgapCapsule = lazy(async () => ({
   default: (await import("@/features/airgap/airgap-capsule")).AirgapCapsule,
@@ -1907,9 +1908,9 @@ function RailLink({
   );
 }
 
-function roomIdFromPath(pathname: string, tenantId: string) {
+export function roomIdFromPath(pathname: string, tenantId: string) {
   const prefix = `/t/${tenantId}/rooms/`;
   if (!pathname.startsWith(prefix)) return undefined;
   const roomId = pathname.slice(prefix.length).split("/")[0];
-  return roomId ? decodeURIComponent(roomId) : undefined;
+  return roomId ? safeDecodeURIComponent(roomId) : undefined;
 }

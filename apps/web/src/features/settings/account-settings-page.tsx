@@ -136,13 +136,18 @@ function GeneralPreferencesSection({ accountId }: { accountId?: string }) {
         {mode && (
           <SettingRow
             label={t(modeMessages.mode)}
-            description={t(modeMessages.deviceOnly)}
+            description={
+              mode.preview
+                ? t(modeMessages.previewing)
+                : t(modeMessages.deviceOnly)
+            }
           >
             <Select
               align="right"
               variant="pill"
               aria-label={t(modeMessages.mode)}
-              value={mode.simple || mode.preview ? "simple" : "expert"}
+              placeholder={mode.preview ? t(modeMessages.preview) : undefined}
+              value={mode.preview ? "" : mode.simple ? "simple" : "expert"}
               onValueChange={(value) => {
                 if (value === "simple" || value === "expert")
                   mode.choose(value);

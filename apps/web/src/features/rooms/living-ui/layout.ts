@@ -50,7 +50,10 @@ export function duplicateActors(rows: readonly AgentRow[]) {
   const first = new Map<string, string>();
   const duplicates = new Set<string>();
   for (const { actor } of rows) {
-    const name = actor.display_name.normalize("NFKC").trim().toLowerCase();
+    const rawName =
+      typeof actor?.display_name === "string" ? actor.display_name : "";
+    const name = rawName.normalize("NFKC").trim().toLowerCase();
+    if (!name) continue;
     const previous = first.get(name);
     if (previous && previous !== actor.id) {
       duplicates.add(previous);

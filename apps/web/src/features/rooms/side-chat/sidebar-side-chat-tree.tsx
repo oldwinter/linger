@@ -134,7 +134,8 @@ export function SidebarSideChatList({
   const { language, t } = useTranslation();
   const locale = formatLocale(language);
 
-  if (sideChats.length === 0) return null;
+  const safeSideChats = Array.isArray(sideChats) ? sideChats : [];
+  if (safeSideChats.length === 0) return null;
 
   return (
     <ul
@@ -143,12 +144,15 @@ export function SidebarSideChatList({
       data-testid={`agent-side-chats-${parentRoomId}`}
       id={listId}
     >
-      {sideChats.map((item) => {
+      {safeSideChats.map((item) => {
         const isActive = item.id === activeRoomId;
         const isRunning = isSideChatRunning(item, runningRoomIds);
         const isFailed = !isRunning && failedRoomIds.has(item.id);
-        const hasUnread = item.unread_message_count > 0;
-        const title = item.title.trim() || t(sideChatMessages.newSideChat);
+        const unreadCount = item.unread_message_count ?? 0;
+        const hasUnread = unreadCount > 0;
+        const title =
+          (typeof item.title === "string" ? item.title : "").trim() ||
+          t(sideChatMessages.newSideChat);
         const activityIso = sideChatActivityIso(item);
         const activityLabel = formatRelativeActivityTime(
           activityIso,
@@ -161,7 +165,7 @@ export function SidebarSideChatList({
         );
         const unreadLabel = hasUnread
           ? t(roomListMessages.unreadMessages, {
-              count: item.unread_message_count,
+              count: unreadCount,
             })
           : undefined;
         const archiving = archivingId === item.id;
@@ -206,9 +210,7 @@ export function SidebarSideChatList({
                     className="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-[10px] leading-none font-medium text-(--app-unread-foreground) tabular-nums"
                     title={unreadLabel}
                   >
-                    {item.unread_message_count > 99
-                      ? "99+"
-                      : item.unread_message_count}
+                    {unreadCount > 99 ? "99+" : unreadCount}
                   </span>
                 ) : null}
                 {activityLabel ? (

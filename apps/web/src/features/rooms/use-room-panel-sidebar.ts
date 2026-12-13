@@ -38,9 +38,16 @@ export function useRoomPanelSidebar({
   const setPanelOpen = temporary ? setTemporaryOpen : setExpertOpen;
   const lastLayout = useRef(layout);
   useLayoutEffect(() => {
+    if (
+      lastLayout.current === "preview" &&
+      layout === "expert" &&
+      temporaryOpen
+    ) {
+      setExpertOpen(true);
+    }
     if (lastLayout.current !== layout) setTemporaryOpen(false);
     lastLayout.current = layout;
-  }, [layout]);
+  }, [layout, temporaryOpen]);
   const [panelTabRevision, setPanelTabRevision] = useState(0);
   const panelVisible = panelOpen && !profileOpen;
   const [sidebarMounted, setSidebarMounted] = useState(panelVisible);

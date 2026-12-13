@@ -66,6 +66,7 @@ import type {
 import { useGlobalSearchShortcut } from "@/features/search/search-shortcut";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
+import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 import type {
   TeamHubCurrentIdentity,
   TeamHubRoomListItem,
@@ -80,8 +81,10 @@ import { routeLayoutKey } from "./route-layout-key";
 import { pickLandingRoom, readLastRoom } from "./last-room";
 import { InterfaceContext } from "./interface-mode/workspace-context";
 import { useInterfacePreferences } from "./interface-mode/use-interface-preferences";
+import { useInterfaceReturnToChat } from "./interface-mode/use-return-to-chat";
 import {
   PreviewBar,
+  SimpleNonChatBar,
   ComposerTools,
   Invitation,
 } from "./interface-mode/mode-controls";
@@ -627,7 +630,15 @@ function RoomShellContent({
   const roomOpen = Boolean(activeRoom);
   const inChat = !!useMatch("/t/:tenantId/rooms/:roomId/chat");
   const preferences = useInterfacePreferences(identity.account.id);
-  const simpleChat = preferences.simple && inChat;
+  const simpleMode = preferences.simple;
+  const { exploreWorkspace, returnToChat } = useInterfaceReturnToChat({
+    accountId: identity.account.id,
+    anotherMeRoomId,
+    inChat,
+    preferences,
+    rooms,
+    tenantId,
+  });
   const desktopMode = preferences.simple ? "simple" : "expert";
   const chooseInterfaceMode = preferences.choose;
   useEffect(() => {
@@ -794,7 +805,7 @@ function RoomShellContent({
     },
   );
   const syncMobileDrawerForActionCenter = useCallback(() => {
-    if (simpleChat) {
+    if (simpleMode) {
       setMobileNavigationOpen(false);
     } else if (
       typeof window !== "undefined" &&
@@ -803,7 +814,7 @@ function RoomShellContent({
     ) {
       setMobileNavigationOpen(true);
     }
-  }, [simpleChat]);
+  }, [simpleMode]);
   useActionCenterShortcut(
     () => {
       if (actionCenterOpen) {
@@ -1017,7 +1028,7 @@ function RoomShellContent({
       if (switchableRooms.length === 0) return;
       const roomMatch = location.pathname.match(/^\/t\/[^/]+\/rooms\/([^/]+)/);
       const currentRoomId = roomMatch?.[1]
-        ? decodeURIComponent(roomMatch[1])
+        ? safeDecodeURIComponent(roomMatch[1])
         : undefined;
       const currentIndex = currentRoomId
         ? switchableRooms.findIndex((room) => room.id === currentRoomId)
@@ -1134,7 +1145,7 @@ function RoomShellContent({
           />
           <div
             data-interface={
-              simpleChat ? "simple" : preferences.preview ? "preview" : "expert"
+              simpleMode ? "simple" : preferences.preview ? "preview" : "expert"
             }
             className="app-shell relative flex h-dvh min-h-0 flex-col overflow-hidden bg-app-canvas text-app-ink"
             inert={inert}
@@ -1181,7 +1192,7 @@ function RoomShellContent({
                 onOpenSearch={openGlobalSearch}
                 pendingPathname={navigation.location?.pathname}
                 rooms={rooms}
-                simpleChat={simpleChat}
+                simpleChat={simpleMode}
                 anotherMeRoomId={anotherMeRoomId}
                 navigationStatus={navigationStatus}
                 tenant={tenant}
@@ -1227,6 +1238,7 @@ function RoomShellContent({
                   </div>
                 ) : null}
                 <div className="app-page-card flex min-h-0 min-w-0 flex-1 flex-col">
+                  <SimpleNonChatBar />
                   {onConnectComputer ? (
                     <div
                       className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-4 py-2 text-xs text-foreground"
@@ -1370,6 +1382,8 @@ function RoomShellContent({
     <InterfaceContext
       value={{
         ...preferences,
+        explore: exploreWorkspace,
+        returnToChat,
         ComposerTools,
         Invitation,
         anotherMeRoomId,

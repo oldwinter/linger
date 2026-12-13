@@ -45,8 +45,17 @@ import type { Message } from "@/i18n/messages";
 
 import { resolveHelperProfile } from "@/features/helpers/profile";
 import { helperUiMsg } from "@/features/helpers/ui.messages";
+import { crewEntryMessages } from "@/features/crew/crew-entry.messages";
+import { onboardingLxEntryMessages } from "../onboarding-lx/onboarding-lx-entry.messages";
+import { modeMessages } from "@/features/rooms/interface-mode/mode.messages";
 import { searchMessages as m } from "./global-search.messages";
-import type { SearchTarget, SearchTargetActor } from "./global-search-recent";
+import type {
+  SearchCommandAction,
+  SearchTarget,
+  SearchTargetActor,
+} from "./global-search-recent";
+
+export type { SearchCommandAction };
 
 /** "people" is the Members scope: the Agents a Human can open a Direct Room with. */
 export type GlobalSearchTab =
@@ -138,16 +147,6 @@ export const QUERY_RECORD_DELAY_MS = 800;
 export const HIGHLIGHT_MAX_LENGTH = 200;
 /** A message row shows a preview, not the whole Message. */
 const MESSAGE_PREVIEW_LENGTH = 300;
-
-export type SearchCommandAction =
-  | "cycle-theme"
-  | "new-helper"
-  | "new-room"
-  | "open-action-center"
-  | "toggle-airgap"
-  | "toggle-sidebar"
-  | "world-radio-roam"
-  | "world-radio-toggle";
 
 export interface SearchCommand {
   action?: SearchCommandAction;
@@ -516,9 +515,19 @@ export function buildSearchPlaces(
   ];
 }
 
+export interface SearchCommandInterfaceContext {
+  readonly direct: boolean;
+  readonly hasCrewOrganizer?: boolean;
+  readonly hasOnboarding?: boolean;
+  readonly inChat: boolean;
+  readonly preview: boolean;
+  readonly simple: boolean;
+}
+
 export interface SearchCommandOptions {
   readonly airgapAvailable?: boolean;
   readonly airgapEnabled?: boolean;
+  readonly interfaceMode?: SearchCommandInterfaceContext;
 }
 
 /** Executable command-palette actions matched during search. */
@@ -530,7 +539,166 @@ export function buildSearchCommands(
   const encodedTenant = encodeURIComponent(tenantId);
   const airgapAvailable = options?.airgapAvailable ?? true;
   const airgapEnabled = options?.airgapEnabled ?? false;
+  const interfaceMode = options?.interfaceMode;
+  const hideSidebarToggle = interfaceMode?.simple === true;
+  const interfaceCommands: SearchCommand[] = [];
+  if (interfaceMode) {
+    if (interfaceMode.simple || interfaceMode.preview) {
+      interfaceCommands.push({
+        action: "interface-mode-expert",
+        detail: t(modeMessages.mode),
+        id: "interface-mode-expert",
+        keywords: [
+          "expert",
+          "expert mode",
+          "interface",
+          "mode",
+          "workspace",
+          "full",
+          "\u4e13\u5bb6",
+          "\u4e13\u5bb6\u6a21\u5f0f",
+          "\u754c\u9762\u6a21\u5f0f",
+          "\u6a21\u5f0f",
+          "\u5b8c\u6574\u5de5\u4f5c\u53f0",
+        ],
+        title: t(modeMessages.switchToExpert),
+      });
+    }
+    if (!interfaceMode.simple) {
+      interfaceCommands.push({
+        action: "interface-mode-simple",
+        detail: t(modeMessages.mode),
+        id: "interface-mode-simple",
+        keywords: [
+          "simple",
+          "simple mode",
+          "minimal",
+          "interface",
+          "mode",
+          "chat",
+          "\u6781\u7b80",
+          "\u6781\u7b80\u6a21\u5f0f",
+          "\u7b80\u6d01",
+          "\u754c\u9762\u6a21\u5f0f",
+          "\u6a21\u5f0f",
+        ],
+        title: t(modeMessages.switchToSimple),
+      });
+    }
+    if (interfaceMode.simple && !interfaceMode.preview) {
+      interfaceCommands.push({
+        action: "interface-mode-preview",
+        detail: t(modeMessages.mode),
+        id: "interface-mode-preview",
+        keywords: [
+          "preview",
+          "preview expert",
+          "explore",
+          "expert",
+          "workspace",
+          "\u9884\u89c8",
+          "\u9884\u89c8\u4e13\u5bb6\u6a21\u5f0f",
+          "\u770b\u770b\u5b8c\u6574\u5de5\u4f5c\u53f0",
+        ],
+        title: t(modeMessages.preview),
+      });
+    }
+    if (interfaceMode.hasCrewOrganizer) {
+      interfaceCommands.push({
+        action: "organize-crew",
+        detail: t(modeMessages.mode),
+        id: "organize-crew",
+        keywords: [
+          "crew",
+          "organize",
+          "agents",
+          "helpers",
+          "\u6574\u7406\u6211\u7684\u73ed\u5e95",
+          "\u73ed\u5e95",
+        ],
+        title: t(crewEntryMessages.organizeMyCrew),
+      });
+    }
+    if (interfaceMode.hasOnboarding) {
+      interfaceCommands.push(
+        {
+          action: "pair-phone",
+          detail: t(modeMessages.mode),
+          id: "pair-phone",
+          keywords: [
+            "pair",
+            "phone",
+            "mobile",
+            "qr",
+            "\u914d\u5bf9\u624b\u673a",
+            "\u624b\u673a",
+          ],
+          title: t(onboardingLxEntryMessages.pairPhoneLabel),
+        },
+        {
+          action: "open-guide",
+          detail: t(modeMessages.mode),
+          id: "open-guide",
+          keywords: [
+            "guide",
+            "onboarding",
+            "walkthrough",
+            "\u65b0\u624b\u4e0a\u624b\u5f15\u5bfc",
+            "\u5f15\u5bfc",
+          ],
+          title: t(onboardingLxEntryMessages.guideLabel),
+        },
+      );
+    }
+    if (interfaceMode.inChat) {
+      interfaceCommands.push(
+        {
+          action: "room-tool-routines",
+          detail: t(m.quickActions),
+          id: "room-tool-routines",
+          keywords: [
+            "automations",
+            "routines",
+            "schedule",
+            "\u81ea\u52a8\u5316",
+            "\u5b9a\u65f6",
+          ],
+          title: t(modeMessages.routines),
+        },
+        {
+          action: "room-tool-agent-tasks",
+          detail: t(m.quickActions),
+          id: "room-tool-agent-tasks",
+          keywords: ["tasks", "agent tasks", "\u4efb\u52a1"],
+          title: t(modeMessages.agentTasks),
+        },
+        {
+          action: "room-tool-terminals",
+          detail: t(m.quickActions),
+          id: "room-tool-terminals",
+          keywords: ["terminals", "shell", "pty", "console", "\u7ec8\u7aef"],
+          title: t(modeMessages.terminals),
+        },
+      );
+      if (!interfaceMode.direct) {
+        interfaceCommands.push({
+          action: "room-tool-collaboration",
+          detail: t(m.quickActions),
+          id: "room-tool-collaboration",
+          keywords: [
+            "collaboration",
+            "multi-agent",
+            "team",
+            "\u591a agent \u534f\u4f5c",
+            "\u534f\u4f5c",
+          ],
+          title: t(modeMessages.collaboration),
+        });
+      }
+    }
+  }
   return [
+    ...interfaceCommands,
     {
       action: "new-helper",
       detail: t(helperUiMsg.createHelperTitle),
@@ -642,21 +810,25 @@ export function buildSearchCommands(
       ],
       title: t(m.actionOpenActionCenter),
     },
-    {
-      action: "toggle-sidebar",
-      detail: t(m.actionToggleSidebarDetail),
-      id: "toggle-sidebar",
-      keywords: [
-        "sidebar",
-        "panel",
-        "collapse",
-        "expand",
-        "toggle",
-        "\u5207\u6362\u4fa7\u680f",
-        "\u6298\u53e0\u4fa7\u680f",
-      ],
-      title: t(m.actionToggleSidebar),
-    },
+    ...(hideSidebarToggle
+      ? []
+      : [
+          {
+            action: "toggle-sidebar" as const,
+            detail: t(m.actionToggleSidebarDetail),
+            id: "toggle-sidebar",
+            keywords: [
+              "sidebar",
+              "panel",
+              "collapse",
+              "expand",
+              "toggle",
+              "\u5207\u6362\u4fa7\u680f",
+              "\u6298\u53e0\u4fa7\u680f",
+            ],
+            title: t(m.actionToggleSidebar),
+          },
+        ]),
     {
       action: "cycle-theme",
       detail: t(m.actionToggleAppearanceDetail),
@@ -798,13 +970,35 @@ export function buildSearchCommands(
 export function buildStartViewQuickCommands(
   tenantId: string,
   t: Translate = translate,
+  options?: { readonly interfaceMode?: SearchCommandInterfaceContext },
 ): {
   actions: SearchCommand[];
   navigation: SearchCommand[];
 } {
   const encodedTenant = encodeURIComponent(tenantId);
+  const interfaceMode = options?.interfaceMode;
+  const modeQuickActions: SearchCommand[] = interfaceMode
+    ? interfaceMode.simple
+      ? [
+          {
+            action: "interface-mode-expert",
+            detail: t(modeMessages.mode),
+            id: "interface-mode-expert",
+            title: t(modeMessages.switchToExpert),
+          },
+        ]
+      : [
+          {
+            action: "interface-mode-simple",
+            detail: t(modeMessages.mode),
+            id: "interface-mode-simple",
+            title: t(modeMessages.switchToSimple),
+          },
+        ]
+    : [];
   return {
     actions: [
+      ...modeQuickActions,
       {
         action: "new-room",
         detail: t(m.actionNewRoomDetail),

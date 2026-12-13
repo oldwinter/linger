@@ -446,6 +446,19 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "toggle-sidebar") return Compass01Icon;
   if (id === "toggle-airgap") return LockIcon;
   if (id === "core-modules") return Layers01Icon;
+  if (
+    id === "interface-mode-expert" ||
+    id === "interface-mode-simple" ||
+    id === "interface-mode-preview"
+  )
+    return Layers01Icon;
+  if (id === "organize-crew") return SparklesIcon;
+  if (id === "pair-phone") return SmartPhone01Icon;
+  if (id === "open-guide") return Compass01Icon;
+  if (id === "room-tool-routines") return Clock01Icon;
+  if (id === "room-tool-agent-tasks") return DashboardSquare01Icon;
+  if (id === "room-tool-terminals") return LaptopIcon;
+  if (id === "room-tool-collaboration") return SparklesIcon;
   return Compass01Icon;
 }
 

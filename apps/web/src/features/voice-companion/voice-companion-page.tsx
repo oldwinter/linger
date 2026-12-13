@@ -160,70 +160,132 @@ function countsFromInput(input: BriefingInput): BriefingContextCounts {
   };
 }
 
+function safeArray<T>(value: readonly T[] | null | undefined): readonly T[] {
+  return Array.isArray(value) ? value : [];
+}
+
 function mapServerBriefingContext(
-  ctx: ServerBriefingContext,
+  ctx: ServerBriefingContext | null | undefined,
 ): HydratedBriefingContext {
-  const trimmedDateLabel = ctx.date_label?.trim();
+  const trimmedDateLabel =
+    typeof ctx?.date_label === "string" ? ctx.date_label.trim() : "";
+  const listenerName =
+    typeof ctx?.listener_name === "string" && ctx.listener_name
+      ? ctx.listener_name
+      : undefined;
   const input: BriefingInput = {
     ...(trimmedDateLabel ? { dateLabel: trimmedDateLabel } : {}),
-    ...(ctx.listener_name ? { listenerName: ctx.listener_name } : {}),
-    awayRecap: ctx.away_recap.map((item) => ({
-      roomName: item.room_name,
-      summary: item.summary,
-      ...(item.unread_count !== undefined
-        ? { unreadCount: item.unread_count }
-        : {}),
-      ...(item.highlighted_by ? { highlightedBy: item.highlighted_by } : {}),
-    })),
-    calendarEvents: ctx.calendar_events.map((event) => ({
-      title: event.title,
-      startTime: event.start_time,
-      ...(event.end_time ? { endTime: event.end_time } : {}),
-      ...(event.location ? { location: event.location } : {}),
-      ...(event.attendees ? { attendees: event.attendees } : {}),
-      ...(event.notes ? { notes: event.notes } : {}),
-    })),
-    meetingFollowUps: ctx.meeting_follow_ups.map((item) => ({
-      meetingTitle: item.meeting_title,
-      action: item.action,
-      ...(item.owner ? { owner: item.owner } : {}),
-      ...(item.due_at ? { dueAt: item.due_at } : {}),
-      ...(item.status ? { status: item.status } : {}),
-    })),
-    pocketNotes: ctx.pocket_notes.map((note) => ({
-      ...(note.id ? { id: note.id } : {}),
-      ...(note.title ? { title: note.title } : {}),
-      content: note.content,
-      ...(note.created_at ? { createdAt: note.created_at } : {}),
-    })),
-    highlights: ctx.highlights.map((hl) => ({
-      source: hl.source,
-      summary: hl.summary,
-      ...(hl.importance ? { importance: hl.importance } : {}),
-    })),
+    ...(listenerName ? { listenerName } : {}),
+    awayRecap: safeArray(ctx?.away_recap)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      .map((item) => ({
+        roomName: typeof item.room_name === "string" ? item.room_name : "",
+        summary: typeof item.summary === "string" ? item.summary : "",
+        ...(typeof item.unread_count === "number"
+          ? { unreadCount: item.unread_count }
+          : {}),
+        ...(typeof item.highlighted_by === "string" && item.highlighted_by
+          ? { highlightedBy: item.highlighted_by }
+          : {}),
+      })),
+    calendarEvents: safeArray(ctx?.calendar_events)
+      .filter((event): event is NonNullable<typeof event> => Boolean(event))
+      .map((event) => ({
+        title: typeof event.title === "string" ? event.title : "",
+        startTime: typeof event.start_time === "string" ? event.start_time : "",
+        ...(typeof event.end_time === "string" && event.end_time
+          ? { endTime: event.end_time }
+          : {}),
+        ...(typeof event.location === "string" && event.location
+          ? { location: event.location }
+          : {}),
+        ...(Array.isArray(event.attendees) && event.attendees.length > 0
+          ? { attendees: event.attendees }
+          : {}),
+        ...(typeof event.notes === "string" && event.notes
+          ? { notes: event.notes }
+          : {}),
+      })),
+    meetingFollowUps: safeArray(ctx?.meeting_follow_ups)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+      .map((item) => ({
+        meetingTitle:
+          typeof item.meeting_title === "string" ? item.meeting_title : "",
+        action: typeof item.action === "string" ? item.action : "",
+        ...(typeof item.owner === "string" && item.owner
+          ? { owner: item.owner }
+          : {}),
+        ...(typeof item.due_at === "string" && item.due_at
+          ? { dueAt: item.due_at }
+          : {}),
+        ...(typeof item.status === "string" && item.status
+          ? { status: item.status }
+          : {}),
+      })),
+    pocketNotes: safeArray(ctx?.pocket_notes)
+      .filter((note): note is NonNullable<typeof note> => Boolean(note))
+      .map((note) => ({
+        ...(typeof note.id === "string" && note.id ? { id: note.id } : {}),
+        ...(typeof note.title === "string" && note.title
+          ? { title: note.title }
+          : {}),
+        content: typeof note.content === "string" ? note.content : "",
+        ...(typeof note.created_at === "string" && note.created_at
+          ? { createdAt: note.created_at }
+          : {}),
+      })),
+    highlights: safeArray(ctx?.highlights)
+      .filter((hl): hl is NonNullable<typeof hl> => Boolean(hl))
+      .map((hl) => ({
+        source: typeof hl.source === "string" ? hl.source : "",
+        summary: typeof hl.summary === "string" ? hl.summary : "",
+        ...(typeof hl.importance === "string" && hl.importance
+          ? { importance: hl.importance }
+          : {}),
+      })),
   };
 
+  const serverCounts = ctx?.counts;
   return {
     input,
     counts: {
-      awayRecap: ctx.counts.away_recap,
-      calendarEvents: ctx.counts.calendar_events,
-      meetingFollowUps: ctx.counts.meeting_follow_ups,
-      pocketNotes: ctx.counts.pocket_notes,
-      highlights: ctx.counts.highlights,
+      awayRecap:
+        typeof serverCounts?.away_recap === "number"
+          ? serverCounts.away_recap
+          : input.awayRecap.length,
+      calendarEvents:
+        typeof serverCounts?.calendar_events === "number"
+          ? serverCounts.calendar_events
+          : input.calendarEvents.length,
+      meetingFollowUps:
+        typeof serverCounts?.meeting_follow_ups === "number"
+          ? serverCounts.meeting_follow_ups
+          : input.meetingFollowUps.length,
+      pocketNotes:
+        typeof serverCounts?.pocket_notes === "number"
+          ? serverCounts.pocket_notes
+          : input.pocketNotes.length,
+      highlights:
+        typeof serverCounts?.highlights === "number"
+          ? serverCounts.highlights
+          : input.highlights.length,
     },
   };
 }
 
 function mapPocketNotesFallback(
-  page: TeamHubPocketNotePage,
+  page: TeamHubPocketNotePage | null | undefined,
 ): HydratedBriefingContext {
-  const trimmedDateLabel = page.today?.trim();
+  const trimmedDateLabel =
+    typeof page?.today === "string" ? page.today.trim() : "";
   const input: BriefingInput = {
     ...EMPTY_BRIEFING_INPUT,
     ...(trimmedDateLabel ? { dateLabel: trimmedDateLabel } : {}),
-    pocketNotes: page.items
-      .filter((item) => item.text.trim().length > 0)
+    pocketNotes: safeArray(page?.items)
+      .filter(
+        (item): item is NonNullable<typeof item> =>
+          typeof item?.text === "string" && item.text.trim().length > 0,
+      )
       .slice(0, 5)
       .map((item) => ({
         id: item.date,
@@ -239,13 +301,19 @@ function mapPocketNotesFallback(
 }
 
 function findMorningBriefingRoutine(
-  routines: readonly TeamHubRoutine[] | undefined,
+  routines: readonly TeamHubRoutine[] | null | undefined,
   localizedName: string,
 ): TeamHubRoutine | undefined {
-  const normalizedLocalizedName = localizedName.trim().toLowerCase();
-  return routines?.find((routine) => {
-    const nameLower = routine.name.trim().toLowerCase();
-    const instructionLower = routine.instruction.toLowerCase();
+  if (!Array.isArray(routines)) return undefined;
+  const normalizedLocalizedName = (localizedName ?? "").trim().toLowerCase();
+  return routines.find((routine) => {
+    if (!routine) return false;
+    const nameLower = (typeof routine.name === "string" ? routine.name : "")
+      .trim()
+      .toLowerCase();
+    const instructionLower = (
+      typeof routine.instruction === "string" ? routine.instruction : ""
+    ).toLowerCase();
     return (
       nameLower === CANONICAL_MORNING_ROUTINE_NAME.toLowerCase() ||
       (normalizedLocalizedName.length > 0 &&
@@ -370,7 +438,7 @@ function VoiceCompanionPageContent({
           params: { path: { roomId: anotherMeRoomId } },
         }),
       );
-      return page.items;
+      return safeArray(page?.items);
     },
     enabled: Boolean(runtime && anotherMeRoomId),
     refetchOnWindowFocus: false,
@@ -401,7 +469,7 @@ function VoiceCompanionPageContent({
         }),
       );
       const existing = findMorningBriefingRoutine(
-        latest.items,
+        safeArray(latest?.items),
         localizedMorningRoutineName,
       );
       if (existing) {

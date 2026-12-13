@@ -10,6 +10,8 @@ import {
 import { useNavigate } from "react-router";
 
 import { helperUiMsg } from "@/features/helpers/ui.messages";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { registerVoiceSearch } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import { tenantRoomsQueryKey } from "@/features/rooms/room-queries";
 import { OPEN_ACTION_CENTER_EVENT } from "@/features/rooms/action-center/action-center-events";
@@ -63,6 +65,8 @@ export function useOpenResult({
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const t = useT();
+  const mode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
   const [openError, setOpenError] = useState<string | null>(null);
   const openingRef = useRef(false);
 
@@ -103,6 +107,56 @@ export function useOpenResult({
       if (result.command.action === "cycle-theme") {
         window.dispatchEvent(new CustomEvent("linger:cycle-theme"));
         onClose();
+        return;
+      }
+      if (result.command.action === "interface-mode-expert") {
+        onClose();
+        mode?.choose("expert");
+        return;
+      }
+      if (result.command.action === "interface-mode-simple") {
+        onClose();
+        mode?.choose("simple");
+        return;
+      }
+      if (result.command.action === "interface-mode-preview") {
+        onClose();
+        mode?.explore();
+        return;
+      }
+      if (result.command.action === "organize-crew") {
+        onClose();
+        mode?.openCrewOrganizer?.({ entry: "manual" });
+        return;
+      }
+      if (result.command.action === "pair-phone") {
+        onClose();
+        onboarding?.openPhonePairing();
+        return;
+      }
+      if (result.command.action === "open-guide") {
+        onClose();
+        onboarding?.openGuide({ mode: "revisit" });
+        return;
+      }
+      if (result.command.action === "room-tool-routines") {
+        onClose();
+        mode?.setRequest({ tool: "routines" });
+        return;
+      }
+      if (result.command.action === "room-tool-agent-tasks") {
+        onClose();
+        mode?.setRequest({ tool: "agentTasks" });
+        return;
+      }
+      if (result.command.action === "room-tool-terminals") {
+        onClose();
+        mode?.setRequest({ tool: "terminals" });
+        return;
+      }
+      if (result.command.action === "room-tool-collaboration") {
+        onClose();
+        mode?.setRequest({ tool: "collaboration" });
         return;
       }
       if (result.command.action === "new-helper") {
