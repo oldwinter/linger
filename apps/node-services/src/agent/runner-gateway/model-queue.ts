@@ -22,6 +22,9 @@ import {
   type ModelSignal,
 } from "./adaptive-limit.js";
 import {
+  logModelQueueBatchObserved,
+  logModelQueueFinished,
+  logModelQueueLatencySampled,
   logModelQueueLimitChanged,
   logModelQueueProbeFailed,
 } from "./model-queue-log.js";
@@ -454,10 +457,17 @@ export class ModelQueue {
     const active = state?.active ?? 0;
     const saturated = (state?.waiting.length ?? 0) > 0;
     const now = this.now();
-    const ended = now - (signal.type === "latency" ? signal.endedMsAgo : 0);
+    const ended =
+      now -
+      (signal.type === "latency" && Number.isFinite(signal.endedMsAgo)
+        ? Math.max(0, signal.endedMsAgo)
+        : 0);
     const started =
       signal.type === "latency"
-        ? ended - signal.latencyMs
+        ? ended -
+          (Number.isFinite(signal.latencyMs)
+            ? Math.max(0, signal.latencyMs)
+            : 0)
         : ended - OVERLOAD_CONCURRENCY_WINDOW_MS;
     const concurrency = state?.occupancy.over(
       started,
@@ -509,24 +519,12 @@ export class ModelQueue {
       }
     }
     if (latency)
-      logAgentEvent("debug", "model_queue.latency_sampled", {
-        computer_id: endpoint.computerId,
-        runtime_type: endpoint.runtimeType,
-        source: latency.source,
-        ms_per_thousand: Math.round(latency.perThousand),
-        ...(latency.baseline === undefined
-          ? {}
-          : { baseline_ms_per_thousand: Math.round(latency.baseline) }),
-        ...(latency.window === undefined
-          ? {}
-          : { window_ms_per_thousand: Math.round(latency.window) }),
-        concurrency: Math.round(concurrency.mean * 10) / 10,
-        peak_concurrency: concurrency.peak,
+      logModelQueueLatencySampled(endpoint, latency, concurrency, {
         active,
         waiting: state?.waiting.length ?? 0,
         limit: limit.value,
-        ...(limit.probing === undefined ? {} : { probing: limit.probing }),
-        ...(limit.ceiling === undefined ? {} : { ceiling: limit.ceiling }),
+        probing: limit.probing,
+        ceiling: limit.ceiling,
       });
     if (probeFailure)
       logModelQueueProbeFailed(
@@ -557,7 +555,11 @@ export class ModelQueue {
     signal: AbortSignal,
     onQueueWait?: (queueAhead: number) => void,
   ): Promise<ModelLease> {
-    signal.throwIfAborted();
+    const waitSignal =
+      work.chain && work.chain !== signal
+        ? AbortSignal.any([signal, work.chain])
+        : signal;
+    waitSignal.throwIfAborted();
     const queuedAt = this.now();
     const seq = this.#seq++;
     const state = this.#state(endpoint);
@@ -597,7 +599,7 @@ export class ModelQueue {
             this.#notifyQueuePositions(state);
           }
           this.#drainAfterAbort(state);
-          reject(signal.reason);
+          reject(waitSignal.reason);
         };
         const waiter: Waiter = {
           kind: work.kind,
@@ -606,22 +608,19 @@ export class ModelQueue {
           ...(work.batchKey ? { batchKey: work.batchKey } : {}),
           priority: value,
           seq,
-          signal,
+          signal: waitSignal,
           ...(work.chain ? { chain: work.chain } : {}),
           ...(onQueueWait ? { onQueuePosition: onQueueWait } : {}),
           lastQueueAhead: -1,
           admit: (id) => {
-            if (waiter.lastQueueAhead > 0) {
-              waiter.lastQueueAhead = 0;
-              waiter.onQueuePosition?.(0);
-            }
+            if (waiter.lastQueueAhead > 0) safeNotifyQueuePosition(waiter, 0);
             resolve(id);
           },
           reject,
           onAbort,
         };
         state.waiting.push(waiter);
-        signal.addEventListener("abort", onAbort, { once: true });
+        waitSignal.addEventListener("abort", onAbort, { once: true });
         this.#drain(state);
       });
     } finally {
@@ -792,14 +791,37 @@ export class ModelQueue {
     const queuedMs = Math.max(0, Math.round(startedAt - queuedAt));
     const nonBackground = !isBackgroundModelCall(work.kind);
     let result: ModelLeaseResult | undefined;
+    let finished = false;
     let warmUntil: number | undefined;
     let borrowers = 0;
     let suspended = false;
+    let pendingSuspend = false;
     let pendingResume:
       | { promise: Promise<void>; cancel: () => void }
       | undefined;
+    const performSuspend = () => {
+      if (finished || result || suspended || borrowers > 0) return;
+      pendingSuspend = false;
+      suspended = true;
+      state.places.finish(leaseId);
+      state.activeBatchLeases.delete(leaseId);
+      state.suspended += 1;
+      if (nonBackground) state.activeNonBackground -= 1;
+      const gate = this.#gates.get(state.key);
+      if (gate?.halfOpenLeaseId === leaseId) gate.halfOpenLeaseId = undefined;
+      if (state.batchCohort?.leases.has(leaseId)) {
+        const limit = this.#limits.get(state.key);
+        if (limit) this.#abortBatchCohort(state, limit);
+        else state.batchCohort = undefined;
+      }
+      this.#releaseProbeWaveLease(state, leaseId);
+      state.occupancy.record(this.now(), state.active);
+      this.#drain(state);
+    };
     const finish = () => {
-      if (!result || borrowers > 0) return;
+      if (finished || !result || borrowers > 0) return;
+      finished = true;
+      pendingSuspend = false;
       if (suspended) {
         state.suspended -= 1;
         this.#releaseHalfOpenLease(state, leaseId, result.outcome);
@@ -815,17 +837,14 @@ export class ModelQueue {
         this.#releaseProbeWaveLease(state, leaseId);
         state.occupancy.record(now, state.active);
       }
-      logAgentEvent("info", "model_queue.finished", {
-        kind: work.kind,
-        key: work.key.slice(0, 200),
-        computer_id: state.endpoint.computerId,
-        runtime_type: state.endpoint.runtimeType,
-        outcome: result.outcome,
-        queued_ms: queuedMs,
-        run_ms: this.now() - startedAt,
-        limit: this.#limits.get(state.key)?.value,
-        ...(result.usage === undefined ? {} : { usage: result.usage }),
-      });
+      logModelQueueFinished(
+        state.endpoint,
+        work,
+        result,
+        queuedMs,
+        this.now() - startedAt,
+        this.#limits.get(state.key)?.value,
+      );
       this.#drain(state);
     };
     return {
@@ -842,7 +861,8 @@ export class ModelQueue {
             if (!held) return;
             held = false;
             borrowers--;
-            finish();
+            if (result) finish();
+            else if (pendingSuspend && borrowers === 0) performSuspend();
           },
         };
       },
@@ -855,26 +875,18 @@ export class ModelQueue {
           }
           return;
         }
-        suspended = true;
-        state.places.finish(leaseId);
-        state.activeBatchLeases.delete(leaseId);
-        state.suspended += 1;
-        if (nonBackground) state.activeNonBackground -= 1;
-        const gate = this.#gates.get(state.key);
-        if (gate?.halfOpenLeaseId === leaseId) {
-          gate.halfOpenLeaseId = undefined;
+        if (borrowers > 0) {
+          pendingSuspend = true;
+          return;
         }
-        if (state.batchCohort?.leases.has(leaseId)) {
-          const limit = this.#limits.get(state.key);
-          if (limit) this.#abortBatchCohort(state, limit);
-          else state.batchCohort = undefined;
-        }
-        this.#releaseProbeWaveLease(state, leaseId);
-        state.occupancy.record(this.now(), state.active);
-        this.#drain(state);
+        performSuspend();
       },
       resume: (signal) => {
-        if (result || !suspended) return Promise.resolve();
+        if (result) return Promise.resolve();
+        if (!suspended) {
+          pendingSuspend = false;
+          return Promise.resolve();
+        }
         if (pendingResume) return pendingResume.promise;
         const waitSignal =
           work.chain && signal
@@ -941,6 +953,7 @@ export class ModelQueue {
       release: (outcome) => {
         if (result) return;
         result = outcome;
+        pendingSuspend = false;
         // An outstanding borrowed call still controls the model's prefix.
         if (!suspended && borrowers === 0) {
           const holdMs = this.#warmHoldMs(
@@ -1090,26 +1103,13 @@ export class ModelQueue {
         wallMs,
         now,
       });
-      logAgentEvent("debug", "model_queue.batch_observed", {
-        computer_id: state.endpoint.computerId,
-        runtime_type: state.endpoint.runtimeType,
-        mode: cohort.mode,
-        batch_key: cohort.batchKey,
-        concurrency: cohort.concurrency,
-        sample_count: cohort.completed,
-        wall_ms: wallMs,
-        outcome: decision.outcome,
-        ...(decision.batchTps === undefined
-          ? {}
-          : { batch_tps: Math.round(decision.batchTps * 10) / 10 }),
-        ...(decision.baselineTps === undefined
-          ? {}
-          : { baseline_tps: Math.round(decision.baselineTps * 10) / 10 }),
-        ...(decision.ratio === undefined
-          ? {}
-          : { ratio: Math.round(decision.ratio * 100) / 100 }),
-        limit: limit.value,
-      });
+      logModelQueueBatchObserved(
+        state.endpoint,
+        cohort,
+        wallMs,
+        decision,
+        limit.value,
+      );
       if (decision.probeFailure) {
         logModelQueueProbeFailed(
           state.endpoint,
@@ -1502,12 +1502,7 @@ export class ModelQueue {
 
   #notifyQueuePositions(state: EndpointState): void {
     for (let index = 0; index < state.waiting.length; index += 1) {
-      const waiter = state.waiting[index]!;
-      const ahead = index + 1;
-      if (waiter.onQueuePosition && ahead !== waiter.lastQueueAhead) {
-        waiter.lastQueueAhead = ahead;
-        waiter.onQueuePosition(ahead);
-      }
+      safeNotifyQueuePosition(state.waiting[index]!, index + 1);
     }
   }
 
@@ -1536,6 +1531,16 @@ export class ModelQueue {
 /** Whether a waiter is no longer asking for a place. A chain's step waits on
  * its own signal, which aborts a moment after the chain's signal does, so a
  * step of an ended chain counts as gone at once. */
+function safeNotifyQueuePosition(waiter: Waiter, ahead: number): void {
+  if (!waiter.onQueuePosition || ahead === waiter.lastQueueAhead) return;
+  waiter.lastQueueAhead = ahead;
+  try {
+    waiter.onQueuePosition(ahead);
+  } catch {
+    // Queue position observers are advisory and must never break admission.
+  }
+}
+
 function isWaiterAborted(waiter: Waiter): boolean {
   return Boolean(waiter.signal?.aborted || waiter.chain?.aborted);
 }

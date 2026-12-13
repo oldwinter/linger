@@ -316,7 +316,9 @@ export function probeHerdrCoreFast(
   const socketPath = resolveHerdrCoreSocketPath({ platform, env, homeDir });
   const running = Boolean(
     socketPath &&
-    (platform === "win32" ? exists(socketPath) : isSocket(socketPath)),
+    (platform === "win32"
+      ? hasExistingHerdrCoreState({ socketPath, session, platform, exists })
+      : isSocket(socketPath)),
   );
   const binaryPath = cachedDetection?.binaryPath ?? null;
 

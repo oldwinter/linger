@@ -150,8 +150,9 @@ func (a *App) requestContext() gin.HandlerFunc {
 		c.Set(clientAddressKey, client)
 		started := time.Now()
 		c.Next()
+		duration := time.Since(started)
 		fields := []any{"request_id", requestID, "method", c.Request.Method, "path", c.Request.URL.Path,
-			"duration_ms", time.Since(started).Milliseconds()}
+			"duration_ms", duration.Milliseconds()}
 		fields = append(fields, requestOriginFields(c.Request, peer, client)...)
 		if timings, ok := c.Get("message_read"); ok {
 			fields = append(fields, "message_read", timings)
@@ -160,10 +161,46 @@ func (a *App) requestContext() gin.HandlerFunc {
 			a.logger.Info("http request", append(fields, "outcome", "request_canceled")...)
 			return
 		}
-		if shouldLogHTTPRequest(c.Request.URL.Path, c.Writer.Status()) {
-			a.logger.Info("http request", append(fields, "status", c.Writer.Status())...)
+		status := c.Writer.Status()
+		if level, ok := httpRequestLogLevel(c.Request.Method, c.Request.URL.Path, status, duration); ok {
+			a.logger.Log(c.Request.Context(), level, "http request", append(fields, "status", status)...)
 		}
 	}
+}
+
+const slowPollingRequestThreshold = 500 * time.Millisecond
+
+func isHighFrequencyPollPath(path string) bool {
+	if path == "/v0/local/network-activity" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(path, "/v0/tenants/")
+	if !ok {
+		return false
+	}
+	tenantID, tail, ok := strings.Cut(rest, "/")
+	if !ok || tenantID == "" {
+		return false
+	}
+	switch tail {
+	case "room-activity", "agent-availability", "side-chats", "inbox/needs-you":
+		return true
+	default:
+		return false
+	}
+}
+
+func httpRequestLogLevel(method, path string, status int, duration time.Duration) (slog.Level, bool) {
+	if !shouldLogHTTPRequest(path, status) {
+		return 0, false
+	}
+	if method == http.MethodGet &&
+		isHighFrequencyPollPath(path) &&
+		status >= http.StatusOK && status < http.StatusMultipleChoices &&
+		duration < slowPollingRequestThreshold {
+		return slog.LevelDebug, true
+	}
+	return slog.LevelInfo, true
 }
 
 func shouldLogHTTPRequest(path string, status int) bool {

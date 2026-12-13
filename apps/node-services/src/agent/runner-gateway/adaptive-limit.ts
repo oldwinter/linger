@@ -311,8 +311,13 @@ export class AdaptiveLimit {
       return { outcome: "unknown" };
     }
     if (
+      !Number.isFinite(sample.sampleCount) ||
       sample.sampleCount <= 0 ||
+      !Number.isFinite(sample.wallMs) ||
       sample.wallMs <= 0 ||
+      !Number.isFinite(sample.totalInputTokens) ||
+      sample.totalInputTokens < 0 ||
+      !Number.isFinite(sample.totalOutputTokens) ||
       sample.totalOutputTokens < BATCH_MIN_OUTPUT_TOKENS * sample.sampleCount
     ) {
       if (this.#probing !== undefined && sample.concurrency === this.#probing) {
@@ -419,14 +424,16 @@ export class AdaptiveLimit {
   ): Observation {
     if (this.#isPinned) {
       if (signal.type === "overload") return {};
-      return { latency: this.#recordTelemetry(signal, endpoint.concurrency) };
+      const latency = this.#recordTelemetry(signal, endpoint.concurrency);
+      return latency ? { latency } : {};
     }
     if (this.range.strategy === "batch_tps") {
       if (signal.type === "overload") {
         return this.#observeBatchOverload(signal, endpoint.now);
       }
       this.#consecutiveTransientOverloads = 0;
-      return { latency: this.#recordTelemetry(signal, endpoint.concurrency) };
+      const latency = this.#recordTelemetry(signal, endpoint.concurrency);
+      return latency ? { latency } : {};
     }
     if (signal.type === "overload") {
       this.#settleRecoveredCeiling(endpoint.now);
@@ -456,8 +463,8 @@ export class AdaptiveLimit {
         change: this.#lower(next, "overload", endpoint.now),
       };
     }
-    const perThousand =
-      signal.latencyMs / (Math.max(signal.workTokens, MIN_WORK_TOKENS) / 1000);
+    const perThousand = normalizedPerThousand(signal);
+    if (perThousand === undefined) return {};
     let latencies = this.#latencies.get(signal.source);
     if (!latencies) {
       latencies = { baseline: [], window: [], probeWindow: [] };
@@ -480,6 +487,7 @@ export class AdaptiveLimit {
       this.#probing !== undefined &&
       signal.source === "call" &&
       baseline !== undefined &&
+      baseline > 0 &&
       peak >= this.#probing
     ) {
       const sampleRatio = perThousand / baseline;
@@ -553,7 +561,8 @@ export class AdaptiveLimit {
       ...(baseline === undefined ? {} : { baseline }),
       ...(window === undefined ? {} : { window }),
     };
-    if (baseline === undefined || window === undefined) return { latency };
+    if (baseline === undefined || baseline <= 0 || window === undefined)
+      return { latency };
     const ratio = window / baseline;
     if (ratio > LOWER_ABOVE) {
       this.abortProbe();
@@ -629,9 +638,9 @@ export class AdaptiveLimit {
   #recordTelemetry(
     signal: Extract<ModelSignal, { readonly type: "latency" }>,
     concurrency: Concurrency,
-  ): LatencySample {
-    const perThousand =
-      signal.latencyMs / (Math.max(signal.workTokens, MIN_WORK_TOKENS) / 1000);
+  ): LatencySample | undefined {
+    const perThousand = normalizedPerThousand(signal);
+    if (perThousand === undefined) return undefined;
     let latencies = this.#latencies.get(signal.source);
     if (!latencies) {
       latencies = { baseline: [], window: [], probeWindow: [] };
@@ -761,6 +770,21 @@ export class Occupancy {
       ...(target === undefined ? {} : { targetOverlap: targetMs / span }),
     };
   }
+}
+
+function normalizedPerThousand(
+  signal: Extract<ModelSignal, { readonly type: "latency" }>,
+): number | undefined {
+  if (!Number.isFinite(signal.latencyMs) || signal.latencyMs <= 0) {
+    return undefined;
+  }
+  const workTokens = Number.isFinite(signal.workTokens)
+    ? Math.max(signal.workTokens, MIN_WORK_TOKENS)
+    : MIN_WORK_TOKENS;
+  const perThousand = signal.latencyMs / (workTokens / 1000);
+  return Number.isFinite(perThousand) && perThousand > 0
+    ? perThousand
+    : undefined;
 }
 
 function keepLast(values: number[], value: number, size: number): void {
