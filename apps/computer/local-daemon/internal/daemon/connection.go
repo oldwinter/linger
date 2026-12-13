@@ -534,10 +534,12 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsDownloadSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsDownloadSource))
 	d.localModelsForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsForwardCompat))
 	d.localModelsEngineUpgrade.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsEngineUpgrade))
+	d.localHealthTuning.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalHealthTuning))
 	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.prestartRuntimeStages.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePrestartRuntimeStages))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
+	d.modelInvokeFailureCode.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeFailureCode))
 	d.localModelUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelUnavailable))
 	d.modelGatewayUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelGatewayUnavailable))
 	d.byokAuthenticationFailed.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokAuthenticationFailed))
@@ -793,6 +795,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.diagnosticsStream = nil
 		d.sentDiagnosticsRevision = 0
 		d.modelInvokeOutcomes.Store(false)
+		d.modelInvokeFailureCode.Store(false)
 		d.modelGatewayUnavailable.Store(false)
 		d.byokAuthenticationFailed.Store(false)
 		d.runtimeFailureDetail.Store(false)
@@ -832,6 +835,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelsDownloadSource.Store(false)
 		d.localModelsForwardCompat.Store(false)
 		d.localModelsEngineUpgrade.Store(false)
+		d.localHealthTuning.Store(false)
 		d.localModelUnavailable.Store(false)
 	}
 	if d.localModelsKitStream == stream {

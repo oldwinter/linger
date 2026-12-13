@@ -35,6 +35,9 @@ func (l *Library) cancelStartupRestoreLocked() {
 		delete(l.restoreCancels, id)
 		cancel()
 	}
+	if l.closed {
+		cleanupLibraryTuningState(l)
+	}
 }
 
 func (l *Library) registerRestoreContext(parent context.Context, replaceExisting bool) (context.Context, func(), error) {

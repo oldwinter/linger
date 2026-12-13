@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 
@@ -100,6 +101,7 @@ func newDaemonTelemetryCollector(
 				if ctrl := localDaemon.LocalAiControl(); ctrl != nil {
 					ctrl.CloseBenchmark()
 				}
+				localDaemon.CloseLocalHealth()
 			}
 		}
 		_ = collector.Close()
@@ -137,5 +139,11 @@ func wireDaemonTelemetryIncidentSinks(collector *systel.Collector, localDaemon *
 	}
 	if ctrl := localDaemon.LocalAiControl(); ctrl != nil {
 		ctrl.SetOnIncidentEvent(collector.RecordEvent)
+	}
+	if ttlProvider := localDaemon.LocalModelsIdleUnloadTTLProvider(); ttlProvider != nil {
+		collector.SetIdleUnloadTTLProvider(ttlProvider)
+	}
+	if err := localDaemon.InitLocalHealth(collector); err != nil {
+		slog.Warn("localhealth.init_failed", "error", err)
 	}
 }

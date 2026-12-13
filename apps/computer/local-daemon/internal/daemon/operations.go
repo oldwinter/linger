@@ -191,6 +191,14 @@ func (d *Daemon) finishOperation(ctx context.Context, command protocol.Command, 
 	if d.telemetryTracker != nil {
 		d.telemetryTracker.FinishRequest(command.OperationID)
 	}
+	opModel := nonEmptyString(spec.Model, spec.Provider)
+	opEngine := d.resolveLocalPiEngine(spec.Provider, spec.Model)
+	switch terminalType {
+	case protocol.EventOperationFailed:
+		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, true, false, yieldRequested)
+	case protocol.EventOperationCancelled:
+		d.recordHealthTerminal(opModel, opEngine, healthWorkloadInteractive, false, !yieldRequested, yieldRequested)
+	}
 }
 
 func (d *Daemon) handleOperationCancel(command protocol.Command) error {
