@@ -108,51 +108,153 @@ func ValidAgentProfileChange(change AgentProfileChange) bool {
 	return true
 }
 
-// CreateSponsorAgent registers a General Agent of the Sponsor with the
-// caller's Runtime, exactly like a Web creation. key makes it idempotent.
+// CreatedSponsorAgent is the Actor ID and effective runtime configuration of a
+// newly registered General Agent.
+type CreatedSponsorAgent struct {
+	ActorID string
+	Runtime httpapi.AgentRuntimeConfig
+}
+
+// CreateSponsorAgent registers a General Agent of the Sponsor inheriting the
+// initiating Agent's effective runtime, falling back to the Sponsor's Another
+// Me (Linger) and then the Computer default. key makes it idempotent.
 func (s *Service) CreateSponsorAgent(ctx context.Context, accountID, tenantID, callerActorID string, change AgentProfileChange, key string) (string, error) {
-	caller, err := s.queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
-		ActorID: callerActorID, TenantID: tenantID,
-	})
+	created, err := s.CreateSponsorAgentWithRuntime(ctx, accountID, tenantID, callerActorID, change, RuntimeOverride{}, key)
 	if err != nil {
 		return "", err
 	}
-	if caller.Status != "active" {
-		return "", collaboration.ErrAgentSponsorRequired
+	return created.ActorID, nil
+}
+
+// CreateSponsorAgentWithRuntime registers a General Agent of the Sponsor in a
+// single transaction, honoring optional explicit runtime overrides and
+// otherwise inheriting from callerActorID -> Sponsor's Another Me -> Computer
+// default. key makes it idempotent without conflating runtime drift on retries.
+func (s *Service) CreateSponsorAgentWithRuntime(
+	ctx context.Context,
+	accountID, tenantID, callerActorID string,
+	change AgentProfileChange,
+	override RuntimeOverride,
+	key string,
+) (CreatedSponsorAgent, error) {
+	if err := override.Validate(); err != nil {
+		return CreatedSponsorAgent{}, err
 	}
+	override = override.Normalized()
 	agentType, visibility := httpapi.CreatableAgentTypeGeneral, httpapi.AgentVisibilityScopeSponsor
-	followsAnotherMeRuntime := caller.AgentType == "anotherme" || caller.FollowsAnotherMeRuntime
-	result, err := s.executeTenantAgentRegistration(ctx, accountID, tenantID, httpapi.TenantAgentCreateRequest{
-		Name: *change.Name, Description: change.Description, Instructions: *change.Instructions,
-		Runtime: agentRuntimeConfig(agentRegistrationFromRow(caller)), AgentType: &agentType, VisibilityScope: &visibility,
-	}, key, followsAnotherMeRuntime)
-	if err != nil {
-		return "", err
+	createReq := httpapi.TenantAgentCreateRequest{
+		Name:            *change.Name,
+		Description:     change.Description,
+		Instructions:    *change.Instructions,
+		AgentType:       &agentType,
+		VisibilityScope: &visibility,
 	}
+	if !override.Empty() {
+		createReq.Runtime = runtimeCreateConfigFromOverride(override)
+	}
+	result, err := s.executeTenantAgentRegistration(ctx, accountID, tenantID, createReq, key, false, callerActorID)
+	if err != nil {
+		return CreatedSponsorAgent{}, err
+	}
+	return decodeCreatedSponsorAgent(result.Body)
+}
+
+func runtimeCreateConfigFromOverride(override RuntimeOverride) *httpapi.AgentRuntimeCreateConfig {
+	n := override.Normalized()
+	if n.Empty() {
+		return nil
+	}
+	cfg := &httpapi.AgentRuntimeCreateConfig{}
+	if n.Model != "" {
+		m := n.Model
+		cfg.Model = &m
+	}
+	if n.ReasoningEffort != nil {
+		eff := *n.ReasoningEffort
+		cfg.ReasoningEffort = &eff
+	}
+	if n.ComputerID != "" || n.WorkspaceGrantID != "" || n.RuntimeType != "" {
+		localType := httpapi.AgentRuntimeCreatePlacementTypeLocal
+		placement := &httpapi.AgentRuntimeCreatePlacement{Type: &localType}
+		if n.ComputerID != "" {
+			cid := n.ComputerID
+			placement.ComputerId = &cid
+		}
+		if n.WorkspaceGrantID != "" {
+			gid := n.WorkspaceGrantID
+			placement.WorkspaceGrantId = &gid
+		}
+		if n.RuntimeType != "" {
+			rt := httpapi.LocalRuntimeType(n.RuntimeType)
+			placement.RuntimeType = &rt
+		}
+		cfg.Placement = placement
+	}
+	return cfg
+}
+
+func decodeCreatedSponsorAgent(body []byte) (CreatedSponsorAgent, error) {
 	var created httpapi.TenantAgent
-	if err := json.Unmarshal(result.Body, &created); err != nil {
-		return "", err
+	if err := json.Unmarshal(body, &created); err != nil {
+		return CreatedSponsorAgent{}, err
 	}
 	if created.Actor.Id == "" {
-		return "", errors.New("created Agent has no Actor")
+		return CreatedSponsorAgent{}, errors.New("created Agent has no Actor")
 	}
-	return created.Actor.Id, nil
+	return CreatedSponsorAgent{
+		ActorID: created.Actor.Id,
+		Runtime: created.Runtime,
+	}, nil
 }
 
 // AgentChangeRequest is the stored change a decision runs.
 type AgentChangeRequest struct {
-	Name        *string `json:"name,omitempty"`
-	Description *string `json:"description,omitempty"`
-	Prompt      *string `json:"prompt,omitempty"`
+	Name            *string `json:"name,omitempty"`
+	Description     *string `json:"description,omitempty"`
+	Prompt          *string `json:"prompt,omitempty"`
+	RuntimeType     *string `json:"runtime_type,omitempty"`
+	Model           *string `json:"model,omitempty"`
+	ReasoningEffort *string `json:"reasoning_effort,omitempty"`
 }
 
-func agentChangeRequestOf(change AgentProfileChange) AgentChangeRequest {
-	return AgentChangeRequest{Name: change.Name, Description: change.Description, Prompt: change.Instructions}
+func agentChangeRequestOf(change AgentProfileChange, override RuntimeOverride) AgentChangeRequest {
+	req := AgentChangeRequest{Name: change.Name, Description: change.Description, Prompt: change.Instructions}
+	n := override.Normalized()
+	if n.RuntimeType != "" {
+		v := n.RuntimeType
+		req.RuntimeType = &v
+	}
+	if n.Model != "" {
+		v := n.Model
+		req.Model = &v
+	}
+	if n.ReasoningEffort != nil {
+		v := *n.ReasoningEffort
+		req.ReasoningEffort = &v
+	}
+	return req
 }
 
 // Change is the profile change the stored request names.
 func (request AgentChangeRequest) Change() AgentProfileChange {
 	return AgentProfileChange{Name: request.Name, Description: request.Description, Instructions: request.Prompt}
+}
+
+// RuntimeOverride returns any explicit runtime overrides captured when the
+// Agent creation decision card was requested.
+func (request AgentChangeRequest) RuntimeOverride() RuntimeOverride {
+	var out RuntimeOverride
+	if request.RuntimeType != nil {
+		out.RuntimeType = strings.TrimSpace(*request.RuntimeType)
+	}
+	if request.Model != nil {
+		out.Model = strings.TrimSpace(*request.Model)
+	}
+	if request.ReasoningEffort != nil {
+		v := strings.TrimSpace(*request.ReasoningEffort)
+		out.ReasoningEffort = &v
+	}
+	return out
 }
 
 func agentCreateCard(change AgentProfileChange) typedcard.AgentChangeView {

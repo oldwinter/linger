@@ -312,10 +312,10 @@ func truncateActivity(value string) string {
 // A non-empty key replays an earlier creation with that key; a Human
 // creation passes none.
 func (s *Service) ExecuteTenantAgentRegistration(ctx context.Context, accountID, tenantID string, request httpapi.TenantAgentCreateRequest, key string) (idempotency.Result, error) {
-	return s.executeTenantAgentRegistration(ctx, accountID, tenantID, request, key, false)
+	return s.executeTenantAgentRegistration(ctx, accountID, tenantID, request, key, false, "")
 }
 
-func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID, tenantID string, request httpapi.TenantAgentCreateRequest, key string, followsAnotherMeRuntime bool) (idempotency.Result, error) {
+func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID, tenantID string, request httpapi.TenantAgentCreateRequest, key string, followsAnotherMeRuntime bool, callerActorID string) (idempotency.Result, error) {
 	openDirectRoom := request.OpenDirectRoom != nil && *request.OpenDirectRoom
 	idempotencyKey := idempotency.AccountKey(accountID, "createTenantAgent:"+tenantID, key)
 	requestHash := idempotency.HashRequest(request)
@@ -359,7 +359,7 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 	}
 
 	if !resumedPending {
-		actorID, body, err = insertTenantAgent(ctx, tx, queries, tenantID, creator.ID, request, followsAnotherMeRuntime)
+		actorID, body, err = insertTenantAgentWithCaller(ctx, tx, queries, tenantID, creator.ID, callerActorID, request, followsAnotherMeRuntime)
 		if err != nil {
 			return idempotency.Result{}, err
 		}
@@ -410,6 +410,10 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 // insertTenantAgent creates an active Agent for its Sponsor in the caller's
 // transaction and returns its Actor ID and the created Agent's response body.
 func insertTenantAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, tenantID, creatorID string, request httpapi.TenantAgentCreateRequest, followsAnotherMeRuntime bool) (string, []byte, error) {
+	return insertTenantAgentWithCaller(ctx, tx, queries, tenantID, creatorID, "", request, followsAnotherMeRuntime)
+}
+
+func insertTenantAgentWithCaller(ctx context.Context, tx pgx.Tx, queries *store.Queries, tenantID, creatorID, callerActorID string, request httpapi.TenantAgentCreateRequest, followsAnotherMeRuntime bool) (string, []byte, error) {
 	if request.TemplateId != nil && strings.TrimSpace(*request.TemplateId) != "" {
 		tpl, found, err := LookupTemplate(*request.TemplateId)
 		if err != nil {
@@ -449,16 +453,25 @@ func insertTenantAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, t
 			return "", nil, ErrAgentLimitReached
 		}
 	}
-	placement := request.Runtime.Placement
+	override := RuntimeOverrideFromCreateConfig(request.Runtime)
+	resolved, err := ResolveInheritedAgentRuntimeInTx(ctx, queries, tenantID, creatorID, callerActorID, override)
+	if err != nil {
+		return "", nil, err
+	}
+	effectiveRuntime := resolved.Runtime
+	if override.Empty() && resolved.FollowsAnotherMeRuntime {
+		followsAnotherMeRuntime = true
+	}
+	placement := effectiveRuntime.Placement
 	targetComputer, err := requireAgentPlacementTarget(ctx, queries, tenantID, creatorID, *placement.ComputerId, *placement.WorkspaceGrantId)
 	if err != nil {
 		return "", nil, err
 	}
-	request.Runtime.ReasoningEffort = resolveRegistrationReasoningEffort(
+	effectiveRuntime.ReasoningEffort = resolveRegistrationReasoningEffort(
 		targetComputer.RuntimeDiagnostics,
 		string(*placement.RuntimeType),
-		request.Runtime.Model,
-		request.Runtime.ReasoningEffort,
+		effectiveRuntime.Model,
+		effectiveRuntime.ReasoningEffort,
 	)
 	if err := queries.AcquireUnifiedSkillPolicyExclusiveLock(ctx); err != nil {
 		return "", nil, err
@@ -468,7 +481,7 @@ func insertTenantAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, t
 		return "", nil, err
 	}
 	registration, err := CreateAgentRegistration(ctx, queries, AgentRegistrationSpec{
-		CreateAgentRegistrationParams: agentRegistrationParams(actorID, tenantID, creatorID, idgen.New("agent"), request, followsAnotherMeRuntime),
+		CreateAgentRegistrationParams: agentRegistrationParams(actorID, tenantID, creatorID, idgen.New("agent"), request, effectiveRuntime, followsAnotherMeRuntime),
 		DisplayName:                   request.Name,
 	})
 	if err != nil {
@@ -507,18 +520,18 @@ func insertTenantAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, t
 	return actorID, body, nil
 }
 
-func agentRegistrationParams(actorID, tenantID, creatorID, agentManagementID string, request httpapi.TenantAgentCreateRequest, followsAnotherMeRuntime bool) store.CreateAgentRegistrationParams {
+func agentRegistrationParams(actorID, tenantID, creatorID, agentManagementID string, request httpapi.TenantAgentCreateRequest, runtime httpapi.AgentRuntimeConfig, followsAnotherMeRuntime bool) store.CreateAgentRegistrationParams {
 	return store.CreateAgentRegistrationParams{
 		ActorID: actorID, TenantID: tenantID, AgentManagementID: agentManagementID, Description: optionalString(request.Description),
 		AvatarKey: optionalText(request.AvatarKey), Instructions: request.Instructions,
-		RuntimeModel:            request.Runtime.Model,
-		RuntimeReasoningEffort:  optionalAgentReasoningEffort(request.Runtime.ReasoningEffort),
+		RuntimeModel:            runtime.Model,
+		RuntimeReasoningEffort:  optionalAgentReasoningEffort(runtime.ReasoningEffort),
 		CreatedByActorID:        creatorID,
 		VisibilityScope:         string(*request.VisibilityScope),
 		AgentType:               string(*request.AgentType),
-		ComputerID:              *request.Runtime.Placement.ComputerId,
-		LocalRuntimeType:        string(*request.Runtime.Placement.RuntimeType),
-		WorkspaceGrantID:        *request.Runtime.Placement.WorkspaceGrantId,
+		ComputerID:              *runtime.Placement.ComputerId,
+		LocalRuntimeType:        string(*runtime.Placement.RuntimeType),
+		WorkspaceGrantID:        *runtime.Placement.WorkspaceGrantId,
 		FollowsAnotherMeRuntime: followsAnotherMeRuntime && *request.AgentType == httpapi.CreatableAgentTypeGeneral,
 		HelperPurpose:           optionalHelperPurpose(request.HelperPurpose),
 		HelperRule:              strings.TrimSpace(optionalString(request.HelperRule)),

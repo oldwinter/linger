@@ -10464,6 +10464,19 @@ export interface components {
       items: components["schemas"]["TenantAgent"][];
       page: components["schemas"]["PageMeta"];
     };
+    AgentRuntimeCreatePlacement: {
+      /** @enum {string} */
+      type?: "local";
+      computer_id?: components["schemas"]["Id"];
+      runtime_type?: components["schemas"]["LocalRuntimeType"];
+      workspace_grant_id?: components["schemas"]["Id"];
+    };
+    /** @description Optional runtime configuration for Agent creation. Any omitted fields inherit from the Sponsor's Another Me (Linger), falling back to an owned Local Computer default when Another Me has no active placement. */
+    AgentRuntimeCreateConfig: {
+      model?: string;
+      reasoning_effort?: components["schemas"]["AgentReasoningEffort"];
+      placement?: components["schemas"]["AgentRuntimeCreatePlacement"];
+    };
     /**
      * @description Agent type selectable through Human-facing Agent creation APIs. AnotherMe Agents are provisioned by TeamHub for their Human, never created through these APIs.
      * @default general
@@ -10476,7 +10489,7 @@ export interface components {
       /** @description Product avatar selection stored with the Agent so every Human sees the same avatar. Clients that do not recognise the key fall back to their own derived default. */
       avatar_key?: string;
       instructions: string;
-      runtime: components["schemas"]["AgentRuntimeConfig"];
+      runtime?: components["schemas"]["AgentRuntimeCreateConfig"];
       /** @description Defaults to general for compatibility with existing clients. */
       agent_type?: components["schemas"]["CreatableAgentType"];
       visibility_scope?: components["schemas"]["AgentVisibilityScope"];

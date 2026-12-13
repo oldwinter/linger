@@ -129,7 +129,7 @@ func (s *Service) UpdateSponsorAgent(ctx context.Context, authorizer agentauth.A
 		return AgentChange{Auth: auth, Confirm: &typedcard.AgentChangeDecision{
 			Request: typedcard.AgentChangeRequest{
 				TargetActorID: targetID, ExpectedRevision: target.registration.ConfigurationRevision,
-				Change: agentChangeRequestOf(change),
+				Change: agentChangeRequestOf(change, RuntimeOverride{}),
 			},
 			View: agentUpdateCard(target, change),
 		}}, nil
@@ -200,30 +200,66 @@ func (s *Service) CreateSponsorGeneralAgent(ctx context.Context, authorizer agen
 	if err := tx.Commit(ctx); err != nil {
 		return AgentChange{}, err
 	}
+	override := runtimeOverrideFromAgentCreateRequest(request)
+	if err := override.Validate(); err != nil {
+		return AgentChange{}, err
+	}
 	if !sponsorMember {
 		return AgentChange{Auth: auth, Confirm: &typedcard.AgentChangeDecision{
-			Request: typedcard.AgentChangeRequest{Change: agentChangeRequestOf(change)},
+			Request: typedcard.AgentChangeRequest{Change: agentChangeRequestOf(change, override)},
 			View:    agentCreateCard(change),
 		}}, nil
 	}
-	actorID, err := s.CreateSponsorAgent(ctx, accountID, auth.TenantID, auth.AgentActorID, change, "agent-create:"+request.InvocationId)
+	created, err := s.CreateSponsorAgentWithRuntime(ctx, accountID, auth.TenantID, auth.AgentActorID, change, override, "agent-create:"+request.InvocationId)
 	if err != nil {
 		return AgentChange{}, err
 	}
+	actorID := created.ActorID
+	runtimeSummary := agentCreatedRuntimeSummary(created.Runtime)
 	if direct {
 		if err := s.settleDirectRoomCreation(ctx, accountID, auth, actorID); err != nil {
 			return AgentChange{}, err
 		}
 		return AgentChange{Auth: auth, Status: http.StatusOK, Created: &api.AgentAgentChangeResponse{
-			Status: api.AgentChangeApplied, ActorId: &actorID,
+			Status: api.AgentChangeApplied, ActorId: &actorID, Runtime: runtimeSummary,
 		}}, nil
 	}
 	if _, _, err := s.collaboration.PutRoomMember(ctx, accountID, auth.RoomID, actorID, httpapi.Member, collaboration.AddedByAgent{ActorID: auth.AgentActorID, Created: true}); err != nil {
 		return AgentChange{}, err
 	}
 	return AgentChange{Auth: auth, Status: http.StatusOK, Created: &api.AgentAgentChangeResponse{
-		Status: api.AgentChangeApplied, ActorId: &actorID, RoomId: &auth.RoomID,
+		Status: api.AgentChangeApplied, ActorId: &actorID, RoomId: &auth.RoomID, Runtime: runtimeSummary,
 	}}, nil
+}
+
+func runtimeOverrideFromAgentCreateRequest(request api.AgentCreateAgentRequest) RuntimeOverride {
+	var out RuntimeOverride
+	if request.RuntimeType != nil {
+		out.RuntimeType = string(*request.RuntimeType)
+	}
+	if request.Model != nil {
+		out.Model = *request.Model
+	}
+	if request.ReasoningEffort != nil {
+		v := *request.ReasoningEffort
+		out.ReasoningEffort = &v
+	}
+	return out.Normalized()
+}
+
+func agentCreatedRuntimeSummary(cfg httpapi.AgentRuntimeConfig) *api.AgentCreatedRuntimeSummary {
+	if cfg.Placement == nil || cfg.Placement.RuntimeType == nil || cfg.Model == "" {
+		return nil
+	}
+	summary := &api.AgentCreatedRuntimeSummary{
+		RuntimeType: api.LocalRuntimeType(*cfg.Placement.RuntimeType),
+		Model:       cfg.Model,
+	}
+	if cfg.ReasoningEffort != nil && *cfg.ReasoningEffort != "" {
+		v := *cfg.ReasoningEffort
+		summary.ReasoningEffort = &v
+	}
+	return summary
 }
 
 // settleDirectRoomCreation finishes a creation in the Sponsor's Direct Room

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,8 @@ func (a *App) writeAgentChangeError(c *gin.Context, action string, err error) bo
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeVersionConflict, "The Agent changed meanwhile; read it again and retry")
 	case errors.Is(err, idempotency.ErrConflict):
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeIdempotencyConflict, "This operation was used with different input")
+	case errors.Is(err, agentregistry.ErrInvalidRuntimeOverride):
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent runtime, model, or reasoning_effort is invalid")
 	case errors.Is(err, agentregistry.ErrAgentAvatarInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent avatar key, figure, color, or image is invalid")
 	case errors.Is(err, agentregistry.ErrAgentAvatarImageTooLarge):
@@ -191,6 +194,14 @@ func (a *App) createAgent(c *gin.Context) {
 	}
 	if !agentregistry.ValidAgentProfileChange(change) || !agentregistry.AgentInvocationPattern.MatchString(request.InvocationId) {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Provide a name and prompt within the limits")
+		return
+	}
+	if request.Model != nil && strings.TrimSpace(*request.Model) == "" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent model must not be blank")
+		return
+	}
+	if request.ReasoningEffort != nil && strings.TrimSpace(*request.ReasoningEffort) == "" {
+		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent reasoning_effort must not be blank")
 		return
 	}
 	result, err := a.agents.CreateSponsorGeneralAgent(c.Request.Context(), a.agentAuth, token, request, change)

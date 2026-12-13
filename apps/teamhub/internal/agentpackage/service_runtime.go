@@ -142,7 +142,7 @@ func (s *Service) resolveImportRuntimePlan(
 
 		// 3b. Smart matching against manifest suggested_runtime on the target computer.
 		if workspaceGrantID != "" && suggested != nil && strings.TrimSpace(suggested.RuntimeType) != "" {
-			if matchRT, matchModel, matchEffort, matchKind, reason, ok := matchSuggestedRuntimeOnComputer(selectedComputer, *suggested); ok {
+			if matchRT, matchModel, matchEffort, matchKind, reason, ok := matchSuggestedRuntimeOnComputer(selectedComputer, *suggested, fallback, hasFallback); ok {
 				if reasoningEffort != "" {
 					matchEffort = reasoningEffort
 				}
@@ -161,7 +161,28 @@ func (s *Service) resolveImportRuntimePlan(
 			}
 		}
 
-		// 3c. No suggested_runtime (or fallback to best ready runtime on this computer).
+		// 3c. No suggested_runtime (or fallback): inherit initiating Agent or
+		// Sponsor's Another Me (Linger) runtime before falling back to the
+		// Computer's generic ready runtime list.
+		if workspaceGrantID != "" && hasFallback {
+			if fbRT, fbModel, fbEffort, ok := matchFallbackRuntimeOnComputer(selectedComputer, fallback, reasoningEffort); ok {
+				cfg, cfgErr := buildValidatedRuntimeConfig(computerID, workspaceGrantID, fbRT, fbModel, fbEffort)
+				if cfgErr == nil {
+					res.Status = "resolved"
+					res.MatchKind = "default_available"
+					res.ComputerID = computerID
+					res.WorkspaceGrantID = workspaceGrantID
+					res.RuntimeType = fbRT
+					res.Model = fbModel
+					res.ReasoningEffort = fbEffort
+					res.Reason = fmt.Sprintf("Inherited runtime %s / %s on %s.", fbRT, fbModel, selectedComputer.DisplayName)
+					return cfg, res, nil
+				}
+			}
+		}
+
+		// 3d. Fallback to best ready runtime on this computer when neither
+		// initiating Agent nor Another Me supplied a usable runtime.
 		if workspaceGrantID != "" {
 			if bestRT, bestModel, bestEffort, ok := pickBestAvailableRuntime(selectedComputer); ok {
 				if reasoningEffort != "" {
@@ -384,7 +405,7 @@ func matchPartialOverride(comp httpapi.LocalComputer, runtimeType, model, effort
 	return "", "", "", false
 }
 
-func matchSuggestedRuntimeOnComputer(comp httpapi.LocalComputer, suggested ManifestSuggestedRuntime) (rtType, modelID, effort, matchKind, reason string, ok bool) {
+func matchSuggestedRuntimeOnComputer(comp httpapi.LocalComputer, suggested ManifestSuggestedRuntime, fallback fallbackPlacement, hasFallback bool) (rtType, modelID, effort, matchKind, reason string, ok bool) {
 	wantRT := strings.ToLower(strings.TrimSpace(suggested.RuntimeType))
 	wantModel := strings.TrimSpace(suggested.Model)
 	wantEffort := strings.TrimSpace(suggested.ReasoningEffort)
@@ -421,7 +442,17 @@ func matchSuggestedRuntimeOnComputer(comp httpapi.LocalComputer, suggested Manif
 		}
 	}
 
-	// Tier 3: cross-harness fallback onto best ready runtime on this computer.
+	// Tier 3: cross-harness fallback prefers initiating Agent / Another Me
+	// runtime when available on this computer before generic harness order.
+	if hasFallback {
+		if fbRT, fbModel, fbEffort, matched := matchFallbackRuntimeOnComputer(comp, fallback, wantEffort); matched {
+			return fbRT, fbModel, fbEffort, "cross_harness_fallback",
+				fmt.Sprintf("Suggested runtime %s (%s) is unavailable on %s; mapped to %s (%s).",
+					suggested.RuntimeType, nonEmptyOrDefault(wantModel, "default"), comp.DisplayName, fbRT, fbModel), true
+		}
+	}
+
+	// Tier 3b: generic best ready runtime on this computer.
 	bestRT, bestModel, bestEffort, found := pickBestRuntimeFromList(readyRuntimes, wantEffort)
 	if !found {
 		return "", "", "", "none", "", false
@@ -429,6 +460,37 @@ func matchSuggestedRuntimeOnComputer(comp httpapi.LocalComputer, suggested Manif
 	return bestRT, bestModel, bestEffort, "cross_harness_fallback",
 		fmt.Sprintf("Suggested runtime %s (%s) is unavailable on %s; mapped to %s (%s).",
 			suggested.RuntimeType, nonEmptyOrDefault(wantModel, "default"), comp.DisplayName, bestRT, bestModel), true
+}
+
+func matchFallbackRuntimeOnComputer(comp httpapi.LocalComputer, fallback fallbackPlacement, desiredEffort string) (string, string, string, bool) {
+	if strings.TrimSpace(fallback.runtimeType) == "" || strings.TrimSpace(fallback.model) == "" {
+		return "", "", "", false
+	}
+	effectiveDesired := strings.TrimSpace(desiredEffort)
+	if effectiveDesired == "" {
+		effectiveDesired = strings.TrimSpace(fallback.reasoningEffort)
+	}
+	for _, rt := range comp.Runtimes {
+		if !strings.EqualFold(string(rt.Type), fallback.runtimeType) {
+			continue
+		}
+		if rt.Status != httpapi.LocalRuntimeDiagnosticStatusReady && fallback.computerID != comp.ComputerId {
+			continue
+		}
+		if m, found := findModelEntry(rt.Models, fallback.model); found {
+			return string(rt.Type), m.Id, clampEffortForModel(m, effectiveDesired), true
+		}
+		if fallback.computerID == comp.ComputerId {
+			return string(rt.Type), fallback.model, effectiveDesired, true
+		}
+		if defModel, found := pickDefaultModelEntry(rt.Models); found {
+			return string(rt.Type), defModel.Id, clampEffortForModel(defModel, effectiveDesired), true
+		}
+	}
+	if fallback.computerID == comp.ComputerId {
+		return fallback.runtimeType, fallback.model, effectiveDesired, true
+	}
+	return "", "", "", false
 }
 
 func pickBestAvailableRuntime(comp httpapi.LocalComputer) (string, string, string, bool) {

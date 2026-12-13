@@ -64,15 +64,20 @@ func (s *Service) applyAgentChangeDecision(ctx context.Context, decision typedca
 	}
 	accountID := sponsor.AccountID.String
 	if targetActorID == "" {
-		actorID, err := s.CreateSponsorAgent(ctx, accountID, decision.TenantID, decision.RequestedByActorID, request.Change(), "agent-change:"+decision.ID)
+		created, err := s.CreateSponsorAgentWithRuntime(ctx, accountID, decision.TenantID, decision.RequestedByActorID, request.Change(), request.RuntimeOverride(), "agent-change:"+decision.ID)
 		switch {
 		case errors.Is(err, ErrAgentLimitReached):
 			return "", "the Sponsor already has 500 Agents.", nil
+		case errors.Is(err, ErrInvalidRuntimeOverride):
+			return "", "the requested runtime configuration is invalid.", nil
+		case errors.Is(err, ErrAgentPlacementTargetUnavailable):
+			return "", "no available computer with a writable workspace was found for the new Agent.", nil
 		case errors.Is(err, collaboration.ErrAgentSponsorRequired), errors.Is(err, pgx.ErrNoRows):
 			return "", "the requesting Agent is no longer active.", nil
 		case err != nil:
 			return "", "", err
 		}
+		actorID := created.ActorID
 		// The sidebar lists Agents by their direct Room. A retried job replays
 		// the creation by its key and reopens the same Room. ErrNoRows means
 		// the Sponsor left the Tenant or the Agent is no longer active, which

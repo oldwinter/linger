@@ -169,7 +169,7 @@ func insertStarterAgent(ctx context.Context, tx pgx.Tx, queries *store.Queries, 
 		AgentType: &agentType, VisibilityScope: &visibility,
 		Name: agent.Name, Description: &description,
 		Instructions: agent.Instructions,
-		Runtime:      runtime, SkillBindings: &bindings,
+		Runtime:      AgentRuntimeCreateConfig(runtime), SkillBindings: &bindings,
 	}
 	if avatarKey != "" {
 		request.AvatarKey = &avatarKey

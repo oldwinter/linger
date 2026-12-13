@@ -142,6 +142,30 @@ export const listAgentTemplatesOutputSchema = z
   .strict()
   .describe("Built-in scenario Agent templates.");
 
+const agentLocalRuntimeTypeSchema = z.enum([
+  "codex",
+  "claude",
+  "pi",
+  "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+]);
+const agentModelSchema = z
+  .string()
+  .min(1)
+  .max(120)
+  .refine((value) => value.trim() !== "", "Model must not be blank.");
+const agentReasoningEffortSchema = z
+  .string()
+  .min(1)
+  .max(20)
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_-]*$/u,
+    "Reasoning effort must use letters, digits, hyphens, or underscores.",
+  );
+
 export const createAgentInputSchema = z
   .object({
     name: agentNameSchema.describe("Stable role-oriented display name."),
@@ -156,10 +180,25 @@ export const createAgentInputSchema = z
       .describe(
         "Optional built-in Agent template ID from teamhub agent templates.",
       ),
+    runtime_type: agentLocalRuntimeTypeSchema
+      .optional()
+      .describe(
+        "Optional explicit local runtime harness override; omit to inherit from the initiating Agent or Linger.",
+      ),
+    model: agentModelSchema
+      .optional()
+      .describe(
+        "Optional explicit model ID override; omit to inherit from the initiating Agent or Linger.",
+      ),
+    reasoning_effort: agentReasoningEffortSchema
+      .optional()
+      .describe(
+        "Optional explicit thinking effort override; omit to inherit from the initiating Agent or Linger.",
+      ),
   })
   .strict()
   .describe(
-    "A new General Agent for the current Human sponsor; TeamHub derives its sponsor, Runtime and Room.",
+    "A new General Agent for the current Human sponsor; omitted runtime settings inherit from the initiating Agent, else Linger, else Computer default.",
   );
 
 export const updateAgentInputSchema = z
@@ -187,6 +226,23 @@ export const updateAgentInputSchema = z
     "Changes to one General Agent of the current Human sponsor; omitted fields are kept.",
   );
 
+export const agentCreatedRuntimeSummarySchema = z
+  .object({
+    runtime_type: agentLocalRuntimeTypeSchema.describe(
+      "Effective local runtime harness bound to the created Agent.",
+    ),
+    model: agentModelSchema.describe(
+      "Effective model ID bound to the created Agent.",
+    ),
+    reasoning_effort: agentReasoningEffortSchema
+      .optional()
+      .describe(
+        "Effective thinking effort bound to the created Agent, when supported.",
+      ),
+  })
+  .strict()
+  .describe("Effective runtime configuration bound to a newly created Agent.");
+
 export const agentChangeOutputSchema = z
   .object({
     status: z
@@ -208,6 +264,11 @@ export const agentChangeOutputSchema = z
     interaction_id: teamHubIdSchema
       .optional()
       .describe("The confirmation interaction, when pending."),
+    runtime: agentCreatedRuntimeSummarySchema
+      .optional()
+      .describe(
+        "Effective runtime, model, and reasoning effort bound to a newly created Agent.",
+      ),
   })
   .strict()
   .describe("Result of creating or changing a General Agent.");

@@ -35,11 +35,17 @@ interface PlacementComputer {
 /** What the user picked so far; anything left out falls back to a default. */
 export interface LocalAgentPlacementChoice {
   readonly computerId?: string;
-  /** The computer to prefer over the first online one, such as the desktop app's own. */
+  /** The computer to prefer over the first online one, such as Another Me's or the desktop app's own. */
   readonly preferredComputerId?: string;
   readonly runtimeType?: string;
+  /** Inherited default Runtime (e.g. Sponsor's Another Me) used when runtimeType is not explicitly picked. */
+  readonly preferredRuntimeType?: string;
   readonly modelId?: string;
+  /** Inherited default model used when modelId is not explicitly picked on the inherited Runtime. */
+  readonly preferredModelId?: string;
   readonly effort?: string;
+  /** Inherited default reasoning effort used when effort is not explicitly picked on the inherited model. */
+  readonly preferredEffort?: string;
 }
 
 export interface LocalAgentPlacement<C extends PlacementComputer> {
@@ -80,8 +86,18 @@ export function chooseLocalAgentPlacement<C extends PlacementComputer>(
     computers.find((item) => item.status === "online") ??
     computers[0];
   const runtimes: readonly Runtime[] = computer?.runtimes ?? [];
+  const preferredRuntime =
+    choice.preferredRuntimeType !== undefined
+      ? runtimes.find(
+          (item) =>
+            item.type === choice.preferredRuntimeType &&
+            item.status === "ready" &&
+            item.models.length > 0,
+        )
+      : undefined;
   const runtime =
     runtimes.find((item) => item.type === choice.runtimeType) ??
+    preferredRuntime ??
     runtimes.find(
       (item) => item.status === "ready" && item.models.length > 0,
     ) ??
@@ -89,14 +105,27 @@ export function chooseLocalAgentPlacement<C extends PlacementComputer>(
   const grantId = computer?.workspace_grants[0]?.grant_id;
   const models: readonly Model[] =
     grantId && runtime?.status === "ready" ? runtime.models : [];
+  const runtimeMatchesPreferred =
+    choice.preferredRuntimeType === undefined ||
+    runtime?.type === choice.preferredRuntimeType;
+  const preferredModel =
+    runtimeMatchesPreferred && choice.preferredModelId !== undefined
+      ? models.find((item) => item.id === choice.preferredModelId)
+      : undefined;
   const model =
     models.find((item) => item.id === choice.modelId) ??
+    preferredModel ??
     models.find((item) => item.is_default) ??
     models[0];
   const allowed = model?.allowed_reasoning_effort ?? [];
   const pick = (effort: string | undefined) =>
     effort && allowed.includes(effort) ? effort : undefined;
+  const modelMatchesPreferred =
+    runtimeMatchesPreferred &&
+    (choice.preferredModelId === undefined ||
+      model?.id === choice.preferredModelId);
   const effort = (pick(choice.effort) ??
+    (modelMatchesPreferred ? pick(choice.preferredEffort) : undefined) ??
     pick(model?.default_reasoning_effort) ??
     allowed[0]) as LocalAgentPlacement<C>["effort"];
   return { computers, computer, runtime, models, model, effort, grantId };

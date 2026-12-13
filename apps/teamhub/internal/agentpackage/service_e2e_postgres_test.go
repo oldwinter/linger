@@ -226,7 +226,7 @@ func TestExportImportCrossTenantCleanEnvironmentPostgresE2E(t *testing.T) {
 		Instructions:    benignSoul,
 		AgentType:       &agentTypeGen,
 		VisibilityScope: &vis,
-		Runtime:         srcRuntimeCfg,
+		Runtime:         agentregistry.AgentRuntimeCreateConfig(srcRuntimeCfg),
 	}, "")
 	if err != nil {
 		t.Fatalf("create source Release Engineer: %v", err)

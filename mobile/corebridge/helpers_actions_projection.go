@@ -286,12 +286,28 @@ func resolveDefaultHelperRuntime(
 		}
 	}
 
-	// 1. Honor explicit computer/model preference or active ModelSource device selection.
+	// 1. Honor explicit computer preference first.
 	if prefComp != "" {
 		if cfg := runtimeForComputerID(computers, prefComp, "", prefModel); cfg != nil {
 			return cfg
 		}
 	}
+
+	// 2. Inherit Sponsor's active Another Me (Linger) runtime, model, and
+	// reasoning effort before falling back to Computer-wide defaults.
+	for _, ag := range snap.Agents {
+		if strings.EqualFold(strings.TrimSpace(ag.AgentType), "anotherme") && ag.ArchivedAt == nil {
+			if cfg := validCompleteRuntime(ag.Runtime); cfg != nil {
+				if prefModel != "" && len(prefModel) <= 120 {
+					cfg.Model = prefModel
+					cfg.ReasoningEffort = nil
+				}
+				return cfg
+			}
+		}
+	}
+
+	// 3. Fall back to active ModelSource / LocalModels, then any active agent.
 	if snap.ModelSource != nil && strings.TrimSpace(snap.ModelSource.ComputerID) != "" {
 		msRuntime := ""
 		msModel := prefModel
@@ -317,18 +333,6 @@ func resolveDefaultHelperRuntime(
 		}
 		if cfg := runtimeForComputerID(computers, snap.LocalModels.Computer.ComputerID, "", loadedModel); cfg != nil {
 			return cfg
-		}
-	}
-
-	// 2. Reuse sponsor's anotherme agent placement first, then any active agent with valid local placement.
-	for _, ag := range snap.Agents {
-		if strings.EqualFold(strings.TrimSpace(ag.AgentType), "anotherme") && ag.ArchivedAt == nil {
-			if cfg := validCompleteRuntime(ag.Runtime); cfg != nil {
-				if prefModel != "" && len(prefModel) <= 120 {
-					cfg.Model = prefModel
-				}
-				return cfg
-			}
 		}
 	}
 	for _, ag := range snap.Agents {

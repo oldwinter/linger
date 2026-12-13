@@ -238,7 +238,7 @@ func TestHelperHandoffAndRegistrationPartialFailureRecovery(t *testing.T) {
 	regReq := httpapi.TenantAgentCreateRequest{
 		Name:            "Retry Create Helper " + suffix,
 		Instructions:    "Handle idempotent creation.",
-		Runtime:         fixtureRuntimeConfig("gpt-5"),
+		Runtime:         agentregistry.AgentRuntimeCreateConfig(fixtureRuntimeConfig("gpt-5")),
 		AgentType:       &agentType,
 		VisibilityScope: &visibility,
 		HelperPurpose:   &purpose,
