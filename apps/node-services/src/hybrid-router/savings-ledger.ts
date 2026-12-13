@@ -817,63 +817,66 @@ export class SavingsLedger {
     if (!this.#stateFilePath) {
       return;
     }
-    try {
-      const stat = await lstat(this.#stateFilePath);
-      if (stat.isSymbolicLink()) {
-        this.#logger.log("warn", "savings_ledger.symlink_rejected", {
-          state_file: this.#stateFilePath,
-        });
-        return;
-      }
-      if (stat.size > MAX_LEDGER_FILE_BYTES) {
-        this.#logger.log("warn", "savings_ledger.oversized_state_reset", {
-          state_file: this.#stateFilePath,
-          size_bytes: stat.size,
-        });
-        return;
-      }
+    const targetPath = this.#stateFilePath;
+    await this.#enqueueOperation(async () => {
+      try {
+        const stat = await lstat(targetPath);
+        if (stat.isSymbolicLink()) {
+          this.#logger.log("warn", "savings_ledger.symlink_rejected", {
+            state_file: targetPath,
+          });
+          return;
+        }
+        if (stat.size > MAX_LEDGER_FILE_BYTES) {
+          this.#logger.log("warn", "savings_ledger.oversized_state_reset", {
+            state_file: targetPath,
+            size_bytes: stat.size,
+          });
+          return;
+        }
 
-      const rawText = await readFile(this.#stateFilePath, "utf8");
-      const parsed: unknown = JSON.parse(rawText);
-      if (!isRecord(parsed) || !isRecord(parsed.months)) {
-        this.#logger.log("warn", "savings_ledger.invalid_state_reset", {
-          state_file: this.#stateFilePath,
+        const rawText = await readFile(targetPath, "utf8");
+        const parsed: unknown = JSON.parse(rawText);
+        if (!isRecord(parsed) || !isRecord(parsed.months)) {
+          this.#logger.log("warn", "savings_ledger.invalid_state_reset", {
+            state_file: targetPath,
+          });
+          return;
+        }
+        if (
+          typeof parsed.defaultReferenceModelId === "string" &&
+          !isDangerousKey(parsed.defaultReferenceModelId) &&
+          this.#pricingTable.has(parsed.defaultReferenceModelId)
+        ) {
+          this.#defaultReferenceModelId = parsed.defaultReferenceModelId;
+        }
+        const fallbackIso = new Date(this.#now()).toISOString();
+        this.#months.clear();
+        const validMonthKeys = Object.keys(parsed.months)
+          .filter((key) => MONTH_KEY_PATTERN.test(key) && !isDangerousKey(key))
+          .sort();
+        const retainedKeys =
+          validMonthKeys.length > this.#maxRetainedMonths
+            ? validMonthKeys.slice(
+                validMonthKeys.length - this.#maxRetainedMonths,
+              )
+            : validMonthKeys;
+        for (const monthKey of retainedKeys) {
+          this.#months.set(
+            monthKey,
+            parseMonthlyBucket(parsed.months[monthKey], fallbackIso),
+          );
+        }
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) {
+          return;
+        }
+        this.#logger.log("warn", "savings_ledger.load_failed", {
+          state_file: targetPath,
+          error,
         });
-        return;
       }
-      if (
-        typeof parsed.defaultReferenceModelId === "string" &&
-        !isDangerousKey(parsed.defaultReferenceModelId) &&
-        this.#pricingTable.has(parsed.defaultReferenceModelId)
-      ) {
-        this.#defaultReferenceModelId = parsed.defaultReferenceModelId;
-      }
-      const fallbackIso = new Date(this.#now()).toISOString();
-      this.#months.clear();
-      const validMonthKeys = Object.keys(parsed.months)
-        .filter((key) => MONTH_KEY_PATTERN.test(key) && !isDangerousKey(key))
-        .sort();
-      const retainedKeys =
-        validMonthKeys.length > this.#maxRetainedMonths
-          ? validMonthKeys.slice(
-              validMonthKeys.length - this.#maxRetainedMonths,
-            )
-          : validMonthKeys;
-      for (const monthKey of retainedKeys) {
-        this.#months.set(
-          monthKey,
-          parseMonthlyBucket(parsed.months[monthKey], fallbackIso),
-        );
-      }
-    } catch (error) {
-      if (isNodeError(error, "ENOENT")) {
-        return;
-      }
-      this.#logger.log("warn", "savings_ledger.load_failed", {
-        state_file: this.#stateFilePath,
-        error,
-      });
-    }
+    });
   }
 
   /** Records one completed local or cloud model call and persists atomically. */
@@ -899,66 +902,68 @@ export class SavingsLedger {
     const monthKey = monthKeyFromTimestamp(ts);
     const isoNow = new Date(ts).toISOString();
 
-    let bucket = this.#months.get(monthKey);
-    if (!bucket) {
-      bucket = emptyMonthlyBucket(isoNow);
-      this.#months.set(monthKey, bucket);
-      this.#pruneOldMonths();
-    }
-
-    const counters = bucket.tasks[entry.taskKind];
-    const inputTokens = Math.min(
-      Number.MAX_SAFE_INTEGER,
-      Math.max(0, Math.floor(entry.inputTokens)),
-    );
-    const outputTokens = Math.min(
-      Number.MAX_SAFE_INTEGER,
-      Math.max(0, Math.floor(entry.outputTokens)),
-    );
-    const cachedInputTokens = Math.min(
-      inputTokens,
-      Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
-    );
-    const cacheWriteTokens = Math.min(
-      Math.max(0, inputTokens - cachedInputTokens),
-      Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
-    );
-
-    const rate = this.#resolveRate(entry.referenceCloudModelId);
-    const equivUsd = computeTokenCostUsd(
-      { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens },
-      rate,
-    );
-
-    if (entry.executedOn === "local") {
-      counters.localCalls += 1;
-      counters.localInputTokens += inputTokens;
-      counters.localOutputTokens += outputTokens;
-      counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
-    } else {
-      counters.cloudCalls += 1;
-      if (entry.escalatedFromLocal) {
-        counters.escalatedCalls += 1;
+    return this.#enqueueOperation(async () => {
+      let bucket = this.#months.get(monthKey);
+      if (!bucket) {
+        bucket = emptyMonthlyBucket(isoNow);
+        this.#months.set(monthKey, bucket);
+        this.#pruneOldMonths();
       }
-      counters.cloudInputTokens += inputTokens;
-      counters.cloudOutputTokens += outputTokens;
-      counters.cloudSpentUsd = roundUsd(counters.cloudSpentUsd + equivUsd);
-    }
-    bucket.updatedAt = isoNow;
 
-    this.#logger.log("debug", "savings_ledger.recorded", {
-      month_key: monthKey,
-      task_kind: entry.taskKind,
-      executed_on: entry.executedOn,
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      reference_model: rate.modelId,
-      equivalent_usd: equivUsd,
-      escalated: entry.escalatedFromLocal === true,
+      const counters = bucket.tasks[entry.taskKind];
+      const inputTokens = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        Math.max(0, Math.floor(entry.inputTokens)),
+      );
+      const outputTokens = Math.min(
+        Number.MAX_SAFE_INTEGER,
+        Math.max(0, Math.floor(entry.outputTokens)),
+      );
+      const cachedInputTokens = Math.min(
+        inputTokens,
+        Math.max(0, Math.floor(entry.cachedInputTokens ?? 0)),
+      );
+      const cacheWriteTokens = Math.min(
+        Math.max(0, inputTokens - cachedInputTokens),
+        Math.max(0, Math.floor(entry.cacheWriteTokens ?? 0)),
+      );
+
+      const rate = this.#resolveRate(entry.referenceCloudModelId);
+      const equivUsd = computeTokenCostUsd(
+        { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens },
+        rate,
+      );
+
+      if (entry.executedOn === "local") {
+        counters.localCalls += 1;
+        counters.localInputTokens += inputTokens;
+        counters.localOutputTokens += outputTokens;
+        counters.savedUsd = roundUsd(counters.savedUsd + equivUsd);
+      } else {
+        counters.cloudCalls += 1;
+        if (entry.escalatedFromLocal) {
+          counters.escalatedCalls += 1;
+        }
+        counters.cloudInputTokens += inputTokens;
+        counters.cloudOutputTokens += outputTokens;
+        counters.cloudSpentUsd = roundUsd(counters.cloudSpentUsd + equivUsd);
+      }
+      bucket.updatedAt = isoNow;
+
+      this.#logger.log("debug", "savings_ledger.recorded", {
+        month_key: monthKey,
+        task_kind: entry.taskKind,
+        executed_on: entry.executedOn,
+        input_tokens: inputTokens,
+        output_tokens: outputTokens,
+        reference_model: rate.modelId,
+        equivalent_usd: equivUsd,
+        escalated: entry.escalatedFromLocal === true,
+      });
+
+      await this.#persistStateNow();
+      return this.getSnapshot(monthKey);
     });
-
-    await this.#enqueuePersist();
-    return this.getSnapshot(monthKey);
   }
 
   /** Returns the cockpit summary snapshot for monthKey (defaults to current UTC month). */
@@ -1049,11 +1054,13 @@ export class SavingsLedger {
     if (!this.#pricingTable.has(safeModelId)) {
       throw new Error("Unknown reference cloud pricing model");
     }
-    if (this.#defaultReferenceModelId === safeModelId) {
-      return;
-    }
-    this.#defaultReferenceModelId = safeModelId;
-    await this.#enqueuePersist();
+    await this.#enqueueOperation(async () => {
+      if (this.#defaultReferenceModelId === safeModelId) {
+        return;
+      }
+      this.#defaultReferenceModelId = safeModelId;
+      await this.#persistStateNow();
+    });
   }
 
   /** Resets counters for a single month (defaults to current UTC month) and persists. */
@@ -1066,8 +1073,10 @@ export class SavingsLedger {
               throw new Error("Invalid monthKey format; expected YYYY-MM");
             })()
         : monthKeyFromTimestamp(this.#now());
-    this.#months.delete(resolvedMonth);
-    await this.#enqueuePersist();
+    await this.#enqueueOperation(async () => {
+      this.#months.delete(resolvedMonth);
+      await this.#persistStateNow();
+    });
   }
 
   #pruneOldMonths(): void {
@@ -1110,46 +1119,51 @@ export class SavingsLedger {
     };
   }
 
-  #enqueuePersist(): Promise<void> {
+  #enqueueOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.#persistQueue.then(operation);
+    // Keep the queue alive even if one operation fails.
+    this.#persistQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async #persistStateNow(): Promise<void> {
     if (!this.#stateFilePath) {
-      return Promise.resolve();
+      return;
     }
     const targetPath = this.#stateFilePath;
-    const next = this.#persistQueue.then(async () => {
-      try {
-        const existingStat = await lstat(targetPath);
-        if (existingStat.isSymbolicLink()) {
-          throw new Error("Savings ledger stateFilePath must not be a symlink");
-        }
-      } catch (error) {
-        if (!isNodeError(error, "ENOENT")) {
-          throw error;
-        }
+    try {
+      const existingStat = await lstat(targetPath);
+      if (existingStat.isSymbolicLink()) {
+        throw new Error("Savings ledger stateFilePath must not be a symlink");
       }
-
-      const payload = `${JSON.stringify(this.#serializeState(), null, 2)}\n`;
-      if (Buffer.byteLength(payload, "utf8") > MAX_LEDGER_FILE_BYTES) {
-        throw new Error(
-          `Serialized savings ledger exceeds limit of ${String(MAX_LEDGER_FILE_BYTES)} bytes`,
-        );
-      }
-      const dir = path.dirname(targetPath);
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      const tmpPath = path.join(
-        dir,
-        `.${path.basename(targetPath)}.${randomUUID()}.tmp`,
-      );
-      try {
-        await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-        await rename(tmpPath, targetPath);
-      } catch (error) {
-        await unlink(tmpPath).catch(() => undefined);
+    } catch (error) {
+      if (!isNodeError(error, "ENOENT")) {
         throw error;
       }
-    });
-    // Keep the queue alive even if one persist attempt fails.
-    this.#persistQueue = next.catch(() => undefined);
-    return next;
+    }
+
+    const payload = `${JSON.stringify(this.#serializeState(), null, 2)}\n`;
+    if (Buffer.byteLength(payload, "utf8") > MAX_LEDGER_FILE_BYTES) {
+      throw new Error(
+        `Serialized savings ledger exceeds limit of ${String(MAX_LEDGER_FILE_BYTES)} bytes`,
+      );
+    }
+    const dir = path.dirname(targetPath);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(targetPath)}.${randomUUID()}.tmp`,
+    );
+    try {
+      await writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      await rename(tmpPath, targetPath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
   }
 }
 
