@@ -190,6 +190,15 @@ export function LiveCenterNeedsYouGroup({
               item={item}
               key={`tracking:${item.id}`}
               locale={locale}
+              onNavigate={onExplicitJump}
+              onSnooze={
+                inbox.isAvailable
+                  ? actions.handleSnooze("tracking_item", item.id)
+                  : undefined
+              }
+              pending={inbox.pendingKeys.has(`snooze:tracking_item:${item.id}`)}
+              roomsById={roomsById}
+              tenantId={tenantId}
             />
           ))}
           {model.attentionEntries.length > 0 ? (
@@ -248,7 +257,10 @@ export function LiveCenterSnoozedExtrasGroup({
   tenantId: string;
 }) {
   const { t } = useTranslation();
-  const total = model.snoozedDecisions.length + model.snoozedTerminals.length;
+  const total =
+    model.snoozedDecisions.length +
+    model.snoozedTerminals.length +
+    model.snoozedTrackingItems.length;
   if (total === 0) return null;
 
   return (
@@ -326,6 +338,22 @@ export function LiveCenterSnoozedExtrasGroup({
             })}
           </ul>
         ) : null}
+        {model.snoozedTrackingItems.map((item) => (
+          <LiveCenterDueTrackingRow
+            item={item}
+            key={`snoozed-tracking:${item.id}`}
+            locale={locale}
+            onNavigate={onExplicitJump}
+            onUnsnooze={
+              inbox.isAvailable
+                ? actions.handleUnsnooze("tracking_item", item.id)
+                : undefined
+            }
+            pending={inbox.pendingKeys.has(`unsnooze:tracking_item:${item.id}`)}
+            roomsById={roomsById}
+            tenantId={tenantId}
+          />
+        ))}
       </div>
     </section>
   );

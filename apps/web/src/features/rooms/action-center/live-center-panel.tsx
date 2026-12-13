@@ -642,8 +642,10 @@ export function LiveCenterPanel({
     model.dueTrackingItems.length > 0 ||
     model.attentionEntries.length > 0;
   const hasSnoozedExtras =
-    (view === "needs-you" || filter.snoozedOnly) &&
-    (model.snoozedDecisions.length > 0 || model.snoozedTerminals.length > 0);
+    (view === "all" || view === "needs-you" || filter.snoozedOnly) &&
+    (model.snoozedDecisions.length > 0 ||
+      model.snoozedTerminals.length > 0 ||
+      model.snoozedTrackingItems.length > 0);
   const hasInProgressContent =
     model.runningTasks.length > 0 ||
     model.activeRoomRuns.length > 0 ||

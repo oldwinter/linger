@@ -86,6 +86,12 @@ import {
 } from "./work-item-board-keyboard";
 import { workItemBoardMarkdown } from "./work-item-board-markdown";
 import { WorkItemCardMenu } from "./work-item-card-menu";
+import {
+  isWorkItemCloseGuardError,
+  useWorkItemBoardCloseGuard,
+  WorkItemBoardQuickResolveBar,
+  WorkItemBoardStatusBanners,
+} from "./work-item-close-guard";
 import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { WorkItemCreateDialog } from "./work-item-create-dialog";
 import { workItemDuplicateDraft } from "./work-item-duplicate";
@@ -854,6 +860,16 @@ function WorkItemsLoadedView({
     sections: exportSections,
     tenantId,
   });
+  const navigate = useNavigate();
+  const handleOpenWorkItem = useCallback(
+    (targetId: string) => {
+      void navigate({
+        pathname: dashboardWorkItemPath(tenantId, targetId),
+        search: dashboardSearch,
+      });
+    },
+    [dashboardSearch, navigate, tenantId],
+  );
   const handleResolveOne = (item: TeamHubWorkItem) => {
     void selection.resolveItems([item]);
   };
@@ -1615,6 +1631,7 @@ function WorkItemsLoadedView({
                       (current) => current + COMPLETED_PAGE_SIZE,
                     )
                   }
+                  onOpenWorkItem={handleOpenWorkItem}
                   onPeek={onPeek}
                   onQuickCreate={() => setCreateDialogOpen(true)}
                   onResolve={handleResolveOne}
@@ -1658,6 +1675,7 @@ function WorkItemsLoadedView({
               currentActorId={currentActorId}
               item={focusedWorkItem}
               onClose={onCloseDetail}
+              onOpenWorkItem={handleOpenWorkItem}
               originRoomLabel={roomFilter.originLabel(focusedWorkItem)}
               rooms={rooms}
               search={dashboardSearch}
@@ -1675,6 +1693,7 @@ function WorkItemsLoadedView({
           <WorkItemPeek
             key={peekWorkItem.id}
             onClose={onClosePeek}
+            onOpenWorkItem={handleOpenWorkItem}
             originRoomLabel={roomFilter.originLabel(peekWorkItem)}
             rooms={rooms}
             search={dashboardSearch}
@@ -1761,6 +1780,7 @@ function WorkItemBoard({
   keyboardFocusId,
   onDuplicate,
   onLoadMoreCompleted,
+  onOpenWorkItem,
   onPeek,
   onQuickCreate,
   onResolve,
@@ -1779,6 +1799,7 @@ function WorkItemBoard({
   keyboardFocusId?: string;
   onDuplicate: (item: TeamHubWorkItem) => void;
   onLoadMoreCompleted: () => void;
+  onOpenWorkItem?: (workItemId: string) => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
   onQuickCreate: () => void;
   onResolve: (item: TeamHubWorkItem) => void;
@@ -1798,6 +1819,11 @@ function WorkItemBoard({
   const [dragOverColumn, setDragOverColumn] =
     useState<DashboardColumnId | null>(null);
   const [dragError, setDragError] = useState<string | null>(null);
+  const closeGuard = useWorkItemBoardCloseGuard({
+    onDragError: setDragError,
+    t,
+    tenantId,
+  });
   const [pinnedExpandedColumns, setPinnedExpandedColumns] = useState<
     ReadonlySet<DashboardColumnId>
   >(() => new Set());
@@ -1878,6 +1904,7 @@ function WorkItemBoard({
     const spec = workItemTransitionForColumn(item, columnId);
     if (!spec) return;
     setDragError(null);
+    closeGuard.setBlock(null);
     if (columnId === "closed" && !closedExpanded) {
       onSetClosedExpanded(true);
     }
@@ -1889,10 +1916,19 @@ function WorkItemBoard({
         workItemId: item.id,
       },
       {
-        onError: (cause) =>
+        onError: (cause) => {
+          if (spec.state === "resolved" && isWorkItemCloseGuardError(cause)) {
+            closeGuard.setBlock({
+              error: cause,
+              item,
+              resolution: spec.resolution,
+            });
+            return;
+          }
           setDragError(
-            updateFailureMessage(cause) || t(vm.dragTransitionFailed),
-          ),
+            updateFailureMessage(cause, t) || t(vm.dragTransitionFailed),
+          );
+        },
       },
     );
   }
@@ -1962,68 +1998,22 @@ function WorkItemBoard({
         shownItems={shownItems}
         tenantId={tenantId}
       />
-      {dragError ? (
-        <div
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-2 text-xs text-(--app-status-danger-text) sm:px-5"
-          role="alert"
-        >
-          <span>{dragError}</span>
-          <Button
-            aria-label={t(commonMessages.close)}
-            data-voice-close
-            onClick={() => setDragError(null)}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={14} />
-          </Button>
-        </div>
-      ) : null}
+      <WorkItemBoardStatusBanners
+        closeGuardBlock={closeGuard.block}
+        dragError={dragError}
+        forceClosing={closeGuard.submitting}
+        onDismissCloseGuard={() => closeGuard.setBlock(null)}
+        onDismissDragError={() => setDragError(null)}
+        onForceClose={(reason) => void closeGuard.forceClose(reason)}
+        onOpenWorkItem={onOpenWorkItem}
+      />
       {showQuickResolveDropBar ? (
-        <div className="grid shrink-0 grid-cols-2 gap-2 border-b border-app-border bg-muted/30 px-4 py-2 sm:px-5">
-          {(["done", "closed"] as const).map((targetId) => {
-            const accepts = canDropInColumn(targetId);
-            const active = dragOverColumn === targetId && accepts;
-            return (
-              <div
-                aria-label={t(
-                  targetId === "done" ? m.columnDone : m.columnClosed,
-                )}
-                className={cn(
-                  "flex items-center justify-center rounded-lg border border-dashed px-3 py-2 text-xs font-medium transition-colors",
-                  active
-                    ? "border-app-focus bg-accent/40 text-app-ink"
-                    : "border-app-border text-app-muted",
-                )}
-                data-drop-target={active ? "true" : undefined}
-                key={targetId}
-                onDragLeave={(event) => {
-                  if (
-                    !event.currentTarget.contains(
-                      event.relatedTarget as Node | null,
-                    )
-                  ) {
-                    setDragOverColumn((current) =>
-                      current === targetId ? null : current,
-                    );
-                  }
-                }}
-                onDragOver={(event) => {
-                  if (!accepts) return;
-                  event.preventDefault();
-                  if (event.dataTransfer) {
-                    event.dataTransfer.dropEffect = "move";
-                  }
-                  setDragOverColumn(targetId);
-                }}
-                onDrop={(event) => handleColumnDrop(event, targetId)}
-                role="region"
-              >
-                {t(targetId === "done" ? vm.dropToDone : vm.dropToClosed)}
-              </div>
-            );
-          })}
-        </div>
+        <WorkItemBoardQuickResolveBar
+          canDropInColumn={canDropInColumn}
+          dragOverColumn={dragOverColumn}
+          onDropColumn={handleColumnDrop}
+          onSetDragOverColumn={setDragOverColumn}
+        />
       ) : null}
       <div
         aria-label={t(m.boardColumns)}

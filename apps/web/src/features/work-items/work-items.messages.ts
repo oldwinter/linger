@@ -258,6 +258,7 @@ export const workItemsMessages = defineMessages("workItems", {
   assigning: "Assigning…",
   submitComment: "Submit",
   commentCouldNotBeAdded: "The comment could not be added.",
+  updateFailed: "The Work Item could not be updated.",
   workItemCouldNotBeSent: "The Work Item could not be sent to the Room.",
   mandateCreated: "Created by Another Me under your rule “{rule}”",
   mandateCreatedAndDelegated:

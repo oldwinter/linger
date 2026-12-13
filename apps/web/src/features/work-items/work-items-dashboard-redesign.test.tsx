@@ -730,4 +730,187 @@ describe("Dashboard sparse-column redesign and waiting semantics", () => {
       "true",
     );
   });
+
+  it("renders hierarchy and deliverables in detail drawer and handles WORK_ITEM_HAS_OPEN_WORK on edit save and board drag-to-done", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const item = makeItem(human, {
+      child_work_items: [
+        {
+          id: "wi-sub-guard",
+          number: 82,
+          state: "in_progress",
+          title: "Finish child check",
+        },
+      ],
+      deliverables: [
+        {
+          kind: "pr",
+          label: "PR #924",
+          ref: "https://github.com/oldwinter/linger/pull/924",
+        },
+      ],
+      id: "wi-guard-main",
+      number: 81,
+      parent_work_item: {
+        id: "wi-epic-80",
+        number: 80,
+        state: "in_progress",
+        title: "UX Wave 51",
+      },
+      state: "in_progress",
+      title: "Guarded dashboard item",
+      version: 1,
+    });
+    runtime.seed.workItems = [item];
+
+    const transitions: unknown[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/work-items/{workItemId}/transitions",
+      ({ body }) => {
+        const payload = body as {
+          force?: boolean;
+          force_reason?: string;
+          resolution?: TeamHubWorkItem["resolution"];
+          state: TeamHubWorkItem["state"];
+        };
+        transitions.push(payload);
+        if (payload.state === "resolved" && !payload.force) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "WORK_ITEM_HAS_OPEN_WORK",
+                details: [
+                  {
+                    code: "open_child_work_item",
+                    field: "children",
+                    reason:
+                      "#82 Finish child check [in_progress] (wi-sub-guard)",
+                  },
+                ],
+                message: "work item has open work blocking close",
+                request_id: "req-drawer-guard",
+              },
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 409,
+            },
+          );
+        }
+        const updated: TeamHubWorkItem = {
+          ...item,
+          resolution: payload.resolution ?? "completed",
+          state: payload.state,
+          version: item.version + 1,
+        };
+        runtime.seed.workItems = [updated];
+        return updated;
+      },
+    );
+
+    // 1. Detail drawer: verify hierarchy, deliverables, and Edit form Close Guard -> Force Close.
+    const drawerRender = renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard/wi-guard-main",
+    );
+    const detail = await screen.findByRole("complementary", {
+      name: "Work Item details",
+    });
+    const hierarchy = within(detail).getByTestId(
+      "agent-task-hierarchy-section",
+    );
+    expect(within(hierarchy).getByText("UX Wave 51")).toBeVisible();
+    expect(within(hierarchy).getByText("Finish child check")).toBeVisible();
+    expect(
+      within(
+        within(detail).getByTestId("agent-task-deliverables-section"),
+      ).getByText("PR #924"),
+    ).toBeVisible();
+
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Edit Work Item" }),
+    );
+    fireEvent.click(within(detail).getByLabelText("Status"));
+    fireEvent.click(await screen.findByRole("option", { name: "Done" }));
+    fireEvent.click(within(detail).getByRole("button", { name: "Save" }));
+
+    const drawerBanner = await screen.findByTestId("close-guard-banner");
+    expect(drawerBanner).toHaveTextContent("#82 Finish child check");
+    fireEvent.click(
+      within(drawerBanner).getByRole("button", {
+        name: "Force close with reason",
+      }),
+    );
+    fireEvent.change(
+      within(drawerBanner).getByLabelText("Force close reason"),
+      {
+        target: { value: "Force closed from drawer" },
+      },
+    );
+    fireEvent.click(
+      within(drawerBanner).getByRole("button", { name: "Confirm force close" }),
+    );
+    await waitFor(() =>
+      expect(transitions).toContainEqual(
+        expect.objectContaining({
+          force: true,
+          force_reason: "Force closed from drawer",
+          resolution: "completed",
+          state: "resolved",
+        }),
+      ),
+    );
+    drawerRender.unmount();
+
+    // 2. Board drag-and-drop onto Done triggers Close Guard banner and Force Close.
+    runtime.seed.workItems = [{ ...item, state: "in_progress", version: 3 }];
+    transitions.length = 0;
+    renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard?tab=all&view=board",
+    );
+    const card = await screen.findByRole("link", {
+      name: /Guarded dashboard item/,
+    });
+    const dt = {
+      dropEffect: "none",
+      effectAllowed: "none",
+      getData: vi.fn(() => "wi-guard-main"),
+      setData: vi.fn(),
+    };
+    const doneColumn = screen.getByRole("region", { name: "Done" });
+    fireEvent.dragStart(card, { dataTransfer: dt });
+    fireEvent.dragOver(doneColumn, { dataTransfer: dt });
+    fireEvent.drop(doneColumn, { dataTransfer: dt });
+    fireEvent.dragEnd(card);
+
+    const boardBanner = await screen.findByTestId("close-guard-banner");
+    expect(boardBanner).toHaveTextContent("#82 Finish child check");
+    fireEvent.click(
+      within(boardBanner).getByRole("button", {
+        name: "Force close with reason",
+      }),
+    );
+    fireEvent.change(within(boardBanner).getByLabelText("Force close reason"), {
+      target: { value: "Force closed from board drag" },
+    });
+    fireEvent.click(
+      within(boardBanner).getByRole("button", { name: "Confirm force close" }),
+    );
+    await waitFor(() =>
+      expect(transitions).toContainEqual(
+        expect.objectContaining({
+          force: true,
+          force_reason: "Force closed from board drag",
+          resolution: "completed",
+          state: "resolved",
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("close-guard-banner")).toBeNull(),
+    );
+  });
 });

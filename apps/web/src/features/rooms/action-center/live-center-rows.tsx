@@ -990,39 +990,241 @@ export function LiveCenterAttentionRoomRow({
   );
 }
 
+interface TrackingSourceTarget {
+  external: boolean;
+  href: string;
+  label: string;
+}
+
+export function resolveTrackingItemSourceLink(
+  sourceRef: string | undefined,
+  tenantId: string,
+  roomsById?: ReadonlyMap<string, TeamHubRoomListItem>,
+): TrackingSourceTarget | null {
+  const raw = sourceRef?.trim();
+  if (!raw) return null;
+
+  const teamHubRoomMatch =
+    /^teamhub:\/\/rooms\/([^/?#]+)(?:\/messages\/([^/?#]+))?/.exec(raw);
+  if (teamHubRoomMatch?.[1]) {
+    const roomId = teamHubRoomMatch[1];
+    const messageId = teamHubRoomMatch[2];
+    const targetRoom = roomsById?.get(roomId);
+    const label = targetRoom ? roomDisplayName(targetRoom) : raw;
+    const base = `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`;
+    return {
+      external: false,
+      href: messageId
+        ? `${base}?message=${encodeURIComponent(messageId)}`
+        : base,
+      label,
+    };
+  }
+
+  const shortRoomMatch = /^room:([^/?#]+)$/.exec(raw);
+  if (shortRoomMatch?.[1]) {
+    const roomId = shortRoomMatch[1];
+    const targetRoom = roomsById?.get(roomId);
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(roomId)}/chat`,
+      label: targetRoom ? roomDisplayName(targetRoom) : raw,
+    };
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return {
+          external: true,
+          href: parsed.href,
+          label: parsed.hostname,
+        };
+      }
+    } catch {
+      // Fall through to library destination.
+    }
+  }
+
+  if (/^Meetings\//i.test(raw)) {
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/library?tab=meetings`,
+      label: raw,
+    };
+  }
+
+  if (
+    /^(?:pocket_note:|Pocket Notes\/|memory\/pocket-notes\/|Daily\/)/i.test(raw)
+  ) {
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/library/day`,
+      label: raw,
+    };
+  }
+
+  if (/^Weekly\//i.test(raw)) {
+    return {
+      external: false,
+      href: `/t/${encodeURIComponent(tenantId)}/library/week`,
+      label: raw,
+    };
+  }
+
+  return {
+    external: false,
+    href: `/t/${encodeURIComponent(tenantId)}/library/remembered`,
+    label: raw,
+  };
+}
+
+function trackingKindLabel(
+  kind: TeamHubNeedsYouTrackingItem["kind"],
+  t: ReturnType<typeof useTranslation>["t"],
+): string {
+  switch (kind) {
+    case "question":
+      return t(m.trackingKindQuestion);
+    case "meeting":
+      return t(m.trackingKindMeeting);
+    default:
+      return t(m.trackingKindTodo);
+  }
+}
+
 /**
  * Due tracking follow-up row from the Needs You inbox.
  */
 export function LiveCenterDueTrackingRow({
   item,
   locale,
+  onNavigate,
+  onSnooze,
+  onUnsnooze,
+  pending,
+  roomsById,
+  tenantId,
 }: {
   item: TeamHubNeedsYouTrackingItem;
   locale: string;
+  onNavigate?: () => void;
+  onSnooze?: (preset: SnoozePresetId) => Promise<void>;
+  onUnsnooze?: () => Promise<void>;
+  pending?: boolean;
+  roomsById?: ReadonlyMap<string, TeamHubRoomListItem>;
+  tenantId?: string;
 }) {
+  const { t } = useTranslation();
+  const sourceLink = tenantId
+    ? resolveTrackingItemSourceLink(item.source_ref, tenantId, roomsById)
+    : null;
+  const dueLabel =
+    item.due_text ||
+    (item.due_at ? formatDateTime(item.due_at, undefined, locale) : "");
+  const trackingActionButtonClass = cn(
+    "inline-flex items-center gap-1 rounded-lg border border-border bg-app-surface-soft",
+    "px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50",
+    ROW_ACTION_HEIGHT,
+  );
+  const trackingSourceLinkClass = cn(
+    trackingActionButtonClass,
+    "min-w-0 max-w-44",
+  );
+
   return (
     <div
-      className="flex items-start justify-between gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
+      className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-2.5 transition-colors hover:border-border-hover"
       data-testid={`live-center-tracking-${item.id}`}
       role="listitem"
     >
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <Icon
-            className="shrink-0 text-app-warning"
+            className={cn(
+              "shrink-0",
+              item.overdue && !item.snoozed
+                ? "text-app-danger"
+                : "text-app-warning",
+            )}
             icon={AlertCircleIcon}
             size={13}
           />
-          <span className="line-clamp-2 text-[13px] leading-5 font-medium text-foreground">
-            {item.content}
-          </span>
+          <StatusPill tone="neutral">
+            {trackingKindLabel(item.kind, t)}
+          </StatusPill>
+          {item.overdue && !item.snoozed ? (
+            <StatusPill tone="danger">{t(m.trackingOverdueBadge)}</StatusPill>
+          ) : null}
+          {item.snoozed && item.snoozed_until ? (
+            <StatusPill tone="neutral">
+              {t(m.snoozedUntil, {
+                time: formatDateTime(item.snoozed_until, undefined, locale),
+              })}
+            </StatusPill>
+          ) : null}
         </div>
-        {item.due_text || item.due_at ? (
+        <p className="mt-1 line-clamp-2 text-[13px] leading-5 font-medium text-foreground">
+          {item.content}
+        </p>
+        {dueLabel ? (
           <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">
-            {item.due_text || formatDateTime(item.due_at, undefined, locale)}
+            {dueLabel}
           </p>
         ) : null}
       </div>
+
+      {onSnooze || onUnsnooze || sourceLink ? (
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border/60 pt-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {item.snoozed && onUnsnooze ? (
+              <button
+                className={trackingActionButtonClass}
+                disabled={pending}
+                onClick={() => void onUnsnooze()}
+                type="button"
+              >
+                <Icon icon={BellOffIcon} size={12} />
+                <span>{t(m.unsnooze)}</span>
+              </button>
+            ) : !item.snoozed && onSnooze ? (
+              <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
+            ) : null}
+          </div>
+          {sourceLink ? (
+            sourceLink.external ? (
+              <a
+                aria-label={t(m.trackingOpenSourceAria, {
+                  content: item.content,
+                })}
+                className={trackingSourceLinkClass}
+                href={sourceLink.href}
+                onClick={onNavigate}
+                rel="noopener noreferrer"
+                target="_blank"
+                title={sourceLink.label}
+              >
+                <span className="truncate">{t(m.trackingOpenSource)}</span>
+                <Icon icon={ArrowUpRight01Icon} size={12} />
+              </a>
+            ) : (
+              <Link
+                aria-label={t(m.trackingOpenSourceAria, {
+                  content: item.content,
+                })}
+                className={trackingSourceLinkClass}
+                onClick={onNavigate}
+                title={sourceLink.label}
+                to={sourceLink.href}
+              >
+                <span className="truncate">{t(m.trackingOpenSource)}</span>
+                <Icon icon={ArrowRight01Icon} size={12} />
+              </Link>
+            )
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

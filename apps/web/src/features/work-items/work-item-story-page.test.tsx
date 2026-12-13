@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -14,6 +20,7 @@ import {
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
+import { updateFailureMessage } from "./work-item-failure";
 import { workItemActivityText } from "./work-item-story";
 import { WorkItemStoryPage } from "./work-item-story-page";
 
@@ -535,6 +542,166 @@ describe("WorkItemStoryPage", () => {
         .replace("{name}", "Codex")
         .replace("{from}", zhCN.workItems.storyStateOpen)
         .replace("{to}", zhCN.workItems.storyStateInProgress),
+    );
+    expect(updateFailureMessage(null)).toBe(zhCN.workItems.updateFailed);
+    resetLanguageForTest();
+    expect(updateFailureMessage(null)).toBe(
+      "The Work Item could not be updated.",
+    );
+  });
+
+  it("renders hierarchy and deliverables on the story page and supports close guard force close", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const item: TeamHubWorkItem = {
+      assignees: [],
+      child_work_items: [
+        {
+          id: "workitem-sub-1",
+          number: 102,
+          state: "in_progress",
+          title: "Run regression suite",
+        },
+      ],
+      created_at: "2026-11-14T01:00:00Z",
+      created_by: human,
+      deliverables: [
+        {
+          kind: "report",
+          label: "Audit report",
+          ref: "docs/audit-report.md",
+          summary: "Full verification summary",
+        },
+      ],
+      description: "Full story details.",
+      explicit_access_grants: [],
+      id: "workitem-story-guard",
+      kind: "issue",
+      number: 101,
+      parent_work_item: {
+        id: "workitem-epic-100",
+        number: 100,
+        state: "in_progress",
+        title: "Release readiness",
+      },
+      priority: "high",
+      referenced_actors: [],
+      state: "in_progress",
+      tenant_id: "tenant-northstar",
+      title: "Story close guard item",
+      updated_at: "2026-11-14T02:00:00Z",
+      updated_by: human,
+      version: 2,
+    };
+    runtime.seed.workItems = [item];
+    const transitions: unknown[] = [];
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}/timeline", () => ({
+        items: [],
+        page: { has_more: false },
+      }))
+      .on("POST", "/v0/work-items/{workItemId}/transitions", ({ body }) => {
+        const payload = body as {
+          force?: boolean;
+          force_reason?: string;
+          resolution?: TeamHubWorkItem["resolution"];
+          state: TeamHubWorkItem["state"];
+        };
+        transitions.push(payload);
+        if (payload.state === "resolved" && !payload.force) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "WORK_ITEM_HAS_OPEN_WORK",
+                details: [
+                  {
+                    code: "open_child_work_item",
+                    field: "children",
+                    reason:
+                      "#102 Run regression suite [in_progress] (workitem-sub-1)",
+                  },
+                ],
+                message: "work item has open work blocking close",
+                request_id: "req-story-guard",
+              },
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+              status: 409,
+            },
+          );
+        }
+        const updated: TeamHubWorkItem = {
+          ...item,
+          resolution: payload.resolution ?? "completed",
+          state: payload.state,
+          version: item.version + 1,
+        };
+        runtime.seed.workItems = [updated];
+        return updated;
+      });
+
+    const router = createMemoryRouter(
+      [
+        {
+          element: <WorkItemStoryPage />,
+          path: "/t/:tenantId/work-items/:workItemId",
+        },
+      ],
+      {
+        initialEntries: ["/t/tenant-northstar/work-items/workitem-story-guard"],
+      },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Story close guard item" }),
+    ).toBeVisible();
+    const hierarchy = screen.getByTestId("agent-task-hierarchy-section");
+    expect(within(hierarchy).getByText("Release readiness")).toBeVisible();
+    expect(within(hierarchy).getByText("Run regression suite")).toBeVisible();
+    const deliverables = screen.getByTestId("agent-task-deliverables-section");
+    expect(within(deliverables).getByText("Audit report")).toBeVisible();
+    expect(
+      within(deliverables).getByText("docs/audit-report.md"),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Resolve" }));
+    const banner = await screen.findByTestId("close-guard-banner");
+    expect(banner).toHaveTextContent("#102 Run regression suite");
+
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Force close with reason" }),
+    );
+    fireEvent.change(within(banner).getByLabelText("Force close reason"), {
+      target: { value: "Tracked in follow-up item" },
+    });
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Confirm force close" }),
+    );
+
+    await waitFor(() =>
+      expect(transitions).toContainEqual(
+        expect.objectContaining({
+          force: true,
+          force_reason: "Tracked in follow-up item",
+          resolution: "completed",
+          state: "resolved",
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("close-guard-banner")).toBeNull(),
     );
   });
 });

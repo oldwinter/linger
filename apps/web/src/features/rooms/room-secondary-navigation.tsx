@@ -26,12 +26,13 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { Link, useNavigate } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { useTheme } from "@/app/theme";
 import type { ActionMenuItem } from "@/components/ui/action-menu";
@@ -91,6 +92,11 @@ import { useRecentlyCompletedTasks } from "./action-center/use-recently-complete
 import { QuietRemindersControl } from "./another-me-quiet-control";
 import { useAnotherMeQuiet } from "./another-me-quiet";
 import { PocketNoteLauncher } from "./pocket-notes/pocket-note-launcher";
+import {
+  SIDEBAR_SIDE_CHAT_ARCHIVE_BUTTON_CLASS,
+  SIDEBAR_SIDE_CHAT_REVEAL_CLASS,
+  sidebarSideChatLinkClass,
+} from "./side-chat/sidebar-side-chat-styles";
 import { useDraftRoomIds } from "./use-draft-room-ids";
 import {
   groupRunningTasksByRoom,
@@ -1086,14 +1092,59 @@ export function RoomSecondaryNavigation({
   }
   const reorderKey = reorderKeyParts.join("|");
   useNavReorderFlip(listRef, reorderKey);
+  const location = useLocation();
   const navigate = useNavigate();
+  const mountedRef = useRef(true);
+  const activeRoomIdRef = useRef(activeRoomId);
+  const currentPathnameRef = useRef(location.pathname);
+  const sideChatByParentRef = useRef(sideChatIndex.byParentRoomId);
+
+  useLayoutEffect(() => {
+    activeRoomIdRef.current = activeRoomId;
+    currentPathnameRef.current = location.pathname;
+    sideChatByParentRef.current = sideChatIndex.byParentRoomId;
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  function resolveLiveRoomId(): string | null {
+    if (!mountedRef.current) return null;
+    const pathname = currentPathnameRef.current;
+    const match = pathname.match(/^\/t\/[^/]+\/rooms\/([^/]+)(?:\/|$)/);
+    if (match?.[1]) {
+      try {
+        return decodeURIComponent(match[1]);
+      } catch {
+        return match[1];
+      }
+    }
+    if (pathname.startsWith("/t/")) return null;
+    return activeRoomIdRef.current ?? null;
+  }
+
   const canMutateSideChats = typeof client.api?.POST === "function";
   const createSideChatMutation = useMutation({
     mutationFn: (directRoomId: string) =>
       createRoomSideChat(client, directRoomId, {}),
-    onSuccess: (created, directRoomId) => {
-      expandSideChatParent(directRoomId);
+    onMutate: () => ({
+      originPathname: currentPathnameRef.current,
+      originRoomId: activeRoomIdRef.current,
+    }),
+    onSuccess: (created, directRoomId, context) => {
       invalidateRoomSideChats(queryClient, tenant.id, directRoomId);
+      if (!mountedRef.current) return;
+      expandSideChatParent(directRoomId);
+      if (
+        currentPathnameRef.current !== context?.originPathname ||
+        activeRoomIdRef.current !== context?.originRoomId
+      ) {
+        return;
+      }
       onCloseMobile();
       void navigate(
         `/t/${encodeURIComponent(tenant.id)}/rooms/${encodeURIComponent(created.id)}/chat`,
@@ -1114,17 +1165,18 @@ export function RoomSecondaryNavigation({
       }),
     onSuccess: (updated, sideChat) => {
       const parentRoomId = sideChat.side_chat_of_room_id;
-      const siblings = sideChatIndex.byParentRoomId.get(parentRoomId) ?? [];
       invalidateRoomSideChats(queryClient, tenant.id, parentRoomId, updated.id);
       showToast({
         message: t(sideChatMessages.archivedNotice),
         tone: "neutral",
       });
-      if (activeRoomId === sideChat.id) {
+      const liveRoomId = resolveLiveRoomId();
+      if (liveRoomId === sideChat.id) {
+        const siblings = sideChatByParentRef.current.get(parentRoomId) ?? [];
         const nextRoomId = resolveNextRoomIdAfterClose(
           siblings,
           new Set([sideChat.id]),
-          activeRoomId,
+          liveRoomId,
           parentRoomId,
         );
         if (nextRoomId) {
@@ -3406,15 +3458,12 @@ function AnotherMeCard({
                     data-reveal-room-id={sideChat.id}
                     data-testid={`sidebar-side-chat-row-${sideChat.id}`}
                     key={`side-chat:${sideChat.id}`}
-                    style={{ "--row-reveal-fade": "28px" } as CSSProperties}
+                    style={{ "--row-reveal-fade": "34px" } as CSSProperties}
                   >
                     <Link
                       aria-current={isSideChatActive ? "page" : undefined}
-                      className={cn(
-                        "flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                        isSideChatActive || sideChatHasUnread
-                          ? "font-medium text-foreground"
-                          : "text-app-muted hover:text-app-ink",
+                      className={sidebarSideChatLinkClass(
+                        isSideChatActive || sideChatHasUnread,
                       )}
                       onClick={(event) => {
                         if (onNavigateRoom) {
@@ -3467,13 +3516,13 @@ function AnotherMeCard({
                       </span>
                     </Link>
                     {onArchiveSideChat ? (
-                      <div className="row-reveal-action flex items-center">
+                      <div className={SIDEBAR_SIDE_CHAT_REVEAL_CLASS}>
                         <button
                           aria-label={t(
                             roomListMessages.sideChatArchiveAction,
                             { title: sideChatTitle },
                           )}
-                          className="flex size-6 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                          className={SIDEBAR_SIDE_CHAT_ARCHIVE_BUTTON_CLASS}
                           data-testid={`sidebar-side-chat-archive-${sideChat.id}`}
                           data-voice-close=""
                           data-voice-risk="never"

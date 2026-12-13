@@ -215,6 +215,8 @@ export const localModelsMessages = defineMessages("localModels", {
   magpieDirectByokAction: "Manual BYOK (Pi)",
   subscriptionNotice:
     "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
+  subscriptionNoticeGeneric:
+    "This computer currently uses Subscription mode. You can switch back anytime from the Subscription tab.",
   subscriptionHeading: "CLI subscription runtimes",
   subscriptionDescription:
     "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",

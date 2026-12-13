@@ -175,3 +175,129 @@ it("resumes a failed chapter without repeating successful synthesis", async () =
   expect(speech.mock.calls.map(([req]) => req.audio_index)).toEqual([0, 1, 1]);
   view.unmount();
 });
+
+it("filters departed and thread rooms from source choices and distinguishes 409 quota limit from concurrent conflict (#924)", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const tenantId = runtime.seed.tenant.id;
+  const actor = runtime.seed.identity.actors[0]!;
+
+  // 1) 409 PINNED_WIDGET_LIMIT_REACHED shows quota limit error + Retry (not conflict / Reload)
+  runtime.server.on("POST", "/v0/tenants/{tenantId}/pinned-widgets", () =>
+    teamHubErrorResponse(409, "PINNED_WIDGET_LIMIT_REACHED", "Limit reached"),
+  );
+
+  const limitView = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <TearOffCard
+          rooms={[]}
+          source={{
+            messageId: "m-limit",
+            roomId: "room-active",
+            tenantId,
+            text: "7 days, 3 minutes",
+          }}
+        />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  const limitAlert = await screen.findByRole("alert");
+  expect(limitAlert).toHaveTextContent(
+    "You already have 20 pinned live cards. Remove an existing card before creating another.",
+  );
+  expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  limitView.unmount();
+
+  // 2) Source room selector excludes left rooms and thread rooms while keeping active rooms
+  const card = {
+    created_at: "2026-12-12T00:00:00Z",
+    desktop_pinned: false,
+    html_fragment: "<div></div>",
+    id: "pw-filter",
+    owner_actor_id: actor.id,
+    size_preset: "wide" as const,
+    source_message_id: "m",
+    source_room_id: "room-active",
+    summary_json: {
+      briefing: { days: 7, room_ids: ["room-active"], seconds: 180 },
+    },
+    tenant_id: tenantId,
+    title: "Commute",
+    updated_at: "2026-12-12T00:00:00Z",
+  };
+  runtime.server
+    .on("GET", "/v0/tenants/{tenantId}/pinned-widgets", () => ({
+      desktop_pinned_count: 0,
+      items: [card],
+      max_desktop_pinned: 3,
+      max_widgets: 20,
+    }))
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/pinned-widgets/{widgetId}/briefing",
+      () => ({ outline: ["Ready"], outline_id: "o1" }),
+    );
+
+  const baseRoom = {
+    created_at: "2026-12-12T00:00:00Z",
+    created_by: actor,
+    latest_room_seq: 1,
+    read_through_room_seq: 1,
+    tenant_id: tenantId,
+    unread_mention_count: 0,
+    unread_message_count: 0,
+    updated_at: "2026-12-12T00:00:00Z",
+  };
+
+  const rooms = [
+    {
+      ...baseRoom,
+      id: "room-active",
+      kind: "room" as const,
+      name: "Active HQ",
+      participation: "joined" as const,
+    },
+    {
+      ...baseRoom,
+      id: "room-left",
+      kind: "room" as const,
+      name: "Departed Room",
+      participation: "left" as const,
+    },
+    {
+      ...baseRoom,
+      id: "room-thread",
+      kind: "thread" as const,
+      name: "Thread Child",
+      parent_room_id: "room-active",
+      participation: "joined" as const,
+      root_message_id: "m-root",
+    },
+  ];
+
+  const filterView = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <TearOffCard
+          rooms={rooms}
+          source={{ tenantId, widgetId: "pw-filter" }}
+        />
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText("Active HQ");
+  expect(screen.queryByText("Departed Room")).toBeNull();
+  expect(screen.queryByText("Thread Child")).toBeNull();
+  filterView.unmount();
+});

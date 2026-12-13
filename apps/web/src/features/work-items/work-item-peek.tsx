@@ -16,6 +16,7 @@ import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { ActorAvatar } from "@/features/rooms/members/actor-avatar";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
@@ -28,6 +29,10 @@ import { formatLocale, type Translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import {
+  AgentTaskCloseGuardBanner,
+  WorkItemSupplementalSections,
+} from "./work-item-close-guard";
 import {
   WorkItemCommentComposer,
   type WorkItemDraftStatus,
@@ -95,6 +100,7 @@ type PeekDismissal =
  */
 export function WorkItemPeek({
   onClose,
+  onOpenWorkItem,
   originRoomLabel,
   rooms,
   search,
@@ -102,6 +108,7 @@ export function WorkItemPeek({
   workItem,
 }: {
   onClose: () => void;
+  onOpenWorkItem?: (workItemId: string) => void;
   originRoomLabel?: string;
   rooms?: readonly TeamHubRoomListItem[];
   /** The board's filters, kept on the full-page link. */
@@ -137,8 +144,56 @@ export function WorkItemPeek({
     useState<WorkItemDraftStatus>("clean");
   const [dismissal, setDismissal] = useState<PeekDismissal>();
   const [closeBlocked, setCloseBlocked] = useState(false);
+  const [closeGuardBlock, setCloseGuardBlock] = useState<{
+    error: TeamHubError;
+    resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
+  } | null>(null);
+  const [transitionError, setTransitionError] = useState<unknown>(null);
   const dismissalFocus = useRef<HTMLElement | null>(null);
   const draftPending = editStatus === "pending" || commentStatus === "pending";
+
+  function openRelatedWorkItem(targetId: string) {
+    if (onOpenWorkItem) {
+      onClose();
+      onOpenWorkItem(targetId);
+      return;
+    }
+    onClose();
+    void navigate({
+      pathname: workItemStoryPath(tenantId, targetId),
+      search,
+    });
+  }
+
+  async function runTransition(
+    nextState: TeamHubWorkItem["state"],
+    resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
+    forceOpts?: { force: true; forceReason: string },
+  ) {
+    setTransitionError(null);
+    if (!forceOpts) setCloseGuardBlock(null);
+    try {
+      await transition.mutateAsync({
+        expectedVersion: item.version,
+        force: forceOpts?.force,
+        forceReason: forceOpts?.forceReason,
+        resolution,
+        state: nextState,
+      });
+      setCloseGuardBlock(null);
+    } catch (cause) {
+      if (
+        nextState === "resolved" &&
+        cause instanceof TeamHubError &&
+        cause.code === "WORK_ITEM_HAS_OPEN_WORK"
+      ) {
+        setCloseGuardBlock({ error: cause, resolution });
+        return;
+      }
+      setCloseGuardBlock(null);
+      setTransitionError(cause);
+    }
+  }
 
   function finishEditing() {
     setEditing(false);
@@ -260,6 +315,20 @@ export function WorkItemPeek({
               {t(m.waitForDraftFinish)}
             </p>
           ) : null}
+          {closeGuardBlock ? (
+            <AgentTaskCloseGuardBanner
+              error={closeGuardBlock.error}
+              isSubmitting={transition.isPending}
+              onDismiss={() => setCloseGuardBlock(null)}
+              onForceClose={(reason) =>
+                void runTransition("resolved", closeGuardBlock.resolution, {
+                  force: true,
+                  forceReason: reason,
+                })
+              }
+              onOpenItem={openRelatedWorkItem}
+            />
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <Link
               className={`${buttonClassName({ size: "compact" })} mr-auto`}
@@ -288,11 +357,7 @@ export function WorkItemPeek({
                 disabled={transition.isPending}
                 key={`${option.state}:${option.resolution ?? ""}`}
                 onClick={() =>
-                  transition.mutate({
-                    expectedVersion: item.version,
-                    resolution: option.resolution,
-                    state: option.state,
-                  })
+                  void runTransition(option.state, option.resolution)
                 }
                 size="compact"
                 tone={
@@ -424,7 +489,7 @@ export function WorkItemPeek({
             className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
             role="alert"
           >
-            {updateFailureMessage(archiveError)}
+            {updateFailureMessage(archiveError, t)}
           </p>
         ) : null}
 
@@ -451,6 +516,11 @@ export function WorkItemPeek({
             </Button>
           </div>
         )}
+
+        <WorkItemSupplementalSections
+          item={item}
+          onOpenItem={openRelatedWorkItem}
+        />
 
         <WorkItemAssigneesSection
           currentActorId={currentActorId}
@@ -517,12 +587,12 @@ export function WorkItemPeek({
             {t(m.workItemDetailsLoadFailed)}
           </p>
         ) : null}
-        {transition.error ? (
+        {transitionError ? (
           <p
             className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
             role="alert"
           >
-            {updateFailureMessage(transition.error)}
+            {updateFailureMessage(transitionError, t)}
           </p>
         ) : null}
       </div>
@@ -760,7 +830,7 @@ function WorkItemEditForm({
           className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
-          {updateFailureMessage(update.error)}
+          {updateFailureMessage(update.error, t)}
         </p>
       ) : null}
 
