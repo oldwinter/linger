@@ -53,6 +53,7 @@ export function RecentChats({
       .filter((room) => !room.archived_at && !room.direct_peer_archived)
       .sort((a, b) => activityTimestamp(b) - activityTimestamp(a))
       .map((room) => ({
+        id: `recent-room:${room.id}`,
         label: room.direct_peer?.display_name || room.name,
         trailing:
           running.has(room.id) || runningTasksByRoom.has(room.id)
@@ -86,6 +87,7 @@ export function RecentChats({
           ...(mode?.createHelper
             ? [
                 {
+                  id: "action:new-helper",
                   label: t(helperUiMsg.newHelper),
                   icon: <Icon icon={SparklesIcon} size={15} />,
                   onSelect: mode.createHelper,
@@ -93,6 +95,7 @@ export function RecentChats({
               ]
             : []),
           {
+            id: "action:search",
             label: t(m.search),
             icon: <Icon icon={Search01Icon} size={15} />,
             onSelect: onSearch,
@@ -101,6 +104,7 @@ export function RecentChats({
           ...(mode?.openArchivedHelpers && archivedCount > 0
             ? [
                 {
+                  id: "action:archived-helpers",
                   label: t(helperUiMsg.archivedHelpersTitle),
                   icon: <Icon icon={Archive02Icon} size={15} />,
                   trailing: String(archivedCount),

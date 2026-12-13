@@ -73,7 +73,6 @@ export const helpersMessages = defineMessages("helpers", {
     "Finish or wait for active work before changing this helper.",
 
   // Sidebar & Search
-  viewGroupingLabel: "Helper view",
   archivedHelpersEmpty: "No archived helpers yet.",
   archivedOpenAction: "View",
   searchHelpers: "Find helper",

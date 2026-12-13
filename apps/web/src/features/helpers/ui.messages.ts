@@ -19,6 +19,7 @@ export const helperUiMsg = defineMessages("helpers", {
   groupByDefault: "Default order",
   groupByPurpose: "By purpose",
   groupByComputer: "By computer",
+  viewGroupingLabel: "Helper view",
   archivedHelpersTitle: "Archived helpers",
   editPurposeAria: "Edit {name} name and purpose",
   archiveHelperAction: "Archive helper",

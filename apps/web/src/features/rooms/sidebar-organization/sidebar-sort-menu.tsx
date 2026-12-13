@@ -754,7 +754,11 @@ function SidebarFilterSortPopoverContent({
       {onSelectHelperGrouping ? (
         <>
           <hr className="-mx-1 my-1 border-0 border-t border-border/75" />
-          <div className="space-y-0.5" role="group">
+          <div
+            aria-label={t(helperUiMsg.viewGroupingLabel)}
+            className="space-y-0.5"
+            role="group"
+          >
             {HELPER_GROUPINGS.map((option) => (
               <SidebarPopoverRadioOption
                 dataAttr={{ "data-helper-grouping": option.grouping }}
