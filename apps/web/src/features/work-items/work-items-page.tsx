@@ -88,7 +88,7 @@ import { workItemBoardMarkdown } from "./work-item-board-markdown";
 import { WorkItemCardMenu } from "./work-item-card-menu";
 import {
   isWorkItemCloseGuardError,
-  useWorkItemBoardCloseGuard,
+  useWorkItemBoardDragState,
   WorkItemBoardQuickResolveBar,
   WorkItemBoardStatusBanners,
 } from "./work-item-close-guard";
@@ -132,7 +132,6 @@ import {
   isManagedTaskRunning,
   isResolvableWorkItem,
   isStaleNonRunningManagedTask,
-  useBoardWorkItemTransition,
   workItemTransitionForColumn,
   type DashboardColumnId,
 } from "./work-item-transitions";
@@ -562,6 +561,8 @@ function WorkItemsLoadedView({
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const boardDrag = useWorkItemBoardDragState({ t, tenantId });
+  const holdBoardOpenForDrag = viewMode === "board" && boardDrag.isBusy;
 
   useEffect(() => {
     if (!wantsCreateFromQuery) return;
@@ -1507,6 +1508,7 @@ function WorkItemsLoadedView({
               </section>
             ) : items.length > 0 &&
               scopedItems.length === 0 &&
+              !holdBoardOpenForDrag &&
               !isListCalmState &&
               (!hasActiveFilters ||
                 (effectiveScope === "active" && completedItems.length > 0)) ? (
@@ -1620,6 +1622,7 @@ function WorkItemsLoadedView({
                 </>
               ) : (
                 <WorkItemBoard
+                  boardDrag={boardDrag}
                   closedExpanded={closedExpanded}
                   effectiveScope={effectiveScope}
                   focusedCardRef={focusedCardRef}
@@ -1773,6 +1776,7 @@ function WorkItemsLoadedView({
  * active column switches to a multi-column responsive card grid.
  */
 function WorkItemBoard({
+  boardDrag,
   closedExpanded,
   effectiveScope,
   focusedCardRef,
@@ -1792,6 +1796,7 @@ function WorkItemBoard({
   shownItems,
   tenantId,
 }: {
+  boardDrag: ReturnType<typeof useWorkItemBoardDragState>;
   closedExpanded: boolean;
   effectiveScope: WorkItemDashboardScope;
   focusedCardRef: RefCallback<HTMLAnchorElement>;
@@ -1814,16 +1819,15 @@ function WorkItemBoard({
   tenantId: string;
 }) {
   const t = useT();
-  const transitionMutation = useBoardWorkItemTransition(tenantId);
+  const {
+    closeGuard,
+    dragError,
+    setDragError: onSetDragError,
+    transitionMutation,
+  } = boardDrag;
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] =
     useState<DashboardColumnId | null>(null);
-  const [dragError, setDragError] = useState<string | null>(null);
-  const closeGuard = useWorkItemBoardCloseGuard({
-    onDragError: setDragError,
-    t,
-    tenantId,
-  });
   const [pinnedExpandedColumns, setPinnedExpandedColumns] = useState<
     ReadonlySet<DashboardColumnId>
   >(() => new Set());
@@ -1903,7 +1907,7 @@ function WorkItemBoard({
     if (!item) return;
     const spec = workItemTransitionForColumn(item, columnId);
     if (!spec) return;
-    setDragError(null);
+    onSetDragError(null);
     closeGuard.setBlock(null);
     if (columnId === "closed" && !closedExpanded) {
       onSetClosedExpanded(true);
@@ -1925,7 +1929,7 @@ function WorkItemBoard({
             });
             return;
           }
-          setDragError(
+          onSetDragError(
             updateFailureMessage(cause, t) || t(vm.dragTransitionFailed),
           );
         },
@@ -2003,7 +2007,7 @@ function WorkItemBoard({
         dragError={dragError}
         forceClosing={closeGuard.submitting}
         onDismissCloseGuard={() => closeGuard.setBlock(null)}
-        onDismissDragError={() => setDragError(null)}
+        onDismissDragError={() => onSetDragError(null)}
         onForceClose={(reason) => void closeGuard.forceClose(reason)}
         onOpenWorkItem={onOpenWorkItem}
       />
@@ -2080,7 +2084,7 @@ function WorkItemBoard({
                   setDragOverColumn(null);
                 }}
                 onCardDragStart={(itemId) => {
-                  setDragError(null);
+                  onSetDragError(null);
                   setDraggingItemId(itemId);
                 }}
                 onColumnDragLeave={() => {

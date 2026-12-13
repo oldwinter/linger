@@ -2,7 +2,7 @@ import {
   ArrowRight01Icon,
   InformationCircleIcon,
 } from "@hugeicons/core-free-icons";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type KeyboardEvent, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -42,6 +42,20 @@ export function AgentTaskCloseGuardBanner({
   const { t } = useTranslation();
   const [forceFormOpen, setForceFormOpen] = useState(false);
   const [reason, setReason] = useState("");
+  const forceTriggerRef = useRef<HTMLButtonElement>(null);
+
+  function collapseForceForm() {
+    setForceFormOpen(false);
+    setReason("");
+    requestAnimationFrame(() => forceTriggerRef.current?.focus());
+  }
+
+  function handleForceFormKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    collapseForceForm();
+  }
 
   const details = error.details ?? [];
   const decisionIds = details
@@ -126,6 +140,7 @@ export function AgentTaskCloseGuardBanner({
             className="inline-flex h-7 items-center rounded-md border border-amber-600/40 bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             disabled={isSubmitting}
             onClick={() => setForceFormOpen(true)}
+            ref={forceTriggerRef}
             type="button"
           >
             {t(m.closeGuardForceAction)}
@@ -153,14 +168,16 @@ export function AgentTaskCloseGuardBanner({
             id="agent-task-force-close-reason"
             maxLength={500}
             onChange={(event) => setReason(event.target.value)}
+            onKeyDown={handleForceFormKeyDown}
             placeholder={t(m.closeGuardForceReasonPlaceholder)}
             rows={2}
             value={reason}
           />
           <div className="flex items-center gap-1.5">
             <button
-              className="inline-flex h-7 items-center rounded-md bg-[var(--app-danger)] px-2.5 text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-40"
+              className="inline-flex h-7 items-center rounded-md bg-[var(--app-danger)] px-2.5 text-xs font-medium text-destructive-foreground transition-opacity hover:opacity-90 disabled:opacity-40"
               disabled={!reason.trim() || isSubmitting}
+              onKeyDown={handleForceFormKeyDown}
               type="submit"
             >
               {t(m.closeGuardConfirmForce)}
@@ -168,10 +185,8 @@ export function AgentTaskCloseGuardBanner({
             <button
               className="inline-flex h-7 items-center rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
               disabled={isSubmitting}
-              onClick={() => {
-                setForceFormOpen(false);
-                setReason("");
-              }}
+              onClick={collapseForceForm}
+              onKeyDown={handleForceFormKeyDown}
               type="button"
             >
               {t(m.closeGuardCancel)}

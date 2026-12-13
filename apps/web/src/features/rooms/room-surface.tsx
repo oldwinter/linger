@@ -92,8 +92,6 @@ import { RoomHeaderIdentityPill } from "./room-header-identity";
 import { useAgentComputerDirectory } from "./use-agent-computer-directory";
 import {
   RoomChromeProvider,
-  type MainRunSteerableInfo,
-  type OpenBtwCabinInput,
   type OpenPanelTabInput,
   type RoomOutletContext,
 } from "./room-connectivity";
@@ -143,7 +141,7 @@ import {
   invalidateRoomSideChats,
   roomSideChatsQueryOptions,
 } from "./side-chat/side-chat-queries";
-import { useBtwCabinShortcut } from "./side-chat/btw-side-cabin-shortcut";
+import { useRoomBtwCabin } from "./side-chat/use-room-btw-cabin";
 import { useSideChatShortcut } from "./side-chat/side-chat-shortcut";
 import { steerRunPath } from "./steer-run";
 import { useRoomActivity } from "./use-room-activity";
@@ -399,6 +397,7 @@ function RoomSurfaceContent({
   const [lastAppliedRoomSeq, setLastAppliedRoomSeq] = useState(initialRoomSeq);
   const { messagePresentations, recordMessagePresentation } =
     useRoomMessagePresentations();
+  const roomLayoutRef = useRef<HTMLDivElement>(null);
   const roomSurfaceRef = useRef<HTMLElement>(null);
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
@@ -505,80 +504,6 @@ function RoomSurfaceContent({
   useSideChatShortcut(handleCreateSideChat, {
     enabled: canCreateSideChat,
   });
-  const canOpenBtwCabin =
-    room.participation !== "left" &&
-    !room.archived_at &&
-    !room.channel &&
-    room.kind !== "thread" &&
-    !room.side_chat_of_room_id;
-  const [btwCabinState, setBtwCabinState] = useState<{
-    readonly initialPrompt?: string;
-    readonly open: boolean;
-    readonly targetAgentActorId?: string;
-  }>({ open: false });
-  const [mainRunSteerable, setMainRunSteerable] =
-    useState<MainRunSteerableInfo | null>(null);
-  const openBtwCabin = useCallback(
-    (input?: OpenBtwCabinInput) => {
-      if (!canOpenBtwCabin) return;
-      setBtwCabinState((current) => ({
-        open: true,
-        initialPrompt: input?.initialPrompt,
-        targetAgentActorId:
-          input?.targetAgentActorId ?? current.targetAgentActorId,
-      }));
-    },
-    [canOpenBtwCabin],
-  );
-  const toggleBtwCabin = useCallback(() => {
-    if (!canOpenBtwCabin) return;
-    setBtwCabinState((current) => ({
-      open: !current.open,
-    }));
-  }, [canOpenBtwCabin]);
-  const closeBtwCabin = useCallback(() => {
-    setBtwCabinState({ open: false });
-  }, []);
-  const reportMainRunSteerable = useCallback(
-    (info: MainRunSteerableInfo | null) => {
-      setMainRunSteerable((current) => {
-        if (current === null && info === null) return current;
-        if (
-          current &&
-          info &&
-          current.agentId === info.agentId &&
-          current.agentName === info.agentName
-        ) {
-          return current;
-        }
-        return info;
-      });
-    },
-    [],
-  );
-  useBtwCabinShortcut(toggleBtwCabin, {
-    enabled: canOpenBtwCabin,
-  });
-  const btwAgentMembers = useMemo(
-    () =>
-      members.items
-        .filter((member) => member.actor.kind === "agent")
-        .map((member) => ({
-          displayName: member.actor.display_name,
-          id: member.actor.id,
-        })),
-    [members.items],
-  );
-  const btwDirectPeer = useMemo(
-    () =>
-      room.kind === "direct" && room.direct_peer?.kind === "agent"
-        ? {
-            displayName: peerName ?? room.direct_peer.display_name,
-            id: room.direct_peer.id,
-          }
-        : undefined,
-    [peerName, room.direct_peer, room.kind],
-  );
   // Cmd/Ctrl+F finds inside the open Room, at the same scope the header's
   // Search control opens. Outside a Room this component is not mounted.
   useRoomSearchShortcut(
@@ -652,24 +577,57 @@ function RoomSurfaceContent({
     return readPanelTabState(scope).activeTabId;
   }, [panelTabRevision, reportedActiveTabId, scope]);
   const detailOpen = Boolean(legacyProfileActor) || panelVisible;
+  const closeProfile = useCallback(() => {
+    setSearchParams((current) => roomProfileSearchParams(current));
+  }, [setSearchParams]);
+  const btwCabin = useRoomBtwCabin({
+    closePanel,
+    closeProfile,
+    legacyProfileOpen: Boolean(legacyProfileActor),
+    members: members.items,
+    panelOpen,
+    peerName,
+    room,
+    roomLayoutRef,
+    roomSurfaceRef,
+  });
   // Narrow layouts hide the chat behind the panel; follow the requested state so
   // the chat is back under the panel while it slides away.
   const panelLayoutActive = panelVisible;
   const notifyRightPanelOpen = shell?.onRightPanelOpenChange;
   useEffect(() => {
-    notifyRightPanelOpen?.(Boolean(legacyProfileActor) || panelLayoutActive);
-  }, [legacyProfileActor, notifyRightPanelOpen, panelLayoutActive]);
+    notifyRightPanelOpen?.(
+      Boolean(legacyProfileActor) || panelLayoutActive || btwCabin.active,
+    );
+  }, [
+    btwCabin.active,
+    legacyProfileActor,
+    notifyRightPanelOpen,
+    panelLayoutActive,
+  ]);
   useEffect(() => {
     return () => {
       notifyRightPanelOpen?.(false);
     };
   }, [notifyRightPanelOpen]);
+  const { dismissIfTight: dismissBtwIfTight } = btwCabin;
+  const openPanelTabCoordinated = useCallback<typeof openPanelTab>(
+    (input) => {
+      dismissBtwIfTight();
+      openPanelTab(input);
+    },
+    [dismissBtwIfTight, openPanelTab],
+  );
   const openPanelTabFromRoom = useDetailPanelFocusReturn({
     detailOpen,
-    openPanelTab,
+    openPanelTab: openPanelTabCoordinated,
     preventScroll: searchParams.has("message"),
     roomSurfaceRef,
   });
+  const handleTogglePanel = useCallback(() => {
+    if (!panelOpen) dismissBtwIfTight();
+    togglePanel();
+  }, [dismissBtwIfTight, panelOpen, togglePanel]);
 
   const taskPanelAgentPeer =
     room.kind === "direct" && room.direct_peer?.kind === "agent"
@@ -807,9 +765,10 @@ function RoomSurfaceContent({
         });
         return;
       }
+      dismissBtwIfTight();
       setSearchParams((current) => roomProfileSearchParams(current, actorId));
     },
-    [actorItems, openPanelTabFromRoom, setSearchParams],
+    [actorItems, dismissBtwIfTight, openPanelTabFromRoom, setSearchParams],
   );
 
   const openRoomSearch = shell?.openRoomSearch;
@@ -834,20 +793,24 @@ function RoomSurfaceContent({
       ...(!room.archived_at && !room.direct_peer_archived
         ? { onSaveHelperSnippet: helperSurface.handleSaveHelperSnippet }
         : {}),
-      ...(canOpenBtwCabin
+      ...(btwCabin.canOpen
         ? {
-            openBtwCabin,
-            reportMainRunSteerable,
+            openBtwCabin: btwCabin.open,
+            reportMainRunSteerable: btwCabin.reportMainRunSteerable,
           }
         : {}),
       recordMessagePresentation,
       registerComposerDraftInserter,
+      registerComposerFocuser: btwCabin.registerComposerFocuser,
       insertComposerDraft,
       status: realtimeStatus,
     }),
     [
+      btwCabin.canOpen,
+      btwCabin.open,
+      btwCabin.registerComposerFocuser,
+      btwCabin.reportMainRunSteerable,
       canCreateSideChat,
-      canOpenBtwCabin,
       focusMessageId,
       handleForkToSideChat,
       helperSurface,
@@ -855,22 +818,16 @@ function RoomSurfaceContent({
       isMainDirectRoom,
       lastAppliedRoomSeq,
       messagePresentations,
-      openBtwCabin,
       openPanelTabFromRoom,
       openProfile,
       openRoomSearch,
       realtimeStatus,
       recordMessagePresentation,
       registerComposerDraftInserter,
-      reportMainRunSteerable,
       room.archived_at,
       room.direct_peer_archived,
     ],
   );
-
-  function closeProfile() {
-    setSearchParams(roomProfileSearchParams(searchParams));
-  }
 
   function openPinnedMessage(messageId: string) {
     const next = new URLSearchParams(searchParams);
@@ -891,8 +848,9 @@ function RoomSurfaceContent({
             scrolled this layout 430px and snapped the panel open before its
             slide could run. A clipped box cannot scroll at all. */}
         <div
-          className="app-room-layout min-h-0 min-w-0 flex-1 overflow-clip"
+          className="app-room-layout relative min-h-0 min-w-0 flex-1 overflow-clip"
           data-detail-open={Boolean(legacyProfileActor) || panelLayoutActive}
+          ref={roomLayoutRef}
         >
           <div className="flex h-full min-h-0 w-full min-w-0">
             <main
@@ -952,7 +910,7 @@ function RoomSurfaceContent({
                     title: PANEL_COLLECTION_TAB_TITLES.roomSettings,
                   })
                 }
-                onTogglePanel={togglePanel}
+                onTogglePanel={handleTogglePanel}
                 onToggleTaskPanel={toggleTaskPanel}
                 onStatusChange={setRealtimeStatus}
                 canCreateSideChat={canCreateSideChat}
@@ -1005,18 +963,19 @@ function RoomSurfaceContent({
                 </RouteContentBoundary>
               </div>
             </main>
-            {canOpenBtwCabin && btwCabinState.open ? (
+            {btwCabin.active ? (
               <Suspense fallback={null}>
                 <LazyBtwSideCabin
                   accountId={identity.account.id}
-                  agentMembers={btwAgentMembers}
+                  agentMembers={btwCabin.agentMembers}
                   client={client}
-                  directPeer={btwDirectPeer}
-                  initialPrompt={btwCabinState.initialPrompt}
-                  initialTargetAgentActorId={btwCabinState.targetAgentActorId}
+                  directPeer={btwCabin.directPeer}
+                  initialPrompt={btwCabin.initialPrompt}
+                  initialTargetAgentActorId={btwCabin.targetAgentActorId}
                   insertComposerDraft={insertComposerDraft}
-                  mainRunSteerable={mainRunSteerable}
-                  onClose={closeBtwCabin}
+                  mainRunSteerable={btwCabin.mainRunSteerable}
+                  onClose={btwCabin.close}
+                  overlay={panelLayoutActive || Boolean(legacyProfileActor)}
                   parentRoomId={roomId}
                   tenantId={tenantId}
                 />

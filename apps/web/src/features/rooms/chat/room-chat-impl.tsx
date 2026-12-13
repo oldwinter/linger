@@ -57,8 +57,11 @@ export function RoomChatImpl() {
     tenantId,
   } = data;
   const { currentActor, interactions, onboarding, timeline } = state;
-  const { onSaveHelperSnippet, registerComposerDraftInserter } =
-    useRoomOutletContext();
+  const {
+    onSaveHelperSnippet,
+    registerComposerDraftInserter,
+    registerComposerFocuser,
+  } = useRoomOutletContext();
   const voiceModeSession = useOptionalVoiceModeSession();
   const voiceSelectionActive = Boolean(voiceModeSession?.session);
   const location = useLocation();
@@ -104,6 +107,17 @@ export function RoomChatImpl() {
       registerComposerDraftInserter(null);
     };
   }, [interactions.composerRef, registerComposerDraftInserter]);
+  useEffect(() => {
+    if (!registerComposerFocuser) return;
+    registerComposerFocuser(() => {
+      if (!interactions.composerRef.current) return false;
+      interactions.composerRef.current.focus();
+      return true;
+    });
+    return () => {
+      registerComposerFocuser(null);
+    };
+  }, [interactions.composerRef, registerComposerFocuser]);
   useEffect(() => {
     if (markedRoomIdRef.current === roomId) return;
     markedRoomIdRef.current = roomId;

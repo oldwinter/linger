@@ -78,6 +78,8 @@ export interface RoomOutletContext {
   registerComposerDraftInserter?: (
     handler: ((text: string) => boolean) | null,
   ) => void;
+  /** Registers a focus handler for the active Room chat composer. */
+  registerComposerFocuser?: (handler: (() => boolean) | null) => void;
   /** Appends a text snippet (such as a Diff review annotation) into the Room composer. */
   insertComposerDraft?: (text: string) => boolean;
   status: RoomRealtimeStatus;

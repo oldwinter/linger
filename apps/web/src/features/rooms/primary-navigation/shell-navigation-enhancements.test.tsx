@@ -56,6 +56,10 @@ function createTestRouter(initialEntry: string) {
             path: "dashboard",
           },
           {
+            element: <div>Work item story page</div>,
+            path: "work-items/:workItemId",
+          },
+          {
             element: <div>Briefing page</div>,
             path: "briefing",
           },
@@ -158,6 +162,15 @@ describe("Shell navigation enhancements (P0, P1, P2)", () => {
     expect(
       within(topbar).getByTestId("secondary-sidebar-toggle"),
     ).toHaveAccessibleName("Hide Library sidebar");
+
+    // Navigate to a Work Item story route: Tasks stays active in primary nav,
+    // while both the Board/List switch and Tasks sidebar toggle hide cleanly (#938).
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/work-items/wi-42");
+    });
+    expect(await screen.findByText("Work item story page")).toBeVisible();
+    expect(screen.queryByTestId("rail-contextual-view-switch")).toBeNull();
+    expect(within(topbar).queryByTestId("secondary-sidebar-toggle")).toBeNull();
 
     // Navigate to Briefing: both contextual rail tools and sidebar toggle hide cleanly.
     await act(async () => {

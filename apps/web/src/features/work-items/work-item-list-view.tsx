@@ -233,6 +233,9 @@ export function WorkItemListView({
   const originRoomColumnClass = compactForDrawer
     ? "hidden whitespace-nowrap px-3 py-2.5 2xl:table-cell"
     : "hidden whitespace-nowrap px-3 py-2.5 lg:table-cell";
+  const executionColumnClass = compactForDrawer
+    ? "hidden whitespace-nowrap px-3 py-2.5 2xl:table-cell"
+    : "hidden whitespace-nowrap px-3 py-2.5 lg:table-cell";
   const updatedColumnClass = compactForDrawer
     ? "hidden whitespace-nowrap px-3 py-2.5 2xl:table-cell"
     : "hidden whitespace-nowrap px-3 py-2.5 lg:table-cell";
@@ -364,7 +367,12 @@ export function WorkItemListView({
                   />
                 </th>
                 <th className={idColumnClass}>{t(vm.columnId)}</th>
-                <th className="min-w-0 px-2 py-2.5 sm:px-3 md:min-w-[14rem]">
+                <th
+                  className={cn(
+                    "min-w-0 px-2 py-2.5 sm:px-3",
+                    !compactForDrawer && "md:min-w-[14rem]",
+                  )}
+                >
                   {t(vm.columnTitle)}
                 </th>
                 <th className="whitespace-nowrap px-2 py-2.5 sm:px-3">
@@ -379,7 +387,7 @@ export function WorkItemListView({
                 <th className={originRoomColumnClass}>
                   {t(vm.columnOriginRoom)}
                 </th>
-                <th className="hidden whitespace-nowrap px-3 py-2.5 lg:table-cell">
+                <th className={executionColumnClass}>
                   {t(vm.columnExecution)}
                 </th>
                 <th className={updatedColumnClass}>{t(vm.columnUpdated)}</th>
@@ -473,7 +481,12 @@ export function WorkItemListView({
                             >
                               #{item.number}
                             </td>
-                            <td className="min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3 md:min-w-[14rem]">
+                            <td
+                              className={cn(
+                                "min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3",
+                                !compactForDrawer && "md:min-w-[14rem]",
+                              )}
+                            >
                               <Link
                                 aria-current={
                                   isFocused ? "location" : undefined
@@ -608,7 +621,12 @@ export function WorkItemListView({
                                 </span>
                               )}
                             </td>
-                            <td className="hidden whitespace-nowrap px-3 py-2.5 align-middle lg:table-cell">
+                            <td
+                              className={cn(
+                                executionColumnClass,
+                                "align-middle",
+                              )}
+                            >
                               {item.task_execution ? (
                                 <WorkItemExecutionBadge
                                   status={item.task_execution.status}
@@ -632,12 +650,14 @@ export function WorkItemListView({
                             </td>
                             <td className="whitespace-nowrap px-2 py-2.5 align-middle text-right sm:px-3">
                               <div className="inline-flex items-center justify-end gap-2">
-                                <Link
-                                  className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
-                                  to={workItemStoryPath(tenantId, item.id)}
-                                >
-                                  {t(m.whatHappened)}
-                                </Link>
+                                {!compactForDrawer ? (
+                                  <Link
+                                    className="hidden rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:inline"
+                                    to={workItemStoryPath(tenantId, item.id)}
+                                  >
+                                    {t(m.whatHappened)}
+                                  </Link>
+                                ) : null}
                                 <WorkItemCardMenu
                                   item={item}
                                   onDuplicate={onDuplicate}
