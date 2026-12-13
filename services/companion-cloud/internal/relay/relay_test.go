@@ -322,6 +322,38 @@ func TestRelayHandshakeSpareConcurrentSpliceAndInstantRevoke(t *testing.T) {
 	if !errors.As(err, &ce) || ce.Code != CloseHostOffline {
 		t.Fatalf("offline host expected close code 4404, got %v", err)
 	}
+
+	// Revoked host attempting to re-register on /v1/host must be rejected with host_revoked.
+	reconn, _, err := websocket.DefaultDialer.Dial(wsBase+"/v1/host", nil)
+	if err != nil {
+		t.Fatalf("dial /v1/host for revoked host: %v", err)
+	}
+	defer reconn.Close()
+	var chal controlMessage
+	if err := reconn.ReadJSON(&chal); err != nil {
+		t.Fatalf("read challenge on reconnect: %v", err)
+	}
+	rKey, _ := base64.RawURLEncoding.DecodeString(chal.RelayKey)
+	rNonce, _ := base64.RawURLEncoding.DecodeString(chal.Nonce)
+	reProof, err := ComputeHostProof(host.priv, rKey, rNonce, host.pub)
+	if err != nil {
+		t.Fatalf("compute host proof on reconnect: %v", err)
+	}
+	if err := reconn.WriteJSON(controlMessage{
+		Type:    "hello",
+		HostKey: base64.RawURLEncoding.EncodeToString(host.pub),
+		Proof:   base64.RawURLEncoding.EncodeToString(reProof),
+		Spares:  true,
+	}); err != nil {
+		t.Fatalf("write hello on reconnect: %v", err)
+	}
+	var errMsg controlMessage
+	if err := reconn.ReadJSON(&errMsg); err != nil || errMsg.Type != "error" || errMsg.Code != "host_revoked" {
+		t.Fatalf("revoked host reconnect expected error host_revoked, got %+v (%v)", errMsg, err)
+	}
+	if !r.IsHostRevoked(host.hostID) || r.IsHostOnline(host.hostID) {
+		t.Fatalf("revoked host state invalid: revoked=%v online=%v", r.IsHostRevoked(host.hostID), r.IsHostOnline(host.hostID))
+	}
 }
 
 func TestRelayOptionalEntitlementGateAndHostSelfRevoke(t *testing.T) {

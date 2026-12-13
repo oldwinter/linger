@@ -303,10 +303,11 @@ type Relay struct {
 	opts     Options
 	upgrader websocket.Upgrader
 
-	mu      sync.RWMutex
-	hosts   map[string]*hostSession
-	pending map[string]*pendingDataSocket
-	closed  bool
+	mu           sync.RWMutex
+	hosts        map[string]*hostSession
+	revokedHosts map[string]time.Time
+	pending      map[string]*pendingDataSocket
+	closed       bool
 }
 
 // New creates a new Relay instance.
@@ -344,8 +345,9 @@ func New(opts Options) (*Relay, error) {
 			// Binary frames are end-to-end Noise_XK encrypted to the host static key.
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
-		hosts:   map[string]*hostSession{},
-		pending: map[string]*pendingDataSocket{},
+		hosts:        map[string]*hostSession{},
+		revokedHosts: map[string]time.Time{},
+		pending:      map[string]*pendingDataSocket{},
 	}, nil
 }
 
@@ -390,9 +392,11 @@ func (r *Relay) Close() {
 }
 
 // RevokeHost disconnects a registered host, drops any parked spare socket and
-// pending dials, and immediately terminates all active spliced connections.
+// pending dials, immediately terminates all active spliced connections, and
+// blocks subsequent re-registration of hostID until explicitly cleared.
 func (r *Relay) RevokeHost(hostID string) int {
 	r.mu.Lock()
+	r.revokedHosts[hostID] = time.Now().UTC()
 	h := r.hosts[hostID]
 	delete(r.hosts, hostID)
 	for connID, p := range r.pending {
@@ -409,6 +413,15 @@ func (r *Relay) RevokeHost(hostID string) int {
 		return 0
 	}
 	return h.revokeAll(r.opts.WriteTimeout)
+}
+
+// IsHostRevoked reports whether hostID has been revoked and blocked from
+// re-registering on the Relay.
+func (r *Relay) IsHostRevoked(hostID string) bool {
+	r.mu.RLock()
+	_, ok := r.revokedHosts[hostID]
+	r.mu.RUnlock()
+	return ok
 }
 
 // IsHostOnline reports whether hostID currently has an active control link.
@@ -551,6 +564,12 @@ func (r *Relay) handleHostControl(w http.ResponseWriter, req *http.Request) {
 	if r.closed {
 		r.mu.Unlock()
 		sendCloseFrame(conn, CloseRefused, "relay_shutting_down")
+		return
+	}
+	if _, revoked := r.revokedHosts[hostID]; revoked {
+		r.mu.Unlock()
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "host_revoked"})
+		sendCloseFrame(conn, CloseRefused, "host_revoked")
 		return
 	}
 	prev := r.hosts[hostID]

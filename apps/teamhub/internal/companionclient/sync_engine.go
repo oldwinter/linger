@@ -107,6 +107,7 @@ func (s *Service) pushFilesWithCAS(
 ) (SyncResult, error) {
 	workingFiles := cloneSyncFiles(localFiles)
 	parentCommitID := state.LastHeadCommitID
+	baseServerSeq := state.LastServerSeq
 	clock := maps.Clone(state.VectorClock)
 	if clock == nil {
 		clock = map[string]int64{}
@@ -181,6 +182,7 @@ func (s *Service) pushFilesWithCAS(
 			CommitID:               commitID,
 			DeviceID:               state.DeviceID,
 			CiphertextCommit:       cipherCommitB64,
+			BlobRefs:               allBlobIDs,
 			SnapshotMeta: CloudSnapshotMeta{
 				FileCount:  len(entries),
 				TotalBytes: totalBytes,
@@ -219,10 +221,11 @@ func (s *Service) pushFilesWithCAS(
 		}
 
 		// Handle 409 COMMIT_CONFLICT losslessly by reconstructing remote head,
-		// comparing vector clocks, preserving divergent copies as
-		// .conflict-<device>-<ts>.md, and retrying CAS against head_commit_id.
+		// comparing against the common base commit (and vector clocks), preserving
+		// divergent copies as .conflict-<device>-<ts>.md, and retrying CAS against
+		// head_commit_id.
 		mergedFiles, mergedClock, createdConflicts, mergeErr := s.reconcileConflict(
-			ctx, *state, bearerToken, keys, workingFiles, clock, commitID, conflictErr.Conflict,
+			ctx, *state, parentCommitID, baseServerSeq, bearerToken, keys, workingFiles, clock, commitID, conflictErr.Conflict,
 		)
 		if mergeErr != nil {
 			s.persistSyncError(ctx, state, mergeErr)
@@ -232,6 +235,9 @@ func (s *Service) pushFilesWithCAS(
 		workingFiles = mergedFiles
 		clock = mergedClock
 		parentCommitID = conflictErr.Conflict.HeadCommitID
+		if conflictErr.Conflict.HeadServerSeq > baseServerSeq {
+			baseServerSeq = conflictErr.Conflict.HeadServerSeq
+		}
 		if conflictErr.Conflict.HeadServerSeq > state.LastServerSeq {
 			state.LastServerSeq = conflictErr.Conflict.HeadServerSeq
 		}
@@ -240,9 +246,64 @@ func (s *Service) pushFilesWithCAS(
 	return SyncResult{}, ErrCommitConflict
 }
 
+func (s *Service) loadBaseCommitEntries(
+	ctx context.Context,
+	state ClientState,
+	baseCommitID string,
+	baseServerSeq int64,
+	bearerToken string,
+	keys *companioncrypto.KeySet,
+	remoteCommits []CloudCommitRecord,
+) map[string]CommitFileEntry {
+	if baseCommitID == "" {
+		return nil
+	}
+	var baseRecord *CloudCommitRecord
+	for i := range remoteCommits {
+		if remoteCommits[i].CommitID == baseCommitID {
+			baseRecord = &remoteCommits[i]
+			break
+		}
+	}
+	if baseRecord == nil {
+		afterSeq := baseServerSeq - 1
+		if afterSeq < 0 {
+			afterSeq = 0
+		}
+		fetched, err := s.cloud.ListCommits(ctx, state.EndpointURL, bearerToken, state.VaultID, afterSeq)
+		if err == nil {
+			for i := range fetched {
+				if fetched[i].CommitID == baseCommitID {
+					baseRecord = &fetched[i]
+					break
+				}
+			}
+		}
+	}
+	if baseRecord == nil || baseRecord.CiphertextCommit == "" {
+		return nil
+	}
+	basePayload, err := openCommitPayload(keys.MetaEnc, state.VaultID, baseRecord.CommitID, baseRecord.CiphertextCommit)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]CommitFileEntry, len(basePayload.Files))
+	for _, entry := range basePayload.Files {
+		out[entry.Path] = entry
+	}
+	return out
+}
+
+func fileContentSHA256(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Service) reconcileConflict(
 	ctx context.Context,
 	state ClientState,
+	baseCommitID string,
+	baseServerSeq int64,
 	bearerToken string,
 	keys *companioncrypto.KeySet,
 	localFiles []SyncFile,
@@ -252,7 +313,7 @@ func (s *Service) reconcileConflict(
 ) ([]SyncFile, map[string]int64, []SyncConflictRecord, error) {
 	remoteCommits := conflict.Commits
 	if len(remoteCommits) == 0 {
-		fetched, err := s.cloud.ListCommits(ctx, state.EndpointURL, bearerToken, state.VaultID, state.LastServerSeq)
+		fetched, err := s.cloud.ListCommits(ctx, state.EndpointURL, bearerToken, state.VaultID, baseServerSeq)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -277,6 +338,7 @@ func (s *Service) reconcileConflict(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	baseByPath := s.loadBaseCommitEntries(ctx, state, baseCommitID, baseServerSeq, bearerToken, keys, remoteCommits)
 
 	localByPath := map[string]SyncFile{}
 	for _, f := range localFiles {
@@ -306,65 +368,101 @@ func (s *Service) reconcileConflict(
 	}
 	slices.Sort(sortedPaths)
 
+	recordConflict := func(p string, lf, rf SyncFile) error {
+		remoteDev := remotePayload.DeviceID
+		if remoteDev == "" {
+			remoteDev = headRecord.DeviceID
+		}
+		conflictPath := ConflictFilePath(p, remoteDev, now)
+		conflictFile := SyncFile{
+			Path:      conflictPath,
+			Content:   slices.Clone(lf.Content),
+			UpdatedAt: now,
+		}
+		merged = append(merged, rf, conflictFile)
+		appliedToLocal = append(appliedToLocal, rf, conflictFile)
+
+		localText := ""
+		if utf8.Valid(lf.Content) {
+			localText = string(lf.Content)
+		}
+		remoteText := ""
+		if utf8.Valid(rf.Content) {
+			remoteText = string(rf.Content)
+		}
+		rec, createErr := s.repo.CreateConflict(ctx, SyncConflictRecord{
+			ID:             idgen.New("cmpcf"),
+			TenantID:       state.TenantID,
+			AccountID:      state.AccountID,
+			SourcePath:     p,
+			ConflictPath:   conflictPath,
+			LocalCommitID:  localCommitID,
+			RemoteCommitID: headRecord.CommitID,
+			RemoteDeviceID: remoteDev,
+			LocalContent:   localText,
+			RemoteContent:  remoteText,
+			Status:         ConflictStatusOpen,
+		})
+		if createErr != nil {
+			return createErr
+		}
+		createdConflicts = append(createdConflicts, rec)
+		return nil
+	}
+
 	for _, p := range sortedPaths {
 		lf, hasLocal := localByPath[p]
 		rf, hasRemote := remoteByPath[p]
 		switch {
 		case hasLocal && !hasRemote:
+			if baseByPath != nil {
+				if baseEntry, wasInBase := baseByPath[p]; wasInBase && !baseEntry.Deleted {
+					localChanged := lf.Deleted || fileContentSHA256(lf.Content) != baseEntry.SHA256
+					if !localChanged {
+						appliedToLocal = append(appliedToLocal, SyncFile{Path: p, Deleted: true, UpdatedAt: now})
+						continue
+					}
+				}
+			}
 			merged = append(merged, lf)
 		case !hasLocal && hasRemote:
+			if baseByPath != nil {
+				if baseEntry, wasInBase := baseByPath[p]; wasInBase && !baseEntry.Deleted {
+					remoteChanged := rf.Deleted || fileContentSHA256(rf.Content) != baseEntry.SHA256
+					if !remoteChanged {
+						continue
+					}
+				}
+			}
 			merged = append(merged, rf)
 			appliedToLocal = append(appliedToLocal, rf)
 		case bytes.Equal(lf.Content, rf.Content) && lf.Deleted == rf.Deleted:
 			merged = append(merged, lf)
-		case relation == clockBefore:
-			// Remote strictly dominates local: fast-forward to remote.
-			merged = append(merged, rf)
-			appliedToLocal = append(appliedToLocal, rf)
+		case baseByPath != nil:
+			baseEntry, wasInBase := baseByPath[p]
+			localChanged := !wasInBase || lf.Deleted != baseEntry.Deleted || (!lf.Deleted && fileContentSHA256(lf.Content) != baseEntry.SHA256)
+			remoteChanged := !wasInBase || rf.Deleted != baseEntry.Deleted || (!rf.Deleted && fileContentSHA256(rf.Content) != baseEntry.SHA256)
+			switch {
+			case !localChanged && remoteChanged:
+				merged = append(merged, rf)
+				appliedToLocal = append(appliedToLocal, rf)
+			case localChanged && !remoteChanged:
+				merged = append(merged, lf)
+			default:
+				if err := recordConflict(p, lf, rf); err != nil {
+					return nil, nil, nil, err
+				}
+			}
 		case relation == clockAfter:
 			// Local strictly dominates remote: retain local.
 			merged = append(merged, lf)
 		default:
-			// Concurrent divergence: keep remote at source_path AND preserve local
-			// losslessly at <stem>.conflict-<device>-<ts>.md (never overwrite/drop!).
-			remoteDev := remotePayload.DeviceID
-			if remoteDev == "" {
-				remoteDev = headRecord.DeviceID
-			}
-			conflictPath := ConflictFilePath(p, remoteDev, now)
-			conflictFile := SyncFile{
-				Path:      conflictPath,
-				Content:   slices.Clone(lf.Content),
-				UpdatedAt: now,
-			}
-			merged = append(merged, rf, conflictFile)
-			appliedToLocal = append(appliedToLocal, rf, conflictFile)
-
-			localText := ""
-			if utf8.Valid(lf.Content) {
-				localText = string(lf.Content)
-			}
-			remoteText := ""
-			if utf8.Valid(rf.Content) {
-				remoteText = string(rf.Content)
-			}
-			rec, err := s.repo.CreateConflict(ctx, SyncConflictRecord{
-				ID:             idgen.New("cmpcf"),
-				TenantID:       state.TenantID,
-				AccountID:      state.AccountID,
-				SourcePath:     p,
-				ConflictPath:   conflictPath,
-				LocalCommitID:  localCommitID,
-				RemoteCommitID: headRecord.CommitID,
-				RemoteDeviceID: remoteDev,
-				LocalContent:   localText,
-				RemoteContent:  remoteText,
-				Status:         ConflictStatusOpen,
-			})
-			if err != nil {
+			// Both sides hold divergent content without a matching common base:
+			// keep remote at source_path AND preserve local losslessly at
+			// <stem>.conflict-<device>-<ts>.md (never overwrite/drop!).
+			if err := recordConflict(p, lf, rf); err != nil {
 				return nil, nil, nil, err
 			}
-			createdConflicts = append(createdConflicts, rec)
 		}
 	}
 
@@ -541,7 +639,8 @@ func (s *Service) RollbackToSnapshot(ctx context.Context, tenantID, accountID, s
 		if decErr != nil {
 			return RollbackResult{}, decErr
 		}
-		if applyErr := s.applyToAdapters(ctx, tenantID, accountID, restoredFiles); applyErr != nil {
+		toApply := buildRollbackApplySet(currentLocalFiles, restoredFiles, s.now().UTC())
+		if applyErr := s.applyToAdapters(ctx, tenantID, accountID, toApply); applyErr != nil {
 			return RollbackResult{}, applyErr
 		}
 		return RollbackResult{
@@ -577,13 +676,25 @@ func (s *Service) RollbackToSnapshot(ctx context.Context, tenantID, accountID, s
 	}
 	var targetRecord *CloudCommitRecord
 	for i := range cloudSnaps {
-		if cloudSnaps[i].CommitID == snapshotID {
+		if cloudSnaps[i].CommitID == snapshotID || (cloudSnaps[i].SnapshotID != "" && cloudSnaps[i].SnapshotID == snapshotID) {
 			targetRecord = &cloudSnaps[i]
 			break
 		}
 	}
 	if targetRecord == nil {
 		return RollbackResult{}, ErrSnapshotNotFound
+	}
+	if targetRecord.CiphertextCommit == "" {
+		commits, listErr := s.cloud.ListCommits(ctx, state.EndpointURL, bearerToken, state.VaultID, 0)
+		if listErr != nil {
+			return RollbackResult{}, listErr
+		}
+		for i := range commits {
+			if commits[i].CommitID == targetRecord.CommitID {
+				targetRecord.CiphertextCommit = commits[i].CiphertextCommit
+				break
+			}
+		}
 	}
 
 	targetPayload, err := openCommitPayload(keys.MetaEnc, state.VaultID, targetRecord.CommitID, targetRecord.CiphertextCommit)
@@ -595,7 +706,8 @@ func (s *Service) RollbackToSnapshot(ctx context.Context, tenantID, accountID, s
 		return RollbackResult{}, err
 	}
 
-	if err := s.applyToAdapters(ctx, tenantID, accountID, restoredFiles); err != nil {
+	toApply := buildRollbackApplySet(currentLocalFiles, restoredFiles, s.now().UTC())
+	if err := s.applyToAdapters(ctx, tenantID, accountID, toApply); err != nil {
 		return RollbackResult{}, err
 	}
 
@@ -920,6 +1032,28 @@ func ConflictFilePath(sourcePath, remoteDeviceID string, ts time.Time) string {
 		return filename
 	}
 	return dir + "/" + filename
+}
+
+func buildRollbackApplySet(currentFiles, targetFiles []SyncFile, now time.Time) []SyncFile {
+	targetPaths := make(map[string]struct{}, len(targetFiles))
+	out := make([]SyncFile, 0, len(targetFiles)+len(currentFiles))
+	for _, f := range targetFiles {
+		targetPaths[f.Path] = struct{}{}
+		out = append(out, f)
+	}
+	for _, f := range currentFiles {
+		if f.Deleted {
+			continue
+		}
+		if _, exists := targetPaths[f.Path]; !exists {
+			out = append(out, SyncFile{
+				Path:      f.Path,
+				Deleted:   true,
+				UpdatedAt: now,
+			})
+		}
+	}
+	return out
 }
 
 func cloneSyncFiles(files []SyncFile) []SyncFile {

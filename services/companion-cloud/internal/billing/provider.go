@@ -76,6 +76,7 @@ type RedeemResult struct {
 	DurationDays     int       `json:"duration_days"`
 	CurrentPeriodEnd time.Time `json:"current_period_end"`
 	GraceUntil       time.Time `json:"grace_until"`
+	Token            string    `json:"token,omitempty"`
 }
 
 // Provider is the pluggable billing adapter contract implemented by
