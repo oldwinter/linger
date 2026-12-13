@@ -99,6 +99,15 @@ export function SideChatTreeToggle({
   );
 }
 
+export const SIDEBAR_SIDE_CHAT_LINK_CLASS =
+  "flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 [@media(pointer:coarse)]:pr-10";
+
+export const SIDEBAR_SIDE_CHAT_REVEAL_ACTION_CLASS =
+  "row-reveal-action flex items-center has-[:focus-visible]:!opacity-100 has-[:focus-visible]:!scale-100 [@media(pointer:coarse)]:!opacity-100 [@media(pointer:coarse)]:!scale-100";
+
+export const SIDEBAR_SIDE_CHAT_ARCHIVE_BUTTON_CLASS =
+  "flex size-7 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 [@media(pointer:coarse)]:size-9";
+
 export function SidebarSideChatList({
   activeRoomId,
   archivingId,
@@ -170,12 +179,12 @@ export function SidebarSideChatList({
             data-reveal-room-id={item.id}
             data-testid={`sidebar-side-chat-row-${item.id}`}
             key={item.id}
-            style={{ "--row-reveal-fade": "28px" } as CSSProperties}
+            style={{ "--row-reveal-fade": "34px" } as CSSProperties}
           >
             <Link
               aria-current={isActive ? "page" : undefined}
               className={cn(
-                "flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                SIDEBAR_SIDE_CHAT_LINK_CLASS,
                 isActive || hasUnread
                   ? "font-medium text-foreground"
                   : "text-app-muted hover:text-app-ink",
@@ -222,12 +231,12 @@ export function SidebarSideChatList({
                 ) : null}
               </span>
             </Link>
-            <div className="row-reveal-action flex items-center">
+            <div className={SIDEBAR_SIDE_CHAT_REVEAL_ACTION_CLASS}>
               <button
                 aria-label={t(roomListMessages.sideChatArchiveAction, {
                   title,
                 })}
-                className="flex size-6 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+                className={SIDEBAR_SIDE_CHAT_ARCHIVE_BUTTON_CLASS}
                 data-testid={`sidebar-side-chat-archive-${item.id}`}
                 data-voice-close=""
                 data-voice-risk="never"

@@ -13,6 +13,20 @@ export const LIVE_CENTER_MONO_META =
 export const LIVE_CENTER_ACTION_HEIGHT =
   "min-h-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10";
 
+export const LIVE_CENTER_ROW_ACTION_BTN = [
+  "inline-flex",
+  LIVE_CENTER_ACTION_HEIGHT,
+  "items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5",
+  "text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50",
+].join(" ");
+
+export const LIVE_CENTER_ROW_ACTION_LINK = [
+  "inline-flex",
+  LIVE_CENTER_ACTION_HEIGHT,
+  "min-w-0 max-w-44 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5",
+  "text-xs font-medium text-foreground transition-colors hover:bg-app-hover",
+].join(" ");
+
 export const LIVE_CENTER_HOVER_ICON_BTN = [
   "flex size-6 items-center justify-center rounded-md text-muted-foreground",
   "transition-colors hover:bg-background/80 hover:text-foreground disabled:opacity-40",

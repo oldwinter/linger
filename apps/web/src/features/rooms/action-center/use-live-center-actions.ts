@@ -5,6 +5,7 @@ import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
+  TeamHubNeedsYouItemKind,
   TeamHubRoomListItem,
   TeamHubWorkItem,
 } from "@/features/teamhub/teamhub-types";
@@ -407,7 +408,7 @@ export function useLiveCenterActions({
   }, [canFetch, inbox, queryClient, refetchWorkItems, tenantId]);
 
   const handleSnooze = useCallback(
-    (itemKind: "decision" | "work_item" | "herdr_terminal", itemId: string) =>
+    (itemKind: TeamHubNeedsYouItemKind, itemId: string) =>
       async (preset: SnoozePresetId) => {
         await runInboxAction(() => inbox.snoozeItem(itemKind, itemId, preset));
       },
@@ -415,10 +416,9 @@ export function useLiveCenterActions({
   );
 
   const handleUnsnooze = useCallback(
-    (itemKind: "decision" | "work_item" | "herdr_terminal", itemId: string) =>
-      async () => {
-        await runInboxAction(() => inbox.unsnoozeItem(itemKind, itemId));
-      },
+    (itemKind: TeamHubNeedsYouItemKind, itemId: string) => async () => {
+      await runInboxAction(() => inbox.unsnoozeItem(itemKind, itemId));
+    },
     [inbox, runInboxAction],
   );
 

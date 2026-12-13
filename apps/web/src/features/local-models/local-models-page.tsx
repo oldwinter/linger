@@ -121,7 +121,10 @@ import {
   modelSourceReadErrorCopy,
   modelSourceRuntimeLabels,
 } from "./local-models-copy";
-import { localModelsMessages as m } from "./local-models.messages";
+import {
+  formatSubscriptionNotice,
+  localModelsMessages as m,
+} from "./local-models.messages";
 import {
   actOnLocalComputerModel,
   actOnLocalComputerMultimodal,
@@ -236,10 +239,9 @@ type InventoryComputer = TeamHubLocalComputerPage["items"][number];
  * and a browser the first one.
  */
 function parseModelsTab(raw: string | null): ModelsPageTab | undefined {
-  if (raw === "local" || raw === "subscription" || raw === "byok") {
-    return raw;
-  }
-  return undefined;
+  return raw === "local" || raw === "subscription" || raw === "byok"
+    ? raw
+    : undefined;
 }
 
 export function ModelsPage({
@@ -885,17 +887,19 @@ function ComputerModels({
         : runtime,
     )
     .filter(Boolean);
+  const subscriptionNotice = formatSubscriptionNotice(
+    status?.runtime,
+    modelSourceRuntimeLabels,
+    t,
+  );
 
   const unsavedDialogOpen =
     byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
 
   function cancelUnsavedNavigation() {
-    if (pendingComputerAction) {
-      setPendingComputerAction(null);
-    }
-    if (byokNavigationBlocker.state === "blocked") {
+    if (pendingComputerAction) setPendingComputerAction(null);
+    if (byokNavigationBlocker.state === "blocked")
       byokNavigationBlocker.reset();
-    }
   }
 
   function confirmUnsavedNavigation() {
@@ -1159,11 +1163,7 @@ function ComputerModels({
                 </div>
               ) : shownTab === "byok" && status.mode === "subscription" ? (
                 <div className="mt-6">
-                  <FormFeedback tone="info">
-                    {t(m.subscriptionNotice, {
-                      runtime: modelSourceRuntimeLabels[status.runtime],
-                    })}
-                  </FormFeedback>
+                  <FormFeedback tone="info">{subscriptionNotice}</FormFeedback>
                 </div>
               ) : null}
               {shownTab === "byok" && showByokGatewayOnboarding ? (
@@ -1209,11 +1209,7 @@ function ComputerModels({
               />
               {status?.mode === "subscription" && !magpieActive ? (
                 <div className="mt-5">
-                  <FormFeedback tone="info">
-                    {t(m.subscriptionNotice, {
-                      runtime: modelSourceRuntimeLabels[status.runtime],
-                    })}
-                  </FormFeedback>
+                  <FormFeedback tone="info">{subscriptionNotice}</FormFeedback>
                 </div>
               ) : null}
               <Library
@@ -1461,7 +1457,9 @@ function Library({
   );
   const multimodalStatusQuery = useQuery({
     ...localMultimodalStatusQueryOptions(client, tenantId, computerId),
-    enabled: Boolean(view.available && hasUnifiedMultimodalHost(view)),
+    enabled:
+      Boolean(view.available && view.viewer_is_owner) &&
+      hasUnifiedMultimodalHost(view),
   });
   const [multimodalError, setMultimodalError] = useState<string | null>(null);
   const [multimodalPendingKey, setMultimodalPendingKey] = useState<
@@ -2337,13 +2335,15 @@ function Library({
           >
             {t(networkMessages.title)} →
           </Link>
-          <div className="mt-6">
-            <ComputeMeshSection
-              computerId={computerId}
-              online={!offline}
-              teamHubApi={client.api}
-            />
-          </div>
+          {!readOnly ? (
+            <div className="mt-6">
+              <ComputeMeshSection
+                computerId={computerId}
+                online={!offline}
+                teamHubApi={client.api}
+              />
+            </div>
+          ) : null}
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">

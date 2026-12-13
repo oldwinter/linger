@@ -1,3 +1,4 @@
+import type { Translate } from "@/i18n/language";
 import { defineMessages } from "@/i18n/messages";
 
 /** Settings › Models: a Computer's model source and its local model library. */
@@ -215,6 +216,8 @@ export const localModelsMessages = defineMessages("localModels", {
   magpieDirectByokAction: "Manual BYOK (Pi)",
   subscriptionNotice:
     "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
+  subscriptionNoticeGeneric:
+    "This computer currently uses Subscription mode. You can switch back anytime from the Subscription tab.",
   subscriptionHeading: "CLI subscription runtimes",
   subscriptionDescription:
     "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",
@@ -1147,3 +1150,18 @@ export const localModelsMessages = defineMessages("localModels", {
     "Update Local Computer to browse HuggingFace and ModelScope with live memory fit grading.",
   hubSearchWarningBanner: "{hub} returned a partial warning: {detail}",
 });
+
+/** Formats the Subscription banner without ever leaking an unresolved `{runtime}` token. */
+export function formatSubscriptionNotice(
+  runtime: string | undefined,
+  labels: Readonly<Record<string, string>>,
+  t: Translate,
+): string {
+  const trimmed = runtime?.trim();
+  if (!trimmed) {
+    return t(localModelsMessages.subscriptionNoticeGeneric);
+  }
+  const label =
+    (Object.hasOwn(labels, trimmed) ? labels[trimmed] : undefined) ?? trimmed;
+  return t(localModelsMessages.subscriptionNotice, { runtime: label });
+}

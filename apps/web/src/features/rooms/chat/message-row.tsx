@@ -32,13 +32,12 @@ import {
 } from "react";
 import { MessageActionButton, TearOffHandle } from "./message-action-button";
 
-import { openTearOff } from "@/features/pinned-widgets/tear-off";
 import { tearOffMessages } from "@/features/pinned-widgets/tear-off-entry.messages";
+import { useTearOffMessageAction } from "@/features/pinned-widgets/use-can-tear-off-room";
 import {
   MessageReferenceCitationsSlot,
   saveToHelperMenuItem,
 } from "@/features/helpers/helper-citations-slot";
-import { useExperimentalFeature } from "@/features/labs/use-labs";
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -1338,15 +1337,14 @@ function ConversationMessageActions({
       },
     });
   }
-  const tearOffEnabled = useExperimentalFeature("tear-off-pinned-cards");
-  const tearOff = () =>
-    openTearOff({
-      tenantId,
-      roomId: message.room_id,
-      messageId: message.id,
-      text: messagePlainText(rawMessage),
-    });
-  if (tearOffEnabled && !hasCardPayload && rawMessage) {
+  const tearOff = useTearOffMessageAction({
+    hasCardPayload,
+    messageId: message.id,
+    rawMessage,
+    roomId: message.room_id,
+    tenantId,
+  });
+  if (tearOff) {
     overflowItems.push({
       icon: <Icon icon={DragDropVerticalIcon} size={14} />,
       label: t(tearOffMessages.action),
@@ -1376,7 +1374,7 @@ function ConversationMessageActions({
       data-text-copy-status={copyFeedback?.status}
       data-reaction-picker-open={reactionPickerOpen || undefined}
     >
-      {!hasCardPayload && rawMessage ? (
+      {tearOff ? (
         <TearOffHandle
           label={t(tearOffMessages.drag)}
           releaseLabel={t(tearOffMessages.release)}

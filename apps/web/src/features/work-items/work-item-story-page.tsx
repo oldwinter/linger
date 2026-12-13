@@ -1,12 +1,14 @@
 import { TaskTerminalButton } from "../herdr-core/task-terminal-button";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useLocation, useParams } from "react-router";
+import { useState } from "react";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { dayKey } from "@/lib/date-format";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { commonMessages } from "@/i18n/common.messages";
@@ -21,9 +23,25 @@ import {
 } from "./assignee-not-in-room";
 import { loadNoteFromThatDay } from "./note-from-that-day";
 import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
-import { tenantWorkItemTargetQueryOptions } from "./work-item-queries";
+import { updateFailureMessage } from "./work-item-failure";
+import {
+  isWorkItemCloseGuardError,
+  WorkItemCloseGuardBanner,
+  WorkItemRelationsSections,
+  WorkItemTransitionErrorAlert,
+  type WorkItemCloseGuardBlock,
+} from "./work-item-failure-guard";
+import {
+  tenantWorkItemTargetQueryOptions,
+  useWorkItemTransition,
+} from "./work-item-queries";
 import { dashboardWorkItemPath } from "./work-item-routes";
-import { workItemActivityText, workRoomPath } from "./work-item-story";
+import {
+  workItemActivityText,
+  workItemStoryPath,
+  workRoomPath,
+} from "./work-item-story";
+import { isManagedTaskRunning } from "./work-item-transitions";
 import { workItemsMessages as m } from "./work-items.messages";
 import {
   workOpenedDuringMeeting,
@@ -38,9 +56,14 @@ export function WorkItemStoryPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
   const location = useLocation();
+  const navigate = useNavigate();
   const params = useParams();
   const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
   const workItemId = requireRoomRouteParam(params.workItemId, "Work Item");
+  const transition = useWorkItemTransition(tenantId, workItemId);
+  const [closeGuardBlock, setCloseGuardBlock] =
+    useState<WorkItemCloseGuardBlock | null>(null);
+  const [transitionError, setTransitionError] = useState<string | null>(null);
   const itemQuery = useQuery(
     tenantWorkItemTargetQueryOptions(client, tenantId, workItemId),
   );
@@ -103,6 +126,49 @@ export function WorkItemStoryPage() {
         (entry.type === "activity" ? entry.activity.room_id : undefined),
       undefined,
     );
+
+  const activeCloseGuard =
+    closeGuardBlock?.workItemId === workItemId ? closeGuardBlock : null;
+
+  function openRelatedWorkItem(targetId: string) {
+    setCloseGuardBlock(null);
+    setTransitionError(null);
+    void navigate({
+      pathname: workItemStoryPath(tenantId, targetId),
+      search: location.search,
+    });
+  }
+
+  async function runTransition(
+    nextState: TeamHubWorkItem["state"],
+    resolution?: NonNullable<TeamHubWorkItem["resolution"]>,
+    forceOpts?: { force: true; forceReason: string },
+  ) {
+    if (!item) return;
+    setTransitionError(null);
+    if (!forceOpts) setCloseGuardBlock(null);
+    try {
+      await transition.mutateAsync({
+        expectedVersion: item.version,
+        force: forceOpts?.force,
+        forceReason: forceOpts?.forceReason,
+        resolution,
+        state: nextState,
+      });
+      setCloseGuardBlock(null);
+    } catch (cause) {
+      if (nextState === "resolved" && isWorkItemCloseGuardError(cause)) {
+        setCloseGuardBlock({ error: cause, resolution, workItemId });
+        return;
+      }
+      setCloseGuardBlock(null);
+      setTransitionError(updateFailureMessage(cause, t));
+    }
+  }
+
+  const canTransition = Boolean(
+    item && !item.archived_at && !isManagedTaskRunning(item),
+  );
 
   return (
     <main className="min-h-0 flex-1 overflow-y-auto bg-app-surface px-5 py-7 md:px-10">
@@ -194,7 +260,72 @@ export function WorkItemStoryPage() {
                   )}
                 </p>
               ) : null}
+              {canTransition ? (
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  {item.state === "resolved" ? (
+                    <Button
+                      disabled={transition.isPending}
+                      onClick={() => void runTransition("in_progress")}
+                      size="compact"
+                      tone="secondary"
+                    >
+                      {t(m.actionReopen)}
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        disabled={transition.isPending}
+                        onClick={() =>
+                          void runTransition("resolved", "completed")
+                        }
+                        size="compact"
+                        tone="primary"
+                      >
+                        {t(m.actionResolve)}
+                      </Button>
+                      <Button
+                        data-voice-close
+                        disabled={transition.isPending}
+                        onClick={() =>
+                          void runTransition("resolved", "not_planned")
+                        }
+                        size="compact"
+                        tone="secondary"
+                      >
+                        {t(m.actionCloseAsNotPlanned)}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              ) : null}
+              {activeCloseGuard ? (
+                <div className="mt-3">
+                  <WorkItemCloseGuardBanner
+                    error={activeCloseGuard.error}
+                    isSubmitting={transition.isPending}
+                    onDismiss={() => setCloseGuardBlock(null)}
+                    onForceClose={(reason) =>
+                      void runTransition(
+                        "resolved",
+                        activeCloseGuard.resolution,
+                        {
+                          force: true,
+                          forceReason: reason,
+                        },
+                      )
+                    }
+                    onOpenItem={openRelatedWorkItem}
+                  />
+                </div>
+              ) : null}
+              {transitionError ? (
+                <WorkItemTransitionErrorAlert message={transitionError} />
+              ) : null}
             </header>
+            <WorkItemRelationsSections
+              item={item}
+              onOpenItem={openRelatedWorkItem}
+            />
             {timelineQuery.error ? (
               <p
                 className="text-sm text-(--app-status-danger-text)"

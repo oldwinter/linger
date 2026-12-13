@@ -1097,4 +1097,64 @@ describe("Personal Pulse (Moments, Ideas, Goals)", () => {
     await waitFor(() => expect(spawnCalls).toHaveLength(1));
     expect(spawnCalls[0]?.assign_another_me).toBe(true);
   });
+
+  it("clamps out-of-range and non-finite goal progress_percent values to 0..100 (#932)", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const overGoal = makeGoal(tenantId, {
+      id: "goal_over",
+      progress_percent: 165,
+      title: "Over 100 Goal",
+    });
+    const negativeGoal = makeGoal(tenantId, {
+      id: "goal_neg",
+      progress_percent: -25,
+      title: "Negative Goal",
+    });
+    const nanGoal = makeGoal(tenantId, {
+      id: "goal_nan",
+      progress_percent: Number.NaN,
+      title: "Invalid Progress Goal",
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-pulse/goals",
+      (): PersonalGoalListResponse => ({
+        items: [overGoal, negativeGoal, nanGoal],
+        summary: {
+          achieved: 0,
+          active: 3,
+          locked_contracts: 0,
+          total_checkpoints: 0,
+          verified_checkpoints: 0,
+        },
+      }),
+    );
+
+    renderPulseRoute(runtime, `/t/${tenantId}/goals`);
+
+    const overButton = await screen.findByRole("button", {
+      name: /Over 100 Goal/,
+    });
+    const negButton = screen.getByRole("button", { name: /Negative Goal/ });
+    const nanButton = screen.getByRole("button", {
+      name: /Invalid Progress Goal/,
+    });
+
+    expect(within(overButton).getByText("100%")).toBeVisible();
+    expect(
+      overButton.querySelector<HTMLElement>('[style*="width"]')?.style.width,
+    ).toBe("100%");
+
+    expect(within(negButton).getByText("0%")).toBeVisible();
+    expect(
+      negButton.querySelector<HTMLElement>('[style*="width"]')?.style.width,
+    ).toBe("0%");
+
+    expect(within(nanButton).getByText("0%")).toBeVisible();
+    expect(
+      nanButton.querySelector<HTMLElement>('[style*="width"]')?.style.width,
+    ).toBe("0%");
+  });
 });

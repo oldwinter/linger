@@ -90,7 +90,10 @@ import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
 import { WorkItemCreateDialog } from "./work-item-create-dialog";
 import { workItemDuplicateDraft } from "./work-item-duplicate";
 import { WorkItemExecutionBadge } from "./work-item-execution-badge";
-import { updateFailureMessage } from "./work-item-failure";
+import {
+  useWorkItemBoardDropController,
+  WorkItemBoardDropFeedback,
+} from "./work-item-failure-guard";
 import {
   workItemPriorityBadgeClassName,
   workItemPriorityLabel,
@@ -126,7 +129,6 @@ import {
   isManagedTaskRunning,
   isResolvableWorkItem,
   isStaleNonRunningManagedTask,
-  useBoardWorkItemTransition,
   workItemTransitionForColumn,
   type DashboardColumnId,
 } from "./work-item-transitions";
@@ -854,6 +856,16 @@ function WorkItemsLoadedView({
     sections: exportSections,
     tenantId,
   });
+  const navigate = useNavigate();
+  const handleOpenWorkItem = useCallback(
+    (targetId: string) => {
+      void navigate({
+        pathname: dashboardWorkItemPath(tenantId, targetId),
+        search: dashboardSearch,
+      });
+    },
+    [dashboardSearch, navigate, tenantId],
+  );
   const handleResolveOne = (item: TeamHubWorkItem) => {
     void selection.resolveItems([item]);
   };
@@ -1615,6 +1627,7 @@ function WorkItemsLoadedView({
                       (current) => current + COMPLETED_PAGE_SIZE,
                     )
                   }
+                  onOpenWorkItem={handleOpenWorkItem}
                   onPeek={onPeek}
                   onQuickCreate={() => setCreateDialogOpen(true)}
                   onResolve={handleResolveOne}
@@ -1658,6 +1671,7 @@ function WorkItemsLoadedView({
               currentActorId={currentActorId}
               item={focusedWorkItem}
               onClose={onCloseDetail}
+              onOpenWorkItem={handleOpenWorkItem}
               originRoomLabel={roomFilter.originLabel(focusedWorkItem)}
               rooms={rooms}
               search={dashboardSearch}
@@ -1675,6 +1689,7 @@ function WorkItemsLoadedView({
           <WorkItemPeek
             key={peekWorkItem.id}
             onClose={onClosePeek}
+            onOpenWorkItem={handleOpenWorkItem}
             originRoomLabel={roomFilter.originLabel(peekWorkItem)}
             rooms={rooms}
             search={dashboardSearch}
@@ -1761,6 +1776,7 @@ function WorkItemBoard({
   keyboardFocusId,
   onDuplicate,
   onLoadMoreCompleted,
+  onOpenWorkItem,
   onPeek,
   onQuickCreate,
   onResolve,
@@ -1779,6 +1795,7 @@ function WorkItemBoard({
   keyboardFocusId?: string;
   onDuplicate: (item: TeamHubWorkItem) => void;
   onLoadMoreCompleted: () => void;
+  onOpenWorkItem?: (workItemId: string) => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
   onQuickCreate: () => void;
   onResolve: (item: TeamHubWorkItem) => void;
@@ -1793,11 +1810,16 @@ function WorkItemBoard({
   tenantId: string;
 }) {
   const t = useT();
-  const transitionMutation = useBoardWorkItemTransition(tenantId);
+  const drop = useWorkItemBoardDropController({
+    closedExpanded,
+    fallbackError: t(vm.dragTransitionFailed),
+    onSetClosedExpanded,
+    shownItems,
+    tenantId,
+  });
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] =
     useState<DashboardColumnId | null>(null);
-  const [dragError, setDragError] = useState<string | null>(null);
   const [pinnedExpandedColumns, setPinnedExpandedColumns] = useState<
     ReadonlySet<DashboardColumnId>
   >(() => new Set());
@@ -1872,29 +1894,7 @@ function WorkItemBoard({
       "";
     setDraggingItemId(null);
     setDragOverColumn(null);
-    if (!droppedId) return;
-    const item = shownItems.find((candidate) => candidate.id === droppedId);
-    if (!item) return;
-    const spec = workItemTransitionForColumn(item, columnId);
-    if (!spec) return;
-    setDragError(null);
-    if (columnId === "closed" && !closedExpanded) {
-      onSetClosedExpanded(true);
-    }
-    transitionMutation.mutate(
-      {
-        expectedVersion: item.version,
-        resolution: spec.resolution,
-        state: spec.state,
-        workItemId: item.id,
-      },
-      {
-        onError: (cause) =>
-          setDragError(
-            updateFailureMessage(cause) || t(vm.dragTransitionFailed),
-          ),
-      },
-    );
+    drop.dropIntoColumn(droppedId, columnId);
   }
 
   function selectMobileColumn(columnId: DashboardColumn["id"]) {
@@ -1962,23 +1962,15 @@ function WorkItemBoard({
         shownItems={shownItems}
         tenantId={tenantId}
       />
-      {dragError ? (
-        <div
-          className="flex shrink-0 items-center justify-between gap-3 border-b border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-2 text-xs text-(--app-status-danger-text) sm:px-5"
-          role="alert"
-        >
-          <span>{dragError}</span>
-          <Button
-            aria-label={t(commonMessages.close)}
-            data-voice-close
-            onClick={() => setDragError(null)}
-            size="compactIcon"
-            tone="ghost"
-          >
-            <Icon icon={Cancel01Icon} size={14} />
-          </Button>
-        </div>
-      ) : null}
+      <WorkItemBoardDropFeedback
+        closeGuardBlock={drop.closeGuardBlock}
+        dragError={drop.dragError}
+        forceClosing={drop.forceClosing}
+        onDismissCloseGuard={drop.clearCloseGuard}
+        onDismissDragError={drop.clearDragError}
+        onForceClose={(reason) => void drop.forceCloseDrag(reason)}
+        onOpenWorkItem={onOpenWorkItem}
+      />
       {showQuickResolveDropBar ? (
         <div className="grid shrink-0 grid-cols-2 gap-2 border-b border-app-border bg-muted/30 px-4 py-2 sm:px-5">
           {(["done", "closed"] as const).map((targetId) => {
@@ -2090,7 +2082,7 @@ function WorkItemBoard({
                   setDragOverColumn(null);
                 }}
                 onCardDragStart={(itemId) => {
-                  setDragError(null);
+                  drop.clearDragError();
                   setDraggingItemId(itemId);
                 }}
                 onColumnDragLeave={() => {

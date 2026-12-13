@@ -3,6 +3,23 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 export type Briefing = components["schemas"]["CommuteBriefing"];
 
+/**
+ * Matches TeamHub's `ListBriefingRooms` eligibility for selectable source Rooms:
+ * excludes departed Rooms (`participation === "left"`), Thread Rooms, and
+ * stealth `/btw` Side Cabins.
+ */
+export function isBriefingSourceRoomEligible(room: {
+  kind?: string;
+  participation?: string;
+  side_chat_kind?: string;
+}): boolean {
+  return (
+    room.participation !== "left" &&
+    room.kind !== "thread" &&
+    room.side_chat_kind !== "btw"
+  );
+}
+
 export type TearOffSource = { tenantId: string } & (
   | { widgetId: string }
   | { roomId: string; messageId: string; text: string }

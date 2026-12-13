@@ -30,7 +30,6 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
-  TeamHubWorkItemExternalLink,
   TeamHubWorkItemExternalLinkKind,
   TeamHubWorkItemPriority,
 } from "@/features/teamhub/teamhub-types";
@@ -57,6 +56,18 @@ import {
   WORK_ITEM_EXTERNAL_LINK_KINDS,
 } from "./work-item-external-links";
 import { updateFailureMessage } from "./work-item-failure";
+import {
+  createInitialEditDraft,
+  externalLinksEqual,
+  normalizeExternalLink,
+  workItemEditDraftReducer,
+} from "./work-item-detail-drawer-edit-draft";
+import {
+  isWorkItemCloseGuardError,
+  useWorkItemDrawerCloseGuard,
+  WorkItemCloseGuardBanner,
+  WorkItemRelationsSections,
+} from "./work-item-failure-guard";
 import {
   formatWorkItemCommentTime,
   formatWorkItemDate,
@@ -89,176 +100,11 @@ interface WorkItemEditFormHandle {
   getDraftStatus: () => WorkItemDraftStatus;
 }
 
-interface EditableExternalLink {
-  id: number;
-  kind: TeamHubWorkItemExternalLinkKind;
-  label: string;
-  ref: string;
-  status?: string;
-  summary?: string;
-  url: string;
-}
-
-interface WorkItemEditDraftState {
-  baseline: TeamHubWorkItem;
-  description: string;
-  externalLinks: EditableExternalLink[];
-  nextLinkId: number;
-  priority: TeamHubWorkItemPriority;
-  saveError: string | null;
-  statusValue: string;
-  title: string;
-  waitReason: string;
-  wakeSource: string;
-}
-
-type WorkItemEditDraftAction =
-  | { type: "addExternalLink" }
-  | { id: number; type: "removeExternalLink" }
-  | {
-      id: number;
-      patch: Partial<
-        Pick<EditableExternalLink, "kind" | "label" | "ref" | "url">
-      >;
-      type: "updateExternalLink";
-    }
-  | { baseline: TeamHubWorkItem; type: "setBaseline" }
-  | { description: string; type: "setDescription" }
-  | { item: TeamHubWorkItem; type: "loadLatest" }
-  | { priority: TeamHubWorkItemPriority; type: "setPriority" }
-  | { saveError: string | null; type: "setSaveError" }
-  | { statusValue: string; type: "setStatusValue" }
-  | { title: string; type: "setTitle" }
-  | { waitReason: string; type: "setWaitReason" }
-  | { wakeSource: string; type: "setWakeSource" };
-
-function editableExternalLinksFrom(
-  links: readonly TeamHubWorkItemExternalLink[] | undefined,
-): EditableExternalLink[] {
-  return (links ?? []).map((link, index) => ({
-    id: index + 1,
-    kind: link.kind,
-    label: link.label,
-    ref: link.ref ?? "",
-    status: link.status,
-    summary: link.summary,
-    url: link.url ?? "",
-  }));
-}
-
-function normalizeExternalLink(
-  link: Pick<
-    TeamHubWorkItemExternalLink,
-    "kind" | "label" | "ref" | "status" | "summary" | "url"
-  >,
-): TeamHubWorkItemExternalLink {
-  const url = link.url?.trim();
-  const ref = link.ref?.trim();
-  const status = link.status?.trim();
-  const summary = link.summary?.trim();
-  return {
-    kind: link.kind,
-    label: link.label.trim(),
-    ...(ref ? { ref } : {}),
-    ...(status ? { status } : {}),
-    ...(summary ? { summary } : {}),
-    ...(url ? { url } : {}),
-  };
-}
-
-function externalLinksEqual(
-  left: readonly TeamHubWorkItemExternalLink[],
-  right: readonly TeamHubWorkItemExternalLink[],
-): boolean {
-  if (left.length !== right.length) return false;
-  return left.every((entry, index) => {
-    const other = right[index]!;
-    return (
-      entry.kind === other.kind &&
-      entry.label === other.label &&
-      (entry.url ?? "") === (other.url ?? "") &&
-      (entry.ref ?? "") === (other.ref ?? "") &&
-      (entry.status ?? "") === (other.status ?? "") &&
-      (entry.summary ?? "") === (other.summary ?? "")
-    );
-  });
-}
-
-function createInitialEditDraft(item: TeamHubWorkItem): WorkItemEditDraftState {
-  const externalLinks = editableExternalLinksFrom(item.external_links);
-  return {
-    baseline: item,
-    description: typeof item.description === "string" ? item.description : "",
-    externalLinks,
-    nextLinkId: externalLinks.length + 1,
-    priority: item.priority,
-    saveError: null,
-    statusValue: drawerStatusKey(item.state, item.resolution),
-    title: item.title,
-    waitReason: item.wait_reason ?? "",
-    wakeSource: item.wake_source ?? "",
-  };
-}
-
-function workItemEditDraftReducer(
-  state: WorkItemEditDraftState,
-  action: WorkItemEditDraftAction,
-): WorkItemEditDraftState {
-  switch (action.type) {
-    case "addExternalLink":
-      return {
-        ...state,
-        externalLinks: [
-          ...state.externalLinks,
-          {
-            id: state.nextLinkId,
-            kind: "url",
-            label: "",
-            ref: "",
-            url: "",
-          },
-        ],
-        nextLinkId: state.nextLinkId + 1,
-      };
-    case "removeExternalLink":
-      return {
-        ...state,
-        externalLinks: state.externalLinks.filter(
-          (link) => link.id !== action.id,
-        ),
-      };
-    case "updateExternalLink":
-      return {
-        ...state,
-        externalLinks: state.externalLinks.map((link) =>
-          link.id === action.id ? { ...link, ...action.patch } : link,
-        ),
-      };
-    case "setBaseline":
-      return { ...state, baseline: action.baseline };
-    case "setDescription":
-      return { ...state, description: action.description };
-    case "loadLatest":
-      return createInitialEditDraft(action.item);
-    case "setPriority":
-      return { ...state, priority: action.priority };
-    case "setSaveError":
-      return { ...state, saveError: action.saveError };
-    case "setStatusValue":
-      return { ...state, statusValue: action.statusValue };
-    case "setTitle":
-      return { ...state, title: action.title };
-    case "setWaitReason":
-      return { ...state, waitReason: action.waitReason };
-    case "setWakeSource":
-      return { ...state, wakeSource: action.wakeSource };
-  }
-}
-
 export interface WorkItemDetailDrawerProps {
   currentActorId?: string;
   item: TeamHubWorkItem;
   onClose: () => void;
+  onOpenWorkItem?: (workItemId: string) => void;
   originRoomLabel: string;
   rooms: readonly TeamHubRoomListItem[];
   /** Preserved board search parameters for the full-page link and archive copy. */
@@ -271,6 +117,7 @@ export function WorkItemDetailDrawer({
   currentActorId,
   item,
   onClose,
+  onOpenWorkItem,
   originRoomLabel,
   rooms,
   search = "",
@@ -316,6 +163,17 @@ export function WorkItemDetailDrawer({
   function finishEditing() {
     setEditingItemId(null);
     setCloseBlocked(false);
+  }
+
+  function openRelatedWorkItem(targetId: string) {
+    if (onOpenWorkItem) {
+      onOpenWorkItem(targetId);
+      return;
+    }
+    void navigate({
+      pathname: workItemStoryPath(tenantId, targetId),
+      search,
+    });
   }
 
   function finishDismissal(action: DrawerDismissal) {
@@ -459,6 +317,7 @@ export function WorkItemDetailDrawer({
               item={item}
               key={item.id}
               onCancel={() => requestDismissal("cancel-edit")}
+              onOpenItem={openRelatedWorkItem}
               onSaveSettled={() => setCloseBlocked(false)}
               onSaved={finishEditing}
               ref={editFormRef}
@@ -530,9 +389,14 @@ export function WorkItemDetailDrawer({
               className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
               role="alert"
             >
-              {updateFailureMessage(archiveError)}
+              {updateFailureMessage(archiveError, t)}
             </p>
           ) : null}
+
+          <WorkItemRelationsSections
+            item={item}
+            onOpenItem={openRelatedWorkItem}
+          />
 
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-3 pt-2 text-xs">
             <dt className="text-muted-foreground">{t(m.priority)}</dt>
@@ -739,6 +603,7 @@ export function WorkItemDetailDrawer({
 function WorkItemDrawerEditForm({
   item,
   onCancel,
+  onOpenItem,
   onSaveSettled,
   onSaved,
   ref,
@@ -747,6 +612,7 @@ function WorkItemDrawerEditForm({
 }: {
   item: TeamHubWorkItem;
   onCancel: () => void;
+  onOpenItem?: (workItemId: string) => void;
   onSaveSettled: () => void;
   onSaved: () => void;
   ref?: Ref<WorkItemEditFormHandle>;
@@ -764,6 +630,14 @@ function WorkItemDrawerEditForm({
     item,
     createInitialEditDraft,
   );
+  const closeGuard = useWorkItemDrawerCloseGuard({
+    onBaseline: (baseline) => dispatch({ baseline, type: "setBaseline" }),
+    onSaveError: (saveError) => dispatch({ saveError, type: "setSaveError" }),
+    onSaved,
+    onSettled: () => onSaveSettled(),
+    submittingRef: submitting,
+    transition,
+  });
   const {
     baseline,
     description,
@@ -853,6 +727,7 @@ function WorkItemDrawerEditForm({
   );
 
   function loadLatest() {
+    closeGuard.clearBlock();
     dispatch({ item, type: "loadLatest" });
   }
 
@@ -863,9 +738,10 @@ function WorkItemDrawerEditForm({
       return;
     }
     submitting.current = true;
+    closeGuard.clearBlock();
     dispatch({ saveError: null, type: "setSaveError" });
+    let currentVersion = expectedVersion;
     try {
-      let currentVersion = expectedVersion;
       if (hasMetadataChanges) {
         const updated = await update.mutateAsync({
           ...metadataChanges,
@@ -890,8 +766,20 @@ function WorkItemDrawerEditForm({
       }
       onSaved();
     } catch (cause) {
+      if (
+        hasStatusChange &&
+        chosenStatusOption?.state === "resolved" &&
+        isWorkItemCloseGuardError(cause)
+      ) {
+        closeGuard.setBlock({
+          error: cause,
+          expectedVersion: currentVersion,
+          resolution: chosenStatusOption.resolution,
+        });
+        return;
+      }
       dispatch({
-        saveError: updateFailureMessage(cause),
+        saveError: updateFailureMessage(cause, t),
         type: "setSaveError",
       });
     } finally {
@@ -906,345 +794,354 @@ function WorkItemDrawerEditForm({
   }
 
   return (
-    <form
-      className="space-y-3 rounded-xl border border-app-border bg-card p-3.5"
-      onSubmit={handleSubmit}
-    >
-      {remoteChanged ? (
-        <div
-          className="space-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-foreground"
-          role="status"
-        >
-          <p className="leading-5">{t(vm.concurrentUpdateNotice)}</p>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              disabled={saving}
-              onClick={loadLatest}
-              size="compact"
-              tone="secondary"
-              type="button"
-            >
-              {t(vm.loadLatest)}
-            </Button>
-            {isDirty ? (
+    <div className="space-y-3 rounded-xl border border-app-border bg-card p-3.5">
+      <form className="space-y-3" onSubmit={handleSubmit}>
+        {remoteChanged ? (
+          <div
+            className="space-y-2 rounded-lg border border-app-border bg-app-surface-soft px-3 py-2 text-xs text-foreground"
+            role="status"
+          >
+            <p className="leading-5">{t(vm.concurrentUpdateNotice)}</p>
+            <div className="flex flex-wrap items-center gap-2">
               <Button
-                disabled={!canSave}
-                onClick={() => void saveChanges(item.version)}
+                disabled={saving}
+                onClick={loadLatest}
                 size="compact"
-                tone="primary"
+                tone="secondary"
                 type="button"
               >
-                {t(vm.saveOverLatest)}
+                {t(vm.loadLatest)}
               </Button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      <label className="block">
-        <span className="mb-1 block text-xs font-medium text-muted-foreground">
-          {t(m.titleLabel)}
-        </span>
-        <input
-          aria-invalid={titleTooLong || undefined}
-          aria-label={t(m.titleLabel)}
-          className={`ui-field-control w-full ${titleTooLong ? "!border-app-danger" : ""}`}
-          disabled={saving}
-          onChange={(event) =>
-            dispatch({ title: event.target.value, type: "setTitle" })
-          }
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && isImeComposition(event)) {
-              event.preventDefault();
-            }
-          }}
-          placeholder={t(m.titlePlaceholder)}
-          ref={titleInputRef}
-          value={title}
-        />
-      </label>
-      {titleTooLong ? (
-        <p className="text-xs text-(--app-status-danger-text)" role="alert">
-          {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
-        </p>
-      ) : null}
-
-      <label className="block">
-        <span className="mb-1 block text-xs font-medium text-muted-foreground">
-          {t(m.descriptionLabel)}
-        </span>
-        <textarea
-          aria-label={t(m.descriptionLabel)}
-          className="ui-field-control min-h-20 w-full resize-y"
-          disabled={saving}
-          onChange={(event) =>
-            dispatch({
-              description: event.target.value,
-              type: "setDescription",
-            })
-          }
-          placeholder={t(m.descriptionPlaceholder)}
-          value={description}
-        />
-      </label>
-
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div className="block">
-          <span className="mb-1 block text-xs font-medium text-muted-foreground">
-            {t(vm.statusLabel)}
-          </span>
-          {statusLocked ? (
-            <div className="space-y-1">
-              <div>{statusBadge}</div>
-              <p className="text-xs text-muted-foreground">
-                {t(vm.managedTaskStatusHint)}
-              </p>
+              {isDirty ? (
+                <Button
+                  disabled={!canSave}
+                  onClick={() => void saveChanges(item.version)}
+                  size="compact"
+                  tone="primary"
+                  type="button"
+                >
+                  {t(vm.saveOverLatest)}
+                </Button>
+              ) : null}
             </div>
-          ) : (
+          </div>
+        ) : null}
+
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-muted-foreground">
+            {t(m.titleLabel)}
+          </span>
+          <input
+            aria-invalid={titleTooLong || undefined}
+            aria-label={t(m.titleLabel)}
+            className={`ui-field-control w-full ${titleTooLong ? "!border-app-danger" : ""}`}
+            disabled={saving}
+            onChange={(event) =>
+              dispatch({ title: event.target.value, type: "setTitle" })
+            }
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && isImeComposition(event)) {
+                event.preventDefault();
+              }
+            }}
+            placeholder={t(m.titlePlaceholder)}
+            ref={titleInputRef}
+            value={title}
+          />
+        </label>
+        {titleTooLong ? (
+          <p className="text-xs text-(--app-status-danger-text)" role="alert">
+            {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
+          </p>
+        ) : null}
+
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-muted-foreground">
+            {t(m.descriptionLabel)}
+          </span>
+          <textarea
+            aria-label={t(m.descriptionLabel)}
+            className="ui-field-control min-h-20 w-full resize-y"
+            disabled={saving}
+            onChange={(event) =>
+              dispatch({
+                description: event.target.value,
+                type: "setDescription",
+              })
+            }
+            placeholder={t(m.descriptionPlaceholder)}
+            value={description}
+          />
+        </label>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="block">
+            <span className="mb-1 block text-xs font-medium text-muted-foreground">
+              {t(vm.statusLabel)}
+            </span>
+            {statusLocked ? (
+              <div className="space-y-1">
+                <div>{statusBadge}</div>
+                <p className="text-xs text-muted-foreground">
+                  {t(vm.managedTaskStatusHint)}
+                </p>
+              </div>
+            ) : (
+              <Select
+                aria-label={t(vm.statusLabel)}
+                className="w-full"
+                disabled={saving}
+                onValueChange={(value) => {
+                  closeGuard.clearBlock();
+                  dispatch({ statusValue: value, type: "setStatusValue" });
+                }}
+                value={statusValue}
+              >
+                {statusOptions.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </Select>
+            )}
+          </div>
+
+          <div className="block">
+            <span className="mb-1 block text-xs font-medium text-muted-foreground">
+              {t(m.priority)}
+            </span>
             <Select
-              aria-label={t(vm.statusLabel)}
+              aria-label={t(m.priority)}
               className="w-full"
               disabled={saving}
               onValueChange={(value) =>
-                dispatch({ statusValue: value, type: "setStatusValue" })
+                dispatch({
+                  priority: value as TeamHubWorkItemPriority,
+                  type: "setPriority",
+                })
               }
-              value={statusValue}
+              value={priority}
             >
-              {statusOptions.map((option) => (
-                <SelectItem key={option.value} value={option.value}>
-                  {option.label}
+              {workItemPriorities.map((option) => (
+                <SelectItem key={option} value={option}>
+                  {workItemPriorityLabel(option, t)}
                 </SelectItem>
               ))}
             </Select>
+          </div>
+        </div>
+
+        {targetState === "waiting" ? (
+          <div className="space-y-2.5 rounded-lg border border-app-border bg-app-surface-soft/50 p-2.5">
+            <label className="block">
+              <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                {t(m.waitReason)}
+              </span>
+              <input
+                aria-label={t(m.waitReason)}
+                className="ui-field-control w-full"
+                disabled={saving}
+                onChange={(event) =>
+                  dispatch({
+                    type: "setWaitReason",
+                    waitReason: event.target.value,
+                  })
+                }
+                placeholder={t(vm.waitReasonPlaceholder)}
+                value={waitReason}
+              />
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                {t(m.wakeSource)}
+              </span>
+              <input
+                aria-label={t(m.wakeSource)}
+                className="ui-field-control w-full"
+                disabled={saving}
+                onChange={(event) =>
+                  dispatch({
+                    type: "setWakeSource",
+                    wakeSource: event.target.value,
+                  })
+                }
+                placeholder={t(vm.wakeSourcePlaceholder)}
+                value={wakeSource}
+              />
+            </label>
+          </div>
+        ) : null}
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-muted-foreground">
+              {t(m.externalLinks)}
+            </span>
+            <Button
+              disabled={saving}
+              onClick={() => dispatch({ type: "addExternalLink" })}
+              size="compact"
+              tone="ghost"
+              type="button"
+            >
+              <Icon icon={PlusSignIcon} size={12} />
+              <span>{t(vm.addExternalLink)}</span>
+            </Button>
+          </div>
+          {externalLinks.length > 0 ? (
+            <ul className="space-y-2">
+              {externalLinks.map((link) => {
+                const urlInvalid =
+                  Boolean(link.url.trim()) && !safeExternalHttpUrl(link.url);
+                return (
+                  <li
+                    className="space-y-2 rounded-lg border border-app-border bg-app-surface-soft/40 p-2.5"
+                    key={link.id}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Select
+                        aria-label={t(vm.externalLinkKind)}
+                        className="w-28 shrink-0"
+                        disabled={saving}
+                        onValueChange={(value) =>
+                          dispatch({
+                            id: link.id,
+                            patch: {
+                              kind: value as TeamHubWorkItemExternalLinkKind,
+                            },
+                            type: "updateExternalLink",
+                          })
+                        }
+                        value={link.kind}
+                      >
+                        {WORK_ITEM_EXTERNAL_LINK_KINDS.map((kind) => (
+                          <SelectItem key={kind} value={kind}>
+                            {externalLinkKindLabel(kind, t)}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                      <input
+                        aria-invalid={!link.label.trim() || undefined}
+                        aria-label={t(vm.externalLinkLabel)}
+                        className={`ui-field-control min-w-0 flex-1 ${!link.label.trim() ? "!border-app-danger" : ""}`}
+                        disabled={saving}
+                        onChange={(event) =>
+                          dispatch({
+                            id: link.id,
+                            patch: { label: event.target.value },
+                            type: "updateExternalLink",
+                          })
+                        }
+                        placeholder={t(vm.externalLinkLabelPlaceholder)}
+                        value={link.label}
+                      />
+                      <Button
+                        aria-label={t(vm.removeExternalLink)}
+                        data-voice-risk="never"
+                        disabled={saving}
+                        onClick={() =>
+                          dispatch({ id: link.id, type: "removeExternalLink" })
+                        }
+                        size="compactIcon"
+                        title={t(vm.removeExternalLink)}
+                        tone="ghost"
+                        type="button"
+                      >
+                        <Icon icon={Delete02Icon} size={14} />
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <input
+                        aria-invalid={urlInvalid || undefined}
+                        aria-label={t(vm.externalLinkUrl)}
+                        className={`ui-field-control w-full ${urlInvalid ? "!border-app-danger" : ""}`}
+                        disabled={saving}
+                        onChange={(event) =>
+                          dispatch({
+                            id: link.id,
+                            patch: { url: event.target.value },
+                            type: "updateExternalLink",
+                          })
+                        }
+                        placeholder={t(vm.externalLinkUrlPlaceholder)}
+                        value={link.url}
+                      />
+                      <input
+                        aria-label={t(vm.externalLinkRef)}
+                        className="ui-field-control w-full"
+                        disabled={saving}
+                        onChange={(event) =>
+                          dispatch({
+                            id: link.id,
+                            patch: { ref: event.target.value },
+                            type: "updateExternalLink",
+                          })
+                        }
+                        placeholder={t(vm.externalLinkRefPlaceholder)}
+                        value={link.ref}
+                      />
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t(vm.noExternalLinks)}
+            </p>
           )}
+          {externalLinkMissingLabel ? (
+            <p className="text-xs text-(--app-status-danger-text)" role="alert">
+              {t(vm.externalLinkLabelRequired)}
+            </p>
+          ) : null}
+          {externalLinkInvalidUrl ? (
+            <p className="text-xs text-(--app-status-danger-text)" role="alert">
+              {t(vm.externalLinkUrlInvalid)}
+            </p>
+          ) : null}
         </div>
 
-        <div className="block">
-          <span className="mb-1 block text-xs font-medium text-muted-foreground">
-            {t(m.priority)}
-          </span>
-          <Select
-            aria-label={t(m.priority)}
-            className="w-full"
-            disabled={saving}
-            onValueChange={(value) =>
-              dispatch({
-                priority: value as TeamHubWorkItemPriority,
-                type: "setPriority",
-              })
-            }
-            value={priority}
+        {saveError ? (
+          <p
+            className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
           >
-            {workItemPriorities.map((option) => (
-              <SelectItem key={option} value={option}>
-                {workItemPriorityLabel(option, t)}
-              </SelectItem>
-            ))}
-          </Select>
-        </div>
-      </div>
+            {saveError}
+          </p>
+        ) : null}
 
-      {targetState === "waiting" ? (
-        <div className="space-y-2.5 rounded-lg border border-app-border bg-app-surface-soft/50 p-2.5">
-          <label className="block">
-            <span className="mb-1 block text-xs font-medium text-muted-foreground">
-              {t(m.waitReason)}
-            </span>
-            <input
-              aria-label={t(m.waitReason)}
-              className="ui-field-control w-full"
-              disabled={saving}
-              onChange={(event) =>
-                dispatch({
-                  type: "setWaitReason",
-                  waitReason: event.target.value,
-                })
-              }
-              placeholder={t(vm.waitReasonPlaceholder)}
-              value={waitReason}
-            />
-          </label>
-          <label className="block">
-            <span className="mb-1 block text-xs font-medium text-muted-foreground">
-              {t(m.wakeSource)}
-            </span>
-            <input
-              aria-label={t(m.wakeSource)}
-              className="ui-field-control w-full"
-              disabled={saving}
-              onChange={(event) =>
-                dispatch({
-                  type: "setWakeSource",
-                  wakeSource: event.target.value,
-                })
-              }
-              placeholder={t(vm.wakeSourcePlaceholder)}
-              value={wakeSource}
-            />
-          </label>
-        </div>
-      ) : null}
-
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-muted-foreground">
-            {t(m.externalLinks)}
-          </span>
+        <div className="flex items-center justify-end gap-2 pt-1">
           <Button
             disabled={saving}
-            onClick={() => dispatch({ type: "addExternalLink" })}
+            onClick={onCancel}
             size="compact"
-            tone="ghost"
+            tone="secondary"
             type="button"
           >
-            <Icon icon={PlusSignIcon} size={12} />
-            <span>{t(vm.addExternalLink)}</span>
+            {t(commonMessages.cancel)}
+          </Button>
+          <Button
+            disabled={!canSave}
+            loading={saving}
+            size="compact"
+            tone="primary"
+            type="submit"
+          >
+            {saving ? t(vm.saving) : t(commonMessages.save)}
           </Button>
         </div>
-        {externalLinks.length > 0 ? (
-          <ul className="space-y-2">
-            {externalLinks.map((link) => {
-              const urlInvalid =
-                Boolean(link.url.trim()) && !safeExternalHttpUrl(link.url);
-              return (
-                <li
-                  className="space-y-2 rounded-lg border border-app-border bg-app-surface-soft/40 p-2.5"
-                  key={link.id}
-                >
-                  <div className="flex items-center gap-2">
-                    <Select
-                      aria-label={t(vm.externalLinkKind)}
-                      className="w-28 shrink-0"
-                      disabled={saving}
-                      onValueChange={(value) =>
-                        dispatch({
-                          id: link.id,
-                          patch: {
-                            kind: value as TeamHubWorkItemExternalLinkKind,
-                          },
-                          type: "updateExternalLink",
-                        })
-                      }
-                      value={link.kind}
-                    >
-                      {WORK_ITEM_EXTERNAL_LINK_KINDS.map((kind) => (
-                        <SelectItem key={kind} value={kind}>
-                          {externalLinkKindLabel(kind, t)}
-                        </SelectItem>
-                      ))}
-                    </Select>
-                    <input
-                      aria-invalid={!link.label.trim() || undefined}
-                      aria-label={t(vm.externalLinkLabel)}
-                      className={`ui-field-control min-w-0 flex-1 ${!link.label.trim() ? "!border-app-danger" : ""}`}
-                      disabled={saving}
-                      onChange={(event) =>
-                        dispatch({
-                          id: link.id,
-                          patch: { label: event.target.value },
-                          type: "updateExternalLink",
-                        })
-                      }
-                      placeholder={t(vm.externalLinkLabelPlaceholder)}
-                      value={link.label}
-                    />
-                    <Button
-                      aria-label={t(vm.removeExternalLink)}
-                      data-voice-risk="never"
-                      disabled={saving}
-                      onClick={() =>
-                        dispatch({ id: link.id, type: "removeExternalLink" })
-                      }
-                      size="compactIcon"
-                      title={t(vm.removeExternalLink)}
-                      tone="ghost"
-                      type="button"
-                    >
-                      <Icon icon={Delete02Icon} size={14} />
-                    </Button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      aria-invalid={urlInvalid || undefined}
-                      aria-label={t(vm.externalLinkUrl)}
-                      className={`ui-field-control w-full ${urlInvalid ? "!border-app-danger" : ""}`}
-                      disabled={saving}
-                      onChange={(event) =>
-                        dispatch({
-                          id: link.id,
-                          patch: { url: event.target.value },
-                          type: "updateExternalLink",
-                        })
-                      }
-                      placeholder={t(vm.externalLinkUrlPlaceholder)}
-                      value={link.url}
-                    />
-                    <input
-                      aria-label={t(vm.externalLinkRef)}
-                      className="ui-field-control w-full"
-                      disabled={saving}
-                      onChange={(event) =>
-                        dispatch({
-                          id: link.id,
-                          patch: { ref: event.target.value },
-                          type: "updateExternalLink",
-                        })
-                      }
-                      placeholder={t(vm.externalLinkRefPlaceholder)}
-                      value={link.ref}
-                    />
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            {t(vm.noExternalLinks)}
-          </p>
-        )}
-        {externalLinkMissingLabel ? (
-          <p className="text-xs text-(--app-status-danger-text)" role="alert">
-            {t(vm.externalLinkLabelRequired)}
-          </p>
-        ) : null}
-        {externalLinkInvalidUrl ? (
-          <p className="text-xs text-(--app-status-danger-text)" role="alert">
-            {t(vm.externalLinkUrlInvalid)}
-          </p>
-        ) : null}
-      </div>
-
-      {saveError ? (
-        <p
-          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
-          role="alert"
-        >
-          {saveError}
-        </p>
+      </form>
+      {closeGuard.block ? (
+        <WorkItemCloseGuardBanner
+          error={closeGuard.block.error}
+          isSubmitting={transition.isPending}
+          onDismiss={closeGuard.clearBlock}
+          onForceClose={(reason) => void closeGuard.forceClose(reason)}
+          onOpenItem={onOpenItem}
+        />
       ) : null}
-
-      <div className="flex items-center justify-end gap-2 pt-1">
-        <Button
-          disabled={saving}
-          onClick={onCancel}
-          size="compact"
-          tone="secondary"
-          type="button"
-        >
-          {t(commonMessages.cancel)}
-        </Button>
-        <Button
-          disabled={!canSave}
-          loading={saving}
-          size="compact"
-          tone="primary"
-          type="submit"
-        >
-          {saving ? t(vm.saving) : t(commonMessages.save)}
-        </Button>
-      </div>
-    </form>
+    </div>
   );
 }
 

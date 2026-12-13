@@ -422,9 +422,14 @@ export function GoalsPage() {
             <div className="flex flex-col gap-2.5">
               {goals.map((goal) => {
                 const active = goal.id === selectedGoal.id;
-                const verifiedCount = goal.checkpoints.filter(
-                  (cp) => cp.verified,
-                ).length;
+                const done = goal.checkpoints.filter((c) => c.verified).length;
+                const raw = Number(goal.progress_percent);
+                const pct = Number.isFinite(raw)
+                  ? Math.min(100, Math.max(0, raw))
+                  : 0;
+                const revisionLabel = t(m.contractRevisionShort, {
+                  revision: goal.contract_revision,
+                });
                 return (
                   <button
                     aria-current={active ? "true" : undefined}
@@ -444,19 +449,14 @@ export function GoalsPage() {
                       {goal.contract_locked ? (
                         <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground">
                           <Icon icon={LockIcon} size={11} />
-                          {t(m.contractRevisionShort, {
-                            revision: goal.contract_revision,
-                          })}
+                          {revisionLabel}
                         </span>
                       ) : (
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          {t(m.contractRevisionShort, {
-                            revision: goal.contract_revision,
-                          })}
+                          {revisionLabel}
                         </span>
                       )}
                     </div>
-
                     <div>
                       <h2 className="text-[15px] font-medium leading-snug text-foreground">
                         {goal.title}
@@ -468,24 +468,23 @@ export function GoalsPage() {
                           : ""}
                       </p>
                     </div>
-
                     {/* Architectural Linear Progress Bar */}
                     <div className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between text-[11px] tabular-nums text-muted-foreground">
                         <span>
                           {t(m.goalCheckpointCount, {
                             total: goal.checkpoints.length,
-                            verified: verifiedCount,
+                            verified: done,
                           })}
                         </span>
                         <span className="font-medium text-foreground">
-                          {goal.progress_percent}%
+                          {pct}%
                         </span>
                       </div>
                       <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
                         <div
                           className="h-full rounded-full bg-foreground transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
-                          style={{ width: `${goal.progress_percent}%` }}
+                          style={{ width: `${pct}%` }}
                         />
                       </div>
                     </div>
