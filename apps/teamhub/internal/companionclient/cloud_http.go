@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/companioncrypto"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -35,9 +37,10 @@ type CloudClient struct {
 // relay) and enforced by allow.
 func NewCloudClient(base http.RoundTripper, ledger *networkactivity.Ledger, allow func(context.Context, networkactivity.Event) bool) *CloudClient {
 	makeClient := func(source, kind string) *http.Client {
+		guarded := airgap.WrapTransport(base, ledger, source, kind)
 		return &http.Client{
 			Timeout:   defaultCloudHTTPTimeout,
-			Transport: networkactivity.GuardedServerTransport(base, ledger, source, kind, allow),
+			Transport: networkactivity.GuardedServerTransport(guarded, ledger, source, kind, allow),
 		}
 	}
 	return &CloudClient{
@@ -53,13 +56,33 @@ type CloudAuthRequest struct {
 	Password   string `json:"password"`
 	DeviceID   string `json:"device_id"`
 	DeviceName string `json:"device_name"`
+	Platform   string `json:"platform,omitempty"`
+}
+
+// CloudAuthUser captures the nested user object returned by Companion Cloud auth endpoints.
+type CloudAuthUser struct {
+	ID    string `json:"id"`
+	Email string `json:"email,omitempty"`
+	Plan  string `json:"plan,omitempty"`
+}
+
+// CloudAuthDevice captures the nested device object returned by Companion Cloud auth endpoints.
+type CloudAuthDevice struct {
+	ID       string `json:"id"`
+	Name     string `json:"name,omitempty"`
+	Platform string `json:"platform,omitempty"`
 }
 
 // CloudAuthResponse is the response payload for POST /v1/auth/register and /v1/auth/login.
 type CloudAuthResponse struct {
-	Token     string `json:"token"`
-	UserID    string `json:"user_id"`
-	ExpiresAt string `json:"expires_at,omitempty"`
+	Token       string           `json:"token"`
+	AccessToken string           `json:"access_token,omitempty"`
+	TokenType   string           `json:"token_type,omitempty"`
+	UserID      string           `json:"user_id"`
+	DeviceID    string           `json:"device_id,omitempty"`
+	User        *CloudAuthUser   `json:"user,omitempty"`
+	Device      *CloudAuthDevice `json:"device,omitempty"`
+	ExpiresAt   string           `json:"expires_at,omitempty"`
 }
 
 // CloudEntitlementResponse is returned by GET /v1/entitlements/current and POST /v1/billing/redeem.
@@ -69,13 +92,29 @@ type CloudEntitlementResponse struct {
 	Status string `json:"status,omitempty"`
 }
 
+// CloudVaultKDFParams carries zero-knowledge Argon2id parameters stored in Companion Cloud vault headers.
+type CloudVaultKDFParams struct {
+	Algorithm string `json:"alg"`
+	Salt      string `json:"salt"`
+	Time      uint32 `json:"t,omitempty"`
+	MemoryKiB uint32 `json:"m_kib,omitempty"`
+	Threads   uint8  `json:"p,omitempty"`
+}
+
 // CloudVaultHeader is stored at GET/PUT /v1/sync/vaults/{vault_id}/header.
 type CloudVaultHeader struct {
-	VaultID          string `json:"vault_id,omitempty"`
-	Salt             string `json:"salt"`
-	WrappedMasterKey string `json:"wrapped_master_key"`
-	VerifyTag        string `json:"verify_tag"`
-	UpdatedAt        string `json:"updated_at,omitempty"`
+	VaultID              string               `json:"vault_id,omitempty"`
+	HeaderVersion        int                  `json:"header_version,omitempty"`
+	KDFParams            *CloudVaultKDFParams `json:"kdf_params,omitempty"`
+	WrappedVMKPassphrase string               `json:"wrapped_vmk_passphrase,omitempty"`
+	WrappedVMKRecovery   string               `json:"wrapped_vmk_recovery,omitempty"`
+	KeyCheck             string               `json:"key_check,omitempty"`
+	HeadServerSeq        int64                `json:"head_server_seq,omitempty"`
+	HeadCommitID         string               `json:"head_commit_id,omitempty"`
+	Salt                 string               `json:"salt,omitempty"`
+	WrappedMasterKey     string               `json:"wrapped_master_key,omitempty"`
+	VerifyTag            string               `json:"verify_tag,omitempty"`
+	UpdatedAt            string               `json:"updated_at,omitempty"`
 }
 
 // CloudSnapshotMeta carries zero-knowledge summary counts alongside an encrypted commit.
@@ -93,18 +132,21 @@ type CloudCommitRequest struct {
 	CommitID               string            `json:"commit_id"`
 	DeviceID               string            `json:"device_id"`
 	CiphertextCommit       string            `json:"ciphertext_commit"`
+	BlobRefs               []string          `json:"blob_refs,omitempty"`
 	SnapshotMeta           CloudSnapshotMeta `json:"snapshot_meta"`
 }
 
 // CloudCommitRecord represents one committed encrypted manifest returned by the server.
 type CloudCommitRecord struct {
-	CommitID         string            `json:"commit_id"`
-	ParentCommitID   string            `json:"parent_commit_id,omitempty"`
-	ServerSeq        int64             `json:"server_seq"`
-	DeviceID         string            `json:"device_id"`
-	CiphertextCommit string            `json:"ciphertext_commit"`
-	SnapshotMeta     CloudSnapshotMeta `json:"snapshot_meta"`
-	CreatedAt        time.Time         `json:"created_at"`
+	SnapshotID         string            `json:"snapshot_id,omitempty"`
+	CommitID           string            `json:"commit_id"`
+	ParentCommitID     string            `json:"parent_commit_id,omitempty"`
+	ServerSeq          int64             `json:"server_seq"`
+	DeviceID           string            `json:"device_id"`
+	CiphertextCommit   string            `json:"ciphertext_commit"`
+	ManifestCiphertext string            `json:"manifest_ciphertext,omitempty"`
+	SnapshotMeta       CloudSnapshotMeta `json:"snapshot_meta"`
+	CreatedAt          time.Time         `json:"created_at"`
 }
 
 // CloudCommitResponse is returned on HTTP 201 from POST /v1/sync/vaults/{vault_id}/commits.
@@ -174,8 +216,13 @@ type CloudGardenRecord struct {
 // CloudCustomDomainResponse is returned by POST /v1/gardens/{slug}/custom-domain and /verify.
 type CloudCustomDomainResponse struct {
 	Domain            string `json:"domain"`
+	CustomDomain      string `json:"custom_domain,omitempty"`
 	Status            string `json:"status"`
 	VerificationToken string `json:"verification_token,omitempty"`
+	TXTRecordHost     string `json:"txt_record_host,omitempty"`
+	TXTRecordValue    string `json:"txt_record_value,omitempty"`
+	DomainVerified    *bool  `json:"domain_verified,omitempty"`
+	DomainVerifiedAt  string `json:"domain_verified_at,omitempty"`
 	CNAMETarget       string `json:"cname_target,omitempty"`
 }
 
@@ -188,6 +235,15 @@ func (c *CloudClient) Auth(ctx context.Context, endpoint, action string, req Clo
 	var out CloudAuthResponse
 	if err := c.doJSON(ctx, c.syncClient, http.MethodPost, endpoint+pathSuffix, "", req, &out); err != nil {
 		return CloudAuthResponse{}, err
+	}
+	if strings.TrimSpace(out.Token) == "" && strings.TrimSpace(out.AccessToken) != "" {
+		out.Token = strings.TrimSpace(out.AccessToken)
+	}
+	if strings.TrimSpace(out.UserID) == "" && out.User != nil {
+		out.UserID = strings.TrimSpace(out.User.ID)
+	}
+	if strings.TrimSpace(out.DeviceID) == "" && out.Device != nil {
+		out.DeviceID = strings.TrimSpace(out.Device.ID)
 	}
 	return out, nil
 }
@@ -221,11 +277,45 @@ func (c *CloudClient) GetVaultHeader(ctx context.Context, endpoint, bearerToken,
 	if err != nil {
 		return CloudVaultHeader{}, false, err
 	}
+	if out.Salt == "" && out.KDFParams != nil {
+		out.Salt = out.KDFParams.Salt
+	}
+	if out.WrappedMasterKey == "" {
+		if out.WrappedVMKRecovery != "" {
+			out.WrappedMasterKey = out.WrappedVMKRecovery
+		} else if out.WrappedVMKPassphrase != "" {
+			out.WrappedMasterKey = out.WrappedVMKPassphrase
+		}
+	}
+	if out.VerifyTag == "" && out.KeyCheck != "" {
+		out.VerifyTag = out.KeyCheck
+	}
 	return out, true, nil
 }
 
 // PutVaultHeader uploads PUT /v1/sync/vaults/{vault_id}/header.
 func (c *CloudClient) PutVaultHeader(ctx context.Context, endpoint, bearerToken, vaultID string, header CloudVaultHeader) error {
+	if header.HeaderVersion <= 0 {
+		header.HeaderVersion = 1
+	}
+	if header.KDFParams == nil && header.Salt != "" {
+		header.KDFParams = &CloudVaultKDFParams{
+			Algorithm: "argon2id",
+			Salt:      header.Salt,
+			Time:      companioncrypto.Argon2Time,
+			MemoryKiB: companioncrypto.Argon2MemoryKiB,
+			Threads:   companioncrypto.Argon2Threads,
+		}
+	}
+	if header.WrappedVMKRecovery == "" && header.WrappedMasterKey != "" {
+		header.WrappedVMKRecovery = header.WrappedMasterKey
+	}
+	if header.WrappedVMKPassphrase == "" && header.WrappedMasterKey != "" {
+		header.WrappedVMKPassphrase = header.WrappedMasterKey
+	}
+	if header.KeyCheck == "" && header.VerifyTag != "" {
+		header.KeyCheck = header.VerifyTag
+	}
 	target := endpoint + "/v1/sync/vaults/" + url.PathEscape(vaultID) + "/header"
 	return c.doJSON(ctx, c.syncClient, http.MethodPut, target, bearerToken, header, nil)
 }
@@ -355,6 +445,18 @@ func (c *CloudClient) ListSnapshots(ctx context.Context, endpoint, bearerToken, 
 	if err := c.doJSON(ctx, c.syncClient, http.MethodGet, target, bearerToken, nil, &resp); err != nil {
 		return nil, err
 	}
+	for i := range resp.Snapshots {
+		rec := &resp.Snapshots[i]
+		if rec.SnapshotMeta.Kind == "" && rec.SnapshotMeta.FileCount == 0 && strings.TrimSpace(rec.ManifestCiphertext) != "" {
+			var meta CloudSnapshotMeta
+			if json.Unmarshal([]byte(rec.ManifestCiphertext), &meta) == nil {
+				rec.SnapshotMeta = meta
+			}
+		}
+		if rec.DeviceID == "" && rec.SnapshotMeta.DeviceID != "" {
+			rec.DeviceID = rec.SnapshotMeta.DeviceID
+		}
+	}
 	return resp.Snapshots, nil
 }
 
@@ -403,10 +505,41 @@ func (c *CloudClient) PublishGarden(ctx context.Context, endpoint, bearerToken s
 		CSPPolicy:    bundle.CSPPolicy,
 		Files:        files,
 	}
-	var out CloudGardenRecord
+	var envelope struct {
+		CloudGardenRecord
+		Garden *struct {
+			Slug           string `json:"slug"`
+			PublicURL      string `json:"public_url"`
+			CustomDomain   string `json:"custom_domain"`
+			DomainVerified bool   `json:"domain_verified"`
+			UpdatedAt      string `json:"updated_at"`
+		} `json:"garden,omitempty"`
+	}
 	target := endpoint + "/v1/gardens/" + url.PathEscape(bundle.Slug) + "/publish"
-	if err := c.doJSON(ctx, c.gardenClient, http.MethodPut, target, bearerToken, payload, &out); err != nil {
+	if err := c.doJSON(ctx, c.gardenClient, http.MethodPut, target, bearerToken, payload, &envelope); err != nil {
 		return CloudGardenRecord{}, err
+	}
+	out := envelope.CloudGardenRecord
+	if envelope.Garden != nil {
+		if out.Slug == "" {
+			out.Slug = envelope.Garden.Slug
+		}
+		if out.PublicURL == "" {
+			out.PublicURL = envelope.Garden.PublicURL
+		}
+		if out.CustomDomain == "" {
+			out.CustomDomain = envelope.Garden.CustomDomain
+		}
+		if out.CustomDomainStatus == "" && envelope.Garden.CustomDomain != "" {
+			if envelope.Garden.DomainVerified {
+				out.CustomDomainStatus = "verified"
+			} else {
+				out.CustomDomainStatus = "pending"
+			}
+		}
+		if out.PublishedAt == "" {
+			out.PublishedAt = envelope.Garden.UpdatedAt
+		}
 	}
 	return out, nil
 }
@@ -424,7 +557,7 @@ func (c *CloudClient) SetGardenCustomDomain(ctx context.Context, endpoint, beare
 	if err := c.doJSON(ctx, c.gardenClient, http.MethodPost, target, bearerToken, map[string]string{"domain": domain}, &out); err != nil {
 		return CloudCustomDomainResponse{}, err
 	}
-	return out, nil
+	return normalizeCustomDomainResponse(out), nil
 }
 
 // VerifyGardenCustomDomain calls POST /v1/gardens/{slug}/custom-domain/verify.
@@ -434,7 +567,24 @@ func (c *CloudClient) VerifyGardenCustomDomain(ctx context.Context, endpoint, be
 	if err := c.doJSON(ctx, c.gardenClient, http.MethodPost, target, bearerToken, map[string]string{"domain": domain}, &out); err != nil {
 		return CloudCustomDomainResponse{}, err
 	}
-	return out, nil
+	return normalizeCustomDomainResponse(out), nil
+}
+
+func normalizeCustomDomainResponse(out CloudCustomDomainResponse) CloudCustomDomainResponse {
+	if out.Domain == "" && out.CustomDomain != "" {
+		out.Domain = out.CustomDomain
+	}
+	if out.VerificationToken == "" && out.TXTRecordValue != "" {
+		out.VerificationToken = out.TXTRecordValue
+	}
+	if out.Status == "" && out.DomainVerified != nil {
+		if *out.DomainVerified {
+			out.Status = "verified"
+		} else {
+			out.Status = "pending"
+		}
+	}
+	return out
 }
 
 var errCloudNotFound = errors.New("companion cloud resource not found")
@@ -485,7 +635,10 @@ func (c *CloudClient) doJSON(ctx context.Context, client *http.Client, method, t
 }
 
 func mapTransportError(err error) error {
-	if errors.Is(err, networkactivity.ErrBlocked) || errors.Is(err, networkactivity.ErrDenied) {
+	if errors.Is(err, networkactivity.ErrBlocked) ||
+		errors.Is(err, networkactivity.ErrDenied) ||
+		errors.Is(err, networkactivity.ErrBlockedByAirgap) ||
+		errors.Is(err, airgap.ErrBlocked) {
 		return fmt.Errorf("%w: %w", ErrAirGapped, err)
 	}
 	return err

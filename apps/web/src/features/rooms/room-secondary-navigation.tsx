@@ -39,6 +39,7 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast-store";
+import { useCoreModuleEnabled } from "@/features/core-modules";
 import { jumpPath } from "@/features/jump/jump-path";
 import { jumpShortcutLabel } from "@/features/jump/jump-shortcut";
 import { searchShortcutLabel } from "@/features/search/search-shortcut";
@@ -1169,8 +1170,9 @@ export function RoomSecondaryNavigation({
     });
   }
 
+  const roomDeckEnabled = useCoreModuleEnabled("room-deck");
   const overflowMenuItems: ActionMenuItem[] = [
-    ...(catchUpAction
+    ...(roomDeckEnabled && catchUpAction
       ? [
           {
             label: `${catchUpAction.label} (${catchUpAction.count})`,
@@ -1194,20 +1196,24 @@ export function RoomSecondaryNavigation({
         }
       },
     },
-    {
-      label: t(roomListMessages.whoIsAwake),
-      onSelect: () => {
-        onCloseMobile();
-        void navigate(whoIsAwakePath(tenant.id));
-      },
-    },
-    {
-      label: t(roomListMessages.surpriseMe),
-      onSelect: () => {
-        onCloseMobile();
-        void navigate(surprisePath(tenant.id));
-      },
-    },
+    ...(roomDeckEnabled
+      ? [
+          {
+            label: t(roomListMessages.whoIsAwake),
+            onSelect: () => {
+              onCloseMobile();
+              void navigate(whoIsAwakePath(tenant.id));
+            },
+          },
+          {
+            label: t(roomListMessages.surpriseMe),
+            onSelect: () => {
+              onCloseMobile();
+              void navigate(surprisePath(tenant.id));
+            },
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -1341,7 +1347,7 @@ export function RoomSecondaryNavigation({
             runningCount={effectiveRunningCount}
             tenantId={tenant.id}
           />
-          {!navigationStatus ? (
+          {!navigationStatus && roomDeckEnabled ? (
             showingAwayRecap ? (
               <AwayRecapCard
                 accountId={accountId}

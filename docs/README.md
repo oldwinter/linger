@@ -21,6 +21,7 @@ Start here to install, configure, and use LingerX across macOS, Windows, Linux, 
 | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
 | [Local Inference](./local-inference.md)                             | Local model engines, Model Autopilot planning, and BYOK/local server integration                               |
 | [Self-Hosting](./self-hosting.md)                                   | Running Linger with Docker Compose across multiple computers                                                   |
+| [Companion Self-Hosting](./companion-self-hosting.md)               | Single-binary SQLite or PostgreSQL/S3/Caddy Companion Cloud, zero-knowledge E2EE, key pinning & `/remote`      |
 | [Enterprise On-Premises Runbook](./enterprise-onprem-runbook.md)    | OIDC SSO, shared LAN inference pool, air-gapped installs, Ed25519 licensing, and compliance audit verification |
 | [Headless Service](./headless-service.md)                           | Always-on `linger-computer service` OS daemon setup for macOS, Linux, and Windows                              |
 | [Herdr Core Integration](./herdr-core-integration.md)               | `hc` terminal bridge architecture, session recovery, and worktree tooling                                      |

@@ -21,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
@@ -60,10 +61,14 @@ func (p GatewayControlPlane) Connect(ctx context.Context, hello Hello) (Stream, 
 	if err != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") {
 		return nil, fmt.Errorf("Runner Gateway URL is invalid: %q", p.URL)
 	}
-	dialer := p.Dialer
-	if dialer == nil {
-		dialer = websocket.DefaultDialer
+	baseDialer := p.Dialer
+	if baseDialer == nil {
+		baseDialer = websocket.DefaultDialer
 	}
+	dialerCopy := *baseDialer
+	dialerCopy.Proxy = airgap.WrapProxy(dialerCopy.Proxy)
+	dialerCopy.NetDialContext = airgap.WrapDialContext(dialerCopy.NetDialContext, &networkactivity.Device, "gateway", "sync")
+	dialer := &dialerCopy
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+p.BearerToken)
 	socket, response, err := dialer.DialContext(ctx, p.URL, header)

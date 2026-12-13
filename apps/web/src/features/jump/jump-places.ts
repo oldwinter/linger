@@ -321,6 +321,30 @@ export function buildCoreProductPlaces(
       path: tenantPath(tenantId, "/settings/models"),
       title: t(m.placeModelsTitle),
     },
+    {
+      detail: t(m.placeRecoveryDetail),
+      id: "recovery",
+      keywords: [
+        "vault",
+        "mirror",
+        "recovery",
+        "snapshot",
+        "snapshots",
+        "backup",
+        "rollback",
+        "time machine",
+        "obsidian",
+        "soul",
+        "memory",
+        "\u672c\u5730\u955c\u50cf",
+        "\u65f6\u5149\u673a",
+        "\u5feb\u7167",
+        "\u56de\u6eda",
+        "\u5907\u4efd",
+      ],
+      path: tenantPath(tenantId, "/settings/recovery"),
+      title: t(m.placeRecoveryTitle),
+    },
   ];
 }
 

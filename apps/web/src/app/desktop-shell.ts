@@ -91,6 +91,44 @@ export function desktopAgentPackages(): DesktopAgentPackagesApi | undefined {
     : undefined;
 }
 
+export type DesktopVaultMirrorActionResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "NOT_AVAILABLE"
+        | "NOT_FOUND"
+        | "OUTSIDE_ROOT"
+        | "INVALID_PATH"
+        | "OPEN_FAILED";
+      readonly message?: string;
+    };
+
+export interface DesktopVaultMirrorBridge {
+  openFolder(targetDir?: string): Promise<DesktopVaultMirrorActionResult>;
+  revealPath(targetPath: string): Promise<DesktopVaultMirrorActionResult>;
+  openInObsidian(targetDir: string): Promise<DesktopVaultMirrorActionResult>;
+}
+
+/**
+ * The desktop app's scoped Agent Vault Mirror bridge (`window.lingerDesktop.vaultMirror`);
+ * absent in Web-only browsers and desktop builds that predate it.
+ */
+export function desktopVaultMirror(): DesktopVaultMirrorBridge | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { vaultMirror?: DesktopVaultMirrorBridge } }
+  ).lingerDesktop?.vaultMirror;
+  if (
+    typeof candidate?.openFolder === "function" &&
+    typeof candidate?.revealPath === "function" &&
+    typeof candidate?.openInObsidian === "function"
+  ) {
+    return candidate;
+  }
+  return undefined;
+}
+
 interface DesktopLocalServerProbe {
   owned?(): Promise<boolean>;
 }
@@ -527,11 +565,51 @@ export interface DesktopOnboardingLxState {
   readonly skippedAt?: string;
   readonly checklistDismissed: boolean;
   readonly milestones: DesktopOnboardingLxMilestones;
+  readonly quickPhonePairing?: DesktopOnboardingLxQuickPhonePairingState;
 }
 
 export interface DesktopOnboardingLxOpenRequest {
   readonly mode?: "first_run" | "revisit";
   readonly step?: 1 | 2;
+  readonly surface?: "guide" | "pair_phone";
+}
+
+export type DesktopOnboardingLxQuickPhonePairingStatus =
+  | "idle"
+  | "starting"
+  | "ready"
+  | "paired"
+  | "unavailable"
+  | "error";
+
+export interface DesktopOnboardingLxQuickPhonePairingState {
+  readonly status: DesktopOnboardingLxQuickPhonePairingStatus;
+  readonly active: boolean;
+  readonly temporaryActivation: boolean;
+  readonly originallyEnabled: boolean;
+  readonly gatewayRunning: boolean;
+  readonly mdnsActive: boolean;
+  readonly hostName: string;
+  readonly reachableUrls: readonly string[];
+  readonly shortFingerprint: string;
+  readonly tls: boolean;
+  readonly lanAvailable: boolean;
+  readonly relaySupported: boolean;
+  readonly pairedDeviceCount: number;
+  readonly autoCloseAt?: number;
+  readonly pairing?: {
+    readonly pairId: string;
+    readonly pin: string;
+    readonly pairingUri: string;
+    readonly qrSvg: string;
+    readonly expiresAt: number;
+  };
+  readonly lastPairedDevice?: {
+    readonly deviceId?: string;
+    readonly deviceName?: string;
+    readonly at: number;
+  };
+  readonly error?: string;
 }
 
 export interface DesktopOnboardingLxStatePatch {
@@ -565,6 +643,9 @@ export interface DesktopOnboardingLxApi {
     patch: DesktopOnboardingLxStatePatch,
   ): Promise<DesktopOnboardingLxState>;
   cancelBackgroundDownload(): Promise<DesktopOnboardingLxState>;
+  startQuickPhonePairing?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
+  stopQuickPhonePairing?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
+  getQuickPhonePairingState?(): Promise<DesktopOnboardingLxQuickPhonePairingState>;
 }
 
 /** Headless Desktop onboarding native capabilities bridge (absent in browsers). */

@@ -65,10 +65,18 @@ type Config struct {
 	RunnerGatewayURL string
 	// RunnerSigningKey signs the Runner Gateway credential that enrollment
 	// issues; Agent Service derives the same key to verify it.
-	RunnerSigningKey            string
-	TrustedProxies              []string
-	CORSAllowedOrigins          []string
-	ArtifactStorageRoot         string
+	RunnerSigningKey    string
+	TrustedProxies      []string
+	CORSAllowedOrigins  []string
+	ArtifactStorageRoot string
+	// VaultMirrorRoot optionally overrides the root directory where TeamHub
+	// maintains readable Agent Vault Mirror folders. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/vault-mirror.
+	VaultMirrorRoot string
+	// LocalRecoveryRoot optionally overrides the root directory where TeamHub
+	// stores content-deduplicated Local Recovery snapshots. When empty, TeamHub
+	// derives <parent(ArtifactStorageRoot)>/local-recovery.
+	LocalRecoveryRoot           string
 	ArtifactMaxBytes            int64
 	DocumentPreviewPublicOrigin string
 	// SigningKey signs the short-lived capabilities TeamHub hands to browsers:
@@ -86,6 +94,11 @@ type Config struct {
 	// rejects non-probe HTTP requests with 503 + Retry-After and defers
 	// background DB writers until the file is removed.
 	WriteFenceFile string
+	// AirgapHome points to LINGER_HOME for persisting airgap-state.json on local
+	// desktop installations. AirgapMode activates fail-closed loopback-only mode
+	// from startup when LINGER_AIRGAP_MODE=1.
+	AirgapHome string
+	AirgapMode bool
 	// The optional features: each is assembled from its own group, and one
 	// whose configuration is missing is not built.
 	ExternalApps     ExternalAppsConfig
@@ -289,6 +302,7 @@ func Load(edits ...func(*Config)) (Config, error) {
 	if err := applyCompanion(&cfg); err != nil {
 		return Config{}, err
 	}
+	applyAirgap(&cfg)
 	// Caller edits land after every environment-reading helper, so a valid
 	// override cannot be clobbered, and before validate, so no edit can
 	// smuggle an invalid value past it.
@@ -717,6 +731,17 @@ func applyRoutinePrecheck(cfg *Config) error {
 		cfg.RoutinePrecheck.Timeout = timeout
 	}
 	return nil
+}
+
+func applyAirgap(cfg *Config) {
+	setNonemptyEnvironment(&cfg.AirgapHome, "LINGER_HOME")
+	if strings.TrimSpace(cfg.AirgapHome) == "" {
+		if userHome, err := os.UserHomeDir(); err == nil && strings.TrimSpace(userHome) != "" {
+			cfg.AirgapHome = filepath.Join(strings.TrimSpace(userHome), ".linger")
+		}
+	}
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv("LINGER_AIRGAP_MODE")))
+	cfg.AirgapMode = raw == "1" || raw == "true" || raw == "yes" || raw == "on"
 }
 
 func setNonemptyEnvironment(target *string, name string) {

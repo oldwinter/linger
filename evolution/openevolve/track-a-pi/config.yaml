@@ -1,0 +1,107 @@
+# OpenEvolve configuration for LingerX Track A: Pi edge context compaction
+# and adaptive thinking-budget gear router.
+#
+# Pre-configured for the local Magpie OpenAI-compatible gateway on
+# http://127.0.0.1:3425/v1 and strictly capped at parallel_evaluations: 2 for
+# 24 GiB unified memory hygiene.
+
+max_iterations: 20
+checkpoint_interval: 5
+checkpoint_on_improvement: true
+log_level: "INFO"
+random_seed: 42
+language: "javascript"
+file_suffix: ".mjs"
+diff_based_evolution: true
+full_rewrite_probability: 0.15
+max_code_length: 20000
+enforce_evolve_blocks: true
+
+llm:
+  api_base: "http://127.0.0.1:3425/v1"
+  random_seed: null
+  models:
+    - name: "auto/deepseek-v4.1-flash"
+      weight: 0.6
+      random_seed: null
+    - name: "auto/deepseek-v4.1-flash-1017"
+      weight: 0.4
+      random_seed: null
+      reasoning_effort: "none"
+  temperature: 0.65
+  top_p: 0.95
+  max_tokens: 6144
+  timeout: 60
+  retries: 2
+  retry_delay: 2
+
+prompt:
+  include_artifacts: true
+  max_artifact_bytes: 16384
+  num_top_programs: 3
+  num_diverse_programs: 2
+  system_message: |
+    You are evolving two deterministic JavaScript (ESM) edge-inference hot kernels
+    for LingerX's managed Pi agent inside two EVOLVE-BLOCK regions:
+
+    1. Zero-LLM UI Compaction (EVOLVE-BLOCK #1):
+       - Preserve all critical signals across long UI polling sessions: early errors,
+         errorCode, escalation, hasUnknownActions, stateReset, distinct mutating
+         (non-read-only) receipts, user instructions, latest app hint, latest
+         <ui_state_ledger>, and fileOps (<read-files>, <modified-files>).
+       - Compress repetitive read-only observation receipts (browser_snapshot,
+         browser_tabs, browser_take_screenshot, browser_console_messages,
+         browser_network_requests, read_screen, screenshot, inspect_window,
+         get_window_state, list_windows) and collapse duplicate consecutive
+         assistant narration without losing user prompts or critical events.
+       - Cap structured previousSummary on line/section boundaries (never shear
+         XML tags like <ui_state_ledger>, <read-files>, <modified-files>), strip
+         superseded trailing blocks when newer ones are appended, and preserve
+         leading prefix stability across sequential compactions.
+       - Strictly preserve deferral safety: manual reason, enabled=false, non-UI
+         tools, zero UI observations, and oversized prose (>3200 chars) MUST return
+         undefined. Unstructured single-line previousSummary >2400 chars must cap
+         to the trailing 2400 chars.
+
+    2. Adaptive Thinking-Budget Gear Router (EVOLVE-BLOCK #2):
+       - Use ONLY structured telemetry from extractUiExecObservationMeta,
+         estimateContentCharsAndImages, and event fields (never prose keywords).
+       - Escalate to unmodified full planning (return undefined) on errors,
+         errorCode, escalation, hasUnknownActions, modal/sheet/bot-wall/pending_dialog,
+         stateReset, summaryParsed===false, failed/not_dispatched receipts,
+         hadGuide, foreground appHint switches, or read-only polling stagnation loops.
+       - Allocate graduated reasoning budgets on clean UI turns: medium inspection
+         budget (~192-320) for multi-image (>=2) or dense DOM (>8000 chars)
+         observations; standard reaction budget (reactionTokens=96) on early clean
+         turns and plain receipts:[] observations; compact cruise budget (~56-64)
+         after a verified streak (>=3) of clean same-app mutating turns.
+       - Keep code pure, concise, deterministic, and free of any imports, fs,
+         network, Date/Math.random, or edits outside EVOLVE-BLOCK markers.
+       - Be concise: limit rationale to at most 3 short bullet points before
+         emitting clean, exact SEARCH/REPLACE diff blocks.
+
+database:
+  population_size: 24
+  archive_size: 16
+  num_islands: 3
+  elite_selection_ratio: 0.2
+  exploration_ratio: 0.25
+  exploitation_ratio: 0.65
+  migration_interval: 8
+  migration_rate: 0.15
+  random_seed: 42
+  feature_dimensions:
+    - "signal_and_gear_safety"
+    - "compaction_token_efficiency"
+    - "gear_token_savings"
+  feature_bins: 6
+
+evaluator:
+  timeout: 30
+  max_retries: 1
+  cascade_evaluation: true
+  cascade_thresholds:
+    - 0.5
+  parallel_evaluations: 2
+  enable_artifacts: true
+  use_llm_feedback: false

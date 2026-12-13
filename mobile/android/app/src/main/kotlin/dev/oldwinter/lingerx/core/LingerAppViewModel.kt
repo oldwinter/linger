@@ -366,7 +366,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
             ?: defaultAgentLabel()
     }
 
-    private fun localizedAppContext(): Context {
+    internal fun localizedAppContext(): Context {
         val app = getApplication<Application>()
         val langPref = _uiState.value.core.prefs.language
         val activeTag = _uiState.value.core.activeLocale
@@ -525,6 +525,8 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
                     .onSuccess { terminals.handleAttachEvent(it) }
             }
 
+            "route.changed" -> handleRouteChangedEvent(event)
+
             "nav.replace" -> {
                 val obj = event.data as? JsonObject ?: return
                 val path = (obj["path"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -538,7 +540,7 @@ class LingerAppViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun refreshScopes(scopes: List<String>) {
+    internal fun refreshScopes(scopes: List<String>) {
         val resp = CoreBridge.snapshot(scopes = scopes)
         if (!resp.ok || resp.unchanged) return
 

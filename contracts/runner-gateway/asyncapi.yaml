@@ -249,6 +249,15 @@ info:
     a Runtime Operation or consuming LLM tokens. The service sends it only to
     Computer 0.81.0 and later after advertising look_around_probe in
     runner.welcome's service_features.
+    Local model health checkup and two-phase tuning actions (local_health_*)
+    run over execute with kind local_ai_control. ModelInvoked carries optional
+    structured failure_code (including local_model_standby, distinct from
+    computer_offline) only after a runner.welcome whose service_features names
+    model_invoke_failure_code. LocalModelsSnapshot carries optional
+    foreground_quiet_ms and standby_policy only after a runner.welcome whose
+    service_features names local_health_tuning. ModelInvoke and
+    ContextRunStartRequest carry optional queue_wait_ms to pass ModelQueue wait
+    latency to the Computer without an extra round trip.
     run_context.worktree_isolation requests an isolated Git worktree for a
     native Agent Task under <StateDirectory>/worktrees/agent-tasks/<task_id>.
     The service sends worktree_isolation only to Computer 0.82.0 and later, and

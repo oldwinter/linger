@@ -12,7 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 // ErrSSRFBlocked reports that an external MCP upstream URL or resolved network
@@ -80,7 +82,7 @@ func NewSSRFGuardedTransport(allowUnsafeForTest bool) *http.Transport {
 			return nil
 		}
 	}
-	return &http.Transport{
+	return airgap.GuardTransportInPlace(&http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, addr)
@@ -89,5 +91,5 @@ func NewSSRFGuardedTransport(allowUnsafeForTest bool) *http.Transport {
 		ResponseHeaderTimeout: requestTimeout,
 		IdleConnTimeout:       60 * time.Second,
 		MaxIdleConnsPerHost:   4,
-	}
+	}, &networkactivity.Device, "mcp", "tool")
 }

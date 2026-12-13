@@ -877,6 +877,34 @@ operations:
     status: exempt
     exemption_reason: human_decider_only
     notes: Only a Human can approve sending a pending search or change the local confirmation preference.
+  - method: GET
+    path: /v0/local/airgap
+    operation_id: getLocalAirgapStatus
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local loopback-only Air-Gapped Mode status for this computer.
+  - method: PUT
+    path: /v0/local/airgap
+    operation_id: setLocalAirgapStatus
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Only the local Human or local CLI may toggle Air-Gapped Mode on this device.
+  - method: GET
+    path: /v0/local/runtime-modules
+    operation_id: getLocalRuntimeModules
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Local loopback-only Core Modules runtime pause state for this computer.
+  - method: PUT
+    path: /v0/local/runtime-modules
+    operation_id: setLocalRuntimeModules
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Only the local Human may pause or resume local Core Modules on this computer.
   - method: POST
     path: /v0/local/session
     operation_id: createLocalSession
@@ -2147,6 +2175,13 @@ operations:
       - status
     server_action: system_status
     notes: Read-only Node Services companion retrieval, decision engine, and ModelQueue lane health summary.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-health/summary
+    operation_id: getTenantLocalHealthSummary
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Lightweight tenant-wide local model health summary backing UI status dots, Live Center, and Desktop tray menu.
   - method: POST
     path: /v0/tenants/{tenantId}/local-computer-enrollments
     operation_id: createLocalComputerEnrollment
@@ -2362,6 +2397,48 @@ operations:
     exemption_reason: ui_workflow_only
     notes: Owner-triggered benchmark cancellation from Settings > System.
   - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health
+    operation_id: getLocalHealthOverview
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive local model health checkup overview, findings, snapshots, and 48h verification ledger in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run
+    operation_id: runLocalHealthCheckup
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-triggered on-demand local model health checkup execution from Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply
+    operation_id: applyLocalHealthTuning
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-confirmed one-click local model tuning application with rollback snapshot backup in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback
+    operation_id: rollbackLocalHealthTuning
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner-confirmed local model tuning snapshot rollback with drift protection in Settings > Models.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss
+    operation_id: dismissLocalHealthFinding
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Interactive UI snooze, dismiss, and viewed state updates for local model health checkup reports.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy
+    operation_id: updateLocalHealthPolicy
+    domain: models
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Owner local model health checkup policy configuration in Settings > Models.
+  - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-models/hub-search
     operation_id: searchLocalModelsHub
     domain: models
@@ -2464,6 +2541,34 @@ operations:
     tier: B
     planned_cli: briefing tts speak
     notes: Must strip inline audioBase64 and write audio strictly via -o <path>.
+  - method: GET
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults
+    operation_id: listLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner Local Vault discovery UI endpoint; local terminal workflows use the dedicated linger vault CLI over the Local Daemon control socket.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search
+    operation_id: searchLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner live test-search UI endpoint; agents query mounted vaults via Daemon MCP tools and local terminals use linger vault search.
+  - method: POST
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex
+    operation_id: reindexLocalComputerLocalVaults
+    domain: computer
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human owner vault reindex UI endpoint; local terminals use linger vault reindex over the Local Daemon control socket.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access
+    operation_id: updateLocalComputerLocalVaultAccess
+    domain: computer
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Human owner trust-boundary change (read_only vs controlled append_inbox subpath) must never be escalated by agent sidecar CLI.
   - method: GET
     path: /v0/tenants/{tenantId}/local-computers/{computerId}/model-source
     operation_id: getLocalComputerModelSource
@@ -4023,6 +4128,111 @@ operations:
     status: exempt
     exemption_reason: ui_workflow_only
     notes: Human consent-gated conversion of conversation excerpts into a new or reused Helper.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/status
+    operation_id: getVaultMirrorStatus
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror status overview in Web and Desktop settings.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/vault-mirror/settings
+    operation_id: updateVaultMirrorSettings
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Vault Mirror sync and retention policy settings.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/sync
+    operation_id: syncVaultMirror
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor on-demand Local Vault Mirror sync trigger.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/tree
+    operation_id: getVaultMirrorTree
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file browser tree.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/file
+    operation_id: getVaultMirrorFile
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive Local Vault Mirror file and external-edit diff viewer.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/apply
+    operation_id: applyVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit diff review and confirmation to apply external mirror edits back to authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/vault-mirror/discard
+    operation_id: discardVaultMirrorEdits
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor explicit confirmation to discard unapplied external mirror edits.
+  - method: GET
+    path: /v0/tenants/{tenantId}/vault-mirror/archive
+    operation_id: downloadVaultMirrorArchive
+    domain: recovery
+    status: exempt
+    exemption_reason: binary_or_media_transport
+    notes: Streaming redacted ZIP download of the Local Vault Mirror for browser-only sessions.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: listRecoverySnapshots
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot timeline list.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots
+    operation_id: createRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor manual Local Time Machine backup snapshot creation.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: getRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot metadata and asset manifest inspection.
+  - method: PATCH
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: updateRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor Local Time Machine snapshot pin and note management.
+  - method: DELETE
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}
+    operation_id: deleteRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed deletion of an unpinned Local Time Machine snapshot.
+  - method: GET
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff
+    operation_id: diffRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor interactive line-level diff comparing a snapshot against current authority.
+  - method: POST
+    path: /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore
+    operation_id: restoreRecoverySnapshot
+    domain: recovery
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human sponsor confirmed reversible rollback with automatic pre-rollback safety snapshot.
   - method: GET
     path: /v0/enterprise/sso/providers
     operation_id: listPublicEnterpriseSSOProviders

@@ -92,18 +92,25 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.CONNECT_ICEBREAKER_DELAY_MS
 import dev.oldwinter.lingerx.core.CameraUseCaseOwnership
 import dev.oldwinter.lingerx.core.DiscoveredHostDto
+import dev.oldwinter.lingerx.core.HostProfileDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
 import dev.oldwinter.lingerx.core.PairProbeDto
 import dev.oldwinter.lingerx.core.QrDecodeResultDto
 import dev.oldwinter.lingerx.core.QrFrameSampler
 import dev.oldwinter.lingerx.core.QrScanCooldown
+import dev.oldwinter.lingerx.core.RouteDiagnosticsDto
+import dev.oldwinter.lingerx.core.RouteTierKind
+import dev.oldwinter.lingerx.core.TransparentRouteBadgeState
 import dev.oldwinter.lingerx.core.formatRelayConfirmationCode
 import dev.oldwinter.lingerx.core.isRelayPairing
 import dev.oldwinter.lingerx.core.normalizePinHostUrl
 import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
+import dev.oldwinter.lingerx.core.resolveTransparentRoute
 import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
+import dev.oldwinter.lingerx.ui.components.ConnectNearbyEmptyArea
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -115,6 +122,7 @@ import dev.oldwinter.lingerx.ui.components.TownSegmentedPill
 import dev.oldwinter.lingerx.ui.components.TownTabletopLayout
 import dev.oldwinter.lingerx.ui.components.TownTextField
 import dev.oldwinter.lingerx.ui.theme.TownTheme
+import dev.oldwinter.lingerx.ui.theme.tabular
 import kotlinx.coroutines.delay
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -156,6 +164,19 @@ fun ConnectScreen(
     pinProbeBusy: Boolean = false,
     cameraPermissionGranted: Boolean = false,
     isActiveDestination: Boolean = true,
+    activeHost: HostProfileDto? = null,
+    phase: String = "disconnected",
+    online: Boolean = true,
+    routeDiagnostics: RouteDiagnosticsDto? = null,
+    activeRouteTier: String? = null,
+    activeVia: String? = null,
+    activeEndpoint: String? = null,
+    rttMs: Int = 0,
+    relayEncrypted: Boolean = false,
+    relayHost: String? = null,
+    staticPublicKeyPinned: Boolean = false,
+    spkiPinned: Boolean = false,
+    onTryLanUpgrade: () -> Unit = {},
     onNavigateBack: () -> Unit = {},
     onClearError: () -> Unit = {},
     onCancelRelayPairing: () -> Unit = {},
@@ -171,6 +192,7 @@ fun ConnectScreen(
     onEnterDemo: () -> Unit,
     onRequestCameraPermission: () -> Unit = {},
     onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)? = null,
+    icebreakerDelayMs: Long = CONNECT_ICEBREAKER_DELAY_MS,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -221,6 +243,35 @@ fun ConnectScreen(
     }
 
     val primaryHost = discovered.firstOrNull()
+    val activeRouteBadge = remember(
+        activeHost,
+        routeDiagnostics,
+        activeRouteTier,
+        activeVia,
+        activeEndpoint,
+        rttMs,
+        relayEncrypted,
+        relayHost,
+        staticPublicKeyPinned,
+        spkiPinned,
+    ) {
+        resolveTransparentRoute(
+            activeHost = activeHost,
+            routeDiagnostics = routeDiagnostics,
+            activeRouteTier = activeRouteTier,
+            activeVia = activeVia,
+            activeEndpoint = activeEndpoint,
+            rttMs = rttMs,
+            relayEncrypted = relayEncrypted,
+            relayHost = relayHost,
+            staticPublicKeyPinned = staticPublicKeyPinned,
+            spkiPinned = spkiPinned,
+        )
+    }
+    val activeConnectionHost = activeHost?.takeIf {
+        activeRouteBadge.tier != RouteTierKind.UNKNOWN &&
+            (phase == "connected" || phase == "connecting" || phase == "reconnecting" || !online)
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     var osCameraGranted by remember(context) {
         mutableStateOf(hasCameraPermission(context))
@@ -362,6 +413,19 @@ fun ConnectScreen(
                     }
                 }
 
+                // Transparent top connection status bar showing active route tier, live RTT & E2EE lock.
+                if (activeConnectionHost != null) {
+                    ConnectTopConnectionStatusBar(
+                        hostName = activeConnectionHost.name.ifBlank { activeConnectionHost.id },
+                        phase = phase,
+                        online = online,
+                        route = activeRouteBadge,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                    )
+                }
+
                 // Centered calm rounded viewfinder brackets scaled cleanly to available space
                 BoxWithConstraints(
                     modifier = Modifier
@@ -459,6 +523,25 @@ fun ConnectScreen(
                         Spacer(Modifier.height(14.dp))
                     }
 
+                    // Active paired host card with transparent 3-tier route badge, RTT & E2EE lock.
+                    if (activeConnectionHost != null) {
+                        Text(
+                            text = stringResource(R.string.connect_current_host_heading),
+                            style = TownTheme.typography.eyebrow,
+                            color = colors.inkMuted,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        ActiveConnectionHostCard(
+                            host = activeConnectionHost,
+                            phase = phase,
+                            online = online,
+                            route = activeRouteBadge,
+                            busy = busy,
+                            onTryLanUpgrade = onTryLanUpgrade,
+                        )
+                        Spacer(Modifier.height(14.dp))
+                    }
+
                     // Section eyebrow + online status dot
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -530,11 +613,12 @@ fun ConnectScreen(
                             }
                         }
                     } else if (relayPendingCode.isBlank()) {
-                        Text(
-                            text = stringResource(R.string.connect_title),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            modifier = Modifier.padding(vertical = 8.dp),
+                        ConnectNearbyEmptyArea(
+                            discoveredCount = discovered.size,
+                            relayPendingCode = relayPendingCode,
+                            isActiveDestination = isActiveDestination,
+                            onEnterDemo = onEnterDemo,
+                            icebreakerDelayMs = icebreakerDelayMs,
                         )
                     }
 
@@ -1198,97 +1282,6 @@ private fun OptionalCameraPreview(
 }
 
 @Composable
-private fun DiscoveredHostRow(
-    host: DiscoveredHostDto,
-    busy: Boolean,
-    onPair: () -> Unit,
-) {
-    val colors = TownTheme.colors
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.muted)
-            .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.surface),
-            contentAlignment = Alignment.Center,
-        ) {
-            TownIcon(
-                resId = R.drawable.ic_town_cpu,
-                contentDescription = null,
-                size = 20.dp,
-                tint = colors.ink,
-            )
-        }
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = host.name.ifBlank { host.host },
-                style = TownTheme.typography.rowTitle.copy(fontWeight = FontWeight.SemiBold),
-                color = colors.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                // Never claim TLS for a plain-HTTP host (#622).
-                text = buildString {
-                    append(stringResource(if (host.tls) R.string.connect_lan_tls else R.string.connect_lan_http))
-                    if (!host.pairingOpen) {
-                        append(" · ")
-                        append(stringResource(R.string.settings_connect_pairing_closed))
-                    }
-                },
-                style = TownTheme.typography.meta,
-                color = colors.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        // 44dp accessible touch target around the crisp Pair pill
-        Box(
-            modifier = Modifier
-                .heightIn(min = TownTheme.spacing.touchTarget)
-                .clip(CircleShape)
-                .clickable(enabled = !busy, role = Role.Button, onClick = onPair)
-                .padding(horizontal = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .clip(CircleShape)
-                    .background(if (busy) colors.ink.copy(alpha = 0.80f) else colors.ink)
-                    .padding(horizontal = 15.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.8.dp,
-                        color = colors.onPrimary,
-                    )
-                }
-                Text(
-                    text = stringResource(if (busy) R.string.connect_pairing_busy else R.string.connect_pair_action),
-                    style = TownTheme.typography.button,
-                    color = colors.onPrimary,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun ConnectActionRow(
     iconRes: Int,
     label: String,
@@ -1600,6 +1593,15 @@ private fun ConnectScreenPreview() {
             isDark = false,
             busy = false,
             errorMessage = null,
+            activeHost = seed.core.activeHost,
+            phase = seed.core.phase,
+            online = seed.core.online,
+            routeDiagnostics = seed.core.routeDiagnostics,
+            activeRouteTier = seed.core.activeRouteTier,
+            activeVia = seed.core.activeVia,
+            activeEndpoint = seed.core.activeEndpoint,
+            rttMs = seed.core.rttMs,
+            relayEncrypted = seed.core.relayEncrypted,
             onPairHost = {},
             onPairWithPin = { _, _, _, _ -> },
             onPairWithUri = { _, _ -> },

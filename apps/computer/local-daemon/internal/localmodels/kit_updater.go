@@ -2750,7 +2750,7 @@ func newKitHTTPClientWithDialDeps(
 		return nil, lastErr
 	}
 
-	return &http.Client{
+	return guardLocalModelsPublicClient(&http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxKitRedirects {
@@ -2764,7 +2764,7 @@ func newKitHTTPClientWithDialDeps(
 			}
 			return nil
 		},
-	}
+	}, transport, true, "updater", "app_update")
 }
 
 // filterKitDialAddrs selects DNS-resolved IP addresses that newKitHTTPClient may

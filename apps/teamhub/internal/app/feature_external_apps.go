@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 // registerExternalApps builds connected apps over Composio, or over the
@@ -91,13 +92,16 @@ func (a *App) addExternalAppJobs(features *featureSet, appListeners bool) {
 // now: Composio, or Feishu Mail through owners' Computers. Connection lifecycle jobs run
 // while either does.
 func (a *App) connectionProvidersConfigured() bool {
+	if a.runtimeModules.isDisabled("external-connectors") || airgap.Enabled() {
+		return false
+	}
 	return a.externalSources != nil && a.externalSources.ConnectionProvidersConfigured()
 }
 
 // agentConnectedAppKeys lists the keys of the apps with an account granted to
 // the Agent, so its instructions name only the sources it can query.
 func (a *App) agentConnectedAppKeys(ctx context.Context, tx pgx.Tx, agentActorID, tenantID string) ([]string, error) {
-	if a.externalSources == nil {
+	if a.externalSources == nil || a.runtimeModules.isDisabled("external-connectors") {
 		return nil, nil
 	}
 	granted, err := a.externalSources.ListGrantedAgentToolConnectionsInTx(ctx, tx, agentActorID, tenantID, "", "")

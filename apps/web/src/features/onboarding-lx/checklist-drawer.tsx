@@ -41,7 +41,9 @@ export function OnboardingLxChecklistDrawer() {
     retry: false,
     staleTime: 60_000,
   });
-  const pairedPhoneCount = phonesQuery.data?.items.length ?? 0;
+  const pairedPhoneCount =
+    (phonesQuery.data?.items.length ?? 0) +
+    (desktopState?.quickPhonePairing?.pairedDeviceCount ?? 0);
   useEffect(() => {
     if (pairedPhoneCount > 0 && !state.milestones.phone_paired) {
       onboarding.recordMilestone("phone_paired");
@@ -128,7 +130,7 @@ export function OnboardingLxChecklistDrawer() {
       desc: t(m.milestonePhoneDesc),
       actionLabel: t(m.milestoneActionOpen),
       onAction: () => {
-        onboarding.openSettingsSection("phones");
+        onboarding.openPhonePairing();
       },
     },
     {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/billing"
@@ -74,7 +75,14 @@ func TestFullHTTPFlowCloudMode(t *testing.T) {
 	if redeemResp.StatusCode != http.StatusOK {
 		t.Fatalf("redeem status = %d", redeemResp.StatusCode)
 	}
-	_ = redeemResp.Body.Close()
+	var redeemData struct {
+		Plan  string `json:"plan"`
+		Token string `json:"token"`
+	}
+	mustDecode(t, redeemResp.Body, &redeemData)
+	if redeemData.Plan != config.PlanCompanionPro || !strings.HasPrefix(redeemData.Token, "LGRENT1.") {
+		t.Fatalf("redeem response missing signed LGRENT1 token: %+v", redeemData)
+	}
 
 	// 4. Fetch signed LGRENT1 entitlement token and verify offline.
 	entResp := mustReq(t, http.MethodGet, srv.URL+"/v1/entitlements/current", token, nil)
@@ -117,11 +125,32 @@ func TestFullHTTPFlowCloudMode(t *testing.T) {
 		"device_id":                 regData.Device.ID,
 		"ciphertext_commit":         "Y210MQ",
 		"blob_refs":                 []string{"blob01"},
+		"snapshot_meta":             map[string]any{"file_count": 1, "total_bytes": 21, "device_id": regData.Device.ID, "kind": "sync"},
 	})
 	if cmt1Resp.StatusCode != http.StatusCreated {
 		t.Fatalf("post commit 1 status = %d", cmt1Resp.StatusCode)
 	}
 	_ = cmt1Resp.Body.Close()
+
+	snapsResp := mustReq(t, http.MethodGet, srv.URL+"/v1/sync/vaults/v1/snapshots", token, nil)
+	if snapsResp.StatusCode != http.StatusOK {
+		t.Fatalf("list snapshots status = %d", snapsResp.StatusCode)
+	}
+	var snapsBody struct {
+		Snapshots []struct {
+			CommitID         string `json:"commit_id"`
+			DeviceID         string `json:"device_id"`
+			CiphertextCommit string `json:"ciphertext_commit"`
+			SnapshotMeta     struct {
+				FileCount int `json:"file_count"`
+			} `json:"snapshot_meta"`
+		} `json:"snapshots"`
+	}
+	mustDecode(t, snapsResp.Body, &snapsBody)
+	if len(snapsBody.Snapshots) != 1 || snapsBody.Snapshots[0].CommitID != "cmt_1" ||
+		snapsBody.Snapshots[0].CiphertextCommit != "Y210MQ" || snapsBody.Snapshots[0].SnapshotMeta.FileCount != 1 {
+		t.Fatalf("unexpected snapshots response: %+v", snapsBody)
+	}
 
 	conflictResp := mustReqJSON(t, http.MethodPost, srv.URL+"/v1/sync/vaults/v1/commits", token, map[string]any{
 		"expected_parent_commit_id": "",

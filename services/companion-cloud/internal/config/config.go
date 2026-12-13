@@ -138,6 +138,7 @@ type Config struct {
 	RelaySPKIPins     []string
 	RelayRequireToken bool
 	GardenBaseDomain  string
+	DNSResolverAddr   string
 	MaxBlobBytes      int64
 	MaxGardenZipBytes int64
 	GracePeriod       time.Duration
@@ -212,6 +213,7 @@ func LoadFromEnv() Config {
 	cfg.RelaySPKIPins = parseCSVList(envStr("COMPANION_RELAY_SPKI_PINS"))
 	cfg.RelayRequireToken = envBool("COMPANION_RELAY_REQUIRE_ENTITLEMENT", false)
 	cfg.GardenBaseDomain = strings.ToLower(envStr("COMPANION_GARDEN_BASE_DOMAIN"))
+	cfg.DNSResolverAddr = envStr("COMPANION_DNS_RESOLVER")
 	cfg.TrustProxyHeaders = envBool("COMPANION_TRUST_PROXY_HEADERS", false)
 
 	if v := envInt64("COMPANION_MAX_BLOB_BYTES"); v > 0 {

@@ -55,7 +55,7 @@ func (a *App) googleDirectBridgeConfigured() bool {
 // best-effort, bounded-timeout token health probe when a Local Computer
 // supporting google_direct (>= 0.76.0) connects or reconnects.
 func (a *App) TriggerGoogleDirectReconnectHealthSync(tenantID, accountID, computerID, daemonVersion string) bool {
-	if a == nil || a.googleDirectSyncer == nil || !a.googleDirectBridgeConfigured() {
+	if a == nil || a.runtimeModules.isDisabled("external-connectors") || a.googleDirectSyncer == nil || !a.googleDirectBridgeConfigured() {
 		return false
 	}
 	return a.googleDirectSyncer.Trigger(directgoogle.ReconnectSyncRequest{
@@ -108,7 +108,7 @@ func (a *App) onLocalComputerOnlineGoogleDirect(ctx context.Context, tx pgx.Tx, 
 // calls to the user's running Local Computer Daemon and syncs observed token
 // health back into TeamHub.
 func (a *App) ExecuteGoogleDirectTool(ctx context.Context, req directgoogle.ExecuteToolRequest) (directgoogle.ExecuteToolResult, error) {
-	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+	if a == nil || a.runtimeModules.isDisabled("external-connectors") || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
 		return directgoogle.ExecuteToolResult{}, directgoogle.ErrBridgeUnavailable
 	}
 	return a.googleDirect.RPCBridge().ExecuteTool(ctx, req)
@@ -118,7 +118,7 @@ func (a *App) ExecuteGoogleDirectTool(ctx context.Context, req directgoogle.Exec
 // locks for a Sponsor-approved write before dispatching it to the bound Local
 // Computer Daemon and syncing observed token health back into TeamHub.
 func (a *App) ExecuteConfirmedGoogleDirectTool(ctx context.Context, req directgoogle.ExecuteConfirmedRequest) (directgoogle.ExecuteToolResult, error) {
-	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+	if a == nil || a.runtimeModules.isDisabled("external-connectors") || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
 		return directgoogle.ExecuteToolResult{}, directgoogle.ErrBridgeUnavailable
 	}
 	return a.googleDirect.RPCBridge().ExecuteConfirmedTool(ctx, req)
@@ -128,7 +128,7 @@ func (a *App) ExecuteConfirmedGoogleDirectTool(ctx context.Context, req directgo
 // for current Direct Google OAuth token health/expiry and updates TeamHub's
 // observed status without overwriting user configuration.
 func (a *App) SyncGoogleDirectTokenHealth(ctx context.Context, tenantID, accountID, computerID string) (directgoogle.TokenHealthSnapshot, error) {
-	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+	if a == nil || a.runtimeModules.isDisabled("external-connectors") || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
 		return directgoogle.TokenHealthSnapshot{}, directgoogle.ErrBridgeUnavailable
 	}
 	return a.googleDirect.RPCBridge().ProbeTokenHealth(ctx, tenantID, accountID, computerID)

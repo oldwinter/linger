@@ -2,16 +2,26 @@
 // The SPA detects the desktop shell with `typeof window.lingerDesktop`.
 
 import type {
+  DesktopAirgapApi,
+  DesktopCoreModulesApi,
+} from "./airgap-core-modules.js";
+export * from "./airgap-core-modules.js";
+import type {
   DesktopDriverActionResult,
   DesktopDriverCapabilities,
   DesktopDriverInstallRequest,
   DesktopDriverInstallState,
 } from "@linger/service-kit/nvidia-driver";
 import type {
+  DesktopDeepLinkApi,
+  DesktopLocalVaultsApi,
+} from "./local-vaults-api.js";
+import type {
   MobileCompanionCommand,
   MobileCompanionState,
 } from "./mobile-companion.js";
 import type { DesktopOptionalPacksApi } from "./optional-packs-api.js";
+export type * from "./local-vaults-api.js";
 export type {
   DesktopOptionalPacksApi,
   InstallAuditComponent,
@@ -179,6 +189,8 @@ export type LocalModelsStorageActionResult =
       readonly code: LocalModelsStorageErrorCode;
       readonly message?: string;
     };
+
+export type VaultMirrorStorageActionResult = LocalModelsStorageActionResult;
 
 export type DesktopPermissionId =
   | "screen_recording"
@@ -939,6 +951,10 @@ export interface LingerDesktopApi {
   readonly mobileCompanion?: DesktopMobileCompanionApi;
   // Tailscale Hub-and-Spoke multi-device mesh hosting and remote Hub joining.
   readonly tailscaleMesh?: DesktopTailscaleMeshApi;
+  // Pure Local Air-Gapped Mode control and live enforcement status.
+  readonly airgap?: DesktopAirgapApi;
+  // Built-in Core Modules runtime lifecycle control.
+  readonly coreModules?: DesktopCoreModulesApi;
   // The tray's Save Diagnostics…: writes the bundle and shows it in its
   // folder. Older apps lack it, so the page shows no entry for it there.
   readonly diagnostics: {
@@ -974,6 +990,13 @@ export interface LingerDesktopApi {
   readonly localModelsStorage?: {
     openFolder(): Promise<LocalModelsStorageActionResult>;
     revealPath(targetPath: string): Promise<LocalModelsStorageActionResult>;
+  };
+  // Scoped folder opener, file revealer, and Obsidian vault opener pinned to
+  // `<localHome>/data/vault-mirror`.
+  readonly vaultMirror?: {
+    openFolder(targetDir?: string): Promise<VaultMirrorStorageActionResult>;
+    revealPath(targetPath: string): Promise<VaultMirrorStorageActionResult>;
+    openInObsidian(targetDir: string): Promise<VaultMirrorStorageActionResult>;
   };
   // Downloads (when not already cached) and reveals a published artifact_tree
   // folder inside the OS file manager (Finder / Explorer / xdg-open). All cache
@@ -1024,6 +1047,12 @@ export interface LingerDesktopApi {
   // LingerX Companion vault keystore (Electron safeStorage), 24-word Recovery
   // Kit export, and local sync preferences. Older desktop builds lack it.
   readonly companion?: DesktopCompanionApi;
+  // Native Obsidian Vault & Markdown folder mounting, instant local search,
+  // verified Obsidian/Finder open, and local `linger` CLI PATH integration.
+  readonly localVaults?: DesktopLocalVaultsApi;
+  // Dual-scheme (`linger://` + `lingerx://`) deep-link intake with cold/warm
+  // buffering and strict anti-injection sanitization.
+  readonly deepLink?: DesktopDeepLinkApi;
   // macOS only.
   readonly imessage?: {
     // Checks again before answering.
@@ -1324,6 +1353,9 @@ export const IPC = {
   herdrCoreOpenWorktreeInApp: "herdr-core.open-worktree-in-app",
   localModelsStorageOpenFolder: "local-models-storage.open-folder",
   localModelsStorageRevealPath: "local-models-storage.reveal-path",
+  vaultMirrorOpenFolder: "vault-mirror.open-folder",
+  vaultMirrorRevealPath: "vault-mirror.reveal-path",
+  vaultMirrorOpenInObsidian: "vault-mirror.open-in-obsidian",
   artifactFoldersOpen: "artifact-folders.open",
   artifactFoldersDownloadZip: "artifact-folders.download-zip",
   artifactFoldersRevealZip: "artifact-folders.reveal-zip",
@@ -1422,6 +1454,9 @@ export const IPC = {
   onboardingLxUpdateState: "onboarding-lx.update-state",
   onboardingLxCancelBackgroundDownload:
     "onboarding-lx.cancel-background-download",
+  onboardingLxQuickPhoneStart: "onboarding-lx.quick-phone.start",
+  onboardingLxQuickPhoneStop: "onboarding-lx.quick-phone.stop",
+  onboardingLxQuickPhoneState: "onboarding-lx.quick-phone.state",
   companionHasCachedVaultKey: "companion.has-cached-vault-key",
   companionStoreVaultKey: "companion.store-vault-key",
   companionLoadVaultKey: "companion.load-vault-key",
@@ -1429,4 +1464,23 @@ export const IPC = {
   companionSaveRecoveryKit: "companion.save-recovery-kit",
   companionGetSettings: "companion.get-settings",
   companionUpdateSettings: "companion.update-settings",
+  airgapState: "desktop.airgap.state",
+  airgapSet: "desktop.airgap.set",
+  airgapStateEvent: "desktop.airgap.state.event",
+  coreModulesState: "desktop.core-modules.state",
+  coreModulesSet: "desktop.core-modules.set",
+  coreModulesReset: "desktop.core-modules.reset",
+  coreModulesStateEvent: "desktop.core-modules.state.event",
+  localVaultsList: "local-vaults.list",
+  localVaultsPickAndMount: "local-vaults.pick-and-mount",
+  localVaultsUnmount: "local-vaults.unmount",
+  localVaultsUpdateAccess: "local-vaults.update-access",
+  localVaultsReindex: "local-vaults.reindex",
+  localVaultsSearch: "local-vaults.search",
+  localVaultsOpenInObsidian: "local-vaults.open-in-obsidian",
+  localVaultsRevealFile: "local-vaults.reveal-file",
+  localVaultsCliStatus: "local-vaults.cli-status",
+  localVaultsCliInstall: "local-vaults.cli-install",
+  deepLinkConsumePending: "deep-link.consume-pending",
+  deepLinkEvent: "deep-link.event",
 } as const;

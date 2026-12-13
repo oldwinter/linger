@@ -253,6 +253,9 @@ type inspectedRequest struct {
 	sessionID          string
 	protocol           WireProtocol
 	endpoint           string
+	targetHost         string
+	domainClass        string
+	bytesSent          int64
 	rewrittenBody      []byte
 	action             PolicyAction
 	decision           PolicyDecision
@@ -265,13 +268,16 @@ type inspectedRequest struct {
 func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Request, proto WireProtocol) (*inspectedRequest, *airlockRejection, error) {
 	sessionID := c.resolveSessionID(r)
 	endpoint := c.resolveAuditEndpoint(r)
+	targetHost, domainClass := ClassifyTargetHost(r)
 
 	reject := func(status int, code, msg, reason string) (*inspectedRequest, *airlockRejection, error) {
 		inspected := &inspectedRequest{
-			sessionID: sessionID,
-			protocol:  proto,
-			endpoint:  endpoint,
-			action:    ActionBlock,
+			sessionID:   sessionID,
+			protocol:    proto,
+			endpoint:    endpoint,
+			targetHost:  targetHost,
+			domainClass: domainClass,
+			action:      ActionBlock,
 			resolved: ResolvedDecision{
 				Action:  ActionBlock,
 				Aborted: true,
@@ -343,6 +349,7 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	slotFindings := make([][]Finding, len(slots))
 	classifierUsed := false
 	classifierDegraded := false
+	orgLock := c.policy.orgLockSnapshot()
 
 	for i, slot := range slots {
 		text := slot.get()
@@ -356,8 +363,14 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		if res.ClassifierDegraded {
 			classifierDegraded = true
 		}
-		slotFindings[i] = res.Findings
-		allFindings = append(allFindings, res.Findings...)
+		findings := res.Findings
+		if orgLock != nil {
+			if orgFindings := detectOrgSlotFindings(orgLock, text); len(orgFindings) > 0 {
+				findings = mergeFindingsWithOrgPrecedence(findings, orgFindings, len(text))
+			}
+		}
+		slotFindings[i] = findings
+		allFindings = append(allFindings, findings...)
 	}
 
 	decision := c.policy.Evaluate(allFindings)
@@ -374,6 +387,8 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		sessionID:          sessionID,
 		protocol:           proto,
 		endpoint:           endpoint,
+		targetHost:         targetHost,
+		domainClass:        domainClass,
 		rewrittenBody:      rawBody,
 		action:             resolved.Action,
 		decision:           decision,
@@ -414,10 +429,13 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 		}
 		out.rewrittenBody = encoded
 	}
+	if out.action != ActionBlock {
+		out.bytesSent = int64(len(out.rewrittenBody))
+	}
 	return out, nil, nil
 }
 
-func (c *airlockCore) emitAudit(inspected *inspectedRequest, rehydratedCount int) {
+func (c *airlockCore) emitAudit(inspected *inspectedRequest, rehydratedCount int, bytesReceived int64) {
 	counts := make(map[EntityCategory]int, len(inspected.decision.CategoryCounts))
 	total := 0
 	for cat, n := range inspected.decision.CategoryCounts {
@@ -443,7 +461,30 @@ func (c *airlockCore) emitAudit(inspected *inspectedRequest, rehydratedCount int
 		RehydratedCount:    rehydratedCount,
 		BlockedReason:      blockedReason,
 	}
-	if c.audit != nil {
+	if entSink, ok := c.audit.(EnterpriseAuditSink); ok {
+		orgLock := c.policy.orgLockSnapshot()
+		policyVersion := ""
+		networkMode := ""
+		if orgLock != nil {
+			policyVersion = orgLock.policy.Version
+			networkMode = orgLock.policy.NetworkMode
+		}
+		domainClass := inspected.domainClass
+		if domainClass == "" {
+			domainClass = DomainClassNone
+		}
+		entSink.RecordEnterprise(EnterpriseAuditRecord{
+			AuditRecord:     rec,
+			PolicyVersion:   policyVersion,
+			NetworkMode:     networkMode,
+			AirlockMode:     string(c.policy.Config().Mode),
+			DomainClass:     domainClass,
+			TargetHost:      inspected.targetHost,
+			BytesSent:       inspected.bytesSent,
+			BytesReceived:   max(bytesReceived, int64(0)),
+			OrgPolicyLocked: orgLock != nil,
+		})
+	} else if c.audit != nil {
 		c.audit.Record(rec)
 	}
 	// Structured slog telemetry: strictly metadata and counts, NEVER raw secret strings.
@@ -560,6 +601,7 @@ func isSafeReadOnlyMethod(method string) bool {
 func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequest, *airlockRejection) {
 	sessionID := c.resolveSessionID(r)
 	endpoint := c.resolveAuditEndpoint(r)
+	targetHost, domainClass := ClassifyTargetHost(r)
 	reason := "unsupported_protocol"
 	msg := "Wire protocol is not supported by Privacy Airlock; forwarding blocked fail-closed."
 	if strings.HasPrefix(strings.ToLower(endpoint), "/v1beta/") || strings.EqualFold(endpoint, "/v1beta") {
@@ -567,10 +609,12 @@ func (c *airlockCore) rejectUnsupportedProtocol(r *http.Request) (*inspectedRequ
 		msg = "Privacy Airlock does not yet support the Gemini wire protocol; forwarding blocked fail-closed."
 	}
 	inspected := &inspectedRequest{
-		sessionID: sessionID,
-		protocol:  ProtocolUnknown,
-		endpoint:  endpoint,
-		action:    ActionBlock,
+		sessionID:   sessionID,
+		protocol:    ProtocolUnknown,
+		endpoint:    endpoint,
+		targetHost:  targetHost,
+		domainClass: domainClass,
+		action:      ActionBlock,
 		resolved: ResolvedDecision{
 			Action:  ActionBlock,
 			Aborted: true,
@@ -603,7 +647,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 			return t.next.RoundTrip(outReq)
 		}
 		inspected, rej := t.core.rejectUnsupportedProtocol(req)
-		t.core.emitAudit(inspected, 0)
+		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
 		return buildSyntheticResponse(req, status, body, headers), nil
 	}
@@ -613,13 +657,13 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return nil, err
 	}
 	if rej != nil {
-		t.core.emitAudit(inspected, 0)
+		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildRejectionResponse(inspected, rej)
 		return buildSyntheticResponse(req, status, body, headers), nil
 	}
 
 	if inspected.action == ActionBlock {
-		t.core.emitAudit(inspected, 0)
+		t.core.emitAudit(inspected, 0, 0)
 		status, body, headers := t.core.buildBlockedResponse(inspected)
 		return buildSyntheticResponse(req, status, body, headers), nil
 	}
@@ -636,7 +680,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 
 	resp, err := t.next.RoundTrip(outReq)
 	if err != nil {
-		t.core.emitAudit(inspected, 0)
+		t.core.emitAudit(inspected, 0, 0)
 		return nil, err
 	}
 
@@ -646,7 +690,7 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 
 	needsRehydration := t.core.vault.HasSession(inspected.sessionID)
 	if !needsRehydration {
-		t.core.emitAudit(inspected, 0)
+		t.core.emitAudit(inspected, 0, max(resp.ContentLength, int64(0)))
 		return resp, nil
 	}
 
@@ -654,13 +698,14 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	if strings.Contains(ct, "text/event-stream") {
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
+		countedBody := &countingReadCloser{src: resp.Body}
 		resp.Body = NewRehydratingSSEReader(
-			resp.Body,
+			countedBody,
 			t.core.vault,
 			inspected.sessionID,
 			proto,
 			func(rehydratedCount int) {
-				t.core.emitAudit(inspected, rehydratedCount)
+				t.core.emitAudit(inspected, rehydratedCount, countedBody.Count())
 			},
 		)
 		return resp, nil
@@ -670,18 +715,18 @@ func (t *AirlockRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		rawResp, readErr := io.ReadAll(io.LimitReader(resp.Body, t.core.maxPayloadBytes))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			t.core.emitAudit(inspected, 0)
+			t.core.emitAudit(inspected, 0, 0)
 			return nil, readErr
 		}
 		rehydrated, count := t.core.rehydrateJSONBody(inspected.sessionID, proto, rawResp)
 		resp.Body = io.NopCloser(bytes.NewReader(rehydrated))
 		resp.ContentLength = int64(len(rehydrated))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(rehydrated)))
-		t.core.emitAudit(inspected, count)
+		t.core.emitAudit(inspected, count, int64(len(rawResp)))
 		return resp, nil
 	}
 
-	t.core.emitAudit(inspected, 0)
+	t.core.emitAudit(inspected, 0, max(resp.ContentLength, int64(0)))
 	return resp, nil
 }
 
@@ -734,7 +779,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		inspected, rej := h.core.rejectUnsupportedProtocol(r)
-		h.core.emitAudit(inspected, 0)
+		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
 		for k, v := range headers {
 			w.Header().Set(k, v)
@@ -750,7 +795,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if rej != nil {
-		h.core.emitAudit(inspected, 0)
+		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildRejectionResponse(inspected, rej)
 		for k, v := range headers {
 			w.Header().Set(k, v)
@@ -761,7 +806,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if inspected.action == ActionBlock {
-		h.core.emitAudit(inspected, 0)
+		h.core.emitAudit(inspected, 0, 0)
 		status, body, headers := h.core.buildBlockedResponse(inspected)
 		for k, v := range headers {
 			w.Header().Set(k, v)
@@ -784,7 +829,7 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(HeaderSessionID, inspected.sessionID)
 		w.Header().Set(HeaderAirlockMaskedCount, strconv.Itoa(inspected.maskedCount))
 		h.next.ServeHTTP(w, outReq)
-		h.core.emitAudit(inspected, 0)
+		h.core.emitAudit(inspected, 0, 0)
 		return
 	}
 
@@ -803,17 +848,18 @@ func (h *AirlockHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type airlockResponseWriter struct {
-	dst         http.ResponseWriter
-	core        *airlockCore
-	inspected   *inspectedRequest
-	proto       WireProtocol
-	header      http.Header
-	status      int
-	wroteHeader bool
-	isSSE       bool
-	sse         *SSERehydrator
-	jsonBuf     bytes.Buffer
-	flusher     http.Flusher
+	dst           http.ResponseWriter
+	core          *airlockCore
+	inspected     *inspectedRequest
+	proto         WireProtocol
+	header        http.Header
+	status        int
+	wroteHeader   bool
+	isSSE         bool
+	sse           *SSERehydrator
+	jsonBuf       bytes.Buffer
+	bytesReceived int64
+	flusher       http.Flusher
 }
 
 func (w *airlockResponseWriter) Header() http.Header {
@@ -849,6 +895,7 @@ func (w *airlockResponseWriter) Write(p []byte) (int, error) {
 		}
 		w.WriteHeader(http.StatusOK)
 	}
+	w.bytesReceived += int64(len(p))
 	if w.isSSE {
 		out := w.sse.ProcessChunk(string(p))
 		if out != "" {
@@ -875,7 +922,7 @@ func (w *airlockResponseWriter) finish() {
 		if w.flusher != nil {
 			w.flusher.Flush()
 		}
-		w.core.emitAudit(w.inspected, w.sse.RehydratedCount())
+		w.core.emitAudit(w.inspected, w.sse.RehydratedCount(), w.bytesReceived)
 		return
 	}
 	raw := w.jsonBuf.Bytes()
@@ -891,7 +938,7 @@ func (w *airlockResponseWriter) finish() {
 	w.dst.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.dst.WriteHeader(w.status)
 	_, _ = w.dst.Write(raw)
-	w.core.emitAudit(w.inspected, rehydratedCount)
+	w.core.emitAudit(w.inspected, rehydratedCount, w.bytesReceived)
 }
 
 func copyHeaders(dst, src http.Header) {

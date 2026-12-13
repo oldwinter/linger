@@ -84,6 +84,19 @@ type DrainController interface {
 	SetDraining(context.Context, DrainRequest) (map[string]any, error)
 }
 
+// AirgapRequest configures one PUT /airgap call on the owner-only control socket.
+type AirgapRequest struct {
+	Enabled bool   `json:"enabled"`
+	Source  string `json:"source,omitempty"`
+}
+
+// AirgapController is optionally implemented by a Controller that owns
+// Air-Gapped Mode state and zero-restart enforcement on the local Daemon.
+type AirgapController interface {
+	AirgapStatus(context.Context) (any, error)
+	SetAirgap(context.Context, AirgapRequest) (any, error)
+}
+
 type Controller interface {
 	Status(context.Context) (map[string]any, error)
 	Runtimes(context.Context) (any, error)
@@ -108,6 +121,7 @@ type Server struct {
 	socketPath    string
 	controller    Controller
 	browserBridge http.Handler
+	vaultHandler  http.Handler
 	server        *http.Server
 	listener      net.Listener
 }
@@ -116,6 +130,12 @@ type Server struct {
 // /browser/ on the owner-only control server.
 func (s *Server) SetBrowserBridge(handler http.Handler) {
 	s.browserBridge = handler
+}
+
+// SetVaultHandler mounts the host-only local vault management and FTS5 search
+// handler under /vaults on the owner-only control server.
+func (s *Server) SetVaultHandler(handler http.Handler) {
+	s.vaultHandler = handler
 }
 
 func New(stateDirectory string, controller Controller) (*Server, error) {
@@ -132,6 +152,10 @@ func New(stateDirectory string, controller Controller) (*Server, error) {
 func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 	if s.browserBridge != nil && strings.HasPrefix(request.URL.Path, "/browser/") {
 		s.browserBridge.ServeHTTP(writer, request)
+		return
+	}
+	if s.vaultHandler != nil && (request.URL.Path == "/vaults" || strings.HasPrefix(request.URL.Path, "/vaults/")) {
+		s.vaultHandler.ServeHTTP(writer, request)
 		return
 	}
 	if request.ContentLength > 8192 {
@@ -278,6 +302,29 @@ func (s *Server) handle(writer http.ResponseWriter, request *http.Request) {
 		}
 		data, err := drainController.SetDraining(ctx, req)
 		writeResult(writer, data, err)
+	case "/airgap":
+		airgapController, ok := s.controller.(AirgapController)
+		if !ok {
+			writeError(writer, http.StatusNotImplemented, "unsupported", "Air-Gapped Mode control is not supported by this Daemon")
+			return
+		}
+		switch request.Method {
+		case http.MethodGet:
+			if !requireEmptyBody(writer, request) {
+				return
+			}
+			data, err := airgapController.AirgapStatus(ctx)
+			writeResult(writer, data, err)
+		case http.MethodPut:
+			req, ok := readAirgapRequest(writer, request)
+			if !ok {
+				return
+			}
+			data, err := airgapController.SetAirgap(ctx, req)
+			writeResult(writer, data, err)
+		default:
+			writeMethod(writer)
+		}
 	case "/shutdown":
 		if request.Method != http.MethodPost {
 			writeMethod(writer)
@@ -522,6 +569,39 @@ func readLocalModelsKitUpdateRequest(writer http.ResponseWriter, request *http.R
 		if parseErr != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Host == "" || parsed.User != nil {
 			writeError(writer, http.StatusBadRequest, "bad_request", "Localmodels kit update feed URL must be HTTPS")
 			return LocalModelsKitUpdateRequest{}, false
+		}
+	}
+	return req, true
+}
+
+func readAirgapRequest(writer http.ResponseWriter, request *http.Request) (AirgapRequest, bool) {
+	body, err := io.ReadAll(io.LimitReader(request.Body, 8193))
+	if err != nil || len(strings.TrimSpace(string(body))) == 0 {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid airgap request")
+		return AirgapRequest{}, false
+	}
+	if len(body) > 8192 {
+		writeError(writer, http.StatusRequestEntityTooLarge, "payload_too_large", "Control request is too large")
+		return AirgapRequest{}, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(body)))
+	decoder.DisallowUnknownFields()
+	var req AirgapRequest
+	if err := decoder.Decode(&req); err != nil {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid airgap request")
+		return AirgapRequest{}, false
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeError(writer, http.StatusBadRequest, "bad_request", "Invalid airgap request")
+		return AirgapRequest{}, false
+	}
+	if req.Source != "" {
+		switch req.Source {
+		case "ui", "tray", "cli", "deeplink", "desktop", "runtime":
+		default:
+			writeError(writer, http.StatusBadRequest, "bad_request", "Invalid airgap source")
+			return AirgapRequest{}, false
 		}
 	}
 	return req, true

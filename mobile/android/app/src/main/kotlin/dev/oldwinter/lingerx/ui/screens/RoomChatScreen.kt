@@ -60,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -121,6 +122,7 @@ import dev.oldwinter.lingerx.ui.components.LocalModes
 import dev.oldwinter.lingerx.ui.components.MailCanvasReviewSheet
 import dev.oldwinter.lingerx.ui.components.MessageAttachments
 import dev.oldwinter.lingerx.ui.components.MessageDecisionSurfaces
+import dev.oldwinter.lingerx.ui.components.MobileEmptyChatStarters
 import dev.oldwinter.lingerx.ui.components.ModeMenuRow
 import dev.oldwinter.lingerx.ui.components.RoomContextSheet
 import dev.oldwinter.lingerx.ui.components.SkillPickerSheet
@@ -244,6 +246,9 @@ fun RoomChatScreen(
     replayCore: CoreScopeDto? = null,
     scopedDraft: MutableState<String>? = null,
     helpersController: dev.oldwinter.lingerx.core.HelpersController? = null,
+    onOpenQuickTalk: (() -> Unit)? = null,
+    topBanner: (@Composable () -> Unit)? = null,
+    desktopModelUnavailableOverride: Boolean? = null,
 ) {
     val modes = LocalModes.current
     val simple = modes?.session?.simple == true
@@ -285,6 +290,7 @@ fun RoomChatScreen(
     val juryController = remember(nativeCoreActive) { JuryRunnerController(coroutineScope, runCoreGateway(nativeCoreActive)) }
     val juryUi by juryController.state.collectAsState()
     val listState = rememberLazyListState()
+    val composerFocusRequester = remember { FocusRequester() }
 
     val mailSentToast = stringResource(R.string.decisions_mail_sent_toast)
     val mailDeclinedToast = stringResource(R.string.decisions_mail_declined_toast)
@@ -588,6 +594,7 @@ fun RoomChatScreen(
             }
             TownHairline(color = colors.borderHairline)
             ChatStatus(contextTelemetryItems) { showContextSheet = true }
+            topBanner?.invoke()
             if (isThreadView && !effectiveParentId.isNullOrBlank() && !resolvedParentName.isNullOrBlank()) {
                 ThreadParentBanner(
                     parentRoomName = resolvedParentName,
@@ -609,19 +616,14 @@ fun RoomChatScreen(
                 val streamHorizontalPadding = if (maxWidth >= 600.dp) 22.dp else 16.dp
 
                 if (detail.messages.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 32.dp, vertical = 24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.chat_empty_room),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                    MobileEmptyChatStarters(
+                        roomId = detail.roomId,
+                        nativeCoreActive = nativeCoreActive,
+                        desktopModelUnavailableOverride = desktopModelUnavailableOverride,
+                        onOpenQuickTalk = onOpenQuickTalk,
+                        onSendStarterPrompt = { p -> if (onSendMessageWithUploads != null) onSendMessageWithUploads(p, emptyList(), null) else onSendMessage(p) },
+                        onPrefillAndFocusComposer = { p -> draft = p; onDraftChange(p); runCatching { composerFocusRequester.requestFocus() } },
+                    )
                 } else {
                     TownReadableContainer(
                         maxWidth = adaptive.readableMaxWidth,
@@ -965,6 +967,7 @@ fun RoomChatScreen(
                     onSend = { sendCurrentDraft() },
                     contextGauge = if (simple) null else composerContextGauge,
                     onOpenContextSheet = { showContextSheet = true },
+                    focusRequester = composerFocusRequester,
                     modifier = Modifier
                         .fillMaxWidth()
                         .navigationBarsPadding()

@@ -141,11 +141,43 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
     HelperKnowledgeSourceKind:
       type: string
-      enum: [note, document, wiki_page]
+      enum: [note, document, wiki_page, local_vault]
       x-enum-varnames:
         - HelperKnowledgeSourceKindNote
         - HelperKnowledgeSourceKindDocument
         - HelperKnowledgeSourceKindWikiPage
+        - HelperKnowledgeSourceKindLocalVault
+    HelperLocalVaultAccessMode:
+      type: string
+      enum: [read_only, append_inbox]
+      x-enum-varnames:
+        - HelperLocalVaultAccessModeReadOnly
+        - HelperLocalVaultAccessModeAppendInbox
+    HelperLocalVaultMeta:
+      type: object
+      additionalProperties: false
+      description: >-
+        Non-sensitive display snapshot for a mounted Obsidian Vault or local
+        Markdown folder attached to a Helper. Host absolute paths are never
+        persisted in TeamHub.
+      properties:
+        is_obsidian_vault:
+          type: boolean
+        vault_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        access_mode:
+          $ref: "#/components/schemas/HelperLocalVaultAccessMode"
+        writable_subpath:
+          type: string
+          maxLength: 240
+        note_count:
+          type: integer
+          minimum: 0
+        indexed_at:
+          type: string
+          maxLength: 64
     HelperKnowledgeSource:
       type: object
       additionalProperties: false
@@ -164,13 +196,22 @@ components:
         content:
           type: string
           maxLength: 8000
-          description: Stored body for curated note entries. Omitted for document or wiki_page references.
+          description: Stored body for curated note entries. Omitted for document, wiki_page, or local_vault references.
         document_id:
           $ref: "./common.yaml#/components/schemas/Id"
         wiki_page_key:
           type: string
           minLength: 1
           maxLength: 512
+        local_computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Sponsor-owned Local Computer hosting this local_vault knowledge source.
+        local_vault_id:
+          type: string
+          pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$"
+          description: Host-generated local vault identifier on local_computer_id.
+        local_vault_meta:
+          $ref: "#/components/schemas/HelperLocalVaultMeta"
         provenance_label:
           type: string
           maxLength: 200
@@ -218,6 +259,15 @@ components:
           minLength: 1
           maxLength: 512
           description: Required when source_kind is wiki_page. Must name a single non-wildcard Personal Wiki page owned by the Sponsor.
+        local_computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Required when source_kind is local_vault. Must name a Local Computer owned by the Sponsor.
+        local_vault_id:
+          type: string
+          pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$"
+          description: Required when source_kind is local_vault. Names the mounted Obsidian Vault or Markdown folder on local_computer_id.
+        local_vault_meta:
+          $ref: "#/components/schemas/HelperLocalVaultMeta"
         provenance_label:
           type: string
           maxLength: 200

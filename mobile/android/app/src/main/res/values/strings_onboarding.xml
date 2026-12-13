@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Connect 3-second no-discovery icebreaker -->
+    <string name="onboarding_connect_icebreaker_title">No desktop found nearby yet</string>
+    <string name="onboarding_connect_icebreaker_body">On your computer, press &#x2318;K and search &quot;Pair Phone&quot;, or click &quot;Pair Phone&quot; in the menu bar tray to show a QR code.</string>
+    <string name="onboarding_connect_try_demo">Try offline demo</string>
+    <string name="onboarding_connect_share_guide">Share desktop setup guide</string>
+    <string name="onboarding_connect_share_subject">Install LingerX Desktop</string>
+    <string name="onboarding_connect_share_body">Download LingerX Desktop on your computer, then press &#x2318;K and search &quot;Pair Phone&quot; (or click &quot;Pair Phone&quot; in the menu bar tray) to scan and pair: %1$s</string>
+    <string name="onboarding_connect_share_chooser">Share desktop setup guide</string>
+    <string name="onboarding_connect_share_copied">Desktop setup link copied</string>
+
+    <!-- Post-pairing POST_NOTIFICATIONS light card -->
+    <string name="onboarding_notif_title">Enable approval &amp; completion alerts</string>
+    <string name="onboarding_notif_body">Only pushes approvals that need your call and finished task results &#x2014; never unrelated noise.</string>
+    <string name="onboarding_notif_enable">Enable notifications</string>
+    <string name="onboarding_notif_later">Later</string>
+    <string name="onboarding_notif_enabled_toast">Notifications enabled</string>
+    <string name="onboarding_notif_denied_toast">You can enable alerts anytime in More &#8594; Settings &#8594; Push Notifications.</string>
+
+    <!-- Empty room mobile-native starters & no-model hint -->
+    <string name="onboarding_chat_no_model_hint">No model is ready on your connected computer yet. Open LingerX Desktop to enable a local model or signed-in tool in one click.</string>
+    <string name="onboarding_chat_starters_heading">Pick a quick way to start</string>
+    <string name="onboarding_starter_voice_title">Voice memo a quick thought</string>
+    <string name="onboarding_starter_voice_desc">Speak a reminder or idea hands-free</string>
+    <string name="onboarding_starter_voice_fallback">Quick note for me: </string>
+    <string name="onboarding_starter_status_title">See what is running on my computer</string>
+    <string name="onboarding_starter_status_desc">Check active tasks and anything waiting on you</string>
+    <string name="onboarding_starter_status_prompt">Show me what tasks are currently running on my computer and anything waiting for my confirmation.</string>
+    <string name="onboarding_starter_ask_title">Ask anything</string>
+    <string name="onboarding_starter_ask_desc">Fill in an everyday starter so you can send in one tap</string>
+    <string name="onboarding_starter_ask_prompt">Help me sort out three small things to do today and pick the easiest one to start first.</string>
+</resources>

@@ -34,6 +34,7 @@ import {
   registerDeferredUpgradeIpc,
   runRollbackToPreviousVersion,
 } from "./desktop-ipc-deferred.js";
+import { registerAirgapAndCoreModulesIpc } from "./desktop-ipc-airgap.js";
 import type { BundledPiPrewarmHost } from "./bundled-pi-prewarm.js";
 import type { ChangelogReader } from "./changelog.js";
 import {
@@ -56,6 +57,11 @@ import {
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
+import {
+  registerAgentPackagesIpcHandlers,
+  registerLocalVaultsIpcHandlers,
+  type DesktopLocalVaultsIpcHost,
+} from "./desktop-ipc-local-vaults.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
@@ -68,6 +74,10 @@ import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
 import type { IMessageModule } from "./imessage.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
+import {
+  registerStorageIpc,
+  type VaultMirrorStorageHost,
+} from "./vault-mirror-storage.js";
 import {
   executeMagpieInstall,
   getMagpieInstallSpec,
@@ -399,12 +409,6 @@ const driverInstallRequestInput = z
   })
   .strict();
 
-const storageTargetPathInput = z
-  .string()
-  .min(1)
-  .max(4096)
-  .refine(noControlChars, "Path must not contain control characters");
-
 const desktopCommandInput = (label: string) =>
   z
     .unknown()
@@ -534,6 +538,7 @@ export class DesktopIpcModule implements Module {
   readonly #driverUpdater: DriverUpdaterHost | undefined;
   readonly #herdrCoreBridge: HerdrCoreBridgeHost | undefined;
   readonly #localModelsStorage: LocalModelsStorageHost | undefined;
+  readonly #vaultMirrorStorage: VaultMirrorStorageHost | undefined;
   readonly #artifactFiles: ArtifactFilesHost | undefined;
   readonly #agentPackages: AgentPackagesHost | undefined;
   readonly #artifactFolders: ArtifactFoldersHost | undefined;
@@ -546,6 +551,7 @@ export class DesktopIpcModule implements Module {
   readonly #optionalPacks: OptionalPackManager | undefined;
   readonly #companionVaultKeys: CompanionVaultKeysHost | undefined;
   readonly #companionAirGap: CompanionAirGapAdapter | undefined;
+  readonly #localVaultsHost: DesktopLocalVaultsIpcHost | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: {
@@ -557,6 +563,7 @@ export class DesktopIpcModule implements Module {
     driverUpdater?: DriverUpdaterHost;
     herdrCoreBridge?: HerdrCoreBridgeHost;
     localModelsStorage?: LocalModelsStorageHost;
+    vaultMirrorStorage?: VaultMirrorStorageHost;
     artifactFiles?: ArtifactFilesHost;
     agentPackages?: AgentPackagesHost;
     artifactFolders?: ArtifactFoldersHost;
@@ -569,6 +576,7 @@ export class DesktopIpcModule implements Module {
     optionalPacks?: OptionalPackManager;
     companionVaultKeys?: CompanionVaultKeysHost;
     companionAirGap?: CompanionAirGapAdapter;
+    localVaultsHost?: DesktopLocalVaultsIpcHost;
     imessage?: boolean;
   }) {
     this.#badge = options.badge;
@@ -590,6 +598,7 @@ export class DesktopIpcModule implements Module {
     this.#driverUpdater = options.driverUpdater;
     this.#herdrCoreBridge = options.herdrCoreBridge;
     this.#localModelsStorage = options.localModelsStorage;
+    this.#vaultMirrorStorage = options.vaultMirrorStorage;
     this.#artifactFiles = options.artifactFiles;
     this.#agentPackages = options.agentPackages;
     this.#artifactFolders = options.artifactFolders;
@@ -602,6 +611,7 @@ export class DesktopIpcModule implements Module {
     this.#optionalPacks = options.optionalPacks;
     this.#companionVaultKeys = options.companionVaultKeys;
     this.#companionAirGap = options.companionAirGap;
+    this.#localVaultsHost = options.localVaultsHost;
   }
 
   async start(ctx: ModuleContext): Promise<void> {
@@ -1267,19 +1277,11 @@ export class DesktopIpcModule implements Module {
       );
     }
 
-    const localModelsStorage = this.#localModelsStorage;
-    if (localModelsStorage) {
-      handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
-        localModelsStorage.openFolder(),
-      );
-      handleMainFrame(IPC.localModelsStorageRevealPath, (targetPath) => {
-        const parsed = storageTargetPathInput.safeParse(targetPath);
-        if (!parsed.success) {
-          return { ok: false, code: "INVALID_PATH" } as const;
-        }
-        return localModelsStorage.revealPath(parsed.data);
-      });
-    }
+    registerStorageIpc({
+      handleMainFrame,
+      localModelsStorage: this.#localModelsStorage,
+      vaultMirrorStorage: this.#vaultMirrorStorage,
+    });
 
     const handleParsed = <T>(
       channel: string,
@@ -1347,27 +1349,7 @@ export class DesktopIpcModule implements Module {
       ...(this.#companionAirGap ? { airGap: this.#companionAirGap } : {}),
     });
 
-    const agentPackages = this.#agentPackages;
-    if (agentPackages) {
-      handleMainFrame(IPC.agentPackageSave, (request) => {
-        const req = request as { bytes?: unknown; filename?: unknown } | null;
-        if (
-          !req ||
-          typeof req !== "object" ||
-          typeof req.filename !== "string" ||
-          !(req.bytes instanceof Uint8Array)
-        ) {
-          return { ok: false, code: "INVALID_REQUEST" } as const;
-        }
-        const { bytes, filename } = req;
-        return agentPackages.savePackage({ bytes, filename });
-      });
-      handleMainFrame(IPC.agentPackageReveal, (savedPath) =>
-        typeof savedPath === "string" && savedPath.trim()
-          ? agentPackages.revealSavedPackage(savedPath)
-          : ({ ok: false, code: "NOT_ALLOWED" } as const),
-      );
-    }
+    registerAgentPackagesIpcHandlers(handleMainFrame, this.#agentPackages);
 
     const piPrewarmer = this.#piPrewarmer;
     if (piPrewarmer)
@@ -1447,7 +1429,7 @@ export class DesktopIpcModule implements Module {
       handleMainFrame(IPC.pinnedCardsCloseAll, () => pinnedCards.closeAll());
     }
 
-    const sendToWindow = (channel: string, payload: unknown): void => {
+    const sendToWindow = (channel: string, payload: unknown): boolean => {
       const contents = windows.webContents();
       const serverUrl = ctx.config.get().serverUrl;
       const currentOrigin = contents?.getURL?.() || contents?.mainFrame?.origin;
@@ -1459,8 +1441,18 @@ export class DesktopIpcModule implements Module {
         sameOrigin(currentOrigin, serverUrl)
       ) {
         contents.send(channel, payload);
+        return true;
       }
+      return false;
     };
+
+    registerLocalVaultsIpcHandlers(
+      handleMainFrame,
+      sendToWindow,
+      rejectForbiddenKeys,
+      this.#localVaultsHost,
+      () => windows.webContents(),
+    );
 
     if (this.#imessage) {
       const imessage = ctx.get<IMessageModule>("IMessage");
@@ -1510,6 +1502,7 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("pocket-note.updated", (payload) =>
         sendToWindow(IPC.pocketNoteUpdated, payload),
       ),
+      ...registerAirgapAndCoreModulesIpc(ctx, handleMainFrame, sendToWindow),
       ...forwardOptional(
         globalShortcut,
         "shortcuts.changed",

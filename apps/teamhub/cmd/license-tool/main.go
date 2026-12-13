@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/audit"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/license"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 )
@@ -356,9 +358,28 @@ func runVerifyAudit(args []string, ioCfg cliIO) int {
 
 	raw, err := readInputFile(*filePath, ioCfg.stdin)
 	if err != nil {
-		_ = writeJSON(ioCfg.stdout, ioCfg.stderr, license.AuditVerifyResult{Valid: false, Reason: err.Error()})
+		_ = writeJSON(ioCfg.stdout, ioCfg.stderr, license.AuditVerifyResult{
+			Valid:  false,
+			Status: license.AuditVerifyStatusInvalid,
+			Reason: err.Error(),
+		})
 		return 1
 	}
+
+	var probe struct {
+		ReportMeta json.RawMessage `json:"report_meta"`
+	}
+	if json.Unmarshal(raw, &probe) == nil && len(bytes.TrimSpace(probe.ReportMeta)) > 0 {
+		res, verifyErr := verifyComplianceReportJSON(raw, *expectedOrg, *expectedHead)
+		if code := writeJSON(ioCfg.stdout, ioCfg.stderr, res); code != 0 {
+			return code
+		}
+		if verifyErr != nil || !res.Valid {
+			return 1
+		}
+		return 0
+	}
+
 	res, err := license.VerifyAuditExportJSON(raw, license.AuditVerifyOptions{
 		ExpectedOrgID:    *expectedOrg,
 		ExpectedHeadHash: *expectedHead,
@@ -370,6 +391,70 @@ func runVerifyAudit(args []string, ioCfg cliIO) int {
 		return 1
 	}
 	return 0
+}
+
+func verifyComplianceReportJSON(raw []byte, expectedOrg, expectedHead string) (license.AuditVerifyResult, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var report audit.ComplianceReport
+	if err := dec.Decode(&report); err != nil {
+		return license.AuditVerifyResult{
+			Valid:  false,
+			Status: license.AuditVerifyStatusInvalid,
+			Reason: fmt.Sprintf("malformed compliance report JSON: %v", err),
+		}, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		err := errors.New("compliance report JSON must contain a single object")
+		return license.AuditVerifyResult{
+			Valid:  false,
+			Status: license.AuditVerifyStatusInvalid,
+			Reason: err.Error(),
+		}, err
+	}
+
+	res := license.AuditVerifyResult{
+		Schema:        report.ReportMeta.SchemaVersion,
+		TenantID:      report.ReportMeta.TenantID,
+		EventCount:    report.IntegrityProof.EventCount,
+		FromSeq:       report.IntegrityProof.FirstSeq,
+		ToSeq:         report.IntegrityProof.LastSeq,
+		HeadEventHash: report.IntegrityProof.HeadHash,
+	}
+	fail := func(seq int64, reason string) (license.AuditVerifyResult, error) {
+		res.Valid = false
+		res.Status = license.AuditVerifyStatusInvalid
+		res.FailedSeq = seq
+		res.Reason = reason
+		return res, fmt.Errorf("%w: %s", license.ErrAuditChainBroken, reason)
+	}
+
+	if report.ReportMeta.SchemaVersion != audit.ReportSchemaVersion {
+		return fail(0, fmt.Sprintf("unsupported compliance report schema_version %q", report.ReportMeta.SchemaVersion))
+	}
+	if exp := strings.TrimSpace(expectedOrg); exp != "" && report.ReportMeta.TenantID != exp {
+		return fail(0, fmt.Sprintf("tenant_id %q does not match expected %q", report.ReportMeta.TenantID, exp))
+	}
+	verified, err := audit.VerifyReportJSON(raw)
+	if err != nil {
+		return fail(0, err.Error())
+	}
+	if !verified.ChainResult.Valid {
+		reason := verified.ChainResult.Detail
+		if reason == "" {
+			reason = verified.ChainResult.Reason
+		}
+		return fail(verified.ChainResult.FirstInvalidSeq, reason)
+	}
+	if !verified.SummaryMatches {
+		return fail(0, verified.MismatchReason)
+	}
+	if expHead := strings.TrimSpace(expectedHead); expHead != "" && !strings.EqualFold(report.IntegrityProof.HeadHash, expHead) {
+		return fail(report.IntegrityProof.LastSeq, fmt.Sprintf("head_event_hash %q does not match expected %q", report.IntegrityProof.HeadHash, expHead))
+	}
+	res.Valid = true
+	res.Status = license.AuditVerifyStatusValid
+	return res, nil
 }
 
 func loadPrivateKey(filePath, inline string) (ed25519.PrivateKey, string, error) {

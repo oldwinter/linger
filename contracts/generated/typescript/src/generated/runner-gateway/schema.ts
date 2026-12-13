@@ -407,6 +407,8 @@ export const runnerGatewayEnvelopeSchema = {
         "routine_precheck",
         "look_around_probe",
         "agent_task_worktree",
+        "model_invoke_failure_code",
+        "local_health_tuning",
       ],
     },
     ReasoningEffort: {
@@ -942,6 +944,15 @@ export const runnerGatewayEnvelopeSchema = {
           maxItems: 128,
           items: {
             $ref: "#/$defs/LocalMcpRelayDescriptor",
+          },
+        },
+        local_vault_ids: {
+          type: "array",
+          maxItems: 32,
+          uniqueItems: true,
+          items: {
+            type: "string",
+            pattern: "^lvlt_[A-Za-z0-9_-]{8,64}$",
           },
         },
       },
@@ -3527,6 +3538,20 @@ export const runnerGatewayEnvelopeSchema = {
         "local_benchmark_cancel",
         "local_models_hub_search",
         "local_perf_rollup",
+        "local_health_summary",
+        "local_health_overview",
+        "local_health_run_checkup",
+        "local_health_prepare_apply",
+        "local_health_apply_daemon",
+        "local_health_finalize_snapshot",
+        "local_health_rollback_daemon",
+        "local_health_dismiss",
+        "local_health_policy_update",
+        "local_vault_list",
+        "local_vault_status",
+        "local_vault_reindex",
+        "local_vault_search",
+        "local_vault_update_access",
       ],
     },
     CapabilityLocalAiControl: {
@@ -5945,6 +5970,12 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    LocalModelStandbyPolicy: {
+      description:
+        "Policy governing background model calls when the target local model is unloaded on standby.",
+      type: "string",
+      enum: ["skip_when_standby", "wake_on_demand", "fallback_route"],
+    },
     LocalModelsSnapshot: {
       description:
         "The Computer's model library, mapped from localmodels.library-status/v1. When available is false only reason and observed_at are meaningful and the lists are empty.",
@@ -5984,6 +6015,16 @@ export const runnerGatewayEnvelopeSchema = {
           items: {
             $ref: "#/$defs/LocalModel",
           },
+        },
+        foreground_quiet_ms: {
+          description:
+            "Configured quiet window in milliseconds after foreground activity before background inference may resume on constrained local hardware. Sent only after a runner.welcome whose service_features names local_health_tuning.",
+          $ref: "#/$defs/NonNegativeInteger",
+        },
+        standby_policy: {
+          description:
+            "Configured policy for background model calls when the target local model is on standby. Sent only after a runner.welcome whose service_features names local_health_tuning.",
+          $ref: "#/$defs/LocalModelStandbyPolicy",
         },
         debug: {
           description:
@@ -9526,6 +9567,11 @@ export const runnerGatewayEnvelopeSchema = {
         run_resources: {
           $ref: "#/$defs/LocalRunResources",
         },
+        queue_wait_ms: {
+          description:
+            "Milliseconds the Run waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics.",
+          $ref: "#/$defs/NonNegativeInteger",
+        },
       },
     },
     RuntimeOperationRequest: {
@@ -10346,6 +10392,11 @@ export const runnerGatewayEnvelopeSchema = {
           minLength: 1,
           maxLength: 128,
         },
+        queue_wait_ms: {
+          description:
+            "Milliseconds the call waited in the Agent Service ModelQueue before dispatch to the Computer, recorded without an extra round trip for local health diagnostics. Sent only to a Computer release that decodes it.",
+          $ref: "#/$defs/NonNegativeInteger",
+        },
       },
     },
     ModelInvokeFile: {
@@ -10401,6 +10452,27 @@ export const runnerGatewayEnvelopeSchema = {
         },
       },
     },
+    ModelInvokeFailureCode: {
+      description:
+        "Structured failure classification for non-completed ModelInvoked outcomes so callers never match on human-readable reason text.",
+      type: "string",
+      enum: [
+        "local_model_standby",
+        "computer_offline",
+        "daemon_draining",
+        "agent_locally_stopped",
+        "local_model_load_failed",
+        "model_gateway_unavailable",
+        "runtime_unavailable",
+        "auth_required",
+        "rate_limited",
+        "context_too_long",
+        "unsupported",
+        "timed_out",
+        "canceled",
+        "failed",
+      ],
+    },
     ModelInvoked: {
       description:
         "Advisory outcome of one model.invoke. An outcome nobody waits for is ignored.",
@@ -10445,6 +10517,11 @@ export const runnerGatewayEnvelopeSchema = {
             "rate_limited",
             "failed",
           ],
+        },
+        failure_code: {
+          description:
+            "Optional structured failure classification for non-completed outcomes, keeping local_model_standby distinct from computer_offline. Sent only after a runner.welcome whose service_features names model_invoke_failure_code.",
+          $ref: "#/$defs/ModelInvokeFailureCode",
         },
         text: {
           description:
@@ -11455,6 +11532,7 @@ export const runnerGatewayEnvelopeSchema = {
             "model_not_offered",
             "local_model_unavailable",
             "model_gateway_unavailable",
+            "airgap_cloud_model_blocked",
             "context_too_long",
             "model_service_error",
             "timeout",

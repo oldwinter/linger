@@ -1,0 +1,1366 @@
+import {
+  AlertCircleIcon,
+  Cancel01Icon,
+  ComputerIcon,
+  Globe02Icon,
+  LaptopIcon,
+  Logout01Icon,
+  Message01Icon,
+  Moon02Icon,
+  Notification01Icon,
+  RefreshIcon,
+  SentIcon,
+  Shield01Icon,
+  SquareLock02Icon,
+  Sun03Icon,
+  Tick02Icon,
+} from "@hugeicons/core-free-icons";
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
+
+import { setThemePreference, useTheme } from "@/app/theme";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Spinner } from "@/components/ui/spinner";
+import { formatLocale } from "@/i18n/language";
+import { useT } from "@/i18n/use-translation";
+import { formatDateTime } from "@/lib/date-format";
+
+import {
+  isPairUriExpired,
+  PairUriError,
+  parsePairUri,
+  type ParsedPairUri,
+} from "./pair-uri";
+import {
+  defaultBrowserDeviceName,
+  RELAY_CLOSE_CODES,
+  RelayCloseError,
+  RelayMuxClient,
+  RelayRefusedError,
+  type RelaySseEvent,
+  type RoutePreference,
+  type RouteTier,
+  type WebSocketFactory,
+} from "./relay-mux-client";
+import { remoteRelayMessages as m } from "./remote-relay.messages";
+
+type TenantList = components["schemas"]["TenantList"];
+type Tenant = components["schemas"]["Tenant"];
+type RoomListItem = components["schemas"]["RoomListItem"];
+type Message = components["schemas"]["Message"];
+type MessagePage = components["schemas"]["MessagePage"];
+type NeedsYouInboxResponse = components["schemas"]["NeedsYouInboxResponse"];
+type NeedsYouDecisionItem = components["schemas"]["NeedsYouInboxDecisionItem"];
+
+interface RoomListResponse {
+  items?: RoomListItem[];
+}
+
+interface RemoteConnectPageProps {
+  webSocketFactory?: WebSocketFactory;
+  pageProtocol?: string;
+  keepaliveIntervalMs?: number;
+}
+
+type ActivePanel = "rooms" | "needs-you";
+
+type SessionPhase = "disconnected" | "connecting" | "pending" | "connected";
+
+interface WorkspaceState {
+  tenant: Tenant | null;
+  rooms: RoomListItem[];
+  selectedRoomId: string | null;
+  messages: Message[];
+  decisions: NeedsYouDecisionItem[];
+  loadingRooms: boolean;
+  loadingMessages: boolean;
+  liveStreamActive: boolean;
+}
+
+const INITIAL_WORKSPACE: WorkspaceState = {
+  tenant: null,
+  rooms: [],
+  selectedRoomId: null,
+  messages: [],
+  decisions: [],
+  loadingRooms: false,
+  loadingMessages: false,
+  liveStreamActive: false,
+};
+
+function sortMessagesChronologically(items: readonly Message[]): Message[] {
+  return [...items].sort((left, right) => {
+    const seqDelta = (left.room_seq ?? 0) - (right.room_seq ?? 0);
+    if (seqDelta !== 0) return seqDelta;
+    return left.created_at.localeCompare(right.created_at);
+  });
+}
+
+function mergeMessage(
+  existing: readonly Message[],
+  incoming: Message,
+): Message[] {
+  const index = existing.findIndex((item) => item.id === incoming.id);
+  if (index >= 0) {
+    const updated = existing.slice();
+    updated[index] = incoming;
+    return sortMessagesChronologically(updated);
+  }
+  return sortMessagesChronologically([...existing, incoming]);
+}
+
+function parseSseRoomMessage(event: RelaySseEvent): Message | null {
+  if (!event.data) return null;
+  try {
+    const parsed = JSON.parse(event.data) as {
+      event_type?: string;
+      payload?: { kind?: string; message?: Message };
+    };
+    const msg = parsed.payload?.message;
+    if (
+      msg &&
+      typeof msg.id === "string" &&
+      typeof msg.raw_message === "string" &&
+      (parsed.event_type === "message.created" ||
+        parsed.payload?.kind === "message.created")
+    ) {
+      return msg;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function routeTierLabel(tier: RouteTier, t: ReturnType<typeof useT>): string {
+  if (tier === "lan") return t(m.routeTierLan);
+  if (tier === "tailscale") return t(m.routeTierTailscale);
+  return t(m.routeTierRelay);
+}
+
+function classifyConnectionError(
+  error: unknown,
+  t: ReturnType<typeof useT>,
+): string {
+  if (error instanceof PairUriError) {
+    return t(m.errorInvalidPairUri);
+  }
+  if (error instanceof RelayRefusedError) {
+    switch (error.code) {
+      case "INVITE_INVALID":
+        return t(m.errorInviteInvalid);
+      case "PAIRING_EXPIRED":
+        return t(m.errorPairUriExpired);
+      case "PHONE_REMOVED":
+        return t(m.errorPhoneRemoved);
+      case "RATE_LIMITED":
+        return t(m.errorRateLimited);
+      default:
+        return t(m.errorRefusedGeneric, { code: error.code });
+    }
+  }
+  if (error instanceof RelayCloseError) {
+    if (error.code === RELAY_CLOSE_CODES.HOST_OFFLINE) {
+      return t(m.errorHostOffline);
+    }
+    if (error.code === RELAY_CLOSE_CODES.HOST_SILENT) {
+      return t(m.errorHostSilent);
+    }
+    if (error.code === RELAY_CLOSE_CODES.RATE_LIMITED) {
+      return t(m.errorRateLimited);
+    }
+  }
+  return t(m.errorConnectionFailed);
+}
+
+function formatDecisionStatus(
+  status: string,
+  t: ReturnType<typeof useT>,
+): string {
+  if (status === "approved") return t(m.decisionStatusApproved);
+  if (status === "denied") return t(m.decisionStatusDenied);
+  return t(m.decisionStatusPending);
+}
+
+export function RemoteConnectPage({
+  webSocketFactory,
+  pageProtocol,
+  keepaliveIntervalMs,
+}: RemoteConnectPageProps = {}) {
+  const t = useT();
+  const theme = useTheme();
+
+  const [pairUriInput, setPairUriInput] = useState("");
+  const [deviceName, setDeviceName] = useState(() =>
+    defaultBrowserDeviceName(),
+  );
+  const [routePreference, setRoutePreference] =
+    useState<RoutePreference>("auto");
+  const [phase, setPhase] = useState<SessionPhase>("disconnected");
+  const [activeClient, setActiveClient] = useState<RelayMuxClient | null>(null);
+  const [hostName, setHostName] = useState("");
+  const [confirmationCode, setConfirmationCode] = useState("");
+  const [activePanel, setActivePanel] = useState<ActivePanel>("rooms");
+  const [workspace, setWorkspace] = useState<WorkspaceState>(INITIAL_WORKSPACE);
+  const [composerText, setComposerText] = useState("");
+  const [sendingMessage, setSendingMessage] = useState(false);
+  const [submittingDecisionId, setSubmittingDecisionId] = useState<
+    string | null
+  >(null);
+  const [submittingAction, setSubmittingAction] = useState<
+    "approve" | "deny" | null
+  >(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+
+  const clientRef = useRef<RelayMuxClient | null>(null);
+  const intentionalDisconnectRef = useRef(false);
+
+  const previewParsed = useMemo<ParsedPairUri | null>(() => {
+    const trimmed = pairUriInput.trim();
+    if (!trimmed) return null;
+    try {
+      return parsePairUri(trimmed);
+    } catch {
+      return null;
+    }
+  }, [pairUriInput]);
+
+  const previewExpired = useMemo(
+    () => (previewParsed ? isPairUriExpired(previewParsed) : false),
+    [previewParsed],
+  );
+
+  const pendingDecisions = useMemo(
+    () => workspace.decisions.filter((item) => item.card.status === "pending"),
+    [workspace.decisions],
+  );
+
+  const selectedRoom = useMemo(
+    () =>
+      workspace.rooms.find((room) => room.id === workspace.selectedRoomId) ??
+      null,
+    [workspace.rooms, workspace.selectedRoomId],
+  );
+
+  const loadRoomMessages = useCallback(
+    async (client: RelayMuxClient, roomId: string) => {
+      setWorkspace((prev) => ({ ...prev, loadingMessages: true }));
+      try {
+        const page = await client.requestJson<MessagePage>({
+          method: "GET",
+          path: `/v0/rooms/${encodeURIComponent(roomId)}/messages?limit=50`,
+        });
+        const sorted = sortMessagesChronologically(
+          Array.isArray(page?.items) ? page.items : [],
+        );
+        setWorkspace((prev) =>
+          prev.selectedRoomId === roomId
+            ? { ...prev, messages: sorted, loadingMessages: false }
+            : { ...prev, loadingMessages: false },
+        );
+      } catch {
+        setWorkspace((prev) => ({ ...prev, loadingMessages: false }));
+      }
+    },
+    [],
+  );
+
+  const loadWorkspace = useCallback(
+    async (client: RelayMuxClient, preferredRoomId?: string | null) => {
+      setWorkspace((prev) => ({ ...prev, loadingRooms: true }));
+      setErrorMessage(null);
+      try {
+        const tenantList = await client.requestJson<TenantList>({
+          method: "GET",
+          path: "/v0/tenants",
+        });
+        const tenant = tenantList?.items?.[0] ?? null;
+        if (!tenant) {
+          setWorkspace({ ...INITIAL_WORKSPACE, loadingRooms: false });
+          return;
+        }
+        const [roomsResp, inboxResp] = await Promise.all([
+          client.requestJson<RoomListResponse>({
+            method: "GET",
+            path: `/v0/tenants/${encodeURIComponent(tenant.id)}/rooms`,
+          }),
+          client
+            .requestJson<NeedsYouInboxResponse>({
+              method: "GET",
+              path: `/v0/tenants/${encodeURIComponent(tenant.id)}/inbox/needs-you`,
+            })
+            .catch(() => null),
+        ]);
+
+        const rooms = Array.isArray(roomsResp?.items) ? roomsResp.items : [];
+        const decisions = Array.isArray(inboxResp?.decisions)
+          ? inboxResp.decisions
+          : [];
+        const nextRoomId =
+          preferredRoomId && rooms.some((r) => r.id === preferredRoomId)
+            ? preferredRoomId
+            : (rooms[0]?.id ?? null);
+
+        setWorkspace((prev) => ({
+          ...prev,
+          tenant,
+          rooms,
+          decisions,
+          selectedRoomId: nextRoomId,
+          loadingRooms: false,
+        }));
+
+        if (nextRoomId) {
+          await loadRoomMessages(client, nextRoomId);
+        }
+      } catch {
+        setWorkspace((prev) => ({ ...prev, loadingRooms: false }));
+        setErrorMessage(t(m.errorLoadWorkspaceFailed));
+      }
+    },
+    [loadRoomMessages, t],
+  );
+
+  const wipeAndResetSession = useCallback(
+    (showNotice: boolean) => {
+      intentionalDisconnectRef.current = true;
+      const current = clientRef.current;
+      clientRef.current = null;
+      if (current) {
+        current.disconnect();
+      }
+      setActiveClient(null);
+      setPhase("disconnected");
+      setHostName("");
+      setConfirmationCode("");
+      setWorkspace(INITIAL_WORKSPACE);
+      setComposerText("");
+      setPairUriInput("");
+      setActivePanel("rooms");
+      setErrorMessage(null);
+      if (showNotice) {
+        setStatusNotice(t(m.disconnectedNotice));
+      }
+    },
+    [t],
+  );
+
+  useEffect(() => {
+    return () => {
+      const current = clientRef.current;
+      clientRef.current = null;
+      if (current) {
+        intentionalDisconnectRef.current = true;
+        current.disconnect();
+      }
+    };
+  }, []);
+
+  const roomEventHandlerRef = useRef<(event: RelaySseEvent) => void>(() => {});
+  useEffect(() => {
+    roomEventHandlerRef.current = (event: RelaySseEvent) => {
+      const incoming = parseSseRoomMessage(event);
+      if (!incoming) return;
+      setWorkspace((prev) => {
+        if (prev.selectedRoomId !== incoming.room_id) return prev;
+        return {
+          ...prev,
+          messages: mergeMessage(prev.messages, incoming),
+        };
+      });
+      if (incoming.card && clientRef.current && workspace.tenant) {
+        const tenantId = workspace.tenant.id;
+        void clientRef.current
+          .requestJson<NeedsYouInboxResponse>({
+            method: "GET",
+            path: `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
+          })
+          .then((inbox) => {
+            setWorkspace((prev) => ({
+              ...prev,
+              decisions: Array.isArray(inbox?.decisions) ? inbox.decisions : [],
+            }));
+          })
+          .catch(() => undefined);
+      }
+    };
+  }, [workspace.tenant]);
+
+  useEffect(() => {
+    if (
+      phase !== "connected" ||
+      !activeClient ||
+      !workspace.selectedRoomId ||
+      activeClient.isClosed()
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    let subscription: { close: () => void } | null = null;
+    let cancelled = false;
+
+    void activeClient
+      .openEventStream({
+        path: `/v0/rooms/${encodeURIComponent(workspace.selectedRoomId)}/events`,
+        onEvent: (event) => roomEventHandlerRef.current(event),
+        signal: controller.signal,
+      })
+      .then((sub) => {
+        void sub.done.catch(() => undefined);
+        if (cancelled) {
+          sub.close();
+          return;
+        }
+        subscription = sub;
+        setWorkspace((prev) => ({ ...prev, liveStreamActive: true }));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setWorkspace((prev) => ({ ...prev, liveStreamActive: false }));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      subscription?.close();
+      setWorkspace((prev) =>
+        prev.liveStreamActive ? { ...prev, liveStreamActive: false } : prev,
+      );
+    };
+  }, [activeClient, phase, workspace.selectedRoomId]);
+
+  const handleConnect = async () => {
+    setErrorMessage(null);
+    setStatusNotice(null);
+
+    let parsed: ParsedPairUri;
+    try {
+      parsed = parsePairUri(pairUriInput);
+    } catch (error) {
+      setErrorMessage(classifyConnectionError(error, t));
+      return;
+    }
+
+    intentionalDisconnectRef.current = false;
+    setPhase("connecting");
+
+    try {
+      const client = await RelayMuxClient.connectWithPairUri({
+        pairUri: parsed,
+        deviceName: deviceName.trim() || defaultBrowserDeviceName(),
+        routePreference,
+        pageProtocol,
+        keepaliveIntervalMs,
+        webSocketFactory,
+        onClose: (closeErr) => {
+          if (intentionalDisconnectRef.current) return;
+          if (clientRef.current !== client) return;
+          clientRef.current = null;
+          setActiveClient(null);
+          setPhase("disconnected");
+          setWorkspace(INITIAL_WORKSPACE);
+          setErrorMessage(classifyConnectionError(closeErr, t));
+        },
+      });
+
+      clientRef.current = client;
+      setActiveClient(client);
+      setHostName(client.welcome.name || parsed.name);
+
+      if (client.isPending()) {
+        setConfirmationCode(client.getConfirmationCode());
+        setPhase("pending");
+        void client
+          .waitApproved()
+          .then(async () => {
+            if (clientRef.current !== client) return;
+            setConfirmationCode("");
+            setPhase("connected");
+            await loadWorkspace(client);
+          })
+          .catch(() => undefined);
+      } else {
+        setPhase("connected");
+        await loadWorkspace(client);
+      }
+    } catch (error) {
+      setPhase("disconnected");
+      setErrorMessage(classifyConnectionError(error, t));
+    }
+  };
+
+  const handleSelectRoom = (roomId: string) => {
+    setActivePanel("rooms");
+    setWorkspace((prev) => ({
+      ...prev,
+      selectedRoomId: roomId,
+      messages: prev.selectedRoomId === roomId ? prev.messages : [],
+    }));
+    if (activeClient && !activeClient.isClosed()) {
+      void loadRoomMessages(activeClient, roomId);
+    }
+  };
+
+  const handleSendMessage = async () => {
+    const trimmed = composerText.trim();
+    if (
+      !trimmed ||
+      !activeClient ||
+      !workspace.selectedRoomId ||
+      sendingMessage
+    ) {
+      return;
+    }
+    const roomId = workspace.selectedRoomId;
+    setSendingMessage(true);
+    setErrorMessage(null);
+    try {
+      const created = await activeClient.requestJson<Message>({
+        method: "POST",
+        path: `/v0/rooms/${encodeURIComponent(roomId)}/messages`,
+        body: {
+          message_kind: "conversation",
+          raw_message: trimmed,
+          segments: [{ type: "text", content: trimmed }],
+        },
+      });
+      setComposerText("");
+      if (created && typeof created.id === "string") {
+        setWorkspace((prev) => ({
+          ...prev,
+          messages: mergeMessage(prev.messages, created),
+        }));
+      }
+    } catch {
+      setErrorMessage(t(m.errorSendMessageFailed));
+    } finally {
+      setSendingMessage(false);
+    }
+  };
+
+  const handleComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void handleSendMessage();
+    }
+  };
+
+  const handleDecide = async (
+    decisionId: string,
+    version: number,
+    title: string,
+    action: "approve" | "deny",
+  ) => {
+    if (!activeClient || submittingDecisionId) return;
+    setSubmittingDecisionId(decisionId);
+    setSubmittingAction(action);
+    setErrorMessage(null);
+    setStatusNotice(null);
+    try {
+      const updatedMessage = await activeClient.requestJson<Message>({
+        method: "POST",
+        path: `/v0/decisions/${encodeURIComponent(decisionId)}`,
+        body: {
+          decision: action,
+          expected_version: version,
+        },
+      });
+
+      const nextStatus = action === "approve" ? "approved" : "denied";
+      setWorkspace((prev) => ({
+        ...prev,
+        decisions: prev.decisions.map((item) =>
+          item.decision_id === decisionId
+            ? {
+                ...item,
+                card: {
+                  ...item.card,
+                  status: nextStatus,
+                },
+              }
+            : item,
+        ),
+        messages:
+          updatedMessage && typeof updatedMessage.id === "string"
+            ? mergeMessage(prev.messages, updatedMessage)
+            : prev.messages,
+      }));
+      setStatusNotice(
+        action === "approve"
+          ? t(m.decisionApprovedNotice, { title })
+          : t(m.decisionDeclinedNotice, { title }),
+      );
+    } catch {
+      setErrorMessage(t(m.errorDecisionFailed));
+    } finally {
+      setSubmittingDecisionId(null);
+      setSubmittingAction(null);
+    }
+  };
+
+  const handleRefresh = () => {
+    if (!activeClient || phase !== "connected") return;
+    void loadWorkspace(activeClient, workspace.selectedRoomId);
+  };
+
+  const isDark = theme.resolved === "dark";
+  const toggleTheme = () => {
+    setThemePreference(isDark ? "light" : "dark");
+  };
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-app-canvas text-app-body">
+      <header className="border-b border-app-border bg-app-surface px-4 py-3 sm:px-6">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex size-8 items-center justify-center rounded-lg border border-app-border bg-app-surface-soft text-app-ink">
+                <Icon icon={SquareLock02Icon} size={16} />
+              </span>
+              <span className="text-sm font-semibold text-app-ink">
+                {t(m.pageTitle)}
+              </span>
+            </div>
+
+            {activeClient ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className="inline-flex items-center gap-1.5 rounded-full bg-app-status-success-surface px-2.5 py-0.5 text-xs font-medium text-app-status-success-text"
+                  data-testid="e2ee-lock-badge"
+                >
+                  <Icon icon={Shield01Icon} size={13} />
+                  <span>{t(m.e2eeLockedBadge)}</span>
+                </span>
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-0.5 text-xs font-medium text-app-ink"
+                  data-testid="route-tier-badge"
+                >
+                  <Icon
+                    icon={
+                      activeClient.routeTier === "relay"
+                        ? Globe02Icon
+                        : LaptopIcon
+                    }
+                    size={13}
+                  />
+                  <span>{routeTierLabel(activeClient.routeTier, t)}</span>
+                </span>
+                {hostName ? (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-0.5 text-xs text-app-muted">
+                    <Icon icon={ComputerIcon} size={13} />
+                    <span>{hostName}</span>
+                  </span>
+                ) : null}
+              </div>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-0.5 text-xs text-app-muted">
+                <Icon icon={Shield01Icon} size={13} />
+                <span>{t(m.e2eeReadyBadge)}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {phase === "connected" ? (
+              <Button onClick={handleRefresh} size="compact" tone="secondary">
+                <Icon icon={RefreshIcon} size={14} />
+                <span>{t(m.refreshButton)}</span>
+              </Button>
+            ) : null}
+
+            {activeClient ? (
+              <Button
+                onClick={() => wipeAndResetSession(true)}
+                size="compact"
+                tone="danger"
+              >
+                <Icon icon={Logout01Icon} size={14} />
+                <span>{t(m.disconnectButton)}</span>
+              </Button>
+            ) : null}
+
+            <Button
+              aria-label={isDark ? t(m.themeLight) : t(m.themeDark)}
+              onClick={toggleTheme}
+              size="compactIcon"
+              tone="ghost"
+            >
+              <Icon icon={isDark ? Sun03Icon : Moon02Icon} size={15} />
+            </Button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-4 py-6 sm:px-6">
+        {statusNotice ? (
+          <div
+            className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-app-border bg-app-status-success-surface px-4 py-2.5 text-xs font-medium text-app-status-success-text"
+            role="status"
+          >
+            <div className="flex items-center gap-2">
+              <Icon icon={Tick02Icon} size={15} />
+              <span>{statusNotice}</span>
+            </div>
+            <button
+              aria-label={t(m.dismissNotice)}
+              className="rounded-md p-1 opacity-75 hover:opacity-100"
+              data-voice-close=""
+              onClick={() => setStatusNotice(null)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={13} />
+            </button>
+          </div>
+        ) : null}
+
+        {errorMessage ? (
+          <div
+            className="mb-4 flex items-center gap-2 rounded-xl border border-app-danger-border bg-app-status-danger-surface px-4 py-2.5 text-xs font-medium text-app-danger"
+            role="alert"
+          >
+            <Icon icon={AlertCircleIcon} size={15} />
+            <span>{errorMessage}</span>
+          </div>
+        ) : null}
+
+        {phase === "disconnected" || phase === "connecting" ? (
+          <section className="mx-auto my-auto w-full max-w-xl">
+            <div className="rounded-2xl border border-app-border bg-app-surface p-6 shadow-sm sm:p-8">
+              <div className="mb-6">
+                <h1 className="text-xl font-semibold tracking-tight text-app-ink">
+                  {t(m.connectCardTitle)}
+                </h1>
+                <p className="mt-1.5 text-sm text-app-muted">
+                  {t(m.pageSubtitle)}
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label
+                    className="mb-1.5 block text-xs font-medium text-app-ink"
+                    htmlFor="remote-pair-uri"
+                  >
+                    {t(m.pairUriLabel)}
+                  </label>
+                  <textarea
+                    className="min-h-24 w-full resize-y rounded-xl border border-app-border bg-app-canvas px-3.5 py-2.5 font-mono text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                    disabled={phase === "connecting"}
+                    id="remote-pair-uri"
+                    onChange={(event) => {
+                      setPairUriInput(event.target.value);
+                      if (errorMessage) setErrorMessage(null);
+                    }}
+                    placeholder={t(m.pairUriPlaceholder)}
+                    rows={3}
+                    value={pairUriInput}
+                  />
+                  <p className="mt-1.5 text-xs text-app-muted">
+                    {t(m.connectCardHint)}
+                  </p>
+                </div>
+
+                {previewParsed ? (
+                  <div className="rounded-xl border border-app-border bg-app-surface-soft px-3.5 py-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-app-ink">
+                        {t(m.previewHost, { name: previewParsed.name })}
+                      </span>
+                      <span className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 font-mono text-app-muted">
+                        {t(m.previewHostId, {
+                          hostId: previewParsed.hostId.slice(0, 10),
+                        })}
+                      </span>
+                      {previewParsed.relays.length > 0 ? (
+                        <span className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-app-muted">
+                          {t(m.previewRelays, {
+                            count: previewParsed.relays.length,
+                          })}
+                        </span>
+                      ) : null}
+                      {previewParsed.lan.length +
+                        previewParsed.tailscale.length >
+                      0 ? (
+                        <span className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-app-muted">
+                          {t(m.previewLan, {
+                            count:
+                              previewParsed.lan.length +
+                              previewParsed.tailscale.length,
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
+                    {previewExpired ? (
+                      <p className="mt-2 text-app-warning">
+                        {t(m.previewExpiredWarning)}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label
+                      className="mb-1.5 block text-xs font-medium text-app-ink"
+                      htmlFor="remote-device-name"
+                    >
+                      {t(m.deviceNameLabel)}
+                    </label>
+                    <input
+                      className="h-9 w-full rounded-lg border border-app-border bg-app-canvas px-3 text-xs text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                      disabled={phase === "connecting"}
+                      id="remote-device-name"
+                      maxLength={80}
+                      onChange={(event) => setDeviceName(event.target.value)}
+                      placeholder={t(m.deviceNamePlaceholder)}
+                      type="text"
+                      value={deviceName}
+                    />
+                  </div>
+
+                  <div>
+                    <span className="mb-1.5 block text-xs font-medium text-app-ink">
+                      {t(m.routePreferenceLabel)}
+                    </span>
+                    <div
+                      aria-label={t(m.routePreferenceLabel)}
+                      className="grid grid-cols-3 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
+                      role="radiogroup"
+                    >
+                      {(
+                        [
+                          ["auto", t(m.routeAuto)],
+                          ["relay", t(m.routeRelayOnly)],
+                          ["lan", t(m.routeLanOnly)],
+                        ] as const
+                      ).map(([value, label]) => {
+                        const checked = routePreference === value;
+                        return (
+                          <button
+                            aria-checked={checked}
+                            className={
+                              checked
+                                ? "rounded-md bg-app-surface px-2 py-1 text-xs font-medium text-app-ink shadow-sm"
+                                : "rounded-md px-2 py-1 text-xs text-app-muted hover:text-app-ink"
+                            }
+                            disabled={phase === "connecting"}
+                            key={value}
+                            onClick={() => setRoutePreference(value)}
+                            role="radio"
+                            type="button"
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                <Button
+                  className="w-full"
+                  disabled={!pairUriInput.trim()}
+                  loading={phase === "connecting"}
+                  onClick={() => void handleConnect()}
+                  size="large"
+                  tone="primary"
+                >
+                  <Icon icon={SquareLock02Icon} size={15} />
+                  <span>
+                    {phase === "connecting"
+                      ? t(m.connectingButton)
+                      : t(m.connectButton)}
+                  </span>
+                </Button>
+              </div>
+
+              <div className="mt-6 flex items-start gap-2.5 border-t border-app-border pt-4 text-xs text-app-muted">
+                <Icon
+                  className="mt-0.5 shrink-0 text-app-ink"
+                  icon={Shield01Icon}
+                  size={15}
+                />
+                <p className="leading-relaxed">{t(m.securityFooter)}</p>
+              </div>
+            </div>
+          </section>
+        ) : phase === "pending" ? (
+          <section className="mx-auto my-auto w-full max-w-md">
+            <div className="rounded-2xl border border-app-border bg-app-surface p-6 text-center shadow-sm sm:p-8">
+              <div className="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl bg-app-accent-surface text-app-accent-text">
+                <Icon icon={SquareLock02Icon} size={22} />
+              </div>
+              <h1 className="text-lg font-semibold text-app-ink">
+                {t(m.pendingTitle)}
+              </h1>
+              <p className="mt-1.5 text-sm text-app-muted">
+                {t(m.pendingSubtitle, { host: hostName || "Desktop" })}
+              </p>
+
+              <div className="mt-6 rounded-xl border border-app-border bg-app-surface-soft px-4 py-5">
+                <p className="text-xs font-medium text-app-muted">
+                  {t(m.pendingCodeLabel)}
+                </p>
+                <p
+                  className="mt-2 font-mono text-2xl font-semibold tracking-wider text-app-ink"
+                  data-testid="pending-confirmation-code"
+                >
+                  {confirmationCode}
+                </p>
+              </div>
+
+              <div
+                className="mt-5 flex items-center justify-center gap-2 text-xs text-app-muted"
+                role="status"
+              >
+                <Spinner size={14} />
+                <span>{t(m.pendingWaitingStatus)}</span>
+              </div>
+
+              <div className="mt-6">
+                <Button
+                  className="w-full"
+                  onClick={() => wipeAndResetSession(true)}
+                  tone="secondary"
+                >
+                  {t(m.pendingCancelButton)}
+                </Button>
+              </div>
+            </div>
+          </section>
+        ) : (
+          <div className="grid flex-1 grid-cols-1 gap-4 lg:grid-cols-[264px_minmax(0,1fr)]">
+            <aside className="flex flex-col gap-3 rounded-2xl border border-app-border bg-app-surface p-3">
+              <div className="border-b border-app-border pb-3">
+                <p className="text-xs text-app-muted">{t(m.workspaceLabel)}</p>
+                <p className="mt-0.5 truncate text-sm font-semibold text-app-ink">
+                  {workspace.tenant?.name || hostName}
+                </p>
+              </div>
+
+              <div
+                className="grid grid-cols-2 gap-1 rounded-lg border border-app-border bg-app-surface-soft p-1"
+                role="tablist"
+              >
+                <button
+                  aria-selected={activePanel === "rooms"}
+                  className={
+                    activePanel === "rooms"
+                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
+                  }
+                  onClick={() => setActivePanel("rooms")}
+                  role="tab"
+                  type="button"
+                >
+                  <Icon className="shrink-0" icon={Message01Icon} size={13} />
+                  <span>{t(m.tabRooms)}</span>
+                  <span className="shrink-0 rounded-full bg-app-surface-soft px-1.5 text-2xs text-app-muted">
+                    {workspace.rooms.length}
+                  </span>
+                </button>
+                <button
+                  aria-selected={activePanel === "needs-you"}
+                  className={
+                    activePanel === "needs-you"
+                      ? "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md bg-app-surface px-2 py-1.5 text-xs font-medium text-app-ink shadow-sm"
+                      : "inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-app-muted hover:text-app-ink"
+                  }
+                  onClick={() => setActivePanel("needs-you")}
+                  role="tab"
+                  type="button"
+                >
+                  <Icon
+                    className="shrink-0"
+                    icon={Notification01Icon}
+                    size={13}
+                  />
+                  <span>{t(m.tabNeedsYou)}</span>
+                  {pendingDecisions.length > 0 ? (
+                    <span className="shrink-0 rounded-full bg-primary px-1.5 text-2xs font-semibold text-primary-foreground">
+                      {pendingDecisions.length}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
+
+              {workspace.loadingRooms ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs text-app-muted">
+                  <Spinner size={14} />
+                  <span>{t(m.messagesLoading)}</span>
+                </div>
+              ) : workspace.rooms.length === 0 ? (
+                <p className="px-2 py-6 text-center text-xs text-app-muted">
+                  {t(m.roomsEmpty)}
+                </p>
+              ) : (
+                <ul className="space-y-1 overflow-y-auto">
+                  {workspace.rooms.map((room) => {
+                    const selected =
+                      activePanel === "rooms" &&
+                      workspace.selectedRoomId === room.id;
+                    return (
+                      <li key={room.id}>
+                        <button
+                          aria-current={selected ? "page" : undefined}
+                          className={
+                            selected
+                              ? "flex w-full flex-col gap-0.5 rounded-xl bg-app-selected px-3 py-2 text-left ring-1 ring-app-border"
+                              : "flex w-full flex-col gap-0.5 rounded-xl px-3 py-2 text-left transition-colors hover:bg-app-hover"
+                          }
+                          onClick={() => handleSelectRoom(room.id)}
+                          type="button"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-medium text-app-ink">
+                              {room.name}
+                            </span>
+                            {room.unread_message_count > 0 ? (
+                              <span className="shrink-0 rounded-full bg-app-accent-surface px-1.5 py-0.5 text-2xs font-medium text-app-accent-text">
+                                {t(m.unreadCount, {
+                                  count: room.unread_message_count,
+                                })}
+                              </span>
+                            ) : null}
+                          </div>
+                          {room.latest_message?.raw_message ? (
+                            <span className="truncate text-2xs text-app-muted">
+                              {room.latest_message.raw_message}
+                            </span>
+                          ) : null}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </aside>
+
+            <section className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-app-border bg-app-surface">
+              {activePanel === "rooms" && pendingDecisions.length > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-accent-border bg-app-accent-surface px-4 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-medium text-app-accent-text">
+                    <Icon icon={Notification01Icon} size={14} />
+                    <span>
+                      {t(m.needsYouBanner, { count: pendingDecisions.length })}
+                    </span>
+                  </div>
+                  <Button
+                    onClick={() => setActivePanel("needs-you")}
+                    size="compact"
+                    tone="primary"
+                  >
+                    {t(m.needsYouOpenAction)}
+                  </Button>
+                </div>
+              ) : null}
+
+              {activePanel === "needs-you" ? (
+                <div className="flex flex-1 flex-col p-5">
+                  <div className="mb-4 flex items-center justify-between gap-2 border-b border-app-border pb-3">
+                    <h2 className="text-base font-semibold text-app-ink">
+                      {t(m.needsYouHeading)}
+                    </h2>
+                    <span className="text-xs text-app-muted">
+                      {pendingDecisions.length}
+                    </span>
+                  </div>
+
+                  {workspace.decisions.length === 0 ? (
+                    <div className="flex flex-1 flex-col items-center justify-center py-12 text-center">
+                      <Icon
+                        className="mb-2 text-app-status-success-text"
+                        icon={Tick02Icon}
+                        size={24}
+                      />
+                      <p className="text-sm text-app-muted">
+                        {t(m.needsYouEmpty)}
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-3">
+                      {workspace.decisions.map((item) => {
+                        const isPending = item.card.status === "pending";
+                        const isBusy =
+                          submittingDecisionId === item.decision_id;
+                        return (
+                          <li
+                            className="rounded-xl border border-app-border bg-app-surface-soft p-4"
+                            key={item.decision_id}
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-semibold text-app-ink">
+                                    {item.card.title}
+                                  </span>
+                                  <span className="rounded-full border border-app-border bg-app-surface px-2 py-0.5 text-2xs font-medium text-app-muted">
+                                    {formatDecisionStatus(item.card.status, t)}
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-app-muted">
+                                  <span>
+                                    {t(m.needsYouRequestedBy, {
+                                      name: item.card.requester.display_name,
+                                    })}
+                                  </span>
+                                  <span>
+                                    {t(m.needsYouRoomLabel, {
+                                      room: item.room_name,
+                                    })}
+                                  </span>
+                                </div>
+                                {item.card.outcome ? (
+                                  <p className="mt-2 text-xs text-app-body">
+                                    {item.card.outcome}
+                                  </p>
+                                ) : null}
+                              </div>
+
+                              {isPending ? (
+                                <div className="flex shrink-0 items-center gap-2">
+                                  <Button
+                                    data-voice-risk="confirm"
+                                    disabled={Boolean(submittingDecisionId)}
+                                    loading={
+                                      isBusy && submittingAction === "approve"
+                                    }
+                                    onClick={() =>
+                                      void handleDecide(
+                                        item.decision_id,
+                                        item.card.version,
+                                        item.card.title,
+                                        "approve",
+                                      )
+                                    }
+                                    size="compact"
+                                    tone="primary"
+                                  >
+                                    <Icon icon={Tick02Icon} size={14} />
+                                    <span>
+                                      {isBusy && submittingAction === "approve"
+                                        ? t(m.approvingButton)
+                                        : t(m.approveButton)}
+                                    </span>
+                                  </Button>
+                                  <Button
+                                    data-voice-risk="confirm"
+                                    disabled={Boolean(submittingDecisionId)}
+                                    loading={
+                                      isBusy && submittingAction === "deny"
+                                    }
+                                    onClick={() =>
+                                      void handleDecide(
+                                        item.decision_id,
+                                        item.card.version,
+                                        item.card.title,
+                                        "deny",
+                                      )
+                                    }
+                                    size="compact"
+                                    tone="danger"
+                                  >
+                                    <Icon icon={Cancel01Icon} size={14} />
+                                    <span>
+                                      {isBusy && submittingAction === "deny"
+                                        ? t(m.decliningButton)
+                                        : t(m.declineButton)}
+                                    </span>
+                                  </Button>
+                                </div>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              ) : !selectedRoom ? (
+                <div className="flex flex-1 items-center justify-center p-10 text-sm text-app-muted">
+                  {t(m.roomsSelectPrompt)}
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-app-border px-5 py-3.5">
+                    <div className="min-w-0">
+                      <h2 className="truncate text-sm font-semibold text-app-ink">
+                        {selectedRoom.name}
+                      </h2>
+                      {selectedRoom.description ? (
+                        <p className="truncate text-xs text-app-muted">
+                          {selectedRoom.description}
+                        </p>
+                      ) : null}
+                    </div>
+                    {workspace.liveStreamActive ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-app-status-success-surface px-2.5 py-0.5 text-2xs font-medium text-app-status-success-text">
+                        <Icon icon={SquareLock02Icon} size={11} />
+                        <span>{t(m.liveSyncBadge)}</span>
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex-1 space-y-3 overflow-y-auto px-5 py-4">
+                    {workspace.loadingMessages ? (
+                      <div className="flex items-center justify-center gap-2 py-12 text-xs text-app-muted">
+                        <Spinner size={15} />
+                        <span>{t(m.messagesLoading)}</span>
+                      </div>
+                    ) : workspace.messages.length === 0 ? (
+                      <p className="py-12 text-center text-xs text-app-muted">
+                        {t(m.messagesEmpty)}
+                      </p>
+                    ) : (
+                      workspace.messages.map((message) => {
+                        const card = message.card;
+                        const isCardPending = card?.status === "pending";
+                        const isCardBusy =
+                          card && submittingDecisionId === card.decision_id;
+                        return (
+                          <article
+                            className="rounded-xl border border-app-border bg-app-surface-soft px-4 py-3"
+                            key={message.id}
+                          >
+                            <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2">
+                                <span className="font-semibold text-app-ink">
+                                  {message.author.display_name}
+                                </span>
+                                <span className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-2xs text-app-muted">
+                                  {message.author.kind === "agent"
+                                    ? t(m.messageAuthorAgent)
+                                    : t(m.messageAuthorHuman)}
+                                </span>
+                              </div>
+                              <time
+                                className="text-2xs text-app-muted"
+                                dateTime={message.created_at}
+                              >
+                                {formatDateTime(
+                                  message.created_at,
+                                  undefined,
+                                  formatLocale(),
+                                )}
+                              </time>
+                            </div>
+                            {message.raw_message ? (
+                              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-app-body">
+                                {message.raw_message}
+                              </p>
+                            ) : null}
+                            {card ? (
+                              <div className="mt-2.5 rounded-lg border border-app-border bg-app-surface p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-app-ink">
+                                    {card.title}
+                                  </span>
+                                  <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-2xs text-app-muted">
+                                    {formatDecisionStatus(card.status, t)}
+                                  </span>
+                                </div>
+                                {isCardPending ? (
+                                  <div className="mt-2.5 flex items-center gap-2">
+                                    <Button
+                                      data-voice-risk="confirm"
+                                      disabled={Boolean(submittingDecisionId)}
+                                      loading={
+                                        Boolean(isCardBusy) &&
+                                        submittingAction === "approve"
+                                      }
+                                      onClick={() =>
+                                        void handleDecide(
+                                          card.decision_id,
+                                          card.version,
+                                          card.title,
+                                          "approve",
+                                        )
+                                      }
+                                      size="compact"
+                                      tone="primary"
+                                    >
+                                      {t(m.approveButton)}
+                                    </Button>
+                                    <Button
+                                      data-voice-risk="confirm"
+                                      disabled={Boolean(submittingDecisionId)}
+                                      loading={
+                                        Boolean(isCardBusy) &&
+                                        submittingAction === "deny"
+                                      }
+                                      onClick={() =>
+                                        void handleDecide(
+                                          card.decision_id,
+                                          card.version,
+                                          card.title,
+                                          "deny",
+                                        )
+                                      }
+                                      size="compact"
+                                      tone="danger"
+                                    >
+                                      {t(m.declineButton)}
+                                    </Button>
+                                  </div>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </article>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="border-t border-app-border bg-app-surface-soft p-3">
+                    <div className="flex items-end gap-2">
+                      <textarea
+                        aria-label={t(m.composerLabel)}
+                        className="min-h-10 max-h-32 flex-1 resize-none rounded-xl border border-app-border bg-app-surface px-3 py-2 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:ring-2 focus-visible:ring-ring"
+                        disabled={sendingMessage}
+                        onChange={(event) =>
+                          setComposerText(event.target.value)
+                        }
+                        onKeyDown={handleComposerKeyDown}
+                        placeholder={t(m.composerPlaceholder, {
+                          room: selectedRoom.name,
+                        })}
+                        rows={1}
+                        value={composerText}
+                      />
+                      <Button
+                        data-voice-risk="never"
+                        disabled={!composerText.trim() || sendingMessage}
+                        loading={sendingMessage}
+                        onClick={() => void handleSendMessage()}
+                        tone="primary"
+                      >
+                        <Icon icon={SentIcon} size={14} />
+                        <span>
+                          {sendingMessage
+                            ? t(m.sendingButton)
+                            : t(m.sendButton)}
+                        </span>
+                      </Button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </section>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}

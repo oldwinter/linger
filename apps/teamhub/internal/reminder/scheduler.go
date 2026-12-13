@@ -27,6 +27,9 @@ const (
 // fireOccurrence delivers one scheduled occurrence and enqueues the next one in
 // the same transaction. found is false when the occurrence is stale or skipped.
 func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt time.Time) (ScheduleResult, bool, error) {
+	if s.isPaused() {
+		return ScheduleResult{}, false, nil
+	}
 	// Evaluate an optional precheck command outside the row lock so slow
 	// external checks never hold PostgreSQL locks.
 	var precheckRan bool

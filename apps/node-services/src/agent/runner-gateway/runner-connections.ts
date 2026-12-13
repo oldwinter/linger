@@ -47,6 +47,7 @@ import {
   FIRST_ROUTINE_PRECHECK_COMPUTER_VERSION,
   FIRST_LOOK_AROUND_PROBE_COMPUTER_VERSION,
   FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION,
+  FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -1242,6 +1243,22 @@ export class RunnerConnections {
       isComputerVersionAtLeast(
         connection.hello.daemon_version,
         FIRST_MODEL_INVOKE_DELTA_COMPUTER_VERSION,
+      )
+    );
+  }
+
+  /** Whether the Computer on this connection decodes `queue_wait_ms` and local health tuning commands. */
+  supportsLocalHealthTuning(
+    runnerId: string,
+    connectionEpoch: number,
+  ): boolean {
+    const connection = this.#connections.get(runnerId);
+    return (
+      isServingConnection(connection) &&
+      connection.connectionEpoch === connectionEpoch &&
+      isComputerVersionAtLeast(
+        connection.hello.daemon_version,
+        FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION,
       )
     );
   }

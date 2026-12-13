@@ -1,0 +1,274 @@
+tenantLocalHealthSummary:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getTenantLocalHealthSummary
+    summary: Read lightweight tenant-wide local model health summaries across owned Local Computers.
+    responses:
+      "200":
+        description: Tenant-wide local model health summary rollup.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/TenantLocalHealthSummaryResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+localComputerHealthOverview:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Computers]
+    operationId: getLocalHealthOverview
+    summary: Read full local model health overview, latest report, tuning snapshots, verification state, and policy for one Local Computer.
+    responses:
+      "200":
+        description: Full local model health overview for the requested Local Computer.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/LocalHealthOverviewResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerHealthRun:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: runLocalHealthCheckup
+    summary: Run an on-demand local deterministic model health checkup on an owned Local Computer.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-health.yaml#/components/schemas/RunLocalHealthCheckupRequest"
+    responses:
+      "200":
+        description: Newly generated local health checkup report and refreshed overview.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/RunLocalHealthCheckupResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerHealthApply:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: applyLocalHealthTuning
+    summary: Apply selected local health tuning findings atomically with a rollback snapshot and post-tuning verification window.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-health.yaml#/components/schemas/ApplyLocalHealthTuningRequest"
+    responses:
+      "200":
+        description: Recorded tuning snapshot, optional verification handle, and reload metadata.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/ApplyLocalHealthTuningResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/local-health.yaml#/components/responses/LocalHealthApplyConflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerHealthRollback:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: rollbackLocalHealthTuning
+    summary: Roll back a previously applied local health tuning snapshot with manual drift protection.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-health.yaml#/components/schemas/RollbackLocalHealthTuningRequest"
+    responses:
+      "200":
+        description: Updated snapshot status and lists of restored and skipped parameter keys.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/RollbackLocalHealthTuningResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/local-health.yaml#/components/responses/LocalHealthRollbackConflict"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerHealthDismiss:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Computers]
+    operationId: dismissLocalHealthFinding
+    summary: Snooze, dismiss, or mark viewed a local model health report or finding.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-health.yaml#/components/schemas/DismissLocalHealthFindingRequest"
+    responses:
+      "200":
+        description: Updated report status and optional mute expiry timestamp.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/DismissLocalHealthFindingResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+localComputerHealthPolicy:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: computerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local Computers]
+    operationId: updateLocalHealthPolicy
+    summary: Update local model health checkup cadence, verification window, and future auto-apply policy on one Local Computer.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/local-health.yaml#/components/schemas/LocalHealthPolicyPatch"
+    responses:
+      "200":
+        description: Updated local model health policy.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/local-health.yaml#/components/schemas/UpdateLocalHealthPolicyResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "502":
+        $ref: "../components/common.yaml#/components/responses/BadGateway"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"

@@ -65,6 +65,8 @@ tags:
     description: Human-private monthly perforated receipt stubs, single cross-time slow flashback cards, and silent 14-day undercurrent observations with permanent secret and path redaction.
   - name: Personal Pulse
     description: Local-first Moments editorial editions, Ideas signal alchemy desk, and Host-Verified Autonomous Goals wired to Work Items, Proactive Rules, and Another Me.
+  - name: Local Mirror & Recovery
+    description: Human-readable local Agent Vault Mirror with secret redaction, explicit external-edit apply-back, and reversible Local Recovery time-machine snapshots.
   - name: Enterprise
     description: On-premises Team Edition organization governance, offline Ed25519 licensing, RBAC and offboarding, SSO/OIDC/LDAP providers, security policy locks, tamper-evident audit exports, and shared inference pool.
   - name: Companion
@@ -1982,6 +1984,144 @@ paths:
           $ref: '../components/common.yaml#/components/responses/BadGateway'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    get:
+      tags: [Local Computers]
+      operationId: listLocalComputerLocalVaults
+      summary: List mounted Obsidian Vaults and local Markdown folders on an owned Local Computer.
+      responses:
+        '200':
+          description: Current local vault list view (with online/supported status).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultListView'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/search:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: searchLocalComputerLocalVaults
+      summary: Execute a live FTS5 test search across locally mounted Obsidian Vaults on an owned Local Computer.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultSearchRequest'
+      responses:
+        '200':
+          description: Ranked bounded note excerpts with line numbers and tags.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultSearchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/reindex:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+    post:
+      tags: [Local Computers]
+      operationId: reindexLocalComputerLocalVaults
+      summary: Trigger an incremental or full FTS5 reindex for one or all mounted vaults on an owned Local Computer.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultReindexRequest'
+      responses:
+        '200':
+          description: Per-vault reindex summary statistics.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultReindexResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-vaults/{vaultId}/access:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/ComputerId'
+      - name: vaultId
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^lvlt_[A-Za-z0-9_-]{8,64}$'
+    patch:
+      tags: [Local Computers]
+      operationId: updateLocalComputerLocalVaultAccess
+      summary: Update the access mode (read_only or controlled append_inbox subpath) for one mounted local vault.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultAccessUpdateRequest'
+      responses:
+        '200':
+          description: Updated local vault status.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/local-vaults.yaml#/components/schemas/LocalVaultStatusItem'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '../components/common.yaml#/components/responses/Forbidden'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '409':
+          $ref: '../components/common.yaml#/components/responses/Conflict'
+        '502':
+          $ref: '../components/common.yaml#/components/responses/BadGateway'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -2031,6 +2171,20 @@ paths:
           $ref: '../components/common.yaml#/components/responses/Unauthenticated'
         '404':
           $ref: '../components/common.yaml#/components/responses/NotFound'
+  /v0/tenants/{tenantId}/local-health/summary:
+    $ref: '../paths/teamhub-public-local-health.yaml#/tenantLocalHealthSummary'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthOverview'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/run:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthRun'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/apply:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthApply'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/rollback:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthRollback'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/dismiss:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthDismiss'
+  /v0/tenants/{tenantId}/local-computers/{computerId}/local-health/policy:
+    $ref: '../paths/teamhub-public-local-health.yaml#/localComputerHealthPolicy'
   /v0/tenants/{tenantId}/local-computers/{computerId}/system-telemetry/perf-rollup:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/localComputerPerfRollup'
   /v0/tenants/{tenantId}/local-computers/{computerId}/local-benchmarks/runs:
@@ -5056,6 +5210,10 @@ paths:
     $ref: '../paths/teamhub-public-url-preview.yaml#/framing'
   /v0/local/network-activity:
     $ref: '../paths/teamhub-public-network-activity.yaml#/activity'
+  /v0/local/airgap:
+    $ref: '../paths/teamhub-public-airgap.yaml#/airgap'
+  /v0/local/runtime-modules:
+    $ref: '../paths/teamhub-public-airgap.yaml#/runtimeModules'
   /v0/web-search/backends:
     $ref: '../paths/teamhub-public-web-search.yaml#/backends'
   /v0/web-search/backends/{backend}/key:
@@ -7474,6 +7632,30 @@ paths:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoal'
   /v0/tenants/{tenantId}/personal-pulse/goals/{goalId}/spawn-work-item:
     $ref: '../paths/teamhub-public-personal-pulse.yaml#/tenantPersonalGoalSpawnWorkItem'
+  /v0/tenants/{tenantId}/vault-mirror/status:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorStatus'
+  /v0/tenants/{tenantId}/vault-mirror/settings:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorSettings'
+  /v0/tenants/{tenantId}/vault-mirror/sync:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorSync'
+  /v0/tenants/{tenantId}/vault-mirror/tree:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorTree'
+  /v0/tenants/{tenantId}/vault-mirror/file:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorFile'
+  /v0/tenants/{tenantId}/vault-mirror/apply:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorApply'
+  /v0/tenants/{tenantId}/vault-mirror/discard:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorDiscard'
+  /v0/tenants/{tenantId}/vault-mirror/archive:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/vaultMirrorArchive'
+  /v0/tenants/{tenantId}/recovery/snapshots:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshots'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotById'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/diff:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotDiff'
+  /v0/tenants/{tenantId}/recovery/snapshots/{snapshotId}/restore:
+    $ref: '../paths/teamhub-public-vault-mirror-recovery.yaml#/recoverySnapshotRestore'
   /v0/tenants/{tenantId}/companion/status:
     $ref: '../paths/teamhub-public-companion.yaml#/status'
   /v0/tenants/{tenantId}/companion/config:

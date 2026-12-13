@@ -69,8 +69,8 @@ type OperationSpec struct {
 	Environment                             map[string]string
 	ExtraArgs                               []string
 	CustomArgs                              []string
-	MCPConfig                               json.RawMessage
-	MCPRelays                               json.RawMessage
+	MCPConfig, MCPRelays                    json.RawMessage
+	LocalVaultIDs                           []string
 	MCPReady                                func(context.Context) error
 	TrustedLocalMCPTools                    []string
 	// LocalEvidence describes the target of a local browser or desktop
@@ -462,6 +462,9 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
 			return nil, err
 		}
+	}
+	if execution := airgapBlockedExecution(spec); execution != nil {
+		return execution, nil
 	}
 	if spec.OperationKind == "run.start" && spec.ExternalGateway == nil && e.QuotaCooldown != nil && IsSubscriptionRuntime(spec.Provider) {
 		scopeKey, active, cooling := activeQuotaCooldownForSpec(e.QuotaCooldown, spec, e.antigravityCredentialFingerprint())

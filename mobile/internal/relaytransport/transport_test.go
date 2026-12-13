@@ -3,6 +3,8 @@ package relaytransport
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -786,4 +788,211 @@ func TestRelaySPKIPinningDualRotationAndTLSDowngrade(t *testing.T) {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
 	})
+}
+
+func TestTransportThreeTierDowngradePinningTryLANUpgradeAndDiagnostics(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayStaticPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalRelayStatic := EncodeKey(relayStaticPub)
+	welcomeRelayPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalWelcomeStatic := EncodeKey(welcomeRelayPub)
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	// 1. Companion Relay TLS server (pinned with SPKIPins + StaticPublicKey).
+	relayGW := &mockGatewayServer{
+		key:     hostKey,
+		handler: okHandler,
+		welcomeRelays: []RelayEndpoint{{
+			ID:              "relay_backup",
+			URL:             "wss://backup.lingerx.cloud",
+			Label:           "Backup Relay",
+			StaticPublicKey: canonicalWelcomeStatic,
+		}},
+	}
+	relaySrv := relayGW.startTLS(t, nil)
+	relayWSS := "wss" + strings.TrimPrefix(relaySrv.URL, "https")
+	relayPin := ComputeSPKIPin(relaySrv.Certificate().RawSubjectPublicKeyInfo)
+
+	// 2. Tailscale mock server that will later go offline to force Relay downgrade.
+	tsGW := &mockGatewayServer{key: hostKey, handler: okHandler}
+	tsSrv := tsGW.start(t)
+	tsWS := "ws" + strings.TrimPrefix(tsSrv.URL, "http")
+
+	// 3. Closed LAN endpoint initially unreachable, then a live LAN server later.
+	deadLANSrv := httptest.NewServer(http.NotFoundHandler())
+	deadLANWS := "ws" + strings.TrimPrefix(deadLANSrv.URL, "http")
+	deadLANSrv.Close()
+
+	var (
+		eventsMu sync.Mutex
+		events   []RouteEvent
+		rttCount atomic.Int32
+	)
+
+	// Reject malformed static public key in config.
+	if _, err := NewTransport(TransportConfig{
+		HostPublicKey:         hostKey.Public,
+		PhoneKey:              phoneKey,
+		RelayEndpoints:        []string{relayWSS},
+		RelayStaticPublicKeys: map[string]string{relayWSS: "bad-key"},
+	}); err == nil {
+		t.Fatal("expected NewTransport to reject malformed RelayStaticPublicKeys")
+	}
+
+	tr, err := NewTransport(TransportConfig{
+		HostPublicKey:         hostKey.Public,
+		PhoneKey:              phoneKey,
+		LANEndpoints:          []string{deadLANWS},
+		TailscaleEndpoints:    []string{tsWS},
+		RelayEndpoints:        []string{relayWSS},
+		RelaySPKIPins:         map[string][]string{relayWSS: {relayPin}},
+		RelayStaticPublicKeys: map[string]string{relayWSS: canonicalRelayStatic},
+		PreferredRoute:        RouteAuto,
+		DialTimeout:           800 * time.Millisecond,
+		KeepaliveInterval:     -1,
+		OnRouteEvent: func(ev RouteEvent) {
+			eventsMu.Lock()
+			events = append(events, ev)
+			eventsMu.Unlock()
+		},
+		OnRTTUpdated: func(rtt time.Duration) {
+			if rtt >= 0 {
+				rttCount.Add(1)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	defer func() { _ = tr.Close() }()
+
+	if got := tr.StaticPublicKeyFor(relayWSS); got != canonicalRelayStatic {
+		t.Fatalf("StaticPublicKeyFor = %q, want %q", got, canonicalRelayStatic)
+	}
+	if pins := tr.SPKIPinsFor(relayWSS); len(pins) != 1 || pins[0] != relayPin {
+		t.Fatalf("SPKIPinsFor = %v, want [%s]", pins, relayPin)
+	}
+
+	// Step A: LAN unreachable -> auto-failover to Tailscale.
+	sess, err := tr.EnsureConnected(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureConnected (LAN->Tailscale): %v", err)
+	}
+	diag := tr.Diagnostics()
+	if diag.ActiveTier != RouteTailscale || diag.RelayHost != "" || !diag.EndToEndEncrypted {
+		t.Fatalf("expected Tailscale active diagnostics, got %+v", diag)
+	}
+	if diag.DowngradeCount != 1 || diag.LastTransition == nil || diag.LastTransition.Reason != "auto_failover" {
+		t.Fatalf("expected initial LAN->Tailscale auto_failover downgrade, got %+v", diag)
+	}
+
+	// Measure live RTT via control ping/pong.
+	if _, err := sess.MeasureRTT(context.Background()); err != nil {
+		t.Fatalf("MeasureRTT: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for rttCount.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rttCount.Load() == 0 {
+		t.Fatal("expected OnRTTUpdated to fire on control pong")
+	}
+
+	// Step B: Tailscale drops -> automatic downgrade to pinned Companion Relay.
+	tsSrv.Close()
+	_ = sess.Close()
+	client := &http.Client{Transport: tr}
+	resp, err := client.Get("http://mobile.invalid/v0/me")
+	if err != nil {
+		t.Fatalf("GET after Tailscale drop (failover to Companion Relay): %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	diag = tr.Diagnostics()
+	if diag.ActiveTier != RouteRelay {
+		t.Fatalf("ActiveTier = %q, want relay", diag.ActiveTier)
+	}
+	if diag.RelayHost == "" || !diag.StaticPublicKeyPinned || !diag.SPKIPinned || diag.SPKIPinCount != 1 {
+		t.Fatalf("expected pinned Companion Relay diagnostics, got %+v", diag)
+	}
+	if diag.RelayStaticPublicKey != canonicalRelayStatic {
+		t.Fatalf("RelayStaticPublicKey = %q, want %q", diag.RelayStaticPublicKey, canonicalRelayStatic)
+	}
+	if diag.DowngradeCount != 2 || diag.LastTransition == nil || diag.LastTransition.Kind != RouteTransitionDowngrade {
+		t.Fatalf("expected downgrade event to relay, got %+v", diag)
+	}
+	// Verify welcome-advertised backup relay static key merged cleanly.
+	if got := tr.StaticPublicKeyFor("wss://backup.lingerx.cloud"); got != canonicalWelcomeStatic {
+		t.Fatalf("welcome StaticPublicKey = %q, want %q", got, canonicalWelcomeStatic)
+	}
+
+	// Step C: TryLANUpgrade while LAN is still unreachable must keep the Relay session untouched.
+	relaySessBefore := tr.Session()
+	upgraded, stillRelayDiag, err := tr.TryLANUpgrade(context.Background())
+	if err == nil || upgraded {
+		t.Fatalf("expected TryLANUpgrade to report unreachable LAN, got upgraded=%v err=%v", upgraded, err)
+	}
+	if stillRelayDiag.ActiveTier != RouteRelay || tr.Session() != relaySessBefore {
+		t.Fatalf("TryLANUpgrade disrupted live relay session: diag=%+v", stillRelayDiag)
+	}
+
+	// Step D: LAN returns -> TryLANUpgrade upgrades seamlessly from Relay -> LAN.
+	liveLANGW := &mockGatewayServer{key: hostKey, handler: okHandler}
+	liveLANSrv := liveLANGW.start(t)
+	liveLANWS := "ws" + strings.TrimPrefix(liveLANSrv.URL, "http")
+	tr.UpdateEndpoints([]string{liveLANWS}, nil, nil)
+
+	upgraded, lanDiag, err := tr.TryLANUpgrade(context.Background())
+	if err != nil || !upgraded {
+		t.Fatalf("TryLANUpgrade on live LAN: upgraded=%v err=%v", upgraded, err)
+	}
+	if lanDiag.ActiveTier != RouteLAN || lanDiag.ActiveEndpoint != liveLANWS {
+		t.Fatalf("expected LAN active after upgrade, got %+v", lanDiag)
+	}
+	if lanDiag.RelayHost != "" || lanDiag.StaticPublicKeyPinned || lanDiag.SPKIPinned {
+		t.Fatalf("LAN diagnostics should not report relay host/pins: %+v", lanDiag)
+	}
+	if lanDiag.UpgradeCount != 1 || lanDiag.LastTransition == nil ||
+		lanDiag.LastTransition.Kind != RouteTransitionUpgrade ||
+		lanDiag.LastTransition.FromTier != RouteRelay ||
+		lanDiag.LastTransition.ToTier != RouteLAN ||
+		lanDiag.LastTransition.Reason != "try_lan_upgrade" {
+		t.Fatalf("unexpected upgrade transition: %+v", lanDiag)
+	}
+
+	// Confirm subsequent HTTP calls succeed over upgraded LAN session.
+	resp2, err := client.Get("http://mobile.invalid/v0/me")
+	if err != nil {
+		t.Fatalf("GET after TryLANUpgrade: %v", err)
+	}
+	_ = resp2.Body.Close()
+
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
+	if len(events) < 3 {
+		t.Fatalf("expected >= 3 route events (ts failover, relay downgrade, lan upgrade), got %+v", events)
+	}
+	lastEv := events[len(events)-1]
+	if lastEv.Kind != RouteTransitionUpgrade || lastEv.Reason != "try_lan_upgrade" {
+		t.Fatalf("last route event = %+v, want upgrade/try_lan_upgrade", lastEv)
+	}
 }

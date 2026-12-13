@@ -210,6 +210,7 @@
         "PYTHONHOME",
         "PYTHONINSPECT",
         "PYTHONSTARTUP",
+        "LINGER_AIRGAP_MODE",
         "LINGER_APP_VERSION",
         "LINGER_COMPUTER_BIN",
         "LINGER_FALLBACK_NODE_DEPS_DIR",
@@ -344,6 +345,17 @@
       "names": [
         "TEAMHUB_COMPANION_AIR_GAPPED",
         "TEAMHUB_COMPANION_ENTITLEMENT_PUBLIC_KEY"
+      ]
+    },
+    "local-cli": {
+      "owner": "out-of-env",
+      "description": "Optional per-invocation overrides for the local linger / lingerx CLI (apps/computer/local-daemon/internal/lingercli) to target a specific local instance, TeamHub URL, tenant, local identity key, or pre-authenticated session cookie; not part of .env.",
+      "names": [
+        "LINGER_INSTANCE",
+        "LINGER_LOCAL_IDENTITY_KEY",
+        "LINGER_SESSION_COOKIE",
+        "LINGER_TEAMHUB_URL",
+        "LINGER_TENANT_ID"
       ]
     }
   }

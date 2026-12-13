@@ -42,11 +42,13 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
+	ent "github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/service"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/imchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localhealth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
@@ -81,6 +83,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/wikisync"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 )
 
 const presentationSequenceBatchSize = 100
@@ -119,6 +122,7 @@ type App struct {
 	systemTelemetryIntervalOverride time.Duration
 	herdrCoreWSOptionsOverride      *wsProxyOptions
 	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
+	sessionLoaderOverride           func(context.Context, []byte) (store.GetActiveSessionRow, error)
 	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
 	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
 	liveReplyRoomGetter             func(context.Context, string) (string, error)
@@ -154,8 +158,9 @@ type App struct {
 	// Soniox alone and the local speech routes answer unavailable.
 	voiceLocalSpeech bool
 	// webSearch runs the Agents' web searches with the saved keys.
-	webSearch *websearch.Service
-	activity  localActivity
+	webSearch      *websearch.Service
+	activity       localActivity
+	runtimeModules localRuntimeModules
 	// urlPreview reads sites' framing rules for the Web link preview panel.
 	urlPreview *urlpreview.Prober
 	// reconcileVoiceWorkers wakes the Node Services voice workers after a key
@@ -222,6 +227,7 @@ type App struct {
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
+	localHealthOrchestrator        *localhealth.Orchestrator
 	localMedia                     *localmedia.Service
 	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileGateway                  *mobilegateway.Gateway
@@ -235,6 +241,7 @@ type App struct {
 	companion                  *companionclient.Service
 	agents                     *agentregistry.Service
 	agentPackages              agentPackageService
+	vaultMirror                vaultMirrorService
 	pinnedWidgets              pinnedWidgetService
 	agentPackagePreview        agentPackagePreviewService
 	lifeAlchemy                lifeAlchemyService
@@ -260,6 +267,8 @@ type App struct {
 	googleDirect               *directgoogle.Service
 	googleDirectSyncer         *directgoogle.ReconnectSyncer
 	composioClient             *composio.Client
+	enterprise                 *ent.Service
+	enterpriseActivityUnreg    func()
 	personalInsights           *personalinsight.Service
 	personalProfile            *personalprofile.Service
 	accountProfiles            *account.ProfileService
@@ -314,6 +323,9 @@ type Deps struct {
 	// CompanionAirGapChecker injects an external Air-Gapped zero-egress
 	// policy hook into the Companion engine and Mobile Gateway.
 	CompanionAirGapChecker companionclient.AirGapChecker
+	// Enterprise optionally supplies a pre-built enterprise Service (for
+	// example backed by MemoryRepository in fast unit tests).
+	Enterprise *ent.Service
 }
 
 // Worker names one part of the background work StartWorkers starts.
@@ -388,9 +400,24 @@ func New(ctx context.Context, cfg config.Config, deps Deps) (*App, error) {
 		return nil, err
 	}
 	a := newApp(cfg, deps, pool, signingKey, core)
+	if cfg.AirgapHome != "" {
+		airgap.InitFromEnvOrFile(cfg.AirgapHome)
+	}
+	if cfg.AirgapMode && !airgap.Enabled() {
+		_, _ = airgap.SetEnabled(true, "env", false)
+	}
+	airgap.InstallDefaultTransportGuard(&a.activity.ledger, "sync", "unknown")
 	if err := a.registerFeatures(ctx, cfg, deps, core); err != nil {
 		a.closeBuilt()
 		return nil, err
+	}
+	a.reminders.SetPaused(func() bool {
+		return a.runtimeModules.isDisabled("routines-proactive")
+	})
+	if a.lookAround != nil {
+		a.lookAround.SetPaused(func() bool {
+			return a.runtimeModules.isDisabled("routines-proactive")
+		})
 	}
 	a.retention = retention.NewSweeper(pool, a.retentionRules())
 	a.handler = compressResponses(a.routes())
@@ -629,7 +656,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	if err := a.registerMCPServers(cfg); err != nil {
 		return err
 	}
-	a.urlPreview = urlpreview.New()
+	a.urlPreview = urlpreview.NewWithLedger(&a.activity.ledger)
 	a.reminders = reminder.New(a.pool)
 	if deps.ReminderPrecheckRunner != nil {
 		a.reminders.SetPrecheckRunner(deps.ReminderPrecheckRunner)
@@ -683,6 +710,10 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerMobile(cfg.Mobile)
 	a.registerVoiceService()
 	if err := a.registerIMChannels(cfg); err != nil {
+		return err
+	}
+	a.registerVaultMirror()
+	if err := a.registerEnterprise(cfg, deps); err != nil {
 		return err
 	}
 	return nil
@@ -912,6 +943,12 @@ func (a *App) closeBuilt() {
 	}
 	if a.interruptReconnectTrigger != nil {
 		a.interruptReconnectTrigger.Close()
+	}
+	if a.enterpriseActivityUnreg != nil {
+		a.enterpriseActivityUnreg()
+	}
+	if a.enterprise != nil {
+		a.enterprise.Close()
 	}
 	a.pool.Close()
 }
@@ -1275,6 +1312,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.interruptReconnectTrigger != nil {
 				a.interruptReconnectTrigger.Close()
 			}
+			if a.vaultMirror != nil {
+				a.vaultMirror.Close()
+			}
 			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()
 			if a.voice != nil {
@@ -1285,6 +1325,12 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			if a.realtimeListener != nil {
 				a.realtimeListener.Close()
+			}
+			if a.enterpriseActivityUnreg != nil {
+				a.enterpriseActivityUnreg()
+			}
+			if a.enterprise != nil {
+				a.enterprise.Close()
 			}
 			if a.pool != nil {
 				a.pool.Close()
@@ -1312,6 +1358,7 @@ func (a *App) routes() *gin.Engine {
 	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
 	a.registerLocalAiLabAuxiliaryRoutes(engine)
+	a.registerEnterpriseAuxiliaryRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine
 }

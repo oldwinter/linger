@@ -170,4 +170,32 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
       .join("\n");
     expect(webStaticRuns).toContain("make check-web-build");
   });
+
+  it("wires check-companion-cloud in Makefile and CI for clean-room compliance and -race tests", () => {
+    expect(rootMakefile).toContain("check-companion-cloud:");
+    expect(rootMakefile).toContain(
+      "CGO_ENABLED=1 $(MAKE) -C services/companion-cloud check",
+    );
+
+    const companionMakefile = readText("services/companion-cloud/Makefile");
+    expect(companionMakefile).toContain("go test -race -count=1 ./...");
+
+    expect(ci.jobs.changes?.outputs?.["companion-cloud"]).toBe(
+      "${{ steps.filter.outputs['companion-cloud'] }}",
+    );
+    const companionJob = ci.jobs.companion_cloud;
+    expect(companionJob?.name).toBe("check (companion-cloud)");
+    const companionRuns = (companionJob?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(companionRuns).toContain("make check-companion-cloud");
+
+    const pruneRun = (ci.jobs["prune-caches"]?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(pruneRun).toContain("--keep-latest go-companion-cloud-Linux-");
+    expect(pruneRun).toContain(
+      "--keep-latest gomod-companion-cloud-v1-Linux-X64-",
+    );
+  });
 });

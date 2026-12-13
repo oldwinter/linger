@@ -212,6 +212,9 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/data",
+      "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
+      "/t/tenant-northstar/settings/companion",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -220,6 +223,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -450,6 +454,9 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/skills",
       "/t/tenant-northstar/settings/shortcuts",
       "/t/tenant-northstar/settings/data",
+      "/t/tenant-northstar/settings/recovery",
+      "/t/tenant-northstar/settings/modules",
+      "/t/tenant-northstar/settings/companion",
       "/t/tenant-northstar/settings/computers",
       "/t/tenant-northstar/settings/phones",
       "/t/tenant-northstar/settings/channels",
@@ -458,6 +465,7 @@ describe("Settings surfaces", () => {
       "/t/tenant-northstar/settings/system-models",
       "/t/tenant-northstar/settings/voice",
       "/t/tenant-northstar/settings/privacy-router",
+      "/t/tenant-northstar/settings/knowledge-vaults",
       "/t/tenant-northstar/settings/labs",
       "/t/tenant-northstar/settings/about",
     ]);
@@ -716,6 +724,9 @@ describe("Browser preferences", () => {
       "Skills",
       "Shortcuts",
       "Data & Migration",
+      "Local Mirror & Recovery",
+      "Core Modules",
+      "Companion",
     ]);
 
     const devices = within(settingsNav).getByText("Devices").parentElement!;
@@ -736,7 +747,13 @@ describe("Browser preferences", () => {
       within(aiAndVoice)
         .getAllByRole("link")
         .map((link) => link.textContent),
-    ).toEqual(["Models", "Background models", "Voice", "Privacy Airlock"]);
+    ).toEqual([
+      "Models",
+      "Background models",
+      "Voice",
+      "Privacy Airlock",
+      "Knowledge Vaults",
+    ]);
     expect(
       within(settingsNav).queryByRole("link", { name: "Services" }),
     ).toBeNull();

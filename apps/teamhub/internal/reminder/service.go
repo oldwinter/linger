@@ -30,10 +30,33 @@ type Service struct {
 	feishuMail       FeishuMailFeed
 	precheck         PrecheckRunner
 	quotaTaskResumer QuotaTaskResumer
+	paused           func() bool
 }
 
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool, now: time.Now}
+}
+
+// SetPaused configures an optional runtime pause predicate (for example when
+// the user turns off the routines-proactive Core Module locally) so scheduled
+// occurrences do not fire while keeping all database records untouched.
+func (s *Service) SetPaused(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.paused = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) isPaused() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	fn := s.paused
+	s.mu.RUnlock()
+	return fn != nil && fn()
 }
 
 // SetPrecheckRunner configures the controlled precheck hook invoked before a

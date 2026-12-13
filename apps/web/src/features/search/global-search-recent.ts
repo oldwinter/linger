@@ -89,6 +89,7 @@ export type SearchTarget =
         | "new-helper"
         | "new-room"
         | "open-action-center"
+        | "toggle-airgap"
         | "toggle-sidebar";
       path?: string;
       name: string;

@@ -1,0 +1,1090 @@
+{
+  "schema_version": 1,
+  "split": "holdout",
+  "world": "Meridian BioCloud",
+  "description": "Locked synthetic bilingual LingerX memory retrieval holdout set (strictly disjoint from train, zero PII).",
+  "documents": [
+    {
+      "id": "ho_doc_01",
+      "title": "\u4e34\u5e8a\u6837\u54c1\u51b7\u94fe\u7bb1\u9632\u62c6\u5236\u5ea6",
+      "heading": "\u4ea4\u63a5\u89c4\u8303",
+      "text": "\u5468\u660e\u89c4\u5b9a\u6bcf\u6279\u751f\u7269\u6837\u54c1\u51fa\u5e93\u524d\u8d34\u4e00\u6b21\u6027\u94c5\u5c01\u5e76\u62cd\u7167\u7559\u6863\uff0c\u6536\u8d27\u62a4\u58eb\u6838\u5bf9\u7f16\u7801\u65e0\u8bef\u624d\u526a\u65ad\u5c01\u6761\u3002",
+      "entities": [
+        "\u5468\u660e",
+        "\u94c5\u5c01",
+        "\u51b7\u94fe\u7bb1",
+        "\u751f\u7269\u6837\u54c1"
+      ],
+      "date": "2026-09-11",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_02",
+      "title": "\u5730\u4e0b\u4e8c\u5c42\u6db2\u6c2e\u7f50\u5b89\u5168\u5de1\u68c0",
+      "heading": "\u6c14\u538b\u63a7\u5236",
+      "text": "\u6db2\u6c2e\u7f50\u6bcf\u5468\u4e09\u6e05\u6668\u8865\u5145\u4e00\u6b21\uff0c\u82e5\u8868\u5934\u6c14\u538b\u9ad8\u4e8e\u96f6\u70b9\u4e00\u516b\u5146\u5e15\u987b\u7acb\u5373\u5f00\u542f\u624b\u52a8\u6392\u6c14\u9600\u6cc4\u538b\u3002",
+      "entities": ["\u6db2\u6c2e\u7f50", "\u6c14\u538b", "\u6392\u6c14\u9600"],
+      "date": "2026-09-19",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_03",
+      "title": "\u751f\u7269\u4fe1\u606f\u6838\u5fc3\u5206\u5de5\u6e05\u5355",
+      "heading": "\u8d23\u4efb\u4eba",
+      "text": "\u5468\u660e\u7275\u5934\u5f71\u50cf\u8131\u654f\u7ba1\u7ebf\uff0c\u9ad8\u6865\u5065\u4e8c\u7275\u5934\u57fa\u56e0\u961f\u5217\u7d22\u5f15\uff0c\u97e9\u96ea\u6885\u7275\u5934\u4e34\u5e8a\u5408\u89c4\u5ba1\u8ba1\u4e0e\u8d28\u63a7\u62a5\u544a\u3002",
+      "entities": [
+        "\u5468\u660e",
+        "\u9ad8\u6865\u5065\u4e8c",
+        "\u97e9\u96ea\u6885",
+        "\u5f71\u50cf\u8131\u654f",
+        "\u8d28\u63a7"
+      ],
+      "date": "2026-10-04",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_04",
+      "title": "\u5468\u4e94\u5b9e\u9a8c\u5ba4\u8336\u8bdd\u4f1a\u6742\u8bb0",
+      "heading": "\u968f\u8bb0",
+      "text": "\u4eca\u5929\u5927\u5bb6\u968f\u4fbf\u804a\u4e86\u804a\u5e73\u65f6\u600e\u4e48\u5b89\u6392\u8282\u540e\u6392\u73ed\uff0c\u89c9\u5f97\u4ec0\u4e48\u6d41\u7a0b\u548c\u4eea\u5668\u4fdd\u517b\u95ee\u9898\u90fd\u53ef\u4ee5\u4ee5\u540e\u6162\u6162\u8ba8\u8bba\uff0c\u8fd8\u95ee\u4e86\u600e\u4e48\u6838\u5bf9\u9910\u8865\u548c\u4ec0\u4e48\u65f6\u95f4\u5f00\u4f1a\uff0c\u6ca1\u6709\u5f62\u6210\u5177\u4f53\u51b3\u8bae\u3002",
+      "entities": ["\u8336\u8bdd\u4f1a", "\u6392\u73ed"],
+      "date": "2026-10-07",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_05",
+      "title": "\u663e\u5fae\u8367\u5149\u6ee4\u5149\u7247\u5149\u5b66\u7ef4\u62a4",
+      "heading": "\u6e05\u6d01\u7981\u5fcc",
+      "text": "\u64e6\u62ed\u6ee4\u5149\u7247\u4e25\u7981\u7528\u666e\u901a\u9152\u7cbe\u68c9\uff0c\u987b\u5148\u4ee5\u65e0\u5c18\u6c14\u5439\u53bb\u7070\uff0c\u518d\u8638\u5149\u5b66\u7ea7\u4e59\u919a\u6df7\u5408\u6db2\u987a\u65f6\u9488\u8f7b\u62ed\u955c\u7247\u3002",
+      "entities": [
+        "\u6ee4\u5149\u7247",
+        "\u65e0\u5c18\u6c14\u5439",
+        "\u955c\u7247"
+      ],
+      "date": "2026-09-29",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_06",
+      "title": "\u5fae\u6d41\u63a7\u8815\u52a8\u6cf5\u6d41\u91cf\u6f02\u79fb\u590d\u76d8",
+      "heading": "\u6545\u969c\u5b9a\u4f4d",
+      "text": "\u8fde\u8f6c\u56db\u5341\u5c0f\u65f6\u540e\u8815\u52a8\u6cf5\u7845\u80f6\u7ba1\u5f39\u6027\u75b2\u52b3\u4ee4\u6d41\u901f\u504f\u4f4e\u767e\u5206\u4e4b\u4e5d\uff0c\u6539\u4e3a\u6bcf\u4e8c\u5341\u56db\u5c0f\u65f6\u81ea\u52a8\u79f0\u91cd\u95ed\u73af\u6821\u51c6\u5e76\u6362\u8010\u538b\u6cf5\u7ba1\u3002",
+      "entities": ["\u8815\u52a8\u6cf5", "\u7845\u80f6\u7ba1", "\u6821\u51c6"],
+      "date": "2026-10-13",
+      "kind": "recording"
+    },
+    {
+      "id": "ho_doc_07",
+      "title": "\u6297\u4f53\u8bd5\u5242\u51b7\u85cf\u67dc\u505c\u7535\u9884\u6848",
+      "heading": "\u5e94\u6025\u8f6c\u79fb",
+      "text": "\u5e02\u7535\u4e2d\u65ad\u540e\u51b7\u85cf\u67dc\u5207\u81f3\u78f7\u9178\u94c1\u9502\u5907\u7535\u6491\u516d\u5c0f\u65f6\uff0c\u82e5\u9884\u8ba1\u505c\u7535\u8d85\u56db\u5c0f\u65f6\u987b\u628a\u5173\u952e\u6297\u4f53\u8bd5\u5242\u79fb\u5165\u4e09\u53f7\u5e72\u51b0\u7bb1\u3002",
+      "entities": [
+        "\u51b7\u85cf\u67dc",
+        "\u505c\u7535",
+        "\u6297\u4f53\u8bd5\u5242",
+        "\u5e72\u51b0"
+      ],
+      "date": "2026-10-17",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_08",
+      "title": "\u8d28\u8c31\u4eea\u8fdb\u6837\u9488\u5835\u585e\u5904\u7406",
+      "heading": "\u8017\u6750\u5907\u5fd8",
+      "text": "\u8fdb\u6837\u9488\u80cc\u538b\u9aa4\u5347\u65f6\u5148\u53cd\u5411\u51b2\u6d17\u7532\u9187\u6c34\u6eb6\u6db2\u5341\u5206\u949f\uff0c\u4ecd\u4e0d\u901a\u5219\u66f4\u6362\u62bd\u5c49\u91cc\u7684\u96f6\u70b9\u4e94\u6beb\u7c73\u4e0d\u9508\u94a2\u9488\u5934\u3002",
+      "entities": ["\u8d28\u8c31\u4eea", "\u8fdb\u6837\u9488", "\u7532\u9187"],
+      "date": "2026-10-21",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_09",
+      "title": "\u4f26\u7406\u5ba1\u67e5\u8865\u5145\u6750\u6599\u6e05\u5355",
+      "heading": "\u533b\u9662\u5bf9\u63a5",
+      "text": "\u534e\u897f\u533b\u9662\u4f26\u7406\u59d4\u5458\u4f1a\u8981\u6c42\u8865\u4ea4\u77e5\u60c5\u540c\u610f\u4e66\u7b2c\u4e09\u7248\u4fee\u8ba2\u9875\u53ca\u53bb\u6807\u8bc6\u5316\u6620\u5c04\u8868\uff0c\u622a\u6b62\u65e5\u4e3a\u5341\u4e00\u6708\u5341\u516b\u65e5\u3002",
+      "entities": [
+        "\u4f26\u7406\u5ba1\u67e5",
+        "\u77e5\u60c5\u540c\u610f\u4e66",
+        "\u53bb\u6807\u8bc6\u5316"
+      ],
+      "date": "2026-10-23",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_10",
+      "title": "\u751f\u7269\u5b89\u5168\u67dc\u7d2b\u5916\u706f\u7ba1\u66f4\u6362",
+      "heading": "\u706d\u83cc\u9a8c\u6536",
+      "text": "\u4e8c\u53f7\u5b89\u5168\u67dc\u7d2b\u5916\u706f\u7ba1\u7d2f\u8ba1\u6ee1\u4e24\u5343\u5c0f\u65f6\uff0c\u5de5\u7a0b\u90e8\u5df2\u6362\u65b0\u706f\u7ba1\u5e76\u5b8c\u6210\u8f90\u7167\u5ea6\u8ba1\u9a8c\u6536\u3002",
+      "entities": [
+        "\u751f\u7269\u5b89\u5168\u67dc",
+        "\u7d2b\u5916\u706f\u7ba1",
+        "\u8f90\u7167\u5ea6"
+      ],
+      "date": "2026-10-12",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_10b",
+      "title": "\u5468\u4e8c\u7efc\u5408\u529e\u516c\u7fa4\u95ee\u7b54\u8bb0\u5f55",
+      "heading": "\u65e5\u5e38\u7b54\u7591",
+      "text": "\u540c\u4e8b\u54a8\u8be2\u5b9e\u9a8c\u5ba4\u8017\u6750\u600e\u4e48\u7533\u9886\u3001\u5e73\u65f6\u6837\u54c1\u7bb1\u600e\u4e48\u6838\u5bf9\u53f0\u8d26\u3001\u505c\u7535\u6f14\u7ec3\u4ec0\u4e48\u65f6\u95f4\u4e3e\u884c\u4ee5\u53ca\u4eea\u5668\u6821\u51c6\u95ee\u9898\u600e\u4e48\u62a5\u4fee\uff0c\u7269\u4e1a\u56de\u590d\u5f85\u901a\u77e5\u3002",
+      "entities": ["\u8017\u6750", "\u62a5\u4fee", "\u7269\u4e1a"],
+      "date": "2026-10-22",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_10c",
+      "title": "\u4e09\u5b63\u5ea6\u5b9e\u9a8c\u5ba4\u8017\u6750\u76d8\u70b9\u6c47\u603b",
+      "heading": "\u76d8\u70b9\u6982\u51b5",
+      "text": "\u672c\u5b63\u5ea6\u6d88\u8017\u51b7\u94fe\u7bb1\u51b0\u6392\u3001\u9152\u7cbe\u68c9\u7247\u4e0e\u666e\u901a\u8017\u6750\u82e5\u5e72\uff0c\u90e8\u5206\u6837\u54c1\u53f0\u8d26\u5f85\u6838\u5bf9\uff0c\u6574\u4f53\u5e93\u5b58\u5145\u8db3\u3002",
+      "entities": ["\u8017\u6750", "\u76d8\u70b9"],
+      "date": "2026-10-16",
+      "kind": "period_summary"
+    },
+    {
+      "id": "ho_doc_11",
+      "title": "ADR-031: DuckDB Parquet Compaction",
+      "heading": "Decision",
+      "text": "Meridian compacted small clinical assay files into 256 MB sorted Parquet partitions via DuckDB nightly jobs, cutting cohort scan latency by 74 percent.",
+      "entities": ["DuckDB", "Parquet", "compaction", "ADR-031"],
+      "date": "2026-09-14",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_12",
+      "title": "All-Hands Lab Chatter Transcript",
+      "heading": "Misc Notes",
+      "text": "People talked casually about compacting clinical Parquet dashboards, DuckDB partition charts, and what we should decide for DuckDB portal notifications. Nothing architectural was approved during the social hour.",
+      "entities": ["portal", "DuckDB", "all-hands"],
+      "date": "2026-09-17",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_13",
+      "title": "Spectrometer Calibration Standard",
+      "heading": "Daily Verification",
+      "text": "Before patient runs, instruments are calibrated against the NIST holmium oxide reference filter; wavelength drift above 0.4 nm halts batch intake.",
+      "entities": ["spectrometer", "calibration", "NIST", "holmium"],
+      "date": "2026-10-03",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_13b",
+      "title": "Instrument UI Calibration Status Notes",
+      "heading": "Ops Chatter",
+      "text": "How is spectrometer calibrating status shown on the monitor? We checked spectrometer calibrating icons, NIST filter badges, and reference status tooltips during the lab walkaround.",
+      "entities": ["spectrometer", "monitor"],
+      "date": "2026-10-04",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_14",
+      "title": "HIPAA Audit Log Immutability",
+      "heading": "WORM Bucket",
+      "text": "Access logs for PHI records stream into an S3 Object Lock compliance bucket with a 7-year retention floor and hourly SHA-256 chain digests.",
+      "entities": ["HIPAA", "PHI", "Object Lock", "7-year"],
+      "date": "2026-09-24",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_14b",
+      "title": "Compliance Dashboard Review Transcript",
+      "heading": "Status Round",
+      "text": "How long do HIPAA PHI audit banners stay visible in immutable log previews? We debated HIPAA icons, PHI log colors, locked status pills, and storage chart labels for the clinician portal.",
+      "entities": ["HIPAA", "portal"],
+      "date": "2026-09-26",
+      "kind": "recording"
+    },
+    {
+      "id": "ho_doc_15",
+      "title": "Zurich Biomarker Validation Grant",
+      "heading": "Funding Summary",
+      "text": "Clara Lindholm secured 310,000 CHF from the Zurich Clinical Consortium to validate multi-center oncology biomarker reproducibility.",
+      "entities": ["Clara Lindholm", "Zurich", "310,000 CHF", "biomarker"],
+      "date": "2026-10-08",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_16",
+      "title": "Cryo-Freezer Excursion Escalation",
+      "heading": "Temperature Guard",
+      "text": "If an ultra-low freezer warms above -72C for 10 consecutive minutes, SMS and voice alerts page the lab duty officer and spin up the backup compressor.",
+      "entities": ["cryo-freezer", "-72C", "excursion", "compressor"],
+      "date": "2026-10-10",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_17",
+      "title": "DICOM Header De-Identification",
+      "heading": "Tag Scrubbing",
+      "text": "Incoming DICOM studies strip PatientName, BirthDate, and InstitutionAddress headers while preserving PixelSpacing and SliceThickness for inference.",
+      "entities": ["DICOM", "de-identification", "PixelSpacing"],
+      "date": "2026-10-15",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_18",
+      "title": "Frontend UX Walkthrough Transcript",
+      "heading": "Visual Polish",
+      "text": "Walkthrough reviewing freezer temperature excursion icons, DICOM header tag previews, printer ribbon icons, and liquid nitrogen vial badges in the clinician dashboard.",
+      "entities": ["dashboard", "pagination", "UX"],
+      "date": "2026-10-18",
+      "kind": "recording"
+    },
+    {
+      "id": "ho_doc_19",
+      "title": "Arjun Mehta Security Ownership",
+      "heading": "Directory",
+      "text": "Arjun Mehta leads Meridian clinical security engineering and owns envelope encryption operations and annual SOC2 evidence collection.",
+      "entities": ["Arjun Mehta", "Meridian", "SOC2"],
+      "date": "2026-09-06",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_20",
+      "title": "Cryogenic Vial Barcode Printer",
+      "heading": "Ribbon Stock",
+      "text": "Cryogenic vial labels require resin ribbon stock rated to -196C; wax ribbons smudge during liquid nitrogen immersion.",
+      "entities": ["barcode", "resin ribbon", "-196C", "vial"],
+      "date": "2026-10-20",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_21",
+      "title": "DuckDB \u538b\u7f29 Parquet \u5185\u5b58\u8c03\u4f18",
+      "heading": "\u5cf0\u503c\u4fee\u590d",
+      "text": "\u51cc\u6668 DuckDB \u538b\u7f29 Parquet \u5206\u533a\u89e6\u53d1\u5185\u5b58\u544a\u8b66\uff0c\u5c06 threads \u9650\u4e3a 2 \u5e76\u8bbe preserve_insertion_order=false \u540e\u5cf0\u503c\u4ece 14GB \u964d\u81f3 3.2GB\u3002",
+      "entities": ["DuckDB", "Parquet", "preserve_insertion_order"],
+      "date": "2026-10-16",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_21b",
+      "title": "DuckDB \u4f8b\u884c\u6570\u636e\u5de1\u68c0\u5907\u5fd8",
+      "heading": "\u76d1\u63a7\u9762\u677f",
+      "text": "\u6bcf\u5468\u5de1\u68c0 DuckDB \u5206\u533a\u5927\u5c0f\u3001Parquet \u6587\u4ef6\u6570\u548c\u5185\u5b58\u544a\u8b66\u9762\u677f\uff0c\u786e\u4fdd\u5b9a\u65f6\u4efb\u52a1\u7fa4\u901a\u77e5\u6b63\u5e38\uff0c\u672a\u6539\u52a8\u53c2\u6570\u3002",
+      "entities": ["DuckDB", "Parquet", "\u5de1\u68c0"],
+      "date": "2026-10-17",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_22",
+      "title": "WebRTC \u663e\u5fae\u89c6\u9891\u6d41\u65ad\u7ebf\u91cd\u8fde",
+      "heading": "\u5f31\u7f51\u56de\u843d",
+      "text": "\u5f31\u7f51\u4e22\u5305\u8d85 8% \u65f6\u89e6\u53d1 WebRTC iceRestart \u5e76\u5728 5 \u79d2\u5185\u5e73\u6ed1\u56de\u843d\u81f3 720p \u5173\u952e\u5e27\u6d41\u3002",
+      "entities": ["WebRTC", "iceRestart", "\u663e\u5fae\u955c", "720p"],
+      "date": "2026-10-19",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_22b",
+      "title": "WebRTC \u663e\u5fae\u89c6\u9891\u6d41\u754c\u9762\u6f14\u793a\u8bb0\u5f55",
+      "heading": "\u524d\u7aef\u8054\u8c03",
+      "text": "\u4e0b\u5348\u8054\u8c03\u4e86 WebRTC \u663e\u5fae\u89c6\u9891\u6d41\u4e22\u5305\u540e\u56de\u843d 720p \u7684\u754c\u9762\u63d0\u793a\u5fbd\u6807\uff0c\u8fd8\u6ca1\u6838\u5bf9\u5e95\u5c42\u91cd\u8fde\u903b\u8f91\u53c2\u6570\u3002",
+      "entities": ["WebRTC", "\u8054\u8c03"],
+      "date": "2026-10-20",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_23",
+      "title": "HIPAA \u5ba1\u8ba1\u65e5\u5fd7\u51b7\u5f52\u6863\u6821\u9a8c",
+      "heading": "\u8de8\u533a\u9a8c\u7b7e",
+      "text": "\u6bcf\u5468\u65e5\u62bd\u68c0 HIPAA \u5ba1\u8ba1\u5f52\u6863\u5206\u7247\uff0c\u6bd4\u5bf9 Glacier \u4e0e\u4e3b\u6876\u7684 digest_chain_ok \u72b6\u6001\uff0c\u504f\u5dee\u5373\u53d1 P0 \u544a\u8b66\u3002",
+      "entities": ["HIPAA", "digest_chain_ok", "Glacier"],
+      "date": "2026-10-22",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_23b",
+      "title": "HIPAA \u5ba1\u8ba1 Glacier \u5f52\u6863\u6f14\u793a\u7b14\u8bb0",
+      "heading": "\u5408\u89c4\u5f69\u6392",
+      "text": "\u5408\u89c4\u5f69\u6392\u6f14\u793a\u4e86 HIPAA \u5ba1\u8ba1 Glacier \u5f52\u6863\u9875\u9762\u7684\u72b6\u6001\u56fe\u6807\uff0c\u5f85\u4f1a\u786e\u8ba4\u600e\u4e48\u6838\u5bf9\u6821\u9a8c\u6807\u7b7e\u6587\u6848\u3002",
+      "entities": ["HIPAA", "\u5f69\u6392"],
+      "date": "2026-10-23",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_24",
+      "title": "BGE-M3 \u5411\u91cf\u68c0\u7d22\u663e\u5b58\u914d\u989d",
+      "heading": "FP16 \u6279\u5904\u7406",
+      "text": "\u4e34\u5e8a\u77e5\u8bc6\u5e93\u8fd0\u884c BGE-M3 FP16 \u63a8\u7406\u65f6\u5c06 maxBatchSize \u9501\u5728 16 \u4ee5\u5185\uff0c\u5355\u5361\u663e\u5b58\u7a33\u5728 4.8GB \u4ee5\u4e0b\u9632\u963b\u585e\u5207\u7247\u6a21\u578b\u3002",
+      "entities": ["BGE-M3", "FP16", "maxBatchSize"],
+      "date": "2026-10-24",
+      "kind": "my_pages"
+    },
+    {
+      "id": "ho_doc_24b",
+      "title": "BGE-M3 \u4e34\u5e8a\u77e5\u8bc6\u5e93\u9009\u578b\u8ba8\u8bba",
+      "heading": "\u5468\u4f1a\u8bb0\u5f55",
+      "text": "\u5468\u4f1a\u8ba8\u8bba\u4e86 BGE-M3 \u4e34\u5e8a\u77e5\u8bc6\u5e93 FP16 \u663e\u5b58\u4e0a\u9650\u4e0e\u6279\u5904\u7406\u65b9\u6848\uff0c\u5177\u4f53\u6279\u5927\u5c0f\u53c2\u6570\u8fd8\u6ca1\u5728\u5468\u4f1a\u6700\u7ec8\u6572\u5b9a\u3002",
+      "entities": ["BGE-M3", "\u5468\u4f1a"],
+      "date": "2026-10-25",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_25",
+      "title": "PR #731 TIFF \u53e5\u67c4\u6cc4\u6f0f\u56de\u6eda",
+      "heading": "\u7ebf\u4e0a\u6b62\u8840",
+      "text": "PR #731 \u8bfb\u53d6\u5927\u578b TIFF \u5207\u7247\u672a\u5173\u63cf\u8ff0\u7b26\u5bfc\u81f4 worker \u62a5 EMFILE\u300219:40 \u56de\u6eda PR #731 \u5e76\u8865\u4e0a closeHandleFinally \u91ca\u653e\u3002",
+      "entities": ["PR #731", "TIFF", "EMFILE", "closeHandleFinally"],
+      "date": "2026-10-27",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_25b",
+      "title": "TIFF \u53e5\u67c4 EMFILE \u6cc4\u6f0f\u6f14\u7ec3\u8bb0\u5f55",
+      "heading": "\u503c\u73ed\u4ea4\u63a5",
+      "text": "\u503c\u73ed\u4ea4\u63a5\u63d0\u5230\u8fd1\u671f TIFF \u53e5\u67c4 EMFILE \u6cc4\u6f0f\u56de\u6eda\u6f14\u7ec3\uff0c\u9047\u5230\u53e5\u67c4\u6cc4\u6f0f\u56de\u6eda\u65f6\u5148\u6293\u53d6 lsof \u5217\u8868\u3002",
+      "entities": ["TIFF", "EMFILE", "\u56de\u6eda"],
+      "date": "2026-10-26",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_26",
+      "title": "Zurich \u75c5\u7406\u5207\u7247\u626b\u63cf\u4eea\u5bf9\u63a5",
+      "heading": "Hannah \u540c\u6b65",
+      "text": "Hannah Brooks \u4e0e\u82cf\u9ece\u4e16\u75c5\u7406\u79d1\u786e\u8ba4 Leica Aperio SVS \u5bfc\u5165\u683c\u5f0f\uff0c\u4e0b\u5468\u5f00\u653e SFTP \u6d4b\u8bd5\u901a\u9053\u4f20 50 \u4f8b\u6837\u672c\u3002",
+      "entities": ["Hannah Brooks", "Leica Aperio", "SVS", "SFTP"],
+      "date": "2026-10-11",
+      "kind": "recording"
+    },
+    {
+      "id": "ho_doc_27",
+      "title": "FHIR \u533b\u9662\u63a5\u53e3\u9650\u6d41\u9000\u907f",
+      "heading": "\u5e76\u53d1\u63a7\u5236",
+      "text": "\u5916\u90e8\u533b\u9662 FHIR R4 \u63a5\u53e3\u8fd4\u56de HTTP 429 \u65f6\u9075\u5faa retry_after_sec \u5e76\u628a\u5355\u79df\u6237\u5e76\u53d1\u9650\u5728 4 \u8def\u4ee5\u5185\u3002",
+      "entities": ["FHIR", "HTTP 429", "retry_after_sec"],
+      "date": "2026-10-28",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_28",
+      "title": "VaultKeyringManager Wrapping",
+      "heading": "Key Hierarchy",
+      "text": "VaultKeyringManager wraps per-cohort DEKs using KMS root keys inside services/lab/src/VaultKeyringManager.ts and rotates DEKs every 180 days.",
+      "entities": ["VaultKeyringManager", "KMS"],
+      "date": "2026-10-02",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_28b",
+      "title": "KMS DEK Rotation Period Notes",
+      "heading": "Security Discussion",
+      "text": "Team discussed general KMS DEK rotation period policies and keyring manager audit checklists across cloud services.",
+      "entities": ["KMS", "rotation"],
+      "date": "2026-10-03",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_29",
+      "title": "coldChainMonitor State Machine",
+      "heading": "Sensor Polling",
+      "text": "coldChainMonitor polls Bluetooth cryo probes every 30 seconds in services/lab/src/coldChainMonitor.ts and trips excursion alarms after 20 consecutive readings.",
+      "entities": ["coldChainMonitor"],
+      "date": "2026-10-05",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_29b",
+      "title": "Cryo Probe Polling Interval Discussion",
+      "heading": "Lab Setup",
+      "text": "During wet-lab bringup we reviewed generic cryo probe polling interval options and monitor shelf cabling with facilities.",
+      "entities": ["cryo probe", "facilities"],
+      "date": "2026-10-06",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_30",
+      "title": "assay_pipeline_worker Checkpoints",
+      "heading": "Idempotent Replay",
+      "text": "assay_pipeline_worker persists stage watermarks after QC normalization so restarted GPU jobs skip reprocessing raw FASTQ reads.",
+      "entities": ["assay_pipeline_worker", "FASTQ", "watermark"],
+      "date": "2026-10-06",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_30b",
+      "title": "FASTQ Watermark Replay Review",
+      "heading": "Pipeline Notes",
+      "text": "Reviewed general FASTQ watermark replay conventions and worker retry budgets for genomic preprocessing clusters.",
+      "entities": ["FASTQ", "watermark"],
+      "date": "2026-10-07",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_31",
+      "title": "cohort_index_builder Incident LAB-504",
+      "heading": "Root Cause",
+      "text": "LAB-504 occurred when cohort_index_builder exhausted temp disk during external merge sort. Fix: mount dedicated NVMe scratch volume and stream partitions.",
+      "entities": ["cohort_index_builder", "LAB-504", "NVMe"],
+      "date": "2026-10-14",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_31b",
+      "title": "NVMe Scratch Volume Notes",
+      "heading": "Infra Checklist",
+      "text": "General temp disk NVMe fix checklist: monitor builder disk usage, index temp quotas, and scratch mount permissions after reboot.",
+      "entities": ["NVMe", "temp disk"],
+      "date": "2026-10-15",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_32",
+      "title": "dicom_stream_proxy TLS Spec",
+      "heading": "Hospital Tunnel",
+      "text": "dicom_stream_proxy terminates mutual TLS 1.3 at the edge relay and strips private tags before forwarding to storage.",
+      "entities": ["dicom_stream_proxy", "TLS 1.3"],
+      "date": "2026-10-15",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_33",
+      "title": "sampleBatchRouter Priority Queue",
+      "heading": "Stat Specimens",
+      "text": "sampleBatchRouter preempts routine research runs whenever urgent clinical STAT specimens enter the queue.",
+      "entities": ["sampleBatchRouter", "STAT"],
+      "date": "2026-10-18",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_33b",
+      "title": "STAT Preemption Queue Planning",
+      "heading": "Throughput",
+      "text": "Capacity spreadsheet modeling urgent STAT preemption slots and batch router SLA targets under hospital surge load.",
+      "entities": ["STAT", "capacity"],
+      "date": "2026-10-18",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_34",
+      "title": "Patch v2.8.4 csvManifestCrash",
+      "heading": "Bugfix",
+      "text": "Release v2.8.4 resolves a UTF-8 BOM crash in csvManifestLoader inside services/lab/src/csv_manifest.ts for legacy hospital spreadsheets.",
+      "entities": ["v2.8.4", "csvManifestLoader", "csv_manifest.ts"],
+      "date": "2026-10-25",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_35",
+      "title": "Biobank Storage Region and Bucket Policy",
+      "heading": "Initial Cloud Layout",
+      "text": "Meridian biobank storage bucket is hosted in eu-west-1 Ireland. All biobank storage bucket uploads and biobank storage bucket archives point to eu-west-1.",
+      "entities": ["biobank storage bucket", "eu-west-1", "Ireland"],
+      "date": "2026-02-08",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_36",
+      "title": "Biobank Storage Cutover to Zurich",
+      "heading": "Data Residency Update",
+      "text": "Completed migration of Meridian biobank storage bucket to eu-central-2 Zurich to satisfy Swiss clinical residency rules; eu-west-1 bucket is frozen read-only.",
+      "entities": ["biobank storage bucket", "eu-central-2", "Zurich"],
+      "date": "2026-10-30",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_37",
+      "title": "Primary Sequencing Reagent Supplier",
+      "heading": "Q1 Contract",
+      "text": "BioNova Labs is our primary sequencing reagent supplier for Q1 sequencing reagent kits and sequencing reagent enzyme cartridges.",
+      "entities": ["BioNova Labs", "sequencing reagent", "supplier"],
+      "date": "2026-01-25",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_38",
+      "title": "Reagent Supplier Dual-Source Note",
+      "heading": "Q2 Qualification",
+      "text": "Retained BioNova Labs as primary sequencing reagent supplier through May while running parallel lot validation with HelixChem.",
+      "entities": ["BioNova Labs", "HelixChem", "sequencing reagent"],
+      "date": "2026-05-06",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_39",
+      "title": "Q4 Sequencing Reagent Supplier Switch",
+      "heading": "Procurement Finalized",
+      "text": "Switched our primary sequencing reagent supplier to HelixChem starting November after HelixChem passed 3 consecutive lot stability audits with 18% lower unit cost.",
+      "entities": ["HelixChem", "sequencing reagent", "supplier"],
+      "date": "2026-11-04",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_40",
+      "title": "Assay QC Pass Confidence Threshold",
+      "heading": "Initial Rule",
+      "text": "The assay QC pass confidence threshold is set to 0.85. Samples below the assay QC pass confidence threshold of 0.85 go to manual review.",
+      "entities": ["QC confidence threshold", "0.85"],
+      "date": "2026-03-03",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_41",
+      "title": "Raised Assay QC Confidence Threshold",
+      "heading": "Post-Audit Adjustment",
+      "text": "Raised the assay QC pass confidence threshold from 0.85 to 0.92 following clinical specificity review to cut borderline false positives.",
+      "entities": ["QC confidence threshold", "0.92"],
+      "date": "2026-11-07",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_42",
+      "title": "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1\u5ba1\u6838\u7a97\u53e3\uff08\u65e7\u89c4\uff09",
+      "heading": "\u6bcf\u65e5\u4e00\u6b21",
+      "text": "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1\u5ba1\u6838\u7a97\u53e3\u56fa\u5b9a\u4e3a\u6bcf\u5929\u4e0b\u5348\u4e94\u70b9\u96c6\u4e2d\u5ba1\u6838\u4e00\u6b21\uff0c\u62a5\u544a\u7b7e\u53d1\u7a97\u53e3\u5916\u4e0d\u5904\u7406\u3002",
+      "entities": [
+        "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1",
+        "\u5ba1\u6838\u7a97\u53e3"
+      ],
+      "date": "2026-03-18",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_43",
+      "title": "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1\u5ba1\u6838\u7a97\u53e3\u66f4\u65b0",
+      "heading": "\u4e0a\u4e0b\u5348\u53cc\u6279\u6b21",
+      "text": "\u5341\u4e00\u6708\u8d77\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1\u5ba1\u6838\u7a97\u53e3\u8c03\u6574\u4e3a\u6bcf\u5929\u4e0a\u5348\u5341\u4e00\u70b9\u4e0e\u4e0b\u5348\u56db\u70b9\u534a\u53cc\u6279\u6b21\u5ba1\u6838\uff0c\u52a0\u6025\u6837\u672c\u4e24\u5c0f\u65f6\u5185\u76f4\u51fa\u3002",
+      "entities": [
+        "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1",
+        "\u53cc\u6279\u6b21"
+      ],
+      "date": "2026-11-02",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_44",
+      "title": "Biosafety Officer Designation (Spring)",
+      "heading": "Compliance Roster",
+      "text": "Kenji Takahashi serves as designated biosafety officer for Meridian wet-lab inspections through spring.",
+      "entities": ["Kenji Takahashi", "biosafety officer"],
+      "date": "2026-04-05",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_45",
+      "title": "Biosafety Officer Handover (Autumn)",
+      "heading": "Updated Roster",
+      "text": "Hannah Brooks assumed the designated biosafety officer role for wet-lab inspections in late October while Kenji focused on cohort indexing.",
+      "entities": ["Hannah Brooks", "Kenji Takahashi", "biosafety officer"],
+      "date": "2026-10-29",
+      "kind": "room"
+    },
+    {
+      "id": "ho_doc_46",
+      "title": "Raw FASTQ Cold Archive Policy",
+      "heading": "Lifecycle",
+      "text": "Raw FASTQ sequencing archives stay in warm storage for 90 days before transitioning to Glacier Deep Archive for 5 years.",
+      "entities": ["FASTQ", "Glacier Deep Archive", "90 days"],
+      "date": "2026-09-22",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_47",
+      "title": "Clinical Database Snapshot Schedule",
+      "heading": "Backup Windows",
+      "text": "Encrypted clinical metadata snapshots run every 6 hours at 00:00, 06:00, 12:00, and 18:00 UTC with automated cross-region restore drills monthly.",
+      "entities": ["snapshot", "schedule", "every 6 hours"],
+      "date": "2026-09-23",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_48",
+      "title": "Kenji Takahashi Indexing Benchmark Notes",
+      "heading": "Variant Queries",
+      "text": "Kenji Takahashi benchmarked roaring bitmap filters for genomic variant cohorts, achieving sub-40ms p95 queries across 2 million samples.",
+      "entities": ["Kenji Takahashi", "roaring bitmap", "cohort"],
+      "date": "2026-10-09",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_49",
+      "title": "SOC2 Access Control Audit Findings",
+      "heading": "Remediation",
+      "text": "External SOC2 auditor flagged shared bastion SSH keys. Arjun Mehta replaced static keys with short-lived OIDC certificates expiring in 4 hours.",
+      "entities": ["SOC2", "OIDC", "Arjun Mehta", "bastion"],
+      "date": "2026-10-12",
+      "kind": "recording"
+    },
+    {
+      "id": "ho_doc_50",
+      "title": "Meridian Active Hospital Partners",
+      "heading": "Clinical Sites",
+      "text": "Three partner sites are live on BioCloud: Zurich University Hospital (oncology), West China Hospital (cardiology), and Kyoto Medical Center (genomics).",
+      "entities": ["Zurich", "West China Hospital", "Kyoto"],
+      "date": "2026-10-24",
+      "kind": "wiki"
+    },
+    {
+      "id": "ho_doc_51",
+      "title": "Clara Lindholm Q4 Milestone Summary",
+      "heading": "Executive Goals",
+      "text": "Clara Lindholm prioritized completing Zurich data residency migration and achieving zero P0 HIPAA audit deviations before year-end.",
+      "entities": ["Clara Lindholm", "Zurich", "HIPAA"],
+      "date": "2026-10-01",
+      "kind": "period_summary"
+    },
+    {
+      "id": "ho_doc_52",
+      "title": "Meridian Daily Summary 2026-10-26",
+      "heading": "Summary",
+      "text": "Released v2.8.4 csv_manifest fix, tuned DuckDB compaction memory cap, and validated HelixChem lot 3 stability metrics.",
+      "entities": ["v2.8.4", "DuckDB", "HelixChem"],
+      "date": "2026-10-26",
+      "kind": "period_summary"
+    },
+    {
+      "id": "ho_doc_53",
+      "title": "\u6df1\u5733\u5b9e\u9a8c\u5ba4\u6d01\u51c0\u533a\u66f4\u8863\u95e8\u7981\u89c4\u5b9a",
+      "heading": "\u51c6\u5165\u6d41\u7a0b",
+      "text": "\u8fdb\u5165\u6df1\u5733 PCR \u6d01\u51c0\u533a\u987b\u5237\u751f\u7269\u95e8\u7981\u5361\u5e76\u66f4\u6362\u4e00\u6b21\u6027\u8fde\u4f53\u9632\u62a4\u670d\uff0c\u5916\u90e8\u8bbf\u5ba2\u987b\u63d0\u524d\u4e00\u5929\u7531\u5468\u660e\u5ba1\u6279\u767b\u8bb0\u3002",
+      "entities": ["\u6df1\u5733", "PCR", "\u6d01\u51c0\u533a", "\u5468\u660e"],
+      "date": "2026-09-15",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_54",
+      "title": "\u79bb\u5fc3\u673a\u8f6c\u5b50\u914d\u5e73\u4e0e\u6700\u9ad8\u8f6c\u901f\u9650\u5236",
+      "heading": "\u64cd\u4f5c\u5b88\u5219",
+      "text": "\u9ad8\u901f\u51b7\u51bb\u79bb\u5fc3\u673a\u88c5\u7ba1\u914d\u5e73\u8bef\u5dee\u4e0d\u5f97\u8d85\u8fc7\u96f6\u70b9\u4e00\u514b\uff0c\u4f7f\u7528\u89d2\u8f6c\u5b50\u65f6\u6700\u9ad8\u8f6c\u901f\u9650\u5236\u5728\u4e00\u4e07\u56db\u5343\u8f6c\u6bcf\u5206\u949f\u3002",
+      "entities": ["\u79bb\u5fc3\u673a", "\u914d\u5e73", "\u8f6c\u901f"],
+      "date": "2026-09-30",
+      "kind": "pocket_note"
+    },
+    {
+      "id": "ho_doc_55",
+      "title": "Incident Follow-up: Kyoto STAT Surge",
+      "heading": "Queue Behavior",
+      "text": "Kyoto Medical Center submitted 45 urgent STAT samples during a midnight batch; sampleBatchRouter preempted routine runs and cleared all urgent jobs in 19 minutes.",
+      "entities": ["Kyoto", "sampleBatchRouter", "STAT"],
+      "date": "2026-10-29",
+      "kind": "mail"
+    },
+    {
+      "id": "ho_doc_56",
+      "title": "Dry Ice Shipping Container Spec",
+      "heading": "Cold Packaging",
+      "text": "Class 9 insulated shippers hold 12 kg pelletized dry ice and maintain internal temperature below -65C for 72 hours during air transit.",
+      "entities": ["dry ice", "-65C", "72 hours", "Class 9"],
+      "date": "2026-10-06",
+      "kind": "wiki"
+    }
+  ],
+  "queries": [
+    {
+      "id": "ho_q_zh_01",
+      "category": "zh_pure",
+      "query": "\u6837\u54c1\u51b7\u94fe\u7bb1\u51fa\u5e93\u524d\u94c5\u5c01\u600e\u4e48\u6838\u5bf9",
+      "relevant": {
+        "ho_doc_01": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_02",
+      "category": "zh_pure",
+      "query": "\u6db2\u6c2e\u7f50\u6c14\u538b\u504f\u9ad8\u65f6\u600e\u4e48\u5f00\u9600",
+      "relevant": {
+        "ho_doc_02": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_03",
+      "category": "zh_pure",
+      "query": "\u8c01\u8d1f\u8d23\u5f71\u50cf\u8131\u654f\u548c\u5408\u89c4\u5ba1\u8ba1",
+      "relevant": {
+        "ho_doc_03": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_04",
+      "category": "zh_pure",
+      "query": "\u6ee4\u5149\u7247\u80fd\u4e0d\u80fd\u7528\u9152\u7cbe\u64e6\u955c\u7247",
+      "relevant": {
+        "ho_doc_05": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_05",
+      "category": "zh_pure",
+      "query": "\u5fae\u6d41\u63a7\u6cf5\u6d41\u91cf\u6f02\u79fb\u600e\u4e48\u6821\u51c6",
+      "relevant": {
+        "ho_doc_06": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_06",
+      "category": "zh_pure",
+      "query": "\u5b9e\u9a8c\u5ba4\u505c\u7535\u8d85\u56db\u5c0f\u65f6\u6297\u4f53\u653e\u54ea",
+      "relevant": {
+        "ho_doc_07": 3
+      }
+    },
+    {
+      "id": "ho_q_zh_07",
+      "category": "zh_pure",
+      "query": "\u8d28\u8c31\u4eea\u8fdb\u6837\u9488\u5835\u4e86\u600e\u4e48\u51b2\u548c\u6362\u9488",
+      "relevant": {
+        "ho_doc_08": 3
+      }
+    },
+    {
+      "id": "ho_q_en_01",
+      "category": "en_pure",
+      "query": "What did we decide about compacting clinical Parquet partitions with DuckDB?",
+      "relevant": {
+        "ho_doc_11": 3
+      }
+    },
+    {
+      "id": "ho_q_en_02",
+      "category": "en_pure",
+      "query": "How is spectrometer calibrating verified against NIST reference filters?",
+      "relevant": {
+        "ho_doc_13": 3
+      }
+    },
+    {
+      "id": "ho_q_en_03",
+      "category": "en_pure",
+      "query": "How long are HIPAA PHI audit logs locked in immutable storage?",
+      "relevant": {
+        "ho_doc_14": 3
+      }
+    },
+    {
+      "id": "ho_q_en_04",
+      "category": "en_pure",
+      "query": "How much Zurich consortium funding did Clara secure for biomarker validation?",
+      "relevant": {
+        "ho_doc_15": 3,
+        "ho_doc_51": 1
+      }
+    },
+    {
+      "id": "ho_q_en_05",
+      "category": "en_pure",
+      "query": "At what freezer temperature does cryo excursion paging activate?",
+      "relevant": {
+        "ho_doc_16": 3
+      }
+    },
+    {
+      "id": "ho_q_en_06",
+      "category": "en_pure",
+      "query": "Which DICOM header tags are scrubbed versus preserved during de-identification?",
+      "relevant": {
+        "ho_doc_17": 3
+      }
+    },
+    {
+      "id": "ho_q_en_07",
+      "category": "en_pure",
+      "query": "What printer ribbon stock survives cryogenic liquid nitrogen vials?",
+      "relevant": {
+        "ho_doc_20": 3
+      }
+    },
+    {
+      "id": "ho_q_mix_01",
+      "category": "mixed_zh_en",
+      "query": "DuckDB\u538b\u7f29Parquet\u7684preserve insertion order\u5185\u5b58\u8c03\u4f18",
+      "relevant": {
+        "ho_doc_21": 3,
+        "ho_doc_11": 1
+      }
+    },
+    {
+      "id": "ho_q_mix_02",
+      "category": "mixed_zh_en",
+      "query": "WebRTC\u663e\u5fae\u89c6\u9891\u6d41\u4e22\u5305\u540eice restart\u56de\u843d720p",
+      "relevant": {
+        "ho_doc_22": 3
+      }
+    },
+    {
+      "id": "ho_q_mix_03",
+      "category": "mixed_zh_en",
+      "query": "\uff28\uff29\uff30\uff21\uff21\u5ba1\u8ba1Glacier\u5f52\u6863\u600e\u4e48\u6838\u5bf9digest chain ok",
+      "relevant": {
+        "ho_doc_23": 3,
+        "ho_doc_14": 1
+      }
+    },
+    {
+      "id": "ho_q_mix_04",
+      "category": "mixed_zh_en",
+      "query": "BGE-M3\u4e34\u5e8a\u77e5\u8bc6\u5e93FP16\u7684max batch size\u663e\u5b58\u4e0a\u9650",
+      "relevant": {
+        "ho_doc_24": 3
+      }
+    },
+    {
+      "id": "ho_q_mix_05",
+      "category": "mixed_zh_en",
+      "query": "PR731\u5bfc\u81f4TIFF\u53e5\u67c4EMFILE\u6cc4\u6f0fclose handle finally\u56de\u6eda",
+      "relevant": {
+        "ho_doc_25": 3
+      }
+    },
+    {
+      "id": "ho_q_mix_06",
+      "category": "mixed_zh_en",
+      "query": "Hannah\u548c\u82cf\u9ece\u4e16\u786e\u8ba4\u7684Leica Aperio\u5207\u7247\u5bfc\u5165\u901a\u9053",
+      "relevant": {
+        "ho_doc_26": 3
+      }
+    },
+    {
+      "id": "ho_q_mix_07",
+      "category": "mixed_zh_en",
+      "query": "\u533b\u9662FHIR\u62a5429\u9650\u6d41\u65f6retry after sec\u5e76\u53d1\u7b56\u7565",
+      "relevant": {
+        "ho_doc_27": 3
+      }
+    },
+    {
+      "id": "ho_q_code_01",
+      "category": "code_ident",
+      "query": "vault keyring manager KMS DEK rotation period",
+      "relevant": {
+        "ho_doc_28": 3
+      }
+    },
+    {
+      "id": "ho_q_code_02",
+      "category": "code_ident",
+      "query": "cold chain monitor cryo probe polling interval",
+      "relevant": {
+        "ho_doc_29": 3
+      }
+    },
+    {
+      "id": "ho_q_code_03",
+      "category": "code_ident",
+      "query": "assay pipeline worker FASTQ watermark replay",
+      "relevant": {
+        "ho_doc_30": 3
+      }
+    },
+    {
+      "id": "ho_q_code_04",
+      "category": "code_ident",
+      "query": "LAB504 cohort index builder temp disk NVMe fix",
+      "relevant": {
+        "ho_doc_31": 3
+      }
+    },
+    {
+      "id": "ho_q_code_05",
+      "category": "code_ident",
+      "query": "dicom stream proxy mutual TLS 1.3 tag stripping",
+      "relevant": {
+        "ho_doc_32": 3
+      }
+    },
+    {
+      "id": "ho_q_code_06",
+      "category": "code_ident",
+      "query": "sample batch router urgent STAT preemption",
+      "relevant": {
+        "ho_doc_33": 3,
+        "ho_doc_55": 1
+      }
+    },
+    {
+      "id": "ho_q_code_07",
+      "category": "code_ident",
+      "query": "csv manifest loader v2.8.4 UTF-8 BOM crash",
+      "relevant": {
+        "ho_doc_34": 3
+      }
+    },
+    {
+      "id": "ho_q_temp_01",
+      "category": "temporal_update",
+      "query": "Which cloud region hosts the Meridian biobank storage bucket now?",
+      "as_of": "2026-11-20",
+      "relevant": {
+        "ho_doc_36": 3,
+        "ho_doc_35": 1
+      }
+    },
+    {
+      "id": "ho_q_temp_02",
+      "category": "temporal_update",
+      "query": "Who is our current primary sequencing reagent supplier?",
+      "as_of": "2026-11-20",
+      "relevant": {
+        "ho_doc_39": 3,
+        "ho_doc_38": 1,
+        "ho_doc_37": 1
+      }
+    },
+    {
+      "id": "ho_q_temp_03",
+      "category": "temporal_update",
+      "query": "What is the current assay QC pass confidence threshold?",
+      "as_of": "2026-11-20",
+      "relevant": {
+        "ho_doc_41": 3,
+        "ho_doc_40": 1
+      }
+    },
+    {
+      "id": "ho_q_temp_04",
+      "category": "temporal_update",
+      "query": "\u4e34\u5e8a\u62a5\u544a\u7b7e\u53d1\u5ba1\u6838\u7a97\u53e3\u73b0\u5728\u662f\u51e0\u70b9",
+      "as_of": "2026-11-20",
+      "relevant": {
+        "ho_doc_43": 3,
+        "ho_doc_42": 1
+      }
+    },
+    {
+      "id": "ho_q_temp_05",
+      "category": "temporal_update",
+      "query": "Who is the designated biosafety officer for Meridian wet-lab inspections?",
+      "as_of": "2026-11-20",
+      "relevant": {
+        "ho_doc_45": 3,
+        "ho_doc_44": 1
+      }
+    },
+    {
+      "id": "ho_q_temp_06",
+      "category": "temporal_update",
+      "query": "Which region hosted the Meridian biobank storage bucket in March 2026?",
+      "as_of": "2026-03-31",
+      "relevant": {
+        "ho_doc_35": 3
+      }
+    },
+    {
+      "id": "ho_q_temp_07",
+      "category": "temporal_update",
+      "query": "Who was the primary sequencing reagent supplier during Q1 and May?",
+      "as_of": "2026-05-15",
+      "relevant": {
+        "ho_doc_38": 3,
+        "ho_doc_37": 2
+      }
+    },
+    {
+      "id": "ho_q_mh_01",
+      "category": "multihop_paraphrase",
+      "query": "Who owns envelope encryption operations and how did they remediate the SOC2 bastion SSH finding?",
+      "relevant": {
+        "ho_doc_19": 3,
+        "ho_doc_49": 3
+      }
+    },
+    {
+      "id": "ho_q_mh_02",
+      "category": "multihop_paraphrase",
+      "query": "What are both the clinical metadata snapshot schedule and the raw FASTQ archive lifecycle?",
+      "relevant": {
+        "ho_doc_47": 3,
+        "ho_doc_46": 3
+      }
+    },
+    {
+      "id": "ho_q_mh_03",
+      "category": "multihop_paraphrase",
+      "query": "What are Clara's Q4 Zurich residency goals and which region did the biobank move to?",
+      "relevant": {
+        "ho_doc_51": 3,
+        "ho_doc_36": 3
+      }
+    },
+    {
+      "id": "ho_q_mh_04",
+      "category": "multihop_paraphrase",
+      "query": "Which hospital sent an overnight STAT surge and how did sample batch router handle it?",
+      "relevant": {
+        "ho_doc_55": 3,
+        "ho_doc_50": 2,
+        "ho_doc_33": 2
+      }
+    },
+    {
+      "id": "ho_q_mh_05",
+      "category": "multihop_paraphrase",
+      "query": "How do we protect cold samples during both freezer excursions and air transit?",
+      "alternates": ["dry ice -65C cryo-freezer -72C backup compressor"],
+      "relevant": {
+        "ho_doc_16": 3,
+        "ho_doc_56": 3,
+        "ho_doc_29": 2
+      }
+    },
+    {
+      "id": "ho_q_mh_06",
+      "category": "multihop_paraphrase",
+      "query": "What indexing structure did Kenji benchmark and who took over his biosafety officer duties?",
+      "relevant": {
+        "ho_doc_48": 3,
+        "ho_doc_45": 3
+      }
+    },
+    {
+      "id": "ho_q_mh_07",
+      "category": "multihop_paraphrase",
+      "query": "\u6df1\u5733\u5b9e\u9a8c\u5ba4\u7684PCR\u6d01\u51c0\u533a\u8bbf\u5ba2\u767b\u8bb0\u548c\u51b7\u94fe\u7bb1\u94c5\u5c01\u89c4\u5b9a",
+      "alternates": [
+        "\u9632\u62a4\u670d \u751f\u7269\u95e8\u7981 \u4e00\u6b21\u6027\u94c5\u5c01 \u5468\u660e"
+      ],
+      "relevant": {
+        "ho_doc_53": 3,
+        "ho_doc_01": 3
+      }
+    },
+    {
+      "id": "ho_q_neg_01",
+      "category": "negative_unanswerable",
+      "query": "What is Arjun Mehta's visa sponsorship renewal deadline?",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_02",
+      "category": "negative_unanswerable",
+      "query": "When is the Solidity smart contract launch for Meridian BioCloud?",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_03",
+      "category": "negative_unanswerable",
+      "query": "\u5468\u660e\u7684\u533b\u4fdd\u62a5\u9500\u5355\u53f7\u548c\u7259\u79d1\u9884\u7ea6\u65f6\u95f4\u662f\u4ec0\u4e48",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_04",
+      "category": "negative_unanswerable",
+      "query": "Which Terraform module provisions Meridian Snowflake data warehouses?",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_05",
+      "category": "negative_unanswerable",
+      "query": "What airline loyalty number did Clara Lindholm use for Zurich flights?",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_06",
+      "category": "negative_unanswerable",
+      "query": "\u6df1\u5733\u5b9e\u9a8c\u5ba4\u5458\u5de5\u5bbf\u820d\u7684\u5bbd\u5e26\u5bc6\u7801\u548c\u7269\u4e1a\u7535\u8bdd\u662f\u591a\u5c11",
+      "is_negative": true,
+      "relevant": {}
+    },
+    {
+      "id": "ho_q_neg_07",
+      "category": "negative_unanswerable",
+      "query": "What gRPC protobuf deadlock triggered PR #888?",
+      "is_negative": true,
+      "relevant": {}
+    }
+  ]
+}

@@ -134,6 +134,7 @@ type Collector struct {
 	prevModelOOMRetries   map[string]uint64
 	prevModelForced       map[string]bool
 	prevVoiceFallbacks    map[string]string
+	healthHooks           *collectorHealthHooks
 }
 
 // NewCollector builds a rootless telemetry Collector.
@@ -233,6 +234,7 @@ func (c *Collector) RecordEvent(input IncidentEventInput) {
 		input.Timestamp = c.now()
 	}
 	c.events.Record(input)
+	c.notifyHealthIncident(input)
 }
 
 // RecordModelEviction records a model eviction in the persistent rollup store.
@@ -397,6 +399,7 @@ func (c *Collector) Sample(ctx context.Context) (wire.SystemTelemetrySnapshot, e
 	c.cachedAt = now
 	c.lastSampleAt = now
 	c.mu.Unlock()
+	c.notifyHealthSnapshot(snapshot)
 
 	return snapshot, nil
 }
@@ -586,6 +589,7 @@ func (c *Collector) observeIncidentTransitions(
 
 	for _, p := range pending {
 		c.events.Record(p.input)
+		c.notifyHealthIncident(p.input)
 		if p.evictionModelID != "" && c.perfRollup != nil {
 			_ = c.perfRollup.RecordEviction(p.evictionModelID, p.evictionEngine, now)
 		}
@@ -1132,12 +1136,7 @@ func (c *Collector) sampleInference(
 
 		var keepAlive *uint64
 		if lastAct, ok := tracker.LastModelActivity[model.ID]; ok {
-			elapsed := uint64(max(now.Sub(lastAct).Seconds(), 0))
-			rem := uint64(0)
-			if elapsed < defaultKeepAliveSeconds {
-				rem = defaultKeepAliveSeconds - elapsed
-			}
-			keepAlive = &rem
+			keepAlive = computeKeepAliveRemaining(now, lastAct, c.effectiveKeepAliveSeconds())
 		}
 
 		kvCopy := modelKV

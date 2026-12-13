@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 
+import {
+  AirgapBlockedError,
+  isAirgapPermittedUrl,
+} from "@linger/service-kit/airgap";
+import {
+  isDesktopAirgapEnabled,
+  onDesktopAirgapBlocked,
+  recordDesktopAirgapBlocked,
+  resetDesktopAirgapBlockedCount,
+} from "./airgap-guard.js";
+
 interface DesktopEvent {
   id: string;
   at: number;
@@ -9,12 +20,17 @@ interface DesktopEvent {
   source: string;
   kind: string;
   state: string;
-  reason?: string;
   sent: number;
   received: number;
   estimated: boolean;
+  reason?: string;
 }
 const events: DesktopEvent[] = [];
+onDesktopAirgapBlocked((blockedEvent) => {
+  prune();
+  if (events.length >= 2000) events.shift();
+  events.push({ ...blockedEvent });
+});
 const peers = new WeakMap<Response, string>();
 // Only the direct Node transport can establish the peer. Never infer a
 // successful remote connection from a hostname or a CONNECT tunnel.
@@ -333,6 +349,7 @@ export function desktopActivity(clear: boolean) {
   if (clear) {
     generation++;
     events.length = 0;
+    resetDesktopAirgapBlockedCount();
   }
   prune();
   return events.map((event) => ({ ...event }));
@@ -346,6 +363,14 @@ export function observeDesktop(
 ): typeof fetch {
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
+    if (isDesktopAirgapEnabled() && !isAirgapPermittedUrl(url.toString())) {
+      recordDesktopAirgapBlocked(
+        source,
+        source === "sync" ? "unknown" : "metadata",
+        url.toString(),
+      );
+      throw new AirgapBlockedError();
+    }
     const { hostname } = url;
     const id = randomUUID();
     let boundary = "unknown";

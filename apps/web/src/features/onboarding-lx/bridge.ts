@@ -24,11 +24,14 @@ export interface OnboardingLxContextValue {
   readonly modalMode: "first_run" | "revisit";
   readonly modalStep: 1 | 2;
   readonly checklistOpen: boolean;
+  readonly phonePairingOpen: boolean;
   readonly openGuide: (options?: {
     readonly mode?: "first_run" | "revisit";
     readonly step?: 1 | 2;
   }) => void;
   readonly closeGuide: (options?: { readonly skipped?: boolean }) => void;
+  readonly openPhonePairing: () => void;
+  readonly closePhonePairing: () => void;
   readonly setChecklistOpen: (open: boolean) => void;
   readonly setChecklistDismissed: (dismissed: boolean) => void;
   readonly recordMilestone: (id: DesktopOnboardingLxMilestoneId) => void;

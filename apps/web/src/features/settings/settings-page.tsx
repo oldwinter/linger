@@ -3,7 +3,11 @@ import {
   AiBrain01Icon,
   AiChipIcon,
   BeakerIcon,
+  BookOpen01Icon,
   BubbleChatIcon,
+  Building03Icon,
+  Clock01Icon,
+  CloudIcon,
   DatabaseSync01Icon,
   Idea01Icon,
   InformationCircleIcon,
@@ -15,6 +19,7 @@ import {
   SparklesIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
+import Layers01Icon from "@hugeicons/core-free-icons/Layers01Icon";
 import { useQuery } from "@tanstack/react-query";
 import {
   Suspense,
@@ -32,6 +37,11 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import { useCoreModuleEnabled } from "@/features/core-modules";
+import {
+  canViewEnterpriseConsole,
+  enterpriseStatusQueryOptions,
+} from "@/features/enterprise/enterprise-discovery";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
 import {
   SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS,
@@ -46,6 +56,8 @@ import { cn } from "@/lib/cn";
 import { desktopMobileCompanion } from "./desktop-mobile-companion";
 import { pairedPhonesQueryOptions } from "./phone-queries";
 import { settingsMessages } from "./settings.messages";
+import { tenantLocalHealthSummaryQueryOptions } from "@/features/local-models/health-checkup/checkup-queries";
+import { getAmbientStatusDotTone } from "@/features/local-models/health-checkup/checkup-rules";
 
 type NavScrollFade = "none" | "left" | "right" | "both";
 
@@ -71,12 +83,15 @@ function computeNavScrollFade(nav: HTMLElement): NavScrollFade {
 const ROUTES_WITH_OWN_MAIN = new Set([
   "general",
   "data",
+  "companion",
   "computers",
   "phones",
   "channels",
   "models",
   "voice",
   "services",
+  "recovery",
+  "modules",
   "labs",
 ]);
 
@@ -174,9 +189,15 @@ export function SettingsLayout() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [hasUnifiedToggle, pathname, setSidebarCollapsed, sidebarCollapsed]);
 
+  const companionMeshEnabled = useCoreModuleEnabled("companion-mesh");
   const phones = useQuery({
     ...pairedPhonesQueryOptions(client),
+    enabled: companionMeshEnabled,
     retry: false,
+  });
+  const localHealthSummary = useQuery({
+    ...tenantLocalHealthSummaryQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
   });
 
   const mode = useWorkspaceMode();
@@ -188,7 +209,15 @@ export function SettingsLayout() {
   const showCompactSimpleNav =
     isSimpleMode && !expertSettingsExpanded && !onNonEssentialSegment;
 
+  const enterpriseStatus = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+
   const phoneCount = phones.data?.items.length;
+  const modelsStatusDot = getAmbientStatusDotTone(localHealthSummary.data);
+  const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -262,6 +291,21 @@ export function SettingsLayout() {
                     label={t(settingsMessages.dataMigration)}
                     to="data"
                   />
+                  <SettingsLink
+                    icon={<Icon icon={Clock01Icon} size={14} />}
+                    label={t(settingsMessages.recovery)}
+                    to="recovery"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={Layers01Icon} size={14} />}
+                    label={t(settingsMessages.modules)}
+                    to="modules"
+                  />
+                  <SettingsLink
+                    icon={<Icon icon={CloudIcon} size={14} />}
+                    label={t(settingsMessages.companion)}
+                    to="companion"
+                  />
                 </div>
 
                 <div className="contents md:flex md:flex-col md:gap-0.5">
@@ -298,6 +342,7 @@ export function SettingsLayout() {
                   <SettingsLink
                     icon={<Icon icon={AiChipIcon} size={14} />}
                     label={t(settingsMessages.models)}
+                    statusDot={modelsStatusDot}
                     to="models"
                   />
                   <SettingsLink
@@ -315,7 +360,28 @@ export function SettingsLayout() {
                     label={t(settingsMessages.privacyRouter)}
                     to="privacy-router"
                   />
+                  <SettingsLink
+                    icon={<Icon icon={BookOpen01Icon} size={14} />}
+                    label={t(settingsMessages.knowledgeVaults)}
+                    to="knowledge-vaults"
+                  />
                 </div>
+
+                {showEnterpriseNav ? (
+                  <div
+                    className="contents md:flex md:flex-col md:gap-0.5"
+                    data-settings-enterprise-group="true"
+                  >
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupEnterprise)}
+                    </div>
+                    <SettingsLink
+                      icon={<Icon icon={Building03Icon} size={14} />}
+                      label={t(settingsMessages.enterprise)}
+                      to="enterprise"
+                    />
+                  </div>
+                ) : null}
 
                 <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
                   <SettingsLink
@@ -388,11 +454,13 @@ function SettingsLink({
   count,
   icon,
   label,
+  statusDot,
   to,
 }: {
   count?: number;
   icon: ReactNode;
   label: string;
+  statusDot?: "danger" | "warning";
   to: string;
 }) {
   return (
@@ -415,6 +483,16 @@ function SettingsLink({
     >
       {icon}
       <span className="truncate">{label}</span>
+      {statusDot ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "ml-auto size-1.5 shrink-0 rounded-full",
+            statusDot === "danger" ? "bg-telemetry-bad" : "bg-telemetry-warn",
+          )}
+          data-settings-status-dot={statusDot}
+        />
+      ) : null}
       {count !== undefined && count > 0 ? (
         <span
           aria-hidden="true"

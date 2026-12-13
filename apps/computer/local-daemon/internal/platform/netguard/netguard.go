@@ -12,7 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/simplexai-labs/linger/secguard-go/airgap"
 	"github.com/simplexai-labs/linger/secguard-go/netaddr"
+	"github.com/simplexai-labs/linger/secguard-go/networkactivity"
 )
 
 var (
@@ -123,7 +125,7 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 	}
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
+	baseDial := func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, err
@@ -168,6 +170,7 @@ func DialContext(requirePrivate bool, timeout time.Duration) func(ctx context.Co
 		}
 		return nil, lastErr
 	}
+	return airgap.WrapDialContext(baseDial, &networkactivity.Device, "model", "probe")
 }
 
 func preferIPv4(ips []netip.Addr) []netip.Addr {
@@ -187,6 +190,7 @@ func NewHTTPClient(_, requirePrivate bool, timeout time.Duration) *http.Client {
 		dialTimeout = 30 * time.Second
 	}
 	transport.DialContext = DialContext(requirePrivate, dialTimeout)
+	airgap.RegisterTransport(transport)
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,

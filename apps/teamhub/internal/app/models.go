@@ -24,6 +24,13 @@ func tenantModel(session store.GetActiveSessionRow) httpapi.Tenant {
 }
 
 func (a *App) identity(ctx context.Context, session store.GetActiveSessionRow) (httpapi.CurrentIdentity, error) {
+	if a.sessions == nil {
+		return httpapi.CurrentIdentity{
+			Account:            accountModel(session.AccountID, session.Email, session.AccountCreatedAt),
+			Actors:             []httpapi.Actor{},
+			ServerCapabilities: &serverCapabilities,
+		}, nil
+	}
 	actors, err := a.sessions.Actors(ctx, session.AccountID)
 	if err != nil {
 		return httpapi.CurrentIdentity{}, err
@@ -37,6 +44,23 @@ func (a *App) identity(ctx context.Context, session store.GetActiveSessionRow) (
 		Actors:             models,
 		ServerCapabilities: &serverCapabilities,
 	}, nil
+}
+
+type enterpriseIdentitySummary struct {
+	EnterpriseMode bool                             `json:"enterprise_mode"`
+	StrictAirgap   bool                             `json:"strict_airgap"`
+	OrgID          string                           `json:"org_id"`
+	OrgSlug        string                           `json:"org_slug"`
+	OrgName        string                           `json:"org_name"`
+	OrgRole        string                           `json:"org_role"`
+	MemberStatus   string                           `json:"member_status"`
+	LicenseState   httpapi.EnterpriseLicenseState   `json:"license_state"`
+	Modules        httpapi.EnterpriseLicenseModules `json:"modules"`
+}
+
+type currentIdentityEnterpriseResponse struct {
+	httpapi.CurrentIdentity
+	Enterprise *enterpriseIdentitySummary `json:"enterprise,omitempty"`
 }
 
 // serverCapabilities lists the request fields this TeamHub accepts that an

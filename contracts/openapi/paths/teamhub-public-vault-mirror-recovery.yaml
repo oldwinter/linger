@@ -1,0 +1,458 @@
+vaultMirrorStatus:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: getVaultMirrorStatus
+    summary: Read local Agent Vault Mirror health, external edit counts, and recovery storage metrics.
+    responses:
+      "200":
+        description: Current Vault Mirror and Local Recovery status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorStatus"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorSettings:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Local Mirror & Recovery]
+    operationId: updateVaultMirrorSettings
+    summary: Update Vault Mirror auto-sync debounce and Local Recovery retention caps.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorSettingsPatchRequest"
+    responses:
+      "200":
+        description: Updated Vault Mirror and Local Recovery status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorStatus"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorSync:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Mirror & Recovery]
+    operationId: syncVaultMirror
+    summary: Run an immediate incremental local mirror projection without overwriting external edits.
+    responses:
+      "200":
+        description: Incremental mirror sync report.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorSyncResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorTree:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: getVaultMirrorTree
+    summary: Inspect mirrored Markdown/YAML files and external-edit or conflict state.
+    parameters:
+      - name: agent_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+    responses:
+      "200":
+        description: Mirror file tree and sync status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorTreeResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorFile:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: getVaultMirrorFile
+    summary: Read authoritative content, local disk content, and unified line diff for one mirrored file.
+    parameters:
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 512
+    responses:
+      "200":
+        description: Mirrored file content and line-level diff.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorFileDetail"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorApply:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Mirror & Recovery]
+    operationId: applyVaultMirrorEdits
+    summary: Explicitly apply verified local disk edits back to authoritative TeamHub state after capturing a pre_mirror_apply snapshot.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorApplyRequest"
+    responses:
+      "200":
+        description: External local edits applied successfully.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorApplyResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        description: Authoritative state moved since last mirror sync; retry with force=true to overwrite.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorApplyResponse"
+      "422":
+        description: Apply blocked because secrets or redaction placeholders were detected in local edits.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorApplyResponse"
+
+vaultMirrorDiscard:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Mirror & Recovery]
+    operationId: discardVaultMirrorEdits
+    summary: Discard unapplied external edits on local disk and overwrite them with authoritative state.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorDiscardRequest"
+    responses:
+      "200":
+        description: Specified local files restored from authoritative state.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/VaultMirrorDiscardResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+vaultMirrorArchive:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: downloadVaultMirrorArchive
+    summary: Download a strictly redacted ZIP archive of the readable Agent Vault Mirror.
+    responses:
+      "200":
+        description: Deterministic redacted Vault Mirror ZIP archive.
+        headers:
+          Content-Disposition:
+            schema:
+              type: string
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+recoverySnapshots:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: listRecoverySnapshots
+    summary: List Local Recovery time-machine snapshots newest first with cursor pagination.
+    parameters:
+      - name: agent_id
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Id"
+      - name: trigger
+        in: query
+        required: false
+        schema:
+          $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotTrigger"
+      - name: cursor
+        in: query
+        required: false
+        schema:
+          $ref: "../components/common.yaml#/components/schemas/Cursor"
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+    responses:
+      "200":
+        description: Paginated recovery snapshots.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotListResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Local Mirror & Recovery]
+    operationId: createRecoverySnapshot
+    summary: Capture a manual Local Recovery snapshot with an optional note.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotCreateRequest"
+    responses:
+      "201":
+        description: Manual snapshot created.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotDetail"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+recoverySnapshotById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: snapshotId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: getRecoverySnapshot
+    summary: Inspect metadata and captured asset entries of one Local Recovery snapshot.
+    responses:
+      "200":
+        description: Snapshot details.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotDetail"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  patch:
+    tags: [Local Mirror & Recovery]
+    operationId: updateRecoverySnapshot
+    summary: Update a snapshot note or pin/unpin it from retention pruning.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotUpdateRequest"
+    responses:
+      "200":
+        description: Updated snapshot details.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotDetail"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  delete:
+    tags: [Local Mirror & Recovery]
+    operationId: deleteRecoverySnapshot
+    summary: Delete one recovery snapshot and garbage-collect unreferenced content blobs.
+    responses:
+      "204":
+        description: Snapshot deleted.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+recoverySnapshotDiff:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: snapshotId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Local Mirror & Recovery]
+    operationId: diffRecoverySnapshot
+    summary: Compute unified line-level diffs comparing a recovery snapshot against live authority or another snapshot.
+    parameters:
+      - name: compare_to
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+      - name: path
+        in: query
+        required: false
+        schema:
+          type: string
+          maxLength: 512
+    responses:
+      "200":
+        description: Line-level snapshot diff.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotDiffResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+recoverySnapshotRestore:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: snapshotId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Local Mirror & Recovery]
+    operationId: restoreRecoverySnapshot
+    summary: Perform a reversible one-click rollback to a snapshot after automatically creating a mandatory pre_rollback safety snapshot.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotRestoreRequest"
+    responses:
+      "200":
+        description: Snapshot restored and local mirror refreshed.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/vault-mirror-recovery.yaml#/components/schemas/RecoverySnapshotRestoreResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
