@@ -38,8 +38,11 @@ import {
 } from "./experimental-features-context";
 import {
   disableAllExperimentalFeatures,
+  disableAllExperimentalFeaturesWithStatus,
   experimentalFeaturesStorageKey,
+  isExperimentalFeaturesSessionFallbackActive,
   readExperimentalFeatures,
+  resetExperimentalFeaturesSessionFallback,
   restoreExperimentalFeatures,
   setExperimentalFeatureEnabled,
 } from "./experimental-features-store";
@@ -96,13 +99,16 @@ function makeHumanMessage(): TeamHubMessage {
 describe("Experimental features (Labs)", () => {
   beforeEach(() => {
     window.localStorage.clear();
+    resetExperimentalFeaturesSessionFallback();
     clearToasts();
     closeTearOff();
     resetBotFmSession();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     window.localStorage.clear();
+    resetExperimentalFeaturesSessionFallback();
     clearToasts();
     closeTearOff();
     resetBotFmSession();
@@ -475,5 +481,197 @@ describe("Experimental features (Labs)", () => {
       screen.queryByRole("button", { name: /Instant Replay/i }),
     ).toBeNull();
     queryClient.clear();
+  });
+
+  it("handles localStorage write failures honestly with session-only fallback, danger toasts, and working Route Gate (#1001)", async () => {
+    setExperimentalFeatureEnabled("acct_quota", "live-studio", true);
+
+    const quotaError = new DOMException(
+      "Storage quota exceeded",
+      "QuotaExceededError",
+    );
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw quotaError;
+      });
+    const removeItemSpy = vi
+      .spyOn(Storage.prototype, "removeItem")
+      .mockImplementation(() => {
+        throw quotaError;
+      });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/t/tenant_1/settings/labs"]}>
+        <InterfaceContext value={createInterfaceContextValue(false)}>
+          <ExperimentalFeaturesProvider accountId="acct_quota">
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <LabsSettingsPage />
+                    <ToastViewport />
+                  </>
+                }
+                path="/t/:tenantId/settings/labs"
+              />
+            </Routes>
+          </ExperimentalFeaturesProvider>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    const studioToggle = screen.getByTestId("lab-toggle-live-studio");
+    const lifeAlchemyToggle = screen.getByTestId("lab-toggle-life-alchemy");
+    expect(studioToggle).toBeChecked();
+    expect(lifeAlchemyToggle).not.toBeChecked();
+    expect(screen.queryByTestId("labs-storage-fallback-notice")).toBeNull();
+
+    // 1. Toggling a feature under QuotaExceededError applies in-session (never snaps back)
+    // and alerts the person that browser storage could not be updated.
+    fireEvent.click(lifeAlchemyToggle);
+    expect(lifeAlchemyToggle).toBeChecked();
+    expect(isExperimentalFeaturesSessionFallbackActive("acct_quota")).toBe(
+      true,
+    );
+    expect(screen.getByTestId("labs-storage-fallback-notice")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(getToastsSnapshot().at(-1)).toMatchObject({
+      message: expect.stringContaining("session only"),
+      tone: "danger",
+    });
+
+    // 2. Disable all turns features off in-session and emits a danger session-only toast
+    // instead of a fake neutral success toast while keeping Undo functional.
+    clearToasts();
+    const disableAllButton = screen.getByRole("button", {
+      name: "Disable all",
+    });
+    fireEvent.click(disableAllButton);
+    expect(studioToggle).not.toBeChecked();
+    expect(lifeAlchemyToggle).not.toBeChecked();
+    expect(disableAllButton).toBeDisabled();
+    const disableToast = getToastsSnapshot().at(-1);
+    expect(disableToast?.tone).toBe("danger");
+    expect(disableToast?.message).toContain("session only");
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(studioToggle).toBeChecked();
+    expect(lifeAlchemyToggle).toBeChecked();
+
+    // 3. Direct store status helper reports persisted: false on storage failure.
+    const statusResult = disableAllExperimentalFeaturesWithStatus("acct_quota");
+    expect(statusResult.persisted).toBe(false);
+    expect(statusResult.disabled).toEqual(["life-alchemy", "live-studio"]);
+    expect(readExperimentalFeatures("acct_quota")["live-studio"]).toBe(false);
+    unmount();
+
+    // 4. ExperimentalRouteGate unlocks in-place and shows danger toast even when storage rejects writes.
+    clearToasts();
+    const loadSpy = vi.fn(async () => ({
+      Component: function FakeBriefing() {
+        return <div data-testid="loaded-briefing">Briefing ready</div>;
+      },
+    }));
+    render(
+      <MemoryRouter initialEntries={["/t/tenant_1/briefing"]}>
+        <InterfaceContext value={createInterfaceContextValue(false)}>
+          <ExperimentalFeaturesProvider accountId="acct_quota">
+            <Routes>
+              <Route
+                element={
+                  <>
+                    <ExperimentalRouteGate
+                      featureId="voice-companion-bot-fm"
+                      load={loadSpy}
+                    />
+                    <ToastViewport />
+                  </>
+                }
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </ExperimentalFeaturesProvider>
+        </InterfaceContext>
+      </MemoryRouter>,
+    );
+
+    expect(
+      screen.getByTestId("experimental-route-gate-voice-companion-bot-fm"),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Enable and open" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("loaded-briefing")).toBeTruthy();
+    });
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(getToastsSnapshot().at(-1)).toMatchObject({
+      message: expect.stringContaining("session only"),
+      tone: "danger",
+    });
+
+    // 5. Once browser storage recovers, subsequent writes clear fallback mode cleanly.
+    setItemSpy.mockRestore();
+    removeItemSpy.mockRestore();
+    expect(
+      setExperimentalFeatureEnabled("acct_quota", "live-studio", true),
+    ).toBe(true);
+    expect(isExperimentalFeaturesSessionFallbackActive("acct_quota")).toBe(
+      false,
+    );
+  });
+
+  it("survives SecurityError on both reads and writes and clears session fallback on cross-tab storage sync", () => {
+    const securityError = new DOMException(
+      "Storage access denied",
+      "SecurityError",
+    );
+    const getItemSpy = vi
+      .spyOn(Storage.prototype, "getItem")
+      .mockImplementation(() => {
+        throw securityError;
+      });
+    const setItemSpy = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(() => {
+        throw securityError;
+      });
+
+    expect(readExperimentalFeatures("acct_sec")["local-jury"]).toBe(false);
+    expect(setExperimentalFeatureEnabled("acct_sec", "local-jury", true)).toBe(
+      false,
+    );
+    expect(readExperimentalFeatures("acct_sec")["local-jury"]).toBe(true);
+    expect(isExperimentalFeaturesSessionFallbackActive("acct_sec")).toBe(true);
+
+    getItemSpy.mockRestore();
+    setItemSpy.mockRestore();
+
+    // Cross-tab storage update clears the stale session fallback for that account.
+    function Probe() {
+      const labs = useExperimentalFeaturesControl();
+      return (
+        <span data-testid="fallback-flag">{String(labs.storageFallback)}</span>
+      );
+    }
+    render(
+      <InterfaceContext value={createInterfaceContextValue(false)}>
+        <ExperimentalFeaturesProvider accountId="acct_sec">
+          <Probe />
+        </ExperimentalFeaturesProvider>
+      </InterfaceContext>,
+    );
+    expect(screen.getByTestId("fallback-flag").textContent).toBe("true");
+
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: experimentalFeaturesStorageKey("acct_sec"),
+        }),
+      );
+    });
+    expect(screen.getByTestId("fallback-flag").textContent).toBe("false");
   });
 });

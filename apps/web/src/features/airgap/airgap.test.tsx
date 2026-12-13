@@ -247,4 +247,104 @@ describe("Air-Gapped Mode Web UI", () => {
     expect(screen.queryByTestId("airgap-popover")).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
+
+  it("clamps portaled AirgapPopover coordinates within desktop (1156x820) and narrow (390x844) viewports (#1051)", () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    try {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: 390,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: 844,
+      });
+
+      const { unmount } = renderWithAirgap(
+        <AirgapCapsule tenantId="tenant_1" />,
+        {
+          available: true,
+          enabled: true,
+          blockedCount: 0,
+          enforcement: {
+            teamhub: "active",
+            nodeServices: "active",
+          },
+        },
+      );
+
+      const trigger = screen.getByTestId("airgap-capsule-trigger");
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({
+        bottom: 40,
+        height: 28,
+        left: 310,
+        right: 382,
+        top: 12,
+        width: 72,
+        x: 310,
+        y: 12,
+        toJSON: () => ({}),
+      });
+
+      fireEvent.click(trigger);
+      const popover = screen.getByTestId("airgap-popover");
+      expect(Number.parseInt(popover.style.left, 10)).toBe(12);
+      expect(Number.parseInt(popover.style.top, 10)).toBe(48);
+      expect(Number.parseInt(popover.style.maxHeight, 10)).toBe(784);
+
+      fireEvent.pointerDown(document.body);
+      expect(screen.queryByTestId("airgap-popover")).not.toBeInTheDocument();
+      unmount();
+
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: 1156,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: 820,
+      });
+
+      renderWithAirgap(<AirgapCapsule tenantId="tenant_1" />, {
+        available: true,
+        enabled: true,
+        blockedCount: 2,
+        enforcement: {
+          desktop: "active",
+          daemon: "active",
+          teamhub: "active",
+          nodeServices: "active",
+        },
+      });
+
+      const desktopTrigger = screen.getByTestId("airgap-capsule-trigger");
+      vi.spyOn(desktopTrigger, "getBoundingClientRect").mockReturnValue({
+        bottom: 36,
+        height: 28,
+        left: 980,
+        right: 1100,
+        top: 8,
+        width: 120,
+        x: 980,
+        y: 8,
+        toJSON: () => ({}),
+      });
+
+      fireEvent.click(desktopTrigger);
+      const desktopPopover = screen.getByTestId("airgap-popover");
+      expect(Number.parseInt(desktopPopover.style.left, 10)).toBe(680);
+      expect(Number.parseInt(desktopPopover.style.top, 10)).toBe(44);
+      expect(Number.parseInt(desktopPopover.style.maxHeight, 10)).toBe(764);
+    } finally {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: prevWidth,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: prevHeight,
+      });
+    }
+  });
 });

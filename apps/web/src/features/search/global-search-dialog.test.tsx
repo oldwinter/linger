@@ -13,6 +13,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { createAppQueryClient } from "@/app/query-client";
+import {
+  resetExperimentalFeaturesSessionFallback,
+  setExperimentalFeatureEnabled,
+} from "@/features/labs/experimental-features-store";
+import { InterfaceContext } from "@/features/rooms/interface-mode/workspace-context";
 import { translate } from "@/i18n/language";
 import {
   voiceClose,
@@ -59,9 +64,11 @@ describe("Global search dialog", () => {
       configurable: true,
       value: createTestStorage(),
     });
+    resetExperimentalFeaturesSessionFallback();
   });
 
   afterEach(() => {
+    resetExperimentalFeaturesSessionFallback();
     vi.restoreAllMocks();
   });
 
@@ -1163,7 +1170,7 @@ describe("Global search dialog", () => {
     expect(readGlobalSearchStore(TENANT).queries).toEqual([]);
     expect(screen.queryByText("Recent")).toBeNull();
     const options = results().getAllByRole("option");
-    expect(options).toHaveLength(22);
+    expect(options).toHaveLength(20);
     // The highlight advances onto the next option (first quick navigation item).
     expect(input).toHaveAttribute("aria-activedescendant", options[4]!.id);
   });
@@ -1335,7 +1342,7 @@ describe("Global search dialog", () => {
       fireEvent.change(input, { target: { value: "\u6df1\u8272" } });
 
       const themeOption = await results().findByRole("option", {
-        name: /Toggle appearance \(Dark \/ Light\)/,
+        name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
       });
       fireEvent.click(themeOption);
       expect(themeListener).toHaveBeenCalledTimes(1);
@@ -1412,7 +1419,7 @@ describe("Global search dialog", () => {
     ).toBeNull();
   });
 
-  it("surfaces quick navigation and quick actions on the empty start view and dispatches theme toggle", async () => {
+  it("surfaces quick navigation (hiding disabled Labs) and quick actions on the empty start view and dispatches theme toggle", async () => {
     const themeListener = vi.fn();
     window.addEventListener("linger:cycle-theme", themeListener);
     try {
@@ -1422,7 +1429,7 @@ describe("Global search dialog", () => {
         name: "Quick navigation",
       });
       const quickNavOptions = within(quickNav).getAllByRole("option");
-      expect(quickNavOptions).toHaveLength(12);
+      expect(quickNavOptions).toHaveLength(10);
       expect(quickNavOptions[0]?.parentElement).toHaveClass(
         "grid",
         "grid-cols-2",
@@ -1435,8 +1442,6 @@ describe("Global search dialog", () => {
         "Ideas",
         "Goals",
         "Tasks",
-        "Bot FM & Briefing",
-        "Live Studio",
         "Connectors",
         "Settings › Models",
         "Settings › Computers",
@@ -1446,13 +1451,20 @@ describe("Global search dialog", () => {
           within(quickNav).getByRole("option", { name: label }),
         ).toBeVisible();
       }
+      // Disabled Labs features must not leak into start-view Quick navigation (#1001).
+      expect(
+        within(quickNav).queryByRole("option", { name: "Bot FM & Briefing" }),
+      ).toBeNull();
+      expect(
+        within(quickNav).queryByRole("option", { name: "Live Studio" }),
+      ).toBeNull();
       expect(screen.getByRole("listbox")).toHaveClass("pb-4", "scroll-pb-3");
 
       const quickActions = screen.getByRole("region", {
         name: "Quick actions",
       });
       const toggleThemeButton = within(quickActions).getByRole("option", {
-        name: /Toggle appearance \(Dark \/ Light\)/,
+        name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
       });
       expect(
         within(quickActions).getByRole("option", {
@@ -1467,6 +1479,63 @@ describe("Global search dialog", () => {
       window.removeEventListener("linger:cycle-theme", themeListener);
     }
   });
+
+  it("reveals Labs quick navigation entries only when enabled in Expert mode and hides them in Simple Mode (#1001)", async () => {
+    setExperimentalFeatureEnabled(undefined, "voice-companion-bot-fm", true);
+    setExperimentalFeatureEnabled(undefined, "live-studio", true);
+
+    const expertRender = await renderDialog({ simple: false });
+    const expertQuickNav = screen.getByRole("region", {
+      name: "Quick navigation",
+    });
+    expect(within(expertQuickNav).getAllByRole("option")).toHaveLength(12);
+    expect(
+      within(expertQuickNav).getByRole("option", { name: "Bot FM & Briefing" }),
+    ).toBeVisible();
+    expect(
+      within(expertQuickNav).getByRole("option", { name: "Live Studio" }),
+    ).toBeVisible();
+    expertRender.unmount();
+
+    await renderDialog({ simple: true });
+    const simpleQuickNav = screen.getByRole("region", {
+      name: "Quick navigation",
+    });
+    expect(within(simpleQuickNav).getAllByRole("option")).toHaveLength(10);
+    expect(
+      within(simpleQuickNav).queryByRole("option", {
+        name: "Bot FM & Briefing",
+      }),
+    ).toBeNull();
+    expect(
+      within(simpleQuickNav).queryByRole("option", { name: "Live Studio" }),
+    ).toBeNull();
+  });
+
+  it.each(["black", "\u7eaf\u9ed1"])(
+    "matches %s appearance keyword to Toggle appearance (Dark / Light / Black) (#1055)",
+    async (query) => {
+      const themeListener = vi.fn();
+      window.addEventListener("linger:cycle-theme", themeListener);
+      try {
+        const harness = await renderDialog();
+        const input = screen.getByRole("combobox", { name: INPUT_NAME });
+        fireEvent.change(input, { target: { value: query } });
+
+        const themeOption = await results().findByRole("option", {
+          name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
+        });
+        expect(themeOption).toHaveTextContent(
+          "Switch between Dark, Light, and Black mode",
+        );
+        fireEvent.click(themeOption);
+        expect(themeListener).toHaveBeenCalledTimes(1);
+        expect(harness.onClose).toHaveBeenCalledTimes(1);
+      } finally {
+        window.removeEventListener("linger:cycle-theme", themeListener);
+      }
+    },
+  );
 
   it("reaches empty-state quick navigation and quick actions via keyboard without trapping Tab", async () => {
     const themeListener = vi.fn();
@@ -1501,7 +1570,9 @@ describe("Global search dialog", () => {
       // Reset to index 0 by walking back to Messages, then ArrowUp twice hits Toggle appearance.
       const allOptions = results().getAllByRole("option");
       const toggleIndex = allOptions.findIndex((el) =>
-        /Toggle appearance \(Dark \/ Light\)/.test(el.textContent ?? ""),
+        /Toggle appearance \(Dark \/ Light \/ Black\)/.test(
+          el.textContent ?? "",
+        ),
       );
       expect(toggleIndex).toBeGreaterThan(4);
       const currentSelected = allOptions.findIndex(
@@ -1514,7 +1585,7 @@ describe("Global search dialog", () => {
       }
       expect(
         results().getByRole("option", {
-          name: /Toggle appearance \(Dark \/ Light\)/,
+          name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
         }),
       ).toHaveAttribute("aria-selected", "true");
       fireEvent.keyDown(input, { key: "Enter" });
@@ -1560,7 +1631,7 @@ describe("Global search dialog", () => {
 
       fireEvent.change(input, { target: { value: "appearance" } });
       const themeOption = await results().findByRole("option", {
-        name: /Toggle appearance \(Dark \/ Light\)/,
+        name: /Toggle appearance \(Dark \/ Light \/ Black\)/,
       });
       fireEvent.click(themeOption);
       expect(themeListener).toHaveBeenCalledTimes(1);
@@ -1623,10 +1694,12 @@ async function renderDialog({
     defaultOptions: { queries: { retry: false } },
   }),
   room,
+  simple,
 }: {
   closable?: boolean;
   queryClient?: QueryClient;
   room?: SearchRoomScope;
+  simple?: boolean;
 } = {}) {
   const runtime = createTestTeamHubRuntime();
 
@@ -1680,15 +1753,29 @@ async function renderDialog({
     ],
     { initialEntries: [`/t/${TENANT}/library`] },
   );
-  render(
+  const interfaceValue =
+    simple !== undefined
+      ? ({ simple } as Parameters<typeof InterfaceContext.Provider>[0]["value"])
+      : null;
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <RouterProvider router={router} />
+        <InterfaceContext value={interfaceValue}>
+          <RouterProvider router={router} />
+        </InterfaceContext>
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
   await screen.findByRole("combobox", { name: INPUT_NAME });
-  return { onClose, router, runtime, samples, searchDocuments, searchMessages };
+  return {
+    onClose,
+    router,
+    runtime,
+    samples,
+    searchDocuments,
+    searchMessages,
+    unmount: view.unmount,
+  };
 }
 
 const emptySearchPage = { items: [], page: { has_more: false } };

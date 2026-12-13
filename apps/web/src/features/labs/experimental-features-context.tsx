@@ -12,6 +12,7 @@ import {
 } from "./experimental-features";
 import {
   useExperimentalFeaturesStore,
+  type DisableAllExperimentalFeaturesResult,
   type ExperimentalFeaturesMap,
 } from "./experimental-features-store";
 
@@ -20,7 +21,9 @@ interface ExperimentalFeaturesContextValue {
   readonly enabledMap: ExperimentalFeaturesMap;
   readonly setEnabled: (id: ExperimentalFeatureId, enabled: boolean) => boolean;
   readonly disableAll: () => readonly ExperimentalFeatureId[];
+  readonly disableAllWithStatus: () => DisableAllExperimentalFeaturesResult;
   readonly restore: (ids: readonly ExperimentalFeatureId[]) => boolean;
+  readonly storageFallback: boolean;
 }
 
 const ExperimentalFeaturesContext =
@@ -38,9 +41,11 @@ export function ExperimentalFeaturesProvider({
     () => ({
       accountId,
       disableAll: store.disableAll,
+      disableAllWithStatus: store.disableAllWithStatus,
       enabledMap: store.enabledMap,
       restore: store.restore,
       setEnabled: store.setEnabled,
+      storageFallback: store.storageFallback,
     }),
     [accountId, store],
   );
@@ -95,6 +100,7 @@ export function useExperimentalFeaturesControl() {
     () => ({
       accountId: store.accountId,
       disableAll: store.disableAll,
+      disableAllWithStatus: store.disableAllWithStatus,
       enabledCount,
       enabledMap: store.enabledMap,
       isEffectiveEnabled: (id: ExperimentalFeatureId) => {
@@ -121,6 +127,7 @@ export function useExperimentalFeaturesControl() {
       isSimpleMode,
       restore: store.restore,
       setEnabled: store.setEnabled,
+      storageFallback: store.storageFallback,
     }),
     [enabledCount, isSimpleMode, store],
   );
