@@ -591,15 +591,22 @@ func run(args []string) (resultErr error) {
 			return err
 		}
 		toolBinder, piExtension = toolManager, toolInstallation.PiExtension
-		if computer.UIFeatures.GuideV2 {
-			resolver.CodexDirectGuide = localtools.CodexUIExecDirectGuide
-		}
-		if runtime.GOOS == "darwin" {
-			resolver.ToolGuide = localtools.MacToolGuide
-		} else if runtime.GOOS == "linux" {
-			resolver.ToolGuide = localtools.NativeLinuxToolGuide
-		} else if runtime.GOOS == "windows" {
-			resolver.ToolGuide = localtools.WindowsToolGuide
+		if toolManager.HasManagedBrowserTools() {
+			if computer.UIFeatures.GuideV2 {
+				resolver.CodexDirectGuide = localtools.CodexUIExecDirectGuide
+			}
+			if runtime.GOOS == "darwin" {
+				resolver.ToolGuide = localtools.MacToolGuide
+			} else if runtime.GOOS == "linux" {
+				resolver.ToolGuide = localtools.NativeLinuxToolGuide
+			} else if runtime.GOOS == "windows" {
+				resolver.ToolGuide = localtools.WindowsToolGuide
+			}
+		} else {
+			slog.Info("computer_tools.optional_pack_absent",
+				"profile", toolInstallation.Profile,
+				"reason", "managed browser tools are not installed; browser and UI automation tools are skipped until the optional computer-use pack is installed",
+			)
 		}
 		if toolManager.ConnectsEverydayBrowser() {
 			browserConnections = toolManager

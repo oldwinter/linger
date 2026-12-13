@@ -715,6 +715,7 @@ func TestBrowserCallNotRunNamesACallThatNeverReachedChrome(t *testing.T) {
 		{err: errUserChromeRequired, want: "browser_connection_required"},
 		{err: errBrowserBusy, want: "browser_busy"},
 		{err: errNoManagedBrowser, want: "browser_unavailable"},
+		{err: ErrManagedBrowserToolsNotInstalled, want: "browser_pack_not_installed"},
 		{err: &BrowserCommandError{Code: "BROWSER_UNAVAILABLE", Message: "missing"}, want: "browser_unavailable"},
 		{err: errors.Join(errUserChromeRejected, errors.New("cleanup")), want: "browser_connection_invalid"},
 		{err: errUserChromeDisconnected, want: "browser_disconnected"},

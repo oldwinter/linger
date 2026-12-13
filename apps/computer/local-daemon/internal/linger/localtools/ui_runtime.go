@@ -16,7 +16,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -158,8 +157,9 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 	if len(endpoints) == 0 {
 		return nil
 	}
-	if !filepath.IsAbs(m.options.NodePath) {
-		return errors.New("managed UI JavaScript runtime is unavailable")
+	quickJSDir, err := m.resolveUIQuickJSDirectory()
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	u := &uiExecution{cancel: cancel, set: set, endpoints: map[string]mcpproxy.ToolEndpoint{}, catalogs: map[string][]tool{}, slot: make(chan struct{}, 1), blocked: map[string]bool{}, images: map[string]retainedImage{}, features: m.features(), goos: m.goos}
@@ -174,12 +174,11 @@ func (m *Manager) BindUI(ctx context.Context, spec provider.OperationSpec, ident
 		}
 		u.endpoints[endpoint.Name] = endpoint
 	}
-	modules := filepath.Dir(filepath.Dir(filepath.Dir(m.options.PlaywrightEntry)))
 	maxWall := 9 * time.Minute
 	if u.pauseGate != nil {
 		maxWall = 9*time.Minute + defaultMaxPauseBudget
 	}
-	engine, err := uiruntime.New(ctx, uiruntime.Options{NodePath: m.options.NodePath, QuickJSDirectory: filepath.Join(modules, "quickjs-wasi"), Platform: u.targetOS(), Features: uiFeatureFlagMap(u.features), Dispatch: u.dispatch, Limits: uiruntime.Limits{MaxWallTime: maxWall, MaxReturnedTextBytes: maxReturnedTextBytes}})
+	engine, err := uiruntime.New(ctx, uiruntime.Options{NodePath: m.options.NodePath, QuickJSDirectory: quickJSDir, Platform: u.targetOS(), Features: uiFeatureFlagMap(u.features), Dispatch: u.dispatch, Limits: uiruntime.Limits{MaxWallTime: maxWall, MaxReturnedTextBytes: maxReturnedTextBytes}})
 	if err != nil {
 		cancel()
 		return err

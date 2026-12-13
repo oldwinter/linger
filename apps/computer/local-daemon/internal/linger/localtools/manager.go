@@ -129,6 +129,9 @@ type Manager struct {
 	catalogMu sync.Mutex
 	cachedKey catalogKey
 	cached    *toolCatalog
+	// browserToolsSkippedOnce ensures missing optional browser tools are logged
+	// once per daemon lifetime rather than on every Operation.
+	browserToolsSkippedOnce sync.Once
 	// agentChromeOwner is the Operation that holds the Computer's own browser,
 	// and agentChromePID that Chrome's pid as last checked; see
 	// claimAgentChrome and isAgentChrome. Guarded by mu.
@@ -336,8 +339,9 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	if spec.AgentID == "" || !filepath.IsAbs(spec.WorkingDirectory) {
 		return errors.New("local tool Operation identity is incomplete")
 	}
-	if !filepath.IsAbs(m.options.NodePath) || !filepath.IsAbs(m.options.PlaywrightEntry) {
-		return errors.New("managed browser tools are not installed; repair the Computer installation")
+	if !m.HasManagedBrowserTools() {
+		m.logBrowserToolsSkippedOnce()
+		return nil
 	}
 	sum := sha256.Sum256([]byte(identity.OperationID + "\x00" + identity.ExecutionLeaseID))
 	directory := filepath.Join(m.options.StateDirectory, "computer-tools", "operations", hex.EncodeToString(sum[:]))
@@ -372,7 +376,12 @@ func (m *Manager) Bind(ctx context.Context, spec provider.OperationSpec, identit
 	op.chromeRequired = op.userChrome == nil && m.everydayChromeForOwner(spec.TenantID, spec.OwnerActorID)
 	catalog, err := m.toolCatalog(ctx, op)
 	if err != nil {
-		return errors.Join(err, op.close())
+		closeErr := op.close()
+		if errors.Is(err, ErrManagedBrowserToolsNotInstalled) {
+			m.logBrowserToolsSkippedOnce()
+			return closeErr
+		}
+		return errors.Join(err, closeErr)
 	}
 	computerTools := catalog.computer
 	// The cached list is shared; the browser mode belongs to this owner.
@@ -451,7 +460,7 @@ func (m *Manager) Prewarm(ctx context.Context) {
 	if m.journal == nil {
 		return
 	}
-	if !filepath.IsAbs(m.options.NodePath) || !filepath.IsAbs(m.options.PlaywrightEntry) {
+	if !m.HasManagedBrowserTools() {
 		return
 	}
 	directory := filepath.Join(m.options.StateDirectory, "computer-tools", "catalog")
@@ -490,28 +499,27 @@ type catalogKey struct {
 	node, playwright, cua fileStamp
 }
 
-func stampFile(path, missing string) (fileStamp, error) {
+func stampFile(path string, missing error) (fileStamp, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return fileStamp{}, errors.New(missing)
+		return fileStamp{}, missing
 	}
 	return fileStamp{path: path, size: info.Size(), modTime: info.ModTime().UnixNano()}, nil
 }
 
 func (m *Manager) installationKey() (catalogKey, error) {
-	const browserMissing = "managed browser tools are not installed; repair the Computer installation"
 	var key catalogKey
 	var err error
-	if key.node, err = stampFile(m.options.NodePath, browserMissing); err != nil {
+	if key.node, err = stampFile(m.options.NodePath, ErrManagedBrowserToolsNotInstalled); err != nil {
 		return catalogKey{}, err
 	}
-	if key.playwright, err = stampFile(m.options.PlaywrightEntry, browserMissing); err != nil {
+	if key.playwright, err = stampFile(m.options.PlaywrightEntry, ErrManagedBrowserToolsNotInstalled); err != nil {
 		return catalogKey{}, err
 	}
 	// A missing Cua driver keeps a zero stamp: discovery then binds the
 	// unavailable computer tools, which toolCatalog retries after a while.
 	if filepath.IsAbs(m.options.CuaPath) {
-		key.cua, _ = stampFile(m.options.CuaPath, "")
+		key.cua, _ = stampFile(m.options.CuaPath, nil)
 	}
 	return key, nil
 }
@@ -831,6 +839,9 @@ func playwrightSocketsDir() (string, error) {
 }
 
 func (m *Manager) startPlaywright(ctx context.Context, launch playwrightLaunch) (*mcpClient, error) {
+	if !m.hasConfiguredManagedBrowserPaths() {
+		return nil, ErrManagedBrowserToolsNotInstalled
+	}
 	if err := privatefs.EnsureDir(launch.output); err != nil {
 		return nil, err
 	}
