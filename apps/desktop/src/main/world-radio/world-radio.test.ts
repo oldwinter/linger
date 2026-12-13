@@ -333,4 +333,76 @@ describe("WorldRadioModule & IPC", () => {
     offIpc();
     await host.stop("quit");
   });
+
+  it("subscribes to airgap.changed, forwards immediate cutoff to local-daemon, broadcasts state, and unsubscribes on stop", async () => {
+    const stateDir = tempDirectory();
+    writeGateway(stateDir);
+    const setWorldRadioAirGapped = vi.fn(() => true);
+
+    const daemon = {
+      ...stubModule("ComputerDaemon"),
+      stateDirectory: () => stateDir,
+      state: () => "ready",
+      isBridgeConnected: () => true,
+      setWorldRadioAirGapped,
+    };
+    const windows = {
+      ...stubModule("WindowManager"),
+      show: vi.fn(),
+      navigate: vi.fn(),
+      window: () => undefined,
+    };
+
+    let configAirGapped = false;
+    const worldRadio = new WorldRadioModule({
+      airGap: { isAirGapped: () => configAirGapped },
+      focusApp: vi.fn(),
+    });
+
+    const host = testHost([stubModule("Config"), daemon, windows, worldRadio], {
+      tenantId: "tenant-airgap",
+    });
+    await host.start();
+
+    expect(setWorldRadioAirGapped).toHaveBeenCalledWith(false);
+    expect(worldRadio.state().airGapped).toBe(false);
+    setWorldRadioAirGapped.mockClear();
+
+    const stateEvents: WorldRadioDesktopState[] = [];
+    host.ctx.bus.on("world-radio.state-changed", (next) =>
+      stateEvents.push(next),
+    );
+
+    // Turning on Air-Gapped mode via bus must immediately notify local-daemon and update state.
+    configAirGapped = true;
+    host.ctx.bus.emit("airgap.changed");
+    expect(setWorldRadioAirGapped).toHaveBeenCalledTimes(1);
+    expect(setWorldRadioAirGapped).toHaveBeenCalledWith(true);
+    expect(worldRadio.state().airGapped).toBe(true);
+    expect(stateEvents).toHaveLength(1);
+    expect(stateEvents[0]?.airGapped).toBe(true);
+
+    // Repeating airgap.changed while still air-gapped still force-forwards to daemon without redundant state broadcasts.
+    host.ctx.bus.emit("airgap.changed");
+    expect(setWorldRadioAirGapped).toHaveBeenCalledTimes(2);
+    expect(setWorldRadioAirGapped).toHaveBeenLastCalledWith(true);
+    expect(stateEvents).toHaveLength(1);
+
+    // Disabling Air-Gapped mode clears state and forwards false to daemon.
+    configAirGapped = false;
+    host.ctx.bus.emit("airgap.changed");
+    expect(setWorldRadioAirGapped).toHaveBeenCalledTimes(3);
+    expect(setWorldRadioAirGapped).toHaveBeenLastCalledWith(false);
+    expect(worldRadio.state().airGapped).toBe(false);
+    expect(stateEvents).toHaveLength(2);
+    expect(stateEvents[1]?.airGapped).toBe(false);
+
+    // Stopping the module removes the airgap.changed subscription cleanly.
+    await host.stop("quit");
+    setWorldRadioAirGapped.mockClear();
+    configAirGapped = true;
+    host.ctx.bus.emit("airgap.changed");
+    expect(setWorldRadioAirGapped).not.toHaveBeenCalled();
+    expect(stateEvents).toHaveLength(2);
+  });
 });

@@ -55,10 +55,18 @@ func decodeUTF8OrLatin1(raw []byte) string {
 	return b.String()
 }
 
+const (
+	// Upper bounds for upstream Shoutcast/Icecast numeric headers. Real stations
+	// typically advertise icy-metaint in 4 KiB..64 KiB and icy-br in 8..4096 kbps.
+	// Keeping both strictly below math.MaxInt32 prevents signed int32 wraparound
+	// and avoids echoing unbounded untrusted values in gateway headers.
+	maxICYMetaIntBytes = 16 * 1024 * 1024
+	maxICYBitrateKbps  = 100000
+)
+
 func extractStreamTitle(payload string) (string, bool) {
-	lower := strings.ToLower(payload)
 	const prefix = "streamtitle='"
-	idx := strings.Index(lower, prefix)
+	idx := indexASCIICaseInsensitive(payload, prefix)
 	if idx < 0 {
 		return "", false
 	}
@@ -70,6 +78,38 @@ func extractStreamTitle(payload string) (string, bool) {
 		return rest[:end], true
 	}
 	return rest, true
+}
+
+// indexASCIICaseInsensitive locates lowercase ASCII needle in s using ASCII-only
+// case folding. Because UTF-8 multi-byte sequences never use bytes in [0x00, 0x7f]
+// and ASCII folding never changes byte length, the returned byte offset is always
+// safe for slicing s directly (unlike strings.ToLower on runes like Ⱥ, Ⱦ, or İ).
+func indexASCIICaseInsensitive(s, needle string) int {
+	n := len(needle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(s) {
+		return -1
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < n; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
 }
 
 func splitArtistTitle(streamTitle string) (artist, title string) {
@@ -92,16 +132,16 @@ func ParseICYHeaders(h http.Header) (metaInt int, bitrateKbps int, icyName strin
 		return 0, 0, ""
 	}
 	if raw := strings.TrimSpace(getHeaderCaseInsensitive(h, "icy-metaint")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-			metaInt = n
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= maxICYMetaIntBytes {
+			metaInt = int(n)
 		}
 	}
 	if raw := strings.TrimSpace(getHeaderCaseInsensitive(h, "icy-br")); raw != "" {
 		// Some stations send "128, 64" or "128kbps".
 		first := strings.Split(raw, ",")[0]
 		first = strings.TrimSpace(strings.TrimSuffix(strings.ToLower(first), "kbps"))
-		if n, err := strconv.Atoi(first); err == nil && n > 0 {
-			bitrateKbps = n
+		if n, err := strconv.ParseInt(first, 10, 64); err == nil && n > 0 && n <= maxICYBitrateKbps {
+			bitrateKbps = int(n)
 		}
 	}
 	if bitrateKbps == 0 {
@@ -112,8 +152,8 @@ func ParseICYHeaders(h http.Header) (metaInt int, bitrateKbps int, icyName strin
 					continue
 				}
 				if strings.EqualFold(strings.TrimSpace(k), "bitrate") || strings.EqualFold(strings.TrimSpace(k), "ice-bitrate") {
-					if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-						bitrateKbps = n
+					if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 && n <= maxICYBitrateKbps {
+						bitrateKbps = int(n)
 						break
 					}
 				}
