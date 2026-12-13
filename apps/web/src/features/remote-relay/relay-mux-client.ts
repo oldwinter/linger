@@ -123,6 +123,7 @@ export interface RelaySseEvent {
 export interface RelayStreamSubscription {
   close: () => void;
   done: Promise<void>;
+  isEnded: () => boolean;
 }
 
 export interface BinaryWebSocket {
@@ -996,11 +997,25 @@ export class RelayMuxClient {
 
     const responseHead = await headPromise;
     if (responseHead.status < 200 || responseHead.status >= 300) {
+      stream.finished = true;
+      this.streams.delete(stream.id);
       this.resetStream(stream.id, "CANCELED");
+      resolveDone();
       throw new RelayHttpError(
         responseHead.status,
         `HTTP_${responseHead.status}`,
         `Event stream refused with HTTP ${responseHead.status}`,
+      );
+    }
+    if (!hasEventStreamContentType(responseHead.headers)) {
+      stream.finished = true;
+      this.streams.delete(stream.id);
+      this.resetStream(stream.id, "CANCELED");
+      resolveDone();
+      throw new RelayHttpError(
+        responseHead.status,
+        "INVALID_EVENT_STREAM",
+        "Event stream did not return text/event-stream",
       );
     }
 
@@ -1016,6 +1031,7 @@ export class RelayMuxClient {
         }
       },
       done,
+      isEnded: () => stream.finished,
     };
   }
 
@@ -1307,6 +1323,26 @@ export class RelayMuxClient {
     this.socket.onclose = null;
     this.onClose?.(error);
   }
+}
+
+function hasEventStreamContentType(
+  headers: Record<string, string[]> | undefined,
+): boolean {
+  if (!headers || typeof headers !== "object") return false;
+  for (const [name, values] of Object.entries(headers)) {
+    if (name.toLowerCase() !== "content-type") continue;
+    const list = Array.isArray(values) ? values : [String(values)];
+    if (
+      list.some(
+        (value) =>
+          typeof value === "string" &&
+          value.toLowerCase().includes("text/event-stream"),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function defaultWebSocketFactory(url: string): BinaryWebSocket {

@@ -83,6 +83,7 @@ interface WorkspaceState {
   loadingRooms: boolean;
   loadingMessages: boolean;
   liveStreamActive: boolean;
+  liveStreamDegraded: boolean;
 }
 
 const INITIAL_WORKSPACE: WorkspaceState = {
@@ -94,13 +95,14 @@ const INITIAL_WORKSPACE: WorkspaceState = {
   loadingRooms: false,
   loadingMessages: false,
   liveStreamActive: false,
+  liveStreamDegraded: false,
 };
 
 function sortMessagesChronologically(items: readonly Message[]): Message[] {
   return [...items].sort((left, right) => {
     const seqDelta = (left.room_seq ?? 0) - (right.room_seq ?? 0);
     if (seqDelta !== 0) return seqDelta;
-    return left.created_at.localeCompare(right.created_at);
+    return (left.created_at ?? "").localeCompare(right.created_at ?? "");
   });
 }
 
@@ -119,9 +121,12 @@ function mergeMessage(
 
 function parseSseRoomMessage(event: RelaySseEvent): Message | null {
   if (!event.data) return null;
+  if (event.event !== "room.event" && event.event !== "message") return null;
   try {
     const parsed = JSON.parse(event.data) as {
       event_type?: string;
+      room_id?: string;
+      room_seq?: number;
       payload?: { kind?: string; message?: Message };
     };
     const msg = parsed.payload?.message;
@@ -132,12 +137,21 @@ function parseSseRoomMessage(event: RelaySseEvent): Message | null {
       (parsed.event_type === "message.created" ||
         parsed.payload?.kind === "message.created")
     ) {
-      return msg;
+      return {
+        ...msg,
+        room_id: msg.room_id || parsed.room_id || "",
+        room_seq: msg.room_seq ?? parsed.room_seq ?? 0,
+      };
     }
     return null;
   } catch {
     return null;
   }
+}
+
+function formatSafeRoomCursor(rawCursor: number | undefined): number {
+  if (typeof rawCursor !== "number" || !Number.isFinite(rawCursor)) return 0;
+  return Math.max(0, Math.floor(rawCursor));
 }
 
 function routeTierLabel(tier: RouteTier, t: ReturnType<typeof useT>): string {
@@ -211,7 +225,8 @@ export function RemoteConnectPage({
   const [activePanel, setActivePanel] = useState<ActivePanel>("rooms");
   const [workspace, setWorkspace] = useState<WorkspaceState>(INITIAL_WORKSPACE);
   const [composerText, setComposerText] = useState("");
-  const [sendingMessage, setSendingMessage] = useState(false);
+  const [sendingRoomId, setSendingRoomId] = useState<string | null>(null);
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
   const [submittingDecisionId, setSubmittingDecisionId] = useState<
     string | null
   >(null);
@@ -223,6 +238,14 @@ export function RemoteConnectPage({
 
   const clientRef = useRef<RelayMuxClient | null>(null);
   const intentionalDisconnectRef = useRef(false);
+  const selectedRoomIdRef = useRef<string | null>(null);
+  const roomLoadGenerationRef = useRef(0);
+  const roomLoadAbortRef = useRef<AbortController | null>(null);
+  const roomCursorRef = useRef<Map<string, number>>(new Map());
+  const sendGenerationRef = useRef(0);
+
+  const sendingMessage =
+    sendingRoomId !== null && sendingRoomId === workspace.selectedRoomId;
 
   const previewParsed = useMemo<ParsedPairUri | null>(() => {
     const trimmed = pairUriInput.trim();
@@ -240,7 +263,8 @@ export function RemoteConnectPage({
   );
 
   const pendingDecisions = useMemo(
-    () => workspace.decisions.filter((item) => item.card.status === "pending"),
+    () =>
+      workspace.decisions.filter((item) => item?.card?.status === "pending"),
     [workspace.decisions],
   );
 
@@ -251,27 +275,63 @@ export function RemoteConnectPage({
     [workspace.rooms, workspace.selectedRoomId],
   );
 
+  const recordRoomCursor = useCallback((roomId: string, seq: number) => {
+    if (!roomId) return;
+    const safeSeq = formatSafeRoomCursor(seq);
+    const prev = roomCursorRef.current.get(roomId) ?? 0;
+    if (safeSeq > prev) {
+      roomCursorRef.current.set(roomId, safeSeq);
+    }
+  }, []);
+
   const loadRoomMessages = useCallback(
     async (client: RelayMuxClient, roomId: string) => {
+      roomLoadAbortRef.current?.abort();
+      const controller = new AbortController();
+      roomLoadAbortRef.current = controller;
+      const generation = ++roomLoadGenerationRef.current;
+
       setWorkspace((prev) => ({ ...prev, loadingMessages: true }));
       try {
         const page = await client.requestJson<MessagePage>({
           method: "GET",
           path: `/v0/rooms/${encodeURIComponent(roomId)}/messages?limit=50`,
+          signal: controller.signal,
         });
+        if (
+          roomLoadGenerationRef.current !== generation ||
+          clientRef.current !== client
+        ) {
+          return;
+        }
         const sorted = sortMessagesChronologically(
           Array.isArray(page?.items) ? page.items : [],
         );
+        const maxMessageSeq = sorted.reduce(
+          (maxSeq, item) => Math.max(maxSeq, item.room_seq ?? 0),
+          page?.snapshot_room_seq ?? 0,
+        );
+        recordRoomCursor(roomId, maxMessageSeq);
         setWorkspace((prev) =>
           prev.selectedRoomId === roomId
             ? { ...prev, messages: sorted, loadingMessages: false }
-            : { ...prev, loadingMessages: false },
+            : prev,
         );
       } catch {
-        setWorkspace((prev) => ({ ...prev, loadingMessages: false }));
+        if (
+          roomLoadGenerationRef.current !== generation ||
+          clientRef.current !== client
+        ) {
+          return;
+        }
+        setWorkspace((prev) =>
+          prev.selectedRoomId === roomId
+            ? { ...prev, loadingMessages: false }
+            : prev,
+        );
       }
     },
-    [],
+    [recordRoomCursor],
   );
 
   const loadWorkspace = useCallback(
@@ -283,8 +343,12 @@ export function RemoteConnectPage({
           method: "GET",
           path: "/v0/tenants",
         });
-        const tenant = tenantList?.items?.[0] ?? null;
+        if (clientRef.current !== client) return;
+        const tenant = Array.isArray(tenantList?.items)
+          ? (tenantList.items[0] ?? null)
+          : null;
         if (!tenant) {
+          selectedRoomIdRef.current = null;
           setWorkspace({ ...INITIAL_WORKSPACE, loadingRooms: false });
           return;
         }
@@ -300,8 +364,12 @@ export function RemoteConnectPage({
             })
             .catch(() => null),
         ]);
+        if (clientRef.current !== client) return;
 
         const rooms = Array.isArray(roomsResp?.items) ? roomsResp.items : [];
+        for (const room of rooms) {
+          recordRoomCursor(room.id, room.latest_room_seq ?? 0);
+        }
         const decisions = Array.isArray(inboxResp?.decisions)
           ? inboxResp.decisions
           : [];
@@ -310,6 +378,7 @@ export function RemoteConnectPage({
             ? preferredRoomId
             : (rooms[0]?.id ?? null);
 
+        selectedRoomIdRef.current = nextRoomId;
         setWorkspace((prev) => ({
           ...prev,
           tenant,
@@ -323,16 +392,23 @@ export function RemoteConnectPage({
           await loadRoomMessages(client, nextRoomId);
         }
       } catch {
+        if (clientRef.current !== client) return;
         setWorkspace((prev) => ({ ...prev, loadingRooms: false }));
         setErrorMessage(t(m.errorLoadWorkspaceFailed));
       }
     },
-    [loadRoomMessages, t],
+    [loadRoomMessages, recordRoomCursor, t],
   );
 
   const wipeAndResetSession = useCallback(
     (showNotice: boolean) => {
       intentionalDisconnectRef.current = true;
+      roomLoadAbortRef.current?.abort();
+      roomLoadAbortRef.current = null;
+      roomLoadGenerationRef.current += 1;
+      sendGenerationRef.current += 1;
+      selectedRoomIdRef.current = null;
+      roomCursorRef.current.clear();
       const current = clientRef.current;
       clientRef.current = null;
       if (current) {
@@ -344,6 +420,7 @@ export function RemoteConnectPage({
       setConfirmationCode("");
       setWorkspace(INITIAL_WORKSPACE);
       setComposerText("");
+      setSendingRoomId(null);
       setPairUriInput("");
       setActivePanel("rooms");
       setErrorMessage(null);
@@ -356,6 +433,8 @@ export function RemoteConnectPage({
 
   useEffect(() => {
     return () => {
+      roomLoadAbortRef.current?.abort();
+      roomLoadAbortRef.current = null;
       const current = clientRef.current;
       clientRef.current = null;
       if (current) {
@@ -370,6 +449,9 @@ export function RemoteConnectPage({
     roomEventHandlerRef.current = (event: RelaySseEvent) => {
       const incoming = parseSseRoomMessage(event);
       if (!incoming) return;
+      if (incoming.room_id) {
+        recordRoomCursor(incoming.room_id, incoming.room_seq ?? 0);
+      }
       setWorkspace((prev) => {
         if (prev.selectedRoomId !== incoming.room_id) return prev;
         return {
@@ -379,12 +461,14 @@ export function RemoteConnectPage({
       });
       if (incoming.card && clientRef.current && workspace.tenant) {
         const tenantId = workspace.tenant.id;
-        void clientRef.current
+        const currentClient = clientRef.current;
+        void currentClient
           .requestJson<NeedsYouInboxResponse>({
             method: "GET",
             path: `/v0/tenants/${encodeURIComponent(tenantId)}/inbox/needs-you`,
           })
           .then((inbox) => {
+            if (clientRef.current !== currentClient) return;
             setWorkspace((prev) => ({
               ...prev,
               decisions: Array.isArray(inbox?.decisions) ? inbox.decisions : [],
@@ -393,7 +477,7 @@ export function RemoteConnectPage({
           .catch(() => undefined);
       }
     };
-  }, [workspace.tenant]);
+  }, [recordRoomCursor, workspace.tenant]);
 
   useEffect(() => {
     if (
@@ -405,40 +489,60 @@ export function RemoteConnectPage({
       return;
     }
 
+    const roomId = workspace.selectedRoomId;
+    const cursor = formatSafeRoomCursor(roomCursorRef.current.get(roomId));
+    const query = new URLSearchParams({
+      room: `${roomId}:${cursor}`,
+    }).toString();
     const controller = new AbortController();
     let subscription: { close: () => void } | null = null;
     let cancelled = false;
 
+    const markStreamDegraded = () => {
+      if (cancelled) return;
+      setWorkspace((prev) =>
+        prev.liveStreamActive || !prev.liveStreamDegraded
+          ? { ...prev, liveStreamActive: false, liveStreamDegraded: true }
+          : prev,
+      );
+    };
+
     void activeClient
       .openEventStream({
-        path: `/v0/rooms/${encodeURIComponent(workspace.selectedRoomId)}/events`,
+        path: `/v0/events?${query}`,
         onEvent: (event) => roomEventHandlerRef.current(event),
         signal: controller.signal,
       })
       .then((sub) => {
-        void sub.done.catch(() => undefined);
         if (cancelled) {
           sub.close();
           return;
         }
         subscription = sub;
-        setWorkspace((prev) => ({ ...prev, liveStreamActive: true }));
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setWorkspace((prev) => ({ ...prev, liveStreamActive: false }));
+        if (sub.isEnded()) {
+          markStreamDegraded();
+          return;
         }
-      });
+        setWorkspace((prev) => ({
+          ...prev,
+          liveStreamActive: true,
+          liveStreamDegraded: false,
+        }));
+        void sub.done.catch(() => undefined).finally(markStreamDegraded);
+      })
+      .catch(markStreamDegraded);
 
     return () => {
       cancelled = true;
       controller.abort();
       subscription?.close();
       setWorkspace((prev) =>
-        prev.liveStreamActive ? { ...prev, liveStreamActive: false } : prev,
+        prev.liveStreamActive || prev.liveStreamDegraded
+          ? { ...prev, liveStreamActive: false, liveStreamDegraded: false }
+          : prev,
       );
     };
-  }, [activeClient, phase, workspace.selectedRoomId]);
+  }, [activeClient, phase, streamReconnectNonce, workspace.selectedRoomId]);
 
   const handleConnect = async () => {
     setErrorMessage(null);
@@ -501,6 +605,11 @@ export function RemoteConnectPage({
   };
 
   const handleSelectRoom = (roomId: string) => {
+    const isRoomSwitch = selectedRoomIdRef.current !== roomId;
+    selectedRoomIdRef.current = roomId;
+    if (isRoomSwitch) {
+      setComposerText("");
+    }
     setActivePanel("rooms");
     setWorkspace((prev) => ({
       ...prev,
@@ -522,11 +631,13 @@ export function RemoteConnectPage({
     ) {
       return;
     }
+    const client = activeClient;
     const roomId = workspace.selectedRoomId;
-    setSendingMessage(true);
+    const sendGen = ++sendGenerationRef.current;
+    setSendingRoomId(roomId);
     setErrorMessage(null);
     try {
-      const created = await activeClient.requestJson<Message>({
+      const created = await client.requestJson<Message>({
         method: "POST",
         path: `/v0/rooms/${encodeURIComponent(roomId)}/messages`,
         body: {
@@ -535,17 +646,33 @@ export function RemoteConnectPage({
           segments: [{ type: "text", content: trimmed }],
         },
       });
-      setComposerText("");
+      if (clientRef.current !== client) return;
+      if (selectedRoomIdRef.current === roomId) {
+        setComposerText("");
+      }
       if (created && typeof created.id === "string") {
-        setWorkspace((prev) => ({
-          ...prev,
-          messages: mergeMessage(prev.messages, created),
-        }));
+        const createdRoomId = created.room_id || roomId;
+        recordRoomCursor(createdRoomId, created.room_seq ?? 0);
+        setWorkspace((prev) => {
+          if (
+            prev.selectedRoomId !== roomId ||
+            (created.room_id && created.room_id !== prev.selectedRoomId)
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            messages: mergeMessage(prev.messages, created),
+          };
+        });
       }
     } catch {
+      if (clientRef.current !== client) return;
       setErrorMessage(t(m.errorSendMessageFailed));
     } finally {
-      setSendingMessage(false);
+      if (sendGenerationRef.current === sendGen) {
+        setSendingRoomId(null);
+      }
     }
   };
 
@@ -562,14 +689,16 @@ export function RemoteConnectPage({
     version: number,
     title: string,
     action: "approve" | "deny",
+    decisionRoomId?: string,
   ) => {
     if (!activeClient || submittingDecisionId) return;
+    const client = activeClient;
     setSubmittingDecisionId(decisionId);
     setSubmittingAction(action);
     setErrorMessage(null);
     setStatusNotice(null);
     try {
-      const updatedMessage = await activeClient.requestJson<Message>({
+      const updatedMessage = await client.requestJson<Message>({
         method: "POST",
         path: `/v0/decisions/${encodeURIComponent(decisionId)}`,
         body: {
@@ -577,32 +706,40 @@ export function RemoteConnectPage({
           expected_version: version,
         },
       });
+      if (clientRef.current !== client) return;
 
       const nextStatus = action === "approve" ? "approved" : "denied";
-      setWorkspace((prev) => ({
-        ...prev,
-        decisions: prev.decisions.map((item) =>
-          item.decision_id === decisionId
-            ? {
-                ...item,
-                card: {
-                  ...item.card,
-                  status: nextStatus,
-                },
-              }
-            : item,
-        ),
-        messages:
-          updatedMessage && typeof updatedMessage.id === "string"
+      setWorkspace((prev) => {
+        const targetRoomId = updatedMessage?.room_id || decisionRoomId || "";
+        const canMergeIntoCurrentRoom =
+          Boolean(updatedMessage && typeof updatedMessage.id === "string") &&
+          Boolean(targetRoomId) &&
+          prev.selectedRoomId === targetRoomId;
+        return {
+          ...prev,
+          decisions: prev.decisions.map((item) =>
+            item.decision_id === decisionId
+              ? {
+                  ...item,
+                  card: {
+                    ...item.card,
+                    status: nextStatus,
+                  },
+                }
+              : item,
+          ),
+          messages: canMergeIntoCurrentRoom
             ? mergeMessage(prev.messages, updatedMessage)
             : prev.messages,
-      }));
+        };
+      });
       setStatusNotice(
         action === "approve"
           ? t(m.decisionApprovedNotice, { title })
           : t(m.decisionDeclinedNotice, { title }),
       );
     } catch {
+      if (clientRef.current !== client) return;
       setErrorMessage(t(m.errorDecisionFailed));
     } finally {
       setSubmittingDecisionId(null);
@@ -1113,7 +1250,9 @@ export function RemoteConnectPage({
                                 <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-app-muted">
                                   <span>
                                     {t(m.needsYouRequestedBy, {
-                                      name: item.card.requester.display_name,
+                                      name:
+                                        item.card?.requester?.display_name ??
+                                        t(m.messageAuthorUnknown),
                                     })}
                                   </span>
                                   <span>
@@ -1143,6 +1282,7 @@ export function RemoteConnectPage({
                                         item.card.version,
                                         item.card.title,
                                         "approve",
+                                        item.room_id,
                                       )
                                     }
                                     size="compact"
@@ -1167,6 +1307,7 @@ export function RemoteConnectPage({
                                         item.card.version,
                                         item.card.title,
                                         "deny",
+                                        item.room_id,
                                       )
                                     }
                                     size="compact"
@@ -1206,10 +1347,39 @@ export function RemoteConnectPage({
                       ) : null}
                     </div>
                     {workspace.liveStreamActive ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-full bg-app-status-success-surface px-2.5 py-0.5 text-2xs font-medium text-app-status-success-text">
+                      <span
+                        className="inline-flex items-center gap-1.5 rounded-full bg-app-status-success-surface px-2.5 py-0.5 text-2xs font-medium text-app-status-success-text"
+                        data-testid="live-sync-badge"
+                      >
                         <Icon icon={SquareLock02Icon} size={11} />
                         <span>{t(m.liveSyncBadge)}</span>
                       </span>
+                    ) : workspace.liveStreamDegraded ? (
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full border border-app-border bg-app-surface-soft px-2.5 py-0.5 text-2xs font-medium text-app-muted"
+                          data-testid="live-sync-degraded-badge"
+                        >
+                          <Icon icon={AlertCircleIcon} size={11} />
+                          <span>{t(m.liveSyncDegradedBadge)}</span>
+                        </span>
+                        <Button
+                          onClick={() => {
+                            setStreamReconnectNonce((n) => n + 1);
+                            if (activeClient && selectedRoom) {
+                              void loadRoomMessages(
+                                activeClient,
+                                selectedRoom.id,
+                              );
+                            }
+                          }}
+                          size="compact"
+                          tone="ghost"
+                        >
+                          <Icon icon={RefreshIcon} size={12} />
+                          <span>{t(m.liveSyncReconnectAction)}</span>
+                        </Button>
+                      </div>
                     ) : null}
                   </div>
 
@@ -1229,6 +1399,16 @@ export function RemoteConnectPage({
                         const isCardPending = card?.status === "pending";
                         const isCardBusy =
                           card && submittingDecisionId === card.decision_id;
+                        const author = message.author ?? null;
+                        const authorName =
+                          author?.display_name?.trim() ||
+                          t(m.messageAuthorUnknown);
+                        const authorKindLabel =
+                          author?.kind === "agent"
+                            ? t(m.messageAuthorAgent)
+                            : author?.kind === "human"
+                              ? t(m.messageAuthorHuman)
+                              : t(m.messageAuthorSystem);
                         return (
                           <article
                             className="rounded-xl border border-app-border bg-app-surface-soft px-4 py-3"
@@ -1237,24 +1417,24 @@ export function RemoteConnectPage({
                             <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-xs">
                               <div className="flex items-center gap-2">
                                 <span className="font-semibold text-app-ink">
-                                  {message.author.display_name}
+                                  {authorName}
                                 </span>
                                 <span className="rounded-md border border-app-border bg-app-surface px-1.5 py-0.5 text-2xs text-app-muted">
-                                  {message.author.kind === "agent"
-                                    ? t(m.messageAuthorAgent)
-                                    : t(m.messageAuthorHuman)}
+                                  {authorKindLabel}
                                 </span>
                               </div>
-                              <time
-                                className="text-2xs text-app-muted"
-                                dateTime={message.created_at}
-                              >
-                                {formatDateTime(
-                                  message.created_at,
-                                  undefined,
-                                  formatLocale(),
-                                )}
-                              </time>
+                              {message.created_at ? (
+                                <time
+                                  className="text-2xs text-app-muted"
+                                  dateTime={message.created_at}
+                                >
+                                  {formatDateTime(
+                                    message.created_at,
+                                    undefined,
+                                    formatLocale(),
+                                  )}
+                                </time>
+                              ) : null}
                             </div>
                             {message.raw_message ? (
                               <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-app-body">
@@ -1286,6 +1466,7 @@ export function RemoteConnectPage({
                                           card.version,
                                           card.title,
                                           "approve",
+                                          message.room_id || selectedRoom.id,
                                         )
                                       }
                                       size="compact"
@@ -1306,6 +1487,7 @@ export function RemoteConnectPage({
                                           card.version,
                                           card.title,
                                           "deny",
+                                          message.room_id || selectedRoom.id,
                                         )
                                       }
                                       size="compact"

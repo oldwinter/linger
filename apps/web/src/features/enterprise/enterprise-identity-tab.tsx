@@ -139,7 +139,7 @@ const ASSIGNABLE_ROLES: readonly EnterpriseRole[] = [
   "member",
 ];
 
-function roleLabelMessage(role: EnterpriseRole) {
+function roleLabelMessage(role: string) {
   switch (role) {
     case "owner":
       return m.roleOwner;
@@ -150,11 +150,12 @@ function roleLabelMessage(role: EnterpriseRole) {
     case "auditor":
       return m.roleAuditor;
     case "member":
+    default:
       return m.roleMember;
   }
 }
 
-function memberStatusMessage(status: EnterpriseMembershipStatus) {
+function memberStatusMessage(status: string) {
   switch (status) {
     case "active":
       return m.memberStatusActive;
@@ -164,11 +165,13 @@ function memberStatusMessage(status: EnterpriseMembershipStatus) {
       return m.memberStatusSuspended;
     case "offboarded":
       return m.memberStatusOffboarded;
+    default:
+      return m.memberStatusActive;
   }
 }
 
 function memberStatusTone(
-  status: EnterpriseMembershipStatus,
+  status: string,
 ): "success" | "info" | "warning" | "neutral" {
   switch (status) {
     case "active":
@@ -178,6 +181,7 @@ function memberStatusTone(
     case "suspended":
       return "warning";
     case "offboarded":
+    default:
       return "neutral";
   }
 }
@@ -288,7 +292,10 @@ function ssoFormFromProvider(provider: EnterpriseSSOProvider): SSOFormState {
     staticJwksJson:
       typeof extra.static_jwks_json === "string" ? extra.static_jwks_json : "",
     roleClaimName: provider.role_claim_name,
-    allowedEmailDomains: provider.allowed_email_domains.join(", "),
+    allowedEmailDomains: (Array.isArray(provider.allowed_email_domains)
+      ? provider.allowed_email_domains
+      : []
+    ).join(", "),
     defaultRole: provider.default_role,
     enabled: provider.enabled,
     jitProvisioning: provider.jit_provisioning_enabled,
@@ -355,9 +362,15 @@ export function EnterpriseIdentityTab({
   const createInvite = useCreateEnterpriseInvitationMutation(client, tenantId);
   const revokeInvite = useRevokeEnterpriseInvitationMutation(client, tenantId);
 
-  const providers = providersQuery.data?.providers ?? [];
-  const members = membersQuery.data?.members ?? [];
-  const invitations = invitationsQuery.data?.invitations ?? [];
+  const providers = Array.isArray(providersQuery.data?.providers)
+    ? providersQuery.data.providers
+    : [];
+  const members = Array.isArray(membersQuery.data?.members)
+    ? membersQuery.data.members
+    : [];
+  const invitations = Array.isArray(invitationsQuery.data?.invitations)
+    ? invitationsQuery.data.invitations
+    : [];
 
   function applyPreset(presetId: SSOPresetId) {
     const template = SSO_PRESETS.find((item) => item.id === presetId);

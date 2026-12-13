@@ -23,10 +23,8 @@ import { enterpriseMessages as m } from "./enterprise.messages";
 import {
   useInstallEnterpriseLicenseMutation,
   useUpdateEnterpriseOrganizationMutation,
-  type EnterpriseEdition,
   type EnterpriseLicenseDecision,
   type EnterpriseLicenseModules,
-  type EnterpriseLicenseState,
   type EnterpriseStatusResponse,
 } from "./enterprise-queries";
 
@@ -38,7 +36,7 @@ export interface EnterpriseLicenseTabProps {
   readonly canInstallLicense: boolean;
 }
 
-function editionLabelMessage(edition: EnterpriseEdition) {
+function editionLabelMessage(edition: string) {
   switch (edition) {
     case "community":
       return m.editionCommunity;
@@ -48,10 +46,12 @@ function editionLabelMessage(edition: EnterpriseEdition) {
       return m.editionEnterprise;
     case "airgap_enterprise":
       return m.editionAirgapEnterprise;
+    default:
+      return m.editionCommunity;
   }
 }
 
-function licenseStateMessage(state: EnterpriseLicenseState) {
+function licenseStateMessage(state: string) {
   switch (state) {
     case "unlicensed":
       return m.stateUnlicensed;
@@ -61,11 +61,13 @@ function licenseStateMessage(state: EnterpriseLicenseState) {
       return m.stateGrace;
     case "expired_readonly":
       return m.stateExpiredReadOnly;
+    default:
+      return m.stateUnlicensed;
   }
 }
 
 function licenseStateTone(
-  state: EnterpriseLicenseState,
+  state: string,
 ): "success" | "warning" | "danger" | "neutral" {
   switch (state) {
     case "active":
@@ -75,6 +77,7 @@ function licenseStateTone(
     case "expired_readonly":
       return "danger";
     case "unlicensed":
+    default:
       return "neutral";
   }
 }

@@ -1,8 +1,10 @@
+import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
+import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
@@ -10,6 +12,7 @@ import { teamHubErrorText } from "@/features/teamhub/teamhub-error-text";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { writeClipboardText } from "@/lib/clipboard";
 
 import {
   approvePairedPhone,
@@ -65,6 +68,42 @@ export function PhonePairingDialog({
       )
     : 0;
   const expired = Boolean(code.data) && remainingSeconds === 0;
+  const [copiedUri, setCopiedUri] = useState(false);
+  const [copyError, setCopyError] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const pairingUri = code.data?.pairing_uri ?? "";
+
+  useEffect(() => {
+    setCopiedUri(false);
+    setCopyError(false);
+  }, [pairingUri]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyPairingUri = async () => {
+    if (!pairingUri) return;
+    setCopyError(false);
+    try {
+      await writeClipboardText(pairingUri);
+      setCopiedUri(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedUri(false);
+      }, 2_000);
+    } catch {
+      setCopiedUri(false);
+      setCopyError(true);
+    }
+  };
+
   const newCode = () => setAttempt((value) => value + 1);
 
   if (newPhone?.status === "pending") {
@@ -125,12 +164,40 @@ export function PhonePairingDialog({
                 </Button>
               </div>
             ) : (
-              <QrCodeGraphic
-                errorCorrection="L"
-                label={t(m.qrLabel)}
-                sizePx={qrSizePx}
-                value={code.data.pairing_uri}
-              />
+              <>
+                <QrCodeGraphic
+                  errorCorrection="L"
+                  label={t(m.qrLabel)}
+                  sizePx={qrSizePx}
+                  value={code.data.pairing_uri}
+                />
+                {code.data.pairing_uri ? (
+                  <Button
+                    data-testid="copy-pairing-uri-button"
+                    onClick={() => void handleCopyPairingUri()}
+                    size="compact"
+                    tone="secondary"
+                    type="button"
+                  >
+                    <Icon
+                      icon={copiedUri ? Tick02Icon : Copy01Icon}
+                      size={14}
+                    />
+                    <span>
+                      {copiedUri
+                        ? t(m.companionCopied)
+                        : t(m.companionCopyPairingLink)}
+                    </span>
+                  </Button>
+                ) : null}
+                {copyError ? (
+                  <div className="w-full">
+                    <FormFeedback tone="danger">
+                      {t(m.companionCopyFailed)}
+                    </FormFeedback>
+                  </div>
+                ) : null}
+              </>
             )}
             <p className="text-center text-foreground">
               {t(m.computer, { name: code.data.computer_name })}

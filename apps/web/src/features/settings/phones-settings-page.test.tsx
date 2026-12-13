@@ -669,4 +669,31 @@ describe("Settings › Phones", () => {
       await within(dialog).findByRole("img", { name: "Pairing code" }),
     ).toBeVisible();
   });
+
+  it("provides a Copy Pairing Link button in PhonePairingDialog that copies the pairing URI (#1098)", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const runtime = renderPage(() => []);
+    runtime.server.on("POST", "/v0/me/phone-pairings", () =>
+      pairingCode({ pairing_uri: "lingerx://pair?d=copyable_uri_payload" }),
+    );
+    const dialog = await openPairing();
+    const copyButton = await within(dialog).findByRole("button", {
+      name: "Copy Pairing Link",
+    });
+    fireEvent.click(copyButton);
+
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "lingerx://pair?d=copyable_uri_payload",
+      ),
+    );
+    expect(
+      await within(dialog).findByRole("button", { name: "Copied" }),
+    ).toBeVisible();
+  });
 });

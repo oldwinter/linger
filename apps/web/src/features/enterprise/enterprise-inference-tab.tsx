@@ -43,9 +43,7 @@ import {
   useRevokeEnterpriseInferenceTokenMutation,
   useUpdateEnterpriseInferenceNodeMutation,
   useUpsertEnterpriseInferenceQuotaMutation,
-  type EnterpriseInferenceHealthStatus,
   type EnterpriseInferenceNode,
-  type EnterpriseInferenceNodeStatus,
   type EnterpriseInferenceProviderKind,
   type EnterpriseInferenceQuotaScope,
   type EnterpriseInferenceToken,
@@ -66,7 +64,7 @@ const PROVIDER_KINDS: readonly EnterpriseInferenceProviderKind[] = [
   "custom",
 ];
 
-function providerKindMessage(kind: EnterpriseInferenceProviderKind) {
+function providerKindMessage(kind: string) {
   switch (kind) {
     case "omlx":
       return m.inferenceProviderOmlx;
@@ -80,10 +78,12 @@ function providerKindMessage(kind: EnterpriseInferenceProviderKind) {
       return m.inferenceProviderOpenaiCompat;
     case "custom":
       return m.inferenceProviderCustom;
+    default:
+      return m.inferenceProviderCustom;
   }
 }
 
-function healthStatusMessage(status: EnterpriseInferenceHealthStatus) {
+function healthStatusMessage(status: string) {
   switch (status) {
     case "healthy":
       return m.inferenceHealthHealthy;
@@ -92,12 +92,13 @@ function healthStatusMessage(status: EnterpriseInferenceHealthStatus) {
     case "unhealthy":
       return m.inferenceHealthUnhealthy;
     case "unknown":
+    default:
       return m.inferenceHealthUnknown;
   }
 }
 
 function healthStatusTone(
-  status: EnterpriseInferenceHealthStatus,
+  status: string,
 ): "success" | "warning" | "danger" | "neutral" {
   switch (status) {
     case "healthy":
@@ -107,11 +108,12 @@ function healthStatusTone(
     case "unhealthy":
       return "danger";
     case "unknown":
+    default:
       return "neutral";
   }
 }
 
-function nodeStatusMessage(status: EnterpriseInferenceNodeStatus) {
+function nodeStatusMessage(status: string) {
   switch (status) {
     case "active":
       return m.inferenceStatusActive;
@@ -121,10 +123,12 @@ function nodeStatusMessage(status: EnterpriseInferenceNodeStatus) {
       return m.inferenceStatusDisabled;
     case "unhealthy":
       return m.inferenceStatusUnhealthy;
+    default:
+      return m.inferenceStatusUnknown;
   }
 }
 
-function quotaScopeMessage(scope: EnterpriseInferenceQuotaScope) {
+function quotaScopeMessage(scope: string) {
   switch (scope) {
     case "org":
       return m.inferenceQuotaScopeOrg;
@@ -132,6 +136,8 @@ function quotaScopeMessage(scope: EnterpriseInferenceQuotaScope) {
       return m.inferenceQuotaScopeRole;
     case "account":
       return m.inferenceQuotaScopeAccount;
+    default:
+      return m.inferenceQuotaScopeOrg;
   }
 }
 
@@ -215,10 +221,16 @@ export function EnterpriseInferenceTab({
     tenantId,
   );
 
-  const nodes = nodesQuery.data?.nodes ?? [];
+  const nodes = Array.isArray(nodesQuery.data?.nodes)
+    ? nodesQuery.data.nodes
+    : [];
   const maxNodes = nodesQuery.data?.max_inference_nodes ?? 0;
-  const quotas = quotasQuery.data?.quotas ?? [];
-  const tokens = tokensQuery.data?.tokens ?? [];
+  const quotas = Array.isArray(quotasQuery.data?.quotas)
+    ? quotasQuery.data.quotas
+    : [];
+  const tokens = Array.isArray(tokensQuery.data?.tokens)
+    ? tokensQuery.data.tokens
+    : [];
   const poolBaseUrl =
     typeof window !== "undefined"
       ? `${window.location.origin}/v0/enterprise/inference-pool/v1`
@@ -353,123 +365,146 @@ export function EnterpriseInferenceTab({
           <div className="flex w-full flex-col gap-2.5 py-1">
             {nodesQuery.isLoading ? (
               <Skeleton className="h-20 w-full rounded-lg" />
+            ) : nodesQuery.isError ? (
+              <div className="flex flex-col gap-2">
+                <FormFeedback tone="danger">
+                  {errorMessage(nodesQuery.error) || t(m.inferenceLoadError)}
+                </FormFeedback>
+                <div>
+                  <Button
+                    loading={nodesQuery.isFetching}
+                    onClick={() => void nodesQuery.refetch()}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.retryAction)}
+                  </Button>
+                </div>
+              </div>
             ) : nodes.length === 0 ? (
               <EnterpriseEmptyStateNote>
                 {t(m.inferenceNodesEmpty)}
               </EnterpriseEmptyStateNote>
             ) : (
-              nodes.map((node) => (
-                <div
-                  className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-3"
-                  data-enterprise-inference-node={node.name}
-                  key={node.id}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Icon icon={ServerStack01Icon} size={14} />
-                        <span className="text-sm font-medium text-foreground">
-                          {node.name}
-                        </span>
-                        <StatusPill tone="info">
-                          {t(providerKindMessage(node.provider_kind))}
-                        </StatusPill>
-                        <StatusPill tone={healthStatusTone(node.health_status)}>
-                          {t(healthStatusMessage(node.health_status))}
-                        </StatusPill>
-                        <StatusPill
-                          tone={
-                            node.status === "active" ? "success" : "neutral"
-                          }
-                        >
-                          {t(nodeStatusMessage(node.status))}
-                        </StatusPill>
+              nodes.map((node) => {
+                const nodeModelsList = Array.isArray(node.models)
+                  ? node.models
+                  : [];
+                return (
+                  <div
+                    className="flex flex-col gap-2 rounded-xl border border-border/80 bg-card p-3"
+                    data-enterprise-inference-node={node.name}
+                    key={node.id}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Icon icon={ServerStack01Icon} size={14} />
+                          <span className="text-sm font-medium text-foreground">
+                            {node.name}
+                          </span>
+                          <StatusPill tone="info">
+                            {t(providerKindMessage(node.provider_kind))}
+                          </StatusPill>
+                          <StatusPill
+                            tone={healthStatusTone(node.health_status)}
+                          >
+                            {t(healthStatusMessage(node.health_status))}
+                          </StatusPill>
+                          <StatusPill
+                            tone={
+                              node.status === "active" ? "success" : "neutral"
+                            }
+                          >
+                            {t(nodeStatusMessage(node.status))}
+                          </StatusPill>
+                        </div>
+                        <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
+                          {node.endpoint_url}
+                        </p>
                       </div>
-                      <p className="mt-1 truncate font-mono text-xs text-muted-foreground">
-                        {node.endpoint_url}
-                      </p>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {node.last_latency_ms !== undefined ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {node.last_latency_ms !== undefined ? (
+                          <StatusPill tone="neutral">
+                            <span className="font-mono tabular-nums">
+                              {t(m.inferenceLatencyValue, {
+                                ms: node.last_latency_ms,
+                              })}
+                            </span>
+                          </StatusPill>
+                        ) : null}
                         <StatusPill tone="neutral">
                           <span className="font-mono tabular-nums">
-                            {t(m.inferenceLatencyValue, {
-                              ms: node.last_latency_ms,
+                            {t(m.inferenceSlotsValue, {
+                              max: node.max_concurrency,
                             })}
                           </span>
                         </StatusPill>
-                      ) : null}
-                      <StatusPill tone="neutral">
-                        <span className="font-mono tabular-nums">
-                          {t(m.inferenceSlotsValue, {
-                            max: node.max_concurrency,
-                          })}
-                        </span>
-                      </StatusPill>
-                      <StatusPill tone="neutral">
-                        {t(m.inferenceWeightValue, { weight: node.weight })}
-                      </StatusPill>
-                      {canWrite ? (
-                        <>
-                          <Button
-                            disabled={updateNode.isPending}
-                            onClick={() =>
-                              updateNode.mutate(
-                                {
-                                  nodeId: node.id,
-                                  body: {
-                                    status:
-                                      node.status === "active"
-                                        ? "disabled"
-                                        : "active",
+                        <StatusPill tone="neutral">
+                          {t(m.inferenceWeightValue, { weight: node.weight })}
+                        </StatusPill>
+                        {canWrite ? (
+                          <>
+                            <Button
+                              disabled={updateNode.isPending}
+                              onClick={() =>
+                                updateNode.mutate(
+                                  {
+                                    nodeId: node.id,
+                                    body: {
+                                      status:
+                                        node.status === "active"
+                                          ? "disabled"
+                                          : "active",
+                                    },
                                   },
-                                },
-                                {
-                                  onSuccess: () =>
-                                    setNotice(t(m.inferenceNodeSavedNotice)),
-                                  onError: (err) =>
-                                    setErrorBanner(errorMessage(err)),
-                                },
-                              )
-                            }
-                            size="compact"
-                            tone="secondary"
-                          >
-                            {t(
-                              node.status === "active"
-                                ? m.inferenceToggleDisableAction
-                                : m.inferenceToggleEnableAction,
-                            )}
-                          </Button>
-                          <Button
-                            data-voice-risk="never"
-                            onClick={() => setDeletingNode(node)}
-                            size="compact"
-                            tone="danger"
-                          >
-                            <Icon icon={Delete02Icon} size={14} />
-                            {t(m.inferenceDeleteNodeAction)}
-                          </Button>
-                        </>
-                      ) : null}
+                                  {
+                                    onSuccess: () =>
+                                      setNotice(t(m.inferenceNodeSavedNotice)),
+                                    onError: (err) =>
+                                      setErrorBanner(errorMessage(err)),
+                                  },
+                                )
+                              }
+                              size="compact"
+                              tone="secondary"
+                            >
+                              {t(
+                                node.status === "active"
+                                  ? m.inferenceToggleDisableAction
+                                  : m.inferenceToggleEnableAction,
+                              )}
+                            </Button>
+                            <Button
+                              data-voice-risk="never"
+                              onClick={() => setDeletingNode(node)}
+                              size="compact"
+                              tone="danger"
+                            >
+                              <Icon icon={Delete02Icon} size={14} />
+                              {t(m.inferenceDeleteNodeAction)}
+                            </Button>
+                          </>
+                        ) : null}
+                      </div>
                     </div>
+                    {nodeModelsList.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Icon icon={AiChipIcon} size={13} />
+                        {nodeModelsList.map((modelName) => (
+                          <span
+                            className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs text-app-ink"
+                            key={modelName}
+                          >
+                            {modelName}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
-                  {node.models.length > 0 ? (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Icon icon={AiChipIcon} size={13} />
-                      {node.models.map((modelName) => (
-                        <span
-                          className="rounded-md bg-muted px-2 py-0.5 font-mono text-xs text-app-ink"
-                          key={modelName}
-                        >
-                          {modelName}
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </SettingsRow>

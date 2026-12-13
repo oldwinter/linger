@@ -16,6 +16,7 @@ import {
 } from "@/test/teamhub-test-server";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import { resolveSafeEnterpriseSsoRedirectUrl } from "@/features/enterprise/enterprise-discovery";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 
 import { clearDesktopLocalAccountSignedOut } from "./desktop-local-account";
@@ -787,6 +788,174 @@ describe("TeamHubLoginPage in the desktop app", () => {
     } finally {
       resetLanguageForTest();
     }
+  });
+});
+
+describe("TeamHubLoginPage enterprise SSO hardening (#1097)", () => {
+  it("allows only http: and https: SSO redirect URLs and rejects javascript:/data:/relative URLs", () => {
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl(
+        "https://idp.internal.corp/oauth2/authorize?state=abc",
+      ),
+    ).toBe("https://idp.internal.corp/oauth2/authorize?state=abc");
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl("http://10.0.10.25:8080/realms/sec"),
+    ).toBe("http://10.0.10.25:8080/realms/sec");
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl(
+        "javascript:window.__XSS_SSO_FIRED=true",
+      ),
+    ).toBeNull();
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl("JAVASCRIPT:alert(1)"),
+    ).toBeNull();
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl(
+        "data:text/html,<script>alert(1)</script>",
+      ),
+    ).toBeNull();
+    expect(
+      resolveSafeEnterpriseSsoRedirectUrl("//evil.example/sso"),
+    ).toBeNull();
+    expect(resolveSafeEnterpriseSsoRedirectUrl("")).toBeNull();
+    expect(resolveSafeEnterpriseSsoRedirectUrl(null)).toBeNull();
+  });
+
+  it("blocks javascript: XSS redirect returned from enterprise SSO start and shows an alert", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/enterprise/sso/providers", () => ({
+        enterprise_mode: true,
+        providers: [
+          {
+            id: "sso-kc",
+            slug: "keycloak-intranet",
+            display_name: "Keycloak Intranet",
+            protocol: "oidc",
+            enforce_sso_only: false,
+          },
+        ],
+      }))
+      .on("POST", "/v0/enterprise/sso/{providerSlug}/start", () => ({
+        authorization_url: "javascript:window.__XSS_SSO_FIRED=true",
+        state: "st-1",
+        expires_at: "2026-12-31T00:00:00Z",
+      }));
+
+    const assignMock = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, assign: assignMock },
+    });
+
+    try {
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <MemoryRouter initialEntries={["/login"]}>
+              <TeamHubLoginPage />
+            </MemoryRouter>
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const ssoButton = await screen.findByRole("button", {
+        name: "Sign in with Keycloak Intranet",
+      });
+      fireEvent.click(ssoButton);
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The SSO provider returned an invalid sign-in URL. Contact your administrator.",
+      );
+      expect(assignMock).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("enforces SSO-only login when any configured provider sets enforce_sso_only: true", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/enterprise/sso/providers", () => ({
+      enterprise_mode: true,
+      providers: [
+        {
+          id: "sso-okta",
+          slug: "okta-enterprise",
+          display_name: "Okta Enterprise",
+          protocol: "oidc",
+          enforce_sso_only: true,
+        },
+        {
+          id: "sso-kc",
+          slug: "keycloak-intranet",
+          display_name: "Keycloak Intranet",
+          protocol: "oidc",
+          enforce_sso_only: false,
+        },
+      ],
+    }));
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/login"]}>
+            <TeamHubLoginPage />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Sign in with Okta Enterprise",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByText("Your organization requires enterprise SSO sign-in."),
+    ).toBeVisible();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Password", { selector: "input" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("survives Go null providers slice on /login without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/enterprise/sso/providers", () => ({
+      enterprise_mode: true,
+      providers: null,
+    }));
+
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter initialEntries={["/login"]}>
+            <TeamHubLoginPage />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByLabelText("Email")).toBeVisible();
+    expect(
+      screen.getByLabelText("Password", { selector: "input" }),
+    ).toBeVisible();
   });
 });
 
