@@ -712,6 +712,8 @@ export async function startVoiceService(options: {
     environment: env,
   });
   const companionLocalLlmEnv = resolveCompanionLocalLlmEnv(env);
+  const companionStorageDir = path.join(mirrorHome(env), "voice-companion");
+  const companionReferenceAudioDir = path.join(companionStorageDir, "clips");
   const shouldSuperviseCompanion =
     options.superviseCompanion ?? !options.spawnWorker;
   const activatePersistentWorkers = () => {
@@ -738,10 +740,7 @@ export async function startVoiceService(options: {
         companion.activation = {
           env: {
             VOICE_COMPANION_TOKEN: companionToken,
-            VOICE_COMPANION_STORAGE_DIR: path.join(
-              mirrorHome(env),
-              "voice-companion",
-            ),
+            VOICE_COMPANION_STORAGE_DIR: companionStorageDir,
             ...companionRelayTtsEnv,
             ...companionRelayAsrEnv,
             ...companionLocalLlmEnv,
@@ -906,6 +905,7 @@ export async function startVoiceService(options: {
           request,
           token: companionTtsToken,
           synthesize: options.synthesizeLocalTts,
+          referenceAudioRootDir: companionReferenceAudioDir,
           logger: options.logger,
         });
       }

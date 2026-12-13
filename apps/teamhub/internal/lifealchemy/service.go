@@ -531,9 +531,10 @@ func (s *Service) RecordFlashbackAction(ctx context.Context, tenantID, ownerActo
 }
 
 // ApplyUndercurrentAction applies a quiet, zero-penalty action ("try",
-// "dismiss", or "mute") to one experiment strictly owned by ownerActorID.
-// Muting and dismissing are always permitted; starting "try" before 14 evidence
-// days have accumulated fails with ErrUndercurrentLocked (HTTP 409).
+// "dismiss", "mute", or "unmute") to one experiment strictly owned by
+// ownerActorID. Muting, dismissing, and unmuting are always permitted; starting
+// "try" before 14 evidence days have accumulated fails with
+// ErrUndercurrentLocked (HTTP 409).
 func (s *Service) ApplyUndercurrentAction(ctx context.Context, tenantID, ownerActorID, experimentID string, input UndercurrentActionInput) (UndercurrentExperiment, error) {
 	if err := requireOwner(tenantID, ownerActorID); err != nil {
 		return UndercurrentExperiment{}, err
@@ -542,16 +543,9 @@ func (s *Service) ApplyUndercurrentAction(ctx context.Context, tenantID, ownerAc
 	if experimentID == "" {
 		return UndercurrentExperiment{}, fmt.Errorf("%w: experiment_id is required", ErrInvalidInput)
 	}
-	var targetStatus string
-	switch strings.TrimSpace(input.Action) {
-	case UndercurrentActionTry:
-		targetStatus = StatusTrying
-	case UndercurrentActionDismiss:
-		targetStatus = StatusDismissed
-	case UndercurrentActionMute:
-		targetStatus = StatusMuted
-	default:
-		return UndercurrentExperiment{}, fmt.Errorf("%w: action must be try, dismiss, or mute", ErrInvalidInput)
+	targetStatus, err := resolveUndercurrentActionTarget(input.Action)
+	if err != nil {
+		return UndercurrentExperiment{}, err
 	}
 
 	updateNote := false
@@ -719,60 +713,6 @@ func (s *Service) loadSlowFlashback(
 	}
 
 	return pickBestFlashback(candidates, refDay, redact), nil
-}
-
-func selectUndercurrentSummary(rows []store.LifeUndercurrentExperiment, liveEvidenceDays int) UndercurrentSummary {
-	effectiveDays := liveEvidenceDays
-	for _, r := range rows {
-		if int(r.EvidenceDays) > effectiveDays {
-			effectiveDays = int(r.EvidenceDays)
-		}
-	}
-	if effectiveDays < UndercurrentRequiredDays {
-		return UndercurrentSummary{
-			Status:       StatusCollecting,
-			EvidenceDays: effectiveDays,
-			RequiredDays: UndercurrentRequiredDays,
-		}
-	}
-
-	// Priority: trying -> surfaced -> muted/dismissed (silent, no card emitted).
-	for _, want := range []string{StatusTrying, StatusSurfaced} {
-		for _, r := range rows {
-			if r.Status == want && int(r.EvidenceDays) >= int(r.RequiredDays) {
-				exp := undercurrentFromRow(r)
-				return UndercurrentSummary{
-					Status:       exp.Status,
-					EvidenceDays: max(effectiveDays, exp.EvidenceDays),
-					RequiredDays: exp.RequiredDays,
-					Experiment:   &exp,
-				}
-			}
-		}
-	}
-	for _, r := range rows {
-		if r.Status == StatusMuted {
-			return UndercurrentSummary{
-				Status:       StatusMuted,
-				EvidenceDays: effectiveDays,
-				RequiredDays: UndercurrentRequiredDays,
-			}
-		}
-	}
-	for _, r := range rows {
-		if r.Status == StatusDismissed {
-			return UndercurrentSummary{
-				Status:       StatusDismissed,
-				EvidenceDays: effectiveDays,
-				RequiredDays: UndercurrentRequiredDays,
-			}
-		}
-	}
-	return UndercurrentSummary{
-		Status:       StatusCollecting,
-		EvidenceDays: effectiveDays,
-		RequiredDays: UndercurrentRequiredDays,
-	}
 }
 
 func (s *Service) fetchPeriodMemoryEntries(ctx context.Context, tenantID, ownerActorID string) []memoryclient.MemoryEntry {
@@ -1397,49 +1337,6 @@ func ticketFromRow(row store.LifeTicket, redact bool) Ticket {
 		Redacted:       redact,
 		GeneratedAt:    row.GeneratedAt.Time.UTC(),
 		UpdatedAt:      row.UpdatedAt.Time.UTC(),
-	}
-}
-
-func undercurrentFromRow(row store.LifeUndercurrentExperiment) UndercurrentExperiment {
-	var sig UndercurrentSignal
-	if len(row.SignalJson) > 0 {
-		_ = json.Unmarshal(row.SignalJson, &sig)
-	}
-	if sig.RequiredDays < UndercurrentRequiredDays {
-		sig.RequiredDays = int(row.RequiredDays)
-	}
-	if sig.EvidenceDays < int(row.EvidenceDays) {
-		sig.EvidenceDays = int(row.EvidenceDays)
-	}
-	var startedAt, endsAt *time.Time
-	if row.StartedAt.Valid {
-		t := row.StartedAt.Time.UTC()
-		startedAt = &t
-	}
-	if row.EndsAt.Valid {
-		t := row.EndsAt.Time.UTC()
-		endsAt = &t
-	}
-	feedbackNote := ""
-	if strings.TrimSpace(row.FeedbackNote) != "" {
-		feedbackNote, _ = ScrubPermanent(row.FeedbackNote, MaxFeedbackNoteRunes)
-	}
-	return UndercurrentExperiment{
-		ID:              row.ID,
-		TenantID:        row.TenantID,
-		OwnerActorID:    row.OwnerActorID,
-		PatternKey:      row.PatternKey,
-		Title:           row.Title,
-		Hypothesis:      row.Hypothesis,
-		EvidenceSummary: row.EvidenceSummary,
-		EvidenceDays:    int(row.EvidenceDays),
-		RequiredDays:    int(row.RequiredDays),
-		Status:          row.Status,
-		Signal:          sig,
-		StartedAt:       startedAt,
-		EndsAt:          endsAt,
-		FeedbackNote:    feedbackNote,
-		UpdatedAt:       row.UpdatedAt.Time.UTC(),
 	}
 }
 

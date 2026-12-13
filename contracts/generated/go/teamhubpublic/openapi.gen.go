@@ -5065,6 +5065,7 @@ const (
 	LifeUndercurrentActionDismiss LifeUndercurrentActionKind = "dismiss"
 	LifeUndercurrentActionMute    LifeUndercurrentActionKind = "mute"
 	LifeUndercurrentActionTry     LifeUndercurrentActionKind = "try"
+	LifeUndercurrentActionUnmute  LifeUndercurrentActionKind = "unmute"
 )
 
 // Valid indicates whether the value is a known member of the LifeUndercurrentActionKind enum.
@@ -5075,6 +5076,8 @@ func (e LifeUndercurrentActionKind) Valid() bool {
 	case LifeUndercurrentActionMute:
 		return true
 	case LifeUndercurrentActionTry:
+		return true
+	case LifeUndercurrentActionUnmute:
 		return true
 	default:
 		return false
@@ -20817,8 +20820,11 @@ type LifeUndercurrentStatus string
 type LifeUndercurrentSummary struct {
 	EvidenceDays int                         `json:"evidence_days"`
 	Experiment   *LifeUndercurrentExperiment `json:"experiment,omitempty"`
-	RequiredDays int                         `json:"required_days"`
-	Status       LifeUndercurrentStatus      `json:"status"`
+
+	// MutedExperimentId Identifier of the muted undercurrent experiment when status is "muted", enabling cross-device restoration without browser storage.
+	MutedExperimentId *string                `json:"muted_experiment_id,omitempty"`
+	RequiredDays      int                    `json:"required_days"`
+	Status            LifeUndercurrentStatus `json:"status"`
 }
 
 // LiveActivityContentState Strictly content-free Live Activity lock-screen state payload. Must never carry raw chat, terminal, or diff text.

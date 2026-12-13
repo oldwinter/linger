@@ -19,6 +19,12 @@ import {
   parseSafeJson,
   VoiceCompanionError,
 } from "./loopback.js";
+import {
+  assertConfinedReferenceWavReadable,
+  assertSafeReferenceAudioPath,
+  buildUpstreamTtsHttpError,
+  resolveValidatedReferencePathForSynthesis,
+} from "./voice-clone-reference.js";
 
 export const VOICE_PROFILE_ROLES = [
   "another_me",
@@ -255,31 +261,6 @@ function assertSafePathComponent(component: string): void {
       code: "path_traversal_rejected",
       message: "Path segment is not permitted inside voice storage.",
     });
-  }
-}
-
-function assertSafeReferenceAudioPath(referenceAudioPath: string): void {
-  if (
-    referenceAudioPath.length === 0 ||
-    referenceAudioPath.length > 4_096 ||
-    referenceAudioPath.includes("\0") ||
-    hasAsciiControlChars(referenceAudioPath) ||
-    referenceAudioPath.startsWith("\\\\") ||
-    referenceAudioPath.startsWith("//")
-  ) {
-    throw new VoiceCompanionError({
-      code: "path_traversal_rejected",
-      message: "Reference audio path contains disallowed characters.",
-    });
-  }
-  const components = referenceAudioPath.split(/[\\/]+/u).filter(Boolean);
-  for (const component of components) {
-    if (component === ".." || isWindowsReservedName(component)) {
-      throw new VoiceCompanionError({
-        code: "path_traversal_rejected",
-        message: "Reference audio path contains disallowed segments.",
-      });
-    }
   }
 }
 
@@ -1194,9 +1175,8 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
         message: "Local TTS synthesis requires non-empty input text.",
       });
     }
-    if (input.referenceAudioPath !== undefined) {
-      assertSafeReferenceAudioPath(input.referenceAudioPath);
-    }
+    const validatedReferencePath =
+      resolveValidatedReferencePathForSynthesis(input);
 
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -1219,8 +1199,8 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
           ...(input.speakerRole ? { speaker_role: input.speakerRole } : {}),
           response_format: "wav",
           speed: input.speed ?? 1,
-          ...(input.referenceAudioPath
-            ? { reference_audio_path: input.referenceAudioPath }
+          ...(validatedReferencePath
+            ? { reference_audio_path: validatedReferencePath }
             : {}),
           ...(input.language ? { language: input.language } : {}),
         }),
@@ -1237,20 +1217,14 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
     });
 
     if (!response.ok) {
-      const upstreamCode =
-        response.headers.get("x-tts-error-code")?.trim() || undefined;
+      const ttsError = buildUpstreamTtsHttpError(response, rawAudio);
       this.#logger.log("warn", "voice_companion.local_tts_http_error", {
         status: response.status,
-        ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
+        ...(ttsError.details?.upstream_code
+          ? { upstream_code: ttsError.details.upstream_code }
+          : {}),
       });
-      throw new VoiceCompanionError({
-        code: "local_tts_failed",
-        message: `Local TTS synthesis failed with HTTP ${response.status}.`,
-        details: {
-          status: response.status,
-          ...(upstreamCode ? { upstream_code: upstreamCode } : {}),
-        },
-      });
+      throw ttsError;
     }
 
     if (rawAudio.byteLength === 0) {
@@ -1590,6 +1564,20 @@ export class VoiceCloneRegistry {
       });
       return true;
     });
+  }
+
+  async assertReferenceAudioReadable(profileId: string): Promise<string> {
+    const safeId = assertSafeProfileId(profileId);
+    const clipPath = await resolveConfinedPath(
+      this.#storageDir,
+      CLIPS_DIR_NAME,
+      `${safeId}.wav`,
+    );
+    return assertConfinedReferenceWavReadable(
+      safeId,
+      clipPath,
+      MAX_REFERENCE_AUDIO_BYTES,
+    );
   }
 
   async readReferenceAudio(profileId: string): Promise<Buffer> {

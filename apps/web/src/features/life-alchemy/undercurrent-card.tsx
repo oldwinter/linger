@@ -30,7 +30,10 @@ export function UndercurrentCard({
   );
 
   if (summary.status === "muted") {
-    const restoreId = summary.experiment?.id ?? restoreExperimentId;
+    const restoreId =
+      summary.muted_experiment_id ??
+      summary.experiment?.id ??
+      restoreExperimentId;
     return (
       <section
         aria-label={t(m.undercurrentRegionLabel)}
@@ -45,7 +48,7 @@ export function UndercurrentCard({
             <button
               className="life-alchemy-btn life-alchemy-btn--ghost shrink-0"
               disabled={isPending}
-              onClick={() => onAction(restoreId, "try")}
+              onClick={() => onAction(restoreId, "unmute")}
               type="button"
             >
               {t(m.undercurrentUnmute)}

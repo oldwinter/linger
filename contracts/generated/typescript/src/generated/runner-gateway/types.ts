@@ -303,6 +303,7 @@ export type CapabilityLocalTtsSynthesizeExecute = LocalSkillCommandIdentity & {
   input: string;
   model_id?: LocalTtsModelId;
   voice?: LocalTtsVoiceId;
+  reference_audio_path?: string;
   speed?: number;
   response_format?: LocalTtsResponseFormat;
   use_gpu?: boolean;

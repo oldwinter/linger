@@ -356,6 +356,10 @@ func toPublicLifeUndercurrentSummary(s lifealchemy.UndercurrentSummary) httpapi.
 		EvidenceDays: s.EvidenceDays,
 		RequiredDays: s.RequiredDays,
 	}
+	if s.MutedExperimentID != "" {
+		id := s.MutedExperimentID
+		out.MutedExperimentId = &id
+	}
 	if s.Experiment != nil {
 		exp := toPublicLifeUndercurrentExperiment(*s.Experiment)
 		out.Experiment = &exp

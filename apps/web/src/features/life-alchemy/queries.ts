@@ -118,6 +118,11 @@ export function normalizeLifeAlchemyOverview(
     ...(rawUnder ?? ({} as LifeUndercurrentSummary)),
     evidence_days: finiteNum(rawUnder?.evidence_days),
     experiment: normalizedExp,
+    muted_experiment_id:
+      typeof rawUnder?.muted_experiment_id === "string" &&
+      rawUnder.muted_experiment_id.trim()
+        ? rawUnder.muted_experiment_id.trim()
+        : undefined,
     required_days: finiteNum(rawUnder?.required_days, 14),
     status: rawUnder?.status ?? "collecting",
   };

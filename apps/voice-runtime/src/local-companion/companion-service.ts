@@ -932,6 +932,10 @@ export class VoiceCompanionService {
     }
 
     try {
+      if (voiceProfileId) {
+        referenceAudioPath =
+          await this.voices.assertReferenceAudioReadable(voiceProfileId);
+      }
       const synthesized = await this.#ttsAdapter.synthesize({
         text,
         voiceProfileId,
@@ -953,14 +957,17 @@ export class VoiceCompanionService {
       ) {
         throw error;
       }
+      const skippedReason =
+        error instanceof VoiceCompanionError &&
+        error.code === "reference_audio_unavailable"
+          ? "reference_audio_unavailable"
+          : "tts_unavailable";
       this.#logger.log("warn", "voice_companion.dj_speak_tts_unavailable", {
         event_kind: input.eventKind,
+        skipped_reason: skippedReason,
         error: sanitizeErrorForLog(error, [this.#authToken]),
       });
-      return {
-        text,
-        skipped_reason: "tts_unavailable",
-      };
+      return { text, skipped_reason: skippedReason };
     }
   }
 

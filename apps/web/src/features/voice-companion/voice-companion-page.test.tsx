@@ -20,8 +20,13 @@ import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { createVoiceCompanionClient } from "./api";
-import type { BriefingSessionView, MeetingCoachStateSnapshot } from "./types";
+import type {
+  BriefingSessionView,
+  MeetingCoachStateSnapshot,
+  VoiceRegistrySnapshot,
+} from "./types";
 import { BriefingRoutePage, VoiceCompanionPage } from "./voice-companion-page";
+import { encodeMonoPcm16Wav } from "./wav-utils";
 
 function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -41,11 +46,19 @@ afterEach(() => {
 });
 
 describe("VoiceCompanionPage", () => {
-  it("hydrates the 2-tab workspace, gates Meeting Coach behind Local AI Lab, and never touches browser Web Storage", async () => {
+  it("hydrates the 3-tab workspace with Voice Studio, gates Meeting Coach behind inline toggle, and never touches browser Web Storage", async () => {
     const getItemSpy = vi.spyOn(Storage.prototype, "getItem");
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
 
     let briefingState: BriefingSessionView | null = null;
+    let voiceRegistryState: VoiceRegistrySnapshot = {
+      profiles: [],
+      assignments: {
+        another_me: null,
+        podcast_host: null,
+        co_host: null,
+      },
+    };
     let coachState: MeetingCoachStateSnapshot = {
       privacy: {
         localOnly: true,
@@ -81,6 +94,59 @@ describe("VoiceCompanionPage", () => {
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : {};
 
+      if (method === "GET" && url.pathname.endsWith("/voices")) {
+        return new Response(JSON.stringify(voiceRegistryState), {
+          status: 200,
+        });
+      }
+      if (method === "POST" && url.pathname.endsWith("/voices")) {
+        const profile = {
+          id: "vp_studio_1",
+          name: typeof body.name === "string" ? body.name : "Custom Host",
+          role:
+            (body.role as "another_me" | "podcast_host" | "co_host") ??
+            "another_me",
+          referenceAudioPath: "/local/voice-companion/clips/vp_studio_1.wav",
+          sampleRateHz: 16_000,
+          durationSec: 10,
+          qualityScore: 95,
+          createdAt: "2026-12-13T09:00:00.000Z",
+        };
+        voiceRegistryState = {
+          profiles: [...voiceRegistryState.profiles, profile],
+          assignments: {
+            ...voiceRegistryState.assignments,
+            [profile.role]: profile.id,
+          },
+        };
+        return new Response(
+          JSON.stringify({
+            profile,
+            assignments: voiceRegistryState.assignments,
+          }),
+          { status: 201 },
+        );
+      }
+      if (method === "DELETE" && url.pathname.endsWith("/voices/vp_studio_1")) {
+        voiceRegistryState = {
+          profiles: voiceRegistryState.profiles.filter(
+            (item) => item.id !== "vp_studio_1",
+          ),
+          assignments: {
+            another_me: null,
+            podcast_host: null,
+            co_host: null,
+          },
+        };
+        return new Response(
+          JSON.stringify({
+            deleted: true,
+            id: "vp_studio_1",
+            assignments: voiceRegistryState.assignments,
+          }),
+          { status: 200 },
+        );
+      }
       if (method === "GET" && url.pathname.endsWith("/briefings/latest")) {
         return new Response(JSON.stringify({ briefing: briefingState }), {
           status: 200,
@@ -187,15 +253,60 @@ describe("VoiceCompanionPage", () => {
       </QueryClientProvider>,
     );
 
-    // Retired ?tab=studio falls back to Commute Briefing; Voice Studio tab is gone and Meeting Coach is hidden by default.
+    // ?tab=studio opens the mounted Local Voice Cloning Studio directly, and Meeting Coach stays hidden by default.
     expect(
-      await screen.findByText("No commute briefing generated yet"),
+      await screen.findByText("Local Voice Cloning Studio"),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "Voice Studio" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "Voice Studio" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     expect(screen.queryByText("Live Meeting Coach")).toBeNull();
     // Renders exactly one local-audio privacy badge in the header without raw 127.0.0.1 jargon.
     expect(screen.getAllByTestId("local-only-privacy-badge")).toHaveLength(1);
     expect(screen.queryByText(/127\.0\.0\.1/)).toBeNull();
+
+    // Register and delete a local cloned voice profile right from the mounted studio.
+    const sampleRate = 16_000;
+    const totalSamples = sampleRate * 10;
+    const samples = new Float32Array(totalSamples);
+    for (let i = 0; i < totalSamples; i += 1) {
+      samples[i] =
+        i % 12_800 < 8_800
+          ? 0.35 * Math.sin((2 * Math.PI * 220 * i) / sampleRate)
+          : 0;
+    }
+    const wavBytes = encodeMonoPcm16Wav(samples, sampleRate);
+    const wavFile = new File([wavBytes], "commute-voice.wav", {
+      type: "audio/wav",
+    });
+    Object.defineProperty(wavFile, "arrayBuffer", {
+      value: async () =>
+        wavBytes.buffer.slice(
+          wavBytes.byteOffset,
+          wavBytes.byteOffset + wavBytes.byteLength,
+        ),
+    });
+    fireEvent.change(screen.getByTestId("voice-clone-wav-input"), {
+      target: { files: [wavFile] },
+    });
+    await screen.findByTestId("clip-quality-meter");
+    fireEvent.click(screen.getByRole("button", { name: "Save voice profile" }));
+    expect(
+      (await screen.findAllByText("commute-voice")).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete voice" }));
+    await waitFor(() => {
+      expect(screen.queryAllByText("commute-voice")).toHaveLength(0);
+    });
+
+    // Switch back to Commute Briefing tab and verify script_only briefing + Voice settings link.
+    fireEvent.click(screen.getByRole("tab", { name: "Commute Briefing" }));
+    expect(
+      await screen.findByText("No commute briefing generated yet"),
+    ).toBeInTheDocument();
 
     // Generate a script_only briefing and verify transcript + Voice settings setup link appear.
     fireEvent.click(screen.getByRole("button", { name: "Generate briefing" }));

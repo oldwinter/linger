@@ -256,4 +256,9 @@ export const voiceSettingsMessages = defineMessages("voiceSettings", {
     one: "{count} voice",
     other: "{count} voices",
   },
+  voiceCloningHeading: "Voice cloning",
+  voiceCloningTitle: "Local Voice Cloning Studio",
+  voiceCloningDescription:
+    "Record or upload a 10-second local WAV sample to personalize Another Me and Commute Briefing hosts.",
+  voiceCloningOpenAction: "Open Voice Studio",
 });

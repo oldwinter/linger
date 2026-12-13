@@ -7854,6 +7854,11 @@ export const runnerGatewayEnvelopeSchema = {
             voice: {
               $ref: "#/$defs/LocalTtsVoiceId",
             },
+            reference_audio_path: {
+              type: "string",
+              minLength: 1,
+              maxLength: 4096,
+            },
             speed: {
               type: "number",
               minimum: 0.5,

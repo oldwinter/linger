@@ -272,6 +272,10 @@ export const FIRST_AGENT_TASK_WORKTREE_COMPUTER_VERSION = "0.82.0";
 // and emits `failure_code` / `foreground_quiet_ms` / `standby_policy`.
 export const FIRST_LOCAL_HEALTH_TUNING_COMPUTER_VERSION = "0.83.0";
 
+// The first release whose wire schema accepts optional `reference_audio_path`
+// on `execute:local_tts_synthesize` for local voice cloning.
+export const FIRST_LOCAL_TTS_REFERENCE_AUDIO_COMPUTER_VERSION = "0.84.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

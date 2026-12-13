@@ -31,6 +31,10 @@ export {
   voiceRegistryQueryOptions,
 } from "./queries";
 export {
+  VoiceCloneStudio,
+  type VoiceCloneStudioProps,
+} from "./voice-clone-studio";
+export {
   VoiceCompanionPage,
   type VoiceCompanionPageProps,
 } from "./voice-companion-page";

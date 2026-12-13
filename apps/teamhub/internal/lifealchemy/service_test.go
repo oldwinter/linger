@@ -317,12 +317,22 @@ func TestSelectUndercurrentSummaryRespects14DayQuietGate(t *testing.T) {
 		t.Fatalf("expected surfaced experiment at 14 days, got %+v", ready)
 	}
 
-	// Muted suppresses card silently without errors or nagging.
+	// Muted suppresses card silently without errors or nagging, while exposing
+	// MutedExperimentID so cross-device restore works without local cache.
 	mutedRow := surfacedRow
 	mutedRow.Status = StatusMuted
 	muted := selectUndercurrentSummary([]store.LifeUndercurrentExperiment{mutedRow}, 20)
-	if muted.Status != StatusMuted || muted.Experiment != nil {
-		t.Fatalf("expected muted with nil experiment, got %+v", muted)
+	if muted.Status != StatusMuted || muted.Experiment != nil || muted.MutedExperimentID != "lue_1" {
+		t.Fatalf("expected muted with nil experiment and MutedExperimentID=lue_1, got %+v", muted)
+	}
+
+	// Muted before reaching 14 evidence days still preserves muted state and ID.
+	earlyMutedRow := collectingRow
+	earlyMutedRow.EvidenceDays = 9
+	earlyMutedRow.Status = StatusMuted
+	earlyMuted := selectUndercurrentSummary([]store.LifeUndercurrentExperiment{earlyMutedRow}, 9)
+	if earlyMuted.Status != StatusMuted || earlyMuted.Experiment != nil || earlyMuted.MutedExperimentID != "lue_1" {
+		t.Fatalf("expected early muted with nil experiment and MutedExperimentID=lue_1, got %+v", earlyMuted)
 	}
 
 	// Trying beats surfaced.
@@ -332,6 +342,31 @@ func TestSelectUndercurrentSummaryRespects14DayQuietGate(t *testing.T) {
 	trying := selectUndercurrentSummary([]store.LifeUndercurrentExperiment{surfacedRow, tryingRow}, 16)
 	if trying.Status != StatusTrying || trying.Experiment == nil || trying.Experiment.ID != "lue_2" {
 		t.Fatalf("expected trying experiment prioritized, got %+v", trying)
+	}
+}
+
+func TestResolveUndercurrentActionTarget(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		action string
+		want   string
+	}{
+		{action: UndercurrentActionTry, want: StatusTrying},
+		{action: UndercurrentActionDismiss, want: StatusDismissed},
+		{action: UndercurrentActionMute, want: StatusMuted},
+		{action: UndercurrentActionUnmute, want: UndercurrentActionUnmute},
+	}
+
+	for _, tc := range cases {
+		got, err := resolveUndercurrentActionTarget(tc.action)
+		if err != nil || got != tc.want {
+			t.Fatalf("resolveUndercurrentActionTarget(%q) = (%q, %v), want (%q, nil)", tc.action, got, err, tc.want)
+		}
+	}
+
+	if _, err := resolveUndercurrentActionTarget("unknown"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown action, got %v", err)
 	}
 }
 

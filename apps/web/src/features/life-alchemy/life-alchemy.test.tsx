@@ -281,6 +281,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
     });
     let showFlashback = true;
     let undercurrentStatus: "surfaced" | "trying" | "muted" = "surfaced";
+    const undercurrentActions: string[] = [];
 
     runtime.server.on(
       "GET",
@@ -307,6 +308,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
           undercurrentStatus === "muted"
             ? {
                 evidence_days: 16,
+                muted_experiment_id: "lue_1",
                 required_days: 14,
                 status: "muted",
               }
@@ -396,11 +398,18 @@ describe("LifeAlchemyPage (#05 light)", () => {
       "POST",
       "/v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action",
       ({ body }) => {
-        const parsed = body as { action: "try" | "dismiss" | "mute" };
+        const parsed = body as {
+          action: "try" | "dismiss" | "mute" | "unmute";
+        };
+        undercurrentActions.push(parsed.action);
         if (parsed.action === "try") undercurrentStatus = "trying";
         if (parsed.action === "mute") undercurrentStatus = "muted";
+        if (parsed.action === "unmute") undercurrentStatus = "surfaced";
         return {
-          ends_at: "2026-12-21T15:00:00Z",
+          ends_at:
+            undercurrentStatus === "trying"
+              ? "2026-12-21T15:00:00Z"
+              : undefined,
           evidence_days: 16,
           evidence_summary: "14 of 40 trailing entries landed on Tuesdays.",
           feedback_note: "",
@@ -413,7 +422,10 @@ describe("LifeAlchemyPage (#05 light)", () => {
             metric: "weekday_share",
             required_days: 14,
           },
-          started_at: "2026-12-07T15:00:00Z",
+          started_at:
+            undercurrentStatus === "trying"
+              ? "2026-12-07T15:00:00Z"
+              : undefined,
           status: undercurrentStatus,
           title: "Tuesdays carry the densest trace",
           updated_at: "2026-12-07T16:00:00Z",
@@ -455,7 +467,7 @@ describe("LifeAlchemyPage (#05 light)", () => {
     expect(screen.getByLabelText("Margin reflection")).toBeVisible();
     expect(screen.getByText("Saved to this stub.")).toBeVisible();
 
-    // Undercurrent try -> mute -> restore.
+    // Undercurrent try -> mute -> unmute back to surfaced.
     const uc = screen.getByTestId("life-alchemy-undercurrent");
     fireEvent.click(
       within(uc).getByRole("button", { name: "Try for 14 days" }),
@@ -472,8 +484,89 @@ describe("LifeAlchemyPage (#05 light)", () => {
     });
     fireEvent.click(restoreBtn);
     await waitFor(() => {
-      expect(uc).toHaveTextContent("2026-12-21");
+      expect(
+        within(uc).getByRole("button", { name: "Try for 14 days" }),
+      ).toBeVisible();
     });
+    expect(undercurrentActions).toEqual(["try", "mute", "unmute"]);
+  });
+
+  it("restores a muted undercurrent across devices via muted_experiment_id without localStorage", async () => {
+    window.localStorage.clear();
+    const runtime = createTestTeamHubRuntime();
+    let status: "muted" | "collecting" = "muted";
+    const receivedCalls: Array<{ action: string; experimentId: string }> = [];
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/life-alchemy/overview",
+      (): LifeAlchemyOverview => ({
+        max_tickets: 36,
+        redacted: true,
+        reference_day: "2026-12-07",
+        sample_preview: false,
+        tickets: [makeSampleTicket({ id: "lt_muted_case", is_sample: false })],
+        undercurrent:
+          status === "muted"
+            ? {
+                evidence_days: 9,
+                muted_experiment_id: "lue_cross_device",
+                required_days: 14,
+                status: "muted",
+              }
+            : {
+                evidence_days: 9,
+                required_days: 14,
+                status: "collecting",
+              },
+      }),
+    );
+
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/life-alchemy/undercurrents/{experimentId}/action",
+      ({ body, params }) => {
+        const parsed = body as { action: string };
+        receivedCalls.push({
+          action: parsed.action,
+          experimentId: String(params.experimentId),
+        });
+        status = "collecting";
+        return {
+          evidence_days: 9,
+          evidence_summary: "Collecting quiet trace.",
+          feedback_note: "",
+          hypothesis: "Worth leaving one quiet block.",
+          id: String(params.experimentId),
+          pattern_key: "weekly_rhythm_peak",
+          required_days: 14,
+          signal: {
+            evidence_days: 9,
+            metric: "weekday_share",
+            required_days: 14,
+          },
+          status: "collecting",
+          title: "Tuesdays carry the densest trace",
+          updated_at: "2026-12-07T16:00:00Z",
+        };
+      },
+    );
+
+    renderLifeAlchemy(runtime);
+
+    const uc = await screen.findByTestId("life-alchemy-undercurrent");
+    const restoreBtn = within(uc).getByRole("button", {
+      name: "Restore observations",
+    });
+    expect(restoreBtn).toBeEnabled();
+    fireEvent.click(restoreBtn);
+
+    await waitFor(() => {
+      expect(uc).toHaveTextContent("9 / 14 days");
+    });
+    expect(receivedCalls).toEqual([
+      { action: "unmute", experimentId: "lue_cross_device" },
+    ]);
   });
 
   it("preserves unsaved reflection draft across flips and locks only the saving ticket card", async () => {

@@ -104,6 +104,7 @@ const (
 	UndercurrentActionTry     = "try"
 	UndercurrentActionDismiss = "dismiss"
 	UndercurrentActionMute    = "mute"
+	UndercurrentActionUnmute  = "unmute"
 )
 
 var (
@@ -224,12 +225,14 @@ type UndercurrentExperiment struct {
 
 // UndercurrentSummary is returned inside OverviewResult. When fewer than 14
 // distinct active days have accumulated, Status is "collecting" and Experiment
-// is nil.
+// is nil. When Status is "muted", Experiment stays nil and MutedExperimentID
+// exposes the minimal identifier needed for cross-device unmute restoration.
 type UndercurrentSummary struct {
-	Status       string
-	EvidenceDays int
-	RequiredDays int
-	Experiment   *UndercurrentExperiment
+	Status            string
+	EvidenceDays      int
+	RequiredDays      int
+	MutedExperimentID string
+	Experiment        *UndercurrentExperiment
 }
 
 // OverviewInput parametrizes GetOverview.
@@ -279,7 +282,7 @@ type FlashbackActionResult struct {
 	SavedToPocket bool
 }
 
-// UndercurrentActionInput applies a zero-penalty try/dismiss/mute action.
+// UndercurrentActionInput applies a zero-penalty try/dismiss/mute/unmute action.
 type UndercurrentActionInput struct {
 	Action       string
 	FeedbackNote *string
