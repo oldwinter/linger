@@ -175,6 +175,12 @@ jobs:
           retention-days: 14
       - uses: actions/upload-artifact@v7
         with:
+          path: ${{ env.RELEASE_OUT }}/assets/LingerX-${{ env.DESKTOP_VERSION }}-macos-arm64.app.tar.zst
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
           path: ${{ env.RELEASE_OUT }}/assets/macos-arm64-dmg-udbz.dmg
           archive: false
           if-no-files-found: error
@@ -201,6 +207,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.gz
+          path: ${{ runner.temp }}/dmg-out
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: LingerX-${{ needs.prepare.outputs.version }}-macos-arm64.app.tar.zst
           path: ${{ runner.temp }}/dmg-out
           skip-decompress: true
       - name: Install macOS rcodesign when Developer ID signing is configured
@@ -248,7 +259,7 @@ jobs:
           fi
           python3 apps/desktop/packaging/mac/package.py "${args[@]}"
           cd "$RUNNER_TEMP/dmg-out"
-          shasum -a 256 "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" > macos-arm64.sha256
+          shasum -a 256 "LingerX-$DESKTOP_VERSION-macos-arm64.dmg" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.gz" "LingerX-$DESKTOP_VERSION-macos-arm64.app.tar.zst" > macos-arm64.sha256
       - name: Remove signing files
         if: always()
         run: rm -rf "$RUNNER_TEMP/signing"

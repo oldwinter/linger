@@ -18,6 +18,7 @@ match their manifests and that package (../native_bundle.py). The bundled
 runtime and PostgreSQL require glibc 2.35 or newer (Ubuntu 22.04, Debian 12).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -29,9 +30,14 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 DESKTOP = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.dirname(HERE))
-from archive import sha256, tar_gz  # noqa: E402
+from archive import sha256, tar_gz, tar_zst  # noqa: E402
 import computer_tools  # noqa: E402
-from native_bundle import check_runtime, check_seed_manifest, check_teamhub  # noqa: E402
+from native_bundle import (  # noqa: E402
+    check_runtime,
+    check_seed_manifest,
+    check_teamhub,
+    flatten_staged_native,
+)
 
 TARGET = "linux-x64"
 DAEMON = os.path.join(DESKTOP, "dist", "computer", TARGET, "linger-computer-daemon")
@@ -76,6 +82,7 @@ def stage_app(version, electron_version, root, cache):
     app_dir = os.path.join(resources, "app")
     shutil.copytree(os.path.join(DESKTOP, "dist"), os.path.join(app_dir, "dist"),
                     ignore=shutil.ignore_patterns("*.map", "computer", "computer-tools"), symlinks=True)
+    flatten_staged_native(os.path.join(app_dir, "dist", "installer"), TARGET)
     with open(os.path.join(app_dir, "package.json"), "w") as out:
         json.dump({"name": "lingerx-desktop", "productName": "LingerX", "version": version,
                    "type": "module", "main": "dist/main/index.mjs"}, out, indent=2)
@@ -87,10 +94,36 @@ def stage_app(version, electron_version, root, cache):
     os.rename(os.path.join(root, "electron"), os.path.join(root, "lingerx"))
 
 
+def emit_archives(workdir, name, out_dir, archive_format="both"):
+    """Writes .tar.zst (solid) and/or legacy .tar.gz archives and verifies each."""
+    targets = []
+    if archive_format in ("both", "zst"):
+        targets.append(("tar.zst", tar_zst))
+    if archive_format in ("both", "gz"):
+        targets.append(("tar.gz", tar_gz))
+    if not targets:
+        sys.exit(f"Unsupported --archive-format: {archive_format}")
+
+    def build_one(extension, packer):
+        output = os.path.join(out_dir, f"{name}.{extension}")
+        packer(workdir, name, output, root_owner=True)
+        computer_tools.check_archive(output, f"{name}/resources/", TARGET)
+        print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
+        return output
+
+    if len(targets) == 1:
+        return [build_one(*targets[0])]
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futures = [pool.submit(build_one, ext, packer) for ext, packer in targets]
+        return [future.result() for future in futures]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=os.path.join(DESKTOP, "out"))
     parser.add_argument("--cache", default=os.path.expanduser("~/.cache/linger-desktop"))
+    parser.add_argument("--archive-format", choices=["both", "zst", "gz"], default="both",
+                        help="output archive format (default: both .tar.zst and legacy .tar.gz)")
     args = parser.parse_args()
     with open(os.path.join(DESKTOP, "package.json")) as source:
         package = json.load(source)
@@ -108,10 +141,7 @@ def main():
     try:
         root = os.path.join(workdir, name)
         stage_app(version, electron_version, root, args.cache)
-        output = os.path.join(args.out, f"{name}.tar.gz")
-        tar_gz(workdir, name, output, root_owner=True)
-        computer_tools.check_archive(output, f"{name}/resources/", TARGET)
-        print(f"{output} {os.path.getsize(output)} sha256={sha256(output)}", flush=True)
+        emit_archives(workdir, name, args.out, archive_format=args.archive_format)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
