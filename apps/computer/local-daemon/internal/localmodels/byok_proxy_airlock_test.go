@@ -506,3 +506,114 @@ func TestModelSourceRoutesDirectByokThroughAirlockAndReconcilesToggle(t *testing
 		t.Fatalf("expected fresh capability token on proxy restart")
 	}
 }
+
+func TestByokPathProxyRejectsNonPostInferenceAndStripsModelsQuery(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	var lastModelsQuery atomic.Value
+	lastModelsQuery.Store("")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		if r.URL.Path == "/v1/models" {
+			lastModelsQuery.Store(r.URL.RawQuery)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"gpt-5"}]}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+
+	proxy, err := startByokPathProxyWithAirlock(
+		ByokCredentials{
+			Protocol: "openai-chat",
+			BaseURL:  upstream.URL,
+			Path:     "/v1",
+			Endpoint: "/chat/completions",
+		},
+		upstream.Client().Transport,
+		&privacy.AirlockConfig{
+			Detector: privacy.NewHybridDetector(privacy.DetectorConfig{}),
+			Policy:   privacy.NewPolicyEngine(privacy.DefaultPolicyConfig()),
+			Vault:    privacy.NewVault(privacy.VaultConfig{}),
+			Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		},
+	)
+	if err != nil {
+		t.Fatalf("startByokPathProxyWithAirlock: %v", err)
+	}
+	defer proxy.Close()
+
+	capRoot := proxy.GatewayURL() + "/p/" + proxy.capabilityToken
+	inferencePaths := []string{
+		"/v1/chat/completions",
+		"/chat/completions",
+		"/v1/responses",
+		"/responses",
+		"/v1/messages",
+		"/messages",
+		"/v1/messages/count_tokens",
+		"/messages/count_tokens",
+	}
+	disallowedMethods := []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodDelete}
+	for _, route := range inferencePaths {
+		for _, method := range disallowedMethods {
+			req, reqErr := http.NewRequest(method, capRoot+route+"?leaked=AKIAIOSFODNN7EXAMPLE", nil)
+			if reqErr != nil {
+				t.Fatalf("new request %s %s: %v", method, route, reqErr)
+			}
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", method, route, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s status = %d, want 405", method, route, resp.StatusCode)
+			}
+		}
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("non-POST inference requests reached upstream %d times, want 0", got)
+	}
+
+	// /v1/models and /models reject non-GET/HEAD methods without hitting upstream.
+	for _, route := range []string{"/v1/models", "/models"} {
+		for _, method := range []string{http.MethodPost, http.MethodOptions, http.MethodDelete} {
+			req, reqErr := http.NewRequest(method, capRoot+route+"?leaked=AKIAIOSFODNN7EXAMPLE", nil)
+			if reqErr != nil {
+				t.Fatalf("new request %s %s: %v", method, route, reqErr)
+			}
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("%s %s: %v", method, route, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s status = %d, want 405", method, route, resp.StatusCode)
+			}
+		}
+	}
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("disallowed /models requests reached upstream %d times, want 0", got)
+	}
+
+	// GET and HEAD on /v1/models succeed but strip client query strings before reaching upstream.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		lastModelsQuery.Store("sentinel")
+		req, reqErr := http.NewRequest(method, capRoot+"/v1/models?leaked=AKIAIOSFODNN7EXAMPLE", nil)
+		if reqErr != nil {
+			t.Fatalf("new request %s /v1/models: %v", method, reqErr)
+		}
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			t.Fatalf("%s /v1/models: %v", method, doErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s /v1/models status = %d, want 200", method, resp.StatusCode)
+		}
+		if got := lastModelsQuery.Load().(string); got != "" {
+			t.Fatalf("%s /v1/models leaked query string upstream: %q", method, got)
+		}
+	}
+}

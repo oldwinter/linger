@@ -410,7 +410,7 @@ func normalizeInput(input Input) (normalizedInput, error) {
 		}
 	}
 	content, err := messagecreation.NormalizeFileRequest(input.messageSegments)
-	if err != nil {
+	if err != nil || messagecreation.NormalizeVisibleText(content.RawMessage) == "" {
 		return normalizedInput{}, ErrInvalid
 	}
 	sourceInboxIDs := append([]string{}, input.SourceInboxIDs...)

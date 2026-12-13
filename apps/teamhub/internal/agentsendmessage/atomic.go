@@ -220,7 +220,7 @@ func normalizeAtomicInput(input Input) (normalizedInput, error) {
 				fragmentBytes += int(uploads[s.UploadID].SizeBytes)
 			} else {
 				fragmentBytes += len(s.Content)
-				if !utf8.ValidString(s.Content) || strings.TrimSpace(s.Content) == "" {
+				if !utf8.ValidString(s.Content) || messagecreation.NormalizeVisibleText(s.Content) == "" {
 					return normalizedInput{}, ErrInvalid
 				}
 			}
@@ -239,7 +239,7 @@ func normalizeAtomicInput(input Input) (normalizedInput, error) {
 				fields[key] = nil
 			}
 		}
-		if _, present := fields["content"]; present && (strings.TrimSpace(s.Content) == "" || !utf8.ValidString(s.Content) || s.Type != "fragment" && utf8.RuneCountInString(s.Content) > 50000) {
+		if _, present := fields["content"]; present && (!utf8.ValidString(s.Content) || messagecreation.NormalizeVisibleText(s.Content) == "" || s.Type != "fragment" && utf8.RuneCountInString(s.Content) > 50000) {
 			return normalizedInput{}, ErrInvalid
 		}
 		for k := range fields {
@@ -268,10 +268,11 @@ func normalizeAtomicInput(input Input) (normalizedInput, error) {
 		InboxID, SourceMessageID string
 		SourceInboxIDs           []string
 		Intent                   *AtomicInput
+		IfUnanswered             bool   `json:",omitempty"`
 		Continues                bool   `json:",omitempty"`
 		CardTitle                string `json:",omitempty"`
 		CardKind                 string `json:",omitempty"`
-	}{normalized.target.raw, input.SourceMessageID, append([]string{}, input.SourceInboxIDs...), input.Atomic, input.Continues, input.CardTitle, input.CardKind})
+	}{normalized.target.raw, input.SourceMessageID, append([]string{}, input.SourceInboxIDs...), input.Atomic, input.IfUnanswered, input.Continues, input.CardTitle, input.CardKind})
 	if err != nil {
 		return normalizedInput{}, ErrInvalid
 	}
@@ -295,6 +296,7 @@ func safeTreePath(value string) bool {
 }
 func validFragmentTitle(title string) bool {
 	return strings.TrimSpace(title) == title && title != "" && utf8.ValidString(title) &&
+		messagecreation.NormalizeVisibleText(title) != "" &&
 		utf8.RuneCountInString(title) <= maxFragmentTitleRunes && !strings.ContainsAny(title, "\r\n")
 }
 func hasFragment(input *AtomicInput) bool {
@@ -486,7 +488,7 @@ func (s *Service) prepareAtomic(ctx context.Context, tx pgx.Tx, authorization ag
 				upload = PreparedUpload{Filename: "visual-fragment.html", RepresentationFormat: "html", MediaType: "text/html", SizeBytes: object.Size, SHA256: hex.EncodeToString(object.SHA256[:]), ObjectKey: object.Key}
 				newResource = true
 			}
-			if strings.TrimSpace(html) == "" {
+			if messagecreation.NormalizeVisibleText(html) == "" {
 				return messagecreation.Content{}, nil, nil, ErrInvalid
 			}
 			upload.Filename = "visual-fragment.html"

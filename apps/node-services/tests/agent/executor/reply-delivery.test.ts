@@ -156,6 +156,76 @@ describe("ReplyDelivery", () => {
   );
 
   it.each([
+    "command",
+    "tool",
+    "file_change",
+    "search",
+    "read",
+    "browse",
+    "message_read",
+    "image",
+    "delegation",
+  ] as const)(
+    "blocks tool-free room reply draft after %s activity executes",
+    (kind) => {
+      const messages = [humanMention()];
+      const delivery = new ReplyDelivery();
+      delivery.observeInputs(messages);
+      delivery.observe({
+        type: "activity.started",
+        activityId: `act-${kind}`,
+        kind,
+        title: kind,
+      });
+      delivery.observe({
+        type: "activity.finished",
+        activityId: `act-${kind}`,
+        outcome: "succeeded",
+      });
+
+      expect(delivery.draftBlocked).toBe(true);
+      expect(
+        stopHookInput(
+          {
+            runtime: "pi",
+            attempt: 0,
+            stopHookActive: false,
+            canDraftRoomReply: true,
+          },
+          {
+            runId: "first",
+            kind: "chat",
+            startedFreshSession: true,
+            attemptCount: 1,
+            hasYielded: false,
+            resumesAttempt: false,
+            priorAttemptInterrupted: false,
+            observedMessages: messages,
+            messages,
+          },
+          {
+            runId: "first",
+            steerOperations: new Set<Promise<void>>(),
+            replyDelivery: delivery,
+          },
+          "pi",
+        ),
+      ).not.toHaveProperty("canDraftRoomReply");
+    },
+  );
+
+  it("blocks tool-free room reply draft when tool.called fires without activity.started", () => {
+    const delivery = new ReplyDelivery();
+    delivery.observe({
+      type: "tool.called",
+      callId: "call-1",
+      toolName: "tool_search",
+      input: { query: "calendar" },
+    });
+    expect(delivery.draftBlocked).toBe(true);
+  });
+
+  it.each([
     ["@My Agent Reformat @Other's paragraph", "Reformat @Other's paragraph"],
     ["@My Agent @My Agent quoted", "@My Agent quoted"],
     ["@My AgentSmith hello", "@My AgentSmith hello"],
@@ -163,6 +233,10 @@ describe("ReplyDelivery", () => {
     ["Ask @My Agent tomorrow", "Ask @My Agent tomorrow"],
     ["@My Agent   ", undefined],
     ["@My Agent", undefined],
+    ["@My Agent \u200b\ufeff\u2060", undefined],
+    ["\u200b", undefined],
+    ["?", "?"],
+    ["👍", "👍"],
   ])("removes only the direct Agent's address in %s", (body, expected) => {
     const input = inboxMessage("input", {
       authorType: "user",
@@ -175,7 +249,11 @@ describe("ReplyDelivery", () => {
       notificationRender: { agentName: "My Agent", triggeredAt: "" },
     };
     expect(firstRoomQuestion([addressed], "room-1")?.body).toBe(expected);
-    expect(firstRoomQuestion([input], "room-1")?.body).toBe(body);
+    if (body === "\u200b") {
+      expect(firstRoomQuestion([input], "room-1")?.body).toBeUndefined();
+    } else {
+      expect(firstRoomQuestion([input], "room-1")?.body).toBe(body);
+    }
   });
 
   it("requires exactly one public Human question in the current Room", () => {

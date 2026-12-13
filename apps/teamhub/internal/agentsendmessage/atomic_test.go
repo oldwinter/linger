@@ -177,3 +177,58 @@ func TestFingerprintAtomicInputDistinguishesResourcesAndNormalizesText(t *testin
 		t.Fatal("identical upload fingerprint failed to match itself")
 	}
 }
+
+func TestIfUnansweredIsPartOfAtomicRequestIdentity(t *testing.T) {
+	base := Input{
+		InvocationID:    "agent-invocation-sha256:" + strings.Repeat("a", 64),
+		InboxID:         "room:room_example",
+		SourceMessageID: "message_source_1",
+		Atomic:          &AtomicInput{Segments: []PreparedSegment{{Type: "text", Content: "Answer"}}},
+	}
+	unconditional, err := normalizeAtomicInput(base)
+	if err != nil {
+		t.Fatalf("normalize unconditional atomic input: %v", err)
+	}
+	conditionalInput := base
+	conditionalInput.IfUnanswered = true
+	conditional, err := normalizeAtomicInput(conditionalInput)
+	if err != nil {
+		t.Fatalf("normalize conditional atomic input: %v", err)
+	}
+	replay, err := normalizeAtomicInput(conditionalInput)
+	if err != nil {
+		t.Fatalf("normalize conditional replay: %v", err)
+	}
+	if unconditional.canonicalRequestHash == conditional.canonicalRequestHash {
+		t.Fatal("same operation_id with differing IfUnanswered produced identical canonical request hash")
+	}
+	if conditional.canonicalRequestHash != replay.canonicalRequestHash {
+		t.Fatal("identical IfUnanswered replay changed canonical request hash")
+	}
+}
+
+func TestAtomicInputRejectsZeroWidthOnlyContentAndAllowsVisibleSymbols(t *testing.T) {
+	makeInput := func(segments []PreparedSegment) Input {
+		return Input{
+			InvocationID: "agent-invocation-sha256:" + strings.Repeat("a", 64),
+			InboxID:      "room:room_example",
+			Atomic:       &AtomicInput{Segments: segments},
+		}
+	}
+	for _, invisible := range []string{"\u200b", "\ufeff", "\ufeff\u2060", " \u200c\u200d\t\n"} {
+		if err := ValidateAtomicInput(makeInput([]PreparedSegment{{Type: "text", Content: invisible}})); err == nil {
+			t.Fatalf("accepted zero-width-only text content %q", invisible)
+		}
+		if err := ValidateAtomicInput(makeInput([]PreparedSegment{{Type: "fragment", Title: "Valid", Content: invisible}})); err == nil {
+			t.Fatalf("accepted zero-width-only fragment content %q", invisible)
+		}
+		if err := ValidateAtomicInput(makeInput([]PreparedSegment{{Type: "fragment", Title: invisible, Content: "<p>ok</p>"}})); err == nil {
+			t.Fatalf("accepted zero-width-only fragment title %q", invisible)
+		}
+	}
+	for _, visible := range []string{"?", "!", "...", "👍", "👨‍👩‍👧", "\u200bhello"} {
+		if err := ValidateAtomicInput(makeInput([]PreparedSegment{{Type: "text", Content: visible}})); err != nil {
+			t.Fatalf("rejected valid visible text content %q: %v", visible, err)
+		}
+	}
+}

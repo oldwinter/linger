@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Only the Human's public message crosses the stop-hook bridge. No prior
@@ -61,10 +62,21 @@ const (
 var piReplyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 var piReplyControl = regexp.MustCompile(`(?i)</?(think|thinking|analysis|reasoning|tool_call|tool_response)\b`)
 
+// piHasVisibleText reports whether s contains at least one rune that is neither
+// Unicode whitespace nor an invisible format character (unicode.Cf).
+func piHasVisibleText(s string) bool {
+	for _, r := range s {
+		if !unicode.IsSpace(r) && !unicode.Is(unicode.Cf, r) {
+			return true
+		}
+	}
+	return false
+}
+
 // Decode exactly two string fields. Unmarshalling to a map would silently
 // overwrite duplicate keys, including an earlier NO_REPLY action.
 func piPublicReply(output string) (body, reason string) {
-	if strings.TrimSpace(output) == "" {
+	if !piHasVisibleText(output) {
 		return "", piReplyEmpty
 	}
 	if piExplicitSilence(output) {
@@ -92,7 +104,7 @@ func piPublicReply(output string) (body, reason string) {
 		return "", piReplyInvalidStructure
 	}
 	body = strings.TrimSpace(fields["content"])
-	if body == "" {
+	if !piHasVisibleText(body) {
 		return "", piReplyEmpty
 	}
 	if len(body) > 50000 || piFilterMarkup(body) != body || piReplyControl.MatchString(body) {
@@ -102,10 +114,11 @@ func piPublicReply(output string) (body, reason string) {
 }
 
 // Spend the guard's single continuation on a fresh, tool-free structured
-// action. It runs serially under this turn's model lease and cancellation.
-func (t *piTurn) replyToRoom(source piRoomQuestion) {
-	if !piReplyID.MatchString(source.MessageID) || strings.TrimSpace(source.Body) == "" || t.runCtx.Err() != nil || !t.canDraftRoomReply() {
-		return
+// action. It runs serially under this turn's model lease and cancellation,
+// returning true only when a valid reply was both drafted and delivered.
+func (t *piTurn) replyToRoom(source piRoomQuestion) bool {
+	if !piReplyID.MatchString(source.MessageID) || !piHasVisibleText(source.Body) || t.runCtx.Err() != nil || !t.canDraftRoomReply() {
+		return false
 	}
 	ctx, cancel := context.WithTimeout(t.runCtx, 60*time.Second)
 	defer cancel()
@@ -117,9 +130,10 @@ func (t *piTurn) replyToRoom(source piRoomQuestion) {
 		outcome, _, err := invokePiModelStreaming(ctx, *t.profile, scratch, scratch, "Return only NO_REPLY.", extension, model, "NO_REPLY", "off", nil, &endpoint)
 		return outcome, err
 	})
-	if body != "" {
-		t.sendRoomReply(ctx, source.MessageID, body)
+	if body == "" {
+		return false
 	}
+	return t.sendRoomReply(ctx, source.MessageID, body)
 }
 
 // Only an empty generation can be retried, once within the same deadline.
@@ -166,7 +180,7 @@ func (t *piTurn) draftRoomReply(ctx context.Context, question string, invoke fun
 	return ""
 }
 
-func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) {
+func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) bool {
 	// The trusted CLI profile fixes the Room. TeamHub also validates the
 	// source in that Room and deduplicates the operation across retries.
 	invocationID := "room-reply-" + messageID
@@ -174,13 +188,13 @@ func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) {
 	input := map[string]any{"command": "teamhub " + strings.Join(args, " ")}
 	review, _ := json.Marshal(map[string]any{"toolCallId": invocationID, "toolName": "bash", "input": input})
 	if ctx.Err() != nil || !t.review(string(review)).Allow {
-		return
+		return false
 	}
 	t.mu.Lock()
 	interrupted := t.aborted || t.steering != nil
 	t.mu.Unlock()
 	if interrupted || ctx.Err() != nil || !t.proc.alive() {
-		return
+		return false
 	}
 	name := "teamhub"
 	if runtime.GOOS == "windows" {
@@ -200,4 +214,5 @@ func (t *piTurn) sendRoomReply(ctx context.Context, messageID, body string) {
 	}
 	t.timing("pi.room_reply_commit", "status", status)
 	t.emit(Event{Kind: EventToolOutput, ObservedAt: time.Now(), ToolName: "send_message", InvocationID: invocationID, Status: status, IsError: err != nil})
+	return err == nil
 }

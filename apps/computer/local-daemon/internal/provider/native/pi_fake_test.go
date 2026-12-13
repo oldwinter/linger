@@ -43,6 +43,8 @@ func init() {
 		os.Exit(piFakePrefixWarmup(mode, os.Args[1:]))
 	case "resident":
 		os.Exit(piResidentFake(os.Args[1:]))
+	case "room-reply":
+		os.Exit(piFakeRoomReply(os.Args[1:]))
 	default:
 		os.Exit(piFake(mode, os.Args[1:]))
 	}
@@ -614,6 +616,21 @@ func (f *piFakeProcess) act() int {
 		f.assistantEnd("effort:"+f.thinking, "stop", "")
 		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
+	case "room-reply-main":
+		if f.promptCount == 1 {
+			if initial := os.Getenv("PI_FAKE_INITIAL_OUTPUT"); initial != "" {
+				cwd, _ := os.Getwd()
+				header, _ := json.Marshal(map[string]any{"type": "session", "id": f.sessionID, "cwd": cwd})
+				_ = os.WriteFile(filepath.Join(f.sessionDir, "fixture_"+f.sessionID+".jsonl"), append(header, '\n'), 0o600)
+				f.send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+				f.send(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": initial}})
+				f.assistantEnd(initial, "stop", "")
+				f.send(map[string]any{"type": "agent_end"})
+				f.send(map[string]any{"type": "agent_settled", "aborted": false})
+				return -1
+			}
+		}
+		f.finish()
 	default:
 		f.finish()
 	}
