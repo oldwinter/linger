@@ -480,6 +480,11 @@ export function createAppRoutes(
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("world-radio"),
+          path: "radio",
+        },
+        {
+          ErrorBoundary: PanelRouteErrorSurface,
           lazy: lazySecondaryRoute("studio"),
           path: "studio",
         },

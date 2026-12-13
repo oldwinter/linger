@@ -21,6 +21,7 @@ const names = {
   login: m.login,
   pairing: m.pairing,
   media: m.media,
+  world_radio: m.worldRadio,
   query: m.query,
   url: m.url,
   prompt: m.prompt,

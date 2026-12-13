@@ -3,6 +3,8 @@
  * Zero external audio assets; fails silently when Web Audio is unavailable.
  */
 
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
+
 const WHIP_SOUND_STORAGE_KEY = "linger.live-studio.whip-sound";
 
 type AudioContextCtor = typeof AudioContext;
@@ -79,6 +81,7 @@ export function writeWhipSoundEnabled(enabled: boolean): void {
  * Slightly lifts pitch on rapid combos so consecutive cracks feel playful.
  */
 export function playWhipCrackSound(comboCount = 1): void {
+  pauseBotFmForExclusiveAudio();
   const ctx = getAudioContext();
   if (!ctx) return;
   const noiseBuffer = getNoiseBuffer(ctx);

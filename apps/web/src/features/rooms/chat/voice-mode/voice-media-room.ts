@@ -1,3 +1,4 @@
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { bounded } from "@/features/rooms/voice-control/voice-media-connection";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -13,6 +14,7 @@ export async function acquireVoiceMicrophone(
   acquire: () => Promise<() => Promise<void>>,
   signal: AbortSignal,
 ) {
+  pauseBotFmForExclusiveAudio();
   let abandoned = false;
   const acquiring = acquire();
   void acquiring.then(

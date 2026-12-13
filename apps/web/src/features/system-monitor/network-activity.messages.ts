@@ -90,6 +90,7 @@ export const networkMessages = defineMessages("networkActivity", {
   update: "Check for updates",
   download: "Download package",
   media: "Media processing",
+  worldRadio: "World Radio",
   memory: "Knowledge & memory",
   catalog: "Search model catalog",
   sync: "Collaboration & sync",

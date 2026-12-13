@@ -81,9 +81,55 @@ const INITIAL_STATE: BotFmState = {
   pausedForExclusiveAudio: false,
 };
 
+export interface WorldRadioAudioBridge {
+  readonly isPlaying: () => boolean;
+  readonly isActiveSession: () => boolean;
+  readonly pauseForExclusiveAudio: () => boolean;
+  readonly resetSession: () => void;
+  readonly setMuted: (muted: boolean) => void;
+  readonly handleActivitySignal: (
+    signal: BotFmActivitySignal,
+  ) => Promise<boolean>;
+}
+
 let state: BotFmState = INITIAL_STATE;
 const listeners = new Set<() => void>();
 const exclusiveAudioPauseListeners = new Set<() => void>();
+let worldRadioBridge: WorldRadioAudioBridge | null = null;
+let worldRadioPlaying = false;
+
+/**
+ * Connects the lazy World Radio store to Bot FM's unified audio arbitration
+ * without statically importing World Radio into initial or room-chat bundles.
+ */
+export function registerWorldRadioAudioBridge(
+  bridge: WorldRadioAudioBridge | null,
+): () => void {
+  worldRadioBridge = bridge;
+  return () => {
+    if (worldRadioBridge === bridge) {
+      worldRadioBridge = null;
+      worldRadioPlaying = false;
+      emit();
+    }
+  };
+}
+
+/** Called by World Radio when its live stream starts or stops so shared hooks stay synchronized. */
+export function notifyWorldRadioPlaybackActive(active: boolean): void {
+  if (worldRadioPlaying === active) return;
+  worldRadioPlaying = active;
+  emit();
+}
+
+/** Triggers registered competing-audio pause listeners when World Radio claims audio focus. */
+export function claimExclusiveAudioFocusForWorldRadio(): void {
+  notifyExclusiveAudioPause();
+}
+
+export function isWorldRadioPlaybackActive(): boolean {
+  return worldRadioPlaying;
+}
 
 type EngineLoader = () => Promise<{
   createBotFmAudioEngine(): BotFmAudioEngine;
@@ -323,6 +369,7 @@ export function resetBotFmSession(): void {
   if (engineInstance) {
     engineInstance.stop();
   }
+  worldRadioBridge?.resetSession();
   engineActive = false;
   if (state === INITIAL_STATE && !hadActiveEngine) {
     return;
@@ -339,6 +386,7 @@ export function resetBotFmSession(): void {
 export function pauseBotFmForExclusiveAudio(): boolean {
   cancelPreviewSuspend();
   djDropGen += 1;
+  const pausedRadio = worldRadioBridge?.pauseForExclusiveAudio() ?? false;
   const wasEnabled = state.enabled;
   if (
     !wasEnabled &&
@@ -346,14 +394,14 @@ export function pauseBotFmForExclusiveAudio(): boolean {
     state.audioStatus === "off" &&
     !state.djSpeaking
   ) {
-    return false;
+    return pausedRadio;
   }
   if (engineInstance) {
     engineInstance.stop();
   }
   engineActive = false;
   if (!wasEnabled && state.audioStatus === "off" && !state.djSpeaking) {
-    return false;
+    return pausedRadio;
   }
   setState({
     enabled: false,
@@ -361,7 +409,7 @@ export function pauseBotFmForExclusiveAudio(): boolean {
     djSpeaking: false,
     ...(wasEnabled ? { pausedForExclusiveAudio: true } : {}),
   });
-  return wasEnabled;
+  return wasEnabled || pausedRadio;
 }
 
 export async function toggleBotFm(): Promise<void> {
@@ -417,6 +465,7 @@ export async function resumeSuspendedBotFm(): Promise<BotFmAudioStatus> {
 
 export function toggleBotFmMute(): void {
   const nextMuted = !state.muted;
+  worldRadioBridge?.setMuted(nextMuted);
   if (engineInstance && state.enabled) {
     engineInstance.updateConfig({
       ambientEnabled: state.ambientEnabled,
@@ -542,6 +591,10 @@ export async function previewBotFmEarcon(
 export async function dispatchBotFmActivityEvent(
   signal: BotFmActivitySignal,
 ): Promise<void> {
+  if (!state.enabled && worldRadioBridge?.isPlaying()) {
+    const handled = await worldRadioBridge.handleActivitySignal(signal);
+    if (handled) return;
+  }
   if (!state.enabled) return;
   const mySessionGen = sessionGen;
   const nowMs = signal.nowMs ?? Date.now();
@@ -636,6 +689,8 @@ export function resetBotFmForTest(): void {
   sessionGen = 0;
   djDropGen = 0;
   exclusiveAudioPauseListeners.clear();
+  worldRadioBridge = null;
+  worldRadioPlaying = false;
   state = INITIAL_STATE;
   emit();
 }

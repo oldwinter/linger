@@ -132,6 +132,7 @@ export function flowGroups(
                     "media",
                     "download",
                     "attachment",
+                    "world_radio",
                   ].includes(event.source)
                 ? 4
                 : 5;

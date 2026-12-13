@@ -328,8 +328,11 @@ export function useSearchGroups({
       }));
     const commandOffset = placeEntries.length;
     const commandEntries = buildSearchCommands(tenantId, t)
-      .filter((command) =>
-        matches([command.title, command.detail, ...(command.keywords ?? [])]),
+      .filter(
+        (command) =>
+          (!command.experimentalFeatureId ||
+            labs.isEffectiveEnabled(command.experimentalFeatureId)) &&
+          matches([command.title, command.detail, ...(command.keywords ?? [])]),
       )
       .map((command, index) => ({
         index: commandOffset + index,

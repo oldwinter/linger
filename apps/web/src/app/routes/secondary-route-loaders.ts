@@ -34,6 +34,7 @@ export type SecondaryRouteKey =
   | "connected-apps"
   | "routines"
   | "briefing"
+  | "world-radio"
   | "studio"
   | "moments"
   | "ideas"
@@ -167,6 +168,16 @@ export async function loadSecondaryRoute(
             Component: (
               await import("@/features/voice-companion/voice-companion-page")
             ).BriefingRoutePage,
+          }),
+        ),
+      };
+    case "world-radio":
+      return {
+        Component: createExperimentalRouteComponent(
+          "voice-companion-bot-fm",
+          async () => ({
+            Component: (await import("@/features/world-radio/world-radio-page"))
+              .WorldRadioPage,
           }),
         ),
       };

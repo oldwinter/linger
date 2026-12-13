@@ -4,6 +4,7 @@ import {
   ArrowRight01Icon,
   ArrowTurnBackwardIcon,
   ArrowUpRight01Icon,
+  Globe02Icon,
   Note01Icon,
   PinIcon,
   PinOffIcon,
@@ -23,6 +24,7 @@ import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { SubpageHeader } from "@/components/ui/subpage-header";
 import { showToast } from "@/components/ui/toast-store";
+import { ExperimentalGate } from "@/features/labs/experimental-gate";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -1239,6 +1241,19 @@ export function CatchUpPage() {
                   </Button>
                 </>
               )}
+              <ExperimentalGate id="voice-companion-bot-fm">
+                <Link
+                  className={buttonClassName({
+                    size: "compact",
+                    tone: "ghost",
+                  })}
+                  data-testid="catch-up-world-radio-break"
+                  to={`/t/${encodeURIComponent(tenantId)}/radio?break=5`}
+                >
+                  <Icon icon={Globe02Icon} size={13} />
+                  <span>{t(dm.worldRadioBreakLink)}</span>
+                </Link>
+              </ExperimentalGate>
             </div>
 
             {kept === "kept" || kept === "already" ? (

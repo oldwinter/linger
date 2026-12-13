@@ -13,6 +13,7 @@ import {
   DashboardSquare01Icon,
   Flag01Icon,
   FlashIcon,
+  Globe02Icon,
   HeadphonesIcon,
   Idea01Icon,
   InformationCircleIcon,
@@ -392,6 +393,13 @@ export function placeIcon(id: string): IconSvgElement {
   if (id === "meetings" || id.startsWith("meeting-")) return Mic01Icon;
   if (id === "wiki" || id.startsWith("wiki-")) return BookOpen01Icon;
   if (id === "briefing") return HeadphonesIcon;
+  if (
+    id === "radio" ||
+    id === "world-radio-roam" ||
+    id === "world-radio-toggle" ||
+    id === "world-radio-break-5m"
+  )
+    return Globe02Icon;
   if (id === "studio") return Building02Icon;
   if (id === "connectors") return Plug01Icon;
   if (id === "messages") return Message01Icon;

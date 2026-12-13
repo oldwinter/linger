@@ -140,11 +140,15 @@ export type SearchCommandAction =
   | "cycle-theme"
   | "new-room"
   | "open-action-center"
-  | "toggle-sidebar";
+  | "toggle-sidebar"
+  | "world-radio-roam"
+  | "world-radio-toggle";
 
 export interface SearchCommand {
   action?: SearchCommandAction;
   detail: string;
+  /** Optional experimental feature ID gating visibility of this command. */
+  experimentalFeatureId?: "voice-companion-bot-fm";
   id: string;
   keywords?: readonly string[];
   path?: string;
@@ -644,6 +648,59 @@ export function buildSearchCommands(
         "\u5207\u6362\u5916\u89c2",
       ],
       title: t(m.actionToggleAppearance),
+    },
+    {
+      action: "world-radio-roam",
+      detail: t(m.actionWorldRadioRoamDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-roam",
+      keywords: [
+        "world radio",
+        "radio",
+        "roam",
+        "next station",
+        "globe",
+        "bot fm",
+        "\u8fdc\u65b9\u7535\u6ce2",
+        "\u6362\u4e00\u4e2a\u53f0",
+        "\u6f2b\u6e38",
+      ],
+      title: t(m.actionWorldRadioRoam),
+    },
+    {
+      action: "world-radio-toggle",
+      detail: t(m.actionWorldRadioToggleDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-toggle",
+      keywords: [
+        "world radio",
+        "radio",
+        "play",
+        "pause",
+        "toggle",
+        "bot fm",
+        "\u8fdc\u65b9\u7535\u6ce2",
+        "\u64ad\u653e",
+        "\u6682\u505c",
+      ],
+      title: t(m.actionWorldRadioToggle),
+    },
+    {
+      detail: t(m.actionWorldRadioBreakDetail),
+      experimentalFeatureId: "voice-companion-bot-fm",
+      id: "world-radio-break-5m",
+      keywords: [
+        "world radio",
+        "radio",
+        "break",
+        "5 min",
+        "globe",
+        "\u53bb\u8fdc\u65b9\u505c",
+        "\u505c5\u5206\u949f",
+        "\u8fdc\u65b9\u7535\u6ce2",
+      ],
+      path: `/t/${encodedTenant}/radio?break=5`,
+      title: t(m.actionWorldRadioBreak),
     },
   ];
 }

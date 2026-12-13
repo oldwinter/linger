@@ -102,6 +102,7 @@ describe("jump places", () => {
       "Runbooks",
       "Idea notes",
       "Bot FM & Briefing",
+      "World Radio",
       "Live Studio",
       "Connectors",
       "Messages",
