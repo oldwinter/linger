@@ -2,6 +2,7 @@ import { defineFeature, type FeatureDeclaration } from "../contracts.js";
 import { encodeExecutionContextRef } from "../../executor/context-ref.js";
 import {
   awaitedReplyInboxIds,
+  firstRoomQuestion,
   awaitsReply,
 } from "../../executor/reply-delivery.js";
 import { isTaskCallbackInput } from "../../executor/run-kind.js";
@@ -110,6 +111,10 @@ export function createRoomReplyGuardFeature(
             if (answered) {
               return { action: "allow", replyConfirmed: true };
             }
+            // Two stop requests can race while TeamHub checks delivery.
+            if (checkSignal.aborted || blockedRuns.has(input.runId)) {
+              return { action: "allow" };
+            }
             blockedRuns.add(input.runId);
             deps.logger?.log("info", "room_reply_guard.blocked", {
               contextKey,
@@ -117,8 +122,19 @@ export function createRoomReplyGuardFeature(
               attempt: input.attempt,
               ...(unanswered ? { unansweredInboxIds: unanswered } : {}),
             });
+            const roomReply =
+              input.canDraftRoomReply &&
+              input.attempt === 0 &&
+              mentioned &&
+              context.ref.kind === "meta" &&
+              context.identity.agentType === "anotherme" &&
+              context.roomKind === "direct" &&
+              !context.roomChannel
+                ? firstRoomQuestion(input.inputs, context.ref.roomId)
+                : undefined;
             return {
               action: "block",
+              ...(roomReply ? { roomReply } : {}),
               reason: !mentioned
                 ? TASK_REPORT_REMINDER
                 : unanswered && awaited.length > 1

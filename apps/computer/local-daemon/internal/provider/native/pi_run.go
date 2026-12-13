@@ -57,6 +57,7 @@ type piTurn struct {
 	dir            string
 	sharedTaskLink permission.CodexTaskLink
 	stopHook       StopHookFunc
+	profile        *Profile
 
 	// steering is the steer waiting for Pi to show its user message; at most
 	// one, as steerMu serializes steers.

@@ -5,8 +5,10 @@ import type {
 } from "../../../src/agent/executor/provider.js";
 import {
   awaitedReplyInboxIds,
+  firstRoomQuestion,
   awaitsReply,
   ReplyDelivery,
+  stopHookInput,
 } from "../../../src/agent/executor/reply-delivery.js";
 import type { Message } from "../../../src/agent/executor/types.js";
 
@@ -65,6 +67,100 @@ const writeEvents = (id: string, outcome?: RunActivityOutcome): RunEvent[] => [
 ];
 
 describe("ReplyDelivery", () => {
+  it("only offers a draft on an active fresh Pi chat without steers or prior writes", () => {
+    const messages = [humanMention()];
+    const event = {
+      runtime: "pi",
+      attempt: 0,
+      stopHookActive: false,
+      canDraftRoomReply: true,
+    } as const;
+    const execution = {
+      runId: "first",
+      kind: "chat",
+      startedFreshSession: true,
+      attemptCount: 1,
+      hasYielded: false,
+      resumesAttempt: false,
+      priorAttemptInterrupted: false,
+      observedMessages: messages,
+      messages,
+    };
+    const active = {
+      runId: "first",
+      steerOperations: new Set<Promise<void>>(),
+      replyDelivery: new ReplyDelivery(),
+    };
+    expect(
+      stopHookInput(event, execution, active, "pi").canDraftRoomReply,
+    ).toBe(true);
+    for (const changes of [
+      { kind: "task" },
+      { startedFreshSession: false },
+      { attemptCount: 2 },
+      { hasYielded: true },
+      { priorAttemptInterrupted: true },
+      { observedMessages: [...messages, humanMention("new")] },
+    ])
+      expect(
+        stopHookInput(event, { ...execution, ...changes }, active, "pi"),
+      ).not.toHaveProperty("canDraftRoomReply");
+    expect(stopHookInput(event, execution, null, "pi")).not.toHaveProperty(
+      "canDraftRoomReply",
+    );
+    expect(stopHookInput(event, execution, active, "codex")).not.toHaveProperty(
+      "canDraftRoomReply",
+    );
+    active.steerOperations.add(Promise.resolve());
+    expect(stopHookInput(event, execution, active, "pi")).not.toHaveProperty(
+      "canDraftRoomReply",
+    );
+    active.steerOperations.clear();
+    for (const e of writeEvents("id", "failed"))
+      active.replyDelivery.observe(e);
+    expect(stopHookInput(event, execution, active, "pi")).not.toHaveProperty(
+      "canDraftRoomReply",
+    );
+  });
+
+  it.each([undefined, "declined", "failed", "succeeded"] as const)(
+    "remembers any message attempt, including %s",
+    (outcome) => {
+      const delivery = new ReplyDelivery();
+      expect(delivery.writeAttempted).toBe(false);
+      for (const event of writeEvents("send", outcome)) delivery.observe(event);
+      expect(delivery.writeAttempted).toBe(true);
+    },
+  );
+
+  it("requires exactly one public Human question in the current Room", () => {
+    expect(firstRoomQuestion([humanMention()], "room-1")).toEqual({
+      messageId: "mention-msg",
+      body: "hello",
+    });
+    for (const messages of [
+      [humanMention("one", "thread:room-1")],
+      [humanMention("one", "room:other")],
+      [humanMention(), humanMention("two")],
+      [humanMention(), inboxMessage("task")],
+      [
+        inboxMessage("unmentioned", {
+          authorType: "user",
+          messageKind: "conversation",
+          mentioned: false,
+        }),
+      ],
+      [
+        inboxMessage("agent", {
+          authorType: "agent",
+          messageKind: "conversation",
+          mentioned: true,
+        }),
+      ],
+    ])
+      expect(firstRoomQuestion(messages, "room-1")).toBeUndefined();
+  });
+
   it("classifies an awaiting-human run with zero message writes as replyNotSent and not replyUndelivered", () => {
     const delivery = new ReplyDelivery();
     delivery.observeInputs([humanMention()]);

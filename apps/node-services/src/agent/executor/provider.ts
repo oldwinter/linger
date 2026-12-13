@@ -130,11 +130,19 @@ export interface RuntimeStopHookEvent {
   readonly runtime?: string;
   readonly attempt: number;
   readonly stopHookActive: boolean;
+  readonly canDraftRoomReply?: true;
 }
 
 export type RuntimeStopHookDecision =
   | { readonly action: "allow" }
-  | { readonly action: "block"; readonly reason: string };
+  | {
+      readonly action: "block";
+      readonly reason: string;
+      readonly roomReply?: {
+        readonly messageId: string;
+        readonly body: string;
+      };
+    };
 
 export type LocalRuntimeType =
   | "claude"

@@ -45,6 +45,7 @@ func (a *App) commitAgentMessage(c *gin.Context) {
 		InvocationID    string                             `json:"invocation_id"`
 		InboxID         string                             `json:"inbox_id"`
 		SourceMessageID string                             `json:"source_message_id,omitempty"`
+		IfUnanswered    bool                               `json:"if_unanswered,omitempty"`
 		Continues       bool                               `json:"continues,omitempty"`
 		CardTitle       string                             `json:"card_title,omitempty"`
 		CardKind        string                             `json:"card_kind,omitempty"`
@@ -62,7 +63,7 @@ func (a *App) commitAgentMessage(c *gin.Context) {
 		a.writeInvalidAgentSendMessage(c)
 		return
 	}
-	input := agentsendmessage.Input{SourceInboxIDs: []string{}, InvocationID: envelope.InvocationID, InboxID: envelope.InboxID, SourceMessageID: envelope.SourceMessageID, Continues: envelope.Continues, CardTitle: envelope.CardTitle, CardKind: envelope.CardKind, Atomic: &agentsendmessage.AtomicInput{Segments: envelope.Segments, Uploads: envelope.Uploads}}
+	input := agentsendmessage.Input{SourceInboxIDs: []string{}, InvocationID: envelope.InvocationID, InboxID: envelope.InboxID, SourceMessageID: envelope.SourceMessageID, Continues: envelope.Continues, IfUnanswered: envelope.IfUnanswered, CardTitle: envelope.CardTitle, CardKind: envelope.CardKind, Atomic: &agentsendmessage.AtomicInput{Segments: envelope.Segments, Uploads: envelope.Uploads}}
 	if agentsendmessage.ValidateAtomicInput(input) != nil {
 		a.writeInvalidAgentSendMessage(c)
 		return

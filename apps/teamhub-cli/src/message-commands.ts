@@ -442,11 +442,28 @@ async function normalizeSend(
   const message_segments = validateMessageSegments(segments);
   const target = destination.target;
   const routing = target ? { inbox_id: `${target.type}:${target.id}` } : {};
+  if (
+    option(args, "--if-unanswered") !== undefined &&
+    (!source.source_message_id ||
+      destination.target ||
+      option(args, "--continuing") !== undefined)
+  )
+    fail(
+      "--if-unanswered requires --reply-to in the current Room and a final reply.",
+    );
   const continues =
     option(args, "--continuing") !== undefined ? { continues: true } : {};
   return {
     ...destination,
-    input: { ...routing, message_segments, ...source, ...continues },
+    input: {
+      ...routing,
+      message_segments,
+      ...source,
+      ...continues,
+      ...(option(args, "--if-unanswered") !== undefined
+        ? { if_unanswered: true }
+        : {}),
+    },
   };
 }
 // A card is one light Message in the Room: a one-line title, a one-line result
@@ -671,6 +688,11 @@ export const messageCommandDefinitions: readonly CommandDefinition[] = [
       },
       "--reply-to": {
         description: "Reply source for the whole message; Room/Thread only.",
+      },
+      "--if-unanswered": {
+        description:
+          "Only commit a final --reply-to in the current Room if the active Run still owes a reply.",
+        boolean: true,
       },
       "--continuing": {
         description:

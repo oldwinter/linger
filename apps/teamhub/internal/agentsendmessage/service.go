@@ -49,6 +49,8 @@ type Input struct {
 	InvocationID    string
 	InboxID         string
 	SourceMessageID string
+	// IfUnanswered is a conditional final reply to an initial Room input.
+	IfUnanswered bool
 	// Continues declares that more work in the same turn follows this message.
 	Continues bool
 	// messageSegments is the Atomic message projected for canonical
@@ -106,6 +108,7 @@ type canonicalRequest struct {
 	InboxID         string                    `json:"inbox_id"`
 	Segments        []messagecreation.Segment `json:"message_segments"`
 	SourceMessageID string                    `json:"source_message_id,omitempty"`
+	IfUnanswered    bool                      `json:"if_unanswered,omitempty"`
 	Continues       bool                      `json:"continues,omitempty"`
 	CardTitle       string                    `json:"card_title,omitempty"`
 	CardKind        string                    `json:"card_kind,omitempty"`
@@ -172,6 +175,12 @@ func (s *Service) Send(
 	if runClaim := messagecreation.RunClaim(ctx); runClaim != "" {
 		if err := messagecreation.LockRunMessageDedup(ctx, queries, runClaim, normalized.target.id); err != nil {
 			return Result{}, err
+		}
+		// Cancellation and steers lock the Run before its status Room.
+		if input.IfUnanswered {
+			if err := queries.LockAgentLocalRunForVisibility(ctx, runClaim); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 
@@ -241,6 +250,14 @@ func (s *Service) Send(
 	localRunID, err := messagecreation.ResolveRunClaim(ctx, queries, resolved.tenantID, resolved.author.ID, resolved.roomID)
 	if err != nil {
 		return Result{}, err
+	}
+	if input.IfUnanswered {
+		if !localRunID.Valid {
+			return Result{}, ErrForbidden
+		}
+		if err := checkUnanswered(ctx, queries, localRunID.String, normalized.sourceMessageID, resolved.inboxID); err != nil {
+			return Result{}, err
+		}
 	}
 	if localRunID.Valid {
 		if err := messagecreation.CheckRunDuplicateVisibleMessages(
@@ -329,6 +346,47 @@ func (s *Service) Send(
 	return resultFromPersisted(stored, false), nil
 }
 
+// Both the Run and the per-Run/Room advisory lock are held. Recheck
+// delivery after any earlier send has committed, even if
+// its CLI receipt was lost or the new answer has different wording.
+func checkUnanswered(ctx context.Context, q *store.Queries, runID, sourceID, inboxID string) error {
+	key, err := q.GetAgentLocalRunContextKey(ctx, runID)
+	if err != nil {
+		return err
+	}
+	run, err := q.GetAgentLocalRun(ctx, store.GetAgentLocalRunParams{ContextKey: key, RunID: runID})
+	if err != nil {
+		return err
+	}
+	if run.Status != "running" || run.CancellationRequested || run.AttemptCount != 1 {
+		return ErrForbidden
+	}
+	inputs, err := q.ListAgentLocalRunInputs(ctx, runID)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, row := range inputs {
+		if row.RunRelation != "initial" || row.SourceInboxID.String != inboxID {
+			return ErrForbidden
+		}
+		if row.SourceMessageID.String == sourceID {
+			found = true
+		}
+	}
+	if !found {
+		return ErrReplySourceUnavailable
+	}
+	replied, err := q.GetAgentLocalRunReplyDelivered(ctx, store.GetAgentLocalRunReplyDeliveredParams{RunID: runID, ContextKey: key})
+	if err != nil {
+		return err
+	}
+	if replied {
+		return &messagecreation.DuplicateMessageError{}
+	}
+	return nil
+}
+
 func normalizeInput(input Input) (normalizedInput, error) {
 	if !invocationPattern.MatchString(input.InvocationID) || len(input.SourceInboxIDs) > 1024 ||
 		hasDuplicateStrings(input.SourceInboxIDs) {
@@ -343,6 +401,9 @@ func normalizeInput(input Input) (normalizedInput, error) {
 	if err != nil {
 		return normalizedInput{}, err
 	}
+	if input.IfUnanswered && (target.kind != "room" || input.SourceMessageID == "" || input.Continues) {
+		return normalizedInput{}, ErrInvalid
+	}
 	for _, segment := range input.messageSegments {
 		if segment.Type != "text" && segment.Type != "reference" && segment.Type != "file" && segment.Type != "document" {
 			return normalizedInput{}, ErrInvalid
@@ -356,7 +417,7 @@ func normalizeInput(input Input) (normalizedInput, error) {
 	encoded, err := json.Marshal(canonicalRequest{
 		SourceInboxIDs: sourceInboxIDs,
 		InboxID:        target.raw, Segments: content.Segments, SourceMessageID: input.SourceMessageID,
-		Continues: input.Continues, CardTitle: input.CardTitle, CardKind: input.CardKind,
+		Continues: input.Continues, IfUnanswered: input.IfUnanswered, CardTitle: input.CardTitle, CardKind: input.CardKind,
 	})
 	if err != nil {
 		return normalizedInput{}, ErrUnavailable

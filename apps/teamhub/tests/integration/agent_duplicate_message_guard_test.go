@@ -39,6 +39,7 @@ func TestAgentSameRunDuplicateVisibleMessageGuard(t *testing.T) {
 	const fence = "dup-guard-epoch"
 	startRuntimeEpoch(t, runtime, fence)
 
+	questions := map[string]string{}
 	startRunningRoomRun := func(roomID, tag string) (string, string) {
 		t.Helper()
 		askID := createHumanMessage(t, env, alice, roomID, "Please build the animation "+tag, "dup-ask-"+tag)
@@ -84,6 +85,7 @@ func TestAgentSameRunDuplicateVisibleMessageGuard(t *testing.T) {
 		if err != nil || !opened.Opened || opened.RoomID != roomID {
 			t.Fatalf("open status %s: opened=%+v want room=%q err=%v", tag, opened, roomID, err)
 		}
+		questions[runID] = askID
 		return ensured.Context.ContextKey, runID
 	}
 
@@ -503,7 +505,38 @@ func TestAgentSameRunDuplicateVisibleMessageGuard(t *testing.T) {
 			})
 		},
 	)
+	// A delayed receipt must not trigger a second, differently worded answer.
+	conditional := func(runID, question, seed, text string) (int, []byte) {
+		meta := agentTextMessage("room:"+directRoom, seed, text)
+		meta["source_message_id"] = question
+		meta["if_unanswered"] = true
+		return commitAgentMessageForRun(t, env, token, "room", directRoom, runID, meta)
+	}
+	code, body = conditional(runDirect, questions[runDirect], "late", "A different answer.")
+	assertDuplicateError(code, body, "")
 	finishRun(contextDirect, runDirect)
+
+	key, runID := startRunningRoomRun(directRoom, "conditional")
+	if code, _ := conditional(runID, questions[runDirect], "stale", "Wrong question."); code < 400 || code >= 500 {
+		t.Fatalf("stale question returned %d", code)
+	}
+	assertConcurrentDuplicatePair("conditional answers",
+		func() (int, []byte) { return conditional(runID, questions[runID], "first", "The first answer.") },
+		func() (int, []byte) {
+			return conditional(runID, questions[runID], "second", "Something else entirely.")
+		},
+	)
+	if n := countRows(t, env, "SELECT count(*) FROM messages WHERE local_run_id=$1", runID); n != 1 {
+		t.Fatalf("committed %d answers, want one", n)
+	}
+	finishRun(key, runID)
+	key, runID = startRunningRoomRun(directRoom, "cancelled")
+	if _, err := runtime.CancelLocalRun(ctx, agentruntimestate.CancelLocalRunInput{ContextKey: key, Epoch: fence, RunID: runID}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := conditional(runID, questions[runID], "cancelled", "Too late."); code < 400 || code >= 500 {
+		t.Fatalf("cancelled run returned %d", code)
+	}
 }
 
 func createDirectRoomFixture(t *testing.T, env *testEnv, human *http.Client, agentActorID string) string {

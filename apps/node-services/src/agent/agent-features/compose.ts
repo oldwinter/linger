@@ -668,7 +668,7 @@ export const composeContextFeatures = (input: {
           const decision = await handler(boundContext, stopInput, signal);
           if (decision?.action === "block" && decision.reason.trim()) {
             return {
-              decision: { action: "block", reason: decision.reason.trim() },
+              decision: { ...decision, reason: decision.reason.trim() },
               blockedBy: feature.id,
             };
           }

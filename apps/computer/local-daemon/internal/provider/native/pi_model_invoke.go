@@ -67,11 +67,21 @@ func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
 // before_provider_request extension into scratchDir and returns the extension
 // path to pass to `pi --extension`.
 func WritePiStructuredOutputExtension(scratchDir string, schema json.RawMessage) (string, error) {
+	return writePiStructuredOutputExtension(scratchDir, schema, nil)
+}
+
+// An explicit message list excludes Pi's runtime metadata (including its
+// working directory) from requests that produce public text.
+func writePiStructuredOutputExtension(scratchDir string, schema json.RawMessage, messages []map[string]string) (string, error) {
 	if err := privatefs.EnsureDir(scratchDir); err != nil {
 		return "", err
 	}
+	config, err := json.Marshal(map[string]any{"schema": schema, "messages": messages})
+	if err != nil {
+		return "", err
+	}
 	schemaPath := filepath.Join(scratchDir, "schema.json")
-	if err := privatefs.WriteFile(schemaPath, schema, true); err != nil {
+	if err := privatefs.WriteFile(schemaPath, config, true); err != nil {
 		return "", err
 	}
 	extPath := filepath.Join(scratchDir, "pi_structured_output.mjs")
@@ -101,6 +111,10 @@ func InvokePiModelWithExtension(ctx context.Context, profile Profile, dir, scrat
 // InvokePiModelStreaming runs a single tool-free RPC turn on Pi, optionally
 // loading extensionFile and forwarding incremental text chunks to onDelta.
 func InvokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string, onDelta func(string)) (outcome Outcome, reportedModel string, err error) {
+	return invokePiModelStreaming(ctx, profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort, onDelta, nil)
+}
+
+func invokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string, onDelta func(string), requiredEndpoint *piProviderEndpointMeta) (outcome Outcome, reportedModel string, err error) {
 	thinking, err := piThinkingLevel(effort)
 	if err != nil {
 		return Outcome{}, "", err
@@ -136,7 +150,7 @@ func InvokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 			return Outcome{}, "", retainErr
 		}
 	}
-	cmd := ownedCommand(procCtx, profileInvocation(profile.Program, nil, env), args...)
+	cmd := ownedCommand(procCtx, profileInvocation(profile.Program, nil, env).WithSandbox(profile.SandboxPolicy, profile.SandboxApplyOptions, profile.OnSandboxCleanup), args...)
 	cmd.Dir, cmd.WaitDelay = dir, piChildPipeDrain
 	proc, err := piLaunch(profile, cmd)
 	if err != nil {
@@ -184,6 +198,9 @@ func InvokePiModelStreaming(ctx context.Context, profile Profile, dir, scratchDi
 	}
 	cancelProbe()
 	reportedModel = piQualifiedModel(catalog.Model.Provider, catalog.Model.ID)
+	if requiredEndpoint != nil && (reportedModel != model || proc.providerEndpoints[catalog.Model.Provider] != *requiredEndpoint) {
+		return Outcome{}, "", errors.New("Pi local reply model changed before the request")
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)

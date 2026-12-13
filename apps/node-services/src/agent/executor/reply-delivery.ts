@@ -1,5 +1,5 @@
 import { isRecord } from "@linger/service-kit";
-import type { RunEvent } from "./provider.js";
+import type { RunEvent, RuntimeStopHookEvent } from "./provider.js";
 import type { Message } from "./types.js";
 
 /**
@@ -12,6 +12,7 @@ import type { Message } from "./types.js";
 export class ReplyDelivery {
   readonly #started = new Map<string, "message" | "message_read">();
   #awaitingHuman = false;
+  #writeAttempted = false;
   #failedWrites = 0;
   #deliveredWrites = 0;
   #failedReads = 0;
@@ -23,6 +24,7 @@ export class ReplyDelivery {
 
   observe(event: RunEvent): void {
     if (event.type === "activity.started") {
+      if (event.kind === "message") this.#writeAttempted = true;
       if (event.kind === "message" || event.kind === "message_read")
         this.#started.set(event.activityId, event.kind);
       return;
@@ -65,6 +67,10 @@ export class ReplyDelivery {
       this.#deliveredWrites === 0 &&
       this.#failedWrites === 0
     );
+  }
+
+  get writeAttempted(): boolean {
+    return this.#writeAttempted;
   }
 
   /** A Human who mentioned the Agent is waiting for its reply. */
@@ -128,4 +134,101 @@ export function awaitedReplyInboxIds(
       ),
     ),
   ];
+}
+
+/**
+ * A fresh direct chat can also include a hidden onboarding notice. Only the
+ * one public Human message may be used to compose a visible answer. Never
+ * move content across Inboxes, or include runtime instructions or tool data.
+ */
+export function firstRoomQuestion(
+  messages: readonly Message[],
+  roomId: string,
+) {
+  let question: { messageId: string; body: string } | undefined;
+  for (const message of messages) {
+    const notification = (message as unknown as Record<string, unknown>)
+      .acceptedNotification;
+    if (
+      !isRecord(notification) ||
+      notification.inboxId !== "room:" + roomId ||
+      !Array.isArray(notification.messages)
+    )
+      return;
+    for (const entry of notification.messages) {
+      if (
+        !isRecord(entry) ||
+        entry.externalTrigger ||
+        entry.externalNonOwner ||
+        entry.authorType !== "user"
+      )
+        return;
+      if (entry.messageKind === "agent_runtime" && entry.humanWaiting === true)
+        continue;
+      if (
+        question ||
+        entry.messageKind !== "conversation" ||
+        entry.mentioned !== true ||
+        typeof entry.id !== "string" ||
+        !entry.id ||
+        typeof entry.body !== "string" ||
+        !entry.body.trim() ||
+        (entry.contextMessageIds !== undefined &&
+          (!Array.isArray(entry.contextMessageIds) ||
+            entry.contextMessageIds.length)) ||
+        (entry.resourceReferences !== undefined &&
+          (!Array.isArray(entry.resourceReferences) ||
+            entry.resourceReferences.length))
+      )
+        return;
+      question = { messageId: entry.id, body: entry.body };
+    }
+  }
+  return question;
+}
+
+/** Only the first, uninterrupted Pi chat may request a fresh public draft.
+ * In particular, a declined or unresolved write is not permission to retry.
+ */
+export function stopHookInput(
+  event: RuntimeStopHookEvent,
+  execution: {
+    readonly runId: string;
+    readonly kind: string;
+    readonly startedFreshSession: boolean;
+    readonly attemptCount: number;
+    readonly priorAttemptInterrupted: boolean;
+    readonly resumesAttempt: boolean;
+    readonly hasYielded: boolean;
+    readonly observedMessages: readonly Message[];
+    readonly messages: readonly Message[];
+  },
+  active: {
+    readonly runId: string;
+    readonly steerOperations: ReadonlySet<Promise<void>>;
+    readonly replyDelivery: ReplyDelivery;
+  } | null,
+  runtime: string | undefined,
+) {
+  const canDraftRoomReply =
+    event.canDraftRoomReply &&
+    event.runtime === "pi" &&
+    runtime === "pi" &&
+    execution.startedFreshSession &&
+    execution.kind === "chat" &&
+    execution.attemptCount === 1 &&
+    !execution.hasYielded &&
+    !execution.resumesAttempt &&
+    !execution.priorAttemptInterrupted &&
+    active?.runId === execution.runId &&
+    !active.steerOperations.size &&
+    !active.replyDelivery.writeAttempted &&
+    execution.observedMessages.length === execution.messages.length;
+  return {
+    runId: execution.runId,
+    attempt: event.attempt,
+    stopHookActive: event.stopHookActive,
+    inputs: execution.observedMessages,
+    ...(canDraftRoomReply ? { canDraftRoomReply: true as const } : {}),
+  };
 }

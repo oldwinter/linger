@@ -28,6 +28,13 @@ schemas:
         { type: string, pattern: "^agent-invocation-sha256:[a-f0-9]{64}$" }
       inbox_id: { type: string, minLength: 1, maxLength: 256 }
       source_message_id: { type: string, minLength: 1, maxLength: 64 }
+      if_unanswered:
+        type: boolean
+        description: >-
+          Conditionally commit a final reply to an initial source_message_id in the current Room.
+          Requires the running first attempt with no cancellation, steers or existing reply.
+          A prior visible reply yields duplicate_message even if the content differs.
+          Part of the idempotent request identity. Omitted means false.
       continues:
         type: boolean
         description: >-

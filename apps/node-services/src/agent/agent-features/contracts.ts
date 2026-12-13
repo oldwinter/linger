@@ -15,7 +15,11 @@ import type {
   TaskSkill,
 } from "../executor/context-ref.js";
 import type { CanonicalInboxMessage } from "./inbox-source/types.js";
-import type { AgentInput, RunEvent } from "../executor/provider.js";
+import type {
+  AgentInput,
+  RunEvent,
+  RuntimeStopHookDecision,
+} from "../executor/provider.js";
 import type { RuntimeStatusUpdate } from "../executor/runtime-status.js";
 import type { ShellDialect, SplitInstructions } from "../prompt/index.js";
 import type { InstructionTier } from "../prompt/instruction-tier.js";
@@ -217,6 +221,7 @@ export interface RunStopHookInput {
   readonly attempt: number;
   /** True when the Runtime reports it is returning from a prior stop block. */
   readonly stopHookActive: boolean;
+  readonly canDraftRoomReply?: true;
   /** Original inputs this Run took up so far (initial messages and applied steers). */
   readonly inputs: readonly Message[];
 }
@@ -227,7 +232,7 @@ export type RunStopHookDecision =
       /** True when the handler positively confirmed a visible reply landed. */
       readonly replyConfirmed?: boolean;
     }
-  | { readonly action: "block"; readonly reason: string };
+  | Extract<RuntimeStopHookDecision, { action: "block" }>;
 
 /** One maintenance action the core may run on an idle Context. */
 export interface CompactMaintenanceAction {

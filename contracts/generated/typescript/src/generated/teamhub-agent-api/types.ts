@@ -2717,6 +2717,8 @@ export interface components {
       invocation_id: string;
       inbox_id: string;
       source_message_id?: string;
+      /** @description Conditionally commit a final reply to an initial source_message_id in the current Room. Requires the running first attempt with no cancellation, steers or existing reply. A prior visible reply yields duplicate_message even if the content differs. Part of the idempotent request identity. Omitted means false. */
+      if_unanswered?: boolean;
       /** @description The Agent declares that more work in the same turn follows this message. Recorded on the linked presentation.output_created event and part of the idempotent request identity; omitted means false. */
       continues?: boolean;
       /** @description Presents the Message as a light card with this title (teamhub message card): a finished background Task's result or something the user should notice. One line without surrounding whitespace; part of the idempotent request identity. */
