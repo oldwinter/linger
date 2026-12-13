@@ -23,11 +23,15 @@ export class ReplyDelivery {
   }
 
   observe(event: RunEvent): void {
+    if (event.type === "tool.called") {
+      this.#draftBlocked = true;
+      return;
+    }
     if (event.type === "activity.started") {
-      // A question-only draft cannot see a delegated Task. Let the original
-      // session handle the handoff and its callback deliver the result.
-      if (event.kind === "message" || event.kind === "delegation")
-        this.#draftBlocked = true;
+      // A question-only draft has no visibility into tool executions, workspace
+      // reads, delegated Tasks, or prior message attempts. Let the original
+      // session handle the continuation instead.
+      this.#draftBlocked = true;
       if (event.kind === "message" || event.kind === "message_read")
         this.#started.set(event.activityId, event.kind);
       return;
@@ -175,7 +179,7 @@ export function firstRoomQuestion(
         typeof entry.id !== "string" ||
         !entry.id ||
         typeof entry.body !== "string" ||
-        !entry.body.trim() ||
+        !hasVisibleText(entry.body) ||
         (entry.contextMessageIds !== undefined &&
           (!Array.isArray(entry.contextMessageIds) ||
             entry.contextMessageIds.length)) ||
@@ -193,11 +197,15 @@ export function firstRoomQuestion(
         (entry.body === address || entry.body.startsWith(address + " "))
           ? entry.body.slice(address.length).trimStart()
           : entry.body;
-      if (!body.trim()) return;
+      if (!hasVisibleText(body)) return;
       question = { messageId: entry.id, body };
     }
   }
   return question;
+}
+
+function hasVisibleText(text: string): boolean {
+  return /[^\s\p{Cf}]/u.test(text);
 }
 
 /** Only the first, uninterrupted Pi chat may request a fresh public draft.

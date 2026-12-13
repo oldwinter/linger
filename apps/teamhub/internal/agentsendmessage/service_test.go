@@ -101,6 +101,8 @@ func TestNormalizeInputRejectsInvalidInvocationAndMessageShapes(t *testing.T) {
 	noSegments.messageSegments = nil
 	blankAggregate := valid()
 	blankAggregate.messageSegments = []messagecreation.Segment{{Type: "text", Content: " \n\t"}}
+	zeroWidthAggregate := valid()
+	zeroWidthAggregate.messageSegments = []messagecreation.Segment{{Type: "text", Content: "\u200b\ufeff\u2060"}}
 	oversized := valid()
 	oversized.messageSegments = []messagecreation.Segment{
 		{Type: "text", Content: strings.Repeat("€", 25001)},
@@ -128,6 +130,7 @@ func TestNormalizeInputRejectsInvalidInvocationAndMessageShapes(t *testing.T) {
 		{name: "caller chosen invocation", input: callerChosenInvocation},
 		{name: "no segments", input: noSegments},
 		{name: "blank aggregate", input: blankAggregate},
+		{name: "zero-width-only aggregate", input: zeroWidthAggregate},
 		{name: "total over fifty thousand runes", input: oversized},
 		{name: "skill", input: skill},
 		{name: "html_fragment", input: htmlFragment},

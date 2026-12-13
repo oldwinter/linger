@@ -174,6 +174,8 @@ func startByokPathProxyWithAirlock(
 			case "/v1/models", "/models":
 				pr.Out.URL.Path = modelsURL.Path
 				pr.Out.URL.RawPath = modelsURL.RawPath
+				pr.Out.URL.RawQuery = ""
+				pr.Out.URL.ForceQuery = false
 			case "/v1/messages/count_tokens", "/messages/count_tokens":
 				pr.Out.URL.Path = reqURL.Path + "/count_tokens"
 				pr.Out.URL.RawPath = ""
@@ -220,7 +222,7 @@ func startByokPathProxyWithAirlock(
 			return
 		}
 		switch r.Method {
-		case http.MethodGet, http.MethodPost, http.MethodHead, http.MethodOptions:
+		case http.MethodGet, http.MethodPost, http.MethodHead:
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -228,7 +230,7 @@ func startByokPathProxyWithAirlock(
 		isInferencePath := false
 		switch strippedPath {
 		case "/v1/models", "/models":
-			if r.Method == http.MethodPost {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
 			}
@@ -236,6 +238,10 @@ func startByokPathProxyWithAirlock(
 			"/v1/responses", "/responses",
 			"/v1/messages", "/messages",
 			"/v1/messages/count_tokens", "/messages/count_tokens":
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
 			isInferencePath = true
 		default:
 			http.NotFound(w, r)
@@ -256,9 +262,15 @@ func startByokPathProxyWithAirlock(
 
 		// Strip the /p/<token> prefix before routing, upstream forwarding, and
 		// Airlock audit recording so the capability token is never leaked.
+		// Also strip client query strings on /models routes so unexpected query
+		// parameters cannot smuggle secrets past Airlock to cloud upstreams.
 		cleanReq := r.Clone(reqCtx)
 		cleanReq.URL.Path = strippedPath
 		cleanReq.URL.RawPath = ""
+		if !isInferencePath {
+			cleanReq.URL.RawQuery = ""
+			cleanReq.URL.ForceQuery = false
+		}
 		cleanReq.RequestURI = ""
 		proxy.ServeHTTP(w, cleanReq)
 	})

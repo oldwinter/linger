@@ -1,13 +1,17 @@
 package native
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -17,7 +21,12 @@ func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
 		{`{"action":"NO_REPLY","content":"internal"}`, "explicit_silence"},
 		{`{"no_reply":true}`, "explicit_silence"},
 		{"  ", "empty_draft"},
+		{"\u200b", "empty_draft"},
+		{"\ufeff\u2060", "empty_draft"},
 		{`{"action":"send_message","content":"   "}`, "empty_draft"},
+		{`{"action":"send_message","content":"\u200b"}`, "empty_draft"},
+		{`{"action":"send_message","content":"\ufeff\u2060"}`, "empty_draft"},
+		{`{"action":"send_message","content":" \u200c\u200d\t\n"}`, "empty_draft"},
 		{"private answer", "invalid_structure"},
 		{`{"action":"send_message","content":null}`, "invalid_structure"},
 		{`{"action":"send_message","content":"ok","analysis":"private"}`, "invalid_structure"},
@@ -34,6 +43,12 @@ func TestPiPublicReplyRequiresExplicitAction(t *testing.T) {
 	}
 	if got, reason := piPublicReply(`{"content":" **Answer** ","action":"send_message"}`); got != "**Answer**" || reason != "" {
 		t.Fatalf("public reply = %q, %q", got, reason)
+	}
+	for _, visible := range []string{"?", "!", "...", "👍", "👨‍👩‍👧"} {
+		payload, _ := json.Marshal(map[string]string{"action": "send_message", "content": visible})
+		if got, reason := piPublicReply(string(payload)); got != visible || reason != "" {
+			t.Fatalf("visible reply %q rejected: got %q, %q", visible, got, reason)
+		}
 	}
 	for _, output := range []string{"NO_REPLY", `{"action":"NO_REPLY"}`, `{"no_reply":true}`} {
 		turn := &piTurn{}
@@ -174,7 +189,9 @@ func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
 	turn.dir = dir
 	turn.profile = &Profile{TeamHubCLIBin: dir}
 	turn.output = "private scratch"
-	turn.sendRoomReply(ctx, "msg-1", "Public reply with $HOME and quotes.")
+	if ok := turn.sendRoomReply(ctx, "msg-1", "Public reply with $HOME and quotes."); ok {
+		t.Fatal("failed send reported success")
+	}
 	if len(turn.events) != 2 {
 		t.Fatalf("got %d events", len(turn.events))
 	}
@@ -191,8 +208,249 @@ func TestPiRoomReplyFailedCLIIsNotDelivery(t *testing.T) {
 		t.Fatal("unexpected CLI input")
 	}
 	cancel()
-	turn.sendRoomReply(ctx, "msg-1", "Too late")
+	if ok := turn.sendRoomReply(ctx, "msg-1", "Too late"); ok {
+		t.Fatal("canceled send reported success")
+	}
 	if len(turn.events) != 0 {
 		t.Fatal("attempted send after cancellation")
+	}
+}
+
+func TestPiReplyToRoomRejectsZeroWidthSourceBody(t *testing.T) {
+	p := &piProcess{
+		lastModel: "localmodels-byok/model",
+		providerEndpoints: map[string]piProviderEndpointMeta{
+			"localmodels-byok": {API: "openai-completions", BaseURL: "http://127.0.0.1:49789/v1"},
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	turn := newPiTurn(ctx, cancel, p, false, releaseFence{}, slog.Default())
+	turn.profile = &Profile{
+		TeamHubCLIBin:   t.TempDir(),
+		Env:             map[string]string{"TEAMHUB_CONFIG": "config"},
+		ExecutionRunRef: "run-1",
+	}
+	for _, body := range []string{"", "   ", "\u200b", "\ufeff\u2060", " \u200c\u200d\n"} {
+		if turn.replyToRoom(piRoomQuestion{MessageID: "msg-1", Body: body}) {
+			t.Fatalf("replyToRoom accepted invisible source body %q", body)
+		}
+	}
+}
+
+func piFakeRoomReply(args []string) int {
+	if !slices.Contains(args, "--no-session") {
+		return piFake("room-reply-main", args)
+	}
+	reader := bufio.NewReader(os.Stdin)
+	send := func(value any) {
+		encoded, _ := json.Marshal(value)
+		_, _ = os.Stdout.Write(append(encoded, '\n'))
+	}
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err == io.EOF {
+			return 0
+		}
+		if err != nil {
+			return 23
+		}
+		var command struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(line, &command) != nil {
+			return 22
+		}
+		switch command.Type {
+		case "get_state":
+			send(map[string]any{
+				"type": "response", "id": command.ID, "command": "get_state", "success": true,
+				"data": map[string]any{
+					"model":         map[string]any{"provider": "localmodels-byok", "id": "model"},
+					"thinkingLevel": "off",
+				},
+			})
+		case "set_thinking_level":
+			send(map[string]any{"type": "response", "id": command.ID, "command": "set_thinking_level", "success": true})
+		case "prompt":
+			draft := os.Getenv("PI_FAKE_DRAFT_OUTPUT")
+			if draft == "FAIL" {
+				return 1
+			}
+			send(map[string]any{"type": "response", "id": command.ID, "command": "prompt", "success": true, "data": map[string]any{"disposition": "started"}})
+			send(map[string]any{"type": "agent_start"})
+			send(map[string]any{"type": "message_start", "message": map[string]any{"role": "assistant"}})
+			send(map[string]any{
+				"type": "message_end",
+				"message": map[string]any{
+					"role": "assistant", "model": "localmodels-byok/model", "stopReason": "stop",
+					"content": []any{map[string]any{"type": "text", "text": draft}},
+					"usage":   map[string]any{"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0},
+				},
+			})
+			send(map[string]any{"type": "agent_end"})
+			send(map[string]any{"type": "agent_settled", "aborted": false})
+		default:
+			return 25
+		}
+	}
+}
+
+func TestPiDriveRoomReplyFallbackOnDraftOrSendFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX CLI fixture")
+	}
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reminder = "Send your reply via teamhub message send."
+	for _, tc := range []struct {
+		name           string
+		initialOutput  string
+		draftOutput    string
+		cliExitCode    string
+		wantCommands   []string
+		wantLastPrompt string
+		wantStopCalls  int
+	}{
+		{
+			name:           "draft failure falls back to stop-hook continuation",
+			draftOutput:    "FAIL",
+			cliExitCode:    "0",
+			wantCommands:   []string{"get_state", "prompt", "prompt"},
+			wantLastPrompt: reminder,
+			wantStopCalls:  2,
+		},
+		{
+			name:           "send CLI failure falls back to stop-hook continuation",
+			draftOutput:    `{"action":"send_message","content":"Drafted answer"}`,
+			cliExitCode:    "1",
+			wantCommands:   []string{"get_state", "prompt", "prompt"},
+			wantLastPrompt: reminder,
+			wantStopCalls:  2,
+		},
+		{
+			name:           "successful draft and send breaks without fallback",
+			draftOutput:    `{"action":"send_message","content":"Drafted answer"}`,
+			cliExitCode:    "0",
+			wantCommands:   []string{"get_state", "prompt"},
+			wantLastPrompt: "initial prompt",
+			wantStopCalls:  1,
+		},
+		{
+			name:           "intentional silence breaks without fallback",
+			initialOutput:  "NO_REPLY",
+			draftOutput:    "FAIL",
+			cliExitCode:    "1",
+			wantCommands:   []string{"get_state", "prompt"},
+			wantLastPrompt: "initial prompt",
+			wantStopCalls:  1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			sessionRoot := filepath.Join(base, "sessions")
+			workDir := filepath.Join(base, "context")
+			agentDir := filepath.Join(base, "pi-agent")
+			cliDir := filepath.Join(base, "bin")
+			for _, d := range []string{sessionRoot, workDir, agentDir, cliDir} {
+				if mkErr := os.MkdirAll(d, 0o700); mkErr != nil {
+					t.Fatal(mkErr)
+				}
+			}
+			modelsJSON := `{"providers":{"localmodels-byok":{"baseUrl":"http://127.0.0.1:49789/v1","api":"openai-completions","models":[{"id":"model"}]}}}`
+			if writeErr := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(modelsJSON), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			cliScript := "#!/bin/sh\n/bin/cat >/dev/null\nexit " + tc.cliExitCode + "\n"
+			if writeErr := os.WriteFile(filepath.Join(cliDir, "teamhub"), []byte(cliScript), 0o700); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			commandsLog := filepath.Join(base, "commands.log")
+			promptFile := filepath.Join(base, "last-prompt.txt")
+			env := map[string]string{
+				piFakeEnv:              "room-reply",
+				piSessionRootKey:       sessionRoot,
+				piFakeLogEnv:           commandsLog,
+				piFakeRecordEnv:        promptFile,
+				"PI_CODING_AGENT_DIR":  agentDir,
+				"TEAMHUB_CONFIG":       "config",
+				"PI_FAKE_DRAFT_OUTPUT": tc.draftOutput,
+			}
+			if tc.initialOutput != "" {
+				env["PI_FAKE_INITIAL_OUTPUT"] = tc.initialOutput
+			}
+			rt, openErr := Open("pi", Profile{
+				Program:         program,
+				Env:             env,
+				TeamHubCLIBin:   cliDir,
+				ExecutionRunRef: "run-1",
+				TempBase:        t.TempDir(),
+			})
+			if openErr != nil {
+				t.Fatalf("Open: %v", openErr)
+			}
+			id, idErr := piSessionIdentity(RunSpec{})
+			if idErr != nil {
+				t.Fatal(idErr)
+			}
+			var mu sync.Mutex
+			var calls []StopHookRequest
+			stopHook := func(_ context.Context, req StopHookRequest) StopHookDecision {
+				mu.Lock()
+				calls = append(calls, req)
+				n := len(calls)
+				mu.Unlock()
+				if n == 1 {
+					return StopHookDecision{
+						Action:    "block",
+						Reason:    reminder,
+						RoomReply: &piRoomQuestion{MessageID: "msg-1", Body: "Hello?"},
+					}
+				}
+				return StopHookDecision{Action: "allow"}
+			}
+			run, startErr := rt.Start(t.Context(), "initial prompt", RunSpec{
+				Dir:             workDir,
+				Model:           "localmodels-byok/model",
+				AssignSessionID: id,
+				StopHook:        stopHook,
+			})
+			if startErr != nil {
+				t.Fatalf("Start: %v", startErr)
+			}
+			_, outcome := piCollect(t, run)
+			if outcome.Status != statusCompleted {
+				t.Fatalf("outcome = %+v", outcome)
+			}
+			rawCommands, readErr := os.ReadFile(commandsLog)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			commands := strings.Fields(string(rawCommands))
+			if !slices.Equal(commands, tc.wantCommands) {
+				t.Fatalf("commands = %v, want %v", commands, tc.wantCommands)
+			}
+			lastPrompt, readErr := os.ReadFile(promptFile)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if string(lastPrompt) != tc.wantLastPrompt {
+				t.Fatalf("lastPrompt = %q, want %q", string(lastPrompt), tc.wantLastPrompt)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(calls) != tc.wantStopCalls {
+				t.Fatalf("stop hook calls = %d (%+v), want %d", len(calls), calls, tc.wantStopCalls)
+			}
+			if !calls[0].CanDraftRoomReply {
+				t.Fatalf("expected CanDraftRoomReply=true on first stop hook call, got %+v", calls[0])
+			}
+			if len(calls) > 1 && !calls[1].StopHookActive {
+				t.Fatalf("expected StopHookActive=true on fallback stop hook call, got %+v", calls[1])
+			}
+		})
 	}
 }
