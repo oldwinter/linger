@@ -93,6 +93,8 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 
 	relaySvc, err := relay.New(relay.Options{
 		Identity:           relayID,
+		DB:                 db,
+		Auth:               authSvc,
 		PublicURL:          cfg.RelayPublicURL,
 		PublicHost:         cfg.RelayPublicHost,
 		SPKIPins:           cfg.RelaySPKIPins,

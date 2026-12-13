@@ -145,27 +145,57 @@ func (s *Service) resolvePlanWindow(ctx context.Context, userID string, now time
 
 	periodEnd, hasPeriodEnd := parseOptionalTime(periodEndStr)
 	subGrace, hasGrace := parseOptionalTime(graceStr)
+	if !config.IsValidPlan(subPlan) {
+		subPlan = config.PlanFree
+	}
 
 	switch subStatus {
 	case "active", "trialing":
-		plan = subPlan
-		if hasPeriodEnd && periodEnd.After(now) {
-			exp = periodEnd
-		} else {
-			exp = defaultExp
+		if hasPeriodEnd {
+			if periodEnd.After(now) {
+				graceUntil = periodEnd.Add(s.cfg.GracePeriod)
+				if hasGrace && subGrace.After(graceUntil) {
+					graceUntil = subGrace
+				}
+				return subPlan, periodEnd, graceUntil, nil
+			}
+			// Period has elapsed even if the subscription row status is still
+			// active/trialing (e.g. prepaid redeem codes): honor only the grace
+			// window and never mint a fresh active TTL past expiry.
+			graceEnd := periodEnd.Add(s.cfg.GracePeriod)
+			if hasGrace {
+				graceEnd = subGrace
+			}
+			if graceEnd.After(now) {
+				expTime := periodEnd
+				if expTime.Unix() >= now.Unix() {
+					expTime = now.Add(-time.Second)
+				}
+				return subPlan, expTime, graceEnd, nil
+			}
+			return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
 		}
-		graceUntil = exp.Add(s.cfg.GracePeriod)
-		if hasGrace && subGrace.After(graceUntil) {
-			graceUntil = subGrace
+		if hasGrace {
+			if subGrace.After(now) {
+				return subPlan, now.Add(-time.Second), subGrace, nil
+			}
+			return config.PlanFree, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
 		}
-		return plan, exp, graceUntil, nil
+		return subPlan, defaultExp, defaultExp.Add(s.cfg.GracePeriod), nil
 	case "past_due", "canceled", "cancelled":
 		if hasPeriodEnd && periodEnd.After(now) {
-			return subPlan, periodEnd, periodEnd.Add(s.cfg.GracePeriod), nil
+			graceEnd := periodEnd.Add(s.cfg.GracePeriod)
+			if hasGrace {
+				graceEnd = subGrace
+			}
+			if graceEnd.Before(periodEnd) {
+				graceEnd = periodEnd
+			}
+			return subPlan, periodEnd, graceEnd, nil
 		}
 		if hasGrace && subGrace.After(now) {
 			expTime := periodEnd
-			if !hasPeriodEnd || expTime.IsZero() {
+			if !hasPeriodEnd || expTime.IsZero() || expTime.Unix() >= now.Unix() {
 				expTime = now.Add(-time.Second)
 			}
 			return subPlan, expTime, subGrace, nil

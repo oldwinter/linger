@@ -243,7 +243,10 @@ func (s *Service) Login(ctx context.Context, req LoginRequest) (*AuthResponse, e
 		return nil, ErrInvalidCredentials
 	}
 
-	effectivePlan := s.effectivePlan(plan)
+	effectivePlan, err := s.effectivePlanForUser(ctx, userID, plan)
+	if err != nil {
+		return nil, err
+	}
 	quota := s.cfg.QuotaFor(effectivePlan)
 	deviceID, err := randomID("dev_")
 	if err != nil {
@@ -332,13 +335,17 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (Principal,
 	if status != "active" || (revokedAt.Valid && revokedAt.String != "") {
 		return Principal{}, ErrUnauthorized
 	}
+	effectivePlan, err := s.effectivePlanForUser(ctx, userID, plan)
+	if err != nil {
+		return Principal{}, err
+	}
 	nowStr := s.now().UTC().Format(time.RFC3339Nano)
 	_, _ = s.db.Exec(ctx, `UPDATE devices SET last_seen_at = ? WHERE id = ?`, nowStr, deviceID)
 	return Principal{
 		UserID:   userID,
 		Email:    email,
 		DeviceID: deviceID,
-		Plan:     s.effectivePlan(plan),
+		Plan:     effectivePlan,
 	}, nil
 }
 
@@ -551,6 +558,86 @@ func (s *Service) effectivePlan(storedPlan string) string {
 		return storedPlan
 	}
 	return config.PlanFree
+}
+
+func (s *Service) effectivePlanForUser(ctx context.Context, userID, storedPlan string) (string, error) {
+	if s.cfg.Mode == config.ModeSelfHosted {
+		return config.PlanSelfHosted, nil
+	}
+	fallback := s.effectivePlan(storedPlan)
+	var (
+		subPlan      string
+		subStatus    string
+		periodEndStr sql.NullString
+		graceStr     sql.NullString
+	)
+	err := s.db.QueryRow(ctx,
+		`SELECT plan, status, current_period_end, grace_until
+		 FROM subscriptions
+		 WHERE user_id = ?
+		 ORDER BY updated_at DESC
+		 LIMIT 1`,
+		userID,
+	).Scan(&subPlan, &subStatus, &periodEndStr, &graceStr)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fallback, nil
+		}
+		return "", err
+	}
+	if !config.IsValidPlan(subPlan) {
+		subPlan = config.PlanFree
+	}
+	now := s.now().UTC()
+	periodEnd, hasPeriodEnd := parseOptionalTime(periodEndStr)
+	subGrace, hasGrace := parseOptionalTime(graceStr)
+
+	switch subStatus {
+	case "active", "trialing":
+		if hasPeriodEnd {
+			if periodEnd.After(now) {
+				return subPlan, nil
+			}
+			graceEnd := periodEnd.Add(s.cfg.GracePeriod)
+			if hasGrace {
+				graceEnd = subGrace
+			}
+			if graceEnd.After(now) {
+				return subPlan, nil
+			}
+			return config.PlanFree, nil
+		}
+		if hasGrace {
+			if subGrace.After(now) {
+				return subPlan, nil
+			}
+			return config.PlanFree, nil
+		}
+		return subPlan, nil
+	case "past_due", "canceled", "cancelled":
+		if hasPeriodEnd && periodEnd.After(now) {
+			return subPlan, nil
+		}
+		if hasGrace && subGrace.After(now) {
+			return subPlan, nil
+		}
+		return config.PlanFree, nil
+	default:
+		return config.PlanFree, nil
+	}
+}
+
+func parseOptionalTime(v sql.NullString) (time.Time, bool) {
+	if !v.Valid || strings.TrimSpace(v.String) == "" {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(v.String)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts.UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func normalizeEmail(raw string) (string, error) {

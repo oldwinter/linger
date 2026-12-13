@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/entitlement"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/httpx"
+	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
 )
 
 const (
@@ -47,6 +50,8 @@ const (
 // Options configures the clean-room blind WebSocket Relay.
 type Options struct {
 	Identity           *Identity
+	DB                 *storage.DB
+	Auth               *auth.Service
 	PublicURL          string
 	PublicHost         string
 	SPKIPins           []string
@@ -305,6 +310,7 @@ type Relay struct {
 
 	mu           sync.RWMutex
 	hosts        map[string]*hostSession
+	hostOwners   map[string]string
 	revokedHosts map[string]time.Time
 	pending      map[string]*pendingDataSocket
 	closed       bool
@@ -337,7 +343,7 @@ func New(opts Options) (*Relay, error) {
 	if opts.MaxSplicesPerHost <= 0 {
 		opts.MaxSplicesPerHost = 64
 	}
-	return &Relay{
+	r := &Relay{
 		opts: opts,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  16 * 1024,
@@ -346,9 +352,151 @@ func New(opts Options) (*Relay, error) {
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
 		hosts:        map[string]*hostSession{},
+		hostOwners:   map[string]string{},
 		revokedHosts: map[string]time.Time{},
 		pending:      map[string]*pendingDataSocket{},
-	}, nil
+	}
+	if opts.DB != nil {
+		if err := r.loadPersistedHosts(context.Background()); err != nil {
+			return nil, fmt.Errorf("load persisted relay hosts: %w", err)
+		}
+	}
+	return r, nil
+}
+
+func (r *Relay) loadPersistedHosts(ctx context.Context) error {
+	rows, err := r.opts.DB.Query(ctx, `SELECT host_id, owner_user_id, revoked_at FROM relay_hosts`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for rows.Next() {
+		var (
+			hostID      string
+			ownerUserID string
+			revokedAt   sql.NullString
+		)
+		if err := rows.Scan(&hostID, &ownerUserID, &revokedAt); err != nil {
+			return err
+		}
+		if !isValidHostID(hostID) {
+			continue
+		}
+		r.hostOwners[hostID] = strings.TrimSpace(ownerUserID)
+		if revokedAt.Valid && strings.TrimSpace(revokedAt.String) != "" {
+			if ts, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(revokedAt.String)); parseErr == nil {
+				r.revokedHosts[hostID] = ts.UTC()
+			} else {
+				r.revokedHosts[hostID] = time.Now().UTC()
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func (r *Relay) lookupHostRecord(ctx context.Context, hostID string) (exists bool, ownerUserID string, revoked bool, err error) {
+	r.mu.RLock()
+	if h := r.hosts[hostID]; h != nil {
+		exists = true
+		ownerUserID = h.ownerUserID
+	}
+	if persistedOwner, ok := r.hostOwners[hostID]; ok {
+		exists = true
+		if ownerUserID == "" {
+			ownerUserID = persistedOwner
+		}
+	}
+	if _, isRev := r.revokedHosts[hostID]; isRev {
+		exists = true
+		revoked = true
+	}
+	r.mu.RUnlock()
+
+	if r.opts.DB == nil {
+		return exists, ownerUserID, revoked, nil
+	}
+
+	var (
+		dbOwner   string
+		dbRevoked sql.NullString
+	)
+	qErr := r.opts.DB.QueryRow(ctx,
+		`SELECT owner_user_id, revoked_at FROM relay_hosts WHERE host_id = ?`,
+		hostID,
+	).Scan(&dbOwner, &dbRevoked)
+	if qErr != nil {
+		if errors.Is(qErr, sql.ErrNoRows) {
+			return exists, ownerUserID, revoked, nil
+		}
+		return false, "", false, qErr
+	}
+	exists = true
+	dbOwner = strings.TrimSpace(dbOwner)
+	if dbOwner != "" {
+		ownerUserID = dbOwner
+	}
+	if dbRevoked.Valid && strings.TrimSpace(dbRevoked.String) != "" {
+		revoked = true
+	}
+	r.mu.Lock()
+	if dbOwner != "" {
+		r.hostOwners[hostID] = dbOwner
+	} else if _, ok := r.hostOwners[hostID]; !ok {
+		r.hostOwners[hostID] = ""
+	}
+	if revoked {
+		if _, ok := r.revokedHosts[hostID]; !ok {
+			if ts, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(dbRevoked.String)); parseErr == nil {
+				r.revokedHosts[hostID] = ts.UTC()
+			} else {
+				r.revokedHosts[hostID] = time.Now().UTC()
+			}
+		}
+	}
+	r.mu.Unlock()
+	return exists, ownerUserID, revoked, nil
+}
+
+func (r *Relay) persistHostRegistration(ctx context.Context, hostID, ownerUserID string) error {
+	if r.opts.DB == nil {
+		return nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := r.opts.DB.Exec(ctx,
+		`INSERT INTO relay_hosts (host_id, owner_user_id, created_at, updated_at)
+		 VALUES (?, ?, ?, ?)
+		 ON CONFLICT(host_id) DO UPDATE SET
+		   owner_user_id = CASE
+		     WHEN relay_hosts.owner_user_id = '' AND excluded.owner_user_id != '' THEN excluded.owner_user_id
+		     ELSE relay_hosts.owner_user_id
+		   END,
+		   updated_at = excluded.updated_at`,
+		hostID, strings.TrimSpace(ownerUserID), nowStr, nowStr,
+	)
+	return err
+}
+
+func (r *Relay) persistHostRevocation(ctx context.Context, hostID, ownerUserID string, revokedAt time.Time) error {
+	if r.opts.DB == nil {
+		return nil
+	}
+	tsStr := revokedAt.UTC().Format(time.RFC3339Nano)
+	_, err := r.opts.DB.Exec(ctx,
+		`INSERT INTO relay_hosts (host_id, owner_user_id, revoked_at, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(host_id) DO UPDATE SET
+		   owner_user_id = CASE
+		     WHEN relay_hosts.owner_user_id = '' AND excluded.owner_user_id != '' THEN excluded.owner_user_id
+		     ELSE relay_hosts.owner_user_id
+		   END,
+		   revoked_at = excluded.revoked_at,
+		   updated_at = excluded.updated_at`,
+		hostID, strings.TrimSpace(ownerUserID), tsStr, tsStr, tsStr,
+	)
+	return err
 }
 
 // Identity returns the Relay's static Ed25519 identity.
@@ -395,9 +543,14 @@ func (r *Relay) Close() {
 // pending dials, immediately terminates all active spliced connections, and
 // blocks subsequent re-registration of hostID until explicitly cleared.
 func (r *Relay) RevokeHost(hostID string) int {
+	now := time.Now().UTC()
 	r.mu.Lock()
-	r.revokedHosts[hostID] = time.Now().UTC()
+	r.revokedHosts[hostID] = now
+	ownerID := r.hostOwners[hostID]
 	h := r.hosts[hostID]
+	if h != nil && ownerID == "" {
+		ownerID = h.ownerUserID
+	}
 	delete(r.hosts, hostID)
 	for connID, p := range r.pending {
 		if p.hostID == hostID {
@@ -408,6 +561,10 @@ func (r *Relay) RevokeHost(hostID string) int {
 		}
 	}
 	r.mu.Unlock()
+
+	if r.opts.DB != nil && isValidHostID(hostID) {
+		_ = r.persistHostRevocation(context.Background(), hostID, ownerID, now)
+	}
 
 	if h == nil {
 		return 0
@@ -421,7 +578,14 @@ func (r *Relay) IsHostRevoked(hostID string) bool {
 	r.mu.RLock()
 	_, ok := r.revokedHosts[hostID]
 	r.mu.RUnlock()
-	return ok
+	if ok {
+		return true
+	}
+	if r.opts.DB == nil || !isValidHostID(hostID) {
+		return false
+	}
+	_, _, revoked, err := r.lookupHostRecord(context.Background(), hostID)
+	return err == nil && revoked
 }
 
 // IsHostOnline reports whether hostID currently has an active control link.
@@ -457,23 +621,28 @@ func (r *Relay) handleInfo(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Relay) handleRevokeHost(w http.ResponseWriter, req *http.Request) {
+	p, ok := auth.PrincipalFromContext(req.Context())
+	if !ok || strings.TrimSpace(p.UserID) == "" {
+		httpx.WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "authentication required to revoke a relay host")
+		return
+	}
 	hostID := strings.TrimSpace(req.PathValue("host_id"))
 	if !isValidHostID(hostID) {
 		httpx.WriteError(w, http.StatusBadRequest, "INVALID_HOST_ID", "host_id must be 32 lowercase hex characters")
 		return
 	}
-	if p, ok := auth.PrincipalFromContext(req.Context()); ok {
-		r.mu.RLock()
-		h := r.hosts[hostID]
-		ownerID := ""
-		if h != nil {
-			ownerID = h.ownerUserID
-		}
-		r.mu.RUnlock()
-		if ownerID != "" && ownerID != p.UserID {
-			httpx.WriteError(w, http.StatusForbidden, "HOST_FORBIDDEN", "host belongs to another account")
-			return
-		}
+	exists, ownerID, _, err := r.lookupHostRecord(req.Context(), hostID)
+	if err != nil {
+		httpx.WriteError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to verify relay host ownership")
+		return
+	}
+	if !exists {
+		httpx.WriteError(w, http.StatusNotFound, "HOST_NOT_FOUND", "relay host not found")
+		return
+	}
+	if ownerID == "" || ownerID != p.UserID {
+		httpx.WriteError(w, http.StatusForbidden, "HOST_FORBIDDEN", "host belongs to another account or has no verified owner")
+		return
 	}
 	disconnected := r.RevokeHost(hostID)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
@@ -481,6 +650,25 @@ func (r *Relay) handleRevokeHost(w http.ResponseWriter, req *http.Request) {
 		"host_id":              hostID,
 		"disconnected_splices": disconnected,
 	})
+}
+
+func (r *Relay) authorizeHostConnection(req *http.Request) (string, int, string, string) {
+	if strings.TrimSpace(req.Header.Get(EntitlementHeader)) != "" || r.opts.RequireEntitlement {
+		return r.authorizeEntitlement(req)
+	}
+	authHeader := strings.TrimSpace(req.Header.Get("Authorization"))
+	if authHeader == "" {
+		return "", 0, "", ""
+	}
+	rawToken := auth.ExtractBearerToken(authHeader)
+	if rawToken == "" || r.opts.Auth == nil {
+		return "", http.StatusUnauthorized, "UNAUTHORIZED", "invalid bearer token"
+	}
+	principal, err := r.opts.Auth.Authenticate(req.Context(), rawToken)
+	if err != nil {
+		return "", http.StatusUnauthorized, "UNAUTHORIZED", "invalid or revoked session token"
+	}
+	return principal.UserID, 0, "", ""
 }
 
 func (r *Relay) authorizeEntitlement(req *http.Request) (string, int, string, string) {
@@ -505,7 +693,7 @@ func (r *Relay) authorizeEntitlement(req *http.Request) (string, int, string, st
 }
 
 func (r *Relay) handleHostControl(w http.ResponseWriter, req *http.Request) {
-	ownerUserID, status, code, msg := r.authorizeEntitlement(req)
+	ownerUserID, status, code, msg := r.authorizeHostConnection(req)
 	if status != 0 {
 		httpx.WriteError(w, status, code, msg)
 		return
@@ -558,6 +746,18 @@ func (r *Relay) handleHostControl(w http.ResponseWriter, req *http.Request) {
 	}
 
 	hostID := HostIDFromPublicKey(hostPub)
+	_, persistedOwner, persistedRevoked, lookupErr := r.lookupHostRecord(req.Context(), hostID)
+	if lookupErr != nil {
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "host_lookup_failed"})
+		sendCloseFrame(conn, CloseRefused, "host_lookup_failed")
+		return
+	}
+	if persistedRevoked {
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "host_revoked"})
+		sendCloseFrame(conn, CloseRefused, "host_revoked")
+		return
+	}
+
 	session := newHostSession(hostID, ownerUserID, conn, hello.Spares)
 
 	r.mu.Lock()
@@ -572,9 +772,39 @@ func (r *Relay) handleHostControl(w http.ResponseWriter, req *http.Request) {
 		sendCloseFrame(conn, CloseRefused, "host_revoked")
 		return
 	}
+	existingOwner := r.hostOwners[hostID]
+	if existingOwner == "" {
+		existingOwner = persistedOwner
+	}
+	if existingOwner != "" && ownerUserID != "" && existingOwner != ownerUserID {
+		r.mu.Unlock()
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "host_owner_mismatch"})
+		sendCloseFrame(conn, CloseRefused, "host_owner_mismatch")
+		return
+	}
+	effectiveOwner := existingOwner
+	if effectiveOwner == "" {
+		effectiveOwner = ownerUserID
+	}
+	session.ownerUserID = effectiveOwner
+	if effectiveOwner != "" {
+		r.hostOwners[hostID] = effectiveOwner
+	} else if _, seen := r.hostOwners[hostID]; !seen {
+		r.hostOwners[hostID] = ""
+	}
 	prev := r.hosts[hostID]
 	r.hosts[hostID] = session
 	r.mu.Unlock()
+	if err := r.persistHostRegistration(req.Context(), hostID, effectiveOwner); err != nil {
+		r.mu.Lock()
+		if r.hosts[hostID] == session {
+			delete(r.hosts, hostID)
+		}
+		r.mu.Unlock()
+		_ = conn.WriteJSON(controlMessage{Type: "error", Code: "host_persist_failed"})
+		sendCloseFrame(conn, CloseRefused, "host_persist_failed")
+		return
+	}
 	if prev != nil {
 		prev.closeControlOnly()
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
@@ -114,5 +115,82 @@ func TestSelfHostedAutoPlanAndUnlimitedDevices(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("self-hosted login #%d failed: %v", i, err)
 		}
+	}
+}
+
+func TestAuthenticateAndLoginDowngradeExpiredProSubscription(t *testing.T) {
+	ctx := context.Background()
+	svc, db := newTestAuthService(t, config.ModeCloud)
+
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	svc.SetClock(func() time.Time { return now })
+
+	reg, err := svc.Register(ctx, RegisterRequest{
+		Email:      "pro-expired@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-1",
+		Platform:   "darwin",
+	})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	pastEnd := now.Add(-365 * 24 * time.Hour).Format(time.RFC3339Nano)
+	pastGrace := now.Add(-351 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx, `UPDATE users SET plan = ? WHERE id = ?`, config.PlanCompanionPro, reg.User.ID); err != nil {
+		t.Fatalf("update user plan: %v", err)
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO subscriptions (id, user_id, provider, external_id, plan, status, current_period_end, grace_until, created_at, updated_at)
+		 VALUES ('sub_auth_exp', ?, 'redeem_code', 'ext_auth_exp', ?, 'active', ?, ?, ?, ?)`,
+		reg.User.ID, config.PlanCompanionPro, pastEnd, pastGrace, pastEnd, pastEnd,
+	); err != nil {
+		t.Fatalf("insert expired sub: %v", err)
+	}
+
+	principal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate: %v", err)
+	}
+	if principal.Plan != config.PlanFree {
+		t.Fatalf("Authenticate plan = %q after expiry, want %q", principal.Plan, config.PlanFree)
+	}
+
+	// Login must also report PlanFree and enforce Free's 2-device ceiling (not Pro's 10).
+	login2, err := svc.Login(ctx, LoginRequest{
+		Email:      "pro-expired@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-2",
+		Platform:   "ios",
+	})
+	if err != nil {
+		t.Fatalf("second device login: %v", err)
+	}
+	if login2.User.Plan != config.PlanFree {
+		t.Fatalf("Login plan = %q after expiry, want %q", login2.User.Plan, config.PlanFree)
+	}
+	if _, err := svc.Login(ctx, LoginRequest{
+		Email:      "pro-expired@example.com",
+		Password:   "correct-horse-battery",
+		DeviceName: "Device-3",
+		Platform:   "ios",
+	}); !errors.Is(err, ErrDeviceLimitReached) {
+		t.Fatalf("expected ErrDeviceLimitReached under downgraded free quota, got %v", err)
+	}
+
+	// Within explicit grace window, principal stays on companion_pro.
+	futureGrace := now.Add(5 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := db.Exec(ctx,
+		`UPDATE subscriptions SET grace_until = ?, updated_at = ? WHERE id = 'sub_auth_exp'`,
+		futureGrace, now.Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatalf("update sub grace: %v", err)
+	}
+	inGracePrincipal, err := svc.Authenticate(ctx, reg.AccessToken)
+	if err != nil {
+		t.Fatalf("authenticate in grace: %v", err)
+	}
+	if inGracePrincipal.Plan != config.PlanCompanionPro {
+		t.Fatalf("in-grace plan = %q, want companion_pro", inGracePrincipal.Plan)
 	}
 }

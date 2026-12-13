@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/oldwinter/lingerx-companion-cloud/internal/auth"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/config"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/entitlement"
 	"github.com/oldwinter/lingerx-companion-cloud/internal/storage"
@@ -526,5 +528,153 @@ func TestRelayRejectsBadHostProofAndOversizedFrame(t *testing.T) {
 	_, _, readErr := phoneConn.ReadMessage()
 	if readErr == nil {
 		t.Fatal("expected oversized frame to close splice")
+	}
+}
+
+func TestRelayCrossTenantRevokeIDORBlockedAndOwnershipPersisted(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "relay-ownership.db")
+	db, err := storage.Open(ctx, "sqlite://"+dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeCloud
+	authSvc := auth.NewService(db, cfg)
+	ring := entitlement.NewKeyRing()
+	if _, err := ring.Rotate("k1-idor"); err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	entSvc := entitlement.NewService(db, cfg, ring)
+
+	victim, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "victim@example.com",
+		Password: "victim-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register victim: %v", err)
+	}
+	attacker, err := authSvc.Register(ctx, auth.RegisterRequest{
+		Email:    "attacker@example.com",
+		Password: "attacker-password-123",
+	})
+	if err != nil {
+		t.Fatalf("register attacker: %v", err)
+	}
+	victimEnt, err := entSvc.IssueForUser(ctx, victim.User.ID)
+	if err != nil {
+		t.Fatalf("issue victim entitlement: %v", err)
+	}
+
+	id, err := GenerateIdentity()
+	if err != nil {
+		t.Fatalf("gen identity: %v", err)
+	}
+	r, err := New(Options{
+		Identity:           id,
+		DB:                 db,
+		Auth:               authSvc,
+		RequireEntitlement: false,
+		Entitlements:       entSvc,
+		PingInterval:       100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new relay: %v", err)
+	}
+	defer r.Close()
+
+	mux := http.NewServeMux()
+	r.RegisterRoutes(mux, authSvc)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	wsBase := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	postRevoke := func(bearer, hostID string) int {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/relay/hosts/"+hostID+"/revoke", nil)
+		if err != nil {
+			t.Fatalf("new revoke request: %v", err)
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST revoke: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Unknown/offline victim host_id must return 404 and MUST NOT be revoked.
+	const unknownHostID = "0123456789abcdef0123456789abcdef"
+	if status := postRevoke(attacker.AccessToken, unknownHostID); status != http.StatusNotFound {
+		t.Fatalf("revoke unknown host status = %d, want 404", status)
+	}
+	if r.IsHostRevoked(unknownHostID) {
+		t.Fatal("attacker permanently revoked an unknown/offline host_id")
+	}
+
+	// 2. Online anonymous host (RequireEntitlement=false, no auth header) has no verified owner -> 403.
+	anonHost := startFakeHost(t, wsBase, id.PublicKey, false, "", func(c *websocket.Conn) {
+		_ = c.Close()
+	})
+	defer anonHost.close()
+	if status := postRevoke(attacker.AccessToken, anonHost.hostID); status != http.StatusForbidden {
+		t.Fatalf("revoke anonymous host status = %d, want 403", status)
+	}
+	if r.IsHostRevoked(anonHost.hostID) || !r.IsHostOnline(anonHost.hostID) {
+		t.Fatalf("anonymous host should remain online and unrevoked")
+	}
+
+	// 3. Victim's authenticated host (via X-Companion-Entitlement): attacker gets 403 both online and offline.
+	victimHost := startFakeHost(t, wsBase, id.PublicKey, false, victimEnt.Token, func(c *websocket.Conn) {
+		_ = c.Close()
+	})
+	if status := postRevoke(attacker.AccessToken, victimHost.hostID); status != http.StatusForbidden {
+		t.Fatalf("cross-tenant revoke online victim host status = %d, want 403", status)
+	}
+	if r.IsHostRevoked(victimHost.hostID) || !r.IsHostOnline(victimHost.hostID) {
+		t.Fatalf("victim host must remain online after cross-tenant revoke attempt")
+	}
+
+	// Disconnect victim host so it is offline; ownership persisted in DB still blocks attacker.
+	victimHost.close()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.IsHostOnline(victimHost.hostID) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if status := postRevoke(attacker.AccessToken, victimHost.hostID); status != http.StatusForbidden {
+		t.Fatalf("cross-tenant revoke offline victim host status = %d, want 403", status)
+	}
+	if r.IsHostRevoked(victimHost.hostID) {
+		t.Fatalf("attacker revoked offline victim host")
+	}
+
+	// 4. Legitimate owner can revoke their own host (even while offline) and revocation persists across Relay restarts.
+	if status := postRevoke(victim.AccessToken, victimHost.hostID); status != http.StatusOK {
+		t.Fatalf("owner revoke status = %d, want 200", status)
+	}
+	if !r.IsHostRevoked(victimHost.hostID) {
+		t.Fatal("expected victim host to be marked revoked after owner revoke")
+	}
+
+	rRestarted, err := New(Options{
+		Identity:     id,
+		DB:           db,
+		Auth:         authSvc,
+		Entitlements: entSvc,
+	})
+	if err != nil {
+		t.Fatalf("restarted relay: %v", err)
+	}
+	defer rRestarted.Close()
+	if !rRestarted.IsHostRevoked(victimHost.hostID) {
+		t.Fatal("expected host revocation to persist across Relay restart")
 	}
 }
