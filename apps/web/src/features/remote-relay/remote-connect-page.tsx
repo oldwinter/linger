@@ -15,7 +15,6 @@ import {
   Sun03Icon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
   useCallback,
   useEffect,
@@ -33,175 +32,38 @@ import { formatLocale } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 
-import {
-  isPairUriExpired,
-  PairUriError,
-  parsePairUri,
-  type ParsedPairUri,
-} from "./pair-uri";
+import { isPairUriExpired, parsePairUri, type ParsedPairUri } from "./pair-uri";
 import {
   defaultBrowserDeviceName,
-  RELAY_CLOSE_CODES,
-  RelayCloseError,
   RelayMuxClient,
-  RelayRefusedError,
   type RelaySseEvent,
   type RoutePreference,
-  type RouteTier,
   type WebSocketFactory,
 } from "./relay-mux-client";
+import {
+  classifyConnectionError,
+  formatDecisionStatus,
+  formatSafeRoomCursor,
+  INITIAL_WORKSPACE,
+  mergeMessage,
+  parseSseRoomMessage,
+  routeTierLabel,
+  sortMessagesChronologically,
+  type ActivePanel,
+  type Message,
+  type MessagePage,
+  type NeedsYouInboxResponse,
+  type RoomListResponse,
+  type SessionPhase,
+  type TenantList,
+  type WorkspaceState,
+} from "./remote-connect-helpers";
 import { remoteRelayMessages as m } from "./remote-relay.messages";
-
-type TenantList = components["schemas"]["TenantList"];
-type Tenant = components["schemas"]["Tenant"];
-type RoomListItem = components["schemas"]["RoomListItem"];
-type Message = components["schemas"]["Message"];
-type MessagePage = components["schemas"]["MessagePage"];
-type NeedsYouInboxResponse = components["schemas"]["NeedsYouInboxResponse"];
-type NeedsYouDecisionItem = components["schemas"]["NeedsYouInboxDecisionItem"];
-
-interface RoomListResponse {
-  items?: RoomListItem[];
-}
 
 interface RemoteConnectPageProps {
   webSocketFactory?: WebSocketFactory;
   pageProtocol?: string;
   keepaliveIntervalMs?: number;
-}
-
-type ActivePanel = "rooms" | "needs-you";
-
-type SessionPhase = "disconnected" | "connecting" | "pending" | "connected";
-
-interface WorkspaceState {
-  tenant: Tenant | null;
-  rooms: RoomListItem[];
-  selectedRoomId: string | null;
-  messages: Message[];
-  decisions: NeedsYouDecisionItem[];
-  loadingRooms: boolean;
-  loadingMessages: boolean;
-  liveStreamActive: boolean;
-  liveStreamDegraded: boolean;
-}
-
-const INITIAL_WORKSPACE: WorkspaceState = {
-  tenant: null,
-  rooms: [],
-  selectedRoomId: null,
-  messages: [],
-  decisions: [],
-  loadingRooms: false,
-  loadingMessages: false,
-  liveStreamActive: false,
-  liveStreamDegraded: false,
-};
-
-function sortMessagesChronologically(items: readonly Message[]): Message[] {
-  return [...items].sort((left, right) => {
-    const seqDelta = (left.room_seq ?? 0) - (right.room_seq ?? 0);
-    if (seqDelta !== 0) return seqDelta;
-    return (left.created_at ?? "").localeCompare(right.created_at ?? "");
-  });
-}
-
-function mergeMessage(
-  existing: readonly Message[],
-  incoming: Message,
-): Message[] {
-  const index = existing.findIndex((item) => item.id === incoming.id);
-  if (index >= 0) {
-    const updated = existing.slice();
-    updated[index] = incoming;
-    return sortMessagesChronologically(updated);
-  }
-  return sortMessagesChronologically([...existing, incoming]);
-}
-
-function parseSseRoomMessage(event: RelaySseEvent): Message | null {
-  if (!event.data) return null;
-  if (event.event !== "room.event" && event.event !== "message") return null;
-  try {
-    const parsed = JSON.parse(event.data) as {
-      event_type?: string;
-      room_id?: string;
-      room_seq?: number;
-      payload?: { kind?: string; message?: Message };
-    };
-    const msg = parsed.payload?.message;
-    if (
-      msg &&
-      typeof msg.id === "string" &&
-      typeof msg.raw_message === "string" &&
-      (parsed.event_type === "message.created" ||
-        parsed.payload?.kind === "message.created")
-    ) {
-      return {
-        ...msg,
-        room_id: msg.room_id || parsed.room_id || "",
-        room_seq: msg.room_seq ?? parsed.room_seq ?? 0,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function formatSafeRoomCursor(rawCursor: number | undefined): number {
-  if (typeof rawCursor !== "number" || !Number.isFinite(rawCursor)) return 0;
-  return Math.max(0, Math.floor(rawCursor));
-}
-
-function routeTierLabel(tier: RouteTier, t: ReturnType<typeof useT>): string {
-  if (tier === "lan") return t(m.routeTierLan);
-  if (tier === "tailscale") return t(m.routeTierTailscale);
-  return t(m.routeTierRelay);
-}
-
-function classifyConnectionError(
-  error: unknown,
-  t: ReturnType<typeof useT>,
-): string {
-  if (error instanceof PairUriError) {
-    return t(m.errorInvalidPairUri);
-  }
-  if (error instanceof RelayRefusedError) {
-    switch (error.code) {
-      case "INVITE_INVALID":
-        return t(m.errorInviteInvalid);
-      case "PAIRING_EXPIRED":
-        return t(m.errorPairUriExpired);
-      case "PHONE_REMOVED":
-        return t(m.errorPhoneRemoved);
-      case "RATE_LIMITED":
-        return t(m.errorRateLimited);
-      default:
-        return t(m.errorRefusedGeneric, { code: error.code });
-    }
-  }
-  if (error instanceof RelayCloseError) {
-    if (error.code === RELAY_CLOSE_CODES.HOST_OFFLINE) {
-      return t(m.errorHostOffline);
-    }
-    if (error.code === RELAY_CLOSE_CODES.HOST_SILENT) {
-      return t(m.errorHostSilent);
-    }
-    if (error.code === RELAY_CLOSE_CODES.RATE_LIMITED) {
-      return t(m.errorRateLimited);
-    }
-  }
-  return t(m.errorConnectionFailed);
-}
-
-function formatDecisionStatus(
-  status: string,
-  t: ReturnType<typeof useT>,
-): string {
-  if (status === "approved") return t(m.decisionStatusApproved);
-  if (status === "denied") return t(m.decisionStatusDenied);
-  return t(m.decisionStatusPending);
 }
 
 export function RemoteConnectPage({
