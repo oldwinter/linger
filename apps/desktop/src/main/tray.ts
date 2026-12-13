@@ -58,6 +58,7 @@ import {
   ACTION_CENTER_NAVIGATE_PATH,
   ACTION_CENTER_NEEDS_YOU_NAVIGATE_PATH,
   ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+  LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
   NETWORK_ACTIVITY_NAVIGATE_PATH,
   PINNED_CARDS_NAVIGATE_PATH,
   SETTINGS_NAVIGATE_PATH,
@@ -124,6 +125,8 @@ const SF_SYMBOL_BY_ICON: Readonly<
   "quick-dispatch": "paperplane",
   privacy: "lock.shield",
   "privacy-alert": "exclamationmark.shield",
+  "local-model-checkup": "cpu",
+  "local-model-checkup-alert": "exclamationmark.triangle",
   terminal: "terminal",
   devices: "macbook.and.iphone",
   "pinned-cards": "rectangle.on.rectangle",
@@ -781,6 +784,13 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "open-network-activity":
         this.#navigateMain(NETWORK_ACTIVITY_NAVIGATE_PATH);
+        break;
+      case "open-local-model-checkup":
+        this.#navigateMain(
+          item.computerId
+            ? `${LOCAL_MODEL_CHECKUP_NAVIGATE_PATH}?computer=${encodeURIComponent(item.computerId)}`
+            : LOCAL_MODEL_CHECKUP_NAVIGATE_PATH,
+        );
         break;
       case "open-pinned-cards":
         this.#navigateMain(PINNED_CARDS_NAVIGATE_PATH);
