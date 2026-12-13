@@ -96,7 +96,7 @@ fun WorldRadioScreen(
 
     val activeTheme = remember(state.prefs.globeTheme, state.themeUserSelected, isSystemDark) {
         if (state.themeUserSelected || state.catalogLoaded) {
-            state.prefs.globeThemeEnum
+            state.prefs.resolveGlobeTheme(isSystemDark)
         } else {
             WorldRadioGlobeTheme.defaultForSystemTheme(isSystemDark)
         }

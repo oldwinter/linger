@@ -217,8 +217,17 @@ export async function applyImportedClientPreferences(
     }
   }
 
-  if (raw.world_radio && typeof raw.world_radio === "object") {
-    if (importWorldRadioPreferences(options.accountId, raw.world_radio)) {
+  const worldRadioPayload =
+    raw.world_radio && typeof raw.world_radio === "object"
+      ? raw.world_radio
+      : raw.client_preferences &&
+          typeof raw.client_preferences === "object" &&
+          !Array.isArray(raw.client_preferences) &&
+          "world_radio" in raw.client_preferences
+        ? raw
+        : undefined;
+  if (worldRadioPayload) {
+    if (importWorldRadioPreferences(options.accountId, worldRadioPayload)) {
       applied.push("world_radio");
     }
   }

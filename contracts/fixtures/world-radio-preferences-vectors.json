@@ -1,0 +1,175 @@
+{
+  "schema_version": 2,
+  "description": "Shared cross-platform Golden Fixtures for client_preferences.world_radio Web <-> Mobile bidirectional import/export parity (#1063).",
+  "canonical_v2_envelope": {
+    "schema_version": 2,
+    "client_preferences": {
+      "world_radio": {
+        "schema_version": 2,
+        "favorites": [
+          {
+            "station_uuid": "st-fip-paris",
+            "name": "FIP Paris",
+            "stream_url": "https://icecast.radiofrance.fr/fip-midfi.mp3",
+            "country_code": "FR",
+            "city": "Paris",
+            "lat": 48.8566,
+            "lon": 2.3522,
+            "https_ready": true,
+            "languages": ["fr"],
+            "tags": ["eclectic", "jazz"],
+            "bitrate": 128,
+            "codec": "MP3",
+            "saved_at_ms": 1700000000000
+          }
+        ],
+        "explored_countries": ["FR", "JP"],
+        "skip_known_languages": ["zh", "en", "fr"],
+        "language_filter_mode": "whitelist",
+        "whitelist_languages": ["ja", "is"],
+        "globe_theme": "dotscape_glass",
+        "auto_roam_minutes": 30,
+        "total_listen_minutes": 42,
+        "custom_stations": [
+          {
+            "station_uuid": "custom-zurich-jazz",
+            "name": "Zurich Jazz BYO",
+            "stream_url": "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+            "country_code": "CH",
+            "city": "Zurich",
+            "lat": 47.3769,
+            "lon": 8.5417,
+            "https_ready": true,
+            "languages": ["de"],
+            "tags": ["jazz"],
+            "bitrate": 128,
+            "codec": "MP3"
+          }
+        ]
+      }
+    }
+  },
+  "canonical_auto_theme_envelope": {
+    "schema_version": 2,
+    "client_preferences": {
+      "world_radio": {
+        "schema_version": 2,
+        "favorites": [
+          {
+            "station_uuid": "st-tokyo-fm",
+            "name": "Tokyo Midnight FM",
+            "stream_url": "https://radio.example.jp/tokyo-midnight.mp3",
+            "country_code": "JP",
+            "city": "Tokyo",
+            "lat": 35.6762,
+            "lon": 139.6503,
+            "https_ready": true
+          }
+        ],
+        "explored_countries": ["JP"],
+        "skip_known_languages": ["en"],
+        "language_filter_mode": "all",
+        "whitelist_languages": [],
+        "globe_theme": "auto",
+        "auto_roam_minutes": 60,
+        "total_listen_minutes": 18,
+        "custom_stations": []
+      }
+    }
+  },
+  "legacy_web_v1_client_preferences": {
+    "schema_version": 1,
+    "theme": "dark",
+    "language": "en",
+    "world_radio": {
+      "favorites": [
+        {
+          "id": "st-fip-paris",
+          "name": "FIP Paris",
+          "url": "https://icecast.radiofrance.fr/fip-midfi.mp3",
+          "countryCode": "FR",
+          "city": "Paris",
+          "lat": 48.8566,
+          "lon": 2.3522,
+          "languages": ["fr"],
+          "tags": ["eclectic", "jazz"],
+          "bitrate": 128,
+          "codec": "MP3",
+          "httpsReady": true,
+          "savedAtMs": 1700000000000
+        }
+      ],
+      "exploredCountries": ["FR", "JP"],
+      "skipKnownLanguages": ["zh", "en", "fr"],
+      "languageFilterMode": "learn",
+      "learnLanguages": ["ja", "is"],
+      "globeTheme": "dotscape-glass",
+      "autoRoamMinutes": 30,
+      "totalMinutes": 42,
+      "customStations": [
+        {
+          "id": "custom-zurich-jazz",
+          "name": "Zurich Jazz BYO",
+          "url": "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+          "countryCode": "CH",
+          "city": "Zurich",
+          "lat": 47.3769,
+          "lon": 8.5417,
+          "languages": ["de"],
+          "tags": ["jazz"],
+          "bitrate": 128,
+          "codec": "MP3",
+          "httpsReady": true,
+          "custom": true
+        }
+      ]
+    }
+  },
+  "legacy_mobile_v2_envelope": {
+    "schema_version": 2,
+    "client_preferences": {
+      "world_radio": {
+        "favorites": [
+          {
+            "station_uuid": "st-iceland-1",
+            "name": "RUV Ras 2",
+            "country_code": "IS",
+            "city": "Reykjavik",
+            "lat": 64.1466,
+            "lon": -21.9426,
+            "stream_url": "https://ruv-radio-live.akamaized.net/ras2.m3u8",
+            "https_ready": true
+          }
+        ],
+        "explored_countries": ["IS", "JP", "PT"],
+        "skip_known_languages": ["zh", "en"],
+        "language_filter_mode": "whitelist",
+        "whitelist_languages": ["is", "ja"],
+        "globe_theme": "porcelain_ink",
+        "auto_roam_minutes": 15,
+        "total_listen_minutes": 95,
+        "custom_stations": [
+          {
+            "station_uuid": "custom-byo",
+            "name": "My HTTPS Stream",
+            "country_code": "CH",
+            "city": "Zurich",
+            "lat": 47.3769,
+            "lon": 8.5417,
+            "stream_url": "https://stream.srg-ssr.ch/m/rsj/mp3_128",
+            "https_ready": true
+          }
+        ]
+      }
+    }
+  },
+  "invalid_payloads": [
+    {},
+    { "foo": "bar", "count": 1 },
+    { "schema_version": 2, "client_preferences": {} },
+    { "world_radio": "not-an-object" },
+    { "favorites": "not-an-array" },
+    { "favorites": [{ "bogus": true }] },
+    { "globe_theme": "neon_invalid" }
+  ]
+}
