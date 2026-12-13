@@ -2888,6 +2888,26 @@ type WikiPageDisplayState struct {
 	PublishApproved bool               `json:"publish_approved"`
 }
 
+type WikiProposal struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	OwnerActorID       string             `json:"owner_actor_id"`
+	ProposerActorID    string             `json:"proposer_actor_id"`
+	PageKey            string             `json:"page_key"`
+	Kind               string             `json:"kind"`
+	Title              string             `json:"title"`
+	TargetSection      string             `json:"target_section"`
+	Content            string             `json:"content"`
+	SourceRefs         []string           `json:"source_refs"`
+	Status             string             `json:"status"`
+	DecisionNote       string             `json:"decision_note"`
+	DecidedByActorID   pgtype.Text        `json:"decided_by_actor_id"`
+	DecidedAt          pgtype.Timestamptz `json:"decided_at"`
+	MergedAnnotationID pgtype.Text        `json:"merged_annotation_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WikiSessionSource struct {
 	WikiID    string      `json:"wiki_id"`
 	TenantID  string      `json:"tenant_id"`

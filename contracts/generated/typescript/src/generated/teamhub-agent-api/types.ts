@@ -2070,6 +2070,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/wiki/proposals": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Submit a structured, cited Personal Wiki write proposal for the bound Sponsor Human to review.
+     * @description Allows specialized Agents (from Rooms or background Tasks) to propose factual additions, claim updates, ADRs, runbooks, ideas, or corrections for the bound Sponsor's Personal Wiki without bypassing Human review or overwriting published Wiki pages directly.
+     */
+    post: operations["createAgentWikiProposal"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/agent/v1/privacy/status": {
     parameters: {
       query?: never;
@@ -3931,6 +3951,8 @@ export interface components {
       worktree?: boolean;
       /** @description Optional Git base branch or ref used when worktree is true. Defaults to the repository HEAD. */
       base_branch?: string;
+      /** @description Optional Personal Wiki context mount selector ("auto" or a project/page slug or key) to inject bounded summaries from matching published Wiki pages into the Task brief. */
+      wiki_context?: string;
     };
     /** @description The created and started delegated Task. */
     AgentCreateTaskResponse: {
@@ -3950,6 +3972,8 @@ export interface components {
       status: "running";
       /** @description True only when TeamHub recovered a prior committed invocation. */
       duplicate_request: boolean;
+      /** @description Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief. */
+      mounted_wiki_pages?: string[];
     };
     /** @description A delegated Task created by this Room's Meta. */
     AgentTaskId: string;
@@ -5742,6 +5766,46 @@ export interface components {
       code: string;
       message: string;
       findings: components["schemas"]["AgentPackageSecretFinding"][];
+    };
+    /**
+     * @description Kind of structured Personal Wiki write proposal submitted by an Agent.
+     * @enum {string}
+     */
+    AgentWikiProposalKind:
+      | "add_fact"
+      | "update_claim"
+      | "add_adr"
+      | "add_runbook"
+      | "add_idea"
+      | "correction";
+    AgentCreateWikiProposalRequest: {
+      /** @description Target Personal Wiki page key (for example projects/lingerx, adrs/river-queue, runbooks/migration-recovery, ideas/multi-agent-wiki). */
+      page_key: string;
+      kind: components["schemas"]["AgentWikiProposalKind"];
+      /** @description Concise summary title for the proposed Wiki update. */
+      title: string;
+      /** @description Optional target Markdown section heading within the page. */
+      target_section?: string;
+      /** @description Proposed factual claim, ADR, runbook step, idea, or correction in plain text or Markdown. */
+      content: string;
+      /** @description Optional citations supporting the proposal (document IDs, teamhub:// URIs, PR URLs, or commit refs). */
+      source_refs?: string[];
+    };
+    AgentWikiProposal: {
+      id: components["schemas"]["Id"];
+      page_key: string;
+      kind: components["schemas"]["AgentWikiProposalKind"];
+      title: string;
+      target_section: string;
+      content: string;
+      source_refs: string[];
+      /** @enum {string} */
+      status: "pending" | "accepted" | "rejected";
+      proposer_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+    };
+    AgentCreateWikiProposalResponse: {
+      proposal: components["schemas"]["AgentWikiProposal"];
     };
     /** @enum {string} */
     AgentPrivacyPolicyMode: "strict" | "standard" | "permissive" | "off";
@@ -10442,6 +10506,36 @@ export interface operations {
           "application/json": components["schemas"]["WikiGardenBlockedResponse"];
         };
       };
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentWikiProposal: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentCreateWikiProposalRequest"];
+      };
+    };
+    responses: {
+      /** @description Proposal queued for the Sponsor Human's review in the Personal Wiki. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCreateWikiProposalResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };

@@ -974,6 +974,37 @@ describe("specialist bot mobilization commands", () => {
     );
   });
 
+  it("normalizes task create with optional --wiki-context and renders mounted Wiki pages", async () => {
+    const create = command("task create");
+    expect(
+      (
+        await create.normalize(
+          args({
+            "--name": "Ship Wiki P1-2",
+            "--requirement":
+              "Deliver multi-agent proposals and task context mounting.",
+            "--wiki-context": "auto",
+          }),
+          reader,
+        )
+      ).input,
+    ).toEqual({
+      name: "Ship Wiki P1-2",
+      requirement: "Deliver multi-agent proposals and task context mounting.",
+      wiki_context: "auto",
+    });
+    expect(
+      renderBusinessResult("task create", {
+        accepted: true,
+        task_id: "task_2",
+        status: "running",
+        mounted_wiki_pages: ["projects/lingerx", "adrs/river-queue"],
+      }),
+    ).toBe(
+      "Task created and running\nTask ID: task_2\nMounted Wiki: projects/lingerx, adrs/river-queue",
+    );
+  });
+
   it("normalizes agent dispatch in direct and task modes and rejects invalid mode", async () => {
     const dispatch = command("agent dispatch");
     expect(dispatch.defaultTarget).toBe("room");

@@ -1,0 +1,37 @@
+createProposal:
+  post:
+    tags: [Agent Business API]
+    operationId: createAgentWikiProposal
+    summary: Submit a structured, cited Personal Wiki write proposal for the bound Sponsor Human to review.
+    description: >-
+      Allows specialized Agents (from Rooms or background Tasks) to propose factual additions,
+      claim updates, ADRs, runbooks, ideas, or corrections for the bound Sponsor's Personal Wiki
+      without bypassing Human review or overwriting published Wiki pages directly.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 15000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-proposals.yaml#/components/schemas/AgentCreateWikiProposalRequest"
+    responses:
+      "201":
+        description: Proposal queued for the Sponsor Human's review in the Personal Wiki.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-proposals.yaml#/components/schemas/AgentCreateWikiProposalResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

@@ -205,6 +205,12 @@ export const createTaskInputSchema = z
       max: 128,
       nonBlank: true,
     }).optional(),
+    wiki_context: codePointString({
+      description:
+        'Optional Personal Wiki context mount selector ("auto" or a project/page slug or key) to inject bounded excerpts from matching published Wiki pages into the Task brief.',
+      max: 120,
+      nonBlank: true,
+    }).optional(),
   })
   .strict()
   .refine(
@@ -274,6 +280,20 @@ export const createTaskOutputSchema = z
       .boolean()
       .optional()
       .describe("True only when TeamHub recovered a prior committed call."),
+    mounted_wiki_pages: z
+      .array(
+        codePointString({
+          description:
+            "Canonical Personal Wiki page key mounted into the Task brief.",
+          max: 512,
+          nonBlank: true,
+        }),
+      )
+      .max(5)
+      .optional()
+      .describe(
+        "Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief.",
+      ),
   })
   .strict()
   .describe("Successful result returned by the create_task tool.");

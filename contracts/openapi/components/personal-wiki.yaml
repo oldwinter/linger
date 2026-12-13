@@ -750,3 +750,127 @@ components:
           $ref: "./common.yaml#/components/schemas/Id"
         wiki_id:
           $ref: "./common.yaml#/components/schemas/Id"
+    WikiProposalKind:
+      type: string
+      description: Kind of structured Personal Wiki write proposal submitted by an Agent.
+      enum:
+        - add_fact
+        - update_claim
+        - add_adr
+        - add_runbook
+        - add_idea
+        - correction
+    WikiProposalStatus:
+      type: string
+      description: Review status of a Personal Wiki write proposal.
+      enum:
+        - pending
+        - accepted
+        - rejected
+    WikiProposal:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - proposer_actor_id
+        - proposer_display_name
+        - page_key
+        - kind
+        - title
+        - target_section
+        - content
+        - source_refs
+        - status
+        - decision_note
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        proposer_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        proposer_display_name:
+          type: string
+          maxLength: 200
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/WikiProposalKind"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        source_refs:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        status:
+          $ref: "#/components/schemas/WikiProposalStatus"
+        decision_note:
+          type: string
+          maxLength: 1000
+        decided_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        decided_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        merged_annotation_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    WikiProposalListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, pending_count]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiProposal"
+        pending_count:
+          type: integer
+          minimum: 0
+    DecideWikiProposalRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [accept, reject]
+          description: Accept merges the proposal as a high-priority Wiki curation annotation and requests a targeted incremental refresh; reject declines it.
+        decision_note:
+          type: string
+          maxLength: 1000
+          description: Optional owner note recorded alongside the decision.
+    DecideWikiProposalResponse:
+      type: object
+      additionalProperties: false
+      required: [proposal, refresh_queued]
+      properties:
+        proposal:
+          $ref: "#/components/schemas/WikiProposal"
+        annotation:
+          $ref: "#/components/schemas/WikiPageAnnotation"
+        refresh_queued:
+          type: boolean
+          description: True when accepting the proposal also queued a targeted Personal Wiki incremental refresh.

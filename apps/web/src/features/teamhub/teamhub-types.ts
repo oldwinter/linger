@@ -262,6 +262,16 @@ export type TeamHubIngestWikiDevSourceRequest =
   components["schemas"]["IngestWikiDevSourceRequest"];
 export type TeamHubIngestWikiDevSourceResponse =
   components["schemas"]["IngestWikiDevSourceResponse"];
+export type TeamHubWikiProposalKind = components["schemas"]["WikiProposalKind"];
+export type TeamHubWikiProposalStatus =
+  components["schemas"]["WikiProposalStatus"];
+export type TeamHubWikiProposal = components["schemas"]["WikiProposal"];
+export type TeamHubWikiProposalListResponse =
+  components["schemas"]["WikiProposalListResponse"];
+export type TeamHubDecideWikiProposalRequest =
+  components["schemas"]["DecideWikiProposalRequest"];
+export type TeamHubDecideWikiProposalResponse =
+  components["schemas"]["DecideWikiProposalResponse"];
 export type TeamHubMemoryEntry = components["schemas"]["MemoryEntry"];
 export type TeamHubExternalConnection =
   components["schemas"]["ExternalConnection"];

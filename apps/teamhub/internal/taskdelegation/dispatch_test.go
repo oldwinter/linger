@@ -44,31 +44,39 @@ func TestResolveTargetAgentID(t *testing.T) {
 
 func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
 	noWorktree := taskexecution.TaskWorktreeSpec{}
-	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""), noWorktree)
+	selfEmpty, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", ""), noWorktree, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"), noWorktree)
+	selfExplicit, err := hashCreateRequest("Audit", "Check repo", "actor_coord", resolveTargetAgentID("actor_coord", "self"), noWorktree, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree)
+	selfActor, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a", noWorktree)
+	specA, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_a", noWorktree, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b", noWorktree)
+	specB, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_spec_b", noWorktree, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWorktree, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true})
+	withWorktree, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	withWorktreeBase, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true, BaseBranch: "main"})
+	withWorktreeBase, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", taskexecution.TaskWorktreeSpec{Enabled: true, BaseBranch: "main"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWikiAuto, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "auto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withWikiProject, err := hashCreateRequest("Audit", "Check repo", "actor_coord", "actor_coord", noWorktree, "lingerx")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,6 +94,12 @@ func TestHashCreateRequestDistinguishesSpecialistTarget(t *testing.T) {
 	}
 	if bytes.Equal(withWorktree, withWorktreeBase) {
 		t.Fatal("worktree requests with different base branches must hash differently")
+	}
+	if bytes.Equal(selfEmpty, withWikiAuto) {
+		t.Fatal("wiki-context and non-wiki-context requests must hash differently")
+	}
+	if bytes.Equal(withWikiAuto, withWikiProject) {
+		t.Fatal("distinct wiki-context selectors must hash differently")
 	}
 }
 

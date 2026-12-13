@@ -61,6 +61,7 @@ type CreateInput struct {
 	Skills       []string
 	Worktree     bool
 	BaseBranch   string
+	WikiContext  string
 }
 
 // UnavailableSkillsError describes requested names outside the Agent's effective Skill set.
@@ -76,14 +77,16 @@ func (e *UnavailableSkillsError) Error() string {
 
 // CreateResult reports the created delegated Task and its executing Agent.
 type CreateResult struct {
-	TaskID          string
-	AssigneeAgentID string
-	Replay          bool
+	TaskID           string
+	AssigneeAgentID  string
+	MountedWikiPages []string
+	Replay           bool
 }
 
 type persistedCreate struct {
-	TaskID          string `json:"task_id"`
-	AssigneeAgentID string `json:"assignee_agent_id,omitempty"`
+	TaskID           string   `json:"task_id"`
+	AssigneeAgentID  string   `json:"assignee_agent_id,omitempty"`
+	MountedWikiPages []string `json:"mounted_wiki_pages,omitempty"`
 }
 
 // Service manages delegated Tasks and cross-Agent specialist dispatch.
@@ -127,6 +130,10 @@ func (s *Service) Create(
 	if err != nil {
 		return CreateResult{}, ErrInvalid
 	}
+	wikiContext, err := NormalizeWikiContextSelector(input.WikiContext)
+	if err != nil {
+		return CreateResult{}, ErrInvalid
+	}
 	if s == nil || s.pool == nil || s.contexts == nil {
 		return CreateResult{}, ErrUnavailable
 	}
@@ -138,7 +145,7 @@ func (s *Service) Create(
 		return CreateResult{}, ErrForbidden
 	}
 	assigneeActorID := resolveTargetAgentID(preflight.AgentActorID, input.AgentID)
-	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, input.Skills...)
+	requestHash, err := hashCreateRequest(input.Name, input.Requirement, preflight.AgentActorID, assigneeActorID, worktreeSpec, wikiContext, input.Skills...)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -192,14 +199,23 @@ func (s *Service) Create(
 		if err := tx.Commit(ctx); err != nil {
 			return CreateResult{}, err
 		}
-		return CreateResult{TaskID: stored.TaskID, AssigneeAgentID: storedAssignee, Replay: true}, nil
+		return CreateResult{
+			TaskID:           stored.TaskID,
+			AssigneeAgentID:  storedAssignee,
+			MountedWikiPages: stored.MountedWikiPages,
+			Replay:           true,
+		}, nil
 	}
-	taskID, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
-		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec)
+	taskID, mountedWikiPages, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, input.Name, input.Requirement,
+		"task_delegation:"+operationKey(authorization, input.InvocationID), input.Skills, worktreeSpec, wikiContext)
 	if err != nil {
 		return CreateResult{}, err
 	}
-	body, err := json.Marshal(persistedCreate{TaskID: taskID, AssigneeAgentID: assigneeActorID})
+	body, err := json.Marshal(persistedCreate{
+		TaskID:           taskID,
+		AssigneeAgentID:  assigneeActorID,
+		MountedWikiPages: mountedWikiPages,
+	})
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -210,7 +226,11 @@ func (s *Service) Create(
 	if err := tx.Commit(ctx); err != nil {
 		return CreateResult{}, err
 	}
-	return CreateResult{TaskID: taskID, AssigneeAgentID: assigneeActorID}, nil
+	return CreateResult{
+		TaskID:           taskID,
+		AssigneeAgentID:  assigneeActorID,
+		MountedWikiPages: mountedWikiPages,
+	}, nil
 }
 
 // StartInTx starts a Task for the authorized caller's own AlterEgo in the
@@ -230,7 +250,8 @@ func StartForAgentInTx(
 	authorization agentauth.Authorization,
 	assigneeActorID, name, requirement, sourceKey string,
 ) (string, error) {
-	return startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{})
+	taskID, _, err := startForAgentWithOptionsInTx(ctx, tx, authorization, assigneeActorID, name, requirement, sourceKey, nil, taskexecution.TaskWorktreeSpec{}, "")
+	return taskID, err
 }
 
 func startForAgentWithOptionsInTx(
@@ -240,23 +261,24 @@ func startForAgentWithOptionsInTx(
 	assigneeActorID, name, requirement, sourceKey string,
 	skills []string,
 	worktreeSpec taskexecution.TaskWorktreeSpec,
-) (string, error) {
+	wikiContext string,
+) (string, []string, error) {
 	name, requirement = strings.TrimSpace(name), strings.TrimSpace(requirement)
 	if name == "" || requirement == "" || utf8.RuneCountInString(name) > 120 || utf8.RuneCountInString(requirement) > 20000 {
-		return "", ErrInvalid
+		return "", nil, ErrInvalid
 	}
 	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" {
-		return "", ErrForbidden
+		return "", nil, ErrForbidden
 	}
 	assigneeActorID = resolveTargetAgentID(authorization.AgentActorID, assigneeActorID)
 	if assigneeActorID != authorization.AgentActorID && !actorIDPattern.MatchString(assigneeActorID) {
-		return "", ErrInvalid
+		return "", nil, ErrInvalid
 	}
 	queries := store.New(tx)
 	// Count and insert under the executing Agent's lock before locking the room
 	// so concurrent creates follow canonical lock order and respect the cap.
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+assigneeActorID); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	// When delegating to another Agent whose Sponsor Direct Room already exists,
 	// prelock both Rooms in canonical ID order before LockActiveRoomForMutation
@@ -268,47 +290,47 @@ func startForAgentWithOptionsInTx(
 			AgentActorID: assigneeActorID,
 		})
 		if directErr != nil && !errors.Is(directErr, pgx.ErrNoRows) {
-			return "", directErr
+			return "", nil, directErr
 		}
 		if directErr == nil && directRoomID != "" && directRoomID != authorization.RoomID {
 			if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
 				TenantID: authorization.TenantID,
 				RoomIds:  []string{authorization.RoomID, directRoomID},
 			}); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
 	if _, err := queries.LockActiveRoomForMutation(ctx, authorization.RoomID); errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrForbidden
+		return "", nil, ErrForbidden
 	} else if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	coordinator, err := queries.GetActor(ctx, store.GetActorParams{ID: authorization.AgentActorID, TenantID: authorization.TenantID})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sponsor, err := queries.GetActor(ctx, store.GetActorParams{ID: authorization.SponsorActorID, TenantID: authorization.TenantID})
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && (sponsor.Kind != "human" || !sponsor.AccountID.Valid) {
-		return "", ErrForbidden
+		return "", nil, ErrForbidden
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	assignee := coordinator
 	assigneeManagementID := authorization.AgentID
 	assigneeAgentType := authorization.AgentType
 	inheritedTaint, err := resolveExternalTaintInTx(ctx, queries, authorization, coordinator.DisplayName)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if assigneeActorID != authorization.AgentActorID {
 		if inheritedTaint.Tainted {
-			return "", fmt.Errorf("%w: cross-Agent delegation is forbidden in an external non-Owner context", ErrForbidden)
+			return "", nil, fmt.Errorf("%w: cross-Agent delegation is forbidden in an external non-Owner context", ErrForbidden)
 		}
 		resolved, resolveErr := resolveSponsorSpecialistInTx(ctx, queries, authorization, assigneeActorID)
 		if resolveErr != nil {
-			return "", resolveErr
+			return "", nil, resolveErr
 		}
 		assignee = resolved.actor
 		assigneeManagementID = resolved.agentManagementID
@@ -322,25 +344,38 @@ func startForAgentWithOptionsInTx(
 			TenantID: authorization.TenantID, AgentType: assigneeAgentType,
 		})
 		if skillErr != nil {
-			return "", skillErr
+			return "", nil, skillErr
 		}
 		selectedSkills, thinkingEffort, skillErr = selectTaskSkills(skills, effective)
 		if skillErr != nil {
-			return "", skillErr
+			return "", nil, skillErr
 		}
 	}
 	running, err := queries.CountRunningDelegatedTasksForAgent(ctx, store.CountRunningDelegatedTasksForAgentParams{
 		TenantID: authorization.TenantID, AgentActorID: assignee.ID,
 	})
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if running >= MaxRunningTasks {
-		return "", ErrLimitReached
+		return "", nil, ErrLimitReached
 	}
 	quiet, err := startedByProactiveWake(ctx, queries, authorization)
 	if err != nil {
-		return "", err
+		return "", nil, err
+	}
+	effectiveRequirement, mountedWikiPages, err := MountPersonalWikiContextInTx(
+		ctx,
+		queries,
+		authorization.TenantID,
+		sponsor.ID,
+		wikiContext,
+		name,
+		requirement,
+		inheritedTaint.Tainted,
+	)
+	if err != nil {
+		return "", nil, err
 	}
 	created, err := typedcard.CreateDelegatedTaskInTx(ctx, tx, queries, typedcard.DelegatedTaskInput{
 		TenantID:                authorization.TenantID,
@@ -351,40 +386,40 @@ func startForAgentWithOptionsInTx(
 		CoordinatorManagementID: authorization.AgentID,
 		Sponsor:                 sponsor,
 		Name:                    name,
-		Requirement:             requirement,
+		Requirement:             effectiveRequirement,
 		SelectedSkills:          selectedSkills,
 		ThinkingEffort:          thinkingEffort,
 		SourceKey:               sourceKey,
 		Quiet:                   quiet,
 	})
 	if errors.Is(err, typedcard.ErrInvalid) {
-		return "", ErrInvalid
+		return "", nil, ErrInvalid
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if worktreeSpec.Enabled {
 		if wtErr := taskexecution.AttachWorktreeSpecInTx(ctx, queries, created.TaskID, authorization.TenantID, 1, worktreeSpec); wtErr != nil {
 			if errors.Is(wtErr, taskexecution.ErrInvalid) {
-				return "", ErrInvalid
+				return "", nil, ErrInvalid
 			}
-			return "", wtErr
+			return "", nil, wtErr
 		}
 	}
 	if inheritedTaint.Tainted {
 		taintJSON, marshalErr := json.Marshal(inheritedTaint)
 		if marshalErr != nil {
-			return "", marshalErr
+			return "", nil, marshalErr
 		}
 		if err := queries.SetWorkItemExternalTaint(ctx, store.SetWorkItemExternalTaintParams{
 			ID:            created.TaskID,
 			TenantID:      authorization.TenantID,
 			ExternalTaint: taintJSON,
 		}); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
-	return created.TaskID, nil
+	return created.TaskID, mountedWikiPages, nil
 }
 
 func resolveExternalTaintInTx(
@@ -518,8 +553,8 @@ func startedByProactiveWake(ctx context.Context, queries *store.Queries, authori
 	return err == nil && source != reminder.SourceScheduled, err
 }
 
-func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, skills ...string) ([]byte, error) {
-	// Requests without cross-Agent assignment, Skills, or worktree isolation keep the same receipt hash across upgrades.
+func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string, worktreeSpec taskexecution.TaskWorktreeSpec, wikiContext string, skills ...string) ([]byte, error) {
+	// Requests without cross-Agent assignment, Skills, worktree isolation, or wiki context keep the same receipt hash across upgrades.
 	parts := []string{name, requirement}
 	crossAgent := assigneeActorID != "" && assigneeActorID != callerActorID
 	if crossAgent {
@@ -533,6 +568,9 @@ func hashCreateRequest(name, requirement, callerActorID, assigneeActorID string,
 	}
 	if worktreeSpec.Enabled {
 		parts = append(parts, "\x00worktree", worktreeSpec.BaseBranch)
+	}
+	if wikiContext != "" {
+		parts = append(parts, "\x00wiki_context", wikiContext)
 	}
 	encoded, err := json.Marshal(parts)
 	if err != nil {

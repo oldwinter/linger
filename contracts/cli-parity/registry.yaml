@@ -3145,6 +3145,20 @@ operations:
     wave: wave-2
     tier: A
     planned_cli: wiki preview
+  - method: GET
+    path: /v0/tenants/{tenantId}/personal-wiki/proposals
+    operation_id: listPersonalWikiProposals
+    domain: wiki
+    status: exempt
+    exemption_reason: ui_workflow_only
+    notes: Human Owner pending Wiki proposal review queue UI query; Agents submit proposals via teamhub wiki propose.
+  - method: POST
+    path: /v0/tenants/{tenantId}/personal-wiki/proposals/{proposalId}/decision
+    operation_id: decidePersonalWikiProposal
+    domain: wiki
+    status: exempt
+    exemption_reason: human_decider_only
+    notes: Explicit Human Owner review decision to accept or reject an Agent Wiki write proposal; autonomous Agents cannot self-approve their own proposals.
   - method: POST
     path: /v0/tenants/{tenantId}/personal-wiki/refresh
     operation_id: refreshPersonalWiki

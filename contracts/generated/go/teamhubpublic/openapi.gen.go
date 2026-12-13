@@ -1484,6 +1484,24 @@ func (e CurrentIdentityServerCapabilities) Valid() bool {
 	}
 }
 
+// Defines values for DecideWikiProposalRequestDecision.
+const (
+	Accept DecideWikiProposalRequestDecision = "accept"
+	Reject DecideWikiProposalRequestDecision = "reject"
+)
+
+// Valid indicates whether the value is a known member of the DecideWikiProposalRequestDecision enum.
+func (e DecideWikiProposalRequestDecision) Valid() bool {
+	switch e {
+	case Accept:
+		return true
+	case Reject:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for DecisionAnswerDecision.
 const (
 	DecisionAnswerApprove    DecisionAnswerDecision = "approve"
@@ -10333,43 +10351,43 @@ func (e WebhookAdapter) Valid() bool {
 
 // Defines values for WebhookDeliveryStatus.
 const (
-	Accepted           WebhookDeliveryStatus = "accepted"
-	DeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
-	Disabled           WebhookDeliveryStatus = "disabled"
-	FilteredOut        WebhookDeliveryStatus = "filtered_out"
-	PayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
-	RateLimited        WebhookDeliveryStatus = "rate_limited"
-	RoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
-	RoutedProactive    WebhookDeliveryStatus = "routed_proactive"
-	RoutedRoom         WebhookDeliveryStatus = "routed_room"
-	RoutedSubscription WebhookDeliveryStatus = "routed_subscription"
-	SignatureFailed    WebhookDeliveryStatus = "signature_failed"
+	WebhookDeliveryStatusAccepted           WebhookDeliveryStatus = "accepted"
+	WebhookDeliveryStatusDeliveryFailed     WebhookDeliveryStatus = "delivery_failed"
+	WebhookDeliveryStatusDisabled           WebhookDeliveryStatus = "disabled"
+	WebhookDeliveryStatusFilteredOut        WebhookDeliveryStatus = "filtered_out"
+	WebhookDeliveryStatusPayloadInvalid     WebhookDeliveryStatus = "payload_invalid"
+	WebhookDeliveryStatusRateLimited        WebhookDeliveryStatus = "rate_limited"
+	WebhookDeliveryStatusRoutedOnceWait     WebhookDeliveryStatus = "routed_once_wait"
+	WebhookDeliveryStatusRoutedProactive    WebhookDeliveryStatus = "routed_proactive"
+	WebhookDeliveryStatusRoutedRoom         WebhookDeliveryStatus = "routed_room"
+	WebhookDeliveryStatusRoutedSubscription WebhookDeliveryStatus = "routed_subscription"
+	WebhookDeliveryStatusSignatureFailed    WebhookDeliveryStatus = "signature_failed"
 )
 
 // Valid indicates whether the value is a known member of the WebhookDeliveryStatus enum.
 func (e WebhookDeliveryStatus) Valid() bool {
 	switch e {
-	case Accepted:
+	case WebhookDeliveryStatusAccepted:
 		return true
-	case DeliveryFailed:
+	case WebhookDeliveryStatusDeliveryFailed:
 		return true
-	case Disabled:
+	case WebhookDeliveryStatusDisabled:
 		return true
-	case FilteredOut:
+	case WebhookDeliveryStatusFilteredOut:
 		return true
-	case PayloadInvalid:
+	case WebhookDeliveryStatusPayloadInvalid:
 		return true
-	case RateLimited:
+	case WebhookDeliveryStatusRateLimited:
 		return true
-	case RoutedOnceWait:
+	case WebhookDeliveryStatusRoutedOnceWait:
 		return true
-	case RoutedProactive:
+	case WebhookDeliveryStatusRoutedProactive:
 		return true
-	case RoutedRoom:
+	case WebhookDeliveryStatusRoutedRoom:
 		return true
-	case RoutedSubscription:
+	case WebhookDeliveryStatusRoutedSubscription:
 		return true
-	case SignatureFailed:
+	case WebhookDeliveryStatusSignatureFailed:
 		return true
 	default:
 		return false
@@ -10504,19 +10522,19 @@ func (e WikiGardenPublishBlockedReason) Valid() bool {
 
 // Defines values for WikiPageAnnotationKind.
 const (
-	ArchiveExclude WikiPageAnnotationKind = "archive_exclude"
-	Correction     WikiPageAnnotationKind = "correction"
-	PinnedFact     WikiPageAnnotationKind = "pinned_fact"
+	WikiPageAnnotationKindArchiveExclude WikiPageAnnotationKind = "archive_exclude"
+	WikiPageAnnotationKindCorrection     WikiPageAnnotationKind = "correction"
+	WikiPageAnnotationKindPinnedFact     WikiPageAnnotationKind = "pinned_fact"
 )
 
 // Valid indicates whether the value is a known member of the WikiPageAnnotationKind enum.
 func (e WikiPageAnnotationKind) Valid() bool {
 	switch e {
-	case ArchiveExclude:
+	case WikiPageAnnotationKindArchiveExclude:
 		return true
-	case Correction:
+	case WikiPageAnnotationKindCorrection:
 		return true
-	case PinnedFact:
+	case WikiPageAnnotationKindPinnedFact:
 		return true
 	default:
 		return false
@@ -10538,6 +10556,57 @@ func (e WikiPageDisplayState) Valid() bool {
 	case Hidden:
 		return true
 	case Keep:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiProposalKind.
+const (
+	WikiProposalKindAddAdr      WikiProposalKind = "add_adr"
+	WikiProposalKindAddFact     WikiProposalKind = "add_fact"
+	WikiProposalKindAddIdea     WikiProposalKind = "add_idea"
+	WikiProposalKindAddRunbook  WikiProposalKind = "add_runbook"
+	WikiProposalKindCorrection  WikiProposalKind = "correction"
+	WikiProposalKindUpdateClaim WikiProposalKind = "update_claim"
+)
+
+// Valid indicates whether the value is a known member of the WikiProposalKind enum.
+func (e WikiProposalKind) Valid() bool {
+	switch e {
+	case WikiProposalKindAddAdr:
+		return true
+	case WikiProposalKindAddFact:
+		return true
+	case WikiProposalKindAddIdea:
+		return true
+	case WikiProposalKindAddRunbook:
+		return true
+	case WikiProposalKindCorrection:
+		return true
+	case WikiProposalKindUpdateClaim:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiProposalStatus.
+const (
+	WikiProposalStatusAccepted WikiProposalStatus = "accepted"
+	WikiProposalStatusPending  WikiProposalStatus = "pending"
+	WikiProposalStatusRejected WikiProposalStatus = "rejected"
+)
+
+// Valid indicates whether the value is a known member of the WikiProposalStatus enum.
+func (e WikiProposalStatus) Valid() bool {
+	switch e {
+	case WikiProposalStatusAccepted:
+		return true
+	case WikiProposalStatusPending:
+		return true
+	case WikiProposalStatusRejected:
 		return true
 	default:
 		return false
@@ -12982,6 +13051,27 @@ type CurrentIdentityServerCapabilities string
 
 // Cursor Opaque pagination cursor. Clients must not parse or modify it.
 type Cursor = string
+
+// DecideWikiProposalRequest defines model for DecideWikiProposalRequest.
+type DecideWikiProposalRequest struct {
+	// Decision Accept merges the proposal as a high-priority Wiki curation annotation and requests a targeted incremental refresh; reject declines it.
+	Decision DecideWikiProposalRequestDecision `json:"decision"`
+
+	// DecisionNote Optional owner note recorded alongside the decision.
+	DecisionNote *string `json:"decision_note,omitempty"`
+}
+
+// DecideWikiProposalRequestDecision Accept merges the proposal as a high-priority Wiki curation annotation and requests a targeted incremental refresh; reject declines it.
+type DecideWikiProposalRequestDecision string
+
+// DecideWikiProposalResponse defines model for DecideWikiProposalResponse.
+type DecideWikiProposalResponse struct {
+	Annotation *WikiPageAnnotation `json:"annotation,omitempty"`
+	Proposal   WikiProposal        `json:"proposal"`
+
+	// RefreshQueued True when accepting the proposal also queued a targeted Personal Wiki incremental refresh.
+	RefreshQueued bool `json:"refresh_queued"`
+}
 
 // DecisionAnswer defines model for DecisionAnswer.
 type DecisionAnswer struct {
@@ -23958,6 +24048,62 @@ type WikiPageDisplayStatesResponse struct {
 	States []WikiPageDisplayStateEntry `json:"states"`
 }
 
+// WikiProposal defines model for WikiProposal.
+type WikiProposal struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// DecidedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	DecidedAt *Timestamp `json:"decided_at,omitempty"`
+
+	// DecidedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecidedByActorId *Id    `json:"decided_by_actor_id,omitempty"`
+	DecisionNote     string `json:"decision_note"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Kind of structured Personal Wiki write proposal submitted by an Agent.
+	Kind WikiProposalKind `json:"kind"`
+
+	// MergedAnnotationId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MergedAnnotationId *Id `json:"merged_annotation_id,omitempty"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId Id     `json:"owner_actor_id"`
+	PageKey      string `json:"page_key"`
+
+	// ProposerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ProposerActorId     Id       `json:"proposer_actor_id"`
+	ProposerDisplayName string   `json:"proposer_display_name"`
+	SourceRefs          []string `json:"source_refs"`
+
+	// Status Review status of a Personal Wiki write proposal.
+	Status        WikiProposalStatus `json:"status"`
+	TargetSection string             `json:"target_section"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	Title    string `json:"title"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiProposalKind Kind of structured Personal Wiki write proposal submitted by an Agent.
+type WikiProposalKind string
+
+// WikiProposalListResponse defines model for WikiProposalListResponse.
+type WikiProposalListResponse struct {
+	Items        []WikiProposal `json:"items"`
+	PendingCount int            `json:"pending_count"`
+}
+
+// WikiProposalStatus Review status of a Personal Wiki write proposal.
+type WikiProposalStatus string
+
 // WikiSyncLinkFormat Link format for exported Markdown files (standard relative Markdown or Obsidian [[WikiLink]]).
 type WikiSyncLinkFormat string
 
@@ -25072,6 +25218,12 @@ type GetPersonalWikiPreviewParams struct {
 	RefreshId string `form:"refresh_id" json:"refresh_id"`
 }
 
+// ListPersonalWikiProposalsParams defines parameters for ListPersonalWikiProposals.
+type ListPersonalWikiProposalsParams struct {
+	Status  *WikiProposalStatus `form:"status,omitempty" json:"status,omitempty"`
+	PageKey *string             `form:"page_key,omitempty" json:"page_key,omitempty"`
+}
+
 // SearchPersonalWikiParams defines parameters for SearchPersonalWiki.
 type SearchPersonalWikiParams struct {
 	// Q Search query string, trimmed before matching.
@@ -25810,6 +25962,9 @@ type PutPersonalWikiGardenPublishApprovalsJSONRequestBody = PutWikiGardenPublish
 
 // CreatePersonalWikiGardenSnapshotJSONRequestBody defines body for CreatePersonalWikiGardenSnapshot for application/json ContentType.
 type CreatePersonalWikiGardenSnapshotJSONRequestBody = CreateWikiGardenSnapshotRequest
+
+// DecidePersonalWikiProposalJSONRequestBody defines body for DecidePersonalWikiProposal for application/json ContentType.
+type DecidePersonalWikiProposalJSONRequestBody = DecideWikiProposalRequest
 
 // RefreshPersonalWikiJSONRequestBody defines body for RefreshPersonalWiki for application/json ContentType.
 type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest

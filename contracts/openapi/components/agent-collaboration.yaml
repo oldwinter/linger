@@ -1113,6 +1113,13 @@ components:
           description: >-
             Optional Git base branch or ref used when worktree is true. Defaults
             to the repository HEAD.
+        wiki_context:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: >-
+            Optional Personal Wiki context mount selector ("auto" or a project/page slug or key)
+            to inject bounded summaries from matching published Wiki pages into the Task brief.
     AgentCreateTaskResponse:
       type: object
       description: The created and started delegated Task.
@@ -1140,6 +1147,14 @@ components:
         duplicate_request:
           type: boolean
           description: True only when TeamHub recovered a prior committed invocation.
+        mounted_wiki_pages:
+          type: array
+          maxItems: 5
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+          description: Canonical page keys of published Personal Wiki pages auto-mounted into the Task brief.
     AgentDispatchRequest:
       type: object
       description: >-

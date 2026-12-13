@@ -346,6 +346,8 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/personal-wiki/dev-sources/policy", nil, session, a.getPersonalWikiDevSourcePolicy),
 		route(http.MethodPut, "/v0/tenants/:tenantId/personal-wiki/dev-sources/policy", nil, session, a.putPersonalWikiDevSourcePolicy),
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/dev-sources", nil, session, a.ingestPersonalWikiDevSource),
+		route(http.MethodGet, "/v0/tenants/:tenantId/personal-wiki/proposals", httpapi.ListPersonalWikiProposalsParams{}, session, a.listPersonalWikiProposals),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/proposals/:proposalId/decision", nil, session, a.decidePersonalWikiProposal),
 		route(http.MethodGet, "/v0/tenants/:tenantId/inbox/needs-you", httpapi.GetNeedsYouInboxParams{}, session, a.getNeedsYouInbox),
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/snooze", nil, session, a.snoozeNeedsYouInboxItem),
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/unsnooze", nil, session, a.unsnoozeNeedsYouInboxItem),

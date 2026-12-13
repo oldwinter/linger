@@ -380,14 +380,26 @@ export function renderBusinessResult(command: string, result: Json): string {
   }
   if (command.startsWith("knowledge ")) return knowledge(command, result);
   if (command === "task check") return taskCheck(result);
-  if (command === "task create")
+  if (command === "task create") {
+    const mountedPages = Array.isArray(result.mounted_wiki_pages)
+      ? result.mounted_wiki_pages
+          .filter(
+            (item): item is string =>
+              typeof item === "string" && item.trim().length > 0,
+          )
+          .map((item) => singleLine(item))
+      : [];
     return [
       result.duplicate_request
         ? "Task already created"
         : "Task created and running",
       `Task ID: ${String(result.task_id)}`,
       ...optionalLine("Assignee", result.assignee_agent_id),
+      ...(mountedPages.length > 0
+        ? [`Mounted Wiki: ${mountedPages.join(", ")}`]
+        : []),
     ].join("\n");
+  }
   if (command === "task send")
     return [
       result.duplicate_request
