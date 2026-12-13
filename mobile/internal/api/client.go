@@ -62,12 +62,14 @@ type ErrorDetail struct {
 
 // APIError represents the structured error envelope returned by TeamHub and Companion Gateway.
 type APIError struct {
-	RetryAfter time.Time `json:"-"`
-	StatusCode int
-	Code       string          `json:"code"`
-	Message    string          `json:"message"`
-	RequestID  string          `json:"request_id,omitempty"`
-	Details    json.RawMessage `json:"details,omitempty"`
+	RetryAfter  time.Time `json:"-"`
+	StatusCode  int
+	Code        string          `json:"code"`
+	Message     string          `json:"message"`
+	RequestID   string          `json:"request_id,omitempty"`
+	DriftedKeys []string        `json:"drifted_keys,omitempty"`
+	Retryable   bool            `json:"retryable,omitempty"`
+	Details     json.RawMessage `json:"details,omitempty"`
 }
 
 func (e *APIError) Error() string {

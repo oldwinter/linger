@@ -579,6 +579,7 @@ data class OpsComputeSnapshotDto(
     @SerialName("local_models") val localModels: LocalModelsViewDto? = null,
     @SerialName("model_source") val modelSource: ModelSourceViewDto? = null,
     @SerialName("system_telemetry") val systemTelemetry: SystemTelemetryViewDto? = null,
+    @SerialName("local_health") val localHealth: LocalHealthOverviewDto? = null,
     @SerialName("usage_summary") val usageSummary: TenantUsageSummaryDto? = null,
     @SerialName("companion_status") val companionStatus: CompanionStatusDto? = null,
     @SerialName("companion_health") val companionHealth: CompanionHealthDto? = null,

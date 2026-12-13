@@ -59,7 +59,7 @@ func (r *Runtime) dispatchTelemetryAction(
 		data, code, err := r.handleOpsTelemetrySystem(ctx, payload)
 		return data, code, true, err
 	default:
-		return nil, "", false, nil
+		return r.dispatchLocalHealthAction(ctx, actionType, payload)
 	}
 }
 
