@@ -60,7 +60,7 @@ export const agentPackageMessages = defineMessages("agentPackage", {
   includeMyRulesHint: "Active proactive guidelines and saved rule clues.",
   includeAccountSettings: "Account global preferences",
   includeAccountSettingsHint:
-    "Account bio, Voice & Read aloud settings, background model routes, Privacy Airlock policy, and local UI preferences (theme, language, interface mode, navigation, notifications, prevent sleep).",
+    "Account bio, Voice & Read aloud settings, background model routes, Privacy Airlock policy, and local UI preferences (theme, language, interface mode, navigation, notifications, prevent sleep, World Radio favorites & atlas).",
 
   // Export: Security & packaging
   securityHeading: "Security & packaging",

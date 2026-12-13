@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import type { TeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { useOptionalVoiceControl } from "@/features/rooms/voice-control/voice-control-context";
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { tryAcquireVoicePublisherLease } from "@/features/rooms/voice-control/voice-publisher-lease";
 import {
   VoiceModeController,
@@ -260,6 +261,7 @@ export function runVoiceModeSession({
     onLive(undefined);
   };
   const acquireMicrophone = async () => {
+    pauseBotFmForExclusiveAudio();
     const control = hardware();
     if (control?.acquireComposerMicrophone)
       return control.acquireComposerMicrophone({

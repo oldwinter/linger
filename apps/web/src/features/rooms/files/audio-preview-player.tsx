@@ -6,6 +6,10 @@ import {
 import { useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
+import {
+  pauseBotFmForExclusiveAudio,
+  registerBotFmExclusiveAudioListener,
+} from "@/features/bot-fm/store";
 import { useT } from "@/i18n/use-translation";
 import { filePreviewMessages as m } from "./file-preview.messages";
 
@@ -115,6 +119,15 @@ export function AudioPreviewPlayer({
     setTime(audio.currentTime);
   };
 
+  useEffect(() => {
+    return registerBotFmExclusiveAudioListener(() => {
+      const audio = audioRef.current;
+      if (audio && !audio.paused) {
+        audio.pause();
+      }
+    });
+  }, []);
+
   const togglePlayback = async () => {
     const audio = audioRef.current;
     if (!audio) return;
@@ -122,6 +135,7 @@ export function AudioPreviewPlayer({
       audio.pause();
       return;
     }
+    pauseBotFmForExclusiveAudio();
     setPlayError(false);
     try {
       await audio.play();

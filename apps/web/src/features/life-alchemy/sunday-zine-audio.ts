@@ -1,3 +1,4 @@
+import { pauseBotFmForExclusiveAudio } from "@/features/bot-fm/store";
 import { createVoiceCompanionClient } from "@/features/voice-companion/api";
 import {
   bytesToBase64,
@@ -84,6 +85,8 @@ export async function startLocalVoiceCapture(options: {
   if (!isLocalVoiceRecordingSupported()) {
     return { errorCode: "unsupported", started: false };
   }
+
+  pauseBotFmForExclusiveAudio();
 
   let stream: MediaStream;
   try {

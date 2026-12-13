@@ -24,6 +24,11 @@ import {
   readRoomSidebarOrganization,
   writeRoomSidebarOrganization,
 } from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
+import type { ExportedWorldRadioPreferences } from "@/features/world-radio/types";
+import {
+  exportWorldRadioPreferences,
+  importWorldRadioPreferences,
+} from "@/features/world-radio/world-radio-storage";
 import { getLanguage, isLanguage, setLanguage } from "@/i18n/language";
 
 export interface ExportedClientPreferences extends Record<string, unknown> {
@@ -35,6 +40,7 @@ export interface ExportedClientPreferences extends Record<string, unknown> {
   sidebar_sort_mode?: "default" | "running-first" | "manual";
   desktop_prevent_sleep?: boolean;
   desktop_notification_pause_until?: string;
+  world_radio?: ExportedWorldRadioPreferences;
 }
 
 interface DesktopSettingsBridge {
@@ -78,6 +84,10 @@ export async function collectClientPreferences(options: {
     if (pauseUntil) {
       collected.desktop_notification_pause_until = pauseUntil;
     }
+    const worldRadio = exportWorldRadioPreferences(accountId);
+    if (worldRadio) {
+      collected.world_radio = worldRadio;
+    }
   }
 
   const desktopSettings = desktopSettingsBridge();
@@ -102,7 +112,21 @@ export type RestoredClientPreferenceKey =
   | "primary_nav"
   | "sidebar_sort_mode"
   | "desktop_prevent_sleep"
-  | "desktop_notification_pause";
+  | "desktop_notification_pause"
+  | "world_radio";
+
+export const CLIENT_PREFERENCE_DISPLAY_LABELS: Readonly<
+  Record<RestoredClientPreferenceKey, string>
+> = {
+  theme: "Theme",
+  language: "Language",
+  interface_mode: "Interface mode",
+  primary_nav: "Navigation",
+  sidebar_sort_mode: "Sidebar order",
+  desktop_prevent_sleep: "Prevent sleep",
+  desktop_notification_pause: "Notification pause",
+  world_radio: "World Radio favorites & atlas",
+};
 
 /**
  * Safely applies non-secret UI preferences returned in
@@ -185,6 +209,12 @@ export async function applyImportedClientPreferences(
       } catch {
         // Optional Desktop bridge call.
       }
+    }
+  }
+
+  if (raw.world_radio && typeof raw.world_radio === "object") {
+    if (importWorldRadioPreferences(options.accountId, raw.world_radio)) {
+      applied.push("world_radio");
     }
   }
 

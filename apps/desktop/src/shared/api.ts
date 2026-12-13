@@ -77,6 +77,8 @@ export type {
   DesktopPinnedCardsApi,
   PinnedCardSizePreset,
 };
+import { WORLD_RADIO_IPC, type WorldRadioDesktopApi } from "./world-radio.js";
+export type * from "./world-radio.js";
 
 export type DesktopThemePreference = "system" | "light" | "dark";
 export type DesktopInterfaceMode = "simple" | "expert";
@@ -127,6 +129,10 @@ export interface DesktopSettings {
 
 export const DEFAULT_QUICK_NOTE_ACCELERATOR = "CommandOrControl+Alt+Shift+N";
 export const DEFAULT_QUICK_PANEL_ACCELERATOR = "CommandOrControl+Alt+Space";
+export const DEFAULT_WORLD_RADIO_NEXT_ACCELERATOR =
+  "CommandOrControl+Alt+Shift+R";
+export const DEFAULT_WORLD_RADIO_TOGGLE_ACCELERATOR =
+  "CommandOrControl+Alt+Shift+P";
 export const DEFAULT_QUICK_ASK_REASONING_EFFORT = "low";
 
 const REASONING_EFFORT_PREFERENCE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,19}$/u;
@@ -155,12 +161,16 @@ export interface DesktopGlobalShortcutBindingPatch {
 export interface DesktopQuickNoteShortcutState extends DesktopGlobalShortcutBindingState {
   readonly quickPanel: DesktopGlobalShortcutBindingState;
   readonly quickAskReasoningEffort: string;
+  readonly worldRadioNext?: DesktopGlobalShortcutBindingState;
+  readonly worldRadioToggle?: DesktopGlobalShortcutBindingState;
 }
 
 export interface DesktopQuickNoteShortcutPatch extends DesktopGlobalShortcutBindingPatch {
   readonly quickPanel?: DesktopGlobalShortcutBindingPatch;
   // Pass "default" or null to follow Another Me's primary reasoning effort.
   readonly quickAskReasoningEffort?: string | null;
+  readonly worldRadioNext?: DesktopGlobalShortcutBindingPatch;
+  readonly worldRadioToggle?: DesktopGlobalShortcutBindingPatch;
 }
 
 export interface DesktopPocketNoteUpdateEvent {
@@ -1063,6 +1073,7 @@ export interface LingerDesktopApi {
   };
   // LingerX onboarding-lx
   readonly onboardingLx?: DesktopOnboardingLxApi;
+  readonly worldRadio?: WorldRadioDesktopApi;
 }
 
 export interface DesktopLocalGatewayDisclosure {
@@ -1464,6 +1475,7 @@ export const IPC = {
   companionSaveRecoveryKit: "companion.save-recovery-kit",
   companionGetSettings: "companion.get-settings",
   companionUpdateSettings: "companion.update-settings",
+  ...WORLD_RADIO_IPC,
   airgapState: "desktop.airgap.state",
   airgapSet: "desktop.airgap.set",
   airgapStateEvent: "desktop.airgap.state.event",

@@ -34,40 +34,6 @@ func (s *AppStore) resetHelpersStateLocked() {
 	s.helperRestoreInFlight = map[string]bool{}
 }
 
-func (s *AppStore) beginRefreshAttempt() (*api.Client, uint64, uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.client == nil {
-		return nil, s.connGen, 0
-	}
-	s.refreshSeq++
-	return s.client, s.connGen, s.refreshSeq
-}
-
-func (s *AppStore) isRefreshSuperseded(connGen uint64, client *api.Client, seq uint64) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.connGen != connGen || s.client != client || seq < s.appliedRefreshSeq
-}
-
-func (s *AppStore) preserveUnloadedHelperSlicesLocked(
-	tenantID string,
-	agentsLoaded, workItemsLoaded bool,
-	agents, allAgents *[]api.TenantAgent,
-	workItems *[]api.WorkItem,
-) {
-	if tenantID != s.tenantID {
-		return
-	}
-	if !agentsLoaded {
-		*agents = append([]api.TenantAgent(nil), s.agents...)
-		*allAgents = append([]api.TenantAgent(nil), s.allHelperAgents...)
-	}
-	if !workItemsLoaded {
-		*workItems = append([]api.WorkItem(nil), s.workItems...)
-	}
-}
-
 // AgentConfigurationRevision returns the latest known configuration revision
 // for agentID across both active and archived helper agents (defaulting to 1).
 func (s *AppStore) AgentConfigurationRevision(agentID string) int64 {

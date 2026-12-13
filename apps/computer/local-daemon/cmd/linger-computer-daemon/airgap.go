@@ -35,11 +35,18 @@ func (c *controlController) SetAirgap(_ context.Context, req daemonctl.AirgapReq
 	if source == "" {
 		source = "cli"
 	}
-	return airgap.SetEnabled(req.Enabled, source, true)
+	snap, err := airgap.SetEnabled(req.Enabled, source, true)
+	if err == nil && c.daemon != nil {
+		c.daemon.SetWorldRadioAirGapped(req.Enabled)
+	}
+	return snap, err
 }
 
 func (c *controlController) applyAirgapFromDesktop(enabled bool, source string) error {
 	_, err := airgap.SetEnabled(enabled, source, false)
+	if err == nil && c.daemon != nil {
+		c.daemon.SetWorldRadioAirGapped(enabled)
+	}
 	return err
 }
 

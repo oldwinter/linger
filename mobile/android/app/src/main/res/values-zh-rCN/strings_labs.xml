@@ -16,8 +16,8 @@
     <string name="labs_feature_tear_off_desc">在消息菜单中撕下通勤简报，并在「更多」中显示悬浮卡片墙；关闭不会删除已有卡片。</string>
     <string name="labs_feature_local_jury_title">脑洞陪审团（/jury）</string>
     <string name="labs_feature_local_jury_desc">在聊天中输入 /jury 发起本地多角色表决；关闭后历史裁决卡仍可正常阅读。</string>
-    <string name="labs_feature_briefing_title">通勤每日早报</string>
-    <string name="labs_feature_briefing_desc">在「更多」中显示每日早报语音伴侣入口。</string>
+    <string name="labs_feature_briefing_title">通勤每日早报与世界电台</string>
+    <string name="labs_feature_briefing_desc">在「更多」中解锁每日早报语音伴侣与世界电台入口。</string>
     <string name="labs_feature_instant_replay_title">刚才那一下（重连诊断复演）</string>
     <string name="labs_feature_instant_replay_desc">在群聊中录制并导出断网重连去重观测记录，用于排查投递异常。</string>
 </resources>

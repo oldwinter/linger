@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 @import "./visual-theme.css";
 @source "../**/*.{ts,tsx}";
+@source not "../features/world-radio";
 @source "../../index.html";
 @source not "../**/*.test.*";
 @source not "../**/*.spec.*";

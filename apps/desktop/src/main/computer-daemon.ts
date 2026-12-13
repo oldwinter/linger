@@ -689,6 +689,19 @@ export class ComputerDaemonModule implements Module {
     this.#send(this.#child, { type: "computer_use.stop_all" });
   }
 
+  // Reports whether a live daemon bridge connection is currently attached.
+  isBridgeConnected(): boolean {
+    return this.#child !== undefined;
+  }
+
+  // Forwards Desktop air-gap mode to local-daemon's World Radio gateway when connected.
+  setWorldRadioAirGapped(enabled: boolean): boolean {
+    return this.#send(this.#child, {
+      type: "world_radio.set_air_gapped",
+      enabled,
+    });
+  }
+
   // Engages a reversible admission drain fence on the live Daemon so active
   // work finishes while new Runs pause cleanly until the update installs.
   enterUpdateDrain(
@@ -1489,6 +1502,7 @@ export class ComputerDaemonModule implements Module {
       : undefined;
     this.#attachedBridgeProtocolVersion = reportedProtocol;
     this.#wireChildExit(attached);
+    this.#ctx?.bus.emit("computer.bridge_connected");
     liveForward = true;
     for (const line of buffered.splice(0)) {
       if (this.#child !== attached) break;
@@ -1702,6 +1716,7 @@ export class ComputerDaemonModule implements Module {
       this.#send(child, { type: "hello", features: DAEMON_FEATURES });
     child.onLine((line) => this.#handleChildLine(child, line));
     this.#wireChildExit(child);
+    ctx.bus.emit("computer.bridge_connected");
   }
 
   #handleChildLine(child: DaemonChild, line: string): void {

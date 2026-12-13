@@ -7,17 +7,21 @@ import {
   VolumeHighIcon,
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useRef } from "react";
-import { Link, useLocation } from "react-router";
+import { lazy, Suspense, useEffect, useRef } from "react";
+import { Link, useLocation, useNavigate } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
-import { useExperimentalFeature } from "@/features/labs/use-labs";
+import {
+  useExperimentalFeature,
+  useExperimentalFeaturesControl,
+} from "@/features/labs/use-labs";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { useT } from "@/i18n/use-translation";
 
 import { botFmMessages as m } from "./bot-fm.messages";
 import {
   dismissBotFmBar,
+  isWorldRadioPlaybackActive,
   resetBotFmSession,
   resumeSuspendedBotFm,
   toggleBotFm,
@@ -25,6 +29,12 @@ import {
   useBotFmState,
 } from "./store";
 import { useBotFmEvents } from "./use-bot-fm-events";
+
+const LazyWorldRadioMiniBarEnhancement = lazy(() =>
+  import("@/features/world-radio/world-radio-mini-bar-strip").then((mod) => ({
+    default: mod.WorldRadioMiniBarEnhancement,
+  })),
+);
 
 export interface BotFmMiniBarProps {
   readonly tenantId: string;
@@ -35,9 +45,9 @@ export interface BotFmMiniBarProps {
 const EMPTY_ROOMS: readonly TeamHubRoomListItem[] = [];
 
 /**
- * Lightweight cross-Room persistent Bot FM mini audio bar mounted in the
- * authenticated Room shell. Keeps audio running smoothly while navigating
- * between Rooms and dynamically imports Web Audio synthesis only on Play.
+ * Lightweight cross-Room persistent Bot FM & World Radio mini audio bar mounted
+ * in the authenticated Room shell. Keeps audio running smoothly while navigating
+ * between Rooms and dynamically imports Web Audio / World Radio chunks only on use.
  */
 export function BotFmMiniBar(props: BotFmMiniBarProps) {
   const enabled = useExperimentalFeature("voice-companion-bot-fm");
@@ -57,8 +67,30 @@ function BotFmMiniBarActive({
 }: BotFmMiniBarProps) {
   const t = useT();
   const location = useLocation();
+  const navigate = useNavigate();
   const botFm = useBotFmState();
+  const labs = useExperimentalFeaturesControl();
   const prevTenantIdRef = useRef(tenantId);
+
+  // Lazily register World Radio Desktop IPC (shortcuts, tray submenu, power pause)
+  // whenever Labs `voice-companion-bot-fm` is enabled, with 0 B initial-entry cost.
+  useEffect(() => {
+    let cancelled = false;
+    void import("@/features/world-radio/store").then((mod) => {
+      if (cancelled) return;
+      mod.initWorldRadioSession({
+        accountId: labs.accountId,
+        labEnabled: true,
+        onOpenStageCommand: (breakMinutes) => {
+          const suffix = breakMinutes ? `?break=${breakMinutes}` : "";
+          void navigate(`/t/${encodeURIComponent(tenantId)}/radio${suffix}`);
+        },
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [labs.accountId, navigate, tenantId]);
 
   // Stop audio and clear session notices when switching tenants or leaving the
   // authenticated Room shell (logout, 401 redirect, or unmount).
@@ -75,26 +107,55 @@ function BotFmMiniBarActive({
     };
   }, []);
 
+  // Wake World Radio lazily on Cmd+K quick commands even before the bar is shown.
+  useEffect(() => {
+    const onToggle = () => {
+      void import("@/features/world-radio/store").then((mod) =>
+        mod.toggleWorldRadioPlayback(),
+      );
+    };
+    const onRoam = () => {
+      void import("@/features/world-radio/store").then((mod) =>
+        mod.roamNextWorldRadioStation({ playStatic: true }),
+      );
+    };
+    window.addEventListener("linger:world-radio-toggle", onToggle);
+    window.addEventListener("linger:world-radio-roam", onRoam);
+    return () => {
+      window.removeEventListener("linger:world-radio-toggle", onToggle);
+      window.removeEventListener("linger:world-radio-roam", onRoam);
+    };
+  }, []);
+
   useBotFmEvents({
     tenantId,
     rooms,
     needsYouCount,
   });
 
+  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
+  const isOnRadioStage =
+    normalizedPathname === `/t/${encodeURIComponent(tenantId)}/radio` ||
+    normalizedPathname === `/t/${tenantId}/radio`;
+
+  const worldRadioActive =
+    botFm.worldRadioActive || isWorldRadioPlaybackActive();
   const shouldShowBar =
     botFm.enabled ||
+    worldRadioActive ||
     botFm.audioStatus === "suspended" ||
     (botFm.hasActiveSession && !botFm.barDismissed);
-  if (!shouldShowBar) {
+  if (!shouldShowBar || isOnRadioStage) {
     return null;
   }
 
   const briefingBasePath = `/t/${encodeURIComponent(tenantId)}/briefing`;
   const briefingHref = `${briefingBasePath}?tab=bot-fm`;
-  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
   const isOnBriefingPage =
     normalizedPathname === briefingBasePath ||
     normalizedPathname === `/t/${tenantId}/briefing`;
+
+  const isPlayingAny = botFm.enabled || worldRadioActive;
 
   const statusText =
     botFm.audioStatus === "suspended"
@@ -103,28 +164,36 @@ function BotFmMiniBarActive({
         ? t(m.statusUnsupported)
         : botFm.djSpeaking && botFm.lastDjDropText
           ? `${t(m.statusDjSpeaking)} · ${botFm.lastDjDropText}`
-          : botFm.muted && botFm.enabled
+          : botFm.muted && isPlayingAny
             ? t(m.statusMuted)
-            : botFm.enabled
+            : isPlayingAny
               ? (botFm.lastEvent?.label ?? t(m.statusOnAir))
               : botFm.hasActiveSession
                 ? t(m.statusPaused)
                 : t(m.statusOff);
 
+  const handlePrimaryPlayPause = () => {
+    if (worldRadioActive) {
+      void import("@/features/world-radio/store").then((mod) =>
+        mod.toggleWorldRadioPlayback(),
+      );
+      return;
+    }
+    void toggleBotFm();
+  };
+
   return (
     <section
       aria-label={t(m.miniBarLabel)}
       className="flex min-h-11 shrink-0 items-center gap-1.5 border-t border-app-border bg-app-surface px-2.5 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none"
-      data-bot-fm-status={botFm.audioStatus}
+      data-bot-fm-status={worldRadioActive ? "playing" : botFm.audioStatus}
       data-testid="bot-fm-mini-bar"
     >
       <button
-        aria-label={botFm.enabled ? t(m.pauseButton) : t(m.playButton)}
+        aria-label={isPlayingAny ? t(m.pauseButton) : t(m.playButton)}
         className="group flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         data-voice-risk="confirm"
-        onClick={() => {
-          void toggleBotFm();
-        }}
+        onClick={handlePrimaryPlayPause}
         type="button"
       >
         <span
@@ -132,8 +201,8 @@ function BotFmMiniBarActive({
           className="flex size-8 items-center justify-center rounded-full bg-app-action text-app-action-foreground transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) group-hover:bg-app-action-hover motion-reduce:transition-none"
         >
           <Icon
-            className={botFm.enabled ? undefined : "translate-x-px"}
-            icon={botFm.enabled ? PauseIcon : PlayIcon}
+            className={isPlayingAny ? undefined : "translate-x-px"}
+            icon={isPlayingAny ? PauseIcon : PlayIcon}
             size={14}
           />
         </span>
@@ -153,26 +222,47 @@ function BotFmMiniBarActive({
         />
       </button>
 
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="inline-flex shrink-0 items-center gap-1 font-medium text-app-ink">
-          <Icon icon={HeadphonesIcon} size={13} />
-          <span>{t(m.brandTitle)}</span>
-        </span>
-        {botFm.audioStatus === "suspended" ? (
-          <button
-            className="inline-flex min-h-8 cursor-pointer items-center rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1 text-xs font-medium text-(--app-status-warning-text) transition-colors duration-(--app-micro-duration) hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-            data-voice-risk="confirm"
-            onClick={() => {
-              void resumeSuspendedBotFm();
-            }}
-            type="button"
-          >
-            {t(m.tapToEnableAudio)}
-          </button>
-        ) : (
-          <span className="min-w-0 truncate text-app-muted">{statusText}</span>
-        )}
-      </div>
+      {worldRadioActive && !isOnRadioStage ? (
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <Suspense fallback={null}>
+            <LazyWorldRadioMiniBarEnhancement
+              accountId={labs.accountId}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        </div>
+      ) : (
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="inline-flex shrink-0 items-center gap-1 font-medium text-app-ink">
+            <Icon icon={HeadphonesIcon} size={13} />
+            <span>{t(m.brandTitle)}</span>
+          </span>
+          {botFm.audioStatus === "suspended" ? (
+            <button
+              className="inline-flex min-h-8 cursor-pointer items-center rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1 text-xs font-medium text-(--app-status-warning-text) transition-colors duration-(--app-micro-duration) hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+              data-voice-risk="confirm"
+              onClick={() => {
+                void resumeSuspendedBotFm();
+              }}
+              type="button"
+            >
+              {t(m.tapToEnableAudio)}
+            </button>
+          ) : (
+            <span className="min-w-0 truncate text-app-muted">
+              {statusText}
+            </span>
+          )}
+          {!isOnRadioStage ? (
+            <Suspense fallback={null}>
+              <LazyWorldRadioMiniBarEnhancement
+                accountId={labs.accountId}
+                tenantId={tenantId}
+              />
+            </Suspense>
+          ) : null}
+        </div>
+      )}
 
       {!isOnBriefingPage ? (
         <Link
@@ -184,7 +274,7 @@ function BotFmMiniBarActive({
         </Link>
       ) : null}
 
-      {!botFm.enabled ? (
+      {!isPlayingAny ? (
         <button
           aria-label={t(m.hideBarButton)}
           className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"

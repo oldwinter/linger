@@ -130,6 +130,15 @@ val voicePackTargetAbi: String = providers
     .filter { it.isNotEmpty() }
     .getOrElse("arm64-v8a")
 
+// Build-time App Store 5.2.3 guard:
+// - true (default): enables bundled curated public HTTPS radio directory alongside BYO HTTPS streams.
+// - false: disables public catalog and allows user BYO HTTPS M3U/stream URLs only.
+val enablePublicRadioDirectory: Boolean = providers
+    .gradleProperty("linger.enablePublicRadioDirectory")
+    .orElse(providers.gradleProperty("ENABLE_PUBLIC_RADIO_DIRECTORY"))
+    .map { !it.trim().equals("false", ignoreCase = true) }
+    .getOrElse(true)
+
 val voiceNativeLibExcludes = listOf(
     "**/liblkjingle_peerconnection_so.so",
     "**/liblivekit_ffi.so",
@@ -164,6 +173,7 @@ android {
             "VOICE_PACK_BASE_URL",
             "\"${voicePackBaseUrl.escapeBuildConfig()}\"",
         )
+        buildConfigField("boolean", "ENABLE_PUBLIC_RADIO_DIRECTORY", enablePublicRadioDirectory.toString())
 
         vectorDrawables {
             useSupportLibrary = false
@@ -333,6 +343,12 @@ dependencies {
 
     // Native LiveKit WebRTC SDK for Live Voice microphone streaming (16 KB ELF aligned).
     implementation(libs.livekit.android)
+
+    // Pure Java/Kotlin Media3 ExoPlayer + MediaSession for World Radio HTTPS audio streaming.
+    implementation(libs.androidx.media3.common)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.session)
 
     testImplementation(libs.junit)
 }

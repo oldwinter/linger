@@ -80,7 +80,7 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeatureDefinition[] = [
     platforms: ["web", "desktop", "android"],
     routeSuffix: "/briefing",
     navItemId: "briefing",
-    jumpPlaceIds: ["briefing"],
+    jumpPlaceIds: ["briefing", "radio"],
   },
   {
     id: "instant-replay",

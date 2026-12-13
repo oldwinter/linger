@@ -139,6 +139,7 @@ import {
   MIN_PINNED_CARD_OPACITY,
 } from "../shared/pinned-cards.js";
 import type { DesktopPinnedCardsHost } from "./pinned-cards.js";
+import { registerWorldRadioIpc } from "./world-radio/ipc.js";
 
 export interface DesktopMobileCompanionHost {
   state(): MobileCompanionState;
@@ -340,6 +341,8 @@ const shortcutsPatchInput = shortcutBindingPatchInput
           ),
       ])
       .optional(),
+    worldRadioNext: shortcutBindingPatchInput.optional(),
+    worldRadioToggle: shortcutBindingPatchInput.optional(),
   })
   .strict();
 
@@ -526,6 +529,7 @@ export class DesktopIpcModule implements Module {
     "ReleaseOrchestrator",
     "HerdrCoreBridge",
     "PinnedCards",
+    "WorldRadio",
   ];
   readonly #badge: DesktopBadgeHost | undefined;
   readonly #defaultDisplayName: string;
@@ -1536,6 +1540,9 @@ export class DesktopIpcModule implements Module {
     );
     // LingerX onboarding-lx
     registerOnboardingLxDesktopIpc(handle, ctx);
+    this.#unsubscribe.push(
+      registerWorldRadioIpc({ handle: handleMainFrame, sendToWindow, ctx }),
+    );
   }
 
   async stop(): Promise<void> {

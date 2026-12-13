@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { DEFAULT_WORLD_RADIO_STATE } from "../shared/world-radio.js";
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { translator } from "../i18n/language.js";
 import {
@@ -1319,6 +1320,113 @@ describe("the tray in Chinese", () => {
       kind: "action",
       action: "drain-background-engine",
       label: zhCN.tray.deferredEngineDrainAction,
+    });
+  });
+
+  it("adds a restrained World Radio submenu inside Devices & Tools ONLY when labEnabled is true and never clutters Group 1", () => {
+    const onlineStatus = {
+      tone: "online" as const,
+      label: "Online · Idle",
+      running: 0,
+    };
+
+    // Disabled / omitted: no World Radio submenu anywhere.
+    const offItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: { ...DEFAULT_WORLD_RADIO_STATE, labEnabled: false },
+    });
+    const offDevices = findSubmenu(offItems, "Devices & Tools")!;
+    expect(findSubmenu(offDevices.items, "World Radio")).toBeUndefined();
+    expect(
+      flattenItems(offItems).some(
+        (item) => item.kind === "submenu" && item.label === "World Radio",
+      ),
+    ).toBe(false);
+
+    // Enabled & playing: submenu inside Devices & Tools only (Group 1 stays clean).
+    const onItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: {
+        ...DEFAULT_WORLD_RADIO_STATE,
+        labEnabled: true,
+        playing: true,
+        stationId: "jp-jwave",
+        stationName: "J-Wave 81.3",
+        city: "Tokyo",
+        countryCode: "JP",
+        localTime: "03:14",
+        icyTitle: "Late Night Tokyo",
+      },
+      worldRadioToggleAccelerator: "CommandOrControl+Alt+Shift+P",
+      worldRadioNextAccelerator: "CommandOrControl+Alt+Shift+R",
+    });
+    // Group 1 (before first separator) never contains World Radio.
+    const firstSepIdx = onItems.findIndex((item) => item.kind === "separator");
+    const group1 = onItems.slice(0, firstSepIdx);
+    expect(
+      flattenItems(group1).some(
+        (item) =>
+          ("label" in item && item.label.includes("World Radio")) ||
+          ("action" in item && item.action.startsWith("world-radio-")),
+      ),
+    ).toBe(false);
+
+    const onDevices = findSubmenu(onItems, "Devices & Tools")!;
+    const radioSubmenu = findSubmenu(onDevices.items, "World Radio");
+    expect(radioSubmenu).toBeDefined();
+    expect(radioSubmenu?.icon).toBe("world-radio");
+    expect(radioSubmenu?.items).toEqual([
+      {
+        kind: "label",
+        label: "Now Playing · Tokyo · J-Wave 81.3",
+        sublabel: "Late Night Tokyo",
+      },
+      { kind: "separator" },
+      {
+        kind: "action",
+        action: "world-radio-toggle",
+        label: "Pause",
+        accelerator: "CommandOrControl+Alt+Shift+P",
+      },
+      {
+        kind: "action",
+        action: "world-radio-next",
+        label: "Roam Next Station",
+        accelerator: "CommandOrControl+Alt+Shift+R",
+      },
+      { kind: "separator" },
+      {
+        kind: "action",
+        action: "world-radio-open-stage",
+        icon: "world-radio",
+        label: "Open Break Stage",
+      },
+    ]);
+
+    // Paused while labEnabled: hides Now Playing line and offers Play.
+    const pausedItems = menu({
+      status: onlineStatus,
+      preventSleep: false,
+      enrolled: true,
+      worldRadio: {
+        ...DEFAULT_WORLD_RADIO_STATE,
+        labEnabled: true,
+        playing: false,
+      },
+    });
+    const pausedRadio = findSubmenu(
+      findSubmenu(pausedItems, "Devices & Tools")!.items,
+      "World Radio",
+    )!;
+    expect(pausedRadio.items.some((item) => item.kind === "label")).toBe(false);
+    expect(pausedRadio.items).toContainEqual({
+      kind: "action",
+      action: "world-radio-toggle",
+      label: "Play",
     });
   });
 });

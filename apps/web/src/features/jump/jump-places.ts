@@ -200,6 +200,24 @@ export function buildCoreProductPlaces(
       title: t(navigationMessages.briefing),
     },
     {
+      detail: t(m.placeWorldRadioDetail),
+      id: "radio",
+      keywords: [
+        "world radio",
+        "radio",
+        "globe",
+        "shortwave",
+        "break",
+        "bot fm",
+        "\u8fdc\u65b9\u7535\u6ce2",
+        "\u5730\u7403\u7535\u53f0",
+        "\u4e16\u754c\u5e7f\u64ad",
+        "\u53bb\u8fdc\u65b9\u505c",
+      ],
+      path: tenantPath(tenantId, "/radio"),
+      title: t(m.placeWorldRadioTitle),
+    },
+    {
       detail: t(m.placeStudioDetail),
       id: "studio",
       keywords: [
