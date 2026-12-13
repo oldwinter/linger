@@ -316,6 +316,7 @@ func (s *Service) ExecuteTenantAgentRegistration(ctx context.Context, accountID,
 }
 
 func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID, tenantID string, request httpapi.TenantAgentCreateRequest, key string, followsAnotherMeRuntime bool) (idempotency.Result, error) {
+	openDirectRoom := request.OpenDirectRoom != nil && *request.OpenDirectRoom
 	idempotencyKey := idempotency.AccountKey(accountID, "createTenantAgent:"+tenantID, key)
 	requestHash := idempotency.HashRequest(request)
 	tx, err := s.pool.Begin(ctx)
@@ -336,45 +337,74 @@ func (s *Service) executeTenantAgentRegistration(ctx context.Context, accountID,
 		return idempotency.Result{}, err
 	}
 	record, found, err := idempotency.Lookup(ctx, tx, idempotencyKey, requestHash)
+	var (
+		actorID        string
+		body           []byte
+		resumedPending bool
+	)
 	switch {
 	case errors.Is(err, idempotency.ErrConflict):
 		return idempotency.Result{}, idempotency.ErrConflict
 	case err != nil:
 		return idempotency.Result{}, err
-	case found:
+	case found && !record.Reserved:
 		if err := tx.Commit(ctx); err != nil {
 			return idempotency.Result{}, err
 		}
 		return idempotentReplay(record), nil
+	case found && record.Reserved:
+		actorID = record.ResourceID
+		body = append([]byte(nil), record.Body...)
+		resumedPending = true
 	}
 
-	actorID, body, err := insertTenantAgent(ctx, tx, queries, tenantID, creator.ID, request, followsAnotherMeRuntime)
-	if err != nil {
-		return idempotency.Result{}, err
-	}
-	if err := idempotency.Save(ctx, tx, idempotencyKey, requestHash, idempotency.Record{
-		ResourceID: actorID, Status: http.StatusCreated, Body: body,
-	}); err != nil {
-		return idempotency.Result{}, err
+	if !resumedPending {
+		actorID, body, err = insertTenantAgent(ctx, tx, queries, tenantID, creator.ID, request, followsAnotherMeRuntime)
+		if err != nil {
+			return idempotency.Result{}, err
+		}
+		saveRecord := idempotency.Record{
+			ResourceID: actorID, Status: http.StatusCreated, Body: body,
+		}
+		if openDirectRoom {
+			err = idempotency.Reserve(ctx, tx, idempotencyKey, requestHash, saveRecord)
+		} else {
+			err = idempotency.Save(ctx, tx, idempotencyKey, requestHash, saveRecord)
+		}
+		if err != nil {
+			return idempotency.Result{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return idempotency.Result{}, err
 	}
-	if request.OpenDirectRoom != nil && *request.OpenDirectRoom && s.collaboration != nil {
-		direct, openErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, actorID)
-		if openErr != nil {
-			return idempotency.Result{}, openErr
-		}
-		var agent httpapi.TenantAgent
-		if unmarshalErr := json.Unmarshal(body, &agent); unmarshalErr == nil {
-			directRoomID := direct.Room.Id
-			agent.DirectRoomId = &directRoomID
-			if enriched, marshalErr := json.Marshal(agent); marshalErr == nil {
-				body = enriched
-			}
-		}
+	if !openDirectRoom {
+		return idempotency.Result{Status: http.StatusCreated, Body: body}, nil
 	}
-	return idempotency.Result{Status: http.StatusCreated, Body: body}, nil
+	if s.collaboration == nil {
+		return idempotency.Result{}, internal(
+			"open Agent Direct Room",
+			errors.New("collaboration service is not configured"),
+		)
+	}
+	direct, openErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, actorID)
+	if openErr != nil {
+		return idempotency.Result{}, openErr
+	}
+	var agent httpapi.TenantAgent
+	if unmarshalErr := json.Unmarshal(body, &agent); unmarshalErr != nil {
+		return idempotency.Result{}, unmarshalErr
+	}
+	directRoomID := direct.Room.Id
+	agent.DirectRoomId = &directRoomID
+	enriched, marshalErr := json.Marshal(agent)
+	if marshalErr != nil {
+		return idempotency.Result{}, marshalErr
+	}
+	body = enriched
+	return s.completeHelperIdempotency(
+		ctx, idempotencyKey, requestHash, actorID, http.StatusCreated, body,
+	)
 }
 
 // insertTenantAgent creates an active Agent for its Sponsor in the caller's

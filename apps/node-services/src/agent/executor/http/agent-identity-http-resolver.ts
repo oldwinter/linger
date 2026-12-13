@@ -190,6 +190,16 @@ const readHelperPurpose = (
   );
 };
 
+const unicodeCodePointLength = (value: string): number => {
+  let count = 0;
+  for (let index = 0; index < value.length; ) {
+    const codePoint = value.codePointAt(index);
+    index += codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+};
+
 const readOptionalString = (
   value: unknown,
   field: string,
@@ -197,7 +207,7 @@ const readOptionalString = (
   context: { identityUrl: string; status: number },
 ): string | undefined => {
   if (value === undefined) return undefined;
-  if (typeof value !== "string" || value.length > maxLength) {
+  if (typeof value !== "string" || unicodeCodePointLength(value) > maxLength) {
     throw invalidResponse(
       context,
       `${field} must be a string within ${maxLength} characters`,

@@ -22,19 +22,11 @@ import (
 )
 
 const (
-	maxHandoffItems       = 20
-	maxHandoffItemTitle   = 200
-	maxHandoffItemContent = 4000
+	maxHandoffItems         = 20
+	maxHandoffItemTitle     = 200
+	maxHandoffItemContent   = 4000
+	maxHandoffItemSourceRef = 200
 )
-
-// HelperHandoffCommitResult wraps the committed handoff payload alongside any
-// optional Work Item created for the destination Helper.
-type HelperHandoffCommitResult struct {
-	Status          int
-	Body            []byte
-	Replay          bool
-	CreatedWorkItem *workitem.Item
-}
 
 // PreviewHelperHandoff computes the exact selectable non-secret handoff items
 // and deterministic confirmation SHA-256 digest without mutating either Helper.
@@ -373,18 +365,31 @@ func (s *Service) CommitHelperHandoff(
 		return idempotency.Result{}, err
 	}
 
-	if openDirectRoom && s.collaboration != nil {
-		if direct, openErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, targetActorID); openErr == nil {
-			rid := direct.Room.Id
-			handoffResp.DirectRoomId = &rid
-			handoffResp.TargetAgent.DirectRoomId = &rid
+	if openDirectRoom {
+		if s.collaboration == nil {
+			return idempotency.Result{}, internal(
+				"open handoff Helper Direct Room",
+				errors.New("collaboration service is not configured"),
+			)
 		}
+		direct, openErr := s.collaboration.OpenDirectRoom(ctx, accountID, tenantID, targetActorID)
+		if openErr != nil {
+			return idempotency.Result{}, openErr
+		}
+		rid := direct.Room.Id
+		handoffResp.DirectRoomId = &rid
+		handoffResp.TargetAgent.DirectRoomId = &rid
 	}
 
 	if request.Mode == httpapi.HelperHandoffModeToNewHelper &&
 		request.NewHelper.InitialGoalTitle != nil &&
-		strings.TrimSpace(*request.NewHelper.InitialGoalTitle) != "" &&
-		s.workItems != nil && projectWorkItem != nil {
+		strings.TrimSpace(*request.NewHelper.InitialGoalTitle) != "" {
+		if s.workItems == nil || projectWorkItem == nil {
+			return idempotency.Result{}, internal(
+				"create handoff initial goal",
+				errors.New("work item service is not configured"),
+			)
+		}
 		originRoom := ""
 		if handoffResp.DirectRoomId != nil {
 			originRoom = *handoffResp.DirectRoomId
@@ -399,10 +404,11 @@ func (s *Service) CommitHelperHandoff(
 			OriginRoomID:        originRoom,
 		}
 		wiRes, wiErr := s.createGoal(ctx, accountID, tenantID, key+":goal", goalInput)
-		if wiErr == nil {
-			projected := projectWorkItem(wiRes.Value)
-			handoffResp.CreatedWorkItem = &projected
+		if wiErr != nil {
+			return idempotency.Result{}, wiErr
 		}
+		projected := projectWorkItem(wiRes.Value)
+		handoffResp.CreatedWorkItem = &projected
 	}
 
 	body, err := json.Marshal(handoffResp)
@@ -410,17 +416,9 @@ func (s *Service) CommitHelperHandoff(
 		return idempotency.Result{}, err
 	}
 
-	completeTx, err := s.pool.Begin(ctx)
-	if err == nil {
-		defer completeTx.Rollback(ctx)
-		if lockErr := idempotency.Lock(ctx, completeTx, idemKey); lockErr == nil {
-			_ = idempotency.Complete(ctx, completeTx, idemKey, idempotency.Record{
-				ResourceID: handoffResp.Handoff.Id, Status: http.StatusCreated, Body: body,
-			})
-			_ = completeTx.Commit(ctx)
-		}
-	}
-	return idempotency.Result{Status: http.StatusCreated, Body: body, Replay: resumedPending}, nil
+	return s.completeHelperIdempotency(
+		ctx, idemKey, requestHash, handoffResp.Handoff.Id, http.StatusCreated, body,
+	)
 }
 
 // ListHelperHandoffs lists handoff records where actorID is either the source
@@ -649,7 +647,7 @@ func normalizeHandoffItems(raw []httpapi.HelperHandoffItemInput) ([]httpapi.Help
 		var refPtr *string
 		if item.SourceRef != nil {
 			ref := strings.TrimSpace(*item.SourceRef)
-			if utf8.RuneCountInString(ref) > 256 {
+			if !utf8.ValidString(ref) || utf8.RuneCountInString(ref) > maxHandoffItemSourceRef {
 				return nil, ErrHelperInvalidInput
 			}
 			if ref != "" {
@@ -750,6 +748,12 @@ func validateNewHelperSpec(spec *httpapi.HelperHandoffNewHelperSpec) error {
 		if trimmed == "" || !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > 50000 {
 			return ErrHelperInvalidInput
 		}
+	}
+	if spec.AvatarKey != nil && !ValidAgentAvatarKey(*spec.AvatarKey) {
+		return ErrHelperInvalidInput
+	}
+	if err := validateOptionalGoalTitle(spec.InitialGoalTitle); err != nil {
+		return err
 	}
 	if spec.Runtime != nil && !ValidAgentRuntimeConfig(*spec.Runtime) {
 		return ErrHelperInvalidInput

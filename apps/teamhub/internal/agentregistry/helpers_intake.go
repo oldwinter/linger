@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	maxIntakeIntentRunes   = 2000
-	maxConfirmedSummaryLen = 4000
+	maxIntakeIntentRunes   = 1000
+	maxConfirmedSummaryLen = 2000
 	maxSelectedSourceMsgs  = 20
 )
 
@@ -219,6 +219,18 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 					return idempotency.Result{}, ErrHelperInvalidInput
 				}
 			}
+			if request.Instructions != nil {
+				trimmed := strings.TrimSpace(*request.Instructions)
+				if trimmed == "" || !utf8.ValidString(trimmed) || utf8.RuneCountInString(trimmed) > MaxInstructionsRunes {
+					return idempotency.Result{}, ErrHelperInvalidInput
+				}
+			}
+			if request.AvatarKey != nil && !ValidAgentAvatarKey(*request.AvatarKey) {
+				return idempotency.Result{}, ErrHelperInvalidInput
+			}
+			if err := validateOptionalGoalTitle(request.InitialGoalTitle); err != nil {
+				return idempotency.Result{}, err
+			}
 			if err := lockAgentSponsorAdvisory(ctx, queries, caller.ID); err != nil {
 				return idempotency.Result{}, err
 			}
@@ -312,6 +324,9 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 				ksModel := knowledgeSourceModel(ksRow)
 				createdKnowledgeSource = &ksModel
 			case httpapi.HelperReuseModeCreateGoal:
+				if err := validateOptionalGoalTitle(request.GoalTitle); err != nil {
+					return idempotency.Result{}, err
+				}
 				goalTitle := strings.TrimSpace(optionalString(request.GoalTitle))
 				if goalTitle == "" {
 					goalTitle = truncateKnowledgeExcerpt(summary, 120)
@@ -354,6 +369,9 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 		} else if request.ReuseMode != nil {
 			switch *request.ReuseMode {
 			case httpapi.HelperReuseModeCreateGoal:
+				if err := validateOptionalGoalTitle(request.GoalTitle); err != nil {
+					return idempotency.Result{}, err
+				}
 				goalTitle := strings.TrimSpace(optionalString(request.GoalTitle))
 				if goalTitle == "" {
 					goalTitle = truncateKnowledgeExcerpt(summary, 120)
@@ -381,7 +399,13 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 	resp.DirectRoomId = directRoomID
 	resp.Agent.DirectRoomId = &directRoomID
 
-	if needCreateGoalTitle != "" && s.workItems != nil && projectWorkItem != nil {
+	if needCreateGoalTitle != "" {
+		if s.workItems == nil || projectWorkItem == nil {
+			return idempotency.Result{}, internal(
+				"create Helper goal from conversation",
+				errors.New("work item service is not configured"),
+			)
+		}
 		goalInput := workitem.CreateInput{
 			Kind:                "issue",
 			Title:               needCreateGoalTitle,
@@ -431,17 +455,9 @@ func (s *Service) CreateOrReuseHelperFromConversation(
 		return idempotency.Result{}, err
 	}
 
-	completeTx, err := s.pool.Begin(ctx)
-	if err == nil {
-		defer completeTx.Rollback(ctx)
-		if lockErr := idempotency.Lock(ctx, completeTx, idemKey); lockErr == nil {
-			_ = idempotency.Complete(ctx, completeTx, idemKey, idempotency.Record{
-				ResourceID: targetActorID, Status: status, Body: body,
-			})
-			_ = completeTx.Commit(ctx)
-		}
-	}
-	return idempotency.Result{Status: status, Body: body, Replay: resumedPending}, nil
+	return s.completeHelperIdempotency(
+		ctx, idemKey, requestHash, targetActorID, status, body,
+	)
 }
 
 func loadAuthorizedConversationExtractsInTx(

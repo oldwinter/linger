@@ -77,7 +77,25 @@ SELECT EXISTS (
       $6::text='' OR
       strpos(lower(agent.display_name), lower($6::text))>0 OR
       strpos(lower(registration.description), lower($6::text))>0 OR
-      strpos(lower(coalesce(agent.handle, '')), lower($6::text))>0
+      strpos(lower(coalesce(agent.handle, '')), lower($6::text))>0 OR
+      (
+        registration.created_by_actor_id=caller.id AND (
+          strpos(
+            lower(registration.helper_rule),
+            lower($6::text)
+          )>0 OR
+          EXISTS (
+            SELECT 1
+            FROM agent_knowledge_sources ks
+            WHERE ks.tenant_id=registration.tenant_id
+              AND ks.agent_actor_id=registration.actor_id
+              AND strpos(
+                lower(ks.title),
+                lower($6::text)
+              )>0
+          )
+        )
+      )
     )
 )
 `
@@ -1563,7 +1581,11 @@ SELECT registration.actor_id,
        registration.updated_at,
        registration.archived_at,
        registration.helper_purpose,
-       registration.helper_rule,
+       CASE
+         WHEN registration.created_by_actor_id=caller.id
+         THEN registration.helper_rule
+         ELSE ''
+       END::text AS helper_rule,
        coalesce(direct_room.id, '')::text AS direct_room_id,
        agent.kind AS agent_kind,
        agent.display_name AS agent_display_name,
@@ -1657,7 +1679,25 @@ WHERE registration.tenant_id=$2::text
     $5::text='' OR
     strpos(lower(agent.display_name), lower($5::text))>0 OR
     strpos(lower(registration.description), lower($5::text))>0 OR
-    strpos(lower(coalesce(agent.handle, '')), lower($5::text))>0
+    strpos(lower(coalesce(agent.handle, '')), lower($5::text))>0 OR
+    (
+      registration.created_by_actor_id=caller.id AND (
+        strpos(
+          lower(registration.helper_rule),
+          lower($5::text)
+        )>0 OR
+        EXISTS (
+          SELECT 1
+          FROM agent_knowledge_sources ks
+          WHERE ks.tenant_id=registration.tenant_id
+            AND ks.agent_actor_id=registration.actor_id
+            AND strpos(
+              lower(ks.title),
+              lower($5::text)
+            )>0
+        )
+      )
+    )
   )
   AND (
     $6::text='' OR
