@@ -365,6 +365,169 @@ describe("point-chat-overlay.html pointer snapping, marquee drag, locked stage, 
     );
     expect(cancel).toHaveBeenCalledOnce();
   });
+
+  it("#1132: resets marquee drag and restores hover on pointercancel, window blur, and Escape, and truncates long appName in .context-pill", async () => {
+    // Verify CSS truncation guards on .context-pill and .context-pill-app.
+    const pillBlock = /\.context-pill\s*\{[^}]*\}/u.exec(rawOverlay)?.[0] ?? "";
+    const pillAppBlock =
+      /\.context-pill-app\s*\{[^}]*\}/u.exec(rawOverlay)?.[0] ?? "";
+    expect(pillBlock).toContain("overflow: hidden;");
+    expect(pillAppBlock).toContain("overflow: hidden;");
+    expect(pillAppBlock).toContain("text-overflow: ellipsis;");
+    expect(pillAppBlock).toContain("max-width:");
+    expect(pillAppBlock).toContain("min-width: 0;");
+
+    const hoverAt = vi.fn(async () => ({
+      token: "tok-hover",
+      bounds: { x: 120, y: 120, width: 220, height: 48 },
+      mode: "element",
+      appName:
+        "ExtremelyLongApplicationNameThatUsedToOverflowTheContextPillByHundredsOfPixels",
+      label: "Primary Input Field",
+      scopeIndex: 0,
+      scopeCount: 3,
+      isSecure: true,
+    }));
+    const commitRegion = vi.fn();
+    const cancel = vi.fn();
+
+    Object.defineProperty(window, "lingerPointChatOverlay", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        getState: vi.fn(async () => ({
+          stage: "picking",
+          theme: "dark",
+          accessibilityGranted: true,
+          screenRecordingGranted: true,
+          displayBounds: { x: 0, y: 0, width: 1280, height: 800 },
+          lockedBounds: null,
+        })),
+        onState: () => () => undefined,
+        onLanguageChanged: () => () => undefined,
+        hoverAt,
+        adjustScope: vi.fn(),
+        commitElement: vi.fn(),
+        commitRegion,
+        openPermission: vi.fn(),
+        cancel,
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawOverlay, "zh-CN");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stage = document.getElementById("overlay-stage")!;
+    const marquee = document.getElementById("marquee-box")!;
+    const releasePointerCapture = vi.fn();
+    Object.defineProperty(stage, "setPointerCapture", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    Object.defineProperty(stage, "releasePointerCapture", {
+      configurable: true,
+      value: releasePointerCapture,
+    });
+
+    // 1. Start a marquee drag, then interrupt via pointercancel.
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 100,
+        clientY: 120,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 280,
+        clientY: 260,
+        bubbles: true,
+      }),
+    );
+    expect(marquee.hidden).toBe(false);
+
+    const callsBeforeCancel = hoverAt.mock.calls.length;
+    stage.dispatchEvent(new Event("pointercancel", { bubbles: true }));
+    expect(marquee.hidden).toBe(true);
+
+    // Subsequent pointermove must NOT redraw marquee and MUST resume hoverAt.
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 340,
+        clientY: 300,
+        bubbles: true,
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(marquee.hidden).toBe(true);
+    expect(hoverAt.mock.calls.length).toBeGreaterThan(callsBeforeCancel);
+    expect(commitRegion).not.toHaveBeenCalled();
+
+    // 2. Start another marquee drag, then interrupt via window blur.
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 140,
+        clientY: 140,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 300,
+        clientY: 280,
+        bubbles: true,
+      }),
+    );
+    expect(marquee.hidden).toBe(false);
+
+    const callsBeforeBlur = hoverAt.mock.calls.length;
+    window.dispatchEvent(new Event("blur"));
+    expect(marquee.hidden).toBe(true);
+
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 360,
+        clientY: 310,
+        bubbles: true,
+      }),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(marquee.hidden).toBe(true);
+    expect(hoverAt.mock.calls.length).toBeGreaterThan(callsBeforeBlur);
+
+    // 3. Start another marquee drag, then press Escape -> clears marquee & calls cancel.
+    stage.dispatchEvent(
+      new MouseEvent("pointerdown", {
+        button: 0,
+        clientX: 200,
+        clientY: 200,
+        bubbles: true,
+      }),
+    );
+    stage.dispatchEvent(
+      new MouseEvent("pointermove", {
+        clientX: 360,
+        clientY: 340,
+        bubbles: true,
+      }),
+    );
+    expect(marquee.hidden).toBe(false);
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(marquee.hidden).toBe(true);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
 });
 
 describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdown, and WAV voice input", () => {
@@ -969,5 +1132,211 @@ describe("point-chat-card.html composer, chat stage, privacy badges, safe Markdo
         (img) => img.src === RED_PNG,
       ),
     ).toBe(false);
+  });
+
+  it("#1132: preserves prompt on { ok: false } without error, clears stale localError on new session/error:null, closes inspector on Cmd+K, and constrains Stage 2 header privacy badge", async () => {
+    // Verify Stage 2 topbar CSS prevents .privacy-badge overflow and #btn-chat-agent crushing.
+    const privacyBadgeBlock =
+      /\.privacy-badge\s*\{[^}]*\}/u.exec(rawCard)?.[0] ?? "";
+    const chatHeaderLeftBlock =
+      /\.chat-header-left\s*\{[^}]*\}/u.exec(rawCard)?.[0] ?? "";
+    const chatHeaderTriggerBlock =
+      /\.chat-header-left\s+\.agent-trigger\s*\{[^}]*\}/u.exec(rawCard)?.[0] ??
+      "";
+    expect(privacyBadgeBlock).toContain("min-width: 0;");
+    expect(privacyBadgeBlock).toContain("max-width:");
+    expect(privacyBadgeBlock).toContain("overflow: hidden;");
+    expect(privacyBadgeBlock).toContain("text-overflow: ellipsis;");
+    expect(chatHeaderLeftBlock).toContain("overflow: hidden;");
+    expect(chatHeaderTriggerBlock).toContain("overflow: hidden;");
+
+    let stateCb: ((next: unknown) => void) | undefined;
+    const submit =
+      vi.fn<
+        (input: { prompt: string }) => Promise<{ ok: boolean; error?: string }>
+      >();
+
+    const composerState = {
+      stage: "composer",
+      theme: "dark",
+      platform: "darwin",
+      surface: "vibrant",
+      shadowInset: 0,
+      connected: true,
+      signedIn: true,
+      airgapEnabled: false,
+      accessibilityGranted: true,
+      screenRecordingGranted: true,
+      screenRecordingRelaunchRequired: false,
+      voiceAvailable: true,
+      capture: {
+        captureId: "cap-1132-a",
+        mode: "element",
+        bounds: { x: 100, y: 100, width: 220, height: 60 },
+        appName: "VS Code",
+        windowTitle: "app.ts",
+        role: "AXTextArea",
+        label: "Editor",
+        text: "const answer = 42;",
+        isSecure: false,
+        redactedFieldCount: 0,
+        secretPatternsRedacted: 0,
+      },
+      includeScreenshot: false,
+      includeSurrounding: true,
+      agents: [
+        {
+          actorId: "agent-cloud",
+          displayName: "Cloud Pro",
+          isAnotherMe: true,
+          modelLabel: "anthropic/claude-sonnet-4-5-20250929-thinking",
+          isLocal: false,
+          supportsVision: true,
+          blockedByAirgap: false,
+        },
+        {
+          actorId: "agent-local",
+          displayName: "Local Qwen",
+          isAnotherMe: false,
+          modelLabel: "qwen3-8b",
+          isLocal: true,
+          supportsVision: false,
+          blockedByAirgap: false,
+        },
+      ],
+      selectedAgentActorId: "agent-cloud",
+      sideChatId: null,
+      messages: [],
+      activeRun: null,
+      error: null,
+    };
+
+    Object.defineProperty(window, "lingerPointChatCard", {
+      configurable: true,
+      value: {
+        platform: "darwin",
+        surface: "vibrant",
+        shadowInset: 0,
+        getState: vi.fn(async () => composerState),
+        onState: (cb: (next: unknown) => void) => {
+          stateCb = cb;
+          return () => undefined;
+        },
+        onLanguageChanged: () => () => undefined,
+        selectAgent: vi.fn(),
+        toggleOption: vi.fn(),
+        submit,
+        cancelRun: vi.fn(),
+        repoint: vi.fn(),
+        openInMain: vi.fn(async () => ({ ok: true })),
+        signIn: vi.fn(),
+        openPermission: vi.fn(),
+        armDictation: vi.fn(async () => true),
+        openExternalUrl: vi.fn(async () => true),
+        transcribeWav: vi.fn(async () => ({ ok: false })),
+        resize: vi.fn(),
+        close: vi.fn(),
+      },
+    });
+
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    mountShellHtml(rawCard, "en");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const input = document.getElementById(
+      "prompt-input",
+    ) as HTMLTextAreaElement;
+    const banner = document.getElementById("guard-banner")!;
+    const inspector = document.getElementById("context-inspector")!;
+    const popover = document.getElementById("agent-popover")!;
+
+    // 1. { ok: false } WITHOUT .error must keep promptInput.value and show fallback error banner.
+    submit.mockResolvedValueOnce({ ok: false });
+    input.value = "Keep this carefully written prompt";
+    input.dispatchEvent(new Event("input"));
+    document.getElementById("btn-send")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(input.value).toBe("Keep this carefully written prompt");
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("Couldn't send message. Try again.");
+
+    // 2a. Explicit error: null from main process clears stale localError.
+    stateCb?.({
+      ...composerState,
+      error: null,
+    });
+    expect(banner.hidden).toBe(true);
+
+    // 2b. Session switch after explicit submit error clears stale localError.
+    submit.mockResolvedValueOnce({
+      ok: false,
+      error: "BACKEND_500_GATEWAY_TIMEOUT",
+    });
+    document.getElementById("btn-send")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("BACKEND_500_GATEWAY_TIMEOUT");
+
+    stateCb?.({
+      ...composerState,
+      capture: {
+        ...composerState.capture,
+        captureId: "cap-1132-b",
+      },
+      error: null,
+    });
+    expect(banner.hidden).toBe(true);
+
+    // 3. Expanding Stage 1 inspector and pressing Cmd+K collapses inspector and keeps popover inside 440px height.
+    document.getElementById("context-chip-btn")!.click();
+    expect(inspector.hidden).toBe(false);
+
+    const panel = document.getElementById("panel")!;
+    const composerAgentBtn = document.getElementById("btn-composer-agent")!;
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({
+      top: 0,
+      bottom: 440,
+      left: 0,
+      right: 448,
+      width: 448,
+      height: 440,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(composerAgentBtn, "getBoundingClientRect").mockImplementation(
+      () => {
+        const y = inspector.hidden ? 46 : 322;
+        return {
+          top: y,
+          bottom: y + 28,
+          left: 10,
+          right: 54,
+          width: 44,
+          height: 28,
+          x: 10,
+          y,
+          toJSON: () => ({}),
+        };
+      },
+    );
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }),
+    );
+    expect(inspector.hidden).toBe(true);
+    expect(popover.hidden).toBe(false);
+    const popTop = Number.parseInt(popover.style.top, 10);
+    const popMaxH = Number.parseInt(popover.style.maxHeight || "240", 10);
+    expect(popTop).toBeLessThanOrEqual(90);
+    expect(popTop + popMaxH).toBeLessThanOrEqual(440);
   });
 });
