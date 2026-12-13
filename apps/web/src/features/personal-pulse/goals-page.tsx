@@ -209,15 +209,16 @@ export function GoalsPage() {
   const sendToAnotherMe = useSendToAnotherMe(tenantId);
 
   const goals = useMemo(
-    () => goalsQuery.data?.items ?? [],
+    () => (Array.isArray(goalsQuery.data?.items) ? goalsQuery.data.items : []),
     [goalsQuery.data?.items],
   );
-  const summary = goalsQuery.data?.summary ?? {
-    achieved: 0,
-    active: 0,
-    locked_contracts: 0,
-    total_checkpoints: 0,
-    verified_checkpoints: 0,
+  const rawSummary = goalsQuery.data?.summary;
+  const summary = {
+    achieved: rawSummary?.achieved ?? 0,
+    active: rawSummary?.active ?? 0,
+    locked_contracts: rawSummary?.locked_contracts ?? 0,
+    total_checkpoints: rawSummary?.total_checkpoints ?? 0,
+    verified_checkpoints: rawSummary?.verified_checkpoints ?? 0,
   };
 
   const requestedGoalId = searchParams.get("goal");
@@ -423,8 +424,11 @@ export function GoalsPage() {
             <div className="flex flex-col gap-2.5">
               {goals.map((goal) => {
                 const active = goal.id === selectedGoal.id;
-                const verifiedCount = goal.checkpoints.filter(
-                  (c) => c.verified,
+                const checkpoints = Array.isArray(goal.checkpoints)
+                  ? goal.checkpoints
+                  : [];
+                const verifiedCount = checkpoints.filter(
+                  (c) => c?.verified,
                 ).length;
                 return (
                   <button
@@ -472,7 +476,7 @@ export function GoalsPage() {
 
                     <GoalProgressBar
                       progressPercent={goal.progress_percent}
-                      totalCheckpoints={goal.checkpoints.length}
+                      totalCheckpoints={checkpoints.length}
                       verifiedCount={verifiedCount}
                     />
                   </button>
@@ -523,22 +527,22 @@ export function GoalsPage() {
                         outcome: selectedGoal.outcome,
                       })
                     : "",
-                  selectedGoal.boundaries.write_policy
+                  selectedGoal.boundaries?.write_policy
                     ? t(m.goalSteerPromptWritePolicy, {
                         policy: selectedGoal.boundaries.write_policy,
                       })
                     : "",
-                  selectedGoal.boundaries.budget_cap
+                  selectedGoal.boundaries?.budget_cap
                     ? t(m.goalSteerPromptBudgetCap, {
                         cap: selectedGoal.boundaries.budget_cap,
                       })
                     : "",
-                  selectedGoal.boundaries.quiet_hours
+                  selectedGoal.boundaries?.quiet_hours
                     ? t(m.goalSteerPromptQuietHours, {
                         hours: selectedGoal.boundaries.quiet_hours,
                       })
                     : "",
-                  selectedGoal.boundaries.notes
+                  selectedGoal.boundaries?.notes
                     ? t(m.goalSteerPromptNotes, {
                         notes: selectedGoal.boundaries.notes,
                       })
@@ -744,48 +748,55 @@ function GoalInspectorPanel({
   const [newCheckpointKind, setNewCheckpointKind] =
     useState<PersonalGoalCheckpoint["kind"]>("local_evidence");
   const [steerInput, setSteerInput] = useState("");
+  const checkpoints = useMemo(
+    () => (Array.isArray(goal.checkpoints) ? goal.checkpoints : []),
+    [goal.checkpoints],
+  );
+  const boundaries = goal.boundaries ?? {};
   const [editingBrief, setEditingBrief] = useState(false);
-  const [editTitle, setEditTitle] = useState(goal.title);
-  const [editOutcome, setEditOutcome] = useState(goal.outcome);
+  const [editTitle, setEditTitle] = useState(goal.title ?? "");
+  const [editOutcome, setEditOutcome] = useState(goal.outcome ?? "");
   const [editCadence, setEditCadence] = useState<PersonalGoalCadence>(
-    goal.cadence,
+    goal.cadence ?? "weekly",
   );
   const [editTargetDate, setEditTargetDate] = useState(goal.target_date ?? "");
   const [editWritePolicy, setEditWritePolicy] = useState(
-    goal.boundaries.write_policy ?? "",
+    boundaries.write_policy ?? "",
   );
   const [editBudgetCap, setEditBudgetCap] = useState(
-    goal.boundaries.budget_cap ?? "",
+    boundaries.budget_cap ?? "",
   );
   const [editQuietHours, setEditQuietHours] = useState(
-    goal.boundaries.quiet_hours ?? "",
+    boundaries.quiet_hours ?? "",
   );
-  const [editNotes, setEditNotes] = useState(goal.boundaries.notes ?? "");
+  const [editNotes, setEditNotes] = useState(boundaries.notes ?? "");
   const isMutating = isSaving || isDeleting;
   const reasonMsg = healthReasonMessage(goal.health_reason);
 
   const linkedSummaries = useMemo(
-    () => goal.linked_work_items ?? [],
+    () => (Array.isArray(goal.linked_work_items) ? goal.linked_work_items : []),
     [goal.linked_work_items],
   );
   const linkedById = useMemo(
     () => new Map(linkedSummaries.map((wi) => [wi.id, wi])),
     [linkedSummaries],
   );
-  const fallbackLinkedIds = useMemo(
-    () => goal.linked_work_item_ids.filter((id) => !linkedById.has(id)),
-    [goal.linked_work_item_ids, linkedById],
-  );
+  const fallbackLinkedIds = useMemo(() => {
+    const ids = Array.isArray(goal.linked_work_item_ids)
+      ? goal.linked_work_item_ids
+      : [];
+    return ids.filter((id) => !linkedById.has(id));
+  }, [goal.linked_work_item_ids, linkedById]);
 
   function openBriefEditor() {
-    setEditTitle(goal.title);
-    setEditOutcome(goal.outcome);
-    setEditCadence(goal.cadence);
+    setEditTitle(goal.title ?? "");
+    setEditOutcome(goal.outcome ?? "");
+    setEditCadence(goal.cadence ?? "weekly");
     setEditTargetDate(goal.target_date ?? "");
-    setEditWritePolicy(goal.boundaries.write_policy ?? "");
-    setEditBudgetCap(goal.boundaries.budget_cap ?? "");
-    setEditQuietHours(goal.boundaries.quiet_hours ?? "");
-    setEditNotes(goal.boundaries.notes ?? "");
+    setEditWritePolicy(boundaries.write_policy ?? "");
+    setEditBudgetCap(boundaries.budget_cap ?? "");
+    setEditQuietHours(boundaries.quiet_hours ?? "");
+    setEditNotes(boundaries.notes ?? "");
     setEditingBrief(true);
   }
 
@@ -838,7 +849,7 @@ function GoalInspectorPanel({
     if (!cleaned || goal.contract_locked || isMutating) return;
     const saved = await onUpdate({
       checkpoints: [
-        ...goal.checkpoints.map((cp) => ({
+        ...checkpoints.map((cp) => ({
           evidence_note: cp.evidence_note,
           id: cp.id,
           kind: cp.kind,
@@ -858,7 +869,7 @@ function GoalInspectorPanel({
   async function handleRemoveCheckpoint(checkpointId: string) {
     if (goal.contract_locked || isMutating) return;
     await onUpdate({
-      checkpoints: goal.checkpoints
+      checkpoints: checkpoints
         .filter((cp) => cp.id !== checkpointId)
         .map((cp) => ({
           evidence_note: cp.evidence_note,
@@ -1223,14 +1234,14 @@ function GoalInspectorPanel({
             </span>
             <span className="tabular-nums">
               {t(m.goalCheckpointCount, {
-                total: goal.checkpoints.length,
-                verified: goal.checkpoints.filter((cp) => cp.verified).length,
+                total: checkpoints.length,
+                verified: checkpoints.filter((cp) => cp.verified).length,
               })}
             </span>
           </div>
 
           <ul className="flex flex-col divide-y divide-border/70 rounded-xl border border-border/80 bg-app-surface">
-            {goal.checkpoints.map((cp) => {
+            {checkpoints.map((cp) => {
               const isVerifying = verifyingCpId === cp.id;
               const linkedWi =
                 cp.linked_work_item ??
@@ -1483,26 +1494,22 @@ function GoalInspectorPanel({
           <dl className="mt-3 flex flex-col gap-2.5 text-xs">
             <BoundaryRow
               label={t(m.boundaryWritePolicyLabel)}
-              value={
-                goal.boundaries.write_policy || t(m.boundaryWritePolicyDefault)
-              }
+              value={boundaries.write_policy || t(m.boundaryWritePolicyDefault)}
             />
-            {goal.boundaries.budget_cap ? (
+            {boundaries.budget_cap ? (
               <BoundaryRow
                 label={t(m.boundaryBudgetCapLabel)}
-                value={goal.boundaries.budget_cap}
+                value={boundaries.budget_cap}
               />
             ) : null}
             <BoundaryRow
               label={t(m.boundaryQuietHoursLabel)}
-              value={
-                goal.boundaries.quiet_hours || t(m.boundaryQuietHoursDefault)
-              }
+              value={boundaries.quiet_hours || t(m.boundaryQuietHoursDefault)}
             />
-            {goal.boundaries.notes ? (
+            {boundaries.notes ? (
               <BoundaryRow
                 label={t(m.boundaryNotesLabel)}
-                value={goal.boundaries.notes}
+                value={boundaries.notes}
               />
             ) : null}
           </dl>

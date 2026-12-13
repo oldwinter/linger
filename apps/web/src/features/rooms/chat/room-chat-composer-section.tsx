@@ -1137,7 +1137,17 @@ export function RoomChatComposerSection({
                 : t(m.unknownDevice)}
             </span>
             <span>
-              {t(privacyChannel.kind === "local" ? m.local : m.unknown)}
+              {privacyChannel.kind === "local"
+                ? t(m.local)
+                : privacyChannel.kind === "protected"
+                  ? t(m.protectedCloud)
+                  : privacyChannel.kind === "direct"
+                    ? t(m.directRuntime, {
+                        runtime: privacyChannel.runtimeLabel,
+                      })
+                    : computerName
+                      ? t(m.mixedCloud)
+                      : t(m.unknown)}
             </span>
           </div>
           {directAgentPeer &&

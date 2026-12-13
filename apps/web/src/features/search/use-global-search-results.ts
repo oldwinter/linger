@@ -19,6 +19,8 @@ import {
   tenantRoomsQueryOptions,
 } from "@/features/rooms/room-queries";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
+import { useOptionalOnboardingLx } from "@/features/onboarding-lx/bridge";
+import { useInterfaceMode } from "../rooms/interface-mode/workspace-context";
 import { useAgentComputerDirectory } from "@/features/rooms/use-agent-computer-directory";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -128,6 +130,22 @@ export function useSearchGroups({
   const labs = useExperimentalFeaturesControl();
   const coreModules = useCoreModules();
   const airgap = useAirgap();
+  const mode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
+  const interfaceModeContext = useMemo(
+    () =>
+      mode
+        ? {
+            direct: mode.direct,
+            hasCrewOrganizer: Boolean(mode.openCrewOrganizer),
+            hasOnboarding: Boolean(onboarding),
+            inChat: mode.inChat,
+            preview: mode.preview,
+            simple: mode.simple,
+          }
+        : undefined,
+    [mode, onboarding],
+  );
   const backendQuery =
     debouncedQuery.length >= MIN_BACKEND_QUERY_LENGTH ? debouncedQuery : "";
   const roomScoped = roomId !== undefined;
@@ -435,6 +453,7 @@ export function useSearchGroups({
     const commandEntries = buildSearchCommands(tenantId, t, {
       airgapAvailable: airgap.available,
       airgapEnabled: airgap.enabled,
+      interfaceMode: interfaceModeContext,
     })
       .filter(
         (command) =>
@@ -481,6 +500,7 @@ export function useSearchGroups({
     coreModules,
     debouncedQuery,
     documentSearch.data,
+    interfaceModeContext,
     labs,
     messageSearch.data,
     roomItems,
@@ -539,6 +559,22 @@ export function useResultSections({
   const t = useT();
   const coreModules = useCoreModules();
   const labs = useExperimentalFeaturesControl();
+  const mode = useInterfaceMode();
+  const onboarding = useOptionalOnboardingLx();
+  const interfaceModeContext = useMemo(
+    () =>
+      mode
+        ? {
+            direct: mode.direct,
+            hasCrewOrganizer: Boolean(mode.openCrewOrganizer),
+            hasOnboarding: Boolean(onboarding),
+            inChat: mode.inChat,
+            preview: mode.preview,
+            simple: mode.simple,
+          }
+        : undefined,
+    [mode, onboarding],
+  );
   const showingStart = debouncedQuery === "" && tab === "all";
   const sections = useMemo<ResultSection[]>(() => {
     if (showingStart) {
@@ -579,6 +615,7 @@ export function useResultSections({
         const { actions, navigation } = buildStartViewQuickCommands(
           tenantId,
           t,
+          { interfaceMode: interfaceModeContext },
         );
         const visibleNavigation = navigation.filter(
           (command) =>
@@ -641,6 +678,7 @@ export function useResultSections({
     coreModules,
     docsLoading,
     groups,
+    interfaceModeContext,
     kind,
     labs,
     messagesLoading,

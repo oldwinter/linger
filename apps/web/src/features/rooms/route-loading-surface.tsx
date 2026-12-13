@@ -8,6 +8,7 @@ import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
+import { safeDecodeURIComponent } from "@/lib/safe-decode-uri-component";
 
 import {
   ChatLoading,
@@ -104,7 +105,7 @@ function classifyRoute(
     return { kind: "page", label: t(roomSurfaceMessages.routeCatchUp) };
   }
   if (roomsIndex >= 0 && segments[roomsIndex + 1]) {
-    const roomId = decodeURIComponent(segments[roomsIndex + 1]!);
+    const roomId = safeDecodeURIComponent(segments[roomsIndex + 1]!);
     const room = rooms.find((candidate) => candidate.id === roomId);
     return {
       kind: "room",

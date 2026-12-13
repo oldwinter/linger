@@ -20,6 +20,26 @@ import {
 
 export { clearGlobalSearchHistory };
 
+export type SearchCommandAction =
+  | "cycle-theme"
+  | "interface-mode-expert"
+  | "interface-mode-preview"
+  | "interface-mode-simple"
+  | "new-helper"
+  | "new-room"
+  | "open-action-center"
+  | "open-guide"
+  | "organize-crew"
+  | "pair-phone"
+  | "room-tool-agent-tasks"
+  | "room-tool-collaboration"
+  | "room-tool-routines"
+  | "room-tool-terminals"
+  | "toggle-airgap"
+  | "toggle-sidebar"
+  | "world-radio-roam"
+  | "world-radio-toggle";
+
 export interface SearchTargetActor {
   id: string;
   kind: "agent" | "human";
@@ -84,15 +104,7 @@ export type SearchTarget =
   | {
       kind: "command";
       id: string;
-      action?:
-        | "cycle-theme"
-        | "new-helper"
-        | "new-room"
-        | "open-action-center"
-        | "toggle-airgap"
-        | "toggle-sidebar"
-        | "world-radio-roam"
-        | "world-radio-toggle";
+      action?: SearchCommandAction;
       path?: string;
       name: string;
       detail: string;

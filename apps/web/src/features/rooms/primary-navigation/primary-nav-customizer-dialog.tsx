@@ -9,6 +9,8 @@ import { type DragEvent, type RefObject, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
+import { isNavItemDisabledByCoreModules as isCoreModuleNavDisabled } from "@/features/core-modules/core-modules";
+import { useCoreModules } from "@/features/core-modules/core-modules-context";
 import { useExperimentalFeaturesControl } from "@/features/labs/use-labs";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -21,7 +23,6 @@ import {
   getPrimaryNavPlacement,
   isDefaultPrimaryNavPreferences,
   isPrimaryNavItemId,
-  movePrimaryNavItemByOffset,
   reorderPrimaryNavItem,
   resolvePrimaryNavZones,
   setPrimaryNavItemPlacement,
@@ -69,12 +70,16 @@ export function PrimaryNavCustomizerDialog({
   const draggingRef = useRef<PrimaryNavItemId | null>(null);
 
   const labs = useExperimentalFeaturesControl();
+  const coreModules = useCoreModules();
   const zones = resolvePrimaryNavZones(preferences, null);
+  const isNavItemVisible = (id: PrimaryNavItemId) =>
+    labs.isNavItemVisible(id) &&
+    !isCoreModuleNavDisabled(id, coreModules.disabledSet);
   const itemsByZone: Record<PrimaryNavPlacement, readonly PrimaryNavItemId[]> =
     {
-      primary: zones.primaryItems.filter(labs.isNavItemVisible),
-      utility: zones.utilityItems.filter(labs.isNavItemVisible),
-      hidden: zones.hiddenItems.filter(labs.isNavItemVisible),
+      primary: zones.primaryItems.filter(isNavItemVisible),
+      utility: zones.utilityItems.filter(isNavItemVisible),
+      hidden: zones.hiddenItems.filter(isNavItemVisible),
     };
 
   const isDefault = isDefaultPrimaryNavPreferences(preferences);
@@ -305,11 +310,18 @@ export function PrimaryNavCustomizerDialog({
                               aria-label={t(m.moveItemUp, { name: label })}
                               className="flex size-9 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35 sm:size-7"
                               disabled={index === 0}
-                              onClick={() =>
+                              onClick={() => {
+                                const targetId = zoneItems[index - 1];
+                                if (!targetId) return;
                                 onChange((current) =>
-                                  movePrimaryNavItemByOffset(current, id, -1),
-                                )
-                              }
+                                  reorderPrimaryNavItem(current, {
+                                    position: "before",
+                                    sourceId: id,
+                                    targetId,
+                                    targetPlacement: placement,
+                                  }),
+                                );
+                              }}
                               title={t(m.moveUp)}
                               type="button"
                             >
@@ -319,11 +331,18 @@ export function PrimaryNavCustomizerDialog({
                               aria-label={t(m.moveItemDown, { name: label })}
                               className="flex size-9 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink disabled:pointer-events-none disabled:opacity-35 sm:size-7"
                               disabled={index === zoneItems.length - 1}
-                              onClick={() =>
+                              onClick={() => {
+                                const targetId = zoneItems[index + 1];
+                                if (!targetId) return;
                                 onChange((current) =>
-                                  movePrimaryNavItemByOffset(current, id, 1),
-                                )
-                              }
+                                  reorderPrimaryNavItem(current, {
+                                    position: "after",
+                                    sourceId: id,
+                                    targetId,
+                                    targetPlacement: placement,
+                                  }),
+                                );
+                              }}
                               title={t(m.moveDown)}
                               type="button"
                             >

@@ -25,6 +25,7 @@ export type MenuPlacement =
   | "top-start";
 
 export interface ActionMenuItem {
+  checked?: boolean;
   children?: ActionMenuItem[];
   danger?: boolean;
   description?: string;
@@ -218,7 +219,9 @@ export function ActionMenu({
   useEffect(() => {
     if (!open || activeSubmenu === null || submenuFocusSeq === 0) return;
     submenuRef.current
-      ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+      ?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)',
+      )
       ?.focus({ preventScroll: true });
   }, [open, activeSubmenu, submenuFocusSeq]);
 
@@ -308,7 +311,7 @@ export function ActionMenu({
     if (!menu) return;
     const enabled = Array.from(
       menu.querySelectorAll<HTMLElement>(
-        'button, input:not([type="hidden"]), [role="menuitem"], [role="switch"]',
+        'button, input:not([type="hidden"]), [role="menuitem"], [role="menuitemradio"], [role="switch"]',
       ),
     ).filter(
       (node) =>
@@ -491,7 +494,7 @@ function moveMenuFocus(event: KeyboardEvent<HTMLDivElement>) {
   event.stopPropagation();
   const enabled = Array.from(
     event.currentTarget.querySelectorAll<HTMLButtonElement>(
-      '[role="menuitem"]:not(:disabled)',
+      '[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)',
     ),
   );
   const current = enabled.findIndex((item) => item === document.activeElement);
@@ -619,8 +622,9 @@ function ActionMenuItemButton({
           if (event.pointerType !== "touch") onHoverFocus(event.currentTarget);
           if (item.children) onOpenSubmenu(false);
         }}
+        aria-checked={item.checked}
         ref={ref}
-        role="menuitem"
+        role={item.checked !== undefined ? "menuitemradio" : "menuitem"}
         tabIndex={-1}
         title={item.title}
         type="button"
@@ -778,7 +782,8 @@ function ActionSubmenu({
                 onHoverFocus(event.currentTarget);
               }
             }}
-            role="menuitem"
+            aria-checked={child.checked}
+            role={child.checked !== undefined ? "menuitemradio" : "menuitem"}
             tabIndex={-1}
             type="button"
           >
@@ -791,9 +796,14 @@ function ActionSubmenu({
                 {child.icon}
               </span>
             ) : null}
-            <span className="min-w-0 truncate" title={child.label}>
+            <span className="min-w-0 flex-1 truncate" title={child.label}>
               {child.label}
             </span>
+            {child.trailing ? (
+              <span className="ml-auto flex shrink-0 items-center text-muted-foreground">
+                {child.trailing}
+              </span>
+            ) : null}
           </button>
         </div>
       ))}

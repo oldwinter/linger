@@ -136,7 +136,16 @@ export function useInterfacePreferences(account: string) {
   const explore = useCallback((tool?: AdvancedTool) => {
     setInvitation(undefined);
     setPreview(true);
-    setRequest({ tool: tool ?? "routines" });
+    if (
+      tool &&
+      (typeof window === "undefined" ||
+        window.innerWidth === 0 ||
+        window.innerWidth > 1120)
+    ) {
+      setRequest({ tool });
+    } else {
+      setRequest(undefined);
+    }
   }, []);
   const markExplored = useCallback(() => {
     setState((current) =>

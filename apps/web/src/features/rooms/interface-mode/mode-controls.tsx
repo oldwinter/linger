@@ -1,5 +1,6 @@
 import {
   Archive02Icon,
+  ArrowLeft01Icon,
   Cancel01Icon,
   Clock01Icon,
   Search01Icon,
@@ -192,24 +193,32 @@ export function useModeMenu() {
   const [exploring, setExploring] = useState(false);
   const items: ActionMenuItem[] = [];
   if (mode) {
-    if (mode.showExplore || exploring)
+    const showExploreEntry = Boolean(mode.showExplore || exploring);
+    if (showExploreEntry)
       items.push({ label: t(m.explore), onSelect: () => mode.explore() });
     items.push({
       label: t(m.mode),
-      children: (["simple", "expert"] as const).map((key) => ({
-        label: t(m[key]),
-        onSelect: () => mode.choose(key),
-        trailing:
-          !mode.preview && mode.simple === (key === "simple") ? (
+      children: (["simple", "expert"] as const).map((key) => {
+        const isSelectedDefault =
+          (mode.simple || mode.preview) === (key === "simple");
+        return {
+          checked: isSelectedDefault,
+          id: `interface-mode:${key}`,
+          label: t(m[key]),
+          onSelect: () => mode.choose(key),
+          trailing: isSelectedDefault ? (
             <Icon icon={Tick02Icon} size={14} />
           ) : undefined,
-      })),
+        };
+      }),
     });
     if (mode.simple)
       items.push(
         { label: t(m.actions), onSelect: mode.openActions },
         { label: t(m.settings), onSelect: mode.openSettings },
-        { label: t(m.preview), onSelect: () => mode.explore() },
+        ...(showExploreEntry
+          ? []
+          : [{ label: t(m.preview), onSelect: () => mode.explore() }]),
       );
     if (onboarding) {
       items.push(
@@ -290,6 +299,37 @@ export function ModeCommands({
           {item.label}
         </Button>
       ))}
+    </div>
+  );
+}
+
+export function SimpleNonChatBar() {
+  const mode = useInterfaceMode();
+  const t = useT();
+  if (!mode?.simple || mode.inChat) return null;
+  return (
+    <div
+      className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-card/85 px-3 py-1.5 text-xs"
+      data-desktop-no-drag=""
+      data-testid="simple-non-chat-bar"
+    >
+      <Button
+        onClick={mode.returnToChat}
+        size="compact"
+        tone="ghost"
+        type="button"
+      >
+        <Icon icon={ArrowLeft01Icon} size={14} />
+        <span>{t(m.backToChat)}</span>
+      </Button>
+      <Button
+        onClick={() => mode.explore()}
+        size="compact"
+        tone="ghost"
+        type="button"
+      >
+        {t(m.preview)}
+      </Button>
     </div>
   );
 }
