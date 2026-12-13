@@ -4,13 +4,11 @@ import { useLocation } from "react-router";
 import { useInterfaceMode } from "../interface-mode/workspace-context";
 import { isProfileSetupCard } from "./use-paced-setup-messages";
 import { FileDropTarget } from "@/components/ui/file-drop-target";
-import { WorkItemCreateDialog } from "@/features/work-items/work-item-create-dialog";
 import { messageWorkItemDraft } from "@/features/work-items/work-item-create-draft";
 import { useT } from "@/i18n/use-translation";
 
 import { useRoomOutletContext } from "../room-connectivity";
 import { composerMessages } from "./composer.messages";
-import { MessageForwardDialog } from "./message-forward-dialog";
 import { RoomReadStateSync } from "./room-read-state-sync";
 import { AnotherMeIntro } from "./another-me-intro";
 import { MessageVoiceSelectionControl } from "./voice-mode/message-voice-selection-control";
@@ -19,6 +17,16 @@ import { useRoomChatConversationState } from "./use-room-chat-conversation-state
 import { useRoomChatTimelineActions } from "./use-room-chat-timeline-actions";
 import { RoomChatTimelineSection } from "./room-chat-timeline-section";
 import { RoomChatComposerSection } from "./room-chat-composer-section";
+
+const MessageForwardDialog = lazy(async () => {
+  const module = await import("./message-forward-dialog");
+  return { default: module.MessageForwardDialog };
+});
+
+const WorkItemCreateDialog = lazy(async () => {
+  const module = await import("@/features/work-items/work-item-create-dialog");
+  return { default: module.WorkItemCreateDialog };
+});
 
 const TaskConversationDialog = lazy(async () => {
   const module =
@@ -134,27 +142,31 @@ export function RoomChatImpl() {
           />
         </div>
         {forwardMessage ? (
-          <MessageForwardDialog
-            client={client}
-            message={forwardMessage}
-            onClose={() => setForwardMessage(null)}
-            tenantId={tenantId}
-          />
+          <Suspense fallback={null}>
+            <MessageForwardDialog
+              client={client}
+              message={forwardMessage}
+              onClose={() => setForwardMessage(null)}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : null}
         {createIssueMessage ? (
-          <WorkItemCreateDialog
-            initial={messageWorkItemDraft({
-              authorName:
-                actions.actorDisplayNames[createIssueMessage.author.id] ??
-                createIssueMessage.author.display_name,
-              createdAt: createIssueMessage.created_at,
-              message: createIssueMessage.raw_message,
-              roomId: createIssueMessage.room_id,
-            })}
-            onClose={() => setCreateIssueMessage(null)}
-            rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
-            tenantId={tenantId}
-          />
+          <Suspense fallback={null}>
+            <WorkItemCreateDialog
+              initial={messageWorkItemDraft({
+                authorName:
+                  actions.actorDisplayNames[createIssueMessage.author.id] ??
+                  createIssueMessage.author.display_name,
+                createdAt: createIssueMessage.created_at,
+                message: createIssueMessage.raw_message,
+                roomId: createIssueMessage.room_id,
+              })}
+              onClose={() => setCreateIssueMessage(null)}
+              rooms={[{ id: room.id, kind: room.kind, name: room.name }]}
+              tenantId={tenantId}
+            />
+          </Suspense>
         ) : null}
         <MessageVoiceSelectionControl root={timeline.timelineElement} />
         <RoomChatComposerSection

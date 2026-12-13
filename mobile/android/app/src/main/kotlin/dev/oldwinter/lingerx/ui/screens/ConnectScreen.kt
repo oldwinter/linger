@@ -92,6 +92,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.oldwinter.lingerx.R
+import dev.oldwinter.lingerx.core.CONNECT_ICEBREAKER_DELAY_MS
 import dev.oldwinter.lingerx.core.CameraUseCaseOwnership
 import dev.oldwinter.lingerx.core.DiscoveredHostDto
 import dev.oldwinter.lingerx.core.LingerAppViewModel
@@ -104,6 +105,7 @@ import dev.oldwinter.lingerx.core.isRelayPairing
 import dev.oldwinter.lingerx.core.normalizePinHostUrl
 import dev.oldwinter.lingerx.core.resolveEffectiveCameraPermission
 import dev.oldwinter.lingerx.core.runQrAnalyzerFrameSafely
+import dev.oldwinter.lingerx.ui.components.ConnectNearbyEmptyArea
 import dev.oldwinter.lingerx.ui.components.TownCompactButton
 import dev.oldwinter.lingerx.ui.components.TownHairline
 import dev.oldwinter.lingerx.ui.components.TownIcon
@@ -171,6 +173,7 @@ fun ConnectScreen(
     onEnterDemo: () -> Unit,
     onRequestCameraPermission: () -> Unit = {},
     onDecodeQrFrame: ((width: Int, height: Int, luma: ByteArray) -> QrDecodeResultDto?)? = null,
+    icebreakerDelayMs: Long = CONNECT_ICEBREAKER_DELAY_MS,
     modifier: Modifier = Modifier,
 ) {
     val colors = TownTheme.colors
@@ -530,11 +533,12 @@ fun ConnectScreen(
                             }
                         }
                     } else if (relayPendingCode.isBlank()) {
-                        Text(
-                            text = stringResource(R.string.connect_title),
-                            style = TownTheme.typography.meta,
-                            color = colors.inkMuted,
-                            modifier = Modifier.padding(vertical = 8.dp),
+                        ConnectNearbyEmptyArea(
+                            discoveredCount = discovered.size,
+                            relayPendingCode = relayPendingCode,
+                            isActiveDestination = isActiveDestination,
+                            onEnterDemo = onEnterDemo,
+                            icebreakerDelayMs = icebreakerDelayMs,
                         )
                     }
 

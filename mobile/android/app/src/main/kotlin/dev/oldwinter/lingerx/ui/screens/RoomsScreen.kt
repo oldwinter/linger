@@ -152,6 +152,7 @@ fun RoomsScreen(
     onOpenHelpers: (() -> Unit)? = null,
     activeHelpersCount: Int = 0,
     archivedHelpersCount: Int = 0,
+    topBanner: (@Composable () -> Unit)? = null,
 ) {
     val colors = TownTheme.colors
     val haptics = TownTheme.haptics
@@ -522,6 +523,7 @@ fun RoomsScreen(
                     !showOrganizeSheet && moveSectionTarget == null && sectionActionsTarget == null &&
                     deleteSectionTarget == null && sectionEditorState == null,
             )
+            if (!searchOpen) topBanner?.invoke()
             if (onOpenHelpers != null && !searchOpen) {
                 MyHelpersQuickEntryRow(activeHelpersCount, archivedHelpersCount) { haptics?.tick(); onOpenHelpers() }
             }

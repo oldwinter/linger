@@ -1434,6 +1434,9 @@ export const IPC = {
   onboardingLxUpdateState: "onboarding-lx.update-state",
   onboardingLxCancelBackgroundDownload:
     "onboarding-lx.cancel-background-download",
+  onboardingLxQuickPhoneStart: "onboarding-lx.quick-phone.start",
+  onboardingLxQuickPhoneStop: "onboarding-lx.quick-phone.stop",
+  onboardingLxQuickPhoneState: "onboarding-lx.quick-phone.state",
   companionHasCachedVaultKey: "companion.has-cached-vault-key",
   companionStoreVaultKey: "companion.store-vault-key",
   companionLoadVaultKey: "companion.load-vault-key",

@@ -690,16 +690,18 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 		return
 	}
 
+	effectiveCfg, orgRegexRules, enterpriseMeta := a.mergeEnterprisePrivacyRouterConfig(c.Request.Context(), tenantID, cfg)
 	overview := map[string]any{
 		"computer_id":       computer.ComputerID,
-		"policy":            cfg.Policy,
-		"glossary":          cfg.Glossary,
+		"policy":            effectiveCfg.Policy,
+		"glossary":          effectiveCfg.Glossary,
 		"session_audit":     defaultSessionAudit(),
 		"pending_decisions": []any{},
 		"recent_events":     []any{},
 		"savings":           defaultSavingsSnapshot(cfg.ReferenceModelID),
 		"pricing_models":    defaultPricingModels(),
 	}
+	attachEnterprisePrivacyOverviewMeta(overview, enterpriseMeta, orgRegexRules)
 
 	if online {
 		if airlock, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "airlock_status", nil); liveErr == nil {
@@ -715,7 +717,7 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 			if clfStatus, exists := airlock["classifier_status"]; exists {
 				overview["classifier_status"] = clfStatus
 			}
-			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, cfg, airlock)
+			a.reconcileDaemonAirlockConfig(c.Request.Context(), computer, effectiveCfg, airlock)
 		}
 	}
 
@@ -787,19 +789,16 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 			cfg.Policy.ClassifierEngine = "hot_llm"
 		}
 	}
+	if !a.enforceEnterprisePrivacyPolicyPatch(c, tenantID, cfg, patch.Mode, patch.BlockCategories) {
+		return
+	}
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
 		a.writeLocalAiLabSaveError(c, "save privacy router policy", err)
 		return
 	}
 	if online {
-		daemonPayload := map[string]any{
-			"mode":                       saved.Policy.Mode,
-			"block_categories":           saved.Policy.BlockCategories,
-			"max_high_risk_before_block": saved.Policy.MaxHighRiskBeforeBlock,
-			"local_classifier_enabled":   saved.Policy.LocalClassifierEnabled,
-			"classifier_engine":          saved.Policy.ClassifierEngine,
-		}
+		daemonPayload := a.buildDaemonPrivacyPolicyPayload(c.Request.Context(), tenantID, saved)
 		if _, syncErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_policy", daemonPayload); syncErr != nil {
 			if a.logger != nil {
 				a.logger.Warn("local_ai_lab.daemon_sync_failed", "action", "update_policy", "computer_id", computer.ComputerID, "error", syncErr)
@@ -892,14 +891,18 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 		})
 	}
 	cfg.Glossary = entries
+	if !a.enforceEnterprisePrivacyGlossaryUpdate(c, tenantID, cfg, entries) {
+		return
+	}
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
 		a.writeLocalAiLabSaveError(c, "save privacy router glossary", err)
 		return
 	}
 	if online {
+		effectiveSaved, _, _ := a.mergeEnterprisePrivacyRouterConfig(c.Request.Context(), tenantID, saved)
 		if _, syncErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_glossary", map[string]any{
-			"entries": saved.Glossary,
+			"entries": effectiveSaved.Glossary,
 		}); syncErr != nil {
 			if a.logger != nil {
 				a.logger.Warn("local_ai_lab.daemon_sync_failed", "action", "update_glossary", "computer_id", computer.ComputerID, "error", syncErr)
@@ -965,6 +968,9 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 	choice := strings.TrimSpace(req.Choice)
 	if choice == "" {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice is required")
+		return
+	}
+	if !a.enforceEnterprisePrivacyDecision(c, tenantID, choice) {
 		return
 	}
 	if !online {
@@ -1379,39 +1385,7 @@ func (a *App) reconcileDaemonAirlockConfig(
 	cfg localailab.PrivacyRouterConfig,
 	airlock map[string]any,
 ) {
-	if len(airlock) == 0 {
-		return
-	}
-	const syncTimeout = 4 * time.Second
-	if rawPolicy, ok := airlock["policy"]; ok && rawPolicy != nil {
-		var livePolicy localailab.PrivacyPolicyState
-		if encoded, err := json.Marshal(rawPolicy); err == nil && json.Unmarshal(encoded, &livePolicy) == nil {
-			if privacyPoliciesDiffer(cfg.Policy, livePolicy) {
-				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
-				syncPayload := map[string]any{
-					"mode":                       cfg.Policy.Mode,
-					"block_categories":           cfg.Policy.BlockCategories,
-					"max_high_risk_before_block": cfg.Policy.MaxHighRiskBeforeBlock,
-					"local_classifier_enabled":   cfg.Policy.LocalClassifierEnabled,
-					"classifier_engine":          cfg.Policy.ClassifierEngine,
-				}
-				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_policy", syncPayload)
-				cancel()
-			}
-		}
-	}
-	if rawGlossary, ok := airlock["glossary"]; ok {
-		var liveGlossary []localailab.GlossaryEntry
-		if encoded, err := json.Marshal(rawGlossary); err == nil && json.Unmarshal(encoded, &liveGlossary) == nil {
-			if privacyGlossariesDiffer(cfg.Glossary, liveGlossary) {
-				syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
-				_, _ = a.dispatchDaemonLocalAiControl(syncCtx, computer, "update_glossary", map[string]any{
-					"entries": cfg.Glossary,
-				})
-				cancel()
-			}
-		}
-	}
+	a.reconcileEnterpriseDaemonAirlockConfig(ctx, computer, cfg, airlock)
 }
 
 func privacyPoliciesDiffer(want, got localailab.PrivacyPolicyState) bool {

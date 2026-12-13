@@ -133,10 +133,58 @@ export const onboardingLxMessages = defineMessages("onboardingLx", {
   settingsEssentialModels: "Models & Privacy",
   settingsEssentialShortcuts: "Shortcuts & Desktop",
   settingsEssentialPhones: "Phone Pairing",
+  settingsQuickPairPhone: "Quick Pair QR",
   settingsEssentialInterface: "Interface Mode & Profile",
   settingsEssentialGuide: "Onboarding Guide",
   settingsShowAllExpert: "Show all Expert settings",
   settingsHideAllExpert: "Back to essentials",
   settingsSimpleNotice:
     "Showing essentials for Simple Mode. Expand anytime for full controls.",
+
+  // Unified single-QR phone pairing overlay
+  quickPairTitle: "Pair your phone",
+  quickPairSubtitle:
+    "Open the LingerX Mobile App and scan this QR code to connect instantly.",
+  quickPairClose: "Close phone pairing",
+  quickPairStatusStarting: "Activating temporary local pairing channel…",
+  quickPairStatusTempReady:
+    "Local pairing channel temporarily enabled · Waiting for phone scan",
+  quickPairStatusReady: "Local pairing channel ready · Waiting for phone scan",
+  quickPairStatusRelayReady: "Encrypted Relay ready · Works away from Wi-Fi",
+  quickPairStatusUnavailable:
+    "Connect to Wi-Fi or check Relay settings to generate a pairing code.",
+  quickPairTempAutoCloseHint:
+    "If you close without pairing, this temporary channel shuts off automatically.",
+  quickPairModeLan: "LAN Direct (Same Wi-Fi)",
+  quickPairModeLanRecommended: "Recommended",
+  quickPairModeRelay: "Encrypted Relay",
+  quickPairModePin: "6-Digit Code",
+  quickPairQrLabel: "LingerX phone pairing QR code",
+  quickPairExpiresIn: "Expires in {min}:{sec}",
+  quickPairExpired: "This pairing code expired.",
+  quickPairRefreshCode: "New code",
+  quickPairCopyLink: "Copy pairing link",
+  quickPairCopyPin: "Copy code",
+  quickPairCopied: "Copied",
+  quickPairPinHint:
+    'On your phone, tap "6-digit pairing code" and enter the code below.',
+  quickPairPinHostLabel: "Desktop address",
+  quickPairPinFingerprintLabel: "TLS fingerprint",
+  quickPairLanUnavailable:
+    "No local Wi-Fi or Tailscale address found. Switch to Encrypted Relay to pair over any network.",
+  quickPairRelayUnavailable:
+    "Encrypted Relay is not enabled on this server yet. Stay on the same Wi-Fi to use LAN Direct.",
+  quickPairRelayConfirmTitle: "Confirm code on your phone",
+  quickPairRelayConfirmHint:
+    "Make sure this 6-digit code matches the code shown on your phone before approving.",
+  quickPairRelayApprove: "Approve phone",
+  quickPairRelayReject: "Reject",
+  quickPairRelayApproving: "Approving…",
+  quickPairSuccessTitle: "Phone paired",
+  quickPairSuccessBody: "{name} is now connected to this computer.",
+  quickPairSuccessDefaultName: "Your phone",
+  quickPairSuccessChecklistNote:
+    'Checklist item "Pair your phone" is now checked off.',
+  quickPairDone: "Done",
+  quickPairAdvancedSettings: "Advanced phone settings",
 });

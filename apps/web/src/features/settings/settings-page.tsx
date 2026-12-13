@@ -4,6 +4,7 @@ import {
   AiChipIcon,
   BeakerIcon,
   BubbleChatIcon,
+  Building03Icon,
   Clock01Icon,
   DatabaseSync01Icon,
   Idea01Icon,
@@ -33,6 +34,10 @@ import {
   useSecondaryNavigationWidth,
   useSecondarySidebarCollapsed,
 } from "@/components/ui/use-sidebar-width";
+import {
+  canViewEnterpriseConsole,
+  enterpriseStatusQueryOptions,
+} from "@/features/enterprise/enterprise-discovery";
 import { useWorkspaceMode } from "@/features/onboarding-lx/context";
 import {
   SIMPLE_ESSENTIAL_SETTINGS_SEGMENTS,
@@ -190,7 +195,14 @@ export function SettingsLayout() {
   const showCompactSimpleNav =
     isSimpleMode && !expertSettingsExpanded && !onNonEssentialSegment;
 
+  const enterpriseStatus = useQuery({
+    ...enterpriseStatusQueryOptions(client, tenantId ?? ""),
+    enabled: Boolean(tenantId),
+    retry: false,
+  });
+
   const phoneCount = phones.data?.items.length;
+  const showEnterpriseNav = canViewEnterpriseConsole(enterpriseStatus.data);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -323,6 +335,22 @@ export function SettingsLayout() {
                     to="privacy-router"
                   />
                 </div>
+
+                {showEnterpriseNav ? (
+                  <div
+                    className="contents md:flex md:flex-col md:gap-0.5"
+                    data-settings-enterprise-group="true"
+                  >
+                    <div className="hidden px-2 pb-1 text-[11px] font-medium tracking-[0.02em] text-muted-foreground/75 md:block">
+                      {t(settingsMessages.groupEnterprise)}
+                    </div>
+                    <SettingsLink
+                      icon={<Icon icon={Building03Icon} size={14} />}
+                      label={t(settingsMessages.enterprise)}
+                      to="enterprise"
+                    />
+                  </div>
+                ) : null}
 
                 <div className="ml-1 flex shrink-0 items-center border-l border-border/60 pl-1.5 md:mt-auto md:ml-0 md:flex md:flex-col md:items-stretch md:gap-0.5 md:border-t md:border-l-0 md:pt-2.5 md:pl-0">
                   <SettingsLink

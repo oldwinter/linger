@@ -481,6 +481,9 @@ describe("Wave 2B/3 desktop release integration", () => {
     expect(webInstallerRuns).toContain(
       "apps/web-installer/scripts/sign-macos.py",
     );
+    expect(webInstallerRuns).toContain("--app-bundle");
+    expect(webInstallerRuns).toContain("--output-dmg");
+    expect(webInstallerRuns).not.toContain("--out-dmg");
     expect(webInstallerRuns).toContain(
       "apps/web-installer/scripts/size-gate.sh",
     );
@@ -515,5 +518,51 @@ describe("Wave 2B/3 desktop release integration", () => {
         (step) => step.with?.name === "voice-pack-manifest-arm64-v8a.json",
       ),
     ).toBe(true);
+  });
+
+  it("keeps release.yml and release-channels.yml expressions within allowed GitHub Actions contexts", () => {
+    for (const relPath of [
+      ".github/workflows/release.yml",
+      ".github/workflows/release-channels.yml",
+    ]) {
+      const workflow = parseYaml(
+        readFileSync(path.join(repoRoot, relPath), "utf8"),
+      ) as {
+        jobs?: Record<
+          string,
+          {
+            if?: string;
+            env?: Record<string, unknown>;
+            steps?: Array<{ if?: string }>;
+          }
+        >;
+      };
+
+      for (const [jobId, job] of Object.entries(workflow.jobs ?? {})) {
+        if (typeof job.if === "string") {
+          expect(job.if, `${relPath} jobs.${jobId}.if`).not.toMatch(
+            /\bsecrets\./,
+          );
+        }
+        for (const [envKey, envVal] of Object.entries(job.env ?? {})) {
+          const text = String(envVal ?? "");
+          for (const match of text.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+            const expr = match[1] ?? "";
+            expect(
+              expr,
+              `${relPath} jobs.${jobId}.env.${envKey} must not reference disallowed context`,
+            ).not.toMatch(/\b(?:runner|steps|job|env)\./);
+          }
+        }
+        for (const [index, step] of (job.steps ?? []).entries()) {
+          if (typeof step.if === "string") {
+            expect(
+              step.if,
+              `${relPath} jobs.${jobId}.steps[${index}].if`,
+            ).not.toMatch(/\bsecrets\./);
+          }
+        }
+      }
+    }
   });
 });

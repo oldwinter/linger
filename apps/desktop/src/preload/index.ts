@@ -424,6 +424,12 @@ const api: LingerDesktopApi = {
       ipcRenderer.invoke(IPC.onboardingLxUpdateState, patch),
     cancelBackgroundDownload: () =>
       ipcRenderer.invoke(IPC.onboardingLxCancelBackgroundDownload),
+    startQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStart),
+    stopQuickPhonePairing: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneStop),
+    getQuickPhonePairingState: () =>
+      ipcRenderer.invoke(IPC.onboardingLxQuickPhoneState),
   },
 };
 

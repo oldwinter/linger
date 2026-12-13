@@ -1,7 +1,13 @@
 package dev.oldwinter.lingerx.core
 
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.put
 
 /**
  * Navigation and snapshot extensions for the novice-facing My Helpers surface,
@@ -55,4 +61,33 @@ internal fun LingerAppViewModel.navigateBackFromHelpersRoute(route: AppRoute): B
         true
     }
     else -> false
+}
+
+/**
+ * Syncs push notification preferences to Go CoreBridge immediately after the user
+ * grants Android 13+ POST_NOTIFICATIONS from the post-pairing onboarding card.
+ */
+fun LingerAppViewModel.enablePushAlertsAfterPermission(enabledToast: String = "") {
+    val snapshot = uiState.value
+    if (!snapshot.nativeCoreActive || snapshot.core.demoMode) {
+        if (enabledToast.isNotBlank()) showToast(enabledToast)
+        return
+    }
+    val hostId = snapshot.core.activeHost?.id.orEmpty()
+    viewModelScope.launch(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            if (hostId.isNotBlank()) put("host_id", hostId)
+            put("enabled", true)
+            put("replies", true)
+            put("decisions", true)
+            put("when_active", false)
+        }
+        val resp = CoreBridge.dispatch("push.configure", payload)
+        withContext(Dispatchers.Main) {
+            refreshSettingsScope()
+            if (resp.ok && enabledToast.isNotBlank()) {
+                showToast(enabledToast)
+            }
+        }
+    }
 }

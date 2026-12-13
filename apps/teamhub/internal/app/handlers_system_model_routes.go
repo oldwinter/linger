@@ -28,6 +28,9 @@ func (a *App) listSystemModelRoutes(c *gin.Context) {
 }
 
 func (a *App) putSystemModelRoute(c *gin.Context) {
+	if !a.requireEnterpriseOrgAdmin(c, "system_model_route_write_denied", "only organization administrators can modify system model routes") {
+		return
+	}
 	workloadKind := httpapi.SystemWorkloadKind(c.Param("workloadKind"))
 	if !workloadKind.Valid() {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "System workload kind is invalid")
@@ -64,6 +67,9 @@ func (a *App) putSystemModelRoute(c *gin.Context) {
 }
 
 func (a *App) applySystemModelRoutePreset(c *gin.Context) {
+	if !a.requireEnterpriseOrgAdmin(c, "system_model_route_preset_denied", "only organization administrators can apply system model route presets") {
+		return
+	}
 	var request httpapi.ApplySystemModelRoutePresetRequest
 	if err := decodeStrictJSON(
 		http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10),

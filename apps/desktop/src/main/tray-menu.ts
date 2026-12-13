@@ -50,6 +50,7 @@ export type TrayMenuIconName =
   | "pinned-cards"
   | "reconnect"
   | "mobile-companion"
+  | "pair-phone"
   | "about"
   | "evolution-atlas"
   | "onboarding"
@@ -85,6 +86,7 @@ export type TrayAction =
   | "quick-dispatch"
   | "quick-note"
   | "mobile-companion"
+  | "pair-phone"
   | "toggle-hud-island"
   | "reset-hud-island-position"
   | "toggle-prevent-sleep"
@@ -807,6 +809,12 @@ export const trayMenu = (
     },
     privacyNetworkItem(state, isMac, t),
     terminalsMenuItem(state, isMac, t),
+    {
+      kind: "action",
+      action: "pair-phone",
+      icon: "pair-phone",
+      label: t(m.pairPhone),
+    },
     devicesAndToolsSubmenu(state, anotherMeName, needsConnectionAttention, t),
   ];
 

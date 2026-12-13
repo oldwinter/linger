@@ -9,9 +9,11 @@ import type {
   OnboardingLxDesktopState,
   OnboardingLxOpenRequest,
   OnboardingLxPickFolderResult,
+  OnboardingLxQuickPhonePairingState,
   OnboardingLxStatePatch,
 } from "../../shared/onboarding-lx.js";
 import type { Module, ModuleContext } from "../modules.js";
+import { idleQuickPhonePairingState } from "./quick-phone-pairing.js";
 import { initialRadarSnapshot } from "./radar.js";
 
 interface OnboardingLxHost extends Module {
@@ -25,12 +27,16 @@ interface OnboardingLxHost extends Module {
   pickReadOnlyFolder(): Promise<OnboardingLxPickFolderResult>;
   updateState(patch: OnboardingLxStatePatch): OnboardingLxDesktopState;
   cancelBackgroundDownload(): Promise<OnboardingLxDesktopState>;
+  startQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState>;
+  stopQuickPhonePairing(): Promise<OnboardingLxQuickPhonePairingState>;
+  getQuickPhonePairingState(): OnboardingLxQuickPhonePairingState;
 }
 
 const openOptionsInput = z
   .object({
     mode: z.enum(["first_run", "revisit"]).optional(),
     step: z.union([z.literal(1), z.literal(2)]).optional(),
+    surface: z.enum(["guide", "pair_phone"]).optional(),
   })
   .strict()
   .optional();
@@ -96,6 +102,7 @@ function fallbackState(): OnboardingLxDesktopState {
     grantedFolders: [],
     checklistDismissed: false,
     milestones: {},
+    quickPhonePairing: idleQuickPhonePairingState(false),
   };
 }
 
@@ -108,6 +115,7 @@ export function registerOnboardingLxDesktopIpc(
     ctx.bus.emit("onboarding-lx.open", {
       mode: parsed?.mode ?? "revisit",
       ...(parsed?.step ? { step: parsed.step } : {}),
+      ...(parsed?.surface ? { surface: parsed.surface } : {}),
     });
   });
   handle(IPC.onboardingLxState, () => {
@@ -162,5 +170,24 @@ export function registerOnboardingLxDesktopIpc(
   handle(IPC.onboardingLxCancelBackgroundDownload, async () => {
     const mod = optionalOnboardingLx(ctx);
     return mod ? mod.cancelBackgroundDownload() : fallbackState();
+  });
+  handle(IPC.onboardingLxQuickPhoneStart, async () => {
+    const mod = optionalOnboardingLx(ctx);
+    return mod
+      ? mod.startQuickPhonePairing()
+      : idleQuickPhonePairingState(Boolean(ctx.config.get().serverUrl));
+  });
+  handle(IPC.onboardingLxQuickPhoneStop, async () => {
+    const mod = optionalOnboardingLx(ctx);
+    return mod
+      ? mod.stopQuickPhonePairing()
+      : idleQuickPhonePairingState(Boolean(ctx.config.get().serverUrl));
+  });
+  handle(IPC.onboardingLxQuickPhoneState, () => {
+    const mod = optionalOnboardingLx(ctx);
+    return (
+      mod?.getQuickPhonePairingState() ??
+      idleQuickPhonePairingState(Boolean(ctx.config.get().serverUrl))
+    );
   });
 }

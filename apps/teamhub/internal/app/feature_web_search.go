@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/enterprise/policy"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -53,6 +54,12 @@ func (a *App) saveWebSearchKey(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceExternalCapability(ctx, currentPrincipal(c).Session.HumanTenantID, policy.CapabilityWebSearch, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise web search policy", err)
+			return
+		}
+	}
 	var replayed *typedcard.SearchKeyReplay
 	var view websearch.BackendView
 	var err error
@@ -157,6 +164,12 @@ func (a *App) setWebSearchDefault(c *gin.Context) {
 	if decodeJSON(c, &request) != nil || !websearch.SearchBackend(websearch.Backend(request.Backend)) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Web search default request is invalid")
 		return
+	}
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.EnforceExternalCapability(c.Request.Context(), currentPrincipal(c).Session.HumanTenantID, policy.CapabilityWebSearch, enterpriseActorFromContext(c)); err != nil {
+			a.writeEnterpriseError(c, "enforce enterprise web search policy", err)
+			return
+		}
 	}
 	chosen, err := a.webSearch.SetDefault(c.Request.Context(), websearch.Backend(request.Backend))
 	switch {

@@ -1066,6 +1066,7 @@ function createSettingsRoute(): RouteObject {
       { loader: openConnectors, path: "services" },
       { lazy: lazySettingsRoute("system"), path: "system" },
       { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
+      { lazy: lazySettingsRoute("enterprise"), path: "enterprise" },
       // Retired Local AI Lab routes redirect to active Settings destinations.
       { loader: openModels, path: "local-arena" },
       { loader: openModels, path: "model-arena" },

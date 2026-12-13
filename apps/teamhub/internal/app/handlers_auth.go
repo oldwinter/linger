@@ -75,12 +75,22 @@ func (a *App) login(c *gin.Context) {
 		a.writeError(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "email or password is incorrect")
 		return
 	}
+	sessionTTL := a.cfg.EffectiveSessionTTL()
+	if a.cfg.Enterprise.Mode && a.enterprise != nil {
+		if err := a.enterprise.CheckPasswordLoginAllowed(ctx, accountRow.ID); err != nil {
+			a.writeEnterpriseError(c, "check enterprise password login", err)
+			return
+		}
+		if actors, actorsErr := a.sessions.Actors(ctx, accountRow.ID); actorsErr == nil && len(actors) > 0 {
+			sessionTTL = a.enterprise.EffectiveSessionTTL(ctx, actors[0].TenantID, sessionTTL)
+		}
+	}
 	token := make([]byte, 32)
 	if _, err := rand.Read(token); err != nil {
 		a.internalError(c, "generate session token", err)
 		return
 	}
-	expiresAt := time.Now().UTC().Add(a.cfg.EffectiveSessionTTL())
+	expiresAt := time.Now().UTC().Add(sessionTTL)
 	// The database stores only the token digest; the random raw token is returned to the client only in an HttpOnly Cookie.
 	created, err := a.sessions.Create(ctx, accountRow.ID, accountRow.PasswordHash, tokenDigest(token), expiresAt)
 	if errors.Is(err, account.ErrStaleCredentials) {
@@ -170,12 +180,36 @@ func (a *App) getSession(c *gin.Context) {
 }
 
 func (a *App) getCurrentIdentity(c *gin.Context) {
-	model, err := a.identity(c.Request.Context(), currentPrincipal(c).Session)
+	p := currentPrincipal(c)
+	model, err := a.identity(c.Request.Context(), p.Session)
 	if err != nil {
 		a.internalError(c, "resolve identity", err)
 		return
 	}
-	c.JSON(http.StatusOK, model)
+	if !a.cfg.Enterprise.Mode || a.enterprise == nil {
+		c.JSON(http.StatusOK, model)
+		return
+	}
+	statusView, err := a.enterprise.GetStatus(c.Request.Context(), p.Session.HumanTenantID, p.OrgRole)
+	if err != nil {
+		a.internalError(c, "resolve enterprise identity", err)
+		return
+	}
+	lic := toAPILicenseDecision(statusView.License)
+	c.JSON(http.StatusOK, currentIdentityEnterpriseResponse{
+		CurrentIdentity: model,
+		Enterprise: &enterpriseIdentitySummary{
+			EnterpriseMode: true,
+			StrictAirgap:   statusView.StrictAirgap,
+			OrgID:          statusView.Organization.ID,
+			OrgSlug:        statusView.Organization.Slug,
+			OrgName:        statusView.Organization.DisplayName,
+			OrgRole:        p.OrgRole,
+			MemberStatus:   p.MemberStatus,
+			LicenseState:   lic.State,
+			Modules:        lic.EffectiveModules,
+		},
+	})
 }
 
 func decodeJSON(c *gin.Context, target any) error {
