@@ -126,6 +126,198 @@ func TestSchema2PrefersWindowsPortableArchive(t *testing.T) {
 	}
 }
 
+func TestSchema2PrefersZstPackagesAndFallsBackToLegacy(t *testing.T) {
+	pubPEM, priv := generateTestKeypair(t)
+	shaGz := strings.Repeat("a", 64)
+	shaZst := strings.Repeat("b", 64)
+	shaWin := strings.Repeat("c", 64)
+
+	doc := ManifestV2{
+		Schema:  2,
+		Version: "0.6.0",
+		Packages: map[string]PackageV2{
+			"darwin-arm64": {
+				File:   "LingerX-0.6.0-macos-arm64.app.tar.gz",
+				SHA256: shaGz,
+				Size:   200_000_000,
+			},
+			"darwin-arm64-zst": {
+				File:   "LingerX-0.6.0-macos-arm64.app.tar.zst",
+				SHA256: shaZst,
+				Size:   140_000_000,
+			},
+			"linux-x64": {
+				File:   "LingerX-0.6.0-linux-x64.tar.gz",
+				SHA256: shaGz,
+				Size:   190_000_000,
+			},
+			"linux-x64-zst": {
+				File:   "LingerX-0.6.0-linux-x64.tar.zst",
+				SHA256: shaZst,
+				Size:   130_000_000,
+			},
+			"win32-x64": {
+				File:   "LingerX-0.6.0-windows-x64-setup.exe",
+				SHA256: shaWin,
+				Size:   210_000_000,
+			},
+		},
+	}
+	raw, _ := json.Marshal(doc)
+	verified, err := VerifyAndParse(raw, signBytes(priv, raw), VerifyOptions{PublicKeyPEM: pubPEM})
+	if err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	feed := "https://github.com/oldwinter/linger/releases/"
+
+	macComps, err := verified.AvailableComponents("darwin-arm64", feed, false)
+	if err != nil {
+		t.Fatalf("darwin-arm64 AvailableComponents failed: %v", err)
+	}
+	if len(macComps) != 1 || macComps[0].Format != "tar.zst" || macComps[0].SHA256 != shaZst || !strings.HasSuffix(macComps[0].URL, "LingerX-0.6.0-macos-arm64.app.tar.zst") {
+		t.Fatalf("expected darwin-arm64-zst preferred, got %+v", macComps)
+	}
+
+	linuxComps, err := verified.AvailableComponents("linux-x64", feed, false)
+	if err != nil {
+		t.Fatalf("linux-x64 AvailableComponents failed: %v", err)
+	}
+	if len(linuxComps) != 1 || linuxComps[0].Format != "tar.zst" || linuxComps[0].SHA256 != shaZst || !strings.HasSuffix(linuxComps[0].URL, "LingerX-0.6.0-linux-x64.tar.zst") {
+		t.Fatalf("expected linux-x64-zst preferred, got %+v", linuxComps)
+	}
+
+	// Windows without -zst or -archive falls back cleanly to legacy win32-x64 setup.exe.
+	winComps, err := verified.AvailableComponents("win32-x64", feed, false)
+	if err != nil {
+		t.Fatalf("win32-x64 AvailableComponents failed: %v", err)
+	}
+	if len(winComps) != 1 || winComps[0].Format != "exe" || !strings.HasSuffix(winComps[0].URL, "LingerX-0.6.0-windows-x64-setup.exe") {
+		t.Fatalf("expected legacy win32-x64 fallback, got %+v", winComps)
+	}
+
+	// Legacy manifest without any *-zst entries falls back to traditional .tar.gz keys.
+	legacyDoc := ManifestV2{
+		Schema:  2,
+		Version: "0.5.0",
+		Packages: map[string]PackageV2{
+			"darwin-arm64": {
+				File:   "LingerX-0.5.0-macos-arm64.app.tar.gz",
+				SHA256: shaGz,
+				Size:   200_000_000,
+			},
+			"linux-x64": {
+				File:   "LingerX-0.5.0-linux-x64.tar.gz",
+				SHA256: shaGz,
+				Size:   190_000_000,
+			},
+		},
+	}
+	legacyRaw, _ := json.Marshal(legacyDoc)
+	legacyVerified, err := VerifyAndParse(legacyRaw, signBytes(priv, legacyRaw), VerifyOptions{PublicKeyPEM: pubPEM})
+	if err != nil {
+		t.Fatalf("verify legacy failed: %v", err)
+	}
+	for target, suffix := range map[string]string{
+		"darwin-arm64": "LingerX-0.5.0-macos-arm64.app.tar.gz",
+		"linux-x64":    "LingerX-0.5.0-linux-x64.tar.gz",
+	} {
+		comps, err := legacyVerified.AvailableComponents(target, feed, false)
+		if err != nil {
+			t.Fatalf("legacy %s AvailableComponents failed: %v", target, err)
+		}
+		if len(comps) != 1 || comps[0].Format != "tar.gz" || !strings.HasSuffix(comps[0].URL, suffix) {
+			t.Fatalf("expected legacy %s fallback to %s, got %+v", target, suffix, comps)
+		}
+	}
+}
+
+func TestSchema2SynthesizesZstCoreWhenComponentsContainOnlyOptionalPacks(t *testing.T) {
+	pubPEM, priv := generateTestKeypair(t)
+	shaCore := strings.Repeat("1", 64)
+	shaVoice := strings.Repeat("2", 64)
+	shaShell := strings.Repeat("3", 64)
+	optFalse := false
+
+	doc := ManifestV2{
+		Schema:  2,
+		Version: "0.6.0",
+		Packages: map[string]PackageV2{
+			"darwin-arm64": {
+				File:   "LingerX-0.6.0-macos-arm64.app.tar.gz",
+				SHA256: strings.Repeat("9", 64),
+				Size:   180_000_000,
+			},
+			"darwin-arm64-zst": {
+				File:   "LingerX-0.6.0-macos-arm64.app.tar.zst",
+				SHA256: shaCore,
+				Size:   120_000_000,
+			},
+		},
+		Components: []ComponentSpec{
+			{
+				ID:              "voice",
+				Label:           "Voice Calls & Meeting Recorder",
+				Mode:            ModeExpert,
+				Required:        false,
+				DefaultSelected: &optFalse,
+				Platforms:       []string{"darwin-arm64", "linux-x64", "win32-x64"},
+				Targets: map[string]ComponentTarget{
+					"darwin-arm64": {
+						URL:       "download/v0.6.0/LingerX-0.6.0-optional-voice-darwin-arm64.tar.zst",
+						SizeBytes: 42_000_000,
+						SHA256:    shaVoice,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/voice",
+					},
+				},
+			},
+			{
+				ID:              "windows-shell",
+				Label:           "Windows Expert Shell Pack",
+				Mode:            ModeExpert,
+				Required:        false,
+				DefaultSelected: &optFalse,
+				Platforms:       []string{"win32-x64"},
+				Targets: map[string]ComponentTarget{
+					"win32-x64": {
+						URL:       "download/v0.6.0/LingerX-0.6.0-optional-windows-shell-win32-x64.tar.zst",
+						SizeBytes: 60_000_000,
+						SHA256:    shaShell,
+						Format:    "tar.zst",
+						ExtractTo: "extensions/windows-shell",
+					},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(doc)
+	verified, err := VerifyAndParse(raw, signBytes(priv, raw), VerifyOptions{PublicKeyPEM: pubPEM})
+	if err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+	avail, err := verified.AvailableComponents("darwin-arm64", "https://github.com/oldwinter/linger/releases/", false)
+	if err != nil {
+		t.Fatalf("AvailableComponents failed: %v", err)
+	}
+	if len(avail) != 2 || avail[0].ID != "core" || avail[0].Format != "tar.zst" || avail[1].ID != "voice" {
+		t.Fatalf("expected [core(tar.zst), voice], got %+v", avail)
+	}
+	simpleSel, err := SelectComponents(avail, ModeSimple, nil)
+	if err != nil {
+		t.Fatalf("SelectComponents(simple) failed: %v", err)
+	}
+	if len(simpleSel) != 1 || simpleSel[0].ID != "core" || !strings.HasSuffix(simpleSel[0].URL, ".app.tar.zst") {
+		t.Fatalf("expected simple mode to install zst core only, got %+v", simpleSel)
+	}
+	expertSel, err := SelectComponents(avail, ModeExpert, nil)
+	if err != nil {
+		t.Fatalf("SelectComponents(expert) failed: %v", err)
+	}
+	if len(expertSel) != 2 || expertSel[0].ID != "core" || expertSel[1].ID != "voice" {
+		t.Fatalf("expected expert mode to install core + voice, got %+v", expertSel)
+	}
+}
+
 func TestLegacySchema3WithoutComponentsBackwardCompat(t *testing.T) {
 	pubPEM, priv := generateTestKeypair(t)
 	sha := strings.Repeat("b", 64)

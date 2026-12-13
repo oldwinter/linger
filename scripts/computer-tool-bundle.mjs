@@ -48,9 +48,9 @@ export const validatedComputerToolBundle = async (bundle, target) => {
   return entries;
 };
 
-export const stageComputerToolBundle = async (bundle, target) => {
+export const stageComputerToolBundle = async (bundle, target, options = {}) => {
   await stagePinnedNodeRuntime(bundle, target);
-  await stageComputerTools(bundle, { target });
+  await stageComputerTools(bundle, { target, ...options });
   return await validatedComputerToolBundle(bundle, target);
 };
 

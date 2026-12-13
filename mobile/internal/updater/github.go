@@ -321,10 +321,14 @@ func sanitizeChecksumFilename(name string) (string, bool) {
 }
 
 // MatchAPKAsset selects the best Android base APK asset for supportedABIs,
-// excluding companion split APKs (such as on-demand voice-pack splits).
+// excluding companion split APKs (such as on-demand voice-pack splits) and
+// preferring the default slim base APK over companion offline-full APKs.
 // When strictABI is true (Android runtime), APKs targeting an incompatible ABI are rejected.
 func MatchAPKAsset(assets []ReleaseAsset, supportedABIs []string, strictABI bool) *ReleaseAsset {
-	var apks []ReleaseAsset
+	var (
+		standard    []ReleaseAsset
+		offlineFull []ReleaseAsset
+	)
 	for _, a := range assets {
 		low := strings.ToLower(strings.TrimSpace(a.Name))
 		if !strings.HasSuffix(low, ".apk") {
@@ -333,8 +337,19 @@ func MatchAPKAsset(assets []ReleaseAsset, supportedABIs []string, strictABI bool
 		if isCompanionSplitAPKName(low) {
 			continue
 		}
-		apks = append(apks, a)
+		if isOfflineFullAPKName(low) {
+			offlineFull = append(offlineFull, a)
+			continue
+		}
+		standard = append(standard, a)
 	}
+	if matched := matchAPKFromList(standard, supportedABIs, strictABI); matched != nil {
+		return matched
+	}
+	return matchAPKFromList(offlineFull, supportedABIs, strictABI)
+}
+
+func matchAPKFromList(apks []ReleaseAsset, supportedABIs []string, strictABI bool) *ReleaseAsset {
 	if len(apks) == 0 {
 		return nil
 	}
@@ -399,6 +414,11 @@ func isCompanionSplitAPKName(lowerName string) bool {
 	return hasToken(lowerName, "voice-pack") ||
 		hasToken(lowerName, "voice_pack") ||
 		hasToken(lowerName, "split")
+}
+
+func isOfflineFullAPKName(lowerName string) bool {
+	return hasToken(lowerName, "offline-full") ||
+		hasToken(lowerName, "offline_full")
 }
 
 func isHexSHA256(s string) bool {

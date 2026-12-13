@@ -630,6 +630,7 @@ type ComponentSpec struct {
 	SizeBytes       int64                      `json:"sizeBytes,omitempty"`
 	SHA256          string                     `json:"sha256,omitempty"`
 	ExtractTo       string                     `json:"extractTo,omitempty"`
+	Platforms       []string                   `json:"platforms,omitempty"`
 	Targets         map[string]ComponentTarget `json:"targets,omitempty"`
 }
 
@@ -1036,10 +1037,24 @@ func (v *Verified) AvailableComponents(target, feedBase string, allowLoopback bo
 		return nil, errors.New("verified manifest is nil")
 	}
 	if v.V2 != nil && len(v.V2.Components) > 0 {
-		return resolveExplicitComponents(v.V2.Components, target, v.Version, feedBase, allowLoopback)
+		explicit, err := resolveExplicitComponents(v.V2.Components, target, v.Version, feedBase, allowLoopback, len(v.V2.Packages) > 0)
+		if err != nil {
+			return nil, err
+		}
+		if !hasCoreComponent(explicit) && len(v.V2.Packages) > 0 {
+			core, coreErr := synthesizeFromV2(v.V2, target, feedBase, allowLoopback)
+			if coreErr != nil {
+				return nil, coreErr
+			}
+			return append(core, explicit...), nil
+		}
+		if len(explicit) == 0 {
+			return nil, &Error{Code: "unsupported_target", Message: fmt.Sprintf("manifest has no components for target %q", target)}
+		}
+		return explicit, nil
 	}
 	if v.V3 != nil && len(v.V3.Components) > 0 {
-		return resolveExplicitComponents(v.V3.Components, target, v.Version, feedBase, allowLoopback)
+		return resolveExplicitComponents(v.V3.Components, target, v.Version, feedBase, allowLoopback, false)
 	}
 	if v.V2 != nil {
 		return synthesizeFromV2(v.V2, target, feedBase, allowLoopback)
@@ -1050,7 +1065,23 @@ func (v *Verified) AvailableComponents(target, feedBase string, allowLoopback bo
 	return nil, &Error{Code: "invalid_manifest", Message: "manifest has no resolvable packages"}
 }
 
-func resolveExplicitComponents(specs []ComponentSpec, target, version, feedBase string, allowLoopback bool) ([]ResolvedComponent, error) {
+func hasCoreComponent(components []ResolvedComponent) bool {
+	for _, c := range components {
+		if c.Required || c.Mode == ModeSimple {
+			return true
+		}
+	}
+	return false
+}
+
+func targetCandidateKeys(target string) []string {
+	if strings.HasPrefix(target, "win32-") {
+		return []string{target + "-zst", target + "-archive", target}
+	}
+	return []string{target + "-zst", target}
+}
+
+func resolveExplicitComponents(specs []ComponentSpec, target, version, feedBase string, allowLoopback, allowEmpty bool) ([]ResolvedComponent, error) {
 	var out []ResolvedComponent
 	for _, spec := range specs {
 		if spec.Target != "" && spec.Target != "noarch" && spec.Target != target {
@@ -1134,20 +1165,17 @@ func resolveExplicitComponents(specs []ComponentSpec, target, version, feedBase 
 			Target:          resolvedTarget,
 		})
 	}
-	if len(out) == 0 {
+	if len(out) == 0 && !allowEmpty {
 		return nil, &Error{Code: "unsupported_target", Message: fmt.Sprintf("manifest has no components for target %q", target)}
 	}
 	return out, nil
 }
 
 func lookupComponentTarget(targets map[string]ComponentTarget, target string) (ComponentTarget, bool) {
-	if target == "win32-x64" {
-		if ts, ok := targets[target+"-archive"]; ok {
+	for _, key := range targetCandidateKeys(target) {
+		if ts, ok := targets[key]; ok {
 			return ts, true
 		}
-	}
-	if ts, ok := targets[target]; ok {
-		return ts, true
 	}
 	if ts, ok := targets["noarch"]; ok {
 		return ts, true
@@ -1155,16 +1183,28 @@ func lookupComponentTarget(targets map[string]ComponentTarget, target string) (C
 	return ComponentTarget{}, false
 }
 
+func selectV2Package(packages map[string]PackageV2, target string) (PackageV2, bool) {
+	for _, key := range targetCandidateKeys(target) {
+		if pkg, ok := packages[key]; ok {
+			return pkg, true
+		}
+	}
+	return PackageV2{}, false
+}
+
+func selectV3ShellPackage(packages map[string]ShellPackageV3, target string) (ShellPackageV3, bool) {
+	for _, key := range targetCandidateKeys(target) {
+		if sp, ok := packages[key]; ok {
+			return sp, true
+		}
+	}
+	return ShellPackageV3{}, false
+}
+
 func synthesizeFromV2(m *ManifestV2, target, feedBase string, allowLoopback bool) ([]ResolvedComponent, error) {
-	var pkg PackageV2
-	var ok bool
-	// Prefer portable archive on Windows for clean atomic directory extraction.
-	if target == "win32-x64" {
-		pkg, ok = m.Packages[target+"-archive"]
-	}
-	if !ok {
-		pkg, ok = m.Packages[target]
-	}
+	// Prefer Wave 2A solid *-zst archives when published, then Windows portable
+	// archive for atomic extraction, falling back to legacy <target> keys.
+	pkg, ok := selectV2Package(m.Packages, target)
 	if !ok {
 		return nil, &Error{Code: "unsupported_target", Message: fmt.Sprintf("manifest has no package for target %q", target)}
 	}
@@ -1207,15 +1247,7 @@ func synthesizeFromV2(m *ManifestV2, target, feedBase string, allowLoopback bool
 func synthesizeFromV3(m *AppManifestV3, target, feedBase string, allowLoopback bool) ([]ResolvedComponent, error) {
 	var out []ResolvedComponent
 	if m.Shell != nil {
-		var sp ShellPackageV3
-		var ok bool
-		if target == "win32-x64" {
-			sp, ok = m.Shell.Packages[target+"-archive"]
-		}
-		if !ok {
-			sp, ok = m.Shell.Packages[target]
-		}
-		if ok {
+		if sp, ok := selectV3ShellPackage(m.Shell.Packages, target); ok {
 			resolvedURL, err := ResolveArtifactURL(feedBase, sp.URL, allowLoopback)
 			if err != nil {
 				return nil, err

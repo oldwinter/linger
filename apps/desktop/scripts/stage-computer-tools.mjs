@@ -9,6 +9,7 @@
 // (localtools.Installed): packaging puts them next to resources/computer/
 // (packaging/computer_tools.py). From source, dist/computer/ links to this
 // machine's tools, so `pnpm start` runs with them too.
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,7 @@ import {
   stageComputerToolBundle,
   validatedComputerToolBundle,
 } from "../../../scripts/computer-tool-bundle.mjs";
+import { resolvePackageProfile } from "./build-native-runtime.mjs";
 
 const desktop = fileURLToPath(new URL("../", import.meta.url));
 
@@ -34,20 +36,38 @@ export const stageDesktopComputerTools = async (
     stage = stageComputerToolBundle,
     validate = validatedComputerToolBundle,
     nodeReleases = NODE_RUNTIME_RELEASES,
+    profile = resolvePackageProfile(
+      process.env.LINGER_PACKAGE_PROFILE,
+      "offline-full",
+    ),
   } = {},
 ) => {
+  const resolvedProfile = resolvePackageProfile(profile, "offline-full");
   const useSharedNode = process.env.LINGER_SHARED_NODE_RUNTIME === "1";
   // One target at a time: the darwin targets share one cached Cua archive.
   for (const target of targets) {
     const bundle = computerToolsDirectory(target, dist);
+    const computerUseOutput =
+      resolvedProfile === "slim"
+        ? path.join(dist, "optional-packs-staging", target, "computer-use")
+        : undefined;
     // A source build keeps tools that still match the frozen manifest and the
     // pinned Node.js, recorded beside them, so `pnpm start` needs no download;
     // release builds start from an empty dist/.
     const node = JSON.stringify(
-      useSharedNode ? { shared: true } : (nodeReleases[target] ?? null),
+      useSharedNode
+        ? { shared: true, profile: resolvedProfile }
+        : {
+            node: nodeReleases[target] ?? null,
+            profile: resolvedProfile,
+          },
     );
     const pinned = `${bundle}.node.json`;
+    const packStaged =
+      !computerUseOutput ||
+      existsSync(path.join(computerUseOutput, "manifest.json"));
     const kept =
+      packStaged &&
       (await readFile(pinned, "utf8").catch(() => null)) === node &&
       (await validate(bundle, target).catch(() => null));
     if (kept) {
@@ -57,7 +77,10 @@ export const stageDesktopComputerTools = async (
     await rm(pinned, { force: true });
     await rm(bundle, { recursive: true, force: true });
     await mkdir(bundle, { recursive: true });
-    const entries = await stage(bundle, target);
+    const entries = await stage(bundle, target, {
+      profile: resolvedProfile,
+      ...(computerUseOutput ? { computerUseOutput } : {}),
+    });
     if (useSharedNode) {
       // V2 unified Node 26: remove the duplicate runtime copy; the daemon gets
       // LINGER_TOOLS_NODE_PATH pointing to the shared infra/node binary.
@@ -65,7 +88,7 @@ export const stageDesktopComputerTools = async (
     }
     await writeFile(pinned, node);
     console.log(
-      `Computer tools for ${target}: ${entries.length} files${useSharedNode ? " (shared Node 26)" : ""}`,
+      `Computer tools for ${target} (${resolvedProfile}): ${entries.length} files${useSharedNode ? " (shared Node 26)" : ""}`,
     );
   }
   if (targets.includes(host)) {
